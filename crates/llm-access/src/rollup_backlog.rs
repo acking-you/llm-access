@@ -19,7 +19,6 @@ use crate::usage_journal::journal_config_from_runtime;
 #[derive(Debug)]
 pub struct UsageRollupBacklog {
     config: JournalConfig,
-    writer: Option<RollupJournalWriter>,
 }
 
 /// One claimed rollup backlog file currently being applied.
@@ -31,7 +30,6 @@ pub struct ClaimedRollupBacklogFile {
 
 /// Result of scanning durable control-rollup backlog files.
 #[derive(Debug, Clone, Default)]
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
 pub(crate) struct UsageRollupBacklogLoadReport {
     pub(crate) sealed_file_count: usize,
     pub(crate) loaded_file_count: usize,
@@ -69,10 +67,8 @@ impl UsageRollupBacklog {
             );
         }
         restore_consuming_files(&config.root_dir)?;
-        let writer = RollupJournalWriter::open(config.clone())?;
         let backlog = Self {
             config,
-            writer: Some(writer),
         };
         tracing::info!(
             root = %backlog.config.root_dir.display(),
@@ -90,11 +86,15 @@ impl UsageRollupBacklog {
         create_dirs(&config.root_dir)?;
         let _ = recover_orphan_active_rollup_files(&config)?;
         restore_consuming_files(&config.root_dir)?;
-        let writer = RollupJournalWriter::open(config.clone())?;
         Ok(Self {
             config,
-            writer: Some(writer),
         })
+    }
+
+    pub(crate) fn replay_reader(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+        }
     }
 
     /// Append batches and immediately seal them so the replay path only scans
@@ -103,19 +103,25 @@ impl UsageRollupBacklog {
         if batches.is_empty() {
             return Ok(());
         }
-        let writer = self
-            .writer
-            .as_mut()
-            .ok_or_else(|| anyhow!("rollup backlog writer is not open"))?;
-        writer.append_batches(batches)?;
-        writer.flush()?;
-        self.seal_current_writer()?;
-        Ok(())
+        // Each compact batch is published atomically as one sealed file. A
+        // failed attempt is discarded before retrying the same batch id.
+        let mut writer = RollupJournalWriter::open(self.config.clone())?;
+        let active_path = writer.active_path().to_path_buf();
+        let result = (|| {
+            writer.append_batches(batches)?;
+            writer.seal_current_file()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            if let Err(error) = fs::remove_file(&active_path) {
+                tracing::error!(path = %active_path.display(), %error, "remove failed rollup append");
+            }
+        }
+        result
     }
 
     /// Stream pending batches from sealed files one file at a time. Unreadable
     /// files are quarantined so one corrupt backlog cannot block startup.
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
     pub(crate) fn for_each_pending_batch(
         &self,
         mut on_batch: impl FnMut(&UsageRollupBatch) -> anyhow::Result<()>,
@@ -238,7 +244,6 @@ impl UsageRollupBacklog {
         Ok(self.pending_sealed_paths()?.len())
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
     fn quarantine_sealed_path(&self, path: &Path) -> anyhow::Result<PathBuf> {
         self.quarantine_path(path)
     }
@@ -253,22 +258,6 @@ impl UsageRollupBacklog {
             )
         })?;
         Ok(bad_path)
-    }
-
-    fn seal_current_writer(&mut self) -> anyhow::Result<()> {
-        let old_writer = self
-            .writer
-            .take()
-            .ok_or_else(|| anyhow!("rollup backlog writer is not open"))?;
-        let sealed = old_writer.seal_current_file()?;
-        let sealed_file_count = self.sealed_file_count().unwrap_or(0);
-        tracing::error!(
-            path = %sealed.display(),
-            sealed_file_count,
-            "persisted failed control rollup batch to disk backlog"
-        );
-        self.writer = Some(RollupJournalWriter::open(self.config.clone())?);
-        Ok(())
     }
 
     fn pending_sealed_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
@@ -391,7 +380,6 @@ fn unique_bad_path(root: &Path, source_path: &Path) -> anyhow::Result<PathBuf> {
     ))
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
 fn push_sample(samples: &mut Vec<String>, value: String) {
     if samples.len() >= 8 || samples.iter().any(|existing| existing == &value) {
         return;
@@ -424,6 +412,38 @@ mod tests {
             last_used_at_ms_counts: Vec::new(),
             account_model_deltas: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_seal_can_retry_the_same_rollup_without_duplicates() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut backlog =
+            UsageRollupBacklog::open_for_tests(root.path().to_path_buf()).expect("open");
+        // Make rename fail after the writer has opened and appended in active/.
+        let sealed = root.path().join("sealed");
+        let original = std::fs::metadata(&sealed).expect("metadata").permissions();
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o555))
+            .expect("block rename");
+        let batch = test_rollup_batch("retry-once");
+        let failed = backlog.append_batches(std::slice::from_ref(&batch));
+        std::fs::set_permissions(&sealed, original).expect("unblock rename");
+        // Root bypasses directory write permissions; it cannot exercise this
+        // fault injection. Other journal tests cover rollback independently.
+        if failed.is_ok() {
+            return;
+        }
+        backlog.append_batches(&[batch]).expect("retry");
+        let pending = backlog.read_all_pending_batches().expect("read");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].batch_id, "retry-once");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("active"))
+                .expect("active")
+                .count(),
+            0
+        );
     }
 
     #[test]

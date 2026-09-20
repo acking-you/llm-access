@@ -119,11 +119,14 @@ pub struct AdminRuntimeConfig {
     /// Maximum silence between token-bearing Kiro response-stream events.
     #[serde(default = "default_kiro_stream_idle_timeout_ms")]
     pub kiro_stream_idle_timeout_ms: u64,
-    /// Usage event flush batch size.
+    /// Flush when this many usage events accumulate (default 256). Count,
+    /// elapsed time and total bytes are independent OR triggers.
     pub usage_event_flush_batch_size: u64,
-    /// Usage event timed flush interval.
+    /// Flush a partial usage batch after this many seconds (default 15).
     pub usage_event_flush_interval_seconds: u64,
-    /// Usage event buffered payload cap.
+    /// Total queued, buffered and in-progress usage bytes (default 8 MiB).
+    /// Reaching this budget forces a flush and backpressures producers.
+    /// A single oversized record is admitted alone and immediately flushed.
     pub usage_event_flush_max_buffer_bytes: u64,
     /// DuckDB usage writer memory limit in MiB.
     pub duckdb_usage_memory_limit_mib: u64,
@@ -432,13 +435,16 @@ pub struct UpdateAdminRuntimeConfig {
     /// Maximum silence between token-bearing Kiro response-stream events.
     #[serde(default)]
     pub kiro_stream_idle_timeout_ms: Option<u64>,
-    /// Usage event flush batch size.
+    /// Flush when this many usage events accumulate (default 256). Count,
+    /// elapsed time and total bytes are independent OR triggers.
     #[serde(default)]
     pub usage_event_flush_batch_size: Option<u64>,
-    /// Usage event timed flush interval.
+    /// Flush a partial usage batch after this many seconds (default 15).
     #[serde(default)]
     pub usage_event_flush_interval_seconds: Option<u64>,
-    /// Usage event buffered payload cap.
+    /// Total queued, buffered and in-progress usage bytes (default 8 MiB).
+    /// Reaching this budget forces a flush and backpressures producers.
+    /// A single oversized record is admitted alone and immediately flushed.
     #[serde(default)]
     pub usage_event_flush_max_buffer_bytes: Option<u64>,
     /// DuckDB usage writer memory limit in MiB.

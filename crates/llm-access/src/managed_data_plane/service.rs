@@ -1,5 +1,8 @@
 //! Shared bootstrap without provider registries or maintenance tasks.
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use anyhow::Context;
 use llm_access_core::{
@@ -79,18 +82,6 @@ pub async fn initialize(
     let rollup_backlog =
         UsageRollupBacklog::open(config.journal_dir().join(process_name), &runtime_config)
             .context("open managed usage rollup backlog")?;
-    tokio::spawn({
-        let journal = Arc::clone(&usage_journal);
-        async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                journal.maintain();
-            }
-        }
-    });
-
-    let (monitor, completions) = MonitorHandle::with_completion_channel();
-
     let dispatch = ManagedDispatchCache::initialize(ManagedDispatchSource::new_for_scope(
         repository.clone() as Arc<dyn AdminKeyStore>,
         repository.clone() as Arc<dyn ProviderRouteStore>,
@@ -99,13 +90,40 @@ pub async fn initialize(
     ))
     .await
     .context("load initial local managed dispatch snapshot")?;
-    tokio::spawn(journal_bridge::pump_completed_requests(
-        completions,
-        Arc::clone(&usage_journal),
+    let pending = crate::runtime::PendingUsageRollups::default();
+    rollup_backlog.for_each_pending_batch(|batch| pending.add_batch(batch))?;
+    let (accounting, flusher) = crate::runtime::UsageAccounting::new(
         repository.clone() as Arc<dyn UsageRollupBatchSink>,
-        Arc::clone(&dispatch),
+        usage_journal.clone(),
+        usage_journal,
+        Arc::new(RwLock::new(runtime_config)),
         rollup_backlog,
-    ));
+        pending,
+        Some(process_name.to_string()),
+    )?;
+    let usage = Arc::new(journal_bridge::ManagedUsageRecorder {
+        accounting,
+        flusher,
+        dispatch: dispatch.clone(),
+    });
+    let monitor = MonitorHandle::with_completion_sink(usage.clone());
+    // Settings saved through the main console also reach both independent
+    // binaries without a restart. This task owns no completed request data.
+    tokio::spawn({
+        let usage = Arc::downgrade(&usage);
+        let config_store = repository.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(usage) = usage.upgrade() else {
+                    break;
+                };
+                if let Err(error) = usage.refresh_config(config_store.as_ref()).await {
+                    tracing::warn!(%error, "refresh managed usage batching settings");
+                }
+            }
+        }
+    });
     let refresh_interval =
         Duration::from_secs(config.refresh_interval_seconds).max(MIN_REFRESH_INTERVAL);
 
@@ -133,6 +151,7 @@ pub async fn initialize(
         rpm_limiter: Arc::new(RpmLimiter::default()),
         moderation,
         monitor,
+        usage,
     };
 
     Ok((state, repository, refresh_interval))

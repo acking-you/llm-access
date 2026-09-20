@@ -1,71 +1,59 @@
 //! Runtime startup validation for the standalone LLM access service.
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::RwLock,
+    path::PathBuf,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
-use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Context};
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use async_trait::async_trait;
-use llm_access_core::store::{
-    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
-    EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore, EmptyAdminConfigStore,
-    EmptyAdminKeyStore, EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore,
-    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-    EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
-    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
-    EmptyPublicUsageStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
-    PublicStatusStore, PublicSubmissionStore, PublicUsageStore, DEFAULT_CODEX_CLIENT_VERSION,
-};
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use llm_access_core::store::{
-    AdminKey, AdminKeyPatch, AdminKeysPage, AdminPageRequest, AdminRuntimeConfig, AuthenticatedKey,
-    KeyUsageRollupDelta, NewAdminKey, PublicAccessKey, PublicUsageLookupKey, UsageEventSink,
-    UsageRollupBatch, UsageRollupBatchSink, UsageRollupDigestMismatch,
+    AdminKey, AdminKeyPatch, AdminKeysPage, AdminPageRequest, AuthenticatedKey, NewAdminKey,
+    PublicAccessKey, PublicUsageLookupKey,
 };
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-use llm_access_core::usage::UsageEvent;
+use llm_access_core::{
+    store::{
+        AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+        AdminRuntimeConfig, CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore,
+        EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
+        EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
+        EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
+        EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
+        EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
+        EmptyPublicSubmissionStore, EmptyPublicUsageStore, KeyUsageRollupDelta, ProviderRouteStore,
+        PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+        PublicUsageStore, UsageEventSink, UsageRollupBatch, UsageRollupBatchSink,
+        UsageRollupDigestMismatch, DEFAULT_CODEX_CLIENT_VERSION,
+    },
+    usage::UsageEvent,
+};
 use llm_access_store::{
     local_dispatch_cache::{DispatchCacheConfig, LocalDispatchCache},
     postgres::{PostgresControlRepository, PostgresDispatchSource, ProxyConfigScope},
 };
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 use tokio::{
     sync::{mpsc, watch, Mutex},
     task::JoinHandle,
     time,
 };
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-use crate::rollup_backlog::UsageRollupBacklog;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-use crate::usage_journal::JournalUsageEventSink;
 use crate::{
     config::{resolve_request_cache_config, StorageConfig},
     geoip::GeoIpResolver,
     kiro_latency::KiroLatencyRanker,
+    rollup_backlog::UsageRollupBacklog,
+    usage_journal::JournalUsageEventSink,
 };
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-// Batches retain complete request/response details. Keep this queue small so a
-// slow journal writer applies backpressure before retaining hundreds of bodies.
-const USAGE_EVENT_CHANNEL_CAPACITY: usize = 16;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 const USAGE_EVENT_ROLLUP_MAX_ATTEMPTS: usize = 3;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 const USAGE_EVENT_ROLLUP_RETRY_BACKOFF_MULTIPLIER: u32 = 3;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 const USAGE_ROLLUP_BATCH_MARKER_RETENTION: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 const USAGE_ROLLUP_BATCH_MARKER_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 const USAGE_EVENT_LOG_SAMPLE_LIMIT: usize = 8;
 
 /// Runtime dependencies shared by provider routes.
@@ -489,6 +477,7 @@ impl LlmAccessRuntime {
         let admin_config_store: Arc<dyn AdminConfigStore> = Arc::new(RecordingAdminConfigStore {
             admin_config_store: repository.clone(),
             runtime_config: runtime_config.clone(),
+            budget: usage_accounting.budget.clone(),
         });
         #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
         let admin_config_store: Arc<dyn AdminConfigStore> = repository.clone();
@@ -732,7 +721,6 @@ fn postgres_proxy_config_scope(config: &StorageConfig) -> ProxyConfigScope {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Debug, Clone, Copy)]
 struct UsageFlushConfig {
     batch_size: usize,
@@ -740,7 +728,6 @@ struct UsageFlushConfig {
     max_buffer_bytes: usize,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn usage_flush_config(runtime_config: &AdminRuntimeConfig) -> UsageFlushConfig {
     UsageFlushConfig {
         batch_size: runtime_config.usage_event_flush_batch_size.max(1) as usize,
@@ -751,36 +738,42 @@ fn usage_flush_config(runtime_config: &AdminRuntimeConfig) -> UsageFlushConfig {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
+    // Account for allocated String capacity, including a large capture buffer
+    // whose final content is short. Shared request bodies are counted
+    // conservatively per field without serializing or copying their contents.
+    let strings = [
+        Some(&event.event_id),
+        Some(&event.key_id),
+        Some(&event.key_name),
+        event.account_name.as_ref(),
+        event.account_group_id_at_event.as_ref(),
+        Some(&event.request_method),
+        Some(&event.request_url),
+        Some(&event.endpoint),
+        event.model.as_ref(),
+        event.mapped_model.as_ref(),
+        event.routing_diagnostics_json.as_ref(),
+        event.credit_usage.as_ref(),
+        Some(&event.client_ip),
+        Some(&event.ip_region),
+        Some(&event.request_headers_json),
+        event.last_message_content.as_ref(),
+        event.error_message.as_ref(),
+        event.error_class.as_ref(),
+        event.error_body.as_ref(),
+        event.response_body.as_ref(),
+        event.upstream_request.method.as_ref(),
+        event.upstream_request.url.as_ref(),
+        event.upstream_request.headers_json.as_ref(),
+        event.stream.final_event_type.as_ref(),
+    ];
     std::mem::size_of::<UsageEvent>()
-        + event.event_id.len()
-        + event.provider_type.as_storage_str().len()
-        + event.protocol_family.as_storage_str().len()
-        + event.key_id.len()
-        + event.key_name.len()
-        + event.account_name.as_deref().map_or(0, str::len)
-        + event
-            .account_group_id_at_event
-            .as_deref()
-            .map_or(0, str::len)
-        + event
-            .route_strategy_at_event
-            .map_or(0, |strategy| strategy.as_storage_str().len())
-        + event.request_method.len()
-        + event.request_url.len()
-        + event.endpoint.len()
-        + event.model.as_deref().map_or(0, str::len)
-        + event.mapped_model.as_deref().map_or(0, str::len)
-        + event
-            .routing_diagnostics_json
-            .as_deref()
-            .map_or(0, str::len)
-        + event.credit_usage.as_deref().map_or(0, str::len)
-        + event.client_ip.len()
-        + event.ip_region.len()
-        + event.request_headers_json.len()
-        + event.last_message_content.as_deref().map_or(0, str::len)
+        + strings
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>()
         + event
             .client_request_body_json
             .as_deref()
@@ -790,40 +783,26 @@ fn estimate_usage_event_bytes(event: &UsageEvent) -> usize {
             .as_deref()
             .map_or(0, str::len)
         + event.full_request_json.as_deref().map_or(0, str::len)
-        + event.error_message.as_deref().map_or(0, str::len)
-        + event.error_class.as_deref().map_or(0, str::len)
-        + event.error_body.as_deref().map_or(0, str::len)
-        + event.response_body.as_deref().map_or(0, str::len)
-        + event.upstream_request.method.as_deref().map_or(0, str::len)
-        + event.upstream_request.url.as_deref().map_or(0, str::len)
-        + event
-            .upstream_request
-            .headers_json
-            .as_deref()
-            .map_or(0, str::len)
-        + event.stream.final_event_type.as_deref().map_or(0, str::len)
+        + event.retry.same_account_retry_reasons.capacity() * std::mem::size_of::<String>()
         + event
             .retry
             .same_account_retry_reasons
             .iter()
-            .map(String::len)
+            .map(String::capacity)
             .sum::<usize>()
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Default)]
-struct PendingUsageRollups {
+pub(crate) struct PendingUsageRollups {
     inner: RwLock<PendingUsageRollupsInner>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Default)]
 struct PendingUsageRollupsInner {
     rollups: HashMap<String, KeyUsageRollupDelta>,
     last_used_counts: HashMap<String, BTreeMap<i64, usize>>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 impl PendingUsageRollups {
     fn add_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
         let batch = UsageRollupBatch::from_usage_events(
@@ -847,7 +826,7 @@ impl PendingUsageRollups {
         self.subtract_batch(&batch)
     }
 
-    fn add_batch(&self, batch: &UsageRollupBatch) -> anyhow::Result<()> {
+    pub(crate) fn add_batch(&self, batch: &UsageRollupBatch) -> anyhow::Result<()> {
         let mut inner = self
             .inner
             .write()
@@ -890,6 +869,7 @@ impl PendingUsageRollups {
         Ok(())
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
     fn delta_for_key(&self, key_id: &str) -> Option<KeyUsageRollupDelta> {
         self.inner
             .read()
@@ -898,7 +878,6 @@ impl PendingUsageRollups {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn increment_pending_last_used_batch(
     counts_by_key: &mut HashMap<String, BTreeMap<i64, usize>>,
     batch: &UsageRollupBatch,
@@ -922,7 +901,6 @@ fn increment_pending_last_used_batch(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn subtract_pending_last_used_batch(
     counts_by_key: &mut HashMap<String, BTreeMap<i64, usize>>,
     batch: &UsageRollupBatch,
@@ -948,7 +926,6 @@ fn subtract_pending_last_used_batch(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn decrement_pending_last_used_count(
     counts_by_key: &mut HashMap<String, BTreeMap<i64, usize>>,
     key_id: &str,
@@ -969,7 +946,6 @@ fn decrement_pending_last_used_count(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn pending_last_used_for_key(
     counts_by_key: &HashMap<String, BTreeMap<i64, usize>>,
     delta: &KeyUsageRollupDelta,
@@ -979,14 +955,12 @@ fn pending_last_used_for_key(
         .and_then(|counts| counts.keys().next_back().copied())
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Debug, Default)]
 struct UsageRollupRetryState {
     attempts: usize,
     suspended_until: Option<Instant>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Debug, Clone, Copy)]
 struct UsageRollupFailureAttempt {
     attempt: usize,
@@ -994,7 +968,6 @@ struct UsageRollupFailureAttempt {
     retry_after: Option<Duration>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 impl UsageRollupRetryState {
     fn retry_suspended(&self, now: Instant) -> bool {
         self.suspended_until.is_some_and(|until| now < until)
@@ -1044,22 +1017,26 @@ impl UsageRollupRetryState {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn usage_rollup_retry_backoff(flush_interval: Duration) -> Duration {
     flush_interval
         .saturating_mul(USAGE_EVENT_ROLLUP_RETRY_BACKOFF_MULTIPLIER)
         .max(Duration::from_secs(3))
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-struct UsageAccounting {
-    tx: mpsc::Sender<Vec<UsageEvent>>,
+struct PendingUsageBatch {
+    events: Vec<UsageEvent>,
+    bytes: crate::usage_budget::UsageBytes,
+}
+
+pub(crate) struct UsageAccounting {
+    tx: mpsc::UnboundedSender<PendingUsageBatch>,
+    budget: Arc<crate::usage_budget::UsageBudget>,
+    runtime_config: Arc<RwLock<AdminRuntimeConfig>>,
     pending_rollups: Arc<PendingUsageRollups>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 impl UsageAccounting {
-    fn new(
+    pub(crate) fn new(
         rollup_sink: Arc<dyn UsageRollupBatchSink>,
         journal_sink: Arc<JournalUsageEventSink>,
         analytics_sink: Arc<dyn UsageEventSink>,
@@ -1068,27 +1045,32 @@ impl UsageAccounting {
         initial_pending_rollups: PendingUsageRollups,
         source_node_id: Option<String>,
     ) -> anyhow::Result<(Arc<Self>, Arc<UsageEventFlusherHandle>)> {
-        let (tx, rx) = mpsc::channel::<Vec<UsageEvent>>(USAGE_EVENT_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(crate::usage_budget::UsageBudget::default());
         let pending_rollups = Arc::new(initial_pending_rollups);
         let handle = spawn_usage_event_flusher(UsageEventFlusherParts {
             rollup_sink,
             journal_sink,
             analytics_sink,
             pending_rollups: pending_rollups.clone(),
-            runtime_config,
+            runtime_config: runtime_config.clone(),
             rollup_backlog,
             source_node_id,
             rx,
+            budget: budget.clone(),
         });
         Ok((
             Arc::new(Self {
                 tx,
                 pending_rollups,
+                budget,
+                runtime_config,
             }),
             handle,
         ))
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     fn overlay_authenticated_key(&self, mut key: AuthenticatedKey) -> AuthenticatedKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.billable_tokens_used = key
@@ -1098,6 +1080,7 @@ impl UsageAccounting {
         key
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     fn overlay_admin_key(&self, mut key: AdminKey) -> AdminKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.id) {
             key.usage_input_uncached_tokens =
@@ -1114,6 +1097,7 @@ impl UsageAccounting {
         key
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     fn overlay_public_access_key(&self, mut key: PublicAccessKey) -> PublicAccessKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.usage_input_uncached_tokens =
@@ -1128,6 +1112,7 @@ impl UsageAccounting {
         key
     }
 
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     fn overlay_public_usage_key(&self, mut key: PublicUsageLookupKey) -> PublicUsageLookupKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.usage_input_uncached_tokens =
@@ -1145,36 +1130,88 @@ impl UsageAccounting {
         key
     }
 
+    pub(crate) fn update_config(&self, config: AdminRuntimeConfig) {
+        let mut current = self.runtime_config.write().expect("usage config");
+        let changed = current.usage_event_flush_batch_size != config.usage_event_flush_batch_size
+            || current.usage_event_flush_interval_seconds
+                != config.usage_event_flush_interval_seconds
+            || current.usage_event_flush_max_buffer_bytes
+                != config.usage_event_flush_max_buffer_bytes;
+        *current = config;
+        drop(current);
+        if changed {
+            self.budget.flush.notify_one();
+        }
+    }
+
+    fn byte_limit(&self) -> usize {
+        self.runtime_config
+            .read()
+            .expect("usage config")
+            .usage_event_flush_max_buffer_bytes
+            .max(1) as usize
+    }
+
     async fn enqueue_events(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
-        if events.is_empty() {
-            return Ok(());
+        let mut events = events.into_iter().peekable();
+        while events.peek().is_some() {
+            let limit = self.byte_limit();
+            let (batch, bytes) = take_usage_batch(&mut events, limit);
+            let permit = self.budget.acquire(bytes, limit).await?;
+            self.send_events(batch, permit)?;
         }
-        let payload_bytes = events.iter().map(estimate_usage_event_bytes).sum::<usize>();
-        if payload_bytes >= 8 * 1024 * 1024 {
-            tracing::info!(
-                events = events.len(),
-                logical_payload_bytes = payload_bytes,
-                largest_request_body_bytes = events
-                    .iter()
-                    .filter_map(|event| event.request_body_bytes)
-                    .max(),
-                queued_batches = self.tx.max_capacity() - self.tx.capacity(),
-                "large usage diagnostics queued with shared request buffers"
-            );
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_events_blocking(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
+        let mut events = events.into_iter().peekable();
+        while events.peek().is_some() {
+            let limit = self.byte_limit();
+            let (batch, bytes) = take_usage_batch(&mut events, limit);
+            let permit = self.budget.acquire_blocking(bytes, limit)?;
+            self.send_events(batch, permit)?;
         }
+        Ok(())
+    }
+
+    fn send_events(
+        &self,
+        events: Vec<UsageEvent>,
+        bytes: crate::usage_budget::UsageBytes,
+    ) -> anyhow::Result<()> {
         self.pending_rollups.add_events(&events)?;
-        match self.tx.send(events).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let failed_events = err.0;
-                let _ = self.pending_rollups.subtract_events(&failed_events);
-                Err(anyhow!("failed to enqueue llm access usage event batch"))
-            },
-        }
+        self.tx
+            .send(PendingUsageBatch {
+                events,
+                bytes,
+            })
+            .map_err(|error| {
+                let _ = self.pending_rollups.subtract_events(&error.0.events);
+                anyhow!("usage writer has stopped")
+            })
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+// Split caller-supplied batches too: only ONE oversized record may exceed
+// the byte budget, not an arbitrary Vec of otherwise small records.
+fn take_usage_batch(
+    events: &mut std::iter::Peekable<std::vec::IntoIter<UsageEvent>>,
+    limit: usize,
+) -> (Vec<UsageEvent>, usize) {
+    let mut batch = Vec::with_capacity(1);
+    let mut bytes: usize = 0;
+    while let Some(event) = events.peek() {
+        let size = estimate_usage_event_bytes(event);
+        if !batch.is_empty() && bytes.saturating_add(size) > limit {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        batch.push(events.next().expect("peeked usage event"));
+    }
+    batch.shrink_to_fit();
+    (batch, bytes)
+}
+
 #[async_trait]
 impl UsageEventSink for UsageAccounting {
     async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
@@ -1200,7 +1237,6 @@ fn max_optional_ms(current: Option<i64>, next: Option<i64>) -> Option<i64> {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1208,7 +1244,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 async fn prune_usage_rollup_batch_markers_if_due(
     rollup_sink: &dyn UsageRollupBatchSink,
     last_prune_at: &mut Option<Instant>,
@@ -1264,7 +1299,6 @@ async fn prune_usage_rollup_batch_markers_if_due(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 struct UsageEventFlusherParts {
     rollup_sink: Arc<dyn UsageRollupBatchSink>,
     journal_sink: Arc<JournalUsageEventSink>,
@@ -1273,10 +1307,22 @@ struct UsageEventFlusherParts {
     runtime_config: Arc<RwLock<AdminRuntimeConfig>>,
     rollup_backlog: UsageRollupBacklog,
     source_node_id: Option<String>,
-    rx: mpsc::Receiver<Vec<UsageEvent>>,
+    rx: mpsc::UnboundedReceiver<PendingUsageBatch>,
+    budget: Arc<crate::usage_budget::UsageBudget>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+// Wake blocked producers even if persistence exits by panic.
+struct UsageWriterExit {
+    budget: Arc<crate::usage_budget::UsageBudget>,
+    done: watch::Sender<bool>,
+}
+impl Drop for UsageWriterExit {
+    fn drop(&mut self) {
+        self.budget.close();
+        let _ = self.done.send(true);
+    }
+}
+
 fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlusherHandle> {
     let UsageEventFlusherParts {
         rollup_sink,
@@ -1287,196 +1333,184 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
         mut rollup_backlog,
         source_node_id,
         mut rx,
+        budget,
     } = parts;
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    // Journal serialization, compression and filesystem work are synchronous.
-    // Keep the single flusher off the HTTP runtime's worker threads, including
-    // while draining pending events during shutdown.
-    let runtime = tokio::runtime::Handle::current();
-    let work = async move {
-        let initial_config = {
-            let config = runtime_config
-                .read()
-                .expect("llm access runtime config lock poisoned");
-            usage_flush_config(&config)
-        };
-        let mut buffer = Vec::with_capacity(initial_config.batch_size);
-        let mut buffered_bytes = 0usize;
-        let mut flush_count: u64 = 0;
-        let mut rollup_retry = UsageRollupRetryState::default();
-        let mut last_rollup_marker_prune_at = None;
-
-        loop {
-            let flush_config = {
-                let config = runtime_config
-                    .read()
-                    .expect("llm access runtime config lock poisoned");
-                usage_flush_config(&config)
-            };
-
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        while let Ok(events) = rx.try_recv() {
-                            append_usage_event_batch(
-                                &mut buffer,
-                                &mut buffered_bytes,
-                                events,
-                            );
-                        }
-                        flush_usage_event_buffer(
-                            UsageEventFlushTargets {
-                                rollup_sink: rollup_sink.as_ref(),
-                                analytics_sink: analytics_sink.as_ref(),
-                                pending_rollups: pending_rollups.as_ref(),
-                                source_node_id: source_node_id.as_deref(),
-                            },
-                            UsageEventFlushState {
-                                buffer: &mut buffer,
-                                buffered_bytes: &mut buffered_bytes,
-                                flush_count: &mut flush_count,
-                                rollup_retry: &mut rollup_retry,
-                                flush_interval: flush_config.flush_interval,
-                                rollup_backlog: &mut rollup_backlog,
-                            },
-                            "final usage event flush failed during shutdown",
-                        )
-                        .await;
-                        tracing::info!("llm access usage event flusher shutting down (shutdown signal)");
-                        return;
-                    }
+    let (writer_done, mut writer_done_rx) = watch::channel(false);
+    let rollup_ready = Arc::new(tokio::sync::Notify::new());
+    rollup_ready.notify_one();
+    let replay_ready = rollup_ready.clone();
+    let mut replay_backlog = rollup_backlog.replay_reader();
+    let replay_config = runtime_config.clone();
+    let replay_pending = pending_rollups.clone();
+    let replay_sink = analytics_sink.clone();
+    let replay_source = source_node_id.clone();
+    let replay_runtime = tokio::runtime::Handle::current();
+    // Remote latency retains only compact rollup deltas, never request bodies.
+    let rollup_join = tokio::task::spawn_blocking(move || {
+        replay_runtime.block_on(async move {
+            let mut retry = UsageRollupRetryState::default();
+            let mut empty = Vec::new();
+            let mut bytes = 0;
+            let mut flush_count = 0;
+            let mut last_prune_at = None;
+            loop {
+                let config = usage_flush_config(&replay_config.read().expect("usage config"));
+                tokio::select! {
+                    _ = replay_ready.notified() => {},
+                    _ = time::sleep(config.flush_interval) => {},
+                    _ = writer_done_rx.changed() => {},
                 }
-                maybe_events = rx.recv() => {
-                    match maybe_events {
-                        Some(events) => {
-                            append_usage_event_batch(
-                                &mut buffer,
-                                &mut buffered_bytes,
-                                events,
-                            );
-                            while buffer.len() < flush_config.batch_size
-                                && buffered_bytes < flush_config.max_buffer_bytes
-                            {
-                                match rx.try_recv() {
-                                    Ok(events) => {
-                                        append_usage_event_batch(
-                                            &mut buffer,
-                                            &mut buffered_bytes,
-                                            events,
-                                        );
-                                    },
-                                    Err(_) => break,
-                                }
-                            }
-                            if buffer.len() >= flush_config.batch_size
-                                || buffered_bytes >= flush_config.max_buffer_bytes
-                            {
-                                flush_usage_event_buffer(
-                                    UsageEventFlushTargets {
-                                        rollup_sink: rollup_sink.as_ref(),
-                                        analytics_sink: analytics_sink.as_ref(),
-                                        pending_rollups: pending_rollups.as_ref(),
-                                        source_node_id: source_node_id.as_deref(),
-                                    },
-                                    UsageEventFlushState {
-                                        buffer: &mut buffer,
-                                        buffered_bytes: &mut buffered_bytes,
-                                        flush_count: &mut flush_count,
-                                        rollup_retry: &mut rollup_retry,
-                                        flush_interval: flush_config.flush_interval,
-                                        rollup_backlog: &mut rollup_backlog,
-                                    },
-                                    "usage event batch flush failed",
-                                )
-                                .await;
-                            }
-                        },
-                        None => {
-                            flush_usage_event_buffer(
-                                UsageEventFlushTargets {
-                                    rollup_sink: rollup_sink.as_ref(),
-                                    analytics_sink: analytics_sink.as_ref(),
-                                    pending_rollups: pending_rollups.as_ref(),
-                                    source_node_id: source_node_id.as_deref(),
-                                },
-                                UsageEventFlushState {
-                                    buffer: &mut buffer,
-                                    buffered_bytes: &mut buffered_bytes,
-                                    flush_count: &mut flush_count,
-                                    rollup_retry: &mut rollup_retry,
-                                    flush_interval: flush_config.flush_interval,
-                                    rollup_backlog: &mut rollup_backlog,
-                                },
-                                "final usage event flush failed",
-                            )
-                            .await;
-                            tracing::info!("llm access usage event flusher shutting down");
-                            return;
-                        },
+                retry.reenable_if_ready(Instant::now());
+                loop {
+                    let before = replay_backlog.sealed_file_count().unwrap_or(0);
+                    if before == 0 || retry.retry_suspended(Instant::now()) {
+                        break;
                     }
-                }
-                _ = time::sleep(flush_config.flush_interval) => {
-                    journal_sink.maintain();
-                    let now = Instant::now();
-                    prune_usage_rollup_batch_markers_if_due(
-                        rollup_sink.as_ref(),
-                        &mut last_rollup_marker_prune_at,
-                        now,
-                        &rollup_backlog,
+                    flush_rollup_backlog(
+                        &UsageEventFlushTargets {
+                            rollup_sink: rollup_sink.as_ref(),
+                            analytics_sink: replay_sink.as_ref(),
+                            pending_rollups: &replay_pending,
+                            source_node_id: replay_source.as_deref(),
+                        },
+                        &mut UsageEventFlushState {
+                            buffer: &mut empty,
+                            buffered_bytes: &mut bytes,
+                            flush_count: &mut flush_count,
+                            rollup_retry: &mut retry,
+                            flush_interval: config.flush_interval,
+                            rollup_backlog: &mut replay_backlog,
+                        },
+                        "shared usage rollup replay failed",
                     )
                     .await;
-                    if rollup_retry.reenable_if_ready(now) {
-                        tracing::warn!(
-                            sealed_file_count = rollup_backlog.sealed_file_count().unwrap_or(0),
-                            "usage control rollup retry window reopened; parked backlog will be retried"
-                        );
-                    }
-                    let retry_suspended = rollup_retry.retry_suspended(now);
-                    let sealed_file_count = rollup_backlog.sealed_file_count().unwrap_or(0);
-                    let has_rollup_backlog = !retry_suspended && sealed_file_count > 0;
-                    if retry_suspended && sealed_file_count > 0 {
-                        tracing::debug!(
-                            sealed_file_count,
-                            retry_after_ms = rollup_retry
-                                .retry_after(now)
-                                .map(|duration| duration.as_millis()),
-                            "usage control rollup backlog retry is temporarily suspended"
-                        );
-                    }
-                    if !buffer.is_empty()
-                        || has_rollup_backlog
-                    {
-                        flush_usage_event_buffer(
-                            UsageEventFlushTargets {
-                                rollup_sink: rollup_sink.as_ref(),
-                                analytics_sink: analytics_sink.as_ref(),
-                                pending_rollups: pending_rollups.as_ref(),
-                                source_node_id: source_node_id.as_deref(),
-                            },
-                            UsageEventFlushState {
-                                buffer: &mut buffer,
-                                buffered_bytes: &mut buffered_bytes,
-                                flush_count: &mut flush_count,
-                                rollup_retry: &mut rollup_retry,
-                                flush_interval: flush_config.flush_interval,
-                                rollup_backlog: &mut rollup_backlog,
-                            },
-                            "usage event timed flush failed",
-                        )
-                        .await;
+                    if replay_backlog.sealed_file_count().unwrap_or(before) >= before {
+                        break;
                     }
                 }
+                prune_usage_rollup_batch_markers_if_due(
+                    rollup_sink.as_ref(),
+                    &mut last_prune_at,
+                    Instant::now(),
+                    &replay_backlog,
+                )
+                .await;
+                if *writer_done_rx.borrow() {
+                    break;
+                }
+            }
+        })
+    });
+    let runtime = tokio::runtime::Handle::current();
+    let work = async move {
+        let _exit = UsageWriterExit {
+            budget: budget.clone(),
+            done: writer_done,
+        };
+        let mut buffer = Vec::new();
+        let mut buffered_bytes = 0usize;
+        let mut permits = Vec::new();
+        let mut flush_count = 0u64;
+        let mut unused_retry = UsageRollupRetryState::default();
+        let mut closing = false;
+        let mut deadline = Instant::now();
+        let mut forced_flush = false;
+        loop {
+            let config = usage_flush_config(&runtime_config.read().expect("usage config"));
+            if buffer.is_empty() {
+                deadline = Instant::now() + config.flush_interval;
+            }
+            let mut flush = closing || forced_flush;
+            if !closing && (!forced_flush || buffer.is_empty()) {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            closing = true;
+                            budget.close();
+                            rx.close();
+                            flush = true;
+                        }
+                    },
+                    pending = rx.recv() => {
+                        match pending {
+                            Some(pending) => {
+                                append_usage_event_batch(&mut buffer, &mut buffered_bytes, pending.events);
+                                permits.push(pending.bytes);
+                            },
+                            None => { closing = true; budget.close(); flush = true; },
+                        }
+                    },
+                    _ = budget.flush.notified() => { flush = true; },
+                    _ = time::sleep_until(time::Instant::from_std(deadline)) => {
+                        flush = true;
+                        journal_sink.maintain();
+                    },
+                }
+            }
+            // Everything already accepted is charged to the SAME byte budget,
+            // including this buffer and the batch currently being written.
+            while closing
+                || (buffer.len() < config.batch_size && buffered_bytes < config.max_buffer_bytes)
+            {
+                let Ok(pending) = rx.try_recv() else {
+                    break;
+                };
+                append_usage_event_batch(&mut buffer, &mut buffered_bytes, pending.events);
+                permits.push(pending.bytes);
+            }
+            flush |= buffer.len() >= config.batch_size
+                || buffered_bytes >= config.max_buffer_bytes
+                || budget.used() >= config.max_buffer_bytes;
+            if flush && !buffer.is_empty() {
+                flush_usage_event_buffer(
+                    UsageEventFlushTargets {
+                        // Local persistence does not call this remote target.
+                        rollup_sink: &llm_access_core::store::NoopUsageRollupBatchSink,
+                        analytics_sink: analytics_sink.as_ref(),
+                        pending_rollups: &pending_rollups,
+                        source_node_id: source_node_id.as_deref(),
+                    },
+                    UsageEventFlushState {
+                        buffer: &mut buffer,
+                        buffered_bytes: &mut buffered_bytes,
+                        flush_count: &mut flush_count,
+                        rollup_retry: &mut unused_retry,
+                        flush_interval: config.flush_interval,
+                        rollup_backlog: &mut rollup_backlog,
+                    },
+                    "shared usage journal flush failed",
+                )
+                .await;
+                if buffer.is_empty() {
+                    forced_flush = false;
+                    permits.clear();
+                    rollup_ready.notify_one();
+                } else {
+                    forced_flush = true;
+                    // Failed writes retain the same bounded batch for retry.
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            if flush && buffer.is_empty() && !closing {
+                // Keep byte-pressure notification until the queued batch arrives.
+                // The sender may still be between budget admission and enqueue.
+                forced_flush = budget.used() > 0;
+            }
+            if closing && buffer.is_empty() {
+                break;
             }
         }
+        budget.close();
     };
     let join = tokio::task::spawn_blocking(move || runtime.block_on(work));
     Arc::new(UsageEventFlusherHandle {
         shutdown_tx,
         join: Mutex::new(Some(join)),
+        rollup_join: Mutex::new(Some(rollup_join)),
     })
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn append_usage_event_batch(
     buffer: &mut Vec<UsageEvent>,
     buffered_bytes: &mut usize,
@@ -1487,15 +1521,14 @@ fn append_usage_event_batch(
     buffer.append(&mut events);
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-struct UsageEventFlusherHandle {
+pub(crate) struct UsageEventFlusherHandle {
     shutdown_tx: watch::Sender<bool>,
     join: Mutex<Option<JoinHandle<()>>>,
+    rollup_join: Mutex<Option<JoinHandle<()>>>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 impl UsageEventFlusherHandle {
-    async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         if let Some(join) = self.join.lock().await.take() {
             if let Err(err) = join.await {
@@ -1504,10 +1537,14 @@ impl UsageEventFlusherHandle {
                 );
             }
         }
+        if let Some(join) = self.rollup_join.lock().await.take() {
+            if let Err(error) = join.await {
+                tracing::error!(%error, "usage rollup task failed");
+            }
+        }
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 struct UsageEventFlushTargets<'a> {
     rollup_sink: &'a dyn UsageRollupBatchSink,
     analytics_sink: &'a dyn UsageEventSink,
@@ -1515,7 +1552,6 @@ struct UsageEventFlushTargets<'a> {
     source_node_id: Option<&'a str>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 struct UsageEventFlushState<'a> {
     buffer: &'a mut Vec<UsageEvent>,
     buffered_bytes: &'a mut usize,
@@ -1525,181 +1561,50 @@ struct UsageEventFlushState<'a> {
     rollup_backlog: &'a mut UsageRollupBacklog,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 async fn flush_usage_event_buffer(
     targets: UsageEventFlushTargets<'_>,
     mut state: UsageEventFlushState<'_>,
     error_message: &'static str,
 ) {
-    let now = Instant::now();
-    if state.rollup_retry.reenable_if_ready(now) {
-        tracing::warn!(
-            sealed_file_count = state.rollup_backlog.sealed_file_count().unwrap_or(0),
-            "usage control rollup retry window reopened during flush"
-        );
-    }
+    // Replay handles only compact, already-durable counters on a separate task.
     if state.buffer.is_empty() {
+        state.rollup_retry.reenable_if_ready(Instant::now());
         flush_rollup_backlog(&targets, &mut state, error_message).await;
         return;
     }
-    let batch = std::mem::take(state.buffer);
-    *state.buffered_bytes = 0;
-    let count = batch.len();
-    let buffered_bytes = batch.iter().map(estimate_usage_event_bytes).sum();
-    let summary = usage_event_batch_log_summary(&batch);
-    let rollup_batch = match usage_rollup_batch_from_events(targets.source_node_id, &batch) {
+    let rollup = match usage_rollup_batch_from_events(targets.source_node_id, state.buffer) {
         Ok(batch) => batch,
-        Err(err) => {
-            tracing::error!(
-                count,
-                distinct_key_count = summary.distinct_key_count,
-                key_id_samples = ?summary.key_id_samples,
-                key_name_samples = ?summary.key_name_samples,
-                event_id_samples = ?summary.event_id_samples,
-                "failed to aggregate live usage rollup batch; keeping pending overlay: {err:#}"
-            );
-            flush_analytics_batch(&targets, &mut state, batch, error_message).await;
+        Err(error) => {
+            tracing::error!(%error, "aggregate usage batch");
             return;
         },
     };
-    flush_rollup_backlog(&targets, &mut state, error_message).await;
-    if state.rollup_retry.retry_suspended(Instant::now()) {
-        tracing::warn!(
-            batch_id = %rollup_batch.batch_id,
-            count,
-            buffered_bytes,
-            distinct_key_count = summary.distinct_key_count,
-            key_id_samples = ?summary.key_id_samples,
-            key_name_samples = ?summary.key_name_samples,
-            event_id_samples = ?summary.event_id_samples,
-            retry_after_ms = state
-                .rollup_retry
-                .retry_after(Instant::now())
-                .map(|duration| duration.as_millis()),
-            "parking live usage rollup batch without control-store attempt because rollup retry \
-             window is suspended"
-        );
-        if let Err(backlog_err) = state
-            .rollup_backlog
-            .append_batches(std::slice::from_ref(&rollup_batch))
-        {
-            tracing::error!(
-                batch_id = %rollup_batch.batch_id,
-                count,
-                distinct_key_count = summary.distinct_key_count,
-                key_id_samples = ?summary.key_id_samples,
-                event_id_samples = ?summary.event_id_samples,
-                "failed to persist usage control rollup to disk backlog while retry window was \
-                 suspended; pending overlay remains memory-only: {backlog_err:#}"
-            );
-        }
-    } else {
-        match targets
-            .rollup_sink
-            .apply_usage_rollup_batches(std::slice::from_ref(&rollup_batch))
-            .await
-        {
-            Ok(report) => {
-                if state.rollup_retry.record_success() {
-                    tracing::warn!(
-                        batch_id = %rollup_batch.batch_id,
-                        "live usage rollup write recovered; retry state reset"
-                    );
-                }
-                if let Err(err) = targets.pending_rollups.subtract_batch(&rollup_batch) {
-                    tracing::error!(
-                        count,
-                        distinct_key_count = summary.distinct_key_count,
-                        key_id_samples = ?summary.key_id_samples,
-                        key_name_samples = ?summary.key_name_samples,
-                        event_id_samples = ?summary.event_id_samples,
-                        "persisted usage rollups but failed to clear pending usage rollups: \
-                         {err:#}"
-                    );
-                }
-                if report.missing_key_delta_count > 0 || report.already_applied_batch_count > 0 {
-                    tracing::warn!(
-                        batch_id = %rollup_batch.batch_id,
-                        applied_batch_count = report.applied_batch_count,
-                        already_applied_batch_count = report.already_applied_batch_count,
-                        delta_count = report.delta_count,
-                        missing_key_delta_count = report.missing_key_delta_count,
-                        "live usage rollup batch applied with replay or missing-key details"
-                    );
-                }
-            },
-            Err(err) => {
-                let failure = state
-                    .rollup_retry
-                    .record_failure(Instant::now(), state.flush_interval);
-                let context = if failure.retry_suspended {
-                    "live usage rollup write reached max attempts; parked control rollup backlog \
-                     remains on disk and will retry after backoff"
-                } else {
-                    "live usage rollup write failed; parked control rollup delta while forwarding \
-                     events to analytics/journal"
-                };
-                log_usage_rollup_failure(UsageRollupFailureLog {
-                    context,
-                    flush_context: error_message,
-                    count,
-                    buffered_bytes,
-                    summary: &summary,
-                    attempt: failure.attempt,
-                    retry_suspended: failure.retry_suspended,
-                    retry_after: failure.retry_after,
-                    err: &err,
-                });
-                if let Err(backlog_err) = state
-                    .rollup_backlog
-                    .append_batches(std::slice::from_ref(&rollup_batch))
-                {
-                    tracing::error!(
-                        batch_id = %rollup_batch.batch_id,
-                        count,
-                        distinct_key_count = summary.distinct_key_count,
-                        key_id_samples = ?summary.key_id_samples,
-                        event_id_samples = ?summary.event_id_samples,
-                        "failed to persist usage control rollup to disk backlog; pending overlay \
-                         remains memory-only: {backlog_err:#}"
-                    );
-                }
-            },
-        }
-    }
-    // max_buffer_bytes is a flush threshold. The final event can cross it;
-    // persist that event instead of dropping valid large diagnostics.
-    // Consume the batch after its compact rollups are persisted or parked.
-    flush_analytics_batch(&targets, &mut state, batch, error_message).await;
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-async fn flush_analytics_batch(
-    targets: &UsageEventFlushTargets<'_>,
-    state: &mut UsageEventFlushState<'_>,
-    batch: Vec<UsageEvent>,
-    error_message: &'static str,
-) {
-    let count = batch.len();
-    match targets
+    if let Err(error) = targets
         .analytics_sink
-        .append_usage_events_owned(batch)
+        .append_usage_events(state.buffer)
         .await
     {
-        Ok(()) => {
-            *state.flush_count += 1;
-            tracing::debug!(
-                "flushed {count} llm access usage events (flush #{})",
-                *state.flush_count
-            );
-        },
-        Err(err) => {
-            tracing::error!(count, "{}: {err:#}", error_message);
-        },
+        tracing::error!(%error, count = state.buffer.len(), "{error_message}; retaining bounded batch for retry");
+        return;
+    }
+    // Payloads are written once. Remote errors can only retry compact rollups.
+    state.buffer.clear();
+    *state.buffered_bytes = 0;
+    *state.flush_count += 1;
+    loop {
+        match state
+            .rollup_backlog
+            .append_batches(std::slice::from_ref(&rollup))
+        {
+            Ok(()) => break,
+            Err(error) => {
+                tracing::error!(%error, batch_id = %rollup.batch_id, "persist usage rollup before replay");
+                std::thread::sleep(Duration::from_secs(1));
+            },
+        }
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 async fn flush_rollup_backlog(
     targets: &UsageEventFlushTargets<'_>,
     state: &mut UsageEventFlushState<'_>,
@@ -1780,7 +1685,7 @@ async fn flush_rollup_backlog(
                     "applied usage control rollup backlog but failed to delete claim: {err:#}"
                 );
             }
-            tracing::warn!(
+            tracing::debug!(
                 path = %claim_path,
                 applied_batch_count = report.applied_batch_count,
                 already_applied_batch_count = report.already_applied_batch_count,
@@ -1871,85 +1776,10 @@ async fn flush_rollup_backlog(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn is_deterministic_rollup_apply_error(err: &anyhow::Error) -> bool {
     err.downcast_ref::<UsageRollupDigestMismatch>().is_some()
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-struct UsageRollupFailureLog<'a> {
-    context: &'static str,
-    flush_context: &'static str,
-    count: usize,
-    buffered_bytes: usize,
-    summary: &'a UsageEventBatchLogSummary,
-    attempt: usize,
-    retry_suspended: bool,
-    retry_after: Option<Duration>,
-    err: &'a anyhow::Error,
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-fn log_usage_rollup_failure(log: UsageRollupFailureLog<'_>) {
-    tracing::error!(
-        count = log.count,
-        buffered_bytes = log.buffered_bytes,
-        attempt = log.attempt,
-        max_attempts = USAGE_EVENT_ROLLUP_MAX_ATTEMPTS,
-        retry_suspended = log.retry_suspended,
-        retry_after_ms = log.retry_after.map(|duration| duration.as_millis()),
-        distinct_key_count = log.summary.distinct_key_count,
-        key_id_samples = ?log.summary.key_id_samples,
-        key_name_samples = ?log.summary.key_name_samples,
-        account_name_samples = ?log.summary.account_name_samples,
-        provider_samples = ?log.summary.provider_samples,
-        endpoint_samples = ?log.summary.endpoint_samples,
-        status_code_samples = ?log.summary.status_code_samples,
-        event_id_samples = ?log.summary.event_id_samples,
-        flush_context = log.flush_context,
-        "usage control rollup failed: {}: {:#}",
-        log.context,
-        log.err
-    );
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[derive(Debug, Default)]
-struct UsageEventBatchLogSummary {
-    distinct_key_count: usize,
-    key_id_samples: Vec<String>,
-    key_name_samples: Vec<String>,
-    account_name_samples: Vec<String>,
-    provider_samples: Vec<String>,
-    endpoint_samples: Vec<String>,
-    status_code_samples: Vec<String>,
-    event_id_samples: Vec<String>,
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-fn usage_event_batch_log_summary(events: &[UsageEvent]) -> UsageEventBatchLogSummary {
-    let mut summary = UsageEventBatchLogSummary::default();
-    let mut distinct_key_ids = HashSet::<&str>::new();
-    for event in events {
-        distinct_key_ids.insert(event.key_id.as_str());
-        push_unique_sample(&mut summary.key_id_samples, &event.key_id);
-        push_unique_sample(&mut summary.key_name_samples, &event.key_name);
-        if let Some(account_name) = &event.account_name {
-            push_unique_sample(&mut summary.account_name_samples, account_name);
-        }
-        push_unique_sample(
-            &mut summary.provider_samples,
-            &format!("{:?}/{:?}", event.provider_type, event.protocol_family),
-        );
-        push_unique_sample(&mut summary.endpoint_samples, &event.endpoint);
-        push_unique_sample(&mut summary.status_code_samples, &event.status_code.to_string());
-        push_unique_sample(&mut summary.event_id_samples, &event.event_id);
-    }
-    summary.distinct_key_count = distinct_key_ids.len();
-    summary
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[derive(Debug, Default)]
 struct UsageRollupBatchLogSummary {
     source_event_count: u64,
@@ -1958,7 +1788,6 @@ struct UsageRollupBatchLogSummary {
     batch_id_samples: Vec<String>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn usage_rollup_batches_log_summary(batches: &[UsageRollupBatch]) -> UsageRollupBatchLogSummary {
     let mut summary = UsageRollupBatchLogSummary::default();
     let mut distinct_key_ids = HashSet::<&str>::new();
@@ -1976,7 +1805,6 @@ fn usage_rollup_batches_log_summary(batches: &[UsageRollupBatch]) -> UsageRollup
     summary
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn usage_rollup_batch_from_events(
     source_node_id: Option<&str>,
     events: &[UsageEvent],
@@ -1989,7 +1817,6 @@ fn usage_rollup_batch_from_events(
     )
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 fn push_unique_sample(samples: &mut Vec<String>, value: &str) {
     if samples.len() >= USAGE_EVENT_LOG_SAMPLE_LIMIT || samples.iter().any(|sample| sample == value)
     {
@@ -2002,6 +1829,7 @@ fn push_unique_sample(samples: &mut Vec<String>, value: &str) {
 struct RecordingAdminConfigStore {
     admin_config_store: Arc<dyn AdminConfigStore>,
     runtime_config: Arc<RwLock<AdminRuntimeConfig>>,
+    budget: Arc<crate::usage_budget::UsageBudget>,
 }
 
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
@@ -2022,6 +1850,7 @@ impl AdminConfigStore for RecordingAdminConfigStore {
             .runtime_config
             .write()
             .expect("llm access runtime config lock poisoned") = current;
+        self.budget.flush.notify_one();
         Ok(changed)
     }
 
@@ -2045,6 +1874,7 @@ impl AdminConfigStore for RecordingAdminConfigStore {
             .runtime_config
             .write()
             .expect("llm access runtime config lock poisoned") = updated.clone();
+        self.budget.flush.notify_one();
         Ok(updated)
     }
 }
@@ -2377,6 +2207,7 @@ mod tests {
         for expected_write in [true, false] {
             let wrapper = super::RecordingAdminConfigStore {
                 admin_config_store: store.clone(),
+                budget: Arc::default(),
                 runtime_config: Arc::new(RwLock::new(AdminRuntimeConfig::default())),
             };
             assert_eq!(
@@ -2910,7 +2741,7 @@ mod tests {
 
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     #[tokio::test]
-    async fn flush_drops_analytics_events_after_rollups_are_persisted() {
+    async fn failed_journal_flush_retains_events_and_does_not_publish_rollups() {
         let rollup_sink = RecordingUsageRollupSink::default();
         let analytics_sink = FailingUsageEventSink::default();
         let pending_rollups = super::PendingUsageRollups::default();
@@ -2945,12 +2776,13 @@ mod tests {
         )
         .await;
 
-        assert!(buffer.is_empty());
-        assert_eq!(buffered_bytes, 0);
+        assert_eq!(buffer.len(), 2);
+        assert!(buffered_bytes > 0);
         assert_eq!(flush_count, 0);
         assert_eq!(*analytics_sink.attempts.lock().await, 1);
-        assert_eq!(rollup_sink.batches.lock().await.len(), 1);
-        assert!(pending_rollups.delta_for_key("key-runtime").is_none());
+        assert!(rollup_sink.batches.lock().await.is_empty());
+        assert!(pending_rollups.delta_for_key("key-runtime").is_some());
+        assert_eq!(rollup_backlog.sealed_file_count().expect("sealed"), 0);
     }
 
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
@@ -3392,6 +3224,28 @@ mod tests {
         )
         .await;
 
+        // Local persistence is independent of remote replay. First replay fails,
+        // then the same compact batch and the next batch succeed.
+        for _ in 0..3 {
+            super::flush_usage_event_buffer(
+                super::UsageEventFlushTargets {
+                    rollup_sink: &rollup_sink,
+                    analytics_sink: &analytics_sink,
+                    pending_rollups: &pending_rollups,
+                    source_node_id: Some("node-test"),
+                },
+                super::UsageEventFlushState {
+                    buffer: &mut buffer,
+                    buffered_bytes: &mut buffered_bytes,
+                    flush_count: &mut flush_count,
+                    rollup_retry: &mut rollup_retry,
+                    flush_interval: Duration::from_secs(1),
+                    rollup_backlog: &mut rollup_backlog,
+                },
+                "replay test",
+            )
+            .await;
+        }
         assert!(!rollup_retry.retry_suspended(Instant::now()));
         assert_eq!(rollup_backlog.sealed_file_count().expect("sealed count"), 0);
         assert!(pending_rollups.delta_for_key("key-runtime").is_none());
@@ -3660,5 +3514,230 @@ mod tests {
 
         let batches = analytics_sink.batches.lock().await;
         assert_eq!(batches.as_slice(), &[vec!["evt-1".to_string()]]);
+    }
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn usage_batch_flush_triggers_are_independent() {
+        for trigger in ["count", "time", "bytes"] {
+            let analytics = Arc::new(RecordingUsageEventSink::default());
+            let (_journal_root, journal) = test_journal_sink();
+            let (_backlog_root, backlog) = test_rollup_backlog();
+            let event = sample_usage_event("evt-threshold");
+            let config = AdminRuntimeConfig {
+                usage_event_flush_batch_size: if trigger == "count" { 2 } else { 1000 },
+                usage_event_flush_interval_seconds: if trigger == "time" { 1 } else { 3600 },
+                usage_event_flush_max_buffer_bytes: if trigger == "bytes" {
+                    (2 * super::estimate_usage_event_bytes(&event)) as u64
+                } else {
+                    8 * 1024 * 1024
+                },
+                ..AdminRuntimeConfig::default()
+            };
+            let (sink, handle) = super::UsageAccounting::new(
+                Arc::new(RecordingUsageRollupSink::default()),
+                journal,
+                analytics.clone(),
+                Arc::new(RwLock::new(config)),
+                backlog,
+                super::PendingUsageRollups::default(),
+                None,
+            )
+            .expect("accounting");
+            sink.append_usage_events_owned(vec![event.clone()])
+                .await
+                .expect("first");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(analytics.batches.lock().await.is_empty(), "{trigger}: premature flush");
+            if trigger != "time" {
+                sink.append_usage_events_owned(vec![event])
+                    .await
+                    .expect("second");
+            }
+            wait_for_recorded_batches(&analytics, 1).await;
+            assert_eq!(
+                analytics.batches.lock().await[0].len(),
+                if trigger == "time" { 1 } else { 2 }
+            );
+            handle.shutdown().await;
+        }
+    }
+
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn usage_byte_budget_includes_in_progress_disk_write_and_queued_records() {
+        struct SlowDisk {
+            started: tokio::sync::Notify,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+            writes: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl UsageEventSink for SlowDisk {
+            async fn append_usage_events(&self, _events: &[UsageEvent]) -> anyhow::Result<()> {
+                if self
+                    .writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    self.started.notify_one();
+                    self.release
+                        .lock()
+                        .expect("release")
+                        .recv_timeout(Duration::from_secs(2))?;
+                }
+                Ok(())
+            }
+        }
+        let (release, rx) = std::sync::mpsc::channel();
+        let disk = Arc::new(SlowDisk {
+            started: tokio::sync::Notify::new(),
+            release: std::sync::Mutex::new(rx),
+            writes: Default::default(),
+        });
+        let (_journal_root, journal) = test_journal_sink();
+        let (_backlog_root, backlog) = test_rollup_backlog();
+        let mut event = sample_usage_event("evt-slow");
+        event.response_body = Some("x".repeat(256 * 1024));
+        let bytes = super::estimate_usage_event_bytes(&event);
+        let (sink, handle) = super::UsageAccounting::new(
+            Arc::new(RecordingUsageRollupSink::default()),
+            journal,
+            disk.clone(),
+            Arc::new(RwLock::new(AdminRuntimeConfig {
+                usage_event_flush_batch_size: 1,
+                usage_event_flush_interval_seconds: 3600,
+                usage_event_flush_max_buffer_bytes: (bytes * 2) as u64,
+                ..AdminRuntimeConfig::default()
+            })),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("accounting");
+        sink.append_usage_events_owned(vec![event.clone()])
+            .await
+            .expect("first");
+        tokio::time::timeout(Duration::from_secs(1), disk.started.notified())
+            .await
+            .expect("writing");
+        sink.append_usage_events_owned(vec![event.clone()])
+            .await
+            .expect("second");
+        assert_eq!(sink.budget.used(), bytes * 2);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(50),
+            sink.append_usage_events_owned(vec![event])
+        )
+        .await
+        .is_err());
+        assert_eq!(sink.budget.used(), bytes * 2, "cancelled admission must not leak permits");
+        release.send(()).expect("unblock disk");
+        handle.shutdown().await;
+        assert_eq!(sink.budget.used(), 0);
+        assert_eq!(disk.writes.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn usage_local_batches_continue_while_remote_rollup_is_blocked() {
+        struct SlowRemote {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            first: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl UsageRollupBatchSink for SlowRemote {
+            async fn apply_usage_rollup_batches(
+                &self,
+                _batches: &[UsageRollupBatch],
+            ) -> anyhow::Result<llm_access_core::store::UsageRollupApplyReport> {
+                if !self.first.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(Default::default())
+            }
+        }
+        let remote = Arc::new(SlowRemote {
+            started: Default::default(),
+            release: Default::default(),
+            first: Default::default(),
+        });
+        let disk = Arc::new(RecordingUsageEventSink::default());
+        let (_journal_root, journal) = test_journal_sink();
+        let (_backlog_root, backlog) = test_rollup_backlog();
+        let event = sample_usage_event("evt-remote");
+        let (sink, handle) = super::UsageAccounting::new(
+            remote.clone(),
+            journal,
+            disk.clone(),
+            Arc::new(RwLock::new(AdminRuntimeConfig {
+                usage_event_flush_batch_size: 1,
+                usage_event_flush_interval_seconds: 3600,
+                usage_event_flush_max_buffer_bytes: super::estimate_usage_event_bytes(&event)
+                    as u64,
+                ..AdminRuntimeConfig::default()
+            })),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("accounting");
+        sink.append_usage_events_owned(vec![event.clone()])
+            .await
+            .expect("first");
+        tokio::time::timeout(Duration::from_secs(1), remote.started.notified())
+            .await
+            .expect("remote started");
+        sink.append_usage_events_owned(vec![event])
+            .await
+            .expect("second");
+        wait_for_recorded_batches(&disk, 2).await;
+        remote.release.notify_one();
+        handle.shutdown().await;
+        assert_eq!(
+            disk.batches.lock().await.len(),
+            2,
+            "remote retries never rewrite full payloads"
+        );
+    }
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn byte_pressure_flushes_before_the_next_record_can_fit() {
+        let disk = Arc::new(RecordingUsageEventSink::default());
+        let (_journal_root, journal) = test_journal_sink();
+        let (_backlog_root, backlog) = test_rollup_backlog();
+        let mut event = sample_usage_event("evt-pressure");
+        event.response_body = Some("x".repeat(8192));
+        let limit = super::estimate_usage_event_bytes(&event) * 3 / 2;
+        let (sink, handle) = super::UsageAccounting::new(
+            Arc::new(RecordingUsageRollupSink::default()),
+            journal,
+            disk.clone(),
+            Arc::new(RwLock::new(AdminRuntimeConfig {
+                usage_event_flush_batch_size: 1000,
+                usage_event_flush_interval_seconds: 3600,
+                usage_event_flush_max_buffer_bytes: limit as u64,
+                ..AdminRuntimeConfig::default()
+            })),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("accounting");
+        // Even one caller-supplied Vec must be split to fit the budget. The
+        // second event triggers early flush of the first, below the threshold.
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sink.append_usage_events_owned(vec![event.clone(), event]),
+        )
+        .await
+        .expect("byte pressure must wake the writer")
+        .expect("enqueue");
+        wait_for_recorded_batches(&disk, 1).await;
+        assert!(sink.budget.used() <= limit);
+        handle.shutdown().await;
+        let batches = disk.batches.lock().await;
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().all(|batch| batch.len() == 1));
     }
 }

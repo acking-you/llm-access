@@ -33,6 +33,8 @@ pub struct AppState {
     pub moderation: Arc<ModerationGate>,
     /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
+    /// Shared byte-bounded usage writer and graceful shutdown handle.
+    pub usage: Arc<journal_bridge::ManagedUsageRecorder>,
 }
 
 #[cfg(all(test, feature = "cursor-providers"))]

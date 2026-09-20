@@ -23938,14 +23938,7 @@ mod tests {
         use crate::monitor::{EndpointKind, MonitorHandle};
 
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req-live",
-            Some("sess".into()),
-            EndpointKind::Messages,
-        );
+        monitor.request_started("req-live", Some("sess".into()), EndpointKind::Messages);
 
         let mut encoder = CursorSseEncoder::new("msg_test", "claude-fable-5");
         encoder.seed_estimated_input_tokens(1_200);

@@ -68,7 +68,6 @@ impl RequestStatus {
 /// Mutable accounting state while a request is active.
 #[derive(Debug, Clone)]
 struct ActiveRequest {
-    completion: CompletionReservation,
     tool_recoveries: Vec<CompletedRequest>,
     transport_retry_pending: bool,
     pending_failure: Option<(Option<u16>, String)>,
@@ -339,26 +338,21 @@ impl OpenAiResponsesUsageTracker {
 #[derive(Debug)]
 struct MonitorStore {
     active: HashMap<String, ActiveRequest>,
-    completion_tx: mpsc::Sender<CompletedRequest>,
 }
 
-/// A single terminal-channel slot, shared only for HTTP extension cloning.
-/// Sending consumes the slot exactly once; dropping an unused reservation
-/// returns capacity without creating a completion record.
-#[derive(Debug, Clone)]
-pub struct CompletionReservation(Arc<Mutex<Option<mpsc::OwnedPermit<CompletedRequest>>>>);
+/// Synchronous terminal handoff, including cancellation from Drop. Implementors
+/// must bound retained payload bytes and must not spawn an unbounded send task.
+pub trait CompletionSink: std::fmt::Debug + Send + Sync {
+    /// Transfer the completed record to shared accounting exactly once.
+    fn completed(&self, request: CompletedRequest);
+}
 
-impl CompletionReservation {
-    fn new(permit: mpsc::OwnedPermit<CompletedRequest>) -> Self {
-        Self(Arc::new(Mutex::new(Some(permit))))
-    }
+#[derive(Debug)]
+struct ChannelCompletionSink(mpsc::UnboundedSender<CompletedRequest>);
 
-    fn send(self, request: CompletedRequest) {
-        self.0
-            .lock()
-            .take()
-            .expect("one completion per reservation")
-            .send(request);
+impl CompletionSink for ChannelCompletionSink {
+    fn completed(&self, request: CompletedRequest) {
+        let _ = self.0.send(request);
     }
 }
 
@@ -366,59 +360,31 @@ impl CompletionReservation {
 #[derive(Debug, Clone)]
 pub struct MonitorHandle {
     store: Arc<Mutex<MonitorStore>>,
+    completion_sink: Arc<dyn CompletionSink>,
 }
 
 impl MonitorHandle {
-    /// Bound active plus queued requests to 32 records. The consumer can hold
-    /// one additional record while writing it. Reserve before reading bodies.
-    pub fn with_completion_channel() -> (Self, mpsc::Receiver<CompletedRequest>) {
-        Self::with_completion_capacity(32)
+    /// Attach the shared usage accounting sink used by every data-plane binary.
+    pub fn with_completion_sink(completion_sink: Arc<dyn CompletionSink>) -> Self {
+        Self {
+            store: Arc::new(Mutex::new(MonitorStore {
+                active: HashMap::new(),
+            })),
+            completion_sink,
+        }
     }
 
-    /// Create a monitor with an explicit active-plus-queued record budget.
-    pub fn with_completion_capacity(capacity: usize) -> (Self, mpsc::Receiver<CompletedRequest>) {
-        let (completion_tx, rx) = mpsc::channel(capacity);
-        (
-            Self {
-                store: Arc::new(Mutex::new(MonitorStore {
-                    active: HashMap::new(),
-                    completion_tx,
-                })),
-            },
-            rx,
-        )
-    }
-
-    /// Reserve a terminal record before buffering or dispatching a request.
-    /// Cancellation returns the slot; completion publishes synchronously even
-    /// from Drop without spawning a task or discarding a full-queue record.
-    pub async fn reserve_completion(
-        &self,
-    ) -> Result<CompletionReservation, mpsc::error::SendError<()>> {
-        let sender = self.store.lock().completion_tx.clone();
-        sender.reserve_owned().await.map(CompletionReservation::new)
-    }
-
-    /// Nonblocking reservation for callers that already control admission.
-    pub fn try_reserve_completion(
-        &self,
-    ) -> Result<CompletionReservation, mpsc::error::TrySendError<()>> {
-        self.store
-            .lock()
-            .completion_tx
-            .clone()
-            .try_reserve_owned()
-            .map(CompletionReservation::new)
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => mpsc::error::TrySendError::Full(()),
-                mpsc::error::TrySendError::Closed(_) => mpsc::error::TrySendError::Closed(()),
-            })
+    /// Capture isolated completions for tests and the one-at-a-time internal
+    /// tool-correction attempt. Production services attach a usage sink
+    /// directly.
+    pub fn with_completion_channel() -> (Self, mpsc::UnboundedReceiver<CompletedRequest>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self::with_completion_sink(Arc::new(ChannelCompletionSink(sender))), receiver)
     }
 
     /// Start tracking one request.
     pub fn request_started(
         &self,
-        completion: CompletionReservation,
         request_id: impl Into<String>,
         session_id: Option<String>,
         endpoint: EndpointKind,
@@ -426,7 +392,6 @@ impl MonitorHandle {
         let request_id = request_id.into();
         self.update(|store| {
             store.active.insert(request_id.clone(), ActiveRequest {
-                completion,
                 tool_recoveries: Vec::new(),
                 transport_retry_pending: false,
                 pending_failure: None,
@@ -1049,75 +1014,74 @@ impl MonitorHandle {
         output_tokens: Option<u64>,
         error: Option<String>,
     ) {
-        self.update(|store| {
-            let Some(mut active) = store.active.remove(request_id) else {
-                return;
-            };
-            active.input_tokens = input_tokens.or(active.input_tokens);
-            active.output_tokens = output_tokens.or(active.output_tokens);
-            finish_tool_recoveries(&mut active);
-            mark_phase(&mut active, "response_finish");
-            let latency = active.started_instant.elapsed();
-            let latency_ms = latency.as_millis().min(i64::MAX as u128) as i64;
-            let mut request_metadata = active.request_metadata;
-            request_metadata.timing.latency_ms = Some(latency_ms);
-            request_metadata.timing.stream_finish_ms = Some(latency_ms);
-            if let Some(headers_ms) = request_metadata.timing.upstream_headers_ms {
-                request_metadata.timing.post_headers_body_ms =
-                    Some(latency_ms.saturating_sub(headers_ms));
-            }
-            let response_body = active
-                .response_body
-                .and_then(|body| String::from_utf8(body).ok());
-            let final_event_type = active.final_event_type.or_else(|| {
-                response_body
-                    .as_deref()
-                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
-                    .and_then(|body| {
-                        body.get("type")
-                            .or_else(|| body.get("object"))
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string)
-                    })
-            });
-            let completed = CompletedRequest {
-                transport_attempts: active.transport_attempts,
-                request_id: active.request_id,
-                session_id: active.session_id,
-                provider: active.provider,
-                model: active.model,
-                mapped_model: active.mapped_model,
-                account_name: active.account_name,
-                key_id: active.key_id,
-                key_name: active.key_name,
-                account_group_id_at_event: active.account_group_id_at_event,
-                route_strategy_at_event: active.route_strategy_at_event,
-                request_metadata,
-                client_type: active.client_type,
-                effort: active.effort,
-                endpoint: active.endpoint,
-                finished_at: SystemTime::now(),
-                status,
-                http_status,
-                latency,
-                streamed_bytes: active.streamed_bytes,
-                stream_chunks: active.stream_chunks,
-                input_tokens: active.input_tokens,
-                usage_provenance: active.usage_provenance,
-                cache_read_tokens: active.cache_read_tokens,
-                cache_write_tokens: active.cache_write_tokens,
-                output_tokens: active.output_tokens,
-                quota_failover_count: active.quota_failover_count,
-                retry: active.retry,
-                error: error.or(active.error),
-                response_body,
-                response_body_truncated: active.response_body_truncated,
-                provider_usage_details: active.provider_usage_details,
-                responses_adaptation: active.responses_adaptation,
-                final_event_type,
-            };
-            active.completion.send(completed);
+        // Release the lifecycle lock before accounting can wait for disk I/O.
+        let Some(mut active) = self.store.lock().active.remove(request_id) else {
+            return;
+        };
+        active.input_tokens = input_tokens.or(active.input_tokens);
+        active.output_tokens = output_tokens.or(active.output_tokens);
+        finish_tool_recoveries(&mut active);
+        mark_phase(&mut active, "response_finish");
+        let latency = active.started_instant.elapsed();
+        let latency_ms = latency.as_millis().min(i64::MAX as u128) as i64;
+        let mut request_metadata = active.request_metadata;
+        request_metadata.timing.latency_ms = Some(latency_ms);
+        request_metadata.timing.stream_finish_ms = Some(latency_ms);
+        if let Some(headers_ms) = request_metadata.timing.upstream_headers_ms {
+            request_metadata.timing.post_headers_body_ms =
+                Some(latency_ms.saturating_sub(headers_ms));
+        }
+        let response_body = active
+            .response_body
+            .and_then(|body| String::from_utf8(body).ok());
+        let final_event_type = active.final_event_type.or_else(|| {
+            response_body
+                .as_deref()
+                .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+                .and_then(|body| {
+                    body.get("type")
+                        .or_else(|| body.get("object"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
         });
+        let completed = CompletedRequest {
+            transport_attempts: active.transport_attempts,
+            request_id: active.request_id,
+            session_id: active.session_id,
+            provider: active.provider,
+            model: active.model,
+            mapped_model: active.mapped_model,
+            account_name: active.account_name,
+            key_id: active.key_id,
+            key_name: active.key_name,
+            account_group_id_at_event: active.account_group_id_at_event,
+            route_strategy_at_event: active.route_strategy_at_event,
+            request_metadata,
+            client_type: active.client_type,
+            effort: active.effort,
+            endpoint: active.endpoint,
+            finished_at: SystemTime::now(),
+            status,
+            http_status,
+            latency,
+            streamed_bytes: active.streamed_bytes,
+            stream_chunks: active.stream_chunks,
+            input_tokens: active.input_tokens,
+            usage_provenance: active.usage_provenance,
+            cache_read_tokens: active.cache_read_tokens,
+            cache_write_tokens: active.cache_write_tokens,
+            output_tokens: active.output_tokens,
+            quota_failover_count: active.quota_failover_count,
+            retry: active.retry,
+            error: error.or(active.error),
+            response_body,
+            response_body_truncated: active.response_body_truncated,
+            provider_usage_details: active.provider_usage_details,
+            responses_adaptation: active.responses_adaptation,
+            final_event_type,
+        };
+        self.completion_sink.completed(completed);
     }
 
     fn update(&self, action: impl FnOnce(&mut MonitorStore)) {
@@ -1427,14 +1391,7 @@ mod tests {
     #[test]
     fn terminal_request_is_emitted_once() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            Some("session".into()),
-            EndpointKind::Messages,
-        );
+        monitor.request_started("req", Some("session".into()), EndpointKind::Messages);
         monitor.request_completed("req", 200, Some(12), Some(4));
         monitor.request_completed("req", 200, Some(12), Some(4));
 
@@ -1507,14 +1464,7 @@ mod tests {
     #[test]
     fn completion_preserves_model_routing_retries_cache_and_timing() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            None,
-            EndpointKind::Messages,
-        );
+        monitor.request_started("req", None, EndpointKind::Messages);
         monitor.provider_selected("req", "cursor", "public-alias", None);
         monitor.model_resolved("req", "claude-fable-5-1");
         monitor.account_selected("req", "cursor-a");
@@ -1570,14 +1520,7 @@ mod tests {
     #[test]
     fn usage_provenance_provenance_is_cleared_on_grok_transport_failover() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            None,
-            EndpointKind::Responses,
-        );
+        monitor.request_started("req", None, EndpointKind::Responses);
         monitor.provider_selected("req", "cursor", "grok-4.6", None);
         monitor.usage_provenance_updated("req", crate::usage::UsageProvenance {
             estimated_input_tokens: 99_999,
@@ -1598,14 +1541,7 @@ mod tests {
     #[test]
     fn full_response_capture_preserves_terminal_wire_event() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            None,
-            EndpointKind::Responses,
-        );
+        monitor.request_started("req", None, EndpointKind::Responses);
         monitor.update_active("req", |request| {
             request.request_metadata.full_request_logging_enabled = true;
             request.response_body = Some(Vec::new());
@@ -1634,14 +1570,7 @@ mod tests {
     #[test]
     fn downstream_first_write_phase_survives_earlier_provider_progress() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            None,
-            EndpointKind::Responses,
-        );
+        monitor.request_started("req", None, EndpointKind::Responses);
         monitor.stream_progress("req", 10, 1, Some(2), Some(3));
         monitor.first_downstream_frame("req");
         monitor.request_completed("req", 200, Some(2), Some(3));
@@ -1658,14 +1587,7 @@ mod tests {
     #[test]
     fn one_shot_responses_object_is_retained_as_terminal_type() {
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        monitor.request_started(
-            monitor
-                .try_reserve_completion()
-                .expect("completion capacity"),
-            "req",
-            None,
-            EndpointKind::Responses,
-        );
+        monitor.request_started("req", None, EndpointKind::Responses);
         monitor.update_active("req", |request| {
             request.request_metadata.full_request_logging_enabled = true;
             request.response_body = Some(Vec::new());
@@ -1675,64 +1597,5 @@ mod tests {
 
         let completed = completions.try_recv().expect("terminal event");
         assert_eq!(completed.final_event_type.as_deref(), Some("response"));
-    }
-}
-
-#[cfg(test)]
-mod completion_backpressure_tests {
-    use llm_access_core::usage::UsageBody;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn stalled_consumer_bounds_payloads_and_resumes_without_losing_records() {
-        let (monitor, mut receiver) = MonitorHandle::with_completion_channel();
-        let mut admitted = 0;
-        for index in 0..128 {
-            let Ok(reservation) = monitor.try_reserve_completion() else {
-                break;
-            };
-            let id = index.to_string();
-            monitor.request_started(reservation, &id, None, EndpointKind::Messages);
-            monitor.update_active(&id, |active| {
-                let body = UsageBody::from_bytes(bytes::Bytes::from(vec![b'x'; 1024 * 1024]));
-                active.request_metadata.client_request_body_json = Some(body.clone());
-                active.request_metadata.full_request_json = Some(body);
-            });
-            monitor.request_completed(&id, 200, None, None);
-            admitted += 1;
-        }
-        assert_eq!(admitted, 32);
-        assert_eq!(receiver.len(), 32);
-        let next = monitor.reserve_completion();
-        tokio::pin!(next);
-        assert!(futures_util::poll!(&mut next).is_pending());
-        for index in 0..admitted {
-            let request = receiver.recv().await.unwrap();
-            assert_eq!(request.request_id, index.to_string());
-        }
-        let reservation = next.await.unwrap();
-        monitor.request_started(reservation, "resumed", None, EndpointKind::Messages);
-        monitor.request_abandoned("resumed", "client disconnected");
-        assert_eq!(receiver.recv().await.unwrap().request_id, "resumed");
-        assert!(receiver.try_recv().is_err());
-        eprintln!(
-            "Stalled completion consumer: 32 records, 32 MiB unique request payload (previously \
-             128 records, 128 MiB for the same 128 attempts)"
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelling_admission_returns_capacity_and_closed_consumer_fails() {
-        let (monitor, receiver) = MonitorHandle::with_completion_capacity(1);
-        let slot = monitor.reserve_completion().await.unwrap();
-        let waiting = monitor.reserve_completion();
-        tokio::pin!(waiting);
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        drop(slot);
-        drop(waiting.await.unwrap());
-        assert!(monitor.try_reserve_completion().is_ok());
-        drop(receiver);
-        assert!(monitor.reserve_completion().await.is_err());
     }
 }

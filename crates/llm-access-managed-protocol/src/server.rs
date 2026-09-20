@@ -92,7 +92,7 @@ use session::{
 pub use session::{responses_session_id_from_body, session_id_from_headers};
 use telemetry::{
     FailedResponseLogContext, RequestMonitorGuard, finish_failed_request, finish_provider_response,
-    provider_selected, reserve_request_completion, start_request_monitor,
+    provider_selected, start_request_monitor,
 };
 
 async fn handler_messages(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -105,7 +105,7 @@ async fn handler_count_tokens(State(state): State<Arc<AppState>>, req: Request<B
 
 async fn dispatch_request(
     state: Arc<AppState>,
-    mut req: Request<Body>,
+    req: Request<Body>,
     count_tokens: bool,
 ) -> Response {
     // Request lifecycle
@@ -118,11 +118,6 @@ async fn dispatch_request(
     let started_at = Instant::now();
     let log = create_logger("server");
     let req_id = Uuid::new_v4().to_string();
-    let completion =
-        match reserve_request_completion(state.monitor.as_ref(), &mut req, &req_id).await {
-            Ok(completion) => completion,
-            Err(response) => return *response,
-        };
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
@@ -171,7 +166,6 @@ async fn dispatch_request(
         Err(response) => {
             start_request_monitor(
                 state.monitor.as_ref(),
-                completion.clone(),
                 &req_id,
                 header_session_id.clone(),
                 endpoint,
@@ -205,7 +199,6 @@ async fn dispatch_request(
             ));
             start_request_monitor(
                 state.monitor.as_ref(),
-                completion.clone(),
                 &req_id,
                 header_session_id.clone(),
                 endpoint,
@@ -259,7 +252,6 @@ async fn dispatch_request(
     ));
     start_request_monitor(
         state.monitor.as_ref(),
-        completion.clone(),
         &req_id,
         session_id.clone(),
         endpoint,

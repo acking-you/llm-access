@@ -35,16 +35,20 @@ pub async fn serve(
     ));
     let admin = llm_access::cursor_admin_router(state.admin.clone())
         .merge(llm_access::oauth::router(repository, oauth_plane));
+    let usage = state.usage.clone();
     let router =
         llm_access::managed_data_plane::http::router(state, admin, Arc::new(Registry::new()));
     llm_access::allocator::collect_process_allocator();
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind Cursor gateway")?;
-    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serve Cursor gateway")
+    let result =
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(llm_access::shutdown_signal())
+            .await
+            .context("serve Cursor gateway");
+    usage.shutdown().await;
+    result
 }
 async fn run_grok_auto_reset_loop(
     accounts: Arc<dyn ManagedAccountStore>,
@@ -129,11 +133,5 @@ async fn run_account_snapshot_refresh_loop(
                 "account snapshots refreshed but Cursor dispatch rebuild failed; retaining last-good view"
             ),
         }
-    }
-}
-
-async fn shutdown_signal() {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        tracing::error!(%error, "failed to install Cursor shutdown signal");
     }
 }

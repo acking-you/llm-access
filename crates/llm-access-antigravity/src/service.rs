@@ -37,6 +37,7 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let admin = llm_access::antigravity_admin_router(state.admin.clone()).merge(
         llm_access::oauth::router(repository, llm_access::oauth::OAuthAdminPlane::Antigravity),
     );
+    let usage = state.usage.clone();
     let router = llm_access::managed_data_plane::http::router(
         state,
         admin,
@@ -46,10 +47,11 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .context("bind Antigravity gateway")?;
-    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("serve Antigravity gateway")
+    let result =
+        axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(llm_access::shutdown_signal())
+            .await
+            .context("serve Antigravity gateway");
+    usage.shutdown().await;
+    result
 }

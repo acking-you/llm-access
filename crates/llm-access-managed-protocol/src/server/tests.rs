@@ -25,9 +25,6 @@ async fn dropped_response_body_is_abandoned_not_failed() {
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let request_id = "client-cancelled";
     monitor.request_started(
-        monitor
-            .try_reserve_completion()
-            .expect("completion capacity"),
         request_id,
         Some("session-client-cancelled".to_string()),
         EndpointKind::Messages,
@@ -61,9 +58,6 @@ async fn response_body_read_error_remains_failed_after_wrapper_drop() {
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let request_id = "body-read-error";
     monitor.request_started(
-        monitor
-            .try_reserve_completion()
-            .expect("completion capacity"),
         request_id,
         Some("session-body-read-error".to_string()),
         EndpointKind::Messages,
@@ -618,37 +612,6 @@ mod request_memory_tests {
             };
             assert_eq!(result.status(), StatusCode::BAD_REQUEST);
             assert!(dropped.load(Ordering::SeqCst));
-        }
-    }
-    #[tokio::test]
-    async fn completion_backpressure_precedes_body_polling_and_reuses_outer_reservation() {
-        use super::super::telemetry::reserve_request_completion;
-        for path in ["/v1/messages", "/v1/responses"] {
-            let (monitor, _receiver) = MonitorHandle::with_completion_capacity(1);
-            let slot = monitor.reserve_completion().await.unwrap();
-            let polled = Arc::new(AtomicBool::new(false));
-            let observed = polled.clone();
-            let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
-                observed.store(true, Ordering::SeqCst);
-                std::task::Poll::Ready(Some(Ok::<_, Infallible>(Bytes::from_static(b"{}"))))
-            }));
-            let mut request = axum::http::Request::builder().uri(path).body(body).unwrap();
-            {
-                let admission = reserve_request_completion(Some(&monitor), &mut request, "test");
-                tokio::pin!(admission);
-                assert!(futures_util::poll!(&mut admission).is_pending());
-                assert!(!polled.load(Ordering::SeqCst));
-            }
-            // The outer policy gate has already reserved this sole slot.
-            // Reserving twice here would deadlock every request at capacity.
-            request.extensions_mut().insert(slot);
-            let admission = reserve_request_completion(Some(&monitor), &mut request, "test");
-            tokio::pin!(admission);
-            let std::task::Poll::Ready(Ok(Some(slot))) = futures_util::poll!(&mut admission) else {
-                panic!("prepared requests must reuse their existing reservation");
-            };
-            drop(slot);
-            assert!(monitor.try_reserve_completion().is_ok());
         }
     }
 }

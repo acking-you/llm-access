@@ -48,6 +48,7 @@ mod submission;
 mod support;
 /// Usage-event helpers.
 pub mod usage;
+mod usage_budget;
 /// Shared producer-side usage journal used by every llm-access data plane.
 pub mod usage_journal;
 pub mod usage_query;
@@ -1133,10 +1134,26 @@ fn spawn_allocator_collector() {
     });
 }
 
-async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::warn!("failed to listen for shutdown signal: {err}");
-    }
+/// Shared shutdown trigger for the API and standalone data-plane binaries.
+/// systemd sends SIGTERM; Ctrl-C sends SIGINT. Both must drain usage batches.
+pub async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%error, "failed to listen for shutdown signal");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            },
+            Err(error) => tracing::warn!(%error, "failed to listen for SIGTERM"),
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = interrupt => {}, _ = terminate => {} }
 }
 
 #[derive(Serialize)]

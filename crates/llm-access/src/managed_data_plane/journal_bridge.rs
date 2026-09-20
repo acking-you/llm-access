@@ -1,161 +1,68 @@
 //! Convert terminal Cursor/Grok protocol events into shared usage records.
 
-use std::{
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::UNIX_EPOCH};
 
-use anyhow::Context;
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
-    store::{UsageRollupBatch, UsageRollupBatchSink},
     usage::{UsageEvent, UsageStreamDetails},
 };
-use llm_access_managed_protocol::monitor::{CompletedRequest, EndpointKind, RequestStatus};
-use tokio::sync::mpsc;
+use llm_access_managed_protocol::monitor::{
+    CompletedRequest, CompletionSink, EndpointKind, RequestStatus,
+};
 
 use crate::{
     managed_data_plane::dispatch_snapshot::ManagedDispatchCache,
-    rollup_backlog::UsageRollupBacklog, usage_journal::JournalUsageEventSink,
+    runtime::{UsageAccounting, UsageEventFlusherHandle},
 };
 
-const PERSIST_RETRY_DELAY: Duration = Duration::from_secs(1);
-const ROLLUP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+/// Terminal records enter the same byte-bounded batch writer as the main API.
+/// There is no second payload queue or per-record remote-store task.
+pub struct ManagedUsageRecorder {
+    pub(crate) accounting: Arc<UsageAccounting>,
+    pub(crate) flusher: Arc<UsageEventFlusherHandle>,
+    pub(crate) dispatch: Arc<ManagedDispatchCache>,
+}
 
-/// Drain the monitor's completion channel into the same durable journal used
-/// by the main `llm-access` API process.
-///
-/// The channel is used instead of polling the recent-request ring so a busy
-/// process cannot silently lose records between snapshots.
-pub async fn pump_completed_requests(
-    mut completions: mpsc::Receiver<CompletedRequest>,
-    journal: Arc<JournalUsageEventSink>,
-    rollup_sink: Arc<dyn UsageRollupBatchSink>,
-    dispatch: Arc<ManagedDispatchCache>,
-    mut rollup_backlog: UsageRollupBacklog,
-) {
-    let mut retry_tick = tokio::time::interval(ROLLUP_RETRY_INTERVAL);
-    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            request = completions.recv() => {
-                let Some(request) = request else {
-                    break;
-                };
-                let Some(event) = event_from_completed(&request) else {
-                    tracing::error!(
-                        request_id = %request.request_id,
-                        "dropping Cursor usage event without shared key metadata"
-                    );
-                    continue;
-                };
-                drop(request);
-                append_journal_until_durable(journal.as_ref(), &event).await;
-                dispatch.apply_key_billable_usage(&event.key_id, event.billable_tokens);
-                let batch = match rollup_batch_for_event(&event) {
-                    Ok(batch) => batch,
-                    Err(error) => {
-                        tracing::error!(
-                            event_id = %event.event_id,
-                            "failed to aggregate Cursor usage rollup: {error:#}"
-                        );
-                        continue;
-                    },
-                };
-                // Rollups contain only counters. Release full payloads before
-                // awaiting the remote store or its retry backlog.
-                let event_id = event.event_id.clone();
-                drop(event);
-                if let Err(error) = rollup_sink
-                    .apply_usage_rollup_batches(std::slice::from_ref(&batch))
-                    .await
-                {
-                    tracing::error!(
-                        event_id = %event_id,
-                        batch_id = %batch.batch_id,
-                        "failed to apply Cursor usage rollup; parking durable retry: {error:#}"
-                    );
-                    append_rollup_until_durable(&mut rollup_backlog, &batch).await;
-                }
-            },
-            _ = retry_tick.tick() => {
-                if let Err(error) = drain_rollup_backlog(rollup_sink.as_ref(), &rollup_backlog).await {
-                    tracing::warn!("Cursor usage rollup backlog retry remains pending: {error:#}");
-                }
-            },
-        }
+impl std::fmt::Debug for ManagedUsageRecorder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedUsageRecorder")
+            .finish_non_exhaustive()
     }
 }
 
-fn rollup_batch_for_event(event: &UsageEvent) -> anyhow::Result<UsageRollupBatch> {
-    UsageRollupBatch::from_usage_events(
-        format!("llm-access-cursor:event:{}", event.event_id),
-        Some("llm-access-cursor".to_string()),
-        event.created_at_ms,
-        std::slice::from_ref(event),
-    )
-}
+impl ManagedUsageRecorder {
+    pub(crate) async fn refresh_config(
+        &self,
+        store: &dyn llm_access_core::store::AdminConfigStore,
+    ) -> anyhow::Result<()> {
+        self.accounting
+            .update_config(store.get_admin_runtime_config().await?);
+        Ok(())
+    }
 
-async fn append_journal_until_durable(journal: &JournalUsageEventSink, event: &UsageEvent) {
-    loop {
-        match journal.append_usage_events_strict(std::slice::from_ref(event)) {
-            Ok(()) => return,
-            Err(error) => {
-                tracing::error!(
-                    event_id = %event.event_id,
-                    "failed to append Cursor usage event; retrying: {error:#}"
-                );
-                tokio::time::sleep(PERSIST_RETRY_DELAY).await;
-            },
-        }
+    /// Drain accepted records after all HTTP streams have finished.
+    pub async fn shutdown(&self) {
+        self.flusher.shutdown().await;
     }
 }
 
-async fn append_rollup_until_durable(backlog: &mut UsageRollupBacklog, batch: &UsageRollupBatch) {
-    loop {
-        match backlog.append_batches(std::slice::from_ref(batch)) {
-            Ok(()) => return,
-            Err(error) => {
-                tracing::error!(
-                    batch_id = %batch.batch_id,
-                    "failed to persist Cursor usage rollup backlog; retrying: {error:#}"
-                );
-                tokio::time::sleep(PERSIST_RETRY_DELAY).await;
-            },
-        }
-    }
-}
-
-async fn drain_rollup_backlog(
-    rollup_sink: &dyn UsageRollupBatchSink,
-    backlog: &UsageRollupBacklog,
-) -> anyhow::Result<()> {
-    while let Some(claim) = backlog.claim_next()? {
-        let claim_path = claim.path().display().to_string();
-        let batches = match backlog.read_claim(&claim) {
-            Ok(batches) => batches,
-            Err(error) => {
-                let bad_path = backlog.quarantine_claim(claim)?;
-                tracing::error!(
-                    path = %claim_path,
-                    bad_path = %bad_path.display(),
-                    "quarantined unreadable Cursor usage rollup backlog: {error:#}"
-                );
-                continue;
-            },
+impl CompletionSink for ManagedUsageRecorder {
+    fn completed(&self, request: CompletedRequest) {
+        let Some(event) = event_from_completed(&request) else {
+            tracing::error!(request_id = %request.request_id, "managed usage missing key metadata");
+            return;
         };
-        if let Err(error) = rollup_sink.apply_usage_rollup_batches(&batches).await {
-            backlog.restore_claim(claim)?;
-            return Err(error).context("apply Cursor usage rollup backlog");
+        drop(request);
+        let event_id = event.event_id.clone();
+        let key_id = event.key_id.clone();
+        let billable_tokens = event.billable_tokens;
+        match self.accounting.enqueue_events_blocking(vec![event]) {
+            Ok(()) => self
+                .dispatch
+                .apply_key_billable_usage(&key_id, billable_tokens),
+            Err(error) => tracing::error!(%event_id, %error, "managed usage writer stopped"),
         }
-        backlog.complete_claim(claim)?;
-        tracing::info!(
-            path = %claim_path,
-            batch_count = batches.len(),
-            "applied Cursor usage rollup backlog"
-        );
     }
-    Ok(())
 }
 
 fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
@@ -378,7 +285,7 @@ mod tests {
         provider::ManagedRequestMetadata,
     };
 
-    use super::{event_from_completed, rollup_batch_for_event};
+    use super::event_from_completed;
 
     #[test]
     fn antigravity_usage_and_account_rollups_keep_their_own_provider() {
@@ -653,8 +560,13 @@ mod tests {
         assert_eq!(event.response_body.as_deref(), Some(r#"{"type":"message"}"#));
         assert_eq!(event.stream.final_event_type.as_deref(), Some("message_stop"));
 
-        let batch = rollup_batch_for_event(&event).expect("rollup batch");
-        assert_eq!(batch.batch_id, "llm-access-cursor:event:request-1");
+        let batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
+            "test-rollup".into(),
+            None,
+            event.created_at_ms,
+            &[event],
+        )
+        .expect("rollup batch");
         assert_eq!(batch.source_event_count, 1);
         assert_eq!(batch.deltas.len(), 1);
         assert_eq!(batch.deltas[0].key_id, "key-a");

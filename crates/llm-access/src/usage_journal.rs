@@ -20,7 +20,8 @@ use llm_usage_journal::{
     recover_orphan_active_files, retention, JournalConfig, JournalStatusSnapshot, JournalWriter,
 };
 
-/// Writer abstraction used to keep diagnostic write failures non-fatal.
+/// Writer abstraction used to propagate failures to the bounded retrying
+/// writer.
 pub(crate) trait JournalUsageWriter: Send {
     /// Append a batch of usage events.
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()>;
@@ -28,11 +29,6 @@ pub(crate) trait JournalUsageWriter: Send {
     /// A failed strict append must allow retrying the same events safely.
     fn append_usage_events_strict(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
         self.append_usage_events(events)
-    }
-
-    /// Consume a batch when the caller already owns its diagnostic payloads.
-    fn append_usage_events_owned(&mut self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
-        self.append_usage_events(&events)
     }
 
     /// Run timer-driven maintenance such as idle rollover.
@@ -114,39 +110,7 @@ impl UsageEventSink for JournalUsageEventSink {
     }
 
     async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let result = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))
-            .and_then(|mut writer| writer.append_usage_events(events));
-        if let Err(err) = result {
-            self.write_failures_total.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(
-                count = events.len(),
-                "dropped llm access usage journal events: {err:#}"
-            );
-        }
-        Ok(())
-    }
-
-    async fn append_usage_events_owned(&self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let count = events.len();
-        let result = self
-            .writer
-            .lock()
-            .map_err(|_| anyhow!("usage journal writer mutex poisoned"))
-            .and_then(|mut writer| writer.append_usage_events_owned(events));
-        if let Err(err) = result {
-            self.write_failures_total.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(count, "dropped llm access usage journal events: {err:#}");
-        }
-        Ok(())
+        self.append_usage_events_strict(events)
     }
 }
 
@@ -253,27 +217,7 @@ impl JournalUsageWriter for DiskJournalUsageWriter {
     }
 
     fn append_usage_events(&mut self, events: &[UsageEvent]) -> anyhow::Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-        self.writer.append_events(events)?;
-        self.writer.flush()?;
-        if self.should_seal()? {
-            self.seal_current_writer()?;
-        }
-        Ok(())
-    }
-
-    fn append_usage_events_owned(&mut self, events: Vec<UsageEvent>) -> anyhow::Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
-        self.writer.append_events_owned(events)?;
-        self.writer.flush()?;
-        if self.should_seal()? {
-            self.seal_current_writer()?;
-        }
-        Ok(())
+        self.append_usage_events_strict(events)
     }
 
     fn maintain(&mut self) -> anyhow::Result<()> {
@@ -382,7 +326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn journal_sink_drops_diagnostic_event_on_write_failure() {
+    async fn journal_sink_reports_failure_for_batch_retry() {
         let root = tempfile::tempdir().expect("status root");
         let status = std::sync::Arc::new(super::JournalStatusReadState {
             root_dir: root.path().to_path_buf(),
@@ -393,7 +337,7 @@ mod tests {
 
         sink.append_usage_event(&test_usage_event("evt-drop"))
             .await
-            .expect("diagnostic drop is non-fatal");
+            .expect_err("batch must be retained for retry");
 
         let status = sink.status_snapshot().expect("status");
         assert_eq!(status.write_failures_total, 1);

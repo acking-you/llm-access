@@ -20,7 +20,7 @@ const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// The nested inference has no durable event of its own.
 struct RecoveryAttempt {
     monitor: MonitorHandle,
-    completions: tokio::sync::mpsc::Receiver<CompletedRequest>,
+    completions: tokio::sync::mpsc::UnboundedReceiver<CompletedRequest>,
     id: String,
     parent: Option<MonitorHandle>,
     parent_id: String,
@@ -124,10 +124,6 @@ impl CustomToolRecovery for ToolRecovery {
         let parent_id = context.req_id.clone();
         let (monitor, completions) = MonitorHandle::with_completion_channel();
         monitor.request_started(
-            monitor
-                .reserve_completion()
-                .await
-                .context("reserve correction usage")?,
             &correction_id,
             Some(correction_id.clone()),
             EndpointKind::Responses,
