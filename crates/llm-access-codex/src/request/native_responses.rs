@@ -980,7 +980,8 @@ fn validate_native_responses_input_roles(input: Option<&Value>) -> CodexGatewayR
 ///
 /// Codex's `ResponseItem::id_prefix` defines typed IDs (`rs`, `fc`, etc.).
 /// A generic `item_*` ID is prefixed but still rejected for those variants.
-/// Preserve plaintext by omitting invalid optional IDs. Malformed encrypted
+/// Preserve plaintext by omitting invalid optional IDs (including IDs longer
+/// than the upstream's 64-character limit). Malformed encrypted
 /// reasoning/compaction items are discarded: opaque provider state cannot be
 /// reconstructed here. Valid IDs and unknown future types remain untouched,
 /// as do valid tool `call_id`s. Overlong call IDs use a deterministic digest
@@ -1021,11 +1022,43 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
             }
         }
         if item_obj.get("type").and_then(Value::as_str) == Some("reasoning") {
-            // Cursor's unsigned-thinking sentinel is not Codex encrypted
-            // state. A fallback round trip must not replay it as such.
-            if item_obj.get("encrypted_content").and_then(Value::as_str) == Some("cursor-proxy") {
+            // Our managed Responses adapter names its reasoning items
+            // rs_resp_<UUID-simple>_<output-index>. Their signatures belong
+            // to that provider, never to Codex, even when the rs_ prefix is
+            // schema-valid. Preserve readable history as an assistant message.
+            let managed_item = item_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| id.strip_prefix("rs_resp_"))
+                .and_then(|id| id.split_once('_'))
+                .is_some_and(|(id, index)| {
+                    id.len() == 32
+                        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        && !index.is_empty()
+                        && index.bytes().all(|byte| byte.is_ascii_digit())
+                });
+            if managed_item
+                || item_obj.get("encrypted_content").and_then(Value::as_str) == Some("cursor-proxy")
+            {
+                let content: Vec<_> = ["summary", "content"]
+                    .into_iter()
+                    .flat_map(|field| {
+                        item_obj
+                            .get(field)
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                    })
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .filter(|text| !text.is_empty())
+                    .map(|text| json!({"type":"output_text", "text":text}))
+                    .collect();
                 changed = true;
-                return false;
+                if content.is_empty() {
+                    return false;
+                }
+                *item = json!({"type":"message", "role":"assistant", "content":content});
+                return true;
             }
             // Codex accepts encrypted reasoning and summaries, but its input
             // schema limits reasoning.content to an empty array. Plaintext
@@ -1062,14 +1095,20 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|id| {
-                !id.split_once('_').is_some_and(|(prefix, suffix)| {
-                    !prefix.is_empty()
-                        && !suffix.is_empty()
-                        && expected_prefix.is_none_or(|expected| prefix == expected)
-                })
+                id.chars().nth(64).is_some()
+                    || !id.split_once('_').is_some_and(|(prefix, suffix)| {
+                        !prefix.is_empty()
+                            && !suffix.is_empty()
+                            && expected_prefix.is_none_or(|expected| prefix == expected)
+                    })
             })
         {
             changed = true;
+            // References require a real upstream-owned ID. An invalid one
+            // cannot be repaired by inventing a different server-side ID.
+            if item_type == Some("item_reference") {
+                return false;
+            }
             if matches!(item_type, Some("reasoning" | "compaction" | "context_compaction"))
                 && item_obj
                     .get("encrypted_content")

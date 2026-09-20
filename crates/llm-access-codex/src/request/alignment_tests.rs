@@ -345,11 +345,16 @@ fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
         .collect();
     input.extend([
         json!({"id":"rs_resp_fallback_0","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"fallback reasoning"}],"encrypted_content":"cursor-proxy"}),
+        json!({"id":"rs_resp_979cf205468843c2842c81e8e986586a_1","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"foreign reasoning"}],"encrypted_content":"provider-native-signature"}),
+        json!({"id":"rs_resp_979cf205468843c2842c81e8e986586a_2","type":"reasoning","summary":[],"encrypted_content":"opaque-only-foreign-signature"}),
         native_with_output, call.clone(), output.clone(), message.clone(),
         json!({"role":"user","content":"continue"}),
     ]);
     let mut expected: Vec<_> = input[..257].to_vec();
-    expected.extend([native, call, output, message, input.last().expect("last").clone()]);
+    expected.extend([
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"fallback reasoning"}]}),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"foreign reasoning"}]}),
+        native, call, output, message, input.last().expect("last").clone()]);
     for model in ["gpt-5.5", "gpt-6-astra"] {
         let body = json!({"model":model,"input":input});
         let mut variants = Vec::new();
@@ -571,4 +576,78 @@ fn chat_and_messages_tool_history_normalizes_ids_after_adapter_repairs() {
                 .all(|item| item["call_id"].as_str().expect("ID").len() <= 64));
         }
     }
+}
+
+#[test]
+fn overlong_replay_item_ids_preserve_plaintext_and_call_pairing_on_every_surface() {
+    let long_id = format!("fc_{}", "x".repeat(134));
+    assert_eq!(long_id.len(), 137);
+    let valid_id = format!("msg_{}", "v".repeat(60));
+    let mut input: Vec<_> = (0..41)
+        .map(|_| json!({"role":"user","content":"history"}))
+        .collect();
+    input.extend([
+        json!({"type":"function_call","id":long_id,"call_id":"call_valid","name":"lookup","arguments":"{}"}),
+        json!({"type":"function_call_output","id":format!("fco_{}", "y".repeat(61)),"call_id":"call_valid","output":"result"}),
+        json!({"type":"message","role":"user","id":valid_id,"content":"continue"}),
+    ]);
+    for model in ["gpt-5.5", "gpt-5.6-sol", "gpt-6-astra"] {
+        let body = json!({"model":model,"input":input});
+        let mut variants = Vec::new();
+        for path in ["/v1/responses", "/v1/responses/compact", "/v1/guardian-classifier"] {
+            let prepared = prepare_gateway_request_from_bytes(
+                path,
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("prepare");
+            let original = prepared.request_body.clone();
+            let aligned = align_responses_store_with_upstream(
+                &prepared,
+                "https://chatgpt.com/backend-api/codex",
+            )
+            .expect("align");
+            assert_eq!(prepared.request_body, original);
+            variants.push(serde_json::from_slice::<Value>(&aligned.request_body).expect("JSON"));
+        }
+        let mut ws = body.clone();
+        ws["type"] = json!("response.create");
+        prepare_responses_websocket_request(&mut ws, CodexRequestPolicy::new("0.153.4"))
+            .expect("WS");
+        variants.push(ws);
+        for mut wire in variants {
+            let items = wire["input"].as_array().expect("input");
+            let calls: Vec<_> = items
+                .iter()
+                .filter(|i| i.get("call_id").is_some())
+                .collect();
+            assert_eq!(calls.len(), 2);
+            assert!(calls.iter().all(|i| i.get("id").is_none()));
+            assert_eq!(calls[0]["call_id"], calls[1]["call_id"]);
+            assert_eq!(calls[1]["output"], "result");
+            assert_eq!(items.last().expect("user")["id"], valid_id);
+            assert!(!super::native_responses::normalize_input_replay_items(
+                wire.as_object_mut().expect("root")
+            ));
+        }
+    }
+}
+
+#[test]
+fn invalid_encrypted_and_reference_ids_cannot_be_repaired_as_server_state() {
+    let mut root = json!({"input":[
+        {"type":"reasoning","id":format!("rs_{}", "r".repeat(62)),"encrypted_content":"opaque"},
+        {"type":"compaction","id":format!("cmp_{}", "c".repeat(61)),"encrypted_content":"opaque"},
+        {"type":"item_reference","id":format!("msg_{}", "m".repeat(61))},
+        {"type":"message","id":format!("msg_{}", "界".repeat(60)),"role":"user","content":"keep"}
+    ]});
+    assert!(super::native_responses::normalize_input_replay_items(
+        root.as_object_mut().expect("root")
+    ));
+    assert_eq!(root["input"].as_array().expect("input").len(), 1);
+    assert_eq!(root["input"][0]["content"], "keep");
+    assert_eq!(root["input"][0]["id"].as_str().expect("ID").chars().count(), 64);
 }
