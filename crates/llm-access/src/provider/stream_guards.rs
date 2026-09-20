@@ -287,44 +287,23 @@ impl CodexStreamRecordGuard {
         }
     }
 
-    pub(super) async fn finish_success(mut self) {
-        self.usage_meta.mark_post_headers_body();
-        self.usage_meta.mark_stream_completed_cleanly();
-        let usage = self
-            .usage_collector
-            .usage
-            .clone()
-            .unwrap_or_else(missing_codex_usage);
-        if let Err(err) = record_codex_usage(
-            self.control_store.as_ref(),
-            &self.key,
-            &self.prepared,
-            self.status,
-            &self.route,
-            usage,
-            &self.usage_meta,
-        )
-        .await
-        {
-            tracing::warn!(
-                key_id = %self.key.key_id,
-                account = %self.route.account_name,
-                error = %err,
-                "failed to record codex stream usage"
-            );
+    pub(super) fn mark_completed(&mut self) {
+        if self.state == StreamRecordState::Pending {
+            self.state = StreamRecordState::Completed;
+            self.usage_meta.mark_post_headers_body();
+            self.usage_meta.mark_stream_completed_cleanly();
         }
-        self.record_committed = true;
     }
-}
-impl Drop for CodexStreamRecordGuard {
-    fn drop(&mut self) {
-        if self.record_committed {
-            return;
-        }
-        match self.state {
-            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
-            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
-        }
+
+    pub(super) async fn finish_success(mut self) {
+        self.mark_completed();
+        let _ = self.commit_record().await;
+    }
+
+    // Transfer recording ownership before awaiting it. Dropping the response
+    // while storage is pending must neither cancel the write nor start it twice.
+    fn commit_record(&mut self) -> tokio::task::JoinHandle<()> {
+        self.record_committed = true;
         let control_store = self.control_store.clone();
         let key = self.key.clone();
         let prepared = self.prepared.clone();
@@ -352,17 +331,33 @@ impl Drop for CodexStreamRecordGuard {
                     key_id = %key.key_id,
                     account = %route.account_name,
                     error = %err,
-                    "failed to record incomplete codex stream usage"
+                    "failed to record codex stream usage"
                 );
             }
-        });
-        self.record_committed = true;
+        })
     }
 }
+impl Drop for CodexStreamRecordGuard {
+    fn drop(&mut self) {
+        if self.record_committed {
+            return;
+        }
+        match self.state {
+            StreamRecordState::Completed => {},
+            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
+            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
+        }
+        self.commit_record();
+    }
+}
+
 impl KiroStreamRecordGuard {
     pub(super) fn observe_chunk(&mut self, bytes: &Bytes, event_type: Option<&str>) {
         self.usage_meta
             .observe_stream_write(bytes.len(), event_type);
+        if event_type == Some("error") {
+            self.mark_internal_failure();
+        }
     }
 
     pub(super) fn observe_keepalive(&mut self, bytes: &Bytes) {
@@ -371,6 +366,7 @@ impl KiroStreamRecordGuard {
 
     pub(super) fn mark_internal_failure(&mut self) {
         self.state = StreamRecordState::InternalFailure;
+        self.usage_meta.mark_stream_internal_incomplete();
     }
 
     fn current_usage_summary(&self) -> KiroUsageSummary {
@@ -392,65 +388,25 @@ impl KiroStreamRecordGuard {
         )
     }
 
-    pub(super) async fn finish_success(mut self, usage: KiroUsageSummary) {
-        self.usage_meta.mark_stream_completed_cleanly();
-        if let Err(err) = record_kiro_usage(KiroUsageRecord {
-            control_store: self.control_store.as_ref(),
-            key: &self.key,
-            route: &self.route,
-            endpoint: &self.endpoint,
-            model: &self.model,
-            status: self.status,
-            usage,
-            cache_ctx: &self.cache_ctx,
-            meta: &self.usage_meta,
-        })
-        .await
-        {
-            tracing::warn!(
-                key_id = %self.key.key_id,
-                account = %self.route.account_name,
-                error = %err,
-                "failed to record kiro stream usage"
-            );
+    fn mark_completed(&mut self) {
+        if self.state == StreamRecordState::Pending {
+            self.state = StreamRecordState::Completed;
+            self.usage_meta.mark_stream_completed_cleanly();
         }
-        self.record_committed = true;
+    }
+
+    pub(super) async fn finish_success(mut self, usage: KiroUsageSummary) {
+        self.mark_completed();
+        let _ = self.commit_record(usage).await;
     }
 
     pub(super) async fn finish_failure(mut self, usage: KiroUsageSummary) {
         self.usage_meta.mark_stream_finish();
-        if let Err(err) = record_kiro_usage(KiroUsageRecord {
-            control_store: self.control_store.as_ref(),
-            key: &self.key,
-            route: &self.route,
-            endpoint: &self.endpoint,
-            model: &self.model,
-            status: self.status,
-            usage,
-            cache_ctx: &self.cache_ctx,
-            meta: &self.usage_meta,
-        })
-        .await
-        {
-            tracing::warn!(
-                key_id = %self.key.key_id,
-                account = %self.route.account_name,
-                error = %err,
-                "failed to record Kiro stream failure usage"
-            );
-        }
-        self.record_committed = true;
+        let _ = self.commit_record(usage).await;
     }
-}
-impl Drop for KiroStreamRecordGuard {
-    fn drop(&mut self) {
-        if self.record_committed {
-            return;
-        }
-        match self.state {
-            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
-            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
-        }
+
+    fn commit_record(&mut self, usage: KiroUsageSummary) -> tokio::task::JoinHandle<()> {
+        self.record_committed = true;
         let control_store = self.control_store.clone();
         let key = self.key.clone();
         let route = self.route.clone();
@@ -458,7 +414,6 @@ impl Drop for KiroStreamRecordGuard {
         let model = self.model.clone();
         let status = self.status;
         let cache_ctx = self.cache_ctx.clone();
-        let usage = self.current_usage_summary();
         let meta = self.usage_meta.clone();
         tokio::spawn(async move {
             if let Err(err) = record_kiro_usage(KiroUsageRecord {
@@ -478,13 +433,26 @@ impl Drop for KiroStreamRecordGuard {
                     key_id = %key.key_id,
                     account = %route.account_name,
                     error = %err,
-                    "failed to record incomplete kiro stream usage"
+                    "failed to record kiro stream usage"
                 );
             }
-        });
-        self.record_committed = true;
+        })
     }
 }
+impl Drop for KiroStreamRecordGuard {
+    fn drop(&mut self) {
+        if self.record_committed {
+            return;
+        }
+        match self.state {
+            StreamRecordState::Completed => {},
+            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
+            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
+        }
+        self.commit_record(self.current_usage_summary());
+    }
+}
+
 enum KiroInitialStreamOutcome {
     Refusal(RefusalDetails),
     Failure(String),
@@ -1606,23 +1574,10 @@ pub async fn stream_kiro_upstream_response(
             }
         }
         guard.usage_meta.mark_post_headers_body();
-        let (_resolved_input_tokens, output_tokens) = guard.stream_ctx.final_usage();
-        let (credit_usage, credit_usage_missing) = guard.stream_ctx.final_credit_usage();
-        let usage = build_kiro_usage_summary(
-            &guard.model,
-            KiroUsageInputs {
-                request_input_tokens,
-                context_input_tokens: guard.stream_ctx.context_input_tokens(),
-                context_usage_min_request_tokens: guard.route.context_usage_min_request_tokens,
-                output_tokens,
-                credit_usage,
-                credit_usage_missing,
-                cache_estimation_enabled: guard.route.cache_estimation_enabled,
-                upstream_token_usage: guard.stream_ctx.upstream_token_usage(),
-            },
-            &guard.cache_ctx,
-        );
+        // Finalization can flush buffered thinking/structured output and update
+        // token counts. Both normal recording and Drop use this same final state.
         let mut final_events = guard.stream_ctx.generate_final_events();
+        let usage = guard.current_usage_summary();
         let anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
         for event in &mut final_events {
             if event.event == "message_delta" {
@@ -1659,6 +1614,9 @@ pub async fn stream_kiro_upstream_response(
         for event in final_events {
             let bytes = Bytes::from(event.to_sse_string());
             guard.observe_chunk(&bytes, Some(event.event.as_str()));
+            if event.event == "message_stop" {
+                guard.mark_completed();
+            }
             yield Ok::<Bytes, std::io::Error>(bytes);
         }
         guard.finish_success(usage).await;

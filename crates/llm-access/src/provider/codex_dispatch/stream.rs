@@ -359,8 +359,15 @@ pub(super) async fn stream_codex_upstream_response(
                 );
                 affinity_recorded = true;
             }
-            for bytes in preflight.chunks {
+            let chunk_count = preflight.chunks.len();
+            for (index, bytes) in preflight.chunks.into_iter().enumerate() {
                 guard.observe_chunk(&bytes, Some(preflight.event.event.as_str()));
+                if index + 1 == chunk_count
+                    && response_adapter != GatewayResponseAdapter::ChatCompletions
+                    && guard.usage_collector.completed_cleanly()
+                {
+                    guard.mark_completed();
+                }
                 yield Ok::<Bytes, std::io::Error>(bytes);
             }
         }
@@ -456,8 +463,17 @@ pub(super) async fn stream_codex_upstream_response(
                         &mut anthropic_metadata,
                         pre_subtraction_tokens,
                     );
-                    for bytes in chunks {
+                    let chunk_count = chunks.len();
+                    for (index, bytes) in chunks.into_iter().enumerate() {
                         guard.observe_chunk(&bytes, Some(event.event.as_str()));
+                        // A terminal upstream event may adapt into several chunks.
+                        // Mark completion only as its last downstream chunk is yielded.
+                        if index + 1 == chunk_count
+                            && response_adapter != GatewayResponseAdapter::ChatCompletions
+                            && guard.usage_collector.completed_cleanly()
+                        {
+                            guard.mark_completed();
+                        }
                         yield Ok::<Bytes, std::io::Error>(bytes);
                     }
                 },
@@ -525,6 +541,7 @@ pub(super) async fn stream_codex_upstream_response(
         if response_adapter == GatewayResponseAdapter::ChatCompletions {
             let bytes = Bytes::from_static(b"data: [DONE]\n\n");
             guard.observe_chunk(&bytes, Some("done"));
+            guard.mark_completed();
             yield Ok::<Bytes, std::io::Error>(bytes);
         }
         guard.finish_success().await;

@@ -692,6 +692,7 @@ struct KiroCacheContext {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamRecordState {
     Pending,
+    Completed,
     InternalFailure,
 }
 

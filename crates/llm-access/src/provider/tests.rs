@@ -54,6 +54,7 @@ mod codex_alignment;
 mod codex_turn_state;
 mod key_fallback;
 mod review_rate_limit;
+mod stream_completion;
 
 const SAMPLE_PNG_BYTES: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
@@ -1172,6 +1173,9 @@ struct CapturedAnthropicUpstream {
 
 #[derive(Default)]
 pub(super) struct RecordingControlStore {
+    // Exercise cancellation after the store has accepted a usage write.
+    usage_write_started: Option<Arc<Notify>>,
+    usage_write_gate: Option<Arc<tokio::sync::Semaphore>>,
     codex_turn_state_enabled: AtomicBool,
     session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
     fail_session_restore: AtomicBool,
@@ -1248,6 +1252,12 @@ impl ControlStore for RecordingControlStore {
             .lock()
             .expect("usage events")
             .push(event.clone());
+        if let Some(started) = &self.usage_write_started {
+            started.notify_one();
+        }
+        if let Some(gate) = &self.usage_write_gate {
+            gate.acquire().await.expect("usage write gate").forget();
+        }
         Ok(())
     }
 
