@@ -82,10 +82,10 @@ export function TurnStatePage() {
       {persistence.last_error ? <ErrorNotice error={text(persistence.last_error)} /> : null}
       <p className="small mono">{text(persistence.directory)}</p>
       <p className="small">最近保存：{formatTime(persistence.last_saved_at_ms)} · {text(persistence.saved_accounts, "0")} 个账号 / {text(persistence.saved_tickets, "0")} 张健康票据。本次启动恢复 {text(persistence.restored_accounts, "0")} 个账号 / {text(persistence.restored_tickets, "0")} 张票据，跳过 {text(persistence.discarded_accounts, "0")} 个失效账号 / {text(persistence.discarded_tickets, "0")} 张不可用票据。</p>
-      <p className="muted small">变更合并后异步保存，正常关闭时再次写盘。重启按原始有效期和闲置期限恢复，不延长票据寿命。无效回票仅记录事件，不删除未过期的健康票据；池满时只有新健康票据才能替换最早到期的一张。</p>
+      <p className="muted small">变更合并后异步保存，正常关闭时再次写盘。重启按原始有效期和闲置期限恢复，不延长票据寿命。无效回票不会删除未过期的票据；312 会将本次使用的票据标记为可能已失效，并立即请求补票。只有新健康票据入池才会替换旧票据，优先替换被标记的票据，同类按最早到期顺序替换。</p>
     </Panel>
     <Panel title="账号票据池" meta={`本机磁盘与内存 · 调度器最近扫描：${snapshot.scheduler_last_scan_at_ms ? formatTime(snapshot.scheduler_last_scan_at_ms) : "尚未扫描"}`}>
-      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池；每次业务请求延长闲置保留期，当前为 {numberValue(config.idle_lifetime_seconds, 3600)} 秒（默认 1 小时，不能短于票据有效期）。后台采集和页面刷新不会续期；关闭采集后仍会按期回收。缩短保留期不会提前撤销旧的到期安排。每账号最多五张票据，优先替换最早到期的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池；每次业务请求延长闲置保留期，当前为 {numberValue(config.idle_lifetime_seconds, 3600)} 秒（默认 1 小时，不能短于票据有效期）。后台采集和页面刷新不会续期；关闭采集后仍会按期回收。缩短保留期不会提前撤销旧的到期安排。每账号最多五张票据。使用时优先选择未标记票据，同类持续复用最早到期的一张；只有该账号没有其他可用票据时才使用被标记的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
       <p className="muted small">本进程累计回收 {text(asObject(snapshot.gc).accounts_reclaimed, "0")} 个账号池、{text(asObject(snapshot.gc).keys_reclaimed, "0")} 个 Key 观测项。续期只延长账号池保留时间，票据自身仍按签发时间过期。</p>
       <DataTable rows={sessions} columns={columns} emptyTitle="尚无活跃采集账号" emptyDescription="Codex 账号转发请求后，共享后台调度器会开始维护最多五张票据；正常业务响应也会补充票据。" />
     </Panel>
@@ -119,7 +119,7 @@ export function TurnStatePage() {
       ]} />
     </Panel>
     <TypedActionDialog open={settings !== null} title="Turn-state 全局策略" description="采集默认开启、standby 模式；注入开关在每个 Codex Key 中配置。默认票据只绑定账号，请求沿用账号原有代理。开启「票据绑定代理」后，注入请求改用票据采集时的出口；无票据时仍按缺票策略处理。关闭后台采集后，业务仍可补票。" initialValue={settings ?? {}} pending={pending} error={dialogError} sparse={false}
-      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "model_chain", label: "无票据时进入 Key 的独立模型链（默认）" }, { value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))] }}
+      fieldOptions={{ refresh_mode: ["standby", "on_demand"].map((value) => ({ value, label: value })), account_mode: ["auto", "personal", "team"].map((value) => ({ value, label: value })), state_fallback: [{ value: "model_chain", label: "同账号池均无票据时进入独立模型链（默认）" }, { value: "passthrough", label: "无票据时正常请求" }, { value: "strict", label: "无票据时拒绝请求" }], proxy_group_id: [{ value: "", label: "账号原有出口" }, ...groups.map((g) => ({ value: text(g.id), label: text(g.name) }))] }}
       onClose={() => setSettings(null)} onSubmit={(value) => { const next = { ...asObject(value) }; if (!next.proxy_group_id) next.proxy_group_id = null; void save({ codex_turn_state: next }); }} />
     <TurnStateProxyEditor group={group} proxies={proxies} pending={pending} error={dialogError} onChange={setGroup} onClose={() => setGroup(null)} onSubmit={() => { if (group) void save({ proxy_groups: [...groups.filter((g) => g.id !== group.id), group] }); }} />
   </>;
