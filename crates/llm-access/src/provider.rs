@@ -26,7 +26,7 @@ mod codex_upstream_error;
 mod codex_websocket;
 mod entry;
 mod errors;
-mod fallback_stream;
+use llm_access_managed_protocol::server::stream_relay as fallback_stream;
 mod kiro_capabilities;
 mod kiro_dispatch;
 mod kiro_error;

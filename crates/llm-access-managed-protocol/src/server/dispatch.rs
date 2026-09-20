@@ -27,6 +27,7 @@ use crate::{
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 mod account_models;
+mod account_stream;
 static ACCOUNT_ROUTE_SEQUENCE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -179,11 +180,11 @@ impl Dispatch {
             return None;
         }
         if let Some(plan) = &mut self.account_models {
-            if !(400..600).contains(&status) || !replay_safe(message) {
+            if !(400..600).contains(&status) {
                 return None;
             }
-            // Antigravity's former provider loop tried all HTTP rejections.
-            // Preserve that behavior while ordering by account before model.
+            // Exhaust the finite Antigravity account/model plan on every
+            // upstream failure, including interrupted or partially emitted SSE.
             let next = plan.select_next(&self.context)?;
             if let Some(monitor) = &self.context.monitor {
                 monitor.transport_failover(
@@ -305,7 +306,9 @@ async fn dispatch_inner(
 ) -> Response {
     // Preserve ordinary single-transport timing, errors and streaming.
     let exhaust_accounts = context.managed_context.is_some();
-    if (fallback.is_none() && !exhaust_accounts) || !request.portable() {
+    if (fallback.is_none() && !exhaust_accounts)
+        || (!request.portable() && provider.name() != "antigravity")
+    {
         return request.call(provider.as_ref(), &model, context).await;
     }
     if let Some(monitor) = &context.monitor {
@@ -394,7 +397,13 @@ async fn dispatch_inner(
     tokio::spawn(async move {
         tokio::select! {
             _ = tx.closed() => {},
-            _ = pump(&tx, body, state) => {},
+            _ = async {
+                if state.account_models.is_some() {
+                    account_stream::pump(&tx, body, state).await;
+                } else {
+                    pump(&tx, body, state).await;
+                }
+            } => {},
         }
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {

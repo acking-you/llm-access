@@ -20,6 +20,8 @@ pub(super) struct Plan {
     routes: VecDeque<Route>,
     blocked_accounts: BTreeSet<String>,
     pub last_rejection: Option<(u16, String)>,
+    selected_pairs: usize,
+    selected_accounts: BTreeSet<String>,
 }
 
 impl Plan {
@@ -90,6 +92,8 @@ impl Plan {
             routes,
             blocked_accounts: BTreeSet::new(),
             last_rejection: None,
+            selected_pairs: 0,
+            selected_accounts: BTreeSet::new(),
         }
     }
 
@@ -108,6 +112,8 @@ impl Plan {
             let next = context.for_account_model(account, &route.model);
             match next.select_initial(route.credential.clone()) {
                 Ok(_) => {
+                    self.selected_pairs += 1;
+                    self.selected_accounts.insert(account.clone());
                     if let Some(monitor) = &ctx.monitor {
                         monitor.account_route_decision(&ctx.req_id, json!({"account_name":account,"requested_model":self.requested_model,"model":route.model,"round":route.round,"reason":if route.round > 0 { "account_pool_exhausted_model_fallback" } else if route.model != self.requested_model { "model_allowance_fallback" } else { "first_available_model_allowance" },"quota":context.model_quota(account, &route.model)}));
                     }
@@ -123,6 +129,12 @@ impl Plan {
                     self.last_rejection = Some((error.status, error.message));
                 },
             }
+        }
+        if let Some(monitor) = &ctx.monitor {
+            monitor.account_route_decision(&ctx.req_id, json!({
+                "reason": "account_model_pool_exhausted", "selected_pairs": self.selected_pairs,
+                "selected_accounts": self.selected_accounts, "admission_rejected_accounts": self.blocked_accounts,
+            }));
         }
         None
     }

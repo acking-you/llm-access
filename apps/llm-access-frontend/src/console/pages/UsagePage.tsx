@@ -7,6 +7,7 @@ import { CodexSessionUsage } from "../codex-capacity";
 import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  CopyValue,
   ErrorNotice,
   JsonInspector,
   KeyValueGrid,
@@ -22,6 +23,8 @@ import { gatewayApi } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { kiroRetrySummary } from "../usage-retry";
+import { requestChainRole, usagePermalink } from "../usage-chain";
+import { UsageAccountAttempts } from "../UsageAccountAttempts";
 import { UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import type { JsonObject, JsonValue, Tone } from "../model";
@@ -959,6 +962,8 @@ function codexUsagePreSubtraction(row: JsonObject): { rawInput: number; applied:
 
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
+  const chainRole = requestChainRole(row);
+  if (chainRole) badges.push({ label: chainRole, tone: "info", title: "HTTP 状态属于本次尝试；点击查看整条请求的最终结果" });
   const turnState = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state as JsonValue | undefined);
   const probe = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state_probe as JsonValue | undefined);
   if (probe.result) badges.push({ label: `票据采集 · ${turnStateOutcome(probe.result)}`, tone: probe.result === "accepted" ? "success" : "warning" });
@@ -1483,10 +1488,14 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </header>
 
       <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
-      {errorSummary ? <div className="console-usage-error"><strong>{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
+      <div className="console-usage-detail-links">
+        <span>Usage ID</span><CopyValue value={detail.id} label="Usage ID" />
+        <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
+      </div>
+      {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
+      {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.codex_request_chain ? "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
-      {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
-
+      <UsageAccountAttempts detail={detail} />
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
       {diagnostics.codex_turn_state_probe ? <DetailSection title="Turn State 后台采集记录">
@@ -1672,7 +1681,10 @@ export function UsagePage() {
   const [detail, setDetail] = useState<JsonObject | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(false);
+  const initialUsageId = useRef(new URLSearchParams(window.location.search).get("usage_id")?.trim() ?? "");
+  const [usageId, setUsageId] = useState(initialUsageId.current);
   const detailRequest = useRef(0);
+  const detailPanel = useRef<HTMLElement>(null);
   const keyCache = useRef<Record<string, JsonObject[]>>({});
 
   const load = useCallback(async () => {
@@ -1715,9 +1727,10 @@ export function UsagePage() {
     if (applied.start) params.set("start", applied.start);
     if (applied.end) params.set("end", applied.end);
     if (offset > 0) params.set("offset", String(offset));
+    if (selected?.id) params.set("usage_id", text(selected.id));
     const next = params.toString();
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
-  }, [applied, offset]);
+  }, [applied, offset, selected?.id]);
 
   const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor" | "antigravity">) => {
     const missing = providers.filter((provider) => !keyCache.current[provider]);
@@ -1742,7 +1755,8 @@ export function UsagePage() {
     return () => { active = false; };
   }, [draft.provider]);
 
-  const openDetail = async (row: JsonObject, related = false) => {
+  const openDetail = useCallback(async (row: JsonObject, related = false) => {
+    setUsageId(text(row.id, ""));
     const requestId = detailRequest.current + 1;
     detailRequest.current = requestId;
     const previousSelected = selected;
@@ -1760,7 +1774,7 @@ export function UsagePage() {
     } catch (detailError) {
       if (detailRequest.current === requestId) {
         const message = detailError instanceof Error ? detailError.message : String(detailError);
-        setError(related ? `无法加载关联 Usage ${text(row.id)}：${message}` : message);
+        setError(`无法加载 Usage ${text(row.id)}：${message}。请核对 ID；新日志可能尚未同步，历史日志可能已过保留期。`);
         if (related) {
           setSelected(previousSelected);
           setDetail(previousDetail);
@@ -1769,6 +1783,24 @@ export function UsagePage() {
     } finally {
       if (detailRequest.current === requestId) setDetailLoading(false);
     }
+  }, [selected, detail, applied.provider]);
+
+  useEffect(() => {
+    const id = initialUsageId.current;
+    if (id) {
+      initialUsageId.current = "";
+      void openDetail({ id }, true);
+    }
+  }, [openDetail]);
+
+  useEffect(() => {
+    if (detail?.id && !detailLoading) detailPanel.current?.scrollIntoView({ block: "start" });
+  }, [detail?.id, detailLoading]);
+
+  const lookupUsage = (event: FormEvent) => {
+    event.preventDefault();
+    const id = usageId.trim();
+    if (id) void openDetail({ id }, true);
   };
 
   const events = listAt(snapshot, "events");
@@ -1841,6 +1873,15 @@ export function UsagePage() {
         }
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
+
+      <section className="console-usage-lookup" aria-label="按 Usage ID 定位">
+        <form onSubmit={lookupUsage}>
+          <label htmlFor="usage-id-lookup">Usage ID</label>
+          <input id="usage-id-lookup" value={usageId} onChange={event => setUsageId(event.target.value)} placeholder="粘贴完整 Usage ID，如 llm-usage-…" autoComplete="off" spellCheck={false} />
+          <button type="submit" className="primary" disabled={detailLoading || !usageId.trim()}>{detailLoading ? "定位中…" : "定位日志"}</button>
+        </form>
+        <p className="console-muted">直接定位对应详情，跨 Provider 和在线 / 归档记录，不受下方筛选条件限制。详情中的定位链接可复制分享。</p>
+      </section>
 
       <StatStrip loading={loading} items={[
         { label: "匹配请求", value: compactNumber(total), hint: `本页 ${events.length} 条`, tone: "info" },
@@ -1971,7 +2012,7 @@ export function UsagePage() {
         </Panel>
 
         {selected && detail ? (
-          <aside className="console-usage-inspector" aria-label="Usage 请求详情">
+          <aside ref={detailPanel} className="console-usage-inspector" aria-label="Usage 请求详情">
             <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onOpenEvent={(id) => void openDetail({ id }, true)} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
           </aside>
         ) : null}

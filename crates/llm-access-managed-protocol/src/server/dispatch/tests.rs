@@ -1145,7 +1145,7 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
 }
 
 #[tokio::test]
-async fn single_transport_fallback_exhaustion_and_post_output_boundary() {
+async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
     for responses in [false, true] {
         for late in [false, true] {
             let (managed, leases) = exhaustion_context();
@@ -1170,7 +1170,7 @@ async fn single_transport_fallback_exhaustion_and_post_output_boundary() {
                 .await
                 .expect("response body");
             assert!(String::from_utf8_lossy(&body).contains("account quota exhausted"));
-            assert_eq!(calls.lock().expect("calls").len(), if late { 1 } else { 4 });
+            assert_eq!(calls.lock().expect("calls").len(), 4);
             assert_eq!(leases.load(Ordering::SeqCst), 0);
         }
     }
@@ -1240,4 +1240,207 @@ async fn independent_chain_never_replays_visible_text() {
         assert!(body.contains("account quota exhausted"));
         assert_eq!(leases.load(Ordering::SeqCst), 0);
     }
+}
+
+
+// Exercise the dispatcher and downstream monitor together, including body
+// failures that used to bypass the finite account plan after visible text.
+#[tokio::test]
+async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() {
+    for responses in [false, true] {
+        for succeed in [false, true] {
+            let (managed, leases) = exhaustion_context();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let lifecycle = || {
+                event(if responses {
+                    json!({"type":"response.created","response":{"id":"first-id","output":[]}})
+                } else {
+                    json!({"type":"message_start","message":{"id":"first-id","content":[]}})
+                })
+            };
+            let text = |value: &str| {
+                event(if responses {
+                    json!({"type":"response.output_text.delta","delta":value})
+                } else {
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":value}})
+                })
+            };
+            let sse = |body| {
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap()
+            };
+            let stream_error = sse(Body::from_stream(futures_util::stream::iter([
+                Ok(lifecycle()),
+                Ok(text("partial-1")),
+                Err(std::io::Error::other("broken upstream")),
+            ])));
+            let early_eof = sse(Body::from([lifecycle(), text("partial-2")].concat()));
+            let last = if succeed {
+                let terminal = event(if responses {
+                    json!({"type":"response.completed","response":{"id":"last-id","output":[]}})
+                } else {
+                    json!({"type":"message_stop"})
+                });
+                sse(Body::from_stream(futures_util::StreamExt::chain(
+                    futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(
+                        [lifecycle(), text("FINAL_OK"), terminal].concat(),
+                    ))]),
+                    futures_util::stream::pending(),
+                )))
+            } else {
+                prelude_rejection(responses, true)
+            };
+            let provider = Arc::new(ExhaustionProvider {
+                name: "antigravity",
+                upstream: ManagedAccountProvider::Antigravity,
+                calls: calls.clone(),
+                replies: Mutex::new(
+                    [
+                        stream_error,
+                        early_eof,
+                        json_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request_error",
+                            "account request failed",
+                        ),
+                        last,
+                    ]
+                    .into(),
+                ),
+            });
+            let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+            let reply = dispatch(
+                provider,
+                None,
+                "grok-4.6".into(),
+                context(managed, "antigravity", monitor.clone()),
+                request(responses),
+            )
+            .await;
+            let reply = monitor_response_body(
+                reply,
+                RequestMonitorGuard::new(Some(monitor), "request".into()),
+            );
+            let bytes = tokio::time::timeout(
+                Duration::from_secs(2),
+                axum::body::to_bytes(reply.into_body(), usize::MAX),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let output = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(output.contains("partial-1") && output.contains("partial-2"), "{output}");
+            let start = if responses { "event: response.created" } else { "event: message_start" };
+            assert_eq!(output.matches(start).count(), 1, "one downstream lifecycle: {output}");
+            assert_eq!(output.matches("event: error").count(), usize::from(!succeed), "{output}");
+            assert_eq!(output.contains("FINAL_OK"), succeed);
+            let completion = completions.try_recv().unwrap();
+            assert_eq!(
+                completion.status,
+                if succeed { RequestStatus::Completed } else { RequestStatus::Failed }
+            );
+            assert_eq!(
+                completion
+                    .transport_attempts
+                    .iter()
+                    .filter(|item| item["retry_scope"] == "account")
+                    .count(),
+                3
+            );
+            let exhaustion = completion
+                .transport_attempts
+                .iter()
+                .find(|item| item["reason"] == "account_model_pool_exhausted");
+            assert_eq!(exhaustion.is_some(), !succeed);
+            if let Some(exhaustion) = exhaustion {
+                assert_eq!(exhaustion["selected_pairs"], 4);
+                assert_eq!(exhaustion["selected_accounts"].as_array().unwrap().len(), 4);
+            }
+            assert!(completions.try_recv().is_err(), "one usage completion for the pool");
+            let selected = calls.lock().unwrap();
+            assert_eq!(selected.len(), 4);
+            assert_eq!(
+                selected
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                4
+            );
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops() {
+    for responses in [false, true] {
+        for status in [400, 401, 403, 409, 429, 500, 502, 503, 504, 499] {
+            let (managed, leases) = exhaustion_context();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let provider = Arc::new(ExhaustionProvider {
+                name: "antigravity",
+                upstream: ManagedAccountProvider::Antigravity,
+                calls: calls.clone(),
+                replies: Mutex::new(
+                    (0..4)
+                        .map(|_| {
+                            json_error(
+                                StatusCode::from_u16(status).unwrap(),
+                                "api_error",
+                                "Upstream response stream failed",
+                            )
+                        })
+                        .collect(),
+                ),
+            });
+            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let reply = dispatch(
+                provider,
+                None,
+                "grok-4.6".into(),
+                context(managed, "antigravity", monitor),
+                request(responses),
+            )
+            .await;
+            assert_eq!(reply.status().as_u16(), status);
+            assert_eq!(calls.lock().unwrap().len(), if status == 499 { 1 } else { 4 });
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+    let (managed, leases) = exhaustion_context();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(ExhaustionProvider {
+        name: "antigravity",
+        upstream: ManagedAccountProvider::Antigravity,
+        calls: calls.clone(),
+        replies: Mutex::new(
+            [Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(futures_util::stream::pending::<
+                    Result<Bytes, std::io::Error>,
+                >()))
+                .unwrap()]
+            .into(),
+        ),
+    });
+    let (monitor, _) = MonitorHandle::with_completion_channel();
+    let reply = dispatch(
+        provider,
+        None,
+        "grok-4.6".into(),
+        context(managed, "antigravity", monitor),
+        request(false),
+    )
+    .await;
+    drop(reply);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while leases.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }

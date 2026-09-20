@@ -3507,3 +3507,12 @@ html.console-sidebar-collapsed {
 .console-fallback-route-body p { margin: 6px 0 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: 11px; line-height: 1.45; }
 .console-fallback-route-arrow { display: block; margin-top: 10px; color: var(--muted-foreground); font-size: 11px; }
 .console-fallback-route-step:not(:last-child)::before { content: ""; position: absolute; top: 25px; bottom: 0; left: 12px; border-left: 1px dashed var(--border); }
+
+.console-usage-lookup { margin-bottom: 18px; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+.console-usage-lookup form { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.console-usage-lookup input { flex: 1 1 280px; min-width: 0; font-family: monospace; }
+.console-usage-lookup p { margin: 8px 0 0; font-size: 12px; }
+.console-usage-detail-links { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 6px 10px; margin: 12px 0; font-size: 12px; }
+.console-chain-outcome { padding: 12px; margin: 12px 0; border: 1px solid var(--border); border-radius: 8px; }
+.console-chain-outcome p { font-size: 12px; line-height: 1.6; }
+@media (max-width: 560px) { .console-usage-lookup input { flex-basis: 100%; } .console-usage-lookup button { width: 100%; } }

@@ -3,23 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::body::Bytes;
-use llm_access_managed_protocol::{
+use llm_access_support::sse::{SseDecoder, SseEvent, encode_sse};
+use serde_json::{Value, json};
+
+use crate::{
     error_policy::ErrorPolicy,
-    server::{classify_sse_attempt, SsePreludeDecision},
+    server::{SsePreludeDecision, classify_sse_attempt},
 };
-use llm_access_support::sse::{encode_sse, SseDecoder, SseEvent};
-use serde_json::{json, Value};
 
 type Failure = (u16, String);
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
-pub(super) struct Attempt {
+pub struct Attempt {
     decoder: SseDecoder,
     prelude: Vec<SseEvent>,
     prelude_bytes: usize,
     committed: bool,
     completed: bool,
     received_bytes: usize,
+    policy: ErrorPolicy,
 }
 
 impl Default for Attempt {
@@ -31,18 +34,26 @@ impl Default for Attempt {
             committed: false,
             completed: false,
             received_bytes: 0,
+            policy: ErrorPolicy::default(),
         }
     }
 }
 
 impl Attempt {
-    pub(super) fn completed(&self) -> bool {
+    pub fn new(policy: ErrorPolicy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
+    pub fn completed(&self) -> bool {
         self.completed && self.decoder.finish().is_ok()
     }
 
-    pub(super) fn push(&mut self, chunk: &[u8]) -> (Vec<SseEvent>, Option<Failure>) {
+    pub fn push(&mut self, chunk: &[u8]) -> (Vec<SseEvent>, Option<Failure>) {
         self.received_bytes = self.received_bytes.saturating_add(chunk.len());
-        if self.received_bytes > super::MAX_PROVIDER_PROXY_BODY_BYTES {
+        if self.received_bytes > MAX_RESPONSE_BYTES {
             return (
                 Vec::new(),
                 Some((502, "Upstream response exceeds the bounded relay limit".into())),
@@ -57,7 +68,7 @@ impl Attempt {
             // Never let an intermediate error reach the client, even if text
             // and the error arrived together in one TCP chunk.
             if let SsePreludeDecision::Failure(status, message) =
-                classify_sse_attempt(&event, ErrorPolicy::default(), false)
+                classify_sse_attempt(&event, self.policy, false)
             {
                 return (output, Some((status, message)));
             }
@@ -80,7 +91,7 @@ impl Attempt {
                     );
                 }
                 self.committed = matches!(
-                    classify_sse_attempt(&event, ErrorPolicy::default(), false),
+                    classify_sse_attempt(&event, self.policy, false),
                     SsePreludeDecision::Commit
                 );
                 self.prelude.push(event);
@@ -96,7 +107,7 @@ impl Attempt {
 }
 
 #[derive(Default)]
-pub(super) struct Continuation {
+pub struct Continuation {
     response_id: Option<String>,
     started: bool,
     sequence: u64,
@@ -116,7 +127,7 @@ pub(super) struct Continuation {
 }
 
 impl Continuation {
-    pub(super) fn next_attempt(&mut self) -> Vec<Bytes> {
+    pub fn next_attempt(&mut self) -> Vec<Bytes> {
         let mut chunks: Vec<Bytes> = std::mem::take(&mut self.open_blocks)
             .into_iter()
             .map(|index| {
@@ -142,7 +153,7 @@ impl Continuation {
         chunks
     }
 
-    pub(super) fn forward(&mut self, event: SseEvent) -> Vec<Bytes> {
+    pub fn forward(&mut self, event: SseEvent) -> Vec<Bytes> {
         let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
         let kind = value["type"]
             .as_str()
@@ -405,12 +416,14 @@ mod tests {
         let closed = relay.next_attempt();
         assert_eq!(closed.len(), 1);
         assert!(String::from_utf8_lossy(&closed[0]).contains("partial"));
-        assert!(relay
-            .forward(event(
-                "response.created",
-                json!({"type":"response.created","response":{"id":"replacement","output":[]}})
-            ))
-            .is_empty());
+        assert!(
+            relay
+                .forward(event(
+                    "response.created",
+                    json!({"type":"response.created","response":{"id":"replacement","output":[]}})
+                ))
+                .is_empty()
+        );
         let chunk = relay.forward(event("response.output_text.delta", json!({"type":"response.output_text.delta","response_id":"replacement","output_index":0,"delta":"answer"})));
         let wire = String::from_utf8_lossy(&chunk[0]);
         assert!(wire.contains("\"output_index\":1"));

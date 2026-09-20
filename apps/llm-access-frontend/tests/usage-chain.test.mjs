@@ -1,0 +1,47 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
+const attempt = (n, status, extra = {}) => ({ id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { codex_request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
+
+test("main-chain 503 is pending until the linked fallback result is known", () => {
+  const first = attempt(0, 503);
+  assert.equal(requestChainOutcome([first]).tone, "warning");
+  const final = requestChainOutcome([attempt(1, 200), first]);
+  assert.equal(final.tone, "success");
+  assert.equal(final.eventId, "usage-1");
+  assert.match(final.label, /Fallback 已完成/);
+  assert.equal(requestChainRole(first), "Codex 主链尝试");
+  assert.equal(requestChainRole(attempt(2, 503)), "独立模型链 · 第 2 个目标");
+});
+
+test("only the final configured target or grouped account/model exhaustion proves failure", () => {
+  assert.equal(requestChainOutcome([attempt(1, 503)]).tone, "warning");
+  assert.equal(requestChainOutcome([attempt(3, 429)]).tone, "danger");
+  const grouped = attempt(2, 429);
+  grouped.routing_diagnostics_json.moderation_fallback_chain.account_model_chain = ["gemini", "claude"];
+  assert.equal(requestChainOutcome([attempt(0, 503), grouped]).tone, "danger");
+  assert.equal(requestChainOutcome([attempt(3, 499)]).tone, "warning");
+});
+
+test("partial or failed HTTP-200 streams are not presented as successful requests", () => {
+  for (const extra of [{ error_message: "stream failed" }, { downstream_disconnect: true }, { stream_completed_cleanly: false }]) {
+    assert.notEqual(requestChainOutcome([attempt(1, 200, extra)]).tone, "success");
+  }
+  assert.equal(requestChainOutcome([attempt(0, 200)]).tone, "success");
+  assert.equal(requestChainOutcome([attempt(3, 200, { stream_completed_cleanly: false, error_message: "stream failed" })]).tone, "danger");
+});
+
+test("permalinks preserve exact IDs and bad diagnostics or missing IDs remain safe", () => {
+  const id = "usage / ? & 中文";
+  assert.equal(new URL(usagePermalink("http://localhost:19191", id)).searchParams.get("usage_id"), id);
+  assert.deepEqual(requestChainIds({ attempt_usage_event_ids: ["one", null, "", "one", "two"] }), ["one", "two"]);
+  for (const input of [undefined, "{", "[]", "null", true]) assert.deepEqual(usageDiagnostics({ routing_diagnostics_json: input }), {});
+  assert.equal(requestChainOutcome([]).tone, "warning");
+  assert.equal(requestChainRole({}), "");
+});
+
+test("provider-side Usage is not mislabeled as the Codex primary attempt", () => {
+  const row = attempt(1, 200);
+  row.routing_diagnostics_json = { codex_request_chain: { chain_id: "chain", attempt: 1 }, special_request_type: "codex_key_fallback_provider" };
+  assert.equal(requestChainRole(row), "独立模型链 · Provider 内部调用");
+});

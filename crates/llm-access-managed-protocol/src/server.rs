@@ -71,6 +71,7 @@ async fn healthz() -> Json<serde_json::Value> {
 
 
 mod dispatch;
+pub mod stream_relay;
 pub use dispatch::{SsePreludeDecision, classify_sse_attempt, classify_sse_prelude};
 mod http;
 pub mod models;
