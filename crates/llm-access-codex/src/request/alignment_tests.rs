@@ -396,3 +396,179 @@ fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
         }
     }
 }
+
+#[test]
+fn overlong_call_ids_keep_pairing_across_codex_surfaces_and_partial_histories() {
+    let first = format!("call_{}a", "x".repeat(128));
+    let second = format!("call_{}b", "x".repeat(128));
+    assert_eq!(first.len(), 134);
+    let mut input: Vec<_> = (0..313)
+        .map(|_| json!({"role":"user","content":"history"}))
+        .collect();
+    input.extend([
+        json!({"type":"function_call","call_id":first,"name":"lookup","arguments":format!("{{\"original_id\":\"{first}\"}}")}),
+        json!({"type":"function_call_output","call_id":first,"output":"first result"}),
+        json!({"type":"function_call","call_id":second,"name":"lookup","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":second,"output":"second result"}),
+        json!({"role":"user","content":"continue"}),
+    ]);
+    let mut mapped = None;
+    for model in ["gpt-5.5", "gpt-5.6-sol", "gpt-6-astra"] {
+        let body = json!({"model":model,"input":input});
+        let mut variants = Vec::new();
+        for path in ["/v1/responses", "/v1/responses/compact", "/v1/guardian-classifier"] {
+            let prepared = prepare_gateway_request_from_bytes(
+                path,
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("prepare history");
+            let original = prepared.request_body.clone();
+            let aligned = align_responses_store_with_upstream(
+                &prepared,
+                "https://chatgpt.com/backend-api/codex",
+            )
+            .expect("align");
+            assert_eq!(prepared.request_body, original, "preserve original for fallback");
+            assert_eq!(
+                aligned.request_body,
+                align_responses_store_with_upstream(
+                    &aligned,
+                    "https://chatgpt.com/backend-api/codex"
+                )
+                .expect("repeat")
+                .request_body
+            );
+            variants.push(serde_json::from_slice::<Value>(&aligned.request_body).expect("JSON"));
+        }
+        for role in [None, Some(CodexGuardianRole::Classifier)] {
+            let mut ws = body.clone();
+            ws["type"] = json!("response.create");
+            prepare_responses_websocket_request_for_role(
+                &mut ws,
+                CodexRequestPolicy::new("0.153.4"),
+                role,
+            )
+            .expect("WS history");
+            variants.push(ws);
+        }
+        for wire in variants {
+            let calls: Vec<_> = wire["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .filter(|item| item.get("call_id").is_some())
+                .collect();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0]["call_id"], calls[1]["call_id"]);
+            assert_eq!(calls[2]["call_id"], calls[3]["call_id"]);
+            assert_ne!(
+                calls[0]["call_id"], calls[2]["call_id"],
+                "same prefix must not merge calls"
+            );
+            assert!(calls
+                .iter()
+                .all(|item| item["call_id"].as_str().expect("ID").len() <= 64));
+            assert_eq!(calls[0]["arguments"], input[313]["arguments"]);
+            assert_eq!(calls[1]["output"], "first result");
+            if let Some(expected) = &mapped {
+                assert_eq!(&calls[0]["call_id"], expected);
+            } else {
+                mapped = Some(calls[0]["call_id"].clone());
+            }
+        }
+    }
+    let mut continuation = json!({"type":"response.create","model":"gpt-6-astra","previous_response_id":"resp_previous","input":[{"type":"function_call_output","call_id":first,"output":"first result"}]});
+    prepare_responses_websocket_request(&mut continuation, CodexRequestPolicy::new("0.153.4"))
+        .expect("partial continuation");
+    assert_eq!(continuation["input"][0]["call_id"], mapped.expect("normalized ID"));
+    assert_eq!(continuation["previous_response_id"], "resp_previous");
+}
+
+#[test]
+fn call_id_length_normalization_preserves_valid_ids_payloads_and_unknown_items() {
+    use super::native_responses::normalize_input_replay_items;
+    for item_type in [
+        "function_call",
+        "function_call_output",
+        "custom_tool_call",
+        "custom_tool_call_output",
+        "local_shell_call",
+        "tool_search_call",
+        "tool_search_output",
+    ] {
+        for id in ["a".repeat(63), "b".repeat(64), "c".repeat(65), "界".repeat(64), "界".repeat(65)]
+        {
+            let overlong = id.chars().count() > 64;
+            let mut body =
+                json!({"input":[{"type":item_type,"call_id":id,"payload":{"call_id":id}}]});
+            assert_eq!(normalize_input_replay_items(body.as_object_mut().expect("root")), overlong);
+            assert_eq!(body["input"][0]["payload"]["call_id"], id);
+            if overlong {
+                assert!(body["input"][0]["call_id"].as_str().expect("ID").len() <= 64);
+            } else {
+                assert_eq!(body["input"][0]["call_id"], id);
+            }
+            assert!(!normalize_input_replay_items(body.as_object_mut().expect("root")));
+        }
+    }
+    let mut unknown = json!({"input":[{"type":"future_extension","call_id":"x".repeat(134)}]});
+    let before = unknown.clone();
+    assert!(!normalize_input_replay_items(unknown.as_object_mut().expect("root")));
+    assert_eq!(unknown, before);
+}
+
+#[test]
+fn chat_and_messages_tool_history_normalizes_ids_after_adapter_repairs() {
+    // The second occurrence acquires a suffix during conversation repair,
+    // so even an initially valid 64-character ID can exceed the limit.
+    for id in ["x".repeat(134), "y".repeat(64)] {
+        let chat = json!({"model":"gpt-5.6-sol","messages":[
+            {"role":"user","content":"lookup twice"},
+            {"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":id,"content":"first"},
+            {"role":"assistant","tool_calls":[{"id":id,"type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":id,"content":"second"}
+        ]});
+        let messages = json!({"model":"gpt-5.6-sol","max_tokens":128,"messages":[
+            {"role":"user","content":"lookup twice"},
+            {"role":"assistant","content":[{"type":"tool_use","id":id,"name":"lookup","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"first"}]},
+            {"role":"assistant","content":[{"type":"tool_use","id":id,"name":"lookup","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"second"}]}
+        ]});
+        for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages)] {
+            let prepared = prepare_gateway_request_from_bytes(
+                path,
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("prepare adapter");
+            let aligned = align_responses_store_with_upstream(
+                &prepared,
+                "https://chatgpt.com/backend-api/codex",
+            )
+            .expect("align adapter");
+            let wire: Value = serde_json::from_slice(&aligned.request_body).expect("JSON");
+            let calls: Vec<_> = wire["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .filter(|item| item.get("call_id").is_some())
+                .collect();
+            assert_eq!(calls.len(), 4, "{path}");
+            assert_eq!(calls[0]["call_id"], calls[1]["call_id"]);
+            assert_eq!(calls[2]["call_id"], calls[3]["call_id"]);
+            assert_ne!(calls[0]["call_id"], calls[2]["call_id"]);
+            assert!(calls
+                .iter()
+                .all(|item| item["call_id"].as_str().expect("ID").len() <= 64));
+        }
+    }
+}

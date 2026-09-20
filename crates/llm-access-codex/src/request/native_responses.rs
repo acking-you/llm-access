@@ -4,7 +4,9 @@
 
 use std::ops::Range;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
@@ -981,21 +983,48 @@ fn validate_native_responses_input_roles(input: Option<&Value>) -> CodexGatewayR
 /// Preserve plaintext by omitting invalid optional IDs. Malformed encrypted
 /// reasoning/compaction items are discarded: opaque provider state cannot be
 /// reconstructed here. Valid IDs and unknown future types remain untouched,
-/// as do tool `call_id`s. An ID prefix does not prove payload authenticity.
+/// as do valid tool `call_id`s. Overlong call IDs use a deterministic digest
+/// shared by calls and results, including output-only continuations. An ID
+/// prefix does not prove payload authenticity.
 pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> bool {
     let Some(Value::Array(items)) = root.get_mut("input") else {
         return false;
     };
-    let mut removed_any = false;
+    let mut changed = false;
     items.retain_mut(|item| {
         let Some(item_obj) = item.as_object_mut() else {
             return true;
         };
+        if matches!(
+            item_obj.get("type").and_then(Value::as_str),
+            Some(
+                "function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+                    | "local_shell_call"
+                    | "tool_search_call"
+                    | "tool_search_output"
+            )
+        ) {
+            if let Some(Value::String(call_id)) = item_obj.get_mut("call_id") {
+                if call_id.len() > 64 && call_id.chars().nth(64).is_some() {
+                    // Hash the complete provider ID, including any run suffix.
+                    // Truncation would merge distinct tool calls sharing a prefix.
+                    // No per-request mapping: partial WS histories need the same ID.
+                    *call_id = format!(
+                        "call_{}",
+                        URL_SAFE_NO_PAD.encode(Sha256::digest(call_id.as_bytes()))
+                    );
+                    changed = true;
+                }
+            }
+        }
         if item_obj.get("type").and_then(Value::as_str) == Some("reasoning") {
             // Cursor's unsigned-thinking sentinel is not Codex encrypted
             // state. A fallback round trip must not replay it as such.
             if item_obj.get("encrypted_content").and_then(Value::as_str) == Some("cursor-proxy") {
-                removed_any = true;
+                changed = true;
                 return false;
             }
             // Codex accepts encrypted reasoning and summaries, but its input
@@ -1007,7 +1036,7 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
                 .is_some_and(|c| !c.is_empty())
             {
                 item_obj.remove("content");
-                removed_any = true;
+                changed = true;
             }
         }
         let item_type = item_obj.get("type").and_then(Value::as_str);
@@ -1040,7 +1069,7 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
                 })
             })
         {
-            removed_any = true;
+            changed = true;
             if matches!(item_type, Some("reasoning" | "compaction" | "context_compaction"))
                 && item_obj
                     .get("encrypted_content")
@@ -1053,7 +1082,7 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
         }
         true
     });
-    removed_any
+    changed
 }
 fn retain_native_compact_fields(root: &mut Map<String, Value>) {
     root.retain(|key, _| is_compact_responses_field(key));
