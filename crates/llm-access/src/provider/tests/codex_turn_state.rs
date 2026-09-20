@@ -560,3 +560,169 @@ async fn spawn_turn_state_connect_proxy(
     });
     (proxy, count, task)
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_scheduler() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let now = chrono::Utc::now().timestamp() as u64;
+    let make_ticket = |seconds: u64, blocks: usize, salt: u8| {
+        let mut bytes = vec![salt; 57 + 16 * blocks];
+        bytes[0] = 0x80;
+        bytes[1..9].copy_from_slice(&seconds.to_be_bytes());
+        base64::engine::general_purpose::URL_SAFE.encode(bytes)
+    };
+    let oldest = make_ticket(now - 60, 10, 1);
+    let standby = make_ticket(now - 30, 10, 2);
+    let replacement = make_ticket(now, 10, 3);
+    let rejected = make_ticket(now, 11, 4);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe_count = probes.clone();
+    let returned = replacement.clone();
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        let injected = headers.contains_key("x-codex-turn-state");
+        let ticket = if injected { rejected.clone() } else {
+            probe_count.fetch_add(1, Ordering::SeqCst);
+            returned.clone()
+        };
+        async move {
+            let completed = json!({"id":"resp-refill","object":"response","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}});
+            let mut response = if injected { Json(completed).into_response() } else {
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {}\n\n", json!({"type":"response.completed","response":completed}))).into_response()
+            };
+            response.headers_mut().insert("x-codex-turn-state", ticket.parse().expect("ticket"));
+            response
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("server");
+    });
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{address}"));
+    let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.refresh_mode = llm_access_core::store::TurnStateRefreshMode::OnDemand;
+    config.codex_turn_state.check_interval_seconds = 3600;
+    config.codex_turn_state.probe_cooldown_seconds = 3600;
+    config.codex_turn_state.max_probes_per_round = 1;
+    let mut route = codex_route_for_account("codex-a", "upstream-token");
+    route.account_request_min_start_interval_ms = Some(0);
+    route.account_request_max_concurrency = Some(4);
+    let state = super::super::ProviderState::new_with_config_store(
+        store.clone(),
+        Arc::new(StaticRouteStore {
+            codex_route: route.clone(),
+            kiro_route: static_kiro_route(),
+        }),
+        Arc::new(StaticAdminConfigStore {
+            config: config.clone(),
+        }),
+    );
+    let key = store
+        .authenticate_bearer_secret("codex-secret")
+        .await
+        .expect("auth")
+        .expect("key");
+    let auth = super::super::CodexAuthSnapshot {
+        access_token: "upstream-token".into(),
+        account_id: None,
+        installation_id: route.installation_id.clone(),
+        is_fedramp_account: false,
+    };
+    let prepared =
+        llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &HeaderMap::new(),
+            Bytes::from(json!({"model":"gpt-6-astra","input":"seed"}).to_string()),
+            1 << 20,
+            "0.155.1",
+        )
+        .expect("prepared");
+    for ticket in [&oldest, &standby] {
+        let selected = state
+            .codex_turn_state
+            .select(&key, &route, &auth, &prepared, &HeaderMap::new(), &config)
+            .expect("selection");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-turn-state", ticket.parse().expect("header"));
+        let mut meta =
+            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+        state
+            .codex_turn_state
+            .observe(&selected, &headers, 200, &mut meta);
+        super::super::codex_turn_state::observe_completion(
+            &meta,
+            r#"{"type":"response.completed"}"#,
+        );
+        meta.codex_turn_state_feedback
+            .as_ref()
+            .expect("feedback")
+            .routing_diagnostics(StatusCode::OK, &meta);
+    }
+    let collector = super::super::codex_turn_state::refresh_provider(
+        &state,
+        Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+    );
+    crate::refresh_scheduler::spawn_refresh_scheduler(
+        vec![collector],
+        crate::refresh_scheduler::RefreshSchedulerConfig::from_env(),
+    );
+    // No ordinary collection is due: on-demand already has two healthy tickets.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    let response = super::super::provider_entry(
+        state.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model":"gpt-6-astra","input":"hello"}).to_string()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let status = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = state.codex_turn_state.status(&config);
+            if status["totals"]["accepted"] == 1 {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("immediate successful refill despite one-hour periodic deadline");
+    match previous {
+        Some(v) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", v),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    server.abort();
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(status["sessions"][0]["ticket_count"], 2);
+    assert_eq!(status["sessions"][0]["active"]["ticket"]["value"], standby);
+    assert_eq!(status["sessions"][0]["tickets"][1]["ticket"]["value"], replacement);
+    assert_eq!(status["sessions"][0]["refill_requested"], false);
+    wait_for_usage_event_count(store.as_ref(), 2).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert!(events.iter().any(|e| e
+        .routing_diagnostics_json
+        .as_deref()
+        .is_some_and(|v| v.contains("suspected_invalid"))));
+    assert!(events.iter().any(|e| e
+        .routing_diagnostics_json
+        .as_deref()
+        .is_some_and(|v| v.contains("codex_turn_state_probe"))));
+}

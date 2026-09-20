@@ -991,6 +991,25 @@ pub(super) fn normalize_input_replay_items(root: &mut Map<String, Value>) -> boo
         let Some(item_obj) = item.as_object_mut() else {
             return true;
         };
+        if item_obj.get("type").and_then(Value::as_str) == Some("reasoning") {
+            // Cursor's unsigned-thinking sentinel is not Codex encrypted
+            // state. A fallback round trip must not replay it as such.
+            if item_obj.get("encrypted_content").and_then(Value::as_str) == Some("cursor-proxy") {
+                removed_any = true;
+                return false;
+            }
+            // Codex accepts encrypted reasoning and summaries, but its input
+            // schema limits reasoning.content to an empty array. Plaintext
+            // output reasoning from another provider is not replayable here.
+            if item_obj
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty())
+            {
+                item_obj.remove("content");
+                removed_any = true;
+            }
+        }
         let item_type = item_obj.get("type").and_then(Value::as_str);
         let expected_prefix = match item_type {
             Some("additional_tools") => Some("at"),

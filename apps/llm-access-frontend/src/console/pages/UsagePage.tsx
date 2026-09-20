@@ -1534,6 +1534,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "票据指纹 / 版本", value: `${text(pathValue(diagnostics, "codex_turn_state.fingerprint"))} / ${text(pathValue(diagnostics, "codex_turn_state.version"))}` },
           { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state.blocks")) },
           { label: "有效期至", value: formatTime(pathValue(diagnostics, "codex_turn_state.expires_at_ms")) },
+          { label: "疑似票据兜底使用", value: pathValue(diagnostics, "codex_turn_state.suspected_ticket_last_resort") === true ? "是，账号没有其他可用票据" : "否" },
+          { label: "可能失效标记时间", value: formatTime(pathValue(diagnostics, "codex_turn_state.suspected_invalid_at_ms")) },
           { label: "实际请求代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.actual_proxy")) },
           { label: "账号原有代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.account_proxy")) },
           { label: "票据采集代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.collection_proxy")) },
@@ -1541,7 +1543,9 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "本次业务补票", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_collection.outcome")) },
           { label: "回票指纹", value: text(pathValue(diagnostics, "codex_turn_state_collection.fingerprint")) },
           { label: "被替换票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.replaced_fingerprint")) },
-          { label: "响应拒票", value: pathValue(diagnostics, "codex_turn_state_collection.response_state_rejected") === true ? "是，后续请求重新选票" : "否" },
+          { label: "可能失效的票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.refresh_trigger_fingerprint")) },
+          { label: "立即补票", value: pathValue(diagnostics, "codex_turn_state_collection.refill_requested") === true ? "已请求" : "否" },
+          { label: "响应拒票", value: pathValue(diagnostics, "codex_turn_state_collection.response_state_rejected") === true ? "是，回票未入池" : "否" },
         ]} />
         {pathValue(diagnostics, "codex_turn_state.ticket") ? <div><h4>实际注入的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state.ticket")} /></div> : null}
         {pathValue(diagnostics, "codex_turn_state_collection.ticket") ? <div><h4>本次业务返回的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state_collection.ticket")} /></div> : null}

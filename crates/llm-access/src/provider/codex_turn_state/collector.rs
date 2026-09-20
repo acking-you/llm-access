@@ -56,6 +56,36 @@ impl RefreshTaskProvider for Collector {
         "codex_turn_state"
     }
 
+    fn set_waker(&self, waker: Arc<tokio::sync::Notify>) {
+        let _ = self.runtime.refresh_waker.set(waker);
+    }
+
+    fn urgent_tasks(&self) -> Vec<RefreshTask> {
+        // A busy collector will wake the shared scheduler on completion. Do
+        // not repeatedly enqueue work while its single probe slot is occupied.
+        if self.runtime.probe_slot.available_permits() == 0 {
+            return vec![];
+        }
+        let state = self.runtime.inner.lock();
+        if !state.config.collection_enabled {
+            return vec![];
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        state
+            .partitions
+            .values()
+            .filter(|p| {
+                p.refill_requested
+                    && !p.probing
+                    && !state
+                        .rejections
+                        .get(&p.target.credential)
+                        .is_some_and(|r| r.1 > now)
+            })
+            .map(|p| RefreshTask::with_payload(self.name(), p.target.id.clone(), p.target.clone()))
+            .collect()
+    }
+
     async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
         let mut config = self
             .deps
@@ -129,10 +159,11 @@ impl RefreshTaskProvider for Collector {
             let blocks = p.target.blocks;
             if p.target.generation != target.generation
                 || p.probing
-                || p.next_probe_ms > now
-                || !p
-                    .slots
-                    .needs_collection(blocks, &config.codex_turn_state, now)
+                || (!p.refill_requested
+                    && (p.next_probe_ms > now
+                        || !p
+                            .slots
+                            .needs_collection(blocks, &config.codex_turn_state, now)))
             {
                 return Ok(());
             }
@@ -183,14 +214,16 @@ impl RefreshTaskProvider for Collector {
             let blocks = p.target.blocks;
             if p.target.generation != target.generation
                 || p.probing
-                || p.next_probe_ms > now
-                || !p
-                    .slots
-                    .needs_collection(blocks, &config.codex_turn_state, now)
+                || (!p.refill_requested
+                    && (p.next_probe_ms > now
+                        || !p
+                            .slots
+                            .needs_collection(blocks, &config.codex_turn_state, now)))
             {
                 return Ok(());
             }
             p.probing = true;
+            p.refill_requested = false;
             (epoch, egresses, weights)
         };
         // Synchronous Drop also covers cancellation, timeout, and early storage
@@ -513,7 +546,11 @@ impl Drop for RoundGuard {
             })
         {
             p.probing = false;
-            p.next_probe_ms = chrono::Utc::now().timestamp_millis() + self.cooldown as i64 * 1000;
+            p.next_probe_ms = if p.refill_requested {
+                0
+            } else {
+                chrono::Utc::now().timestamp_millis() + self.cooldown as i64 * 1000
+            };
         }
     }
 }
@@ -680,6 +717,9 @@ impl Collector {
                     reason = admission.outcome;
                     replaced_fingerprint = admission.replaced_fingerprint;
                     if accepted {
+                        if !p.slots.has_suspected_invalid() {
+                            p.refill_requested = false;
+                        }
                         reason = "accepted";
                         p.accepted += 1;
                     }
@@ -717,6 +757,8 @@ impl Collector {
             is_compact: false,
             fingerprint,
             replaced_fingerprint,
+            refresh_trigger_fingerprint: None,
+            refill_requested: false,
             pool_size,
             attempted: outcome.attempted,
             usage_missing: outcome.attempted && !outcome.usage_reported,
@@ -936,6 +978,68 @@ mod tests {
     use base64::Engine as _;
 
     use super::*;
+
+    #[tokio::test]
+    async fn refresh_request_during_probe_survives_round_cooldown_and_waits_for_probe_slot() {
+        use super::super::tests::{auth, key, request};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let route = crate::provider::tests::codex_route_for_account("a", "token");
+        let selected = runtime
+            .select(
+                &key("k"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("selected");
+        let id = selected.partition.expect("id");
+        let target = {
+            let mut state = runtime.inner.lock();
+            let mut p = state.partitions.get_mut(&id).expect("pool");
+            p.probing = true;
+            p.refill_requested = true;
+            p.target.clone()
+        };
+        let provider = ProviderState::new(
+            Arc::new(crate::provider::tests::TestStore),
+            Arc::new(llm_access_core::store::EmptyProviderRouteStore),
+        );
+        let collector = Collector {
+            runtime: runtime.clone(),
+            deps: provider.dispatch_deps(),
+            proxy_store: Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+        };
+        let slot = runtime.probe_slot.try_acquire().expect("slot");
+        let guard = RoundGuard {
+            runtime: runtime.clone(),
+            id: id.clone(),
+            credential: target.credential,
+            generation: target.generation,
+            cooldown: 3600,
+        };
+        assert!(collector.urgent_tasks().is_empty());
+        drop(guard);
+        assert_eq!(
+            runtime
+                .inner
+                .lock()
+                .partitions
+                .get(&id)
+                .expect("pool")
+                .next_probe_ms,
+            0
+        );
+        assert!(collector.urgent_tasks().is_empty(), "no busy-loop while the slot is held");
+        drop(slot);
+        assert_eq!(collector.urgent_tasks().len(), 1);
+        let mut disabled = config.clone();
+        disabled.codex_turn_state.collection_enabled = false;
+        runtime.configure(&disabled);
+        assert!(collector.urgent_tasks().is_empty());
+    }
 
     #[test]
     fn weighted_draws_match_exact_probabilities_and_skip_zero_weights() {

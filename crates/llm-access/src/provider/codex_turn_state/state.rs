@@ -114,6 +114,7 @@ pub(super) struct Snapshot {
     pub egress: Egress,
     pub version: u64,
     pub source: TicketSource,
+    pub suspected_invalid_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -153,6 +154,7 @@ pub(crate) struct TicketStatus {
     pub expires_at_ms: i64,
     pub remaining_seconds: i64,
     pub usable: bool,
+    pub suspected_invalid_at_ms: Option<i64>,
     pub proxy_config_id: Option<String>,
     pub proxy_name: Option<String>,
     pub source: TicketSource,
@@ -207,14 +209,27 @@ impl Slots {
         }
         // All tickets use the same TTL: issuance order is also expiry order.
         let mut replaced_fingerprint = None;
-        if self.tickets.len() == MAX_TICKETS {
-            if ticket.issued_at_ms <= self.tickets[0].ticket.issued_at_ms {
+        let replacement = self
+            .tickets
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| {
+                (s.suspected_invalid_at_ms.is_none(), s.ticket.issued_at_ms, s.version)
+            })
+            .filter(|(_, s)| {
+                s.suspected_invalid_at_ms.is_some() || self.tickets.len() == MAX_TICKETS
+            })
+            .map(|(index, s)| (index, s.ticket.issued_at_ms, s.suspected_invalid_at_ms.is_some()));
+        if let Some((index, issued_at_ms, suspected)) = replacement {
+            if ticket.issued_at_ms < issued_at_ms
+                || (ticket.issued_at_ms == issued_at_ms && !suspected)
+            {
                 return Admission {
                     outcome: "not_newer",
                     replaced_fingerprint: None,
                 };
             }
-            replaced_fingerprint = Some(self.tickets.remove(0).ticket.fingerprint);
+            replaced_fingerprint = Some(self.tickets.remove(index).ticket.fingerprint);
         }
         self.version = self.version.saturating_add(1);
         self.tickets.push(Snapshot {
@@ -222,6 +237,7 @@ impl Slots {
             egress,
             version: self.version,
             source,
+            suspected_invalid_at_ms: None,
         });
         self.tickets
             .sort_by_key(|s| (s.ticket.issued_at_ms, s.version));
@@ -257,15 +273,35 @@ impl Slots {
     ) -> Option<Snapshot> {
         let now = now_ms.saturating_add(self.clock_skew_ms);
         self.retain(|s| s.ticket.accepted(now, blocks, config));
-        let promote = self.active().is_none_or(|active| {
-            config.refresh_mode == TurnStateRefreshMode::Standby
-                && now + config.refresh_before_seconds as i64 * 1000
-                    >= active.ticket.issued_at_ms + config.state_ttl_seconds as i64 * 1000
-        });
-        if promote {
-            self.active_version = self.tickets.last().map(|s| s.version);
-        }
+        // Reuse the earliest-expiring usable ticket. The standby threshold
+        // controls replenishment only, never rotation between healthy tickets.
+        self.active_version = self
+            .tickets
+            .iter()
+            .min_by_key(|s| (s.suspected_invalid_at_ms.is_some(), s.ticket.issued_at_ms, s.version))
+            .map(|s| s.version);
         self.active().cloned()
+    }
+
+    pub fn mark_suspected_invalid(&mut self, used: &Snapshot, now_ms: i64) -> bool {
+        let Some(snapshot) = self
+            .tickets
+            .iter_mut()
+            .find(|s| s.version == used.version && s.ticket.fingerprint == used.ticket.fingerprint)
+        else {
+            return false;
+        };
+        if snapshot.suspected_invalid_at_ms.is_some() {
+            return false;
+        }
+        snapshot.suspected_invalid_at_ms = Some(now_ms);
+        true
+    }
+
+    pub fn has_suspected_invalid(&self) -> bool {
+        self.tickets
+            .iter()
+            .any(|s| s.suspected_invalid_at_ms.is_some())
     }
 
     pub fn needs_collection(
@@ -276,6 +312,7 @@ impl Slots {
     ) -> bool {
         let active = self.acquire(blocks, config, now_ms);
         active.is_none()
+            || self.has_suspected_invalid()
             || (config.refresh_mode == TurnStateRefreshMode::Standby
                 && (self.tickets.len() < MAX_TICKETS
                     || self.tickets.first().is_some_and(|s| {
@@ -284,7 +321,7 @@ impl Slots {
                     })))
     }
 
-    /// A bad candidate says nothing about an already admitted ticket.
+    /// An unhealthy candidate does not invalidate an admitted ticket.
     pub fn response_rejected(
         &self,
         value: Option<&str>,
@@ -323,6 +360,7 @@ impl Slots {
                 proxy_config_id: s.egress.id.clone(),
                 proxy_name: s.egress.name.clone(),
                 source: s.source,
+                suspected_invalid_at_ms: s.suspected_invalid_at_ms,
                 active: Some(s.version) == self.active_version,
             }
         })
@@ -359,6 +397,8 @@ struct DiskTicket {
     egress: super::persistence::DiskEgress,
     version: u64,
     source: TicketSource,
+    #[serde(default)]
+    suspected_invalid_at_ms: Option<i64>,
 }
 impl DiskSlots {
     pub(super) fn len(&self) -> usize {
@@ -376,6 +416,7 @@ impl Slots {
                     egress: (&s.egress).into(),
                     version: s.version,
                     source: s.source,
+                    suspected_invalid_at_ms: s.suspected_invalid_at_ms,
                 })
                 .collect(),
             active_version: self.active_version,
@@ -398,6 +439,11 @@ impl Slots {
             clock_known: disk.clock_known,
             ..Self::default()
         };
+        let suspect_versions: std::collections::HashMap<_, _> = disk
+            .tickets
+            .iter()
+            .filter_map(|s| s.suspected_invalid_at_ms.map(|at| (s.version, at)))
+            .collect();
         for s in disk.tickets {
             let Ok(ticket) = Ticket::parse(&s.value) else {
                 continue;
@@ -422,6 +468,9 @@ impl Slots {
                 }
                 slots.version = slots.version.max(s.version);
             }
+        }
+        for snapshot in &mut slots.tickets {
+            snapshot.suspected_invalid_at_ms = suspect_versions.get(&snapshot.version).copied();
         }
         slots.version = slots.version.max(disk.version);
         slots.active_version = disk.active_version;

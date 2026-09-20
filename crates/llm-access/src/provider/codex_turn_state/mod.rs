@@ -88,6 +88,7 @@ struct Partition {
     last_used: Instant,
     next_probe_ms: i64,
     probing: bool,
+    refill_requested: bool,
     probes: u64,
     accepted: u64,
     business_responses: u64,
@@ -128,6 +129,7 @@ impl Default for RuntimeState {
 pub(crate) struct TurnStateRuntime {
     inner: Mutex<RuntimeState>,
     probe_slot: Semaphore,
+    refresh_waker: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
     dirty: Arc<tokio::sync::Notify>,
     persistence: persistence::Persistence,
 }
@@ -173,6 +175,8 @@ pub(crate) struct ProbeEvent {
     is_compact: bool,
     fingerprint: Option<String>,
     replaced_fingerprint: Option<String>,
+    refresh_trigger_fingerprint: Option<String>,
+    refill_requested: bool,
     pool_size: usize,
     attempted: bool,
     usage_missing: bool,
@@ -217,6 +221,7 @@ struct PartitionStatus {
     ticket_count: usize,
     ticket_capacity: usize,
     collecting: bool,
+    refill_requested: bool,
     next_probe_at_ms: i64,
     last_probe_at_ms: Option<i64>,
     last_used_at_ms: i64,
@@ -398,8 +403,15 @@ impl TurnStateRuntime {
                 last_inventory_ms: None,
             }),
             probe_slot: Semaphore::new(1),
+            refresh_waker: std::sync::OnceLock::new(),
             dirty: Arc::new(tokio::sync::Notify::new()),
             persistence: persistence::Persistence::default(),
+        }
+    }
+
+    fn wake_collector(&self) {
+        if let Some(waker) = self.refresh_waker.get() {
+            waker.notify_one();
         }
     }
 
@@ -571,6 +583,7 @@ impl TurnStateRuntime {
                     last_used: touched,
                     next_probe_ms: 0,
                     probing: false,
+                    refill_requested: false,
                     probes: 0,
                     accepted: 0,
                     business_responses: 0,
@@ -632,7 +645,7 @@ impl TurnStateRuntime {
                 "ticket": TicketObservation::new(&s.ticket.value, blocks),
                 "model": model, "version": s.version, "fingerprint": s.ticket.fingerprint, "blocks": s.ticket.blocks,
                 "issued_at_ms": s.ticket.issued_at_ms, "expires_at_ms": s.ticket.issued_at_ms + policy.state_ttl_seconds as i64 * 1000,
-                "request_kind": request_kind, "is_compact": is_compact, "is_guardian": is_guardian, "transport": "http", "ticket_source": s.source, "collection_proxy_config_id": s.egress.id, "proxy_config_id": selected.id, "proxy_name": selected.name});
+                "request_kind": request_kind, "is_compact": is_compact, "is_guardian": is_guardian, "transport": "http", "ticket_source": s.source, "suspected_invalid_at_ms": s.suspected_invalid_at_ms, "suspected_ticket_last_resort": s.suspected_invalid_at_ms.is_some(), "collection_proxy_config_id": s.egress.id, "proxy_config_id": selected.id, "proxy_name": selected.name});
             selected
         } else {
             diagnostic["outcome"] = json!(if !key.codex_turn_state_enabled {
@@ -771,6 +784,7 @@ impl TurnStateRuntime {
                     ticket_count: p.slots.len(),
                     ticket_capacity: MAX_TICKETS,
                     collecting: p.probing,
+                    refill_requested: p.refill_requested,
                     next_probe_at_ms: p.next_probe_ms,
                     last_probe_at_ms: p.last_probe_ms,
                     last_used_at_ms: p.last_used_ms,

@@ -7,6 +7,7 @@ import { asObject, compactNumber, formatTime, listAt, numberValue, pathValue, te
 
 export const turnStateOutcome = (value: unknown) => ({
   primary_unavailable: "主链路不可用，进入独立模型链", injected: "已注入", model_fallback: "缺票，进入独立模型链", turn_state_http_required: "缺票 fallback 需要 HTTP", ticket_unavailable: "暂无可用票据", key_disabled: "Key 已关闭", account_paused: "账号暂停",
+  suspected_invalid: "312 标记可能失效，已请求更新",
   waiting_for_collection: "等待采集", accepted: "已入池", duplicate: "票据已存在", not_newer: "未延长有效期", response_not_completed: "请求未完整成功", account_changed: "账号已变化", shape_mismatch: "块数不匹配", state_time_rejected: "时间校验失败",
   proxy_group_unavailable: "代理组无可用出口", transport_error: "网络失败", probe_timeout: "采集超时",
   incomplete_response: "响应未完成", missing_state_header: "响应没有票据", invalid_state_envelope: "票据格式不符",
@@ -20,7 +21,7 @@ function TicketCell({ value, ttl }: { value: JsonValue | undefined; ttl: number 
   const ticket = asObject(value);
   if (!ticket.fingerprint) return <span className="muted">无票据</span>;
   const remaining = numberValue(ticket.remaining_seconds);
-  return <div style={{ minWidth: 150 }}><Pill tone={ticket.usable ? "success" : "warning"}>{ticket.usable ? `健康可用 · 剩余 ${Math.floor(remaining / 60)} 分钟` : "不可用"}</Pill><ProgressBar value={100 * remaining / ttl} /><small className="mono">v{text(ticket.version)} · {text(ticket.fingerprint)}</small><div className="small">{ticket.source === "business" ? "业务回票" : "后台采集"}{ticket.active ? " · 当前使用" : ""}</div><div className="small">{text(ticket.proxy_name, "账号出口")} · {text(ticket.blocks)} blocks</div><TurnStateTicketDetail value={ticket.ticket} /></div>;
+  return <div style={{ minWidth: 150 }}><Pill tone={ticket.usable && !ticket.suspected_invalid_at_ms ? "success" : "warning"}>{!ticket.usable ? "不可用" : ticket.suspected_invalid_at_ms ? `可能已失效 · 仅作最后备选 · 剩余 ${Math.floor(remaining / 60)} 分钟` : `健康可用 · 剩余 ${Math.floor(remaining / 60)} 分钟`}</Pill><ProgressBar value={100 * remaining / ttl} /><small className="mono">v{text(ticket.version)} · {text(ticket.fingerprint)}</small><div className="small">{ticket.source === "business" ? "业务回票" : "后台采集"}{ticket.active ? " · 当前使用" : ""}</div><div className="small">{text(ticket.proxy_name, "账号出口")} · {text(ticket.blocks)} blocks</div>{ticket.suspected_invalid_at_ms ? <div className="small">标记时间：{formatTime(ticket.suspected_invalid_at_ms)}</div> : null}<TurnStateTicketDetail value={ticket.ticket} /></div>;
 }
 
 export function TurnStatePage() {
@@ -59,7 +60,7 @@ export function TurnStatePage() {
     { key: "account_name", label: "Codex 账号", render: (r) => <><strong>{text(r.account_name)}</strong><div className="small">期望 {text(r.expected_length)} 字符 · {text(r.expected_blocks)} blocks</div></> },
     { key: "active", label: "Active", render: (r) => <TicketCell value={r.active} ttl={numberValue(config.state_ttl_seconds, 3600)} /> },
     { key: "tickets", label: "票据池（到期顺序）", render: (r) => <details><summary>{text(r.ticket_count, "0")} / {text(r.ticket_capacity, "5")} 张 · 展开查看</summary>{listAt(r, "tickets").map((ticket) => <div key={text(ticket.fingerprint)} style={{ marginTop: 8 }}><TicketCell value={ticket} ttl={numberValue(config.state_ttl_seconds, 3600)} /></div>)}</details> },
-    { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
+    { key: "last_result", label: "采集状态", render: (r) => <><Pill tone={r.collecting ? "info" : r.rejected_status ? "danger" : "neutral"}>{r.collecting ? "采集中" : r.refill_requested ? "等待立即补票" : turnStateOutcome(r.last_result)}</Pill><div className="small">{r.rejected_status ? `暂停：HTTP ${text(r.rejected_status)}` : `采集冷却至 ${numberValue(r.next_probe_at_ms) ? formatTime(r.next_probe_at_ms) : "待调度"}`}</div></> },
     { key: "gc_expires_at_ms", label: "闲置回收", render: (r) => <><div>剩余 {Math.ceil(numberValue(r.gc_remaining_seconds) / 60)} 分钟</div><div className="small">最近请求：{formatTime(r.last_used_at_ms)}</div><div className="small">预计回收：{formatTime(r.gc_expires_at_ms)}</div></> },
     { key: "accepted", label: "采集 / 接受 / 注入", render: (r) => `${compactNumber(r.probes)} / ${compactNumber(r.accepted)} / ${compactNumber(r.injections)}` },
     { key: "business_accepted", label: "业务回票 / 入池", render: (r) => `${compactNumber(r.business_responses)} / ${compactNumber(r.business_accepted)}` },
@@ -67,7 +68,7 @@ export function TurnStatePage() {
     { key: "clock_skew_seconds", label: "上游时钟偏移", render: (r) => r.clock_known ? `${text(r.clock_skew_seconds)} 秒` : "尚未校时" },
   ];
   return <>
-    <PageHeader eyebrow="Codex" title="Turn State" description="账号级采集与 Key 注入" meta={<span>账号共享票据 · 每 15 秒刷新</span>} actions={<><button onClick={() => { setSettings(structuredClone(config)); setDialogError(null); }}>采集与注入策略</button><RefreshButton loading={loading} onClick={() => void load()} /></>} />
+    <PageHeader eyebrow="Codex" title="Turn State" description="账号级采集与 Key 注入" meta={<span>优先未标记票据，同类按最早到期复用 · 每 15 秒刷新</span>} actions={<><button onClick={() => { setSettings(structuredClone(config)); setDialogError(null); }}>采集与注入策略</button><RefreshButton loading={loading} onClick={() => void load()} /></>} />
     {error ? <ErrorNotice error={error} /> : null}
     <StatStrip items={[
       { label: "后台采集", value: config.collection_enabled ? "已开启" : "已关闭", hint: `${text(config.refresh_mode)} · ${text(config.collection_model)}` },
@@ -111,7 +112,7 @@ export function TurnStatePage() {
         { key: "selection", label: "轮次 / 抽取概率", render: (r) => r.selection ? <><div className="mono">{text(pathValue(r, "selection.round_id"))}</div><small>第 {text(pathValue(r, "selection.attempt"))} 次 · 权重 {text(pathValue(r, "selection.weight"))} / {text(pathValue(r, "selection.total_weight"))}</small></> : "—" },
         { key: "result", label: "结果", render: (r) => <Pill tone={r.result === "accepted" ? "success" : "warning"}>{turnStateOutcome(r.result)}</Pill> },
         { key: "ticket", label: "票据长度 / 原文", render: (r) => <TurnStateTicketDetail value={r.ticket} /> },
-        { key: "fingerprint", label: "票据 / 被替换票据", render: (r) => <span className="mono">{text(r.fingerprint)}{r.replaced_fingerprint ? ` ← ${text(r.replaced_fingerprint)}` : ""}</span> }, { key: "pool_size", label: "可用票据张数" },
+        { key: "fingerprint", label: "票据 / 被替换票据", render: (r) => <span className="mono">{text(r.fingerprint)}{r.replaced_fingerprint ? ` ← ${text(r.replaced_fingerprint)}` : ""}{r.refresh_trigger_fingerprint ? ` · 疑似失效 ${text(r.refresh_trigger_fingerprint)}` : ""}{r.refill_requested ? " · 已请求补票" : ""}</span> }, { key: "pool_size", label: "可用票据张数" },
         { key: "http_status", label: "HTTP" }, { key: "blocks", label: "Blocks" }, { key: "duration_ms", label: "耗时 ms" },
         { key: "issued_at_ms", label: "签发 / 到期", render: (r) => r.issued_at_ms ? <>{formatTime(r.issued_at_ms)}<br />{formatTime(r.expires_at_ms)}</> : "—" },
         { key: "input_tokens", label: "Input / Output", render: (r) => r.source === "business" ? "计入业务 Usage" : r.usage_missing ? "上游未报告" : r.attempted === false ? "未请求" : `${compactNumber(r.input_tokens)} / ${compactNumber(r.output_tokens)}` },

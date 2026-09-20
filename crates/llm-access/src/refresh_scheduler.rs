@@ -27,7 +27,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
 const DEFAULT_BACKGROUND_REFRESH_WORKERS: usize = 4;
 const MAX_BACKGROUND_REFRESH_WORKERS: usize = 512;
@@ -97,6 +97,15 @@ impl RefreshTask {
 #[async_trait]
 pub(crate) trait RefreshTaskProvider: Send + Sync + 'static {
     fn name(&self) -> &'static str;
+
+    fn set_waker(&self, _waker: Arc<Notify>) {}
+
+    /// Pending explicit refreshes bypass the periodic deadline. Providers keep
+    /// them pending until work starts, including while the same task is
+    /// running.
+    fn urgent_tasks(&self) -> Vec<RefreshTask> {
+        Vec::new()
+    }
 
     async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>>;
 
@@ -249,10 +258,19 @@ pub(crate) fn spawn_refresh_scheduler(
         "starting background refresh scheduler"
     );
     let state = Arc::new(Mutex::new(SchedulerState::default()));
+    let waker = Arc::new(Notify::new());
+    for provider in &providers {
+        provider.set_waker(waker.clone());
+    }
     let (sender, receiver) = mpsc::channel(config.channel_capacity.max(config.worker_count));
     let receiver = Arc::new(Mutex::new(receiver));
     for worker_index in 0..config.worker_count {
-        tokio::spawn(refresh_worker_loop(worker_index, Arc::clone(&receiver), Arc::clone(&state)));
+        tokio::spawn(refresh_worker_loop(
+            worker_index,
+            Arc::clone(&receiver),
+            Arc::clone(&state),
+            waker.clone(),
+        ));
     }
     tokio::spawn(dispatcher_loop(
         providers,
@@ -260,6 +278,7 @@ pub(crate) fn spawn_refresh_scheduler(
         state,
         config.dispatch_tick,
         config.inventory_refresh_interval,
+        waker,
     ));
 }
 
@@ -269,10 +288,14 @@ async fn dispatcher_loop(
     state: Arc<Mutex<SchedulerState>>,
     dispatch_tick: Duration,
     inventory_refresh_interval: Duration,
+    waker: Arc<Notify>,
 ) {
     loop {
         dispatch_due_tasks_once(&providers, &sender, &state, inventory_refresh_interval).await;
-        tokio::time::sleep(dispatch_tick).await;
+        tokio::select! {
+            _ = tokio::time::sleep(dispatch_tick) => {},
+            _ = waker.notified() => {},
+        }
     }
 }
 
@@ -295,6 +318,26 @@ async fn dispatch_due_tasks_once_at(
 ) {
     if providers.is_empty() {
         return;
+    }
+    // Do not wait for inventory discovery or a previous periodic deadline.
+    // The same queued/running set deduplicates both explicit and periodic work.
+    for provider in providers {
+        for task in provider.urgent_tasks() {
+            let mut state = state.lock().await;
+            if state.queued_or_running.contains(&task.key) {
+                continue;
+            }
+            state.next_due_at_ms.remove(&task.key);
+            state.claim_if_due(&task, now);
+            let queued = QueuedRefreshTask {
+                provider: provider.clone(),
+                task,
+            };
+            if let Err(error) = sender.try_send(queued) {
+                state.release(&error.into_inner().task.key);
+                return;
+            }
+        }
     }
     // Load each inventory once, then borrow its tasks while dispatching. A busy
     // provider must not prevent another provider's discovery or enqueue work.
@@ -412,6 +455,7 @@ async fn refresh_worker_loop(
     worker_index: usize,
     receiver: Arc<Mutex<mpsc::Receiver<QueuedRefreshTask>>>,
     state: Arc<Mutex<SchedulerState>>,
+    waker: Arc<Notify>,
 ) {
     loop {
         let Some(job) = receive_next_job(&receiver).await else {
@@ -441,6 +485,9 @@ async fn refresh_worker_loop(
             });
         let next_due = now_ms().saturating_add(duration_ms(delay));
         state.lock().await.complete(&key, next_due);
+        // Also retries urgent work that arrived during this refresh or while
+        // the bounded queue / a provider's concurrency budget was occupied.
+        waker.notify_one();
         tracing::debug!(
             worker_index,
             provider = key.provider,
@@ -529,6 +576,89 @@ mod tests {
         assert_eq!(normalize_worker_count(Some("0")), 1);
         assert_eq!(normalize_worker_count(Some("invalid")), 4);
         assert_eq!(normalize_worker_count(Some("9999")), 512);
+    }
+
+    #[tokio::test]
+    async fn explicit_refresh_wakes_dispatcher_and_survives_an_inflight_refresh() {
+        use std::sync::{atomic::AtomicBool, OnceLock};
+        struct RequestedProvider {
+            pending: AtomicBool,
+            waker: OnceLock<Arc<Notify>>,
+            starts: mpsc::UnboundedSender<()>,
+            release: tokio::sync::Semaphore,
+        }
+        #[async_trait]
+        impl RefreshTaskProvider for RequestedProvider {
+            fn name(&self) -> &'static str {
+                "requested"
+            }
+            fn set_waker(&self, waker: Arc<Notify>) {
+                self.waker.set(waker).expect("once");
+            }
+            fn urgent_tasks(&self) -> Vec<RefreshTask> {
+                if self.pending.load(Ordering::SeqCst) {
+                    vec![RefreshTask::new(self.name(), "account")]
+                } else {
+                    vec![]
+                }
+            }
+            async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+                Ok(vec![])
+            }
+            async fn refresh_task(&self, _: &RefreshTask) -> anyhow::Result<()> {
+                self.pending.store(false, Ordering::SeqCst);
+                self.starts.send(()).expect("receiver");
+                self.release.acquire().await.expect("permit").forget();
+                Ok(())
+            }
+            async fn next_delay(&self, _: &RefreshTask) -> anyhow::Result<Duration> {
+                Ok(Duration::from_secs(3600))
+            }
+        }
+        let (starts, mut started) = mpsc::unbounded_channel();
+        let provider = Arc::new(RequestedProvider {
+            pending: AtomicBool::new(false),
+            waker: OnceLock::new(),
+            starts,
+            release: tokio::sync::Semaphore::new(0),
+        });
+        spawn_refresh_scheduler(vec![provider.clone()], RefreshSchedulerConfig {
+            worker_count: 2,
+            channel_capacity: 2,
+            dispatch_tick: Duration::from_secs(3600),
+            inventory_refresh_interval: Duration::from_secs(3600),
+        });
+        // Let the dispatcher enter its one-hour sleep with an empty inventory.
+        tokio::task::yield_now().await;
+        let wake = || {
+            provider.pending.store(true, Ordering::SeqCst);
+            provider.waker.get().expect("registered").notify_one();
+        };
+        wake();
+        tokio::time::timeout(Duration::from_secs(1), started.recv())
+            .await
+            .expect("immediate first refresh")
+            .expect("start");
+        wake();
+        // The pending request must not create concurrent work for the account.
+        assert!(tokio::time::timeout(Duration::from_millis(20), started.recv())
+            .await
+            .is_err());
+        provider.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(1), started.recv())
+            .await
+            .expect("in-flight request survives completion")
+            .expect("start");
+        provider.release.add_permits(1);
+        assert!(tokio::time::timeout(Duration::from_millis(20), started.recv())
+            .await
+            .is_err());
+        wake();
+        tokio::time::timeout(Duration::from_secs(1), started.recv())
+            .await
+            .expect("bypasses previous one-hour next due")
+            .expect("start");
+        provider.release.add_permits(1);
     }
 
     #[test]
@@ -776,7 +906,14 @@ mod tests {
         }
         drop(sender);
         let workers = (0..2)
-            .map(|i| tokio::spawn(refresh_worker_loop(i, receiver.clone(), state.clone())))
+            .map(|i| {
+                tokio::spawn(refresh_worker_loop(
+                    i,
+                    receiver.clone(),
+                    state.clone(),
+                    Arc::new(Notify::new()),
+                ))
+            })
             .collect::<Vec<_>>();
         starts.recv().await.expect("worker should start");
         starts.recv().await.expect("worker should start");

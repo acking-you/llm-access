@@ -331,3 +331,68 @@ fn invalid_typed_replay_ids_are_omitted_without_losing_plaintext_or_tool_pairing
         }
     }
 }
+
+#[test]
+fn fallback_reasoning_replay_cannot_send_content_or_cursor_sentinel_to_codex() {
+    let native = json!({"type":"reasoning","id":"rs_native","summary":[{"type":"summary_text","text":"native summary"}],"encrypted_content":"native-opaque-payload"});
+    let mut native_with_output = native.clone();
+    native_with_output["content"] = json!([{"type":"reasoning_text","text":"output-only text"}]);
+    let call = json!({"type":"function_call","id":"fc_kept","call_id":"call_kept","name":"lookup","arguments":"{}"});
+    let output = json!({"type":"function_call_output","id":"fco_kept","call_id":"call_kept","output":"result"});
+    let message = json!({"type":"message","role":"assistant","id":"msg_kept","content":[{"type":"output_text","text":"visible answer"}]});
+    let mut input: Vec<_> = (0..257)
+        .map(|_| json!({"role":"user","content":"history"}))
+        .collect();
+    input.extend([
+        json!({"id":"rs_resp_fallback_0","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"fallback reasoning"}],"encrypted_content":"cursor-proxy"}),
+        native_with_output, call.clone(), output.clone(), message.clone(),
+        json!({"role":"user","content":"continue"}),
+    ]);
+    let mut expected: Vec<_> = input[..257].to_vec();
+    expected.extend([native, call, output, message, input.last().expect("last").clone()]);
+    for model in ["gpt-5.5", "gpt-6-astra"] {
+        let body = json!({"model":model,"input":input});
+        let mut variants = Vec::new();
+        for path in ["/v1/responses", "/v1/responses/compact", "/v1/guardian-classifier"] {
+            let prepared = prepare_gateway_request_from_bytes(
+                path,
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("prepare");
+            let aligned = align_responses_store_with_upstream(
+                &prepared,
+                "https://chatgpt.com/backend-api/codex",
+            )
+            .expect("align");
+            assert_eq!(
+                aligned.request_body,
+                align_responses_store_with_upstream(
+                    &aligned,
+                    "https://chatgpt.com/backend-api/codex"
+                )
+                .expect("repeat")
+                .request_body
+            );
+            variants.push(serde_json::from_slice::<Value>(&aligned.request_body).expect("json"));
+        }
+        let mut ws = body;
+        ws["type"] = json!("response.create");
+        prepare_responses_websocket_request(&mut ws, CodexRequestPolicy::new("0.153.4"))
+            .expect("ws");
+        variants.push(ws);
+        for wire in variants {
+            let history: Vec<_> = wire["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .filter(|item| item["type"] != "additional_tools" && item["role"] != "developer")
+                .cloned()
+                .collect();
+            assert_eq!(history, expected);
+        }
+    }
+}

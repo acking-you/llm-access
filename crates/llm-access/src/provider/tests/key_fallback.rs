@@ -186,6 +186,7 @@ async fn invoke(
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
 async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_ticket_arrives() {
+    const MISSING_ACCOUNTS: usize = 32;
     const HEADER: &str = "x-codex-turn-state";
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
@@ -218,8 +219,11 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
     store.codex_fallback.lock().expect("policy").enabled = false;
     store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
     let route = codex_route_for_account("ticket-account", "token");
-    state.route_store = Arc::new(StaticRouteStore {
-        codex_route: route.clone(),
+    state.route_store = Arc::new(StaticMultiCodexRouteStore {
+        codex_routes: (0..MISSING_ACCOUNTS)
+            .map(|i| codex_route_for_account(&format!("missing-{i}"), "missing-token"))
+            .chain(std::iter::once(route.clone()))
+            .collect(),
         kiro_route: static_kiro_route(),
     });
     for (index, endpoint) in [
@@ -256,7 +260,17 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
         let events = store.usage_events.lock().expect("events");
         assert_eq!(events.len(), 15);
         for chain in events.chunks(3) {
-            assert!(chain[0].client_request_body_json.is_some());
+            assert!(chain[0].full_request_json.is_some());
+            assert_eq!(
+                chain
+                    .iter()
+                    .map(|event| usize::from(event.client_request_body_json.is_some())
+                        + usize::from(event.full_request_json.is_some())
+                        + usize::from(event.upstream_request_body_json.is_some()))
+                    .sum::<usize>(),
+                1,
+                "exactly one full body field across all account/model attempts"
+            );
             assert!(chain[1..]
                 .iter()
                 .all(|event| event.client_request_body_json.is_none()
@@ -265,6 +279,24 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
             let first: serde_json::Value =
                 serde_json::from_str(chain[0].routing_diagnostics_json.as_deref().expect("diag"))
                     .expect("json");
+            let skips = first["codex_session_events"]
+                .as_array()
+                .expect("account skips")
+                .iter()
+                .filter(|event| event["reason"] == "turn_state_unavailable")
+                .collect::<Vec<_>>();
+            assert_eq!(skips.len(), 32, "shared diagnostic event history remains bounded");
+            assert_eq!(
+                first["codex_turn_state_attempts"]
+                    .as_array()
+                    .expect("ticket attempts")
+                    .len(),
+                MISSING_ACCOUNTS + 1,
+                "all Codex candidates precede model fallback"
+            );
+            assert!(skips
+                .iter()
+                .all(|event| event["upstream_attempted"] == false));
             for (index, event) in chain.iter().enumerate() {
                 let diag: serde_json::Value =
                     serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
@@ -348,10 +380,29 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
         .as_ref()
         .expect("feedback")
         .routing_diagnostics(StatusCode::OK, &meta);
-    let (status, _) = invoke(state, "/v1/responses", false, "hello").await;
+    let (status, _) = invoke(state.clone(), "/v1/responses", false, "hello").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(codex_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls.lock().expect("calls").len(), 10);
+    wait_for_usage_event_count(store.as_ref(), 16).await;
+    {
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 16, "account skips share one primary Usage");
+        let event = events.last().expect("Codex success");
+        assert!(event.error_message.is_none());
+        let diag: serde_json::Value =
+            serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
+                .expect("json");
+        assert_eq!(diag["codex_turn_state"]["account_name"], "ticket-account");
+        assert_eq!(diag["codex_turn_state"]["injected"], true);
+        assert_eq!(
+            diag["codex_turn_state_attempts"]
+                .as_array()
+                .expect("attempts")
+                .len(),
+            MISSING_ACCOUNTS + 1
+        );
+    }
     match previous {
         Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
         None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),

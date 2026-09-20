@@ -244,7 +244,7 @@ fn invalid_response_keeps_every_unexpired_ticket_and_active_selection() {
     let promoted = slots
         .acquire(10, &config, now + 2_401_000)
         .expect("valid test fixture");
-    assert_ne!(old.version, promoted.version);
+    assert_eq!(old.version, promoted.version);
     assert!(slots.response_rejected(Some("invalid"), 10, &config, now + 2_402_000));
     assert_eq!(
         slots
@@ -364,6 +364,7 @@ fn wire_injection_is_header_only_for_http_and_metadata_for_websocket() {
         credential: None,
         expected_blocks: 10,
         snapshot: Some(Snapshot {
+            suspected_invalid_at_ms: None,
             ticket: value.clone(),
             egress: egress(),
             version: 1,
@@ -958,7 +959,7 @@ fn invalid_business_tickets_do_not_evict_any_of_five_healthy_tickets() {
     }
     let before = runtime.status(&config)["sessions"][0]["tickets"].clone();
     for value in
-        ["invalid".to_owned(), ticket(now, 11, 90).value, ticket(now - 3_600_000, 10, 91).value]
+        ["invalid".to_owned(), ticket(now, 12, 90).value, ticket(now - 3_600_000, 10, 91).value]
     {
         let injection = runtime
             .select(&key("k"), &route, &auth("token"), &prepared, &HeaderMap::new(), &config)
@@ -992,4 +993,185 @@ fn invalid_business_tickets_do_not_evict_any_of_five_healthy_tickets() {
     assert_eq!(after["sessions"][0]["ticket_count"], 5);
     assert_eq!(after["sessions"][0]["tickets"][0]["fingerprint"], before[1]["fingerprint"]);
     assert_eq!(after["sessions"][0]["tickets"][4]["fingerprint"], ticket(now, 10, 99).fingerprint);
+}
+
+
+#[test]
+fn earliest_expiry_is_reused_in_both_modes_even_when_arrivals_are_out_of_order() {
+    let now = 1_800_000_000_000;
+    for refresh_mode in [TurnStateRefreshMode::Standby, TurnStateRefreshMode::OnDemand] {
+        let config = CodexTurnStateConfig {
+            refresh_mode,
+            ..Default::default()
+        };
+        let mut slots = Slots::default();
+        for (age, salt) in [(0, 1), (-10_000, 2), (-20_000, 3)] {
+            slots.offer(
+                ticket(now + age, 10, salt),
+                egress(),
+                10,
+                &config,
+                now,
+                TicketSource::Background,
+            );
+        }
+        let oldest = ticket(now - 20_000, 10, 3);
+        for elapsed in [0, 1000, 2_500_000, 3_549_000] {
+            let selected = slots.acquire(10, &config, now + elapsed).expect("usable");
+            assert_eq!(selected.ticket.fingerprint, oldest.fingerprint);
+        }
+        assert_eq!(
+            slots
+                .acquire(10, &config, now + 3_550_000)
+                .expect("next")
+                .ticket
+                .fingerprint,
+            ticket(now - 10_000, 10, 2).fingerprint
+        );
+    }
+}
+
+#[test]
+fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_tickets() {
+    let now = 1_800_000_000_000;
+    for count in [2, 5] {
+        let config = CodexTurnStateConfig {
+            refresh_mode: TurnStateRefreshMode::OnDemand,
+            ..Default::default()
+        };
+        let mut slots = Slots::default();
+        for salt in 0..count {
+            slots.offer(
+                ticket(now + i64::from(salt) * 1000, 10, salt),
+                egress(),
+                10,
+                &config,
+                now,
+                TicketSource::Background,
+            );
+        }
+        let oldest = slots.acquire(10, &config, now).expect("oldest");
+        let newest = slots
+            .tickets_status(10, &config, now)
+            .last()
+            .expect("newest")
+            .version;
+        // Mark the newest to prove replacement priority is suspicion first.
+        let mut marked = oldest.clone();
+        marked.version = newest;
+        marked.ticket = ticket(now + i64::from(count - 1) * 1000, 10, count - 1);
+        assert!(slots.mark_suspected_invalid(&marked, now));
+        assert!(!slots.mark_suspected_invalid(&marked, now), "duplicate suspicion coalesces");
+        assert_eq!(slots.len(), usize::from(count));
+        assert_eq!(
+            slots
+                .acquire(10, &config, now)
+                .expect("healthy first")
+                .version,
+            oldest.version
+        );
+        assert!(slots.needs_collection(10, &config, now));
+        for invalid in [ticket(now, 11, 99), ticket(now - 3_700_000, 10, 98)] {
+            assert!(!slots
+                .offer(invalid, egress(), 10, &config, now, TicketSource::Background)
+                .accepted());
+            assert_eq!(slots.len(), usize::from(count));
+        }
+        let added = slots.offer(
+            ticket(now + 10_000, 10, 90),
+            egress(),
+            10,
+            &config,
+            now,
+            TicketSource::Background,
+        );
+        assert!(added.accepted());
+        assert_eq!(added.replaced_fingerprint, Some(marked.ticket.fingerprint.clone()));
+        assert_eq!(slots.len(), usize::from(count));
+        assert!(
+            !slots.mark_suspected_invalid(&marked, now),
+            "late response cannot mark replacement"
+        );
+        assert!(!slots.has_suspected_invalid());
+        // All retained suspects remain a last resort, still earliest-expiry first.
+        for item in slots.tickets_status(10, &config, now) {
+            let mut item_snapshot = oldest.clone();
+            item_snapshot.version = item.version;
+            item_snapshot.ticket = Ticket::parse(&item.ticket.value).expect("ticket");
+            assert!(slots.mark_suspected_invalid(&item_snapshot, now));
+        }
+        assert_eq!(
+            slots
+                .acquire(10, &config, now)
+                .expect("last resort")
+                .version,
+            oldest.version
+        );
+    }
+}
+
+#[tokio::test]
+async fn response_312_marks_and_wakes_before_completion_even_on_failed_response() {
+    let runtime = Arc::new(TurnStateRuntime::default());
+    let config = AdminRuntimeConfig::default();
+    let route = super::super::tests::codex_route_for_account("a", "token");
+    let select = || {
+        runtime
+            .select(
+                &key("k"),
+                &route,
+                &auth("token"),
+                &request("gpt-5.5"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("select")
+    };
+    let initial = select();
+    let now = chrono::Utc::now().timestamp_millis();
+    for salt in 0..5 {
+        offer(&runtime, &initial, ticket(now - 60_000 + i64::from(salt) * 1000, 10, salt));
+    }
+    let used = select();
+    let waker = Arc::new(tokio::sync::Notify::new());
+    runtime.refresh_waker.set(waker.clone()).expect("waker");
+    runtime
+        .inner
+        .lock()
+        .partitions
+        .get_mut(initial.partition.as_ref().expect("id"))
+        .expect("pool")
+        .next_probe_ms = now + 600_000;
+    let mut headers = HeaderMap::new();
+    headers.insert(HEADER, ticket(now, 11, 99).value.parse().expect("312"));
+    let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    runtime.observe(&used, &headers, 503, &mut meta);
+    tokio::time::timeout(Duration::from_millis(100), waker.notified())
+        .await
+        .expect("immediate wake");
+    let status = runtime.status(&config);
+    assert_eq!(status["sessions"][0]["ticket_count"], 5);
+    assert_eq!(status["sessions"][0]["refill_requested"], true);
+    assert_eq!(status["sessions"][0]["next_probe_at_ms"], 0);
+    assert_eq!(status["recent_events"][0]["result"], "suspected_invalid");
+    assert_eq!(
+        status["recent_events"][0]["refresh_trigger_fingerprint"],
+        used.snapshot.as_ref().expect("used").ticket.fingerprint
+    );
+    let result = meta
+        .codex_turn_state_feedback
+        .as_ref()
+        .expect("feedback")
+        .routing_diagnostics(axum::http::StatusCode::SERVICE_UNAVAILABLE, &meta);
+    let result: Value = serde_json::from_str(&result).expect("json");
+    assert_eq!(result["codex_turn_state_collection"]["refill_requested"], true);
+    assert_eq!(result["codex_turn_state_collection"]["outcome"], "suspected_invalid");
+    assert_ne!(select().value(), used.value());
+    let mut duplicate = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    runtime.observe(&used, &headers, 200, &mut duplicate);
+    assert_eq!(runtime.status(&config)["sessions"][0]["ticket_count"], 5);
+    assert_eq!(runtime.status(&config)["totals"]["business_responses"], 1);
+    assert!(tokio::time::timeout(Duration::from_millis(10), waker.notified())
+        .await
+        .is_err());
 }

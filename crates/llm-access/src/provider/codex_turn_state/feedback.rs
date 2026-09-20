@@ -22,6 +22,7 @@ pub(crate) struct ResponseFeedback {
     headers_received_at_ms: i64,
     completed: AtomicBool,
     result: OnceLock<Value>,
+    refresh_request: Option<Value>,
 }
 
 impl std::fmt::Debug for ResponseFeedback {
@@ -44,7 +45,7 @@ impl ResponseFeedback {
                 selected.insert(name, value.clone());
             }
         }
-        Self {
+        let mut feedback = Self {
             runtime,
             injection,
             headers: selected,
@@ -52,7 +53,98 @@ impl ResponseFeedback {
             headers_received_at_ms: chrono::Utc::now().timestamp_millis(),
             completed: AtomicBool::new(false),
             result: OnceLock::new(),
+            refresh_request: None,
+        };
+        feedback.refresh_request = feedback.request_refresh_at_headers();
+        feedback
+    }
+
+    fn request_refresh_at_headers(&self) -> Option<Value> {
+        let used = self.injection.snapshot.as_ref()?;
+        let value = self.headers.get(HEADER)?.to_str().ok()?;
+        let ticket = Ticket::parse(value).ok()?;
+        if used.ticket.blocks != 10 || ticket.blocks != 11 {
+            return None;
         }
+        let id = self.injection.partition.as_ref()?;
+        let now = self.headers_received_at_ms;
+        let _changed = super::persistence::DirtyOnDrop(&self.runtime.dirty);
+        let mut state = self.runtime.inner.lock();
+        if state.epoch != self.injection.epoch {
+            return None;
+        }
+        let config = state.config.clone();
+        let mut p = state.partitions.get_mut(id).filter(|p| {
+            p.target.generation == self.injection.generation
+                && Some(&p.target.credential) == self.injection.credential.as_ref()
+        })?;
+        p.slots.observe_time(&self.headers, now);
+        let blocks = p.target.blocks;
+        p.slots.acquire(blocks, &config, now);
+        if !p.slots.mark_suspected_invalid(used, now) {
+            return None;
+        }
+        p.slots.acquire(blocks, &config, now);
+        p.shape_rejections += 1;
+        p.business_responses += 1;
+        p.refill_requested = true;
+        p.next_probe_ms = 0;
+        p.last_result = "suspected_invalid";
+        let pool_size = p.slots.len();
+        drop(p);
+        state.totals.business_responses += 1;
+        let event = ProbeEvent {
+            ticket: Some(TicketObservation::new(value, blocks)),
+            proxy: Some(self.injection.response_egress.diagnostic(&state.proxies)),
+            event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+            selection: None,
+            issued_at_ms: Some(ticket.issued_at_ms),
+            expires_at_ms: None,
+            source: TicketSource::Business,
+            request_kind: self.injection.diagnostic["request_kind"]
+                .as_str()
+                .unwrap_or("other")
+                .into(),
+            is_compact: self.injection.diagnostic["is_compact"] == true,
+            fingerprint: Some(ticket.fingerprint.clone()),
+            replaced_fingerprint: None,
+            refresh_trigger_fingerprint: Some(used.ticket.fingerprint.clone()),
+            refill_requested: true,
+            pool_size,
+            attempted: true,
+            usage_missing: false,
+            at_ms: now,
+            account_name: self.injection.diagnostic["account_name"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            model: self.injection.diagnostic["model"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            proxy_config_id: self.injection.response_egress.id.clone(),
+            proxy_name: self.injection.response_egress.name.clone(),
+            result: "suspected_invalid",
+            http_status: Some(self.upstream_status),
+            blocks: Some(ticket.blocks),
+            duration_ms: 0,
+            input_tokens: 0,
+            input_cached_tokens: 0,
+            output_tokens: 0,
+        };
+        state.events.push_front(event);
+        state.events.truncate(200);
+        drop(state);
+        self.runtime.wake_collector();
+        tracing::info!(account = %self.injection.diagnostic["account_name"],
+            fingerprint = %used.ticket.fingerprint, pool_size,
+            "codex turn-state retained after 312 response; requested immediate renewal");
+        Some(
+            json!({"outcome": "suspected_invalid", "response_state_rejected": true, "used_ticket_retained": true, "suspected_invalid_at_ms": now,
+            "refresh_trigger_fingerprint": used.ticket.fingerprint, "refill_requested": true,
+            "collection_enabled": config.collection_enabled,
+            "fingerprint": ticket.fingerprint, "blocks": ticket.blocks, "pool_size": pool_size}),
+        )
     }
 
     pub(crate) fn mark_completed(&self) {
@@ -87,6 +179,13 @@ impl ResponseFeedback {
             .and_then(|value| value.to_str().ok())
             .map(|value| TicketObservation::new(value, self.injection.expected_blocks));
         result["ticket"] = json!(observed);
+        if let Some(refresh_request) = &self.refresh_request {
+            result
+                .as_object_mut()
+                .expect("object")
+                .extend(refresh_request.as_object().expect("object").clone());
+            return result;
+        }
         if !status.is_success()
             || !(200..300).contains(&self.upstream_status)
             || !self.completed.load(Ordering::Acquire)
@@ -154,6 +253,9 @@ impl ResponseFeedback {
             },
             Err(reason) => reason,
         };
+        if accepted && !p.slots.has_suspected_invalid() {
+            p.refill_requested = false;
+        }
         p.business_accepted += u64::from(accepted);
         let pool_size = p.slots.len();
         state.totals.business_responses += 1;
@@ -183,6 +285,8 @@ impl ResponseFeedback {
             is_compact: self.injection.diagnostic["is_compact"] == true,
             fingerprint,
             replaced_fingerprint,
+            refresh_trigger_fingerprint: None,
+            refill_requested: false,
             pool_size,
             attempted: true,
             usage_missing: false,

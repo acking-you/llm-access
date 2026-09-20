@@ -396,18 +396,27 @@ impl ControlStore for ChainStore {
                 || diagnostics["codex_key_route"]["mode"] == "fallback_only"
                 || event.stream.stream_completed_cleanly == Some(false)
             {
-                let original = event
-                    .client_request_body_json
-                    .clone()
-                    .unwrap_or_else(|| UsageBody::from_bytes(self.original.clone()));
-                event.client_request_body_json = Some(original.clone());
-                event.full_request_json = Some(original);
+                event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
+            }
+            // One root event is not sufficient if its three body fields each
+            // serialize the complete request. Keep exactly one canonical copy
+            // before the event enters any journal/backlog/analytics writer.
+            if event.full_request_json.is_none() {
+                event.full_request_json = event.client_request_body_json.take();
+            }
+            event.client_request_body_json = None;
+            event.upstream_request_body_json = None;
+            if let Some(preview) = &mut event.last_message_content {
+                if let Some((end, _)) = preview.char_indices().nth(2048) {
+                    preview.truncate(end);
+                }
             }
         } else {
             event.client_request_body_json = None;
             event.full_request_json = None;
             event.upstream_request_body_json = None;
             event.request_headers_json = "{}".into();
+            event.last_message_content = None;
             event.response_body = None;
             event.error_body = None;
         }

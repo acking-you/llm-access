@@ -1150,7 +1150,7 @@ pub async fn dispatch_codex_proxy(
                     account_attempt_limit,
                     last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                     gateway_path: &gateway_path,
-                    decrement_attempt_on_rpm: true,
+                    decrement_attempt_on_local_skip: true,
                 }) {
                     CodexAttemptFailureAction::RespondAndRecord(response) => {
                         record_codex_terminal_failure_usage(
@@ -1224,7 +1224,7 @@ pub async fn dispatch_codex_proxy(
                                 account_attempt_limit,
                                 last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                                 gateway_path: &gateway_path,
-                                decrement_attempt_on_rpm: false,
+                                decrement_attempt_on_local_skip: false,
                             },
                         ) {
                             CodexAttemptFailureAction::RespondAndRecord(response) => {
@@ -1553,7 +1553,7 @@ pub async fn dispatch_codex_proxy(
                             account_attempt_limit,
                             last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                             gateway_path: &gateway_path,
-                            decrement_attempt_on_rpm: false,
+                            decrement_attempt_on_local_skip: false,
                         }) {
                             CodexAttemptFailureAction::RespondAndRecord(response) => {
                                 record_codex_terminal_failure_usage(
@@ -1994,10 +1994,16 @@ async fn send_codex_attempt(
                     prepared,
                     request_headers,
                 );
-                CodexRequestSendError::Preparation(llm_access_codex::error::CodexGatewayError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    reason,
-                ))
+                if reason == "state_unavailable" {
+                    CodexRequestSendError::TurnStateUnavailable
+                } else {
+                    CodexRequestSendError::Preparation(
+                        llm_access_codex::error::CodexGatewayError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            reason,
+                        ),
+                    )
+                }
             })?;
     if injection.requires_model_fallback() {
         injection.capture(turn_state, usage_meta);
@@ -2187,7 +2193,7 @@ struct CodexAttemptFailureContext<'a> {
     account_attempt_limit: usize,
     last_upstream_rate_limit: Option<&'a CodexClassifiedUpstreamError>,
     gateway_path: &'a str,
-    decrement_attempt_on_rpm: bool,
+    decrement_attempt_on_local_skip: bool,
 }
 
 fn handle_codex_attempt_failure(
@@ -2204,10 +2210,28 @@ fn handle_codex_attempt_failure(
         account_attempt_limit,
         last_upstream_rate_limit,
         gateway_path,
-        decrement_attempt_on_rpm,
+        decrement_attempt_on_local_skip,
     } = context;
     match failure {
         CodexRequestSendError::TurnStateUnavailable => {
+            // A missing local ticket is an account-selection miss, not an
+            // upstream attempt. Exhaust the eligible Codex pool before the
+            // outer owner starts the independent model chain.
+            failed_accounts.insert(route.account_name.clone());
+            if decrement_attempt_on_local_skip {
+                *attempt_count = attempt_count.saturating_sub(1);
+            }
+            super::super::usage_meta::append_routing_diagnostic_event(
+                usage_meta,
+                "codex_session_events",
+                json!({"decision":"skip", "account":route.account_name,
+                    "reason":"turn_state_unavailable", "phase":"route_preflight",
+                    "upstream_attempted":false}),
+            );
+            if has_unfailed_codex_route(routes, failed_accounts) {
+                usage_meta.mark_failover();
+                return CodexAttemptFailureAction::RetryAccount;
+            }
             capture_error_message(usage_meta, "No usable account turn-state ticket");
             usage_meta.capture_error_class("turn_state_unavailable");
             CodexAttemptFailureAction::RespondAndRecord(codex_surface_error_response(
@@ -2241,7 +2265,7 @@ fn handle_codex_attempt_failure(
                 Some(shorter_rpm_rejection(shortest_local_rpm_rejection.take(), rejection));
             usage_meta.mark_failover();
             exclude_codex_rpm_identity(routes, failed_accounts, &route.rpm_identity);
-            if decrement_attempt_on_rpm {
+            if decrement_attempt_on_local_skip {
                 *attempt_count = attempt_count.saturating_sub(1);
             }
             if *attempt_count >= account_attempt_limit

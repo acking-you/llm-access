@@ -95,6 +95,8 @@ struct DiskPartition {
     last_used_ms: i64,
     gc_expires_at_ms: i64,
     next_probe_ms: i64,
+    #[serde(default)]
+    refill_requested: bool,
     rejection: Option<(u16, i64)>,
     slots: DiskSlots,
 }
@@ -273,6 +275,7 @@ impl TurnStateRuntime {
                 last_used,
                 next_probe_ms: disk.next_probe_ms,
                 probing: false,
+                refill_requested: disk.refill_requested,
                 probes: 0,
                 accepted: 0,
                 business_responses: 0,
@@ -329,6 +332,7 @@ impl TurnStateRuntime {
                         last_used_ms: p.last_used_ms,
                         gc_expires_at_ms: now.saturating_add(p.remaining().as_millis() as i64),
                         next_probe_ms: p.next_probe_ms,
+                        refill_requested: p.refill_requested,
                         rejection: rejected
                             .get(&p.target.credential)
                             .copied()
@@ -460,10 +464,25 @@ mod tests {
     async fn restart_preserves_five_tickets_original_expiry_gc_and_pause() {
         let dir = tempfile::tempdir().expect("directory");
         let (runtime, route, config) = fixture(dir.path());
+        {
+            let mut state = runtime.inner.lock();
+            let mut p = state.partitions.values_mut().next().expect("pool");
+            let now = chrono::Utc::now().timestamp_millis();
+            let snapshot = p
+                .slots
+                .acquire(10, &config.codex_turn_state, now)
+                .expect("ticket");
+            assert!(p.slots.mark_suspected_invalid(&snapshot, now));
+        }
         let before = runtime.status(&config);
         let id = before["sessions"][0]["id"].as_str().expect("id").to_owned();
         {
             let mut state = runtime.inner.lock();
+            state
+                .partitions
+                .get_mut(&id)
+                .expect("partition")
+                .refill_requested = true;
             let credential = state
                 .partitions
                 .get(&id)
@@ -489,6 +508,12 @@ mod tests {
         ));
         let after = restored.status(&config);
         assert_eq!(after["sessions"][0]["ticket_count"], 5);
+        assert_eq!(after["sessions"][0]["refill_requested"], true);
+        assert_eq!(
+            after["sessions"][0]["tickets"][0]["suspected_invalid_at_ms"],
+            before["sessions"][0]["tickets"][0]["suspected_invalid_at_ms"]
+        );
+        assert!(!after["sessions"][0]["tickets"][0]["suspected_invalid_at_ms"].is_null());
         assert_eq!(
             after["sessions"][0]["active"]["ticket"]["value"],
             before["sessions"][0]["active"]["ticket"]["value"]
