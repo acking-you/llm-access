@@ -146,3 +146,13 @@ test("route visualization resolves Cursor's provider-side mapped model and prese
   assert.equal(step.effectiveModel, "cursor-grok-4.6-medium");
   assert.equal(step.outcome, "success");
 });
+
+
+test("Codex fallback exposes its observation-only billing scope and target usage", () => {
+  const result = moderationFallback({ ...source, input_uncached_tokens: 8, output_tokens: 5, billable_tokens: 0,
+    routing_diagnostics_json: { special_request_type: "codex_key_fallback", billing_scope: "fallback_observation",
+      moderation_fallback: { trace: { ...trace, trigger: "codex_primary_error" }, target_model: "grok-4.6" } } });
+  assert.equal(result.billingScope, "fallback_observation");
+  assert.equal(result.targetModel, "grok-4.6");
+  assert.equal(result.sourceEventId, trace.source_usage_event_id);
+});

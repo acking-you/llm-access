@@ -429,7 +429,16 @@ async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once()
         } else {
             json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}})
         };
-        let fallback = Stub::provider("grok", sse(vec![event(new_start), event(commit)]), &calls);
+        let terminal = if responses {
+            json!({"type":"response.completed","response":{"id":"new-id","status":"completed","output":[]}})
+        } else {
+            json!({"type":"message_stop"})
+        };
+        let fallback = Stub::provider(
+            "grok",
+            sse(vec![event(new_start), event(commit), event(terminal)]),
+            &calls,
+        );
         let mut response = dispatch_with_recovery(
             primary,
             Some(fallback),
@@ -477,7 +486,8 @@ async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
         json!({"type":"response.web_search_call.in_progress","item_id":"search-1"}),
     ] {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let (managed, _) = both();
+        let (mut managed, _) = both();
+        managed.request_metadata.moderation_fallback = None;
         let (monitor, mut completions) = MonitorHandle::with_completion_channel();
         let ctx = context(managed, "cursor", monitor.clone());
         let mut chunk = event(commit).to_vec();
@@ -824,7 +834,8 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
 #[tokio::test]
 async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let (managed, leases) = both();
+    let (mut managed, leases) = both();
+    managed.request_metadata.moderation_fallback = None;
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let ctx = context(managed, "grok", monitor.clone());
     let stream = futures_util::stream::once(async {
@@ -851,7 +862,8 @@ async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(leases.load(Ordering::SeqCst), 0);
 
-    let (managed, leases) = both();
+    let (mut managed, leases) = both();
+    managed.request_metadata.moderation_fallback = None;
     let (monitor, mut completions) = MonitorHandle::with_completion_channel();
     let ctx = context(managed, "cursor", monitor.clone());
     let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
@@ -1098,11 +1110,12 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
                 replies: Mutex::new(replies),
             });
             let success = if streaming {
-                let bytes = event(if responses {
+                let mut bytes = event(if responses {
                     json!({"type":"response.output_text.delta","delta":"pool-success"})
                 } else {
                     json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"pool-success"}})
-                });
+                }).to_vec();
+                bytes.extend(event(if responses { json!({"type":"response.completed","response":{"status":"completed","output":[]}}) } else { json!({"type":"message_stop"}) }));
                 Response::builder()
                     .header("content-type", "text/event-stream")
                     .body(Body::from(bytes))
@@ -1206,7 +1219,7 @@ async fn ordinary_requests_also_exhaust_the_account_pool() {
 }
 
 #[tokio::test]
-async fn independent_chain_never_replays_visible_text() {
+async fn independent_chain_exhausts_accounts_after_visible_text() {
     for responses in [false, true] {
         let (mut managed, leases) = exhaustion_context();
         managed
@@ -1235,7 +1248,7 @@ async fn independent_chain_never_replays_visible_text() {
             .await
             .expect("body");
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(calls.lock().expect("calls").len(), 1);
+        assert_eq!(calls.lock().expect("calls").len(), 4);
         assert!(body.contains("committed"), "first text must be forwarded immediately: {body}");
         assert!(body.contains("account quota exhausted"));
         assert_eq!(leases.load(Ordering::SeqCst), 0);

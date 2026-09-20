@@ -265,6 +265,25 @@ impl Slots {
         self.tickets.len()
     }
 
+    pub fn routing_priority(
+        &self,
+        blocks: u32,
+        config: &CodexTurnStateConfig,
+        now_ms: i64,
+        keep: impl Fn(&Snapshot) -> bool,
+    ) -> u8 {
+        self.tickets
+            .iter()
+            .filter(|s| {
+                s.ticket
+                    .accepted(now_ms.saturating_add(self.clock_skew_ms), blocks, config)
+                    && keep(s)
+            })
+            .map(|s| u8::from(s.suspected_invalid_at_ms.is_some()))
+            .min()
+            .unwrap_or(2)
+    }
+
     pub fn acquire(
         &mut self,
         blocks: u32,

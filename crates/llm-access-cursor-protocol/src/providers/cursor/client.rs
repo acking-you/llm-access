@@ -190,6 +190,7 @@ pub struct CursorHttpClient {
     pub(crate) client: reqwest::Client,
     pub(crate) base_url: String,
     pub(crate) timeout_secs: u64,
+    pub(crate) upstream_headers_timeout: Option<std::time::Duration>,
     http1_only: bool,
 }
 
@@ -289,6 +290,7 @@ impl CursorHttpClient {
             client,
             base_url,
             timeout_secs,
+            upstream_headers_timeout: None,
             http1_only,
         }
     }

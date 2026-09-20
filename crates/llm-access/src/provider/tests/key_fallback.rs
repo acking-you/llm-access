@@ -218,6 +218,14 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
     let (mut state, store, server) = setup(fixture).await;
     store.codex_fallback.lock().expect("policy").enabled = false;
     store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    state.global_request_limiter = crate::global_request_limiter::GlobalRequestLimiter::local(
+        Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                global_request_rpm_limit: 1,
+                ..Default::default()
+            },
+        }),
+    );
     let route = codex_route_for_account("ticket-account", "token");
     state.route_store = Arc::new(StaticMultiCodexRouteStore {
         codex_routes: (0..MISSING_ACCOUNTS)
@@ -333,6 +341,14 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
         assert_eq!(diag["moderation_fallback"]["trace"]["trigger"], "turn_state_unavailable");
         assert_eq!(diag["moderation_fallback_chain"]["attempt"], 2);
     }
+    assert_eq!(
+        state
+            .rpm_limiter
+            .snapshot("codex:ticket-account", 1, Instant::now())
+            .observed,
+        0
+    );
+    store.codex_fallback.lock().expect("policy").enabled = true;
     // A background result arriving later makes the same key use Codex again.
     let key = store
         .authenticate_bearer_secret("codex-secret")
@@ -400,7 +416,8 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
                 .as_array()
                 .expect("attempts")
                 .len(),
-            MISSING_ACCOUNTS + 1
+            1,
+            "healthy account bypasses all missing-ticket accounts"
         );
     }
     match previous {
@@ -555,13 +572,13 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
                 assert_eq!(calls[1].1["model"], "gemini-3.8-flash-tiered");
             }
             for (headers, _) in calls.iter() {
-                assert_eq!(headers[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
+                assert_eq!(headers[MODERATION_FALLBACK_TRIGGER_HEADER], "codex_primary_error");
             }
             let events = store
                 .usage_events
                 .lock()
                 .expect("valid key fallback fixture");
-            assert_eq!(events.len(), calls.len());
+            assert_eq!(events.len(), calls.len() + 1);
             let last = events.last().expect("valid key fallback fixture");
             assert_eq!(last.model.as_deref(), Some("gpt-5.5"));
             assert_eq!(last.output_tokens, 5);
@@ -573,15 +590,17 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             )
             .expect("valid key fallback fixture");
             assert_eq!(diag["special_request_type"], "codex_key_fallback");
-            assert_eq!(diag["moderation_fallback"]["trace"]["trigger"], "key_route");
+            assert_eq!(diag["moderation_fallback"]["trace"]["trigger"], "codex_primary_error");
             assert_eq!(diag["moderation_fallback"]["review_id"], "");
             assert_eq!(diag["codex_key_route"]["codex_account_dispatch"], false);
-            if events.len() == 2 {
-                assert_eq!(events[0].billable_tokens, 0);
+            assert_eq!(last.billable_tokens, 0);
+            assert_eq!(diag["billing_scope"], "fallback_observation");
+            if events.len() == 3 {
+                assert_eq!(events[1].billable_tokens, 0);
                 assert_eq!(
                     diag["moderation_fallback_chain"]["previous_attempts"][0]
                         ["source_usage_event_id"],
-                    events[0].event_id
+                    events[1].event_id
                 );
                 assert_eq!(
                     diag["moderation_fallback_chain"]["previous_attempts"][0]["status_code"],
@@ -613,7 +632,7 @@ async fn codex_key_fallback_streams_and_preserves_final_exhaustion_without_codex
             .usage_events
             .lock()
             .expect("valid key fallback fixture");
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert_eq!(
             events
                 .last()
@@ -668,14 +687,14 @@ async fn codex_key_fallback_skips_keyword_review_and_existing_bans_for_all_http_
             assert!(String::from_utf8_lossy(&body).contains("hello"));
             let calls = calls.lock().expect("calls");
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "key_route");
+            assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "codex_primary_error");
             assert!(!calls[0]
                 .0
                 .contains_key(llm_access_core::usage::MODERATION_FALLBACK_REVIEW_HEADER));
             let events = store.usage_events.lock().expect("events");
-            assert_eq!(events.len(), 1);
+            assert_eq!(events.len(), 2);
             let diagnostics: serde_json::Value = serde_json::from_str(
-                events[0]
+                events[1]
                     .routing_diagnostics_json
                     .as_deref()
                     .expect("diagnostics"),
@@ -724,7 +743,7 @@ async fn codex_key_fallback_bypasses_source_key_limits_and_keeps_protocol_errors
         invoke(state.clone(), "/api/codex-gateway/v1/files", false, "hello")
             .await
             .0,
-        StatusCode::BAD_REQUEST
+        StatusCode::SERVICE_UNAVAILABLE
     );
     let response = super::super::provider_entry(
         state,
@@ -735,15 +754,16 @@ async fn codex_key_fallback_bypasses_source_key_limits_and_keeps_protocol_errors
             .expect("valid key fallback fixture"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(String::from_utf8(
-        to_bytes(response.into_body(), 10000)
-            .await
-            .expect("valid key fallback fixture")
-            .to_vec()
-    )
-    .expect("valid key fallback fixture")
-    .contains("gemini-3.8-flash-tiered"));
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "models use the native Codex route, which is absent in this fixture"
+    );
+    assert_eq!(
+        calls.lock().expect("calls").len(),
+        3,
+        "non-inference routes never call the managed chain"
+    );
     server.abort();
 }
 
@@ -1076,7 +1096,10 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
         {
             let release = Arc::new(tokio::sync::Notify::new());
             let release_upstream = release.clone();
+            let primary_calls = Arc::new(AtomicUsize::new(0));
+            let seen = primary_calls.clone();
             let upstream = Router::new().route("/v1/responses", post(move || {
+                let first = seen.fetch_add(1, Ordering::SeqCst) == 0;
                 let release = release_upstream.clone();
                 async move {
                     let frames = async_stream::stream! {
@@ -1087,7 +1110,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
                             json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"primary-msg","delta":"primary partial"}),
                         ];
                         for event in events { yield Ok::<_, std::io::Error>(Bytes::from(format!("event: {}\ndata: {}\n\n", event["type"].as_str().expect("type"), event))); }
-                        release.notified().await;
+                        if first { release.notified().await; }
                         let kind = match code { 429 => "rate_limit_exceeded", 503 => "overloaded_error", _ => "server_error" };
                         yield Ok(Bytes::from(format!("event: response.failed\ndata: {}\n\n", json!({"type":"response.failed","response":{"error":{"code":kind,"message":"primary mid-stream failure"}}}))));
                     };
@@ -1113,8 +1136,11 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             let calls = fixture.calls.clone();
             let (mut state, store, server) = setup(fixture).await;
             store.codex_fallback.lock().expect("policy").enabled = false;
-            state.route_store = Arc::new(StaticRouteStore {
-                codex_route: codex_route_for_account("primary", "token"),
+            state.route_store = Arc::new(StaticMultiCodexRouteStore {
+                codex_routes: vec![
+                    codex_route_for_account("primary", "token"),
+                    codex_route_for_account("secondary", "token-2"),
+                ],
                 kiro_route: static_kiro_route(),
             });
             let response =
@@ -1139,6 +1165,11 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             {
                 wire.push_str(&String::from_utf8_lossy(&chunk.expect("stream body")));
             }
+            assert_eq!(
+                primary_calls.load(Ordering::SeqCst),
+                2,
+                "exhaust native pool before models"
+            );
             assert_eq!(calls.lock().expect("calls").len(), 2, "{endpoint}: {code}: {wire}");
             assert!(wire.contains("hello"), "{wire}");
             assert!(!wire.contains("event: error"), "{wire}");
@@ -1147,7 +1178,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             // test-store writes, not for an upstream timer.
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if store.usage_events.lock().expect("events").len() == 3 {
+                    if store.usage_events.lock().expect("events").len() == 4 {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -1168,17 +1199,33 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
                     .iter()
                     .filter(|event| event.status_code >= 400)
                     .count(),
-                2
+                3
             );
             let owner = events
                 .iter()
                 .find(|event| event.full_request_json.is_some())
                 .expect("owner");
-            for event in events.iter() {
+            for (index, event) in events.iter().enumerate() {
                 let diag: serde_json::Value =
                     serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
                         .expect("json");
                 assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], owner.event_id);
+                assert_eq!(diag["codex_request_chain"]["attempt"], index);
+                if let Some(next) = events.get(index + 1) {
+                    assert!(diag["codex_request_chain"]["attempt_usage_event_ids"]
+                        .as_array()
+                        .expect("successors")
+                        .iter()
+                        .any(|id| id == &next.event_id));
+                }
+                if index > 0 {
+                    assert_eq!(
+                        diag["codex_request_chain"]["previous_usage_event_id"],
+                        events[index - 1].event_id
+                    );
+                }
+                assert!(event.client_request_body_json.is_none());
+                assert!(event.upstream_request_body_json.is_none());
             }
             drop(events);
             match previous {
@@ -1189,4 +1236,81 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             server.abort();
         }
     }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
+async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(429));
+    let calls = seen.clone();
+    let status = primary_status.clone();
+    let upstream = Router::new().route("/v1/responses", post(move |headers: HeaderMap| {
+        let token = headers[header::AUTHORIZATION].to_str().expect("token").to_owned();
+        calls.lock().expect("calls").push(token.clone());
+        let status = if token == "Bearer token-a" { status.load(Ordering::SeqCst) } else { 200 };
+        async move {
+            if status != 200 { return (StatusCode::from_u16(status).expect("status"), Json(json!({"error":{"code": if status == 429 { "rate_limit_exceeded" } else { "server_error" },"message":"account unavailable"}}))).into_response(); }
+            Json(json!({"id":"resp_ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}})).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var(
+        "CODEX_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.expect("serve");
+    });
+    for code in [401, 403, 429, 502, 503] {
+        seen.lock().expect("calls").clear();
+        primary_status.store(code, Ordering::SeqCst);
+        let fixture = TargetFixture {
+            first_status: 200,
+            ..Default::default()
+        };
+        let fallback_calls = fixture.calls.clone();
+        let (mut state, store, server) = setup(fixture).await;
+        state.route_store = Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![
+                codex_route_for_account("a", "token-a"),
+                codex_route_for_account("b", "token-b"),
+            ],
+            kiro_route: static_kiro_route(),
+        });
+        let (status, _) = invoke(state.clone(), "/v1/responses", false, "hello").await;
+        assert_eq!(status, StatusCode::OK, "{code}");
+        assert_eq!(*seen.lock().expect("calls"), ["Bearer token-a", "Bearer token-b"], "{code}");
+        assert!(fallback_calls.lock().expect("calls").is_empty());
+        wait_for_usage_event_count(store.as_ref(), 1).await;
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), 1, "pool attempts share one request");
+        assert!(events[0].billable_tokens > 0);
+        assert_eq!(
+            state
+                .rpm_limiter
+                .snapshot("codex:a", 100, Instant::now())
+                .observed,
+            1
+        );
+        assert_eq!(
+            state
+                .rpm_limiter
+                .snapshot("codex:b", 100, Instant::now())
+                .observed,
+            1
+        );
+        server.abort();
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    upstream_task.abort();
 }

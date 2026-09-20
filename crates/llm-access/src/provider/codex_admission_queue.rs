@@ -218,6 +218,25 @@ impl CodexAdmissionQueue {
         &self.capacity_changed
     }
 
+    /// An immediate request can use capacity that no older waiter can claim.
+    pub(super) fn available_for_new_request(
+        &self,
+        available: &[String],
+        now: Instant,
+    ) -> Vec<String> {
+        let Ok(inner) = self.inner.lock() else { return Vec::new() };
+        let mut unclaimed = available.to_vec();
+        for waiter in inner.waiters.values() {
+            if let Some(index) = unclaimed
+                .iter()
+                .position(|account| waiter.accepts(account, now))
+            {
+                unclaimed.remove(index);
+            }
+        }
+        unclaimed
+    }
+
     /// Decide which account, if any, ticket `seq` may take from `available`.
     ///
     /// `available` must be in routing-preference order (quota-sorted), so the

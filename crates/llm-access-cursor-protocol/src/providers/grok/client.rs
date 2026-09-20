@@ -11,6 +11,7 @@ pub struct GrokClient {
     client: Arc<reqwest::Client>,
     url: String,
     client_version: String,
+    headers_timeout: Option<Duration>,
 }
 
 pub struct GrokResponse {
@@ -98,7 +99,13 @@ impl GrokClient {
             client,
             url,
             client_version,
+            headers_timeout: None,
         }
+    }
+
+    pub(crate) fn with_headers_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.headers_timeout = timeout;
+        self
     }
 
     pub async fn post_bytes_with_headers(
@@ -133,27 +140,33 @@ impl GrokClient {
         body: &[u8],
         extra_headers: &[(String, String)],
     ) -> Result<reqwest::Response, GrokError> {
-        let response = self
+        let send = self
             .request_builder(access, extra_headers)
             .body(body.to_vec())
-            .send()
-            .await
-            .map_err(|error| GrokError {
-                // Once sending may have begun, another account/transport can
-                // duplicate a Run. Only a failed connection is safe to replay.
-                status: if error.is_connect() {
-                    StatusCode::BAD_GATEWAY
-                } else {
-                    StatusCode::CONFLICT
-                },
-                retry_after: None,
-                message: if error.is_connect() {
-                    "Grok upstream connect failed"
-                } else {
-                    "Grok upstream request acceptance is ambiguous"
-                }
-                .into(),
-            })?;
+            .send();
+        let response = if let Some(timeout) = self.headers_timeout {
+            tokio::time::timeout(timeout, send)
+                .await
+                .map_err(|_| GrokError {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    retry_after: None,
+                    message: "Grok upstream HTTP headers timed out".into(),
+                })?
+        } else {
+            send.await
+        };
+        let response = response.map_err(|error| GrokError {
+            // Once sending may have begun, another account/transport can
+            // duplicate a Run. Only a failed connection is safe to replay.
+            status: if error.is_connect() { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT },
+            retry_after: None,
+            message: if error.is_connect() {
+                "Grok upstream connect failed"
+            } else {
+                "Grok upstream request acceptance is ambiguous"
+            }
+            .into(),
+        })?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = response
@@ -345,6 +358,58 @@ mod tests {
             .unwrap();
         assert_eq!(error.status, http::StatusCode::BAD_GATEWAY);
         assert!(error.message.contains("connect failed"));
+    }
+    #[tokio::test]
+    async fn timeout_is_per_account_headers_and_never_cuts_off_the_body() {
+        use std::{io, time::Duration};
+
+        use axum::{Router, body::Body, response::IntoResponse, routing::post};
+        let app = Router::new()
+            .route(
+                "/slow",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    "late headers"
+                }),
+            )
+            .route(
+                "/body",
+                post(|| async {
+                    let body = futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        Ok::<_, io::Error>(bytes::Bytes::from_static(b"completed"))
+                    });
+                    ([("content-type", "text/event-stream")], Body::from_stream(body))
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = Arc::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let slow =
+            GrokClient::with_shared(format!("http://{address}/slow"), "test".into(), http.clone())
+                .with_headers_timeout(Some(Duration::from_millis(60)));
+        let error = slow
+            .post_bytes_with_headers("a", b"{}", &[])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, http::StatusCode::GATEWAY_TIMEOUT);
+        let body = GrokClient::with_shared(format!("http://{address}/body"), "test".into(), http)
+            .with_headers_timeout(Some(Duration::from_millis(60)));
+        let response = body
+            .post_bytes_with_headers("b", b"{}", &[])
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        let bytes = response
+            .into_bytes()
+            .await
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        assert_eq!(bytes, b"completed");
+        server.abort();
     }
     use std::sync::Arc;
 

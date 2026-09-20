@@ -2,7 +2,6 @@
 //! rejection.
 
 mod chain;
-mod headers_received;
 
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
@@ -14,7 +13,6 @@ use axum::{
 };
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use headers_received::HeadersReceived;
 use llm_access_anthropic_pool::{merge_usage, parse_usage_from_value, AnthropicUsageSummary};
 use llm_access_codex::{
     response::{
@@ -252,7 +250,6 @@ fn fallback_account_label(meta: &ProviderUsageMetadata) -> String {
 async fn dispatch_fallback_attempt(
     mut input: ModerationFallbackInput,
     trace: ModerationFallbackTrace,
-    headers_received: Option<Arc<HeadersReceived>>,
 ) -> Response {
     let protocol_family = resolved_protocol_family(input.provider_type, &input.endpoint);
     let api_key = input.config.api_key.trim();
@@ -286,7 +283,7 @@ async fn dispatch_fallback_attempt(
     // A buffered provider reply may hide its HTTP headers until generation ends.
     // Request streaming internally for timed Cursor attempts, then assemble the
     // same completed JSON contract when the caller requested a buffered reply.
-    let buffer_stream = headers_received.is_some()
+    let buffer_stream = input.config.provider_type == "cursor"
         && matches!(
             input.response_adapter.upstream_endpoint(&input.endpoint),
             "/v1/responses" | "/v1/messages"
@@ -356,10 +353,14 @@ async fn dispatch_fallback_attempt(
     if let Some(chain) = &trace.request_chain {
         request = request.header(
             llm_access_core::usage::REQUEST_CHAIN_HEADER,
-            serde_json::to_string(chain).expect("request chain serializes"),
+            serde_json::to_string(&chain.header_view()).expect("request chain serializes"),
         );
     }
     if input.config.provider_type == "cursor" {
+        if let Some(seconds) = input.key.codex_fallback.first_output_timeout_seconds {
+            request = request
+                .header("x-llm-access-upstream-headers-timeout-ms", seconds.saturating_mul(1000));
+        }
         request = request
             .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
     }
@@ -406,9 +407,6 @@ async fn dispatch_fallback_attempt(
             },
         };
     input.usage_meta.mark_upstream_headers();
-    if let Some(headers_received) = &headers_received {
-        headers_received.observe();
-    }
 
     let mut status = response.status();
     let mut response_headers = response.headers().clone();
@@ -975,7 +973,7 @@ fn merge_fallback_diagnostics(
         meta,
         &json!({
             "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else { "codex_key_fallback" },
-            "billing_scope": "source_key_fallback",
+            "billing_scope": if trace.source_provider == "codex" { "fallback_observation" } else { "source_key_fallback" },
             "moderation_fallback": {
                 "attempted": true,
                 "trigger": trace.trigger,
@@ -1433,7 +1431,13 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         input_uncached_tokens: record.usage.input_uncached_tokens,
         input_cached_tokens: record.usage.input_cached_tokens,
         output_tokens: record.usage.output_tokens,
-        billable_tokens: record.usage.billable_tokens(),
+        // Keep actual target tokens observable, but never debit the Codex key
+        // for a managed-provider attempt. Its internal usage owns provider cost.
+        billable_tokens: if record.provider_type == ProviderType::Codex {
+            0
+        } else {
+            record.usage.billable_tokens()
+        },
         credit_usage: None,
         usage_missing: record.usage.usage_missing,
         credit_usage_missing: record.provider_type == ProviderType::Kiro,

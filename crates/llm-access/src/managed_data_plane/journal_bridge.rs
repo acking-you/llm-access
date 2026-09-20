@@ -730,6 +730,7 @@ mod tests {
                 chain_id: "chain-1".into(),
                 request_usage_event_id: "primary-source".into(),
                 attempt_usage_event_ids: vec!["primary-source".into(), "fallback-source".into()],
+                attempt_offset: 0,
                 attempt: 1,
                 previous_usage_event_id: Some("primary-source".into()),
             }),

@@ -107,9 +107,25 @@ impl Client {
                 None,
             );
         }
-        let response = tokio::time::timeout(Duration::from_secs(120), self.client.execute(request))
-            .await
-            .context("Grok Bot response headers timed out")??;
+        let headers_timeout = ctx
+            .managed_context
+            .as_ref()
+            .filter(|managed| managed.request_metadata.moderation_fallback.is_some())
+            .map_or(Some(Duration::from_secs(120)), |managed| {
+                managed.request_metadata.upstream_headers_timeout
+            });
+        let send = self.client.execute(request);
+        let response = if let Some(timeout) = headers_timeout {
+            tokio::time::timeout(timeout, send)
+                .await
+                .map_err(|_| UpstreamStatus {
+                    status: 504,
+                    message: "Grok Bot response headers timed out".into(),
+                    retry_after: None,
+                })??
+        } else {
+            send.await?
+        };
         if let Some(monitor) = &ctx.monitor {
             monitor.upstream_headers_received(&ctx.req_id);
         }

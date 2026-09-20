@@ -1000,6 +1000,7 @@ async fn relay_websocket(
                                     routes: &route_candidates,
                                     failed: &failed_accounts,
                                     preferred: preferred_account.as_deref(),
+                                    ticket_priorities: None,
                                     session_counts: None,
                                     selection: CodexRouteSelectionContext {
                                         endpoint: &endpoint,

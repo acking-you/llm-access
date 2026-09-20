@@ -62,6 +62,9 @@ pub struct AccountModelUsageRollupDelta {
 impl AccountModelUsageRollupDelta {
     /// Build an account/model delta when the event has an upstream account.
     pub fn from_usage_event(event: &UsageEvent) -> Option<Self> {
+        if is_codex_fallback_observation(event) {
+            return None;
+        }
         let account_name = event.account_name.as_deref()?.trim();
         if account_name.is_empty() {
             return None;
@@ -227,6 +230,18 @@ impl AccountModelUsageRollupDelta {
 impl KeyUsageRollupDelta {
     /// Build a single-key rollup delta from one raw usage event.
     pub fn from_usage_event(event: &UsageEvent) -> anyhow::Result<Self> {
+        if is_codex_fallback_observation(event) {
+            return Ok(Self {
+                key_id: event.key_id.clone(),
+                input_uncached_tokens: 0,
+                input_cached_tokens: 0,
+                output_tokens: 0,
+                billable_tokens: 0,
+                credit_total: 0.0,
+                credit_missing_events: 0,
+                last_used_at_ms: Some(event.created_at_ms),
+            });
+        }
         let (credit_total, credit_missing_events) = match event.credit_usage.as_deref() {
             Some(raw) => match raw.parse::<f64>() {
                 Ok(value) if value.is_finite() => (value, event.credit_usage_missing as i64),
@@ -295,6 +310,18 @@ impl KeyUsageRollupDelta {
             && self.credit_total == 0.0
             && self.credit_missing_events == 0
     }
+}
+
+// The source event preserves target token counts for inspection; it represents
+// no Codex upstream work. The linked provider event owns account/key cost.
+fn is_codex_fallback_observation(event: &UsageEvent) -> bool {
+    event.provider_type == crate::provider::ProviderType::Codex
+        && event
+            .routing_diagnostics_json
+            .as_deref()
+            .filter(|raw| raw.contains("\"fallback_observation\""))
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|diagnostics| diagnostics["billing_scope"] == "fallback_observation")
 }
 
 /// Exact last-used timestamp cardinality represented by one rollup batch.
@@ -914,6 +941,64 @@ mod tests {
         provider::{ProtocolFamily, ProviderType},
         usage::{UsageEvent, UsageStreamDetails, UsageTiming},
     };
+
+    #[test]
+    fn codex_fallback_tokens_remain_observable_without_source_key_or_account_cost() {
+        let source = UsageEvent {
+            provider_type: ProviderType::Codex,
+            key_id: "codex-key".into(),
+            account_name: Some("fallback:cursor".into()),
+            input_uncached_tokens: 12,
+            input_cached_tokens: 8,
+            output_tokens: 3,
+            billable_tokens: 0,
+            routing_diagnostics_json: Some(r#"{"billing_scope":"fallback_observation"}"#.into()),
+            ..Default::default()
+        };
+        let provider = UsageEvent {
+            provider_type: ProviderType::Cursor,
+            key_id: "managed-service-key".into(),
+            account_name: Some("cursor-account".into()),
+            billable_tokens: 15,
+            routing_diagnostics_json: Some(r#"{"billing_scope":"provider_cost"}"#.into()),
+            ..source.clone()
+        };
+        let batch = UsageRollupBatch::from_usage_events("fallback".into(), None, 1, &[
+            source.clone(),
+            provider,
+        ])
+        .expect("batch");
+        let delta = batch
+            .deltas
+            .iter()
+            .find(|d| d.key_id == "codex-key")
+            .expect("source");
+        assert_eq!(
+            (
+                delta.input_uncached_tokens,
+                delta.input_cached_tokens,
+                delta.output_tokens,
+                delta.billable_tokens
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(batch.account_model_deltas.len(), 1);
+        assert_eq!(batch.account_model_deltas[0].provider_type, "cursor");
+        assert_eq!(batch.account_model_deltas[0].billable_tokens, 15);
+        assert_eq!(source.output_tokens, 3);
+        // Unmarked historical records and primary Codex usage retain their policy.
+        let primary = UsageEvent {
+            routing_diagnostics_json: None,
+            billable_tokens: 15,
+            ..source
+        };
+        assert_eq!(
+            super::KeyUsageRollupDelta::from_usage_event(&primary)
+                .expect("primary")
+                .billable_tokens,
+            15
+        );
+    }
 
     #[test]
     fn background_usage_counts_account_tokens_without_key_quota_or_missing_key_delta() {

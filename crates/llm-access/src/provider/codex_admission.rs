@@ -40,6 +40,7 @@ pub(super) struct AdmissionRequest<'a> {
     pub routes: &'a [ProviderCodexRoute],
     pub failed: &'a HashSet<String>,
     pub preferred: Option<&'a str>,
+    pub ticket_priorities: Option<&'a HashMap<String, u8>>,
     pub session_counts: Option<&'a HashMap<String, usize>>,
     pub selection: CodexRouteSelectionContext<'a>,
 }
@@ -65,6 +66,9 @@ fn survey(request: &AdmissionRequest<'_>, now: Instant) -> Survey {
     let mut routes: Vec<_> = request.routes.iter().collect();
     routes.sort_by_key(|route| {
         (
+            request
+                .ticket_priorities
+                .map_or(0, |priorities| priorities.get(&route.account_name).copied().unwrap_or(2)),
             request.preferred != Some(route.account_name.as_str()),
             request
                 .session_counts
@@ -271,6 +275,12 @@ fn refusal(
             "codex_all_routes_cooling_down",
             "All compatible Codex routes are cooling down",
         )
+    } else if survey.concurrency {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "account_concurrency_limit",
+            "All eligible Codex accounts are at their concurrency limit",
+        )
     } else {
         (
             StatusCode::TOO_MANY_REQUESTS,
@@ -386,19 +396,23 @@ pub(super) async fn admit(
         let now = Instant::now();
         let survey = survey(&request, now);
         let chosen = match &ticket {
+            _ if automatic => queue.available_for_new_request(&survey.available, now),
             Some(ticket) if now < deadline => {
                 queue.update_eligible(ticket.seq(), &survey.queue_eligible);
-                queue.claim(ticket.seq(), &survey.available, now)
+                queue
+                    .claim(ticket.seq(), &survey.available, now)
+                    .into_iter()
+                    .collect()
             },
-            Some(_) => None,
-            None if queue.is_empty() && !survey.affinity_hold => survey.available.first().cloned(),
-            None => None,
+            Some(_) => Vec::new(),
+            None if queue.is_empty() && !survey.affinity_hold => survey.available.clone(),
+            None => Vec::new(),
         };
-        if let Some(route) = chosen.and_then(|name| {
+        for route in chosen.iter().filter_map(|name| {
             request
                 .routes
                 .iter()
-                .find(|route| route.account_name == name)
+                .find(|route| &route.account_name == name)
         }) {
             if let Ok(mut permit) = request.limiter.try_acquire(
                 format!("account:codex:{}", route.account_name),
@@ -418,9 +432,17 @@ pub(super) async fn admit(
                         continue;
                     },
                 }
+                let ticket_state = request.ticket_priorities.map(|priorities| {
+                    match priorities.get(&route.account_name).copied().unwrap_or(2) {
+                        0 => "healthy",
+                        1 => "suspected_invalid",
+                        _ => "unavailable",
+                    }
+                });
                 merge_admission(
                     meta,
                     json!({
+                        "ticket_state": ticket_state,
                         "queued": ticket.is_some(), "wait_ms": started.elapsed().as_millis() as u64,
                         "affinity_preserved": request.preferred == Some(route.account_name.as_str()),
                         "budget_ms": policy.max_wait.as_millis() as u64,
@@ -428,7 +450,7 @@ pub(super) async fn admit(
                 );
                 super::codex_observability::event(
                     meta,
-                    json!({"decision":"admitted", "account":route.account_name,
+                    json!({"decision":"admitted", "account":route.account_name,"ticket_state":ticket_state,
                     "queued":ticket.is_some(), "wait_ms":started.elapsed().as_millis() as u64,
                     "preferred_account":request.preferred, "affinity_preserved":request.preferred == Some(route.account_name.as_str())}),
                 );
@@ -445,13 +467,13 @@ pub(super) async fn admit(
                 meta,
                 json!({
                     "queued": ticket.is_some(), "wait_ms": started.elapsed().as_millis() as u64,
-                    "outcome": if now >= deadline { "timeout" } else { "pool_unavailable" },
+                    "outcome": if !automatic && now >= deadline { "timeout" } else { "pool_unavailable" },
                 }),
             );
             return Err(refusal(
                 &request,
                 &survey,
-                (now >= deadline).then_some("codex_admission_timeout"),
+                (!automatic && now >= deadline).then_some("codex_admission_timeout"),
                 meta,
             ));
         }

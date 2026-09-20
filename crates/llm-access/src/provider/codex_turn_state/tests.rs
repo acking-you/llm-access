@@ -1062,6 +1062,8 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
         marked.ticket = ticket(now + i64::from(count - 1) * 1000, 10, count - 1);
         assert!(slots.mark_suspected_invalid(&marked, now));
         assert!(!slots.mark_suspected_invalid(&marked, now), "duplicate suspicion coalesces");
+        assert_eq!(slots.routing_priority(10, &config, now, |_| true), 0);
+        assert_eq!(slots.routing_priority(10, &config, now, |_| false), 2);
         assert_eq!(slots.len(), usize::from(count));
         assert_eq!(
             slots
@@ -1100,6 +1102,8 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
             item_snapshot.ticket = Ticket::parse(&item.ticket.value).expect("ticket");
             assert!(slots.mark_suspected_invalid(&item_snapshot, now));
         }
+        assert_eq!(slots.routing_priority(10, &config, now, |_| true), 1);
+        assert_eq!(slots.routing_priority(10, &config, now + 3_700_000, |_| true), 2);
         assert_eq!(
             slots
                 .acquire(10, &config, now)

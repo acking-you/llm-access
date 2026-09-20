@@ -13,7 +13,6 @@ struct Chain {
     next_index: usize,
     active_index: usize,
     executed_attempts: usize,
-    antigravity_only: bool,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
 }
@@ -34,22 +33,16 @@ impl Chain {
             next_index: 0,
             active_index: 0,
             executed_attempts: 0,
-            antigravity_only: false,
             trace: None,
             failures: Vec::new(),
         }
     }
 
     fn has_next(&self) -> bool {
-        self.targets[self.next_index..]
-            .iter()
-            .any(|target| !self.antigravity_only || target.provider_type == "antigravity")
+        self.next_index < self.targets.len()
     }
 
     async fn next(&mut self) -> Response {
-        if self.antigravity_only {
-            self.skip_to_antigravity();
-        }
         self.active_index = self.next_index;
         let target = &self.targets[self.next_index];
         // One Antigravity account owns independent model allowances. Give its
@@ -112,58 +105,14 @@ impl Chain {
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,
                     "first_output_timeout_seconds": input.key.codex_fallback.first_output_timeout_seconds,
-                    "first_output_timeout_scope": "upstream_http_headers",
+                    "first_output_timeout_scope": "account_upstream_http_headers",
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
             })
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        let headers_deadline = (self.input.key.codex_fallback.enabled
-            && target.provider_type == "cursor"
-            && self.targets[self.next_index..]
-                .iter()
-                .any(|target| target.provider_type == "antigravity"))
-        .then_some(self.input.key.codex_fallback.first_output_timeout_seconds)
-        .flatten()
-        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
-        if let Some(deadline) = headers_deadline {
-            let headers_received = Arc::new(HeadersReceived::default());
-            let mut attempt = Box::pin(dispatch_fallback_attempt(
-                input.clone(),
-                trace.clone(),
-                Some(headers_received.clone()),
-            ));
-            tokio::select! {
-                response = &mut attempt => response,
-                _ = headers_received.wait() => {
-                    attempt.await
-                },
-                _ = tokio::time::sleep_until(deadline) => {
-                    if headers_received.received() {
-                        return attempt.await;
-                    }
-                    drop(attempt);
-                    self.skip_to_antigravity();
-                    fallback_preflight_failure(&mut input,
-                        resolved_protocol_family(self.input.provider_type, &self.input.endpoint),
-                        StatusCode::GATEWAY_TIMEOUT, "Upstream HTTP response headers deadline exceeded",
-                        "upstream_headers_timeout", &trace).await
-                }
-            }
-        } else {
-            dispatch_fallback_attempt(input, trace, None).await
-        }
-    }
-
-    fn skip_to_antigravity(&mut self) {
-        self.antigravity_only = true;
-        if let Some(offset) = self.targets[self.next_index..]
-            .iter()
-            .position(|target| target.provider_type == "antigravity")
-        {
-            self.next_index += offset;
-        }
+        dispatch_fallback_attempt(input, trace).await
     }
 
     fn failed(&mut self, status: u16, message: String) {
@@ -375,7 +324,7 @@ mod tests {
         ChatHeartbeatOnly,
         SlowFirstPacket,
         TextThenSlowEnd,
-        UnusedCursor,
+        IntermediateCursor,
         LargeThinking,
     }
 
@@ -403,10 +352,9 @@ mod tests {
             .expect("lock recorded fallback attempts")
             .push((headers, body));
         let reply = &state.replies[index];
-        assert!(
-            !matches!(reply, Reply::UnusedCursor),
-            "timeout must skip remaining Cursor targets"
-        );
+        if matches!(reply, Reply::IntermediateCursor) {
+            return (StatusCode::BAD_GATEWAY, "second Cursor pool exhausted").into_response();
+        }
         if matches!(reply, Reply::SlowHeaders) {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -634,7 +582,7 @@ mod tests {
         grouped: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
         let chat = matches!(replies.first(), Some(Reply::ChatHeartbeatOnly));
-        let intermediate_cursor = matches!(replies.get(1), Some(Reply::UnusedCursor));
+        let intermediate_cursor = matches!(replies.get(1), Some(Reply::IntermediateCursor));
         let short_deadline = replies.iter().any(|reply| {
             matches!(
                 reply,
@@ -778,6 +726,12 @@ mod tests {
                 format!("Bearer antigravity-secret-{}", if grouped { 0 } else { index - 1 })
             };
             assert_eq!(headers[header::AUTHORIZATION], secret);
+            if key_route && (index == 0 || (intermediate_cursor && index == 1)) {
+                assert_eq!(
+                    headers["x-llm-access-upstream-headers-timeout-ms"],
+                    if short_deadline { "1000" } else { "10000" }
+                );
+            }
             if grouped && index == 1 {
                 assert_eq!(headers["x-llm-access-account-models"], "[\"claude-sonnet-4-6\"]");
             } else {
@@ -808,33 +762,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deadline_covers_missing_headers_and_discards_losing_response() {
-        for reply in [Reply::SlowHeaders] {
-            let started = std::time::Instant::now();
-            let (_, _, body, seen, events) =
-                exercise_route(vec![reply, Reply::Success, Reply::Success], true, true, true, true)
-                    .await;
-            assert!(started.elapsed() < Duration::from_secs(2));
-            assert_eq!(seen.len(), 2);
-            assert_eq!(seen[1]["model"], MODELS[1]);
-            assert!(!body.contains("slow-response") && !body.contains("thinking only"));
-            assert!(body.contains("response.completed"));
-            let successful = events
-                .iter()
-                .find(|e| e.mapped_model.as_deref() == Some(MODELS[1]))
-                .expect("valid test fixture");
-            let diag: Value = serde_json::from_str(
-                successful
-                    .routing_diagnostics_json
-                    .as_ref()
-                    .expect("valid test fixture"),
-            )
-            .expect("valid test fixture");
-            assert_eq!(
-                diag["moderation_fallback_chain"]["previous_attempts"][0]["status_code"],
-                504
-            );
-        }
+    async fn account_header_budget_does_not_cancel_the_whole_pool() {
+        let started = std::time::Instant::now();
+        let (status, _, _, seen, events) = exercise_route(
+            vec![Reply::SlowHeaders, Reply::Success, Reply::Success],
+            true,
+            false,
+            true,
+            true,
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(events.len(), 1);
     }
 
     #[tokio::test]
@@ -876,7 +817,7 @@ mod tests {
                             assert_eq!(
                                 diagnostics["moderation_fallback_chain"]
                                     ["first_output_timeout_scope"],
-                                "upstream_http_headers"
+                                "account_upstream_http_headers"
                             );
                             assert_eq!(
                                 diagnostics["moderation_fallback_chain"]
@@ -931,17 +872,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deadline_skips_intermediate_cursor_targets() {
+    async fn exhausted_cursor_pool_tries_the_next_configured_cursor_model() {
         let (_, _, body, seen, _) = exercise_route(
-            vec![Reply::SlowHeaders, Reply::UnusedCursor, Reply::Success],
+            vec![Reply::Http(504), Reply::IntermediateCursor, Reply::Success],
             true,
             true,
             true,
             true,
         )
         .await;
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[1]["model"], MODELS[2]);
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[1]["model"], MODELS[1]);
+        assert_eq!(seen[2]["model"], MODELS[2]);
         assert!(!body.contains("slow-response"));
         assert!(body.contains("response.completed"));
     }

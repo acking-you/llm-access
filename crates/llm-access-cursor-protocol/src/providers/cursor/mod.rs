@@ -2493,6 +2493,12 @@ async fn start_live_events_with_retries_with_client_type(
             reset_user_text: recovery.reset_user_text,
             reset_images: Some(image_retry_images.as_deref().unwrap_or(reset_retry_images)),
         };
+        client.upstream_headers_timeout = account_failover_state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .managed_context
+            .as_ref()
+            .and_then(|managed| managed.request_metadata.upstream_headers_timeout);
         let start = match client
             .start_live_agent_with_identity_guarded_profile_mode_with_recovery(
                 &token,
@@ -2546,6 +2552,9 @@ async fn start_live_events_with_retries_with_client_type(
                             Some(&conversation_key),
                             refreshed.proxy.as_ref(),
                         );
+                        client.upstream_headers_timeout = managed_context
+                            .as_ref()
+                            .and_then(|managed| managed.request_metadata.upstream_headers_timeout);
                         publish_effective_client(&client);
                         token = refreshed.access_token;
                         publish_effective_token(&token);

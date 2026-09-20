@@ -1,4 +1,4 @@
-//! Per-key managed-provider routing without Codex account dispatch.
+//! Per-key managed-provider fallback after exhausting Codex account dispatch.
 use serde::{Deserialize, Serialize};
 
 /// An ordered model choice; credentials remain in the global provider config.
@@ -11,11 +11,12 @@ pub struct CodexFallbackTarget {
     pub model: String,
 }
 
-/// Optional Codex key policy. Disabled by default; never falls back to Codex.
+/// Managed model choices for errors after trying the Codex account pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexFallbackConfig {
-    /// Route inference exclusively through the ordered managed model chain.
+    /// Legacy explicit fallback opt-in. This never bypasses Codex account
+    /// selection; configured managed services enable automatic fallback too.
     pub enabled: bool,
     /// Cursor/Grok attempts must receive upstream HTTP response headers within
     /// this many seconds. Receiving headers disarms this deadline; body reads

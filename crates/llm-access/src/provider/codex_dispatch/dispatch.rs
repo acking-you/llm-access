@@ -1,7 +1,10 @@
 //! Codex proxy dispatch, upstream-response adaptation, and stream relay.
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -86,13 +89,11 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    let automatic_fallback = request
+    let automatic = request
         .extensions()
         .get::<super::automatic::AutomaticRequest>()
-        .is_some();
-    if key.codex_fallback.enabled {
-        return super::fallback::dispatch(key, request, deps).await;
-    }
+        .cloned();
+    let automatic_fallback = automatic.is_some();
     let review_deps = deps.clone();
     let structured_review_context = request
         .extensions()
@@ -158,6 +159,17 @@ pub async fn dispatch_codex_proxy(
                 .into_response();
         },
     };
+    if let Some(automatic) = &automatic {
+        let mut candidates = automatic.pool.candidates.lock();
+        // Freeze the pool for this request so additions cannot prolong retries.
+        if candidates.is_empty() {
+            candidates.extend(routes.iter().map(|route| route.account_name.clone()));
+        }
+        let visited = automatic.pool.visited.lock();
+        routes.retain(|route| {
+            candidates.contains(&route.account_name) && !visited.contains(&route.account_name)
+        });
+    }
     if let Some(held_account) = structured_review_context
         .as_ref()
         .and_then(|context| context.excluded_codex_account_name.as_deref())
@@ -458,6 +470,7 @@ pub async fn dispatch_codex_proxy(
                 routes: &routes,
                 failed: &HashSet::new(),
                 preferred: None,
+                ticket_priorities: None,
                 session_counts: None,
                 selection: CodexRouteSelectionContext {
                     endpoint: &gateway_path,
@@ -467,32 +480,6 @@ pub async fn dispatch_codex_proxy(
             },
             &mut usage_meta,
         ) {
-            record_codex_terminal_failure_usage(
-                control_store.as_ref(),
-                &key,
-                &prepared,
-                &gateway_path,
-                &body,
-                response.status(),
-                &mut usage_meta,
-            )
-            .await;
-            return response;
-        }
-    }
-    // Resolve availability first: an empty/unhealthy Codex pool must not
-    // consume the primary admission budget or trigger content review.
-    if prepared.method == Method::POST {
-        if let Err(rejection) = global_request_limiter.admit().await {
-            let event = rejection.websocket_event();
-            let response = rejection.into_response();
-            capture_error_message(
-                &mut usage_meta,
-                event["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Codex admission failed"),
-            );
-            usage_meta.capture_error_class("global_request_limit");
             record_codex_terminal_failure_usage(
                 control_store.as_ref(),
                 &key,
@@ -805,8 +792,10 @@ pub async fn dispatch_codex_proxy(
             input.class = super::super::codex_capacity::SessionClass::InternalReview;
         }
     }
+    // Exhaust the eligible Codex accounts before advancing to a managed model.
+    // Local capacity/ticket misses do not consume an upstream attempt.
     let account_attempt_limit =
-        if automatic_fallback { 1 } else { runtime_config.account_attempt_limit };
+        if automatic_fallback { routes.len().max(1) } else { runtime_config.account_attempt_limit };
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut same_account_overload_retries = HashSet::new();
@@ -814,9 +803,17 @@ pub async fn dispatch_codex_proxy(
     let mut recovered_request = prepared.clone();
     let mut required_retry_route = None::<(String, String)>;
     let mut attempt_count = 0_usize;
+    let local_global_admitted = AtomicBool::new(false);
+    let global_admitted = automatic
+        .as_ref()
+        .map(|request| &request.pool.global_admitted)
+        .unwrap_or(&local_global_admitted);
     let mut last_upstream_rate_limit = None::<CodexClassifiedUpstreamError>;
     let mut shortest_local_rpm_rejection = None::<RpmLimitRejection>;
     'account_loop: loop {
+        let ticket_priorities = key.codex_turn_state_enabled.then(|| {
+            codex_turn_state.routing_priorities(&request_headers, &runtime_config.turn_state_config)
+        });
         let route_started = Instant::now();
         let selection = if let Some((account_name, rpm_identity)) = required_retry_route.as_ref() {
             select_codex_same_account_retry_with_permit(
@@ -838,6 +835,7 @@ pub async fn dispatch_codex_proxy(
                     routes: &routes,
                     failed: &failed_accounts,
                     preferred: preferred_account_name.as_deref(),
+                    ticket_priorities: ticket_priorities.as_ref(),
                     session_counts: session_counts.as_ref(),
                     selection: CodexRouteSelectionContext {
                         endpoint: &gateway_path,
@@ -936,6 +934,14 @@ pub async fn dispatch_codex_proxy(
         required_retry_route = None;
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
         attempt_count = attempt_count.saturating_add(1);
+        if let Some(automatic) = &automatic {
+            automatic
+                .pool
+                .visited
+                .lock()
+                .insert(route.account_name.clone());
+            automatic.reserve_primary_successor();
+        }
         let selected_rpm_identity = route.rpm_identity.clone();
         let selected_account_name = route.account_name.clone();
         let route = match hydrate_codex_route_for_dispatch(route, route_store.as_ref()).await {
@@ -1119,6 +1125,8 @@ pub async fn dispatch_codex_proxy(
         };
         let mut response = match send_codex_attempt(CodexAttemptContext {
             turn_state: &codex_turn_state,
+            global_request_limiter: &global_request_limiter,
+            global_admitted,
             key: &key,
             config: &runtime_config.turn_state_config,
             client: &client,
@@ -1188,6 +1196,8 @@ pub async fn dispatch_codex_proxy(
                     tokio::time::sleep(delay).await;
                     response = match send_codex_attempt(CodexAttemptContext {
                         turn_state: &codex_turn_state,
+                        global_request_limiter: &global_request_limiter,
+                        global_admitted,
                         key: &key,
                         config: &runtime_config.turn_state_config,
                         client: &client,
@@ -1284,9 +1294,7 @@ pub async fn dispatch_codex_proxy(
                 },
             }
         }
-        if !automatic_fallback
-            && matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-        {
+        if matches!(response.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             let status = response.status();
             let upstream_headers = response.headers().clone();
             let content_type = upstream_headers
@@ -1518,6 +1526,8 @@ pub async fn dispatch_codex_proxy(
                 );
                 response = match send_codex_attempt(CodexAttemptContext {
                     turn_state: &codex_turn_state,
+                    global_request_limiter: &global_request_limiter,
+                    global_admitted,
                     key: &key,
                     config: &runtime_config.turn_state_config,
                     client: &client,
@@ -1941,6 +1951,8 @@ async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> 
 /// reservation in one helper prevents the normal, auth-refresh, and encrypted
 /// reasoning retry paths from drifting apart.
 struct CodexAttemptContext<'a> {
+    global_request_limiter: &'a crate::global_request_limiter::GlobalRequestLimiter,
+    global_admitted: &'a AtomicBool,
     turn_state: &'a std::sync::Arc<super::super::codex_turn_state::TurnStateRuntime>,
     key: &'a AuthenticatedKey,
     config: &'a llm_access_core::store::AdminRuntimeConfig,
@@ -1964,6 +1976,8 @@ async fn send_codex_attempt(
 ) -> Result<reqwest::Response, CodexRequestSendError> {
     let CodexAttemptContext {
         turn_state,
+        global_request_limiter,
+        global_admitted,
         key,
         config,
         client,
@@ -2048,6 +2062,16 @@ async fn send_codex_attempt(
         )
         .map_err(CodexRequestSendError::Rpm)?
     };
+    // Charge primary admission only when a prepared request has a ticket and
+    // an account RPM reservation. Local misses and the managed chain are free
+    // of this Codex-side admission; actual Codex starts remain accounted for.
+    if prepared.method == Method::POST && !global_admitted.load(Ordering::Acquire) {
+        global_request_limiter
+            .admit()
+            .await
+            .map_err(CodexRequestSendError::GlobalAdmission)?;
+        global_admitted.store(true, Ordering::Release);
+    }
     super::super::codex_capacity_routing::capture_account_capacity(
         usage_meta,
         route,
@@ -2213,6 +2237,17 @@ fn handle_codex_attempt_failure(
         decrement_attempt_on_local_skip,
     } = context;
     match failure {
+        CodexRequestSendError::GlobalAdmission(rejection) => {
+            let event = rejection.websocket_event();
+            capture_error_message(
+                usage_meta,
+                event["error"]["message"]
+                    .as_str()
+                    .unwrap_or("Codex admission failed"),
+            );
+            usage_meta.capture_error_class("global_request_limit");
+            CodexAttemptFailureAction::RespondAndRecord(rejection.into_response())
+        },
         CodexRequestSendError::TurnStateUnavailable => {
             // A missing local ticket is an account-selection miss, not an
             // upstream attempt. Exhaust the eligible Codex pool before the
@@ -2569,16 +2604,22 @@ fn record_retry_decision(
     limit: usize,
     candidate: bool,
 ) -> bool {
-    let reason =
-        if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. }) {
-            "non_retryable"
-        } else if attempt >= limit {
-            "attempt_limit"
-        } else if !candidate {
-            "candidate_exhausted"
-        } else {
-            "retryable"
-        };
+    let automatic = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|diag| diag["codex_request_chain"].is_object());
+    let reason = if !automatic
+        && matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. })
+    {
+        "non_retryable"
+    } else if attempt >= limit {
+        "attempt_limit"
+    } else if !candidate {
+        "candidate_exhausted"
+    } else {
+        "retryable"
+    };
     super::super::codex_observability::event(
         meta,
         serde_json::json!({"decision":if reason == "retryable" {"retry_account"} else {"retry_stopped"},

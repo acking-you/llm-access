@@ -651,3 +651,38 @@ fn invalid_encrypted_and_reference_ids_cannot_be_repaired_as_server_state() {
     assert_eq!(root["input"][0]["content"], "keep");
     assert_eq!(root["input"][0]["id"].as_str().expect("ID").chars().count(), 64);
 }
+
+#[test]
+fn replay_item_id_limit_applies_to_every_position_and_item_variant() {
+    for position in [0, 21, 41, 56, 313] {
+        for (kind, prefix) in [
+            ("message", "msg"),
+            ("agent_message", "amsg"),
+            ("function_call", "fc"),
+            ("function_call_output", "fco"),
+            ("custom_tool_call", "ctc"),
+            ("custom_tool_call_output", "ctco"),
+            ("local_shell_call", "lsh"),
+            ("tool_search_call", "tsc"),
+            ("tool_search_output", "tso"),
+            ("web_search_call", "ws"),
+            ("image_generation_call", "ig"),
+            ("reasoning", "rs"),
+        ] {
+            for length in [63, 64, 65, 137] {
+                let id = format!("{prefix}_{}", "x".repeat(length - prefix.len() - 1));
+                let mut items = vec![json!({"role":"user","content":"history"}); position];
+                items.push(json!({"type":kind,"id":id,"call_id":"call_kept","output":"result","summary":[]}));
+                let mut root = json!({"input":items});
+                let changed = super::native_responses::normalize_input_replay_items(
+                    root.as_object_mut().expect("root"),
+                );
+                assert_eq!(changed, length > 64, "{kind} at {position}: {length}");
+                let item = &root["input"][position];
+                assert_eq!(item.get("id").is_some(), length <= 64);
+                assert_eq!(item["call_id"], "call_kept");
+                assert_eq!(item["output"], "result");
+            }
+        }
+    }
+}

@@ -33,6 +33,7 @@ impl Fixture {
             routes: &self.routes,
             failed: &self.failed,
             preferred: Some("a"),
+            ticket_priorities: None,
             session_counts: None,
             selection: CodexRouteSelectionContext {
                 endpoint: "/v1/responses",
@@ -225,4 +226,91 @@ async fn rpm_is_reserved_atomically_and_exempt_keys_can_bypass_a_full_window() {
         .expect("valid Codex regression fixture");
     assert!(permit.codex_rpm.is_none());
     assert_eq!(fixture.rpm.snapshot("codex:a", 1, Instant::now()).observed, 1);
+}
+
+#[tokio::test]
+async fn automatic_admission_detours_busy_affinity_and_preserves_older_waiters() {
+    for with_queue in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture
+            .routes
+            .push(super::super::tests::codex_route_for_account("b", "token-b"));
+        let _held = fixture.occupied();
+        let _ticket = with_queue.then(|| {
+            fixture
+                .limiter
+                .codex_queue
+                .enqueue(
+                    Some("a"),
+                    vec!["a".into(), "b".into()],
+                    CodexAdmissionPolicy {
+                        max_wait: MAX_WAIT,
+                        max_depth: MAX_DEPTH,
+                        affinity_grace: AFFINITY_GRACE,
+                    },
+                    Instant::now(),
+                )
+                .expect("older waiter")
+        });
+        let mut meta = Fixture::meta();
+        meta.routing_diagnostics_json = Some(json!({"codex_request_chain":{}}).to_string());
+        let (route, permit, _) =
+            tokio::time::timeout(Duration::from_millis(100), admit(fixture.request(), &mut meta))
+                .await
+                .expect("immediate selection")
+                .expect("free alternative");
+        assert_eq!(route.account_name, "b");
+        assert_eq!(fixture.rpm.snapshot("codex:a", 1, Instant::now()).observed, 0);
+        drop(permit);
+        assert_eq!(fixture.rpm.snapshot("codex:b", 1, Instant::now()).observed, 0);
+    }
+}
+
+#[tokio::test]
+async fn automatic_admission_skips_rpm_full_and_reports_capacity_without_queue_timeout() {
+    let mut fixture = Fixture::new();
+    fixture
+        .routes
+        .push(super::super::tests::codex_route_for_account("b", "token-b"));
+    fixture
+        .rpm
+        .try_reserve("codex:a", 1, Instant::now())
+        .expect("RPM")
+        .commit();
+    let mut meta = Fixture::meta();
+    meta.routing_diagnostics_json = Some(json!({"codex_request_chain":{}}).to_string());
+    let (route, permit, _) = admit(fixture.request(), &mut meta)
+        .await
+        .expect("second account");
+    assert_eq!(route.account_name, "b");
+    drop(permit);
+    fixture.failed.insert("b".into());
+    assert!(admit(fixture.request(), &mut meta).await.is_err());
+    assert_eq!(meta.error_class.as_deref(), Some("account_rpm_limit"));
+    assert!(fixture.limiter.codex_queue.is_empty());
+}
+
+#[tokio::test]
+async fn healthy_ticket_precedes_suspected_affinity_but_capacity_still_applies() {
+    let mut fixture = Fixture::new();
+    let mut second = super::super::tests::codex_route_for_account("b", "token-b");
+    second.account_request_max_concurrency = Some(1);
+    fixture.routes.push(second);
+    let priorities = HashMap::from([("a".into(), 1), ("b".into(), 0)]);
+    let mut request = fixture.request();
+    request.ticket_priorities = Some(&priorities);
+    let (route, healthy_permit, _) = admit(request, &mut Fixture::meta())
+        .await
+        .expect("healthy account");
+    assert_eq!(route.account_name, "b", "health takes precedence over affinity");
+    let mut request = fixture.request();
+    request.ticket_priorities = Some(&priorities);
+    let (route, suspect_permit, _) = admit(request, &mut Fixture::meta())
+        .await
+        .expect("suspected account");
+    assert_eq!(
+        route.account_name, "a",
+        "busy healthy account cannot block eligible suspected account"
+    );
+    drop((healthy_permit, suspect_permit));
 }

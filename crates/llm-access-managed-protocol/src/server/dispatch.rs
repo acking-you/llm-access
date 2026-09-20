@@ -165,6 +165,15 @@ impl RecoveryTarget {
 }
 
 impl Dispatch {
+    fn exhaust_account_errors(&self) -> bool {
+        self.account_models.is_some()
+            || self
+                .context
+                .managed_context
+                .as_ref()
+                .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some())
+    }
+
     fn commit(&self) {
         if let Some(monitor) = &self.context.monitor {
             monitor.commit_transport(&self.context.req_id);
@@ -203,7 +212,9 @@ impl Dispatch {
             self.model = next.1;
             return Some(Arc::clone(&self.active));
         }
-        if !retryable(self.error_policy.classify(status, message), message) {
+        if !(self.exhaust_account_errors() && (400..600).contains(&status))
+            && !retryable(self.error_policy.classify(status, message), message)
+        {
             return None;
         }
         let managed = self.context.managed_context.as_ref()?;
@@ -398,7 +409,7 @@ async fn dispatch_inner(
         tokio::select! {
             _ = tx.closed() => {},
             _ = async {
-                if state.account_models.is_some() {
+                if state.exhaust_account_errors() {
                     account_stream::pump(&tx, body, state).await;
                 } else {
                     pump(&tx, body, state).await;

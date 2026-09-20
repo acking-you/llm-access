@@ -1,4 +1,4 @@
-//! Account-first routing across separately funded models of one channel.
+//! Exhaust each model's eligible account pool before advancing the model chain.
 use std::collections::{BTreeSet, VecDeque};
 
 use llm_access_core::store::ManagedAccountProvider;
@@ -55,30 +55,22 @@ impl Plan {
             accounts.rotate_left(rotation % len);
         }
         let mut quota_decisions = Vec::new();
-        let choices: Vec<Vec<_>> = accounts
-            .iter()
-            .map(|account| {
-                models
-                    .iter()
-                    .zip(&pools)
-                    .filter_map(|(model, pool)| {
-                        let credential = pool
-                            .iter()
-                            .find(|candidate| &candidate.account_name == account)?;
-                        let quota = context.model_quota(account, model);
-                        let exhausted = model_quota_exhausted(quota.as_ref());
-                        if exhausted { quota_decisions.push(json!({"account_name":account,"model":model,"reason":"model_allowance_exhausted","quota":quota})); }
-                        (!exhausted).then(|| (credential.clone(), model.clone()))
-                    })
-                    .collect()
-            })
-            .collect();
         let mut routes = VecDeque::new();
-        // A Gemini-empty account starts with its Claude allowance. Exhaust
-        // every account's first funded choice before any second choice.
-        for round in 0..models.len() {
-            let round_choices = choices.iter().filter_map(|choice| choice.get(round));
-            for (credential, model) in round_choices {
+        // A chain layer is a model's complete eligible account pool. Never
+        // advance an early account to another model ahead of funded peers.
+        for (round, (model, pool)) in models.iter().zip(&pools).enumerate() {
+            for account in &accounts {
+                let Some(credential) = pool
+                    .iter()
+                    .find(|candidate| &candidate.account_name == account)
+                else {
+                    continue;
+                };
+                let quota = context.model_quota(account, model);
+                if model_quota_exhausted(quota.as_ref()) {
+                    quota_decisions.push(json!({"account_name":account,"model":model,"reason":"model_allowance_exhausted","quota":quota}));
+                    continue;
+                }
                 routes.push_back(Route {
                     credential: credential.clone(),
                     model: model.clone(),
@@ -259,8 +251,10 @@ mod tests {
             Plan::new(ctx.managed_context.as_ref().expect("valid test fixture"), "gemini", 1);
         assert_eq!(plan.routes[0].credential.account_name, "b");
         assert_eq!(plan.routes[0].model, "gemini");
-        assert_eq!(plan.routes[1].credential.account_name, "a");
+        assert_eq!(plan.routes[1].credential.account_name, "b");
         assert_eq!(plan.routes[1].model, "claude");
+        assert_eq!(plan.routes[2].credential.account_name, "a");
+        assert_eq!(plan.routes[2].model, "claude");
     }
 
     fn setup(
@@ -322,12 +316,12 @@ mod tests {
         seen
     }
     #[test]
-    fn exhausted_gemini_selects_same_account_claude_before_another_accounts_gemini() {
+    fn exhausted_gemini_waits_for_other_accounts_before_the_claude_layer() {
         let (ctx, pool) =
             setup(&[("a", "gemini", Some(0.0), None), ("a", "claude", Some(1.0), None)], None);
         assert_eq!(exhaust(ctx), vec![
-            ("a".into(), "claude".into()),
             ("b".into(), "gemini".into()),
+            ("a".into(), "claude".into()),
             ("b".into(), "claude".into())
         ]);
         assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
@@ -511,7 +505,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn http_and_sse_failures_exhaust_first_account_choices_before_model_fallback() {
+    async fn http_and_sse_failures_exhaust_model_pool_before_model_fallback() {
         for responses in [false, true] {
             for streaming in [false, true] {
                 let (ctx, pool) = setup(&[("a", "gemini", Some(0.0), None)], None);
@@ -540,10 +534,10 @@ mod tests {
                 assert!(text.contains("BALANCE_OK"), "{text}");
                 assert!(!text.contains("discarded-account"), "{text}");
                 let calls = calls.lock().unwrap();
-                assert_eq!(calls.len(), 3);
-                assert!(calls[..2].contains(&("a".into(), "claude".into())));
-                assert!(calls[..2].contains(&("b".into(), "gemini".into())));
-                assert_eq!(calls[2], ("b".into(), "claude".into()));
+                assert_eq!(calls[0], ("b".into(), "gemini".into()));
+                assert_eq!(calls.last().unwrap(), &("b".into(), "claude".into()));
+                assert!(calls[1..].iter().all(|(_, model)| model == "claude"));
+                assert!((2..=3).contains(&calls.len()));
                 assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
             }
         }

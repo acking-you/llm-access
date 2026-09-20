@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
+import { loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
 const attempt = (n, status, extra = {}) => ({ id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { codex_request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
 
 test("main-chain 503 is pending until the linked fallback result is known", () => {
@@ -44,4 +44,21 @@ test("provider-side Usage is not mislabeled as the Codex primary attempt", () =>
   const row = attempt(1, 200);
   row.routing_diagnostics_json = { codex_request_chain: { chain_id: "chain", attempt: 1 }, special_request_type: "codex_key_fallback_provider" };
   assert.equal(requestChainRole(row), "独立模型链 · Provider 内部调用");
+});
+
+test("long primary chains follow each successor once and retain the request owner", async () => {
+  const row = n => ({ id: `p${n}`, status_code: n === 14 ? 200 : 503, routing_diagnostics_json: { codex_request_chain: { chain_id: "c", request_usage_event_id: "p0", attempt: n, previous_usage_event_id: n ? `p${n-1}` : null, attempt_usage_event_ids: [`p${n}`, `p${n+1}`, "unused"] } } });
+  const calls = [];
+  const first = row(0);
+  const rows = await loadRequestChain(first.routing_diagnostics_json.codex_request_chain, first, async id => {
+    calls.push(id);
+    const n = Number(id.slice(1));
+    if (!Number.isFinite(n) || n > 14) throw new Error("unexecuted");
+    return row(n);
+  });
+  assert.equal(rows.length, 15);
+  assert.equal(new Set(calls).size, calls.length);
+  assert.ok(!calls.includes("p0"), "full request is already loaded");
+  assert.equal(requestChainOutcome(rows).eventId, "p14");
+  assert.equal(requestChainIds({ attempt_usage_event_ids: Array.from({length: 14}, (_,n) => `p${n}`) }).length, 14);
 });

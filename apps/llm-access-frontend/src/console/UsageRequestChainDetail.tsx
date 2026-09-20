@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { asObject, text, type JsonObject } from "./model";
-import { requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics } from "./usage-chain";
+import { loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics } from "./usage-chain";
 
 export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
   chain: JsonObject; event: JsonObject; onOpenEvent: (id: string) => void;
@@ -18,13 +18,10 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     let active = true;
     setLoading(true);
     setRows([event]);
-    const others = ids.filter(id => id !== eventId);
-    void Promise.allSettled(others.map((id) => gatewayApi.usageDetail(undefined, id))).then((results) => {
+    void loadRequestChain(chain, event, id => gatewayApi.usageDetail(undefined, id), () => active).then((found) => {
       if (!active) return;
-      const found = new Map<string, JsonObject>([[eventId, event]]);
-      results.forEach((result, index) => { if (result.status === "fulfilled") found.set(others[index], { ...result.value, id: others[index] }); });
-      setRows(ids.flatMap(id => found.has(id) ? [found.get(id)!] : []));
-      setMissing(!found.has(text(chain.request_usage_event_id, "")));
+      setRows(found);
+      setMissing(!found.some(row => row.id === chain.request_usage_event_id));
     }).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [signature, event, revision]);

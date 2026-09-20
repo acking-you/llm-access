@@ -3667,6 +3667,17 @@ impl CursorHttpClient {
             live_h2_open_attempt_timeout(),
             live_h1_open_attempt_timeout(),
         );
+        // The source key's header budget applies to this account's HTTP open,
+        // never to its generation stream or the surrounding account pool.
+        let open = async {
+            if let Some(timeout) = self.upstream_headers_timeout {
+                tokio::time::timeout(timeout, open).await.map_err(|_| {
+                    CursorError::new(504, "Cursor upstream HTTP headers timed out", None)
+                })?
+            } else {
+                open.await
+            }
+        };
         let opened =
             race_initial_live_operation(cancel.as_mut(), upstream_open_guard.as_ref(), open).await;
         let (outbound, response) = match opened {

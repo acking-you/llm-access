@@ -200,6 +200,30 @@ async fn shared_policy_gate(
         key.cursor_cache_hit_rate_bps
     };
     let request_metadata = ManagedRequestMetadata {
+        upstream_headers_timeout: if moderation_fallback.is_some() {
+            match request
+                .headers()
+                .get("x-llm-access-upstream-headers-timeout-ms")
+            {
+                Some(raw) => match raw
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|ms| (1..=300_000).contains(ms))
+                {
+                    Some(ms) => Some(std::time::Duration::from_millis(ms)),
+                    None => {
+                        return ManagedGatewayError::invalid_request(
+                            "invalid upstream headers timeout",
+                        )
+                        .into_response()
+                    },
+                },
+                None => None,
+            }
+        } else {
+            None
+        },
         key_reasoning_effort: Some(reasoning_effort),
         account_model_fallbacks: if moderation_fallback.is_some()
             && state.admin.scope().provider_type() == ProviderType::Antigravity
@@ -350,13 +374,15 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
         Some(raw) if raw.len() <= 8192 => {
             let chain: llm_access_core::usage::UsageRequestChain =
                 serde_json::from_str(raw).ok()?;
+            let local_attempt = chain.attempt.checked_sub(chain.attempt_offset)?;
             if chain.attempt_usage_event_ids.is_empty()
                 || chain.attempt_usage_event_ids.len() > 9
-                || chain.attempt_usage_event_ids.get(chain.attempt) != Some(&source_usage_event_id)
-                || chain.attempt_usage_event_ids.first() != Some(&chain.request_usage_event_id)
+                || chain.attempt_usage_event_ids.get(local_attempt) != Some(&source_usage_event_id)
+                || (chain.attempt_offset == 0
+                    && chain.attempt_usage_event_ids.first() != Some(&chain.request_usage_event_id))
+                || (chain.attempt_offset > 0 && local_attempt == 0)
                 || chain.previous_usage_event_id.as_ref()
-                    != chain
-                        .attempt
+                    != local_attempt
                         .checked_sub(1)
                         .and_then(|index| chain.attempt_usage_event_ids.get(index))
             {
@@ -782,6 +808,56 @@ mod tests {
             *self.0.lock().expect("config lock") = Some(config.clone());
             Ok(config)
         }
+    }
+
+    #[tokio::test]
+    async fn long_primary_pool_keeps_bounded_trusted_fallback_headers() {
+        let store = ConfigStore::default();
+        store
+            .update_admin_runtime_config(AdminRuntimeConfig {
+                moderation_fallback_api_key: "grok-secret".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("config");
+        let mut ids: Vec<_> = (0..73).map(|n| format!("usage-{n}")).collect();
+        ids[64] = "llm-usage-source".into();
+        let chain = llm_access_core::usage::UsageRequestChain {
+            chain_id: "large-chain".into(),
+            request_usage_event_id: ids[0].clone(),
+            previous_usage_event_id: Some(ids[63].clone()),
+            attempt: 64,
+            attempt_offset: 0,
+            attempt_usage_event_ids: ids,
+        };
+        // One previous event plus the eight maximum configured model steps.
+        let mut chain = chain;
+        chain.attempt_usage_event_ids.pop();
+        let view = chain.header_view();
+        assert_eq!(view.attempt_offset, 63);
+        assert_eq!(view.attempt_usage_event_ids.len(), 9);
+        assert_eq!(chain.attempt_usage_event_ids.len(), 72);
+        let mut headers = fallback_headers();
+        headers.insert(
+            llm_access_core::usage::REQUEST_CHAIN_HEADER,
+            serde_json::to_string(&view)
+                .expect("json")
+                .parse()
+                .expect("header"),
+        );
+        let trace = trusted_moderation_fallback_trace(
+            &store,
+            ProviderType::Cursor,
+            "grok-secret",
+            &headers,
+        )
+        .await
+        .expect("load trust")
+        .expect("trusted trace");
+        let restored = trace.request_chain.expect("chain");
+        assert_eq!(restored.attempt, 64);
+        assert_eq!(restored.request_usage_event_id, "usage-0");
+        assert_eq!(restored.previous_usage_event_id.as_deref(), Some("usage-63"));
     }
 
     #[tokio::test]

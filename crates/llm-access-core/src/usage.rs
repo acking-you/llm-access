@@ -38,8 +38,8 @@ fn default_fallback_trigger() -> String {
 }
 
 /// Correlation and request-payload ownership for an entire Codex fallback
-/// chain. Candidate IDs are allocated up front; only executed attempts have
-/// records.
+/// chain. Model IDs and the next possible primary ID are reserved before
+/// dispatch; only executed attempts have records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRequestChain {
     /// Stable logical request identity, independent of any one provider hop.
@@ -48,10 +48,33 @@ pub struct UsageRequestChain {
     pub request_usage_event_id: String,
     /// Bounded ordered IDs for the primary and possible fallback attempts.
     pub attempt_usage_event_ids: Vec<String>,
+    /// Global index of the first ID in this view. Full source journals use
+    /// zero; internal HTTP headers retain only the previous and future IDs.
+    #[serde(default)]
+    pub attempt_offset: usize,
     /// Zero-based executed attempt index.
     pub attempt: usize,
     /// Actual preceding attempt, absent on the first attempt.
     pub previous_usage_event_id: Option<String>,
+}
+
+impl UsageRequestChain {
+    /// Carry bounded correlation across the HTTP hop, even after a large
+    /// primary pool. The source journal retains the complete attempt list.
+    pub fn header_view(&self) -> Self {
+        let start = self
+            .attempt
+            .saturating_sub(1)
+            .saturating_sub(self.attempt_offset);
+        let mut view = self.clone();
+        view.attempt_usage_event_ids = self
+            .attempt_usage_event_ids
+            .get(start..)
+            .unwrap_or_default()
+            .to_vec();
+        view.attempt_offset = self.attempt_offset.saturating_add(start);
+        view
+    }
 }
 
 /// Internal correlation, trusted only with the configured provider credential.

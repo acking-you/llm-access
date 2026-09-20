@@ -1,11 +1,10 @@
-//! Account-independent Codex API entry for keys that use managed model chains.
+//! Independent model attempts after the Codex primary path has failed.
 use std::{sync::Arc, time::Instant};
 
 use axum::{
     body::{to_bytes, Body},
-    http::{Method, Request, StatusCode},
-    response::{IntoResponse, Response},
-    Json,
+    http::{Request, StatusCode},
+    response::Response,
 };
 use llm_access_codex::request::{
     apply_cpa_request_identity, prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
@@ -18,7 +17,6 @@ use super::{
         codex_auth::normalized_codex_gateway_path,
         codex_sse::record_codex_preflight_failure,
         errors::codex_surface_error_response,
-        limiter::{codex_key_limit_message, try_acquire_key_permit},
         moderation_fallback::{
             dispatch_moderation_fallback, ModerationFallbackConfig, ModerationFallbackInput,
         },
@@ -33,14 +31,9 @@ pub(super) async fn dispatch(
     mut key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
+    automatic: super::automatic::AutomaticRequest,
 ) -> Response {
-    let automatic = request
-        .extensions()
-        .get::<super::automatic::AutomaticRequest>()
-        .cloned();
-    if automatic.is_some() {
-        key.codex_fallback.enabled = true;
-    }
+    key.codex_fallback.enabled = true;
     let context = request
         .extensions()
         .get::<StructuredReviewContext>()
@@ -63,7 +56,7 @@ pub(super) async fn dispatch(
     merge_routing_diagnostics_json(
         &mut meta,
         &json!({
-            "codex_key_route": {"mode": "fallback_only", "codex_account_dispatch": false,
+            "codex_key_route": {"mode": "model_chain", "codex_account_dispatch": false,
                 "targets": key.codex_fallback.targets, "gateway_moderation": "bypassed"},
             "special_request_type": "codex_key_fallback",
         })
@@ -75,19 +68,17 @@ pub(super) async fn dispatch(
             &super::diagnostics::structured_review_routing_diagnostics(context).to_string(),
         );
     }
-    if let Some(automatic) = &automatic {
-        merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
-        merge_routing_diagnostics_json(
-            &mut meta,
-            &json!({
-                "codex_request_chain": automatic.chain,
-                "codex_key_route": {"mode":"fallback_only", "trigger":automatic.trigger,
-                    "gateway_moderation":"bypassed", "codex_account_dispatch":false,
-                    "targets":key.codex_fallback.targets},
-            })
-            .to_string(),
-        );
-    }
+    merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
+    merge_routing_diagnostics_json(
+        &mut meta,
+        &json!({
+            "codex_request_chain": automatic.chain,
+            "codex_key_route": {"mode":"model_chain", "trigger":automatic.trigger,
+                "gateway_moderation":"bypassed", "codex_account_dispatch":false,
+                "targets":key.codex_fallback.targets},
+        })
+        .to_string(),
+    );
     if let Err(message) = key.codex_fallback.clone().normalize() {
         return reject(
             &deps,
@@ -98,35 +89,6 @@ pub(super) async fn dispatch(
             StatusCode::SERVICE_UNAVAILABLE,
             "codex_fallback_invalid_config",
             message,
-        )
-        .await;
-    }
-    if endpoint == "/v1/models" && method == Method::GET {
-        return Json(
-            json!({"object":"list", "data":key.codex_fallback.targets.iter().map(|target| {
-            json!({"id":target.model,"object":"model","created":0,"owned_by":target.provider_type})
-        }).collect::<Vec<_>>()}),
-        )
-        .into_response();
-    }
-    if method != Method::POST
-        || (!matches!(endpoint.as_str(), "/v1/responses" | "/v1/messages" | "/v1/chat/completions")
-            && !(automatic.is_some()
-                && matches!(
-                    endpoint.as_str(),
-                    "/v1/responses/compact" | "/v1/guardian" | "/v1/guardian-classifier"
-                )))
-    {
-        return reject(
-            &deps,
-            &key,
-            &endpoint,
-            &mut meta,
-            None,
-            StatusCode::BAD_REQUEST,
-            "codex_fallback_unsupported_endpoint",
-            "Fallback-only keys support HTTP Responses, Messages and Chat Completions; this \
-             endpoint cannot use Codex accounts.",
         )
         .await;
     }
@@ -213,17 +175,12 @@ pub(super) async fn dispatch(
     };
     meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
     meta.last_message_content = prepared.last_message_content.clone();
-    if automatic.is_some() {
-        super::super::codex_turn_state::capture_request_classification(
-            &mut meta, &prepared, &headers,
-        );
-    }
+    super::super::codex_turn_state::capture_request_classification(&mut meta, &prepared, &headers);
     let original_model = prepared
         .client_visible_model
         .clone()
         .or_else(|| prepared.model.clone());
-    // This key policy is a direct managed-model route. It does not consult
-    // gateway content moderation or existing moderation bans. Explicit nested
+    // The primary path already owns Codex admission and moderation. Explicit nested
     // reviewer calls may still carry correlation from their owning request.
     let review_id = context
         .as_ref()
@@ -245,33 +202,10 @@ pub(super) async fn dispatch(
             .await
         },
     };
-    let permit = if automatic.is_some() {
-        deps.request_limiter
-            .try_acquire(format!("fallback:{}", key.key_id), None, None)
-            .expect("unlimited fallback scope")
-    } else {
-        match try_acquire_key_permit(
-            &deps.request_limiter,
-            &key,
-            key.request_max_concurrency,
-            key.request_min_start_interval_ms,
-        ) {
-            Ok(permit) => permit,
-            Err(error) => {
-                return reject(
-                    &deps,
-                    &key,
-                    &endpoint,
-                    &mut meta,
-                    original_model,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "key_concurrency",
-                    &codex_key_limit_message(&error),
-                )
-                .await
-            },
-        }
-    };
+    let permit = deps
+        .request_limiter
+        .try_acquire(format!("fallback:{}", key.key_id), None, None)
+        .expect("unlimited fallback scope");
     let fallback_config = ModerationFallbackConfig::for_key(&config, &key);
     let capture_success_details =
         key.codex_full_request_logging_enabled || meta.structured_review_context.is_some();

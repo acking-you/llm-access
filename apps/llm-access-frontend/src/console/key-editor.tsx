@@ -424,7 +424,7 @@ export function KeyEditor(props: KeyEditorProps) {
       </section>
 
       <section className="console-key-section">
-        <div className="console-section-head"><div><h3>路由与账号范围</h3><p>{props.provider === "codex" && boolValue(draft.codexFallback.enabled) ? "此 Key 已启用独立模型链，下面的 Codex 账号配置仅在关闭模型链后生效。" : "直接选择账号组、固定账号或自动路由账号。"}</p></div></div>
+        <div className="console-section-head"><div><h3>路由与账号范围</h3><p>{props.provider === "codex" ? "先在此范围内选择可用 Codex 账号，池内都不可用后才进入独立模型链。" : "直接选择账号组、固定账号或自动路由账号。"}</p></div></div>
         <div className="console-form-grid account-config">
           <label className="console-form-field"><span>路由策略</span><select value={draft.routeStrategy} onChange={(event) => update({ routeStrategy: event.target.value })}><option value="auto">自动路由</option><option value="fixed">固定账号</option></select></label>
           <label className="console-form-field"><span>账号组</span><select value={draft.accountGroupId} onChange={(event) => update({ accountGroupId: event.target.value })}><option value="">不绑定账号组</option>{groupOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>

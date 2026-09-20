@@ -148,7 +148,8 @@ impl GrokProvider {
             self.client_version.clone(),
             credential.proxy.as_ref(),
         )
-        .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?;
+        .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?
+        .with_headers_timeout(managed.request_metadata.upstream_headers_timeout);
         if let Some(monitor) = ctx.monitor.as_ref() {
             match client.usage_request(extra_headers) {
                 Ok(upstream_request) => {

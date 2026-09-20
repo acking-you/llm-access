@@ -2,6 +2,7 @@ import type { JsonObject } from "./model";
 
 export interface ModerationFallback {
   role: "source" | "provider";
+  billingScope: string;
   label: string;
   targetModel: string;
   targetProvider: string;
@@ -98,6 +99,7 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     || (role === "provider" ? string(row.model) : "");
   return {
     role,
+    billingScope: string(diagnostics.billing_scope),
     label: `${string(trace.trigger) === "codex_primary_error" ? "Codex 主链路回退" : string(trace.trigger) === "turn_state_unavailable" ? "缺票模型链" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
     targetModel,
     targetProvider: string(fallback.target_provider) || (role === "provider" ? string(row.provider_type) : ""),

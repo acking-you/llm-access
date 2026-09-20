@@ -1,4 +1,4 @@
-//! Exhaust the Antigravity account plan even after partial streaming output.
+//! Exhaust a trusted fallback or Antigravity account plan after partial output.
 //! Uses the same bounded parser and response continuation as the API fallback.
 use futures_util::StreamExt;
 

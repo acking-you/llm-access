@@ -1710,6 +1710,7 @@ async fn codex_packing_preserves_preferred_account_selection() {
             routes: &routes,
             failed: &HashSet::new(),
             preferred: Some(preferred),
+            ticket_priorities: None,
             session_counts: None,
             selection: CodexRouteSelectionContext {
                 endpoint: "/v1/responses",
@@ -1782,6 +1783,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
             routes: &routes,
             failed: &failed,
             preferred: Some("capacity-b"),
+            ticket_priorities: None,
             session_counts: None,
             selection: CodexRouteSelectionContext {
                 endpoint: "/v1/responses",
@@ -1813,6 +1815,7 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
         routes: &routes,
         failed: &HashSet::new(),
         preferred: None,
+        ticket_priorities: None,
         session_counts: None,
         selection: CodexRouteSelectionContext {
             endpoint: "/v1/responses",

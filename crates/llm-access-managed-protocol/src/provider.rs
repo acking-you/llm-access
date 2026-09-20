@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -141,6 +141,9 @@ pub struct ManagedRequestMetadata {
     /// Authenticated source-key effort, retained through model/account
     /// failover.
     pub key_reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
+    /// Authenticated per-account upstream HTTP header deadline. It never
+    /// bounds the account pool or the response body generation time.
+    pub upstream_headers_timeout: Option<Duration>,
     /// Ordered alternative models authorized by the source key for this
     /// Antigravity channel. Public headers cannot supply this policy.
     pub account_model_fallbacks: Vec<String>,

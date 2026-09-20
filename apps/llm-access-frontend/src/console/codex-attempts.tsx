@@ -15,6 +15,7 @@ export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) 
     ]} />
     <ol className="console-capacity-timeline">{evidence.events.map((event, index) => <li key={index}>
       <strong>+{formatDuration(event.elapsed_ms)} · {text(event.account, "请求")} · {codexDecisionLabels[text(event.decision)] ?? text(event.decision)}</strong>
+      {event.ticket_state ? <span>选号时票据：{({ healthy: "健康可用", suspected_invalid: "疑似失效，作为次选", unavailable: "无可用票据，触发补充" } as Record<string, string>)[text(event.ticket_state)] ?? text(event.ticket_state)}</span> : null}
       {event.status != null ? <span>上游 / 准入状态 {text(event.status)}</span> : null}
       {event.reason ? <span>{codexReasonLabels[text(event.reason)] ?? text(event.reason)}</span> : null}
       {Array.isArray(event.reasons) ? <span>{event.reasons.map((reason) => codexReasonLabels[String(reason)] ?? String(reason)).join("、")}</span> : null}

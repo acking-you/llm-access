@@ -498,6 +498,45 @@ impl TurnStateRuntime {
         }
     }
 
+    /// Snapshot account health without consuming tickets or renewing idle
+    /// accounts. Admission uses this ahead of affinity, then applies capacity.
+    pub(super) fn routing_priorities(
+        &self,
+        headers: &HeaderMap,
+        config: &AdminRuntimeConfig,
+    ) -> std::collections::HashMap<String, u8> {
+        self.configure(config);
+        let now = chrono::Utc::now().timestamp_millis();
+        let routing_override = super::codex_auth::codex_account_routing_override(headers);
+        let state = self.inner.lock();
+        let mut priorities = std::collections::HashMap::<String, u8>::new();
+        for p in state.partitions.values() {
+            if p.target.routing_override != routing_override
+                || state
+                    .rejections
+                    .get(&p.target.credential)
+                    .is_some_and(|r| r.1 > now)
+            {
+                continue;
+            }
+            let priority =
+                p.slots
+                    .routing_priority(p.target.blocks, &state.config, now, |snapshot| {
+                        !state.config.bind_ticket_to_proxy
+                            || snapshot
+                                .egress
+                                .id
+                                .as_ref()
+                                .is_none_or(|id| state.proxies.get(id) == Some(&snapshot.egress))
+                    });
+            priorities
+                .entry(p.target.account_name.clone())
+                .and_modify(|value| *value = (*value).min(priority))
+                .or_insert(priority);
+        }
+        priorities
+    }
+
     pub(super) fn select(
         &self,
         key: &AuthenticatedKey,
