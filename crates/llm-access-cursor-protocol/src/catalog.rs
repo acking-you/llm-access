@@ -39,6 +39,20 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         "supports_tool_use": matches!(owned_by, "cursor" | "grok" | "grok_bot"),
         "supports_backend_search": supports_backend_search,
     });
+    if owned_by == "grok_bot" {
+        model["context_window"] = json!(crate::providers::grok_bot::models::context_window(id));
+        model["catalog_source"] = json!("inference_verified_2026_09_20");
+        let raw = id.strip_prefix("grok-bot:").unwrap_or(id);
+        if let Some(parameter) = crate::providers::grok_bot::models::effort_parameter(raw) {
+            model["supports_reasoning_effort"] = json!(true);
+            model["reasoning_efforts"] = json!(
+                crate::providers::grok_bot::models::parameter_values(raw, parameter)
+                    .iter()
+                    .map(|value| json!({"value":value,"label":value}))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
     if supports_reasoning_effort {
         model["reasoning_effort"] = json!(reasoning_effort);
         model["reasoning_efforts"] = reasoning_efforts;

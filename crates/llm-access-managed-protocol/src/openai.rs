@@ -142,10 +142,12 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
                 if let Some(limit) = tool.get("max_uses") { search["max_uses"] = limit.clone(); }
                 out.push(search);
             },
-            "web_fetch" => out.push(json!({
-                "type": "web_fetch_20250910",
-                "name": "web_fetch"
-            })),
+            "web_fetch" => {
+                let mut fetch = tool.clone();
+                fetch["type"] = json!("web_fetch_20250910");
+                fetch["name"] = json!("web_fetch");
+                out.push(fetch);
+            },
             "x_search" => out.push(json!({
                 "name": "XSearch",
                 "description": "Search X",
@@ -431,6 +433,30 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                     .cloned()
                     .unwrap_or_else(|| json!(""));
                 blocks.push(json!({"type":"compaction","content":content}));
+            },
+            "document" => blocks.push(part.clone()),
+            "input_file" => {
+                let data = part
+                    .get("file_data")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "input_file requires inline file_data; remote file IDs and URLs are \
+                             unsupported"
+                        )
+                    })?;
+                let (metadata, data) = data
+                    .strip_prefix("data:")
+                    .and_then(|value| value.split_once(','))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "input_file.file_data must be a base64 data URI with a media type"
+                        )
+                    })?;
+                let mime = metadata
+                    .strip_suffix(";base64")
+                    .ok_or_else(|| anyhow::anyhow!("input_file.file_data must use base64"))?;
+                blocks.push(json!({"type":"document","title":part.get("filename"),"source":{"type":"base64","media_type":mime,"data":data}}));
             },
             _ => {},
         }

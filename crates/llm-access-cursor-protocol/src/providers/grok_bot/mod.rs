@@ -2,6 +2,7 @@
 
 mod client;
 mod inference_auth;
+pub mod models;
 mod proto;
 pub(crate) mod request;
 mod stream;
@@ -72,18 +73,21 @@ impl Provider for GrokBotProvider {
         "grok_bot"
     }
     fn supported_models(&self) -> Vec<String> {
-        Vec::new()
+        models::VERIFIED_MODELS
+            .iter()
+            .map(|id| format!("grok-bot:{id}"))
+            .collect()
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         let model = body
             .model
             .as_deref()
-            .unwrap_or("grok-4.5")
+            .unwrap_or("default")
             .strip_prefix("grok-bot:")
-            .unwrap_or(body.model.as_deref().unwrap_or("grok-4.5"))
+            .unwrap_or(body.model.as_deref().unwrap_or("default"))
             .to_owned();
-        let request =
+        let mut request =
             match request::prepare(&body, &model, ctx.session_id.as_deref().unwrap_or(&ctx.req_id))
             {
                 Ok(request) => request,
@@ -95,9 +99,34 @@ impl Provider for GrokBotProvider {
                     );
                 },
             };
+        if ctx
+            .managed_context
+            .as_ref()
+            .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some())
+        {
+            // The authenticated fallback already authorizes plaintext-only
+            // cross-provider history. Do not replay foreign opaque signatures
+            // or redacted payloads against the Bot-selected model.
+            let mut omitted = 0usize;
+            for message in &mut request.wire.messages {
+                message.reasoning_parts.retain_mut(|part| {
+                    if part.is_redacted {
+                        omitted += 1;
+                        return false;
+                    }
+                    if part.signature.take().is_some() {
+                        omitted += 1;
+                    }
+                    true
+                });
+            }
+            request.diagnostics["opaque_reasoning_policy"] = serde_json::json!("plaintext_only");
+            request.diagnostics["omitted_opaque_reasoning_parts"] = serde_json::json!(omitted);
+        }
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &model);
             monitor.usage_provenance_updated(&ctx.req_id, Default::default());
+            monitor.provider_request_adapted(&ctx.req_id, "grok_bot", request.diagnostics.clone());
         }
         let (client, upstream) = match client::open(&self.base, &request.wire, &ctx).await {
             Ok(opened) => opened,
@@ -213,7 +242,7 @@ impl Provider for GrokBotProvider {
         ctx: RequestContext,
         _headers: http::HeaderMap,
     ) -> Response {
-        let messages = match request::from_responses(&body, &model) {
+        let mut messages = match request::from_responses(&body, &model) {
             Ok(messages) => messages,
             Err(error) => {
                 return json_error(
@@ -223,10 +252,14 @@ impl Provider for GrokBotProvider {
                 );
             },
         };
+        let functions = crate::openai::request::prepare_client_functions(
+            &mut messages,
+            body.get("tool_choice"),
+        );
         crate::server::responses::wrap_anthropic_as_responses_with_functions(
             self.handle_messages(messages, ctx).await,
             &model,
-            Default::default(),
+            functions,
         )
         .await
     }

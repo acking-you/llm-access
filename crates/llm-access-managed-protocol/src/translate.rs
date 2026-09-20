@@ -39,7 +39,7 @@ pub fn flatten_system_text(system_val: Option<&Value>) -> Option<String> {
 }
 
 pub fn parse_effort_str(value: &str) -> Result<&str, anyhow::Error> {
-    const VALID: &[&str] = &["low", "fast", "minimal", "medium", "high", "xhigh", "max"];
+    const VALID: &[&str] = &["none", "low", "fast", "minimal", "medium", "high", "xhigh", "max"];
     if VALID.contains(&value) {
         Ok(value)
     } else {

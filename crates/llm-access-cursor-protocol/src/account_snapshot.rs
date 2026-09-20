@@ -116,8 +116,8 @@ async fn fetch_grok_bot_snapshot_at(
         Ok(value) => parse_grok_bot_models(&value),
         Err(_) => {
             warnings.push(
-                "Grok Bot model catalog is unavailable; explicit model ids remain accepted for \
-                 upstream validation"
+                "Grok Bot upstream catalog is unavailable; the verified public catalog still \
+                 applies"
                     .into(),
             );
             Vec::new()
@@ -547,24 +547,23 @@ fn parse_grok_bot_models(value: &Value) -> Vec<ManagedAccountModel> {
         .flatten()
         .filter_map(|model| {
             let model_id = value_string(model, "name")?;
-            crate::providers::grok_bot::request::valid_model(&model_id).then(|| {
-                ManagedAccountModel {
-                    model_id,
-                    display_model_id: None,
-                    display_name: value_string(model, "clientDisplayName"),
-                    max_mode: None,
-                    aliases: model
-                        .get("idAliases")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect(),
-                    context_window: value_u64(model, "contextTokenLimit"),
-                    max_completion_tokens: None,
-                    quota: None,
-                }
+            crate::providers::grok_bot::models::supported(&model_id).then(|| ManagedAccountModel {
+                model_id,
+                display_model_id: None,
+                display_name: value_string(model, "clientDisplayName"),
+                max_mode: None,
+                aliases: model
+                    .get("idAliases")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|alias| crate::providers::grok_bot::models::supported(alias))
+                    .map(str::to_string)
+                    .collect(),
+                context_window: value_u64(model, "contextTokenLimit"),
+                max_completion_tokens: None,
+                quota: None,
             })
         })
         .collect()
@@ -1088,7 +1087,7 @@ mod tests {
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].model_id, "grok-4.6");
         assert_eq!(catalog[0].display_name.as_deref(), Some("Grok 4.6"));
-        assert_eq!(catalog[0].aliases, ["grok-latest"]);
+        assert!(catalog[0].aliases.is_empty());
         assert_eq!(catalog[0].context_window, Some(256000));
         assert_eq!(catalog[0].max_mode, None);
         assert!(result.snapshot.warnings.is_empty());

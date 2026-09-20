@@ -1,6 +1,6 @@
-//! Grok Bot host 6c5e8b7 InferenceService wire descriptors (2026-09-09).
+//! Grok Bot host d31e22f InferenceService wire descriptors (2026-09-20).
 //! Official bundle SHA256:
-//! 8b14b650f9b7c26539ebd83fb542ae19628e9cc6960053b579a38410902163bd.
+//! 6c973cc0eede053c93d378c1edf32eb2d1bd482e96ef35d0800d2b1d5c44414e.
 use prost::Message;
 
 #[derive(Clone, PartialEq, Message)]
@@ -37,6 +37,8 @@ pub struct StreamRequest {
     pub parent_agent_tool_call_id: Option<String>,
     #[prost(string, optional, tag = "16")]
     pub subagent_type: Option<String>,
+    #[prost(int32, optional, tag = "17")]
+    pub compaction_epoch: Option<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -85,6 +87,8 @@ pub struct CoreMessage {
     pub cursor_inference_reason: Option<String>,
     #[prost(string, optional, tag = "12")]
     pub cursor_feature_type: Option<String>,
+    #[prost(bool, optional, tag = "13")]
+    pub cursor_is_summary: Option<bool>,
 }
 
 #[derive(Clone, PartialEq, Message)]

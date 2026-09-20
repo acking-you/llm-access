@@ -5,6 +5,13 @@ use llm_access_core::store::ManagedAccountProvider;
 
 use crate::provider::{ManagedRequestContext, Provider};
 
+/// One explicitly authorized provider/model hop, tried after the current pool.
+#[derive(Clone)]
+pub struct FallbackRoute {
+    pub provider: Arc<dyn Provider>,
+    pub model: String,
+}
+
 /// Model discovery and transport selection owned by one data plane.
 pub trait ProviderRegistry: Send + Sync {
     /// Optional data-plane default for clients that do not select a model.
@@ -22,13 +29,13 @@ pub trait ProviderRegistry: Send + Sync {
     ) -> Option<Arc<dyn Provider>> {
         self.provider_for_model(model)
     }
-    fn failover_provider(
+    fn fallback_routes(
         &self,
         _model: &str,
         _current: &str,
         _managed: &ManagedRequestContext,
-    ) -> Option<Arc<dyn Provider>> {
-        None
+    ) -> Vec<FallbackRoute> {
+        Vec::new()
     }
     fn catalog_model_id(
         &self,
@@ -43,6 +50,10 @@ pub trait ProviderRegistry: Send + Sync {
     }
     fn advertised_surface_model(&self, _provider: &str, model: &str) -> String {
         model.to_string()
+    }
+    /// Enforce provider-specific discovery policy on persisted catalogs too.
+    fn advertise_model(&self, _provider: &str, _model: &str) -> bool {
+        true
     }
     fn catalog_model(&self, id: &str, provider: &str) -> serde_json::Value {
         serde_json::json!({"id":id,"model":id,"object":"model","created":0,"owned_by":provider,"api_backend":"responses"})

@@ -423,7 +423,7 @@ mod tests {
             };
             let response = super::super::dispatch(
                 Arc::new(ModelProbe(calls.clone())),
-                None,
+                vec![],
                 "gemini".into(),
                 ctx,
                 request,
@@ -520,7 +520,7 @@ mod tests {
                 };
                 let response = super::super::dispatch(
                     Arc::new(BalanceProbe(calls.clone())),
-                    None,
+                    vec![],
                     "gemini".into(),
                     ctx,
                     request,

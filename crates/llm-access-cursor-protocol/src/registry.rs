@@ -53,8 +53,13 @@ impl Registry {
                 .collect(),
         );
 
-        models
-            .insert("grok_bot".into(), vec!["grok-bot:default".into(), "grok-bot:grok-4.5".into()]);
+        models.insert(
+            "grok_bot".into(),
+            crate::providers::grok_bot::models::VERIFIED_MODELS
+                .iter()
+                .map(|id| format!("grok-bot:{id}"))
+                .collect(),
+        );
         let mut handlers = BTreeMap::new();
         handlers.insert(
             "grok_bot".into(),
@@ -127,7 +132,7 @@ impl Registry {
     pub fn provider_for_model(&self, raw_model: &str) -> Option<Arc<dyn Provider>> {
         let normalized = normalize_incoming_model(raw_model);
         if let Some(model) = normalized.strip_prefix("grok-bot:") {
-            return crate::providers::grok_bot::request::valid_model(model)
+            return crate::providers::grok_bot::models::supported(model)
                 .then(|| self.provider("grok_bot"))
                 .flatten();
         }
@@ -167,6 +172,7 @@ impl Registry {
     ) -> Option<Arc<dyn Provider>> {
         if !raw_model.contains(':')
             && let Some(managed) = managed
+            && managed.request_metadata.moderation_fallback.is_none()
             && !managed
                 .candidates(ManagedAccountProvider::GrokBot)
                 .is_empty()
@@ -174,7 +180,7 @@ impl Registry {
                 .candidates(ManagedAccountProvider::Cursor)
                 .is_empty()
             && managed.candidates(ManagedAccountProvider::Grok).is_empty()
-            && crate::providers::grok_bot::request::valid_model(raw_model)
+            && crate::providers::grok_bot::models::supported(raw_model)
         {
             return self.provider("grok_bot");
         }
@@ -319,13 +325,39 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
     ) -> Option<Arc<dyn Provider>> {
         self.provider_for_request(model, managed, session)
     }
-    fn failover_provider(
+    fn fallback_routes(
         &self,
         model: &str,
         current: &str,
         managed: &ManagedRequestContext,
-    ) -> Option<Arc<dyn Provider>> {
-        self.failover_provider(model, current, managed)
+    ) -> Vec<llm_access_managed_protocol::registry::FallbackRoute> {
+        use llm_access_managed_protocol::registry::FallbackRoute;
+        let mut routes: Vec<_> = self
+            .failover_provider(model, current, managed)
+            .map(|provider| FallbackRoute {
+                model: model.to_string(),
+                provider,
+            })
+            .into_iter()
+            .collect();
+        // Only an authenticated, configured fallback hop authorizes replacing
+        // the requested model. Ordinary and explicitly pinned calls stay pinned.
+        if managed.request_metadata.moderation_fallback.is_some()
+            && matches!(current, "cursor" | "grok")
+            && !model.contains(':')
+            && managed
+                .clone()
+                .with_model("default", None)
+                .has_advertised_model(ManagedAccountProvider::GrokBot)
+        {
+            if let Some(provider) = self.provider("grok_bot") {
+                routes.push(FallbackRoute {
+                    provider,
+                    model: "default".into(),
+                });
+            }
+        }
+        routes
     }
     fn catalog_model_id(
         &self,
@@ -345,6 +377,12 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
             ManagedAccountProvider::Grok => {
                 Some(model.strip_prefix("grok:").unwrap_or(&model).to_string())
             },
+            ManagedAccountProvider::GrokBot => Some(
+                model
+                    .strip_prefix("grok-bot:")
+                    .unwrap_or(&model)
+                    .to_string(),
+            ),
             _ => None,
         }
     }
@@ -364,6 +402,9 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
         } else {
             model.to_string()
         }
+    }
+    fn advertise_model(&self, provider: &str, model: &str) -> bool {
+        provider != "grok_bot" || crate::providers::grok_bot::models::supported(model)
     }
     fn catalog_model(&self, id: &str, provider: &str) -> serde_json::Value {
         crate::catalog::catalog_model(id, provider)
@@ -393,6 +434,7 @@ mod tests {
             let model = match upstream {
                 ManagedAccountProvider::Cursor => "cursor-grok-4.6-high",
                 ManagedAccountProvider::Grok => "grok-4.6",
+                ManagedAccountProvider::GrokBot => "default",
                 _ => return None,
             };
             Some(Arc::from([model.to_string()]))
@@ -599,6 +641,54 @@ mod tests {
     fn normalize_model_trims_hint() {
         assert_eq!(normalize_incoming_model("gpt-5.4-fast[1m]"), "gpt-5.4-fast");
         assert_eq!(normalize_incoming_model("gpt-5.4-fast"), "gpt-5.4-fast");
+    }
+
+    #[test]
+    fn bot_default_is_last_only_for_authenticated_unpinned_fallbacks_with_authorized_accounts() {
+        use llm_access_managed_protocol::registry::ProviderRegistry;
+        let registry = Registry::new();
+        let mut context = managed(&[
+            ManagedAccountProvider::Cursor,
+            ManagedAccountProvider::Grok,
+            ManagedAccountProvider::GrokBot,
+        ])
+        .with_model("grok-4.6", None);
+        let ordinary = registry.fallback_routes("grok-4.6", "cursor", &context);
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].provider.name(), "grok");
+        context.request_metadata.moderation_fallback =
+            Some(llm_access_core::usage::ModerationFallbackTrace {
+                trigger: "key_route".into(),
+                invocation_id: "fixture".into(),
+                source_usage_event_id: "outer".into(),
+                cursor_usage_event_id: "inner".into(),
+                review_id: "review".into(),
+                source_key_id: "key".into(),
+                source_provider: "codex".into(),
+                request_chain: None,
+            });
+        let routes = registry.fallback_routes("grok-4.6", "cursor", &context);
+        assert_eq!(
+            routes
+                .iter()
+                .map(|route| (route.provider.name(), route.model.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("grok", "grok-4.6"), ("grok_bot", "default")]
+        );
+        assert!(
+            registry
+                .fallback_routes("cursor:grok-4.6", "cursor", &context)
+                .is_empty()
+        );
+        let mut no_bot = managed(&[ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok])
+            .with_model("grok-4.6", None);
+        no_bot.request_metadata = context.request_metadata;
+        assert_eq!(
+            registry
+                .fallback_routes("grok-4.6", "cursor", &no_bot)
+                .len(),
+            1
+        );
     }
 
     #[test]

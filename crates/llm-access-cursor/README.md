@@ -68,50 +68,65 @@ shown as needing an inference identity, rather than claiming inference works.
 The Bot checksum follows the official JavaScript 32-bit shift and base64url
 semantics; the existing Cursor Agent checksum is unchanged.
 
-Use `grok-bot:<exact upstream model id>` to pin the transport in mixed pools.
-A key whose eligible accounts are all Bot accounts also accepts unprefixed
-model IDs. IDs are not limited to a hardcoded catalog; for example
-`grok-bot:claude-fable-5-1` is forwarded as `claude-fable-5-1`. Availability and
-entitlement are decided by the upstream. Model discovery follows desktop 0.57.1: `AiService/AvailableModels` with
-`useModelParameters: true` and `scope: USER_AVAILABLE` (1). The request model
-is each entry's `name`, not `serverModelName`, a variant slug, or a Cursor Agent
-model ID. Discovered IDs keep the `grok-bot:` prefix in `/v1/models` so mixed
-pools retain the Bot transport. This catalog is advisory and never filters an
-explicit Bot model request. The adapter does
-not switch a Bot request to Cursor Agent or Grok Build after an error.
+Use `grok-bot:<model id>` to pin the transport in mixed pools. The public
+catalog and request routing accept the ten inference-verified IDs listed below.
+Unverified IDs from the shared `AiService/AvailableModels` response are filtered,
+including old persisted snapshots. A Bot-only key also accepts unprefixed
+verified IDs. The catalog entry's `name` is the request ID; parameters are
+separate from that ID.
+
+Authenticated moderation/per-key fallback first exhausts the eligible
+Cursor/Grok accounts for the configured model, then tries `grok-bot:default`
+using Bot accounts admitted by the same key/group. If those fail, the outer
+configured chain continues. Ordinary explicit requests do not change models,
+and explicit transport prefixes remain pins. This does not authorize accounts
+outside a key's group or bypass formal review, RPM or concurrency policy.
 
 Both interfaces support streaming and buffered JSON:
 
 ```json
-{"model":"grok-bot:claude-fable-5-1","max_tokens":1024,"stream":true,
+{"model":"grok-bot:default","max_tokens":1024,"stream":true,
  "messages":[{"role":"user","content":"Hello"}]}
 ```
 
 POST this body to `/v1/messages`. The corresponding `/v1/responses` body is:
 
 ```json
-{"model":"grok-bot:claude-fable-5-1","max_output_tokens":1024,"stream":true,
+{"model":"grok-bot:default","max_output_tokens":1024,"stream":true,
  "input":"Hello","tools":[{"type":"web_search"}]}
 ```
 
-Text, images, signed reasoning and native function call/result history use
+Text, inline UTF-8 text documents, images (including tool-result images), signed reasoning and native function call/result history use
 InferenceService protobuf fields. Hosted web search/fetch call the official
 AiService methods using the selected OAuth account, append their results,
 and continue inference with that same account. Client functions return to the
-caller for execution. Tool IDs are reversibly encoded for the public APIs.
-Up to eight hosted-tool rounds are allowed per request. Unsupported tool
+caller for execution. Responses custom/namespaced tools use the shared reversible
+compatibility bridge; schema-less Anthropic text-editor/bash tools receive their
+client-side schemas. Binary/remote documents must be supplied as extracted text.
+Tool IDs are reversibly encoded for the public APIs.
+Up to eight hosted-tool rounds are allowed per request; `max_uses` is enforced
+per hosted tool. Tool failures return typed tool errors that the model can handle.
+Unsupported domain/location constraints, constrained output formats, parallel-tool
+disabling and other unsupported tool
 restrictions, forced tool choices and state-only `previous_response_id`
 requests return a request error; send the full conversation history.
 
 Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
-extends `RequestedModel` in either interface. Parameter IDs and values are
-forwarded for upstream validation; an arbitrary model ID otherwise retains
-the official host's default max mode and empty parameters. Standard reasoning
-effort and thinking settings populate the corresponding model parameters.
+sets `RequestedModel` (the example context parameter belongs to GPT-5.6 Luna).
+Explicit parameters must match the verified catalog and override generic hints.
+Grok uses `effort`; GPT uses `reasoning`; Haiku supports the `thinking` switch.
+Generic effort is bounded to the model's supported levels. Models such as
+`default` without a published effort parameter retain upstream defaults, with
+requested hints and effective parameters recorded in conversion diagnostics.
+Authenticated cross-provider fallback retains reasoning text but omits foreign
+opaque signatures/redacted content and records that conversion.
 
 Usage comes only from upstream basic/extended snapshots, aggregated across
 hosted-tool invocations. Input, output, cache read/write counts, resolved
-model and web-tool request counts enter the existing journal/console. Missing
+model and web-tool request counts enter the existing journal/console. The
+`transport_attempts` trace includes the next model; `responses_adaptation.grok_bot`
+records conversion choices; `provider_usage_body` retains inference invocation
+IDs, round counts and hosted-tool durations/errors/results. Missing
 fields remain unknown. InferenceService does not expose a reasoning-token
 counter, so the existing strict Responses usage contract can return
 `usage: null`; the available raw token fields remain observable in the usage

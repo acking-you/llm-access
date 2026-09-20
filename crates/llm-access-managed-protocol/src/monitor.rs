@@ -520,6 +520,33 @@ impl MonitorHandle {
         });
     }
 
+    /// Retain the requested model on a model-changing fallback and annotate
+    /// the failed attempt with the exact next model.
+    pub(crate) fn fallback_model_selected(&self, request_id: &str, model: &str) {
+        self.update_active(request_id, |request| {
+            if let Some(attempt) = request.transport_attempts.last_mut() {
+                attempt["next_model"] = serde_json::json!(model);
+            }
+            request.mapped_model = Some(model.to_string());
+        });
+    }
+
+    /// Provider-specific conversion details, alongside shared Responses
+    /// tooling.
+    pub fn provider_request_adapted(
+        &self,
+        request_id: &str,
+        provider: &str,
+        details: serde_json::Value,
+    ) {
+        self.update_active(request_id, |request| {
+            let diagnostics = request
+                .responses_adaptation
+                .get_or_insert_with(|| serde_json::json!({}));
+            diagnostics[provider] = details;
+        });
+    }
+
     /// Record a quota or admission decision made before an upstream request.
     pub fn account_route_decision(&self, request_id: &str, mut decision: serde_json::Value) {
         decision["transport"] = serde_json::json!("antigravity");
@@ -994,6 +1021,18 @@ impl MonitorHandle {
             request.request_metadata.upstream_request_body_json = None;
             mark_phase(request, "transport_failover");
         });
+    }
+
+    /// Record an adapter-owned account retry with the same attempt provenance
+    /// used by outer provider/model failover.
+    pub fn account_attempt_retry(
+        &self,
+        request_id: &str,
+        provider: &str,
+        status: u16,
+        error: &str,
+    ) {
+        self.transport_failover(request_id, provider, status, error);
     }
 
     /// Finish an active request after downstream cancellation.

@@ -494,8 +494,14 @@ impl ManagedRequestContext {
     /// A transport is visited at most once by the outer dispatcher. Retain
     /// attempted account identities, but release the old permit and give the
     /// new transport its own bounded account-failover budget.
-    pub(crate) fn next_transport(&self) -> Self {
+    pub(crate) fn next_transport(&self, model: &str) -> Self {
         let mut next = self.clone();
+        next.model_filter = Some((
+            model.to_string(),
+            self.model_filter
+                .as_ref()
+                .and_then(|(_, effort)| effort.clone()),
+        ));
         next.require_advertised_model = true;
         let attempted_accounts = self.attempted_accounts();
         self.selection

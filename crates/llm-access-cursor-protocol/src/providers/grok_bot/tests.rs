@@ -56,7 +56,13 @@ impl ManagedAccountPool for Pool {
         }]
     }
     fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
-        Some(vec!["unrelated-agent-model".into()].into())
+        Some(
+            super::models::VERIFIED_MODELS
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .into(),
+        )
     }
     fn try_acquire(
         &self,
@@ -266,9 +272,9 @@ async fn upstream_quota_error_reaches_streaming_and_buffered_clients_and_usage()
     for path in ["/v1/messages", "/v1/responses"] {
         for streaming in [false, true] {
             let body = if path.ends_with("messages") {
-                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"messages":[{"role":"user","content":"hi"}]})
+                json!({"model":"grok-bot:gpt-5.6-luna","stream":streaming,"messages":[{"role":"user","content":"hi"}]})
             } else {
-                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"input":"hi"})
+                json!({"model":"grok-bot:gpt-5.6-luna","stream":streaming,"input":"hi"})
             };
             let (bytes, completed, _) = exercise_with_error(path, body, vec![vec![]], true,
                 Some(json!({"error":{"code":"resource_exhausted","message":"Weekly allowance exhausted"}}))).await;
@@ -302,9 +308,9 @@ async fn both_protocols_stream_and_buffer_with_real_usage_and_generic_models() {
     for path in ["/v1/messages", "/v1/responses"] {
         for streaming in [false, true] {
             let body = if path.ends_with("messages") {
-                json!({"model":"grok-bot:claude-fable-5-1","max_tokens":1000,"stream":streaming,"messages":[{"role":"user","content":"hi"}]})
+                json!({"model":"grok-bot:gpt-5.6-luna","max_tokens":1000,"stream":streaming,"messages":[{"role":"user","content":"hi"}]})
             } else {
-                json!({"model":"grok-bot:claude-fable-5-1","max_output_tokens":1000,"stream":streaming,"input":"hi"})
+                json!({"model":"grok-bot:gpt-5.6-luna","max_output_tokens":1000,"stream":streaming,"input":"hi"})
             };
             let (bytes, completed, fixture) =
                 exercise(path, body, vec![vec![text_frame("Hello"), usage_frame()]], true).await;
@@ -324,7 +330,7 @@ async fn both_protocols_stream_and_buffer_with_real_usage_and_generic_models() {
                     .as_ref()
                     .expect("model")
                     .model_id,
-                "claude-fable-5-1"
+                "gpt-5.6-luna"
             );
             if !streaming {
                 let result: Value = serde_json::from_slice(&bytes).expect("JSON");
@@ -388,7 +394,7 @@ async fn hosted_search_uses_same_account_then_continues_with_summed_usage() {
 
 #[tokio::test]
 async fn missing_usage_and_truncated_stream_are_never_reported_as_zero_success() {
-    let body = json!({"model":"grok-bot:future-model-v9","stream":true,"messages":[{"role":"user","content":"hi"}]});
+    let body = json!({"model":"grok-bot:default","stream":true,"messages":[{"role":"user","content":"hi"}]});
     let (_, completed, _) =
         exercise("/v1/messages", body.clone(), vec![vec![text_frame("partial")]], false).await;
     assert_eq!(completed.status, crate::monitor::RequestStatus::Failed);
@@ -402,8 +408,8 @@ async fn missing_usage_and_truncated_stream_are_never_reported_as_zero_success()
 #[test]
 fn external_tool_history_keeps_protobuf_structs_signatures_and_roundtrip_ids() {
     let id = stream::public_tool_id("raw\nprovider");
-    let body:MessagesRequest = serde_json::from_value(json!({"model":"arbitrary-model","grok_bot":{"max_mode":true,"parameters":{"context":"1m"}},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reason","signature":"real-signature"},{"type":"tool_use","id":id,"name":"read","input":{"path":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"result"}]}],"tools":[{"name":"read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]})).expect("body");
-    let request = request::prepare(&body, "arbitrary-model", "session").expect("prepare");
+    let body:MessagesRequest = serde_json::from_value(json!({"model":"gpt-5.6-luna","grok_bot":{"max_mode":true,"parameters":{"context":"1m"}},"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"reason","signature":"real-signature"},{"type":"tool_use","id":id,"name":"read","input":{"path":"x"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"result"}]}],"tools":[{"name":"read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]})).expect("body");
+    let request = request::prepare(&body, "gpt-5.6-luna", "session").expect("prepare");
     assert_eq!(
         request.wire.messages[0].reasoning_parts[0]
             .signature
@@ -435,9 +441,9 @@ async fn native_functions_and_signed_thinking_survive_both_interfaces() {
     for path in ["/v1/messages", "/v1/responses"] {
         for streaming in [false, true] {
             let body = if path.ends_with("messages") {
-                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"messages":[{"role":"user","content":"read"}],"tools":[{"name":"read","input_schema":{"type":"object"}}]})
+                json!({"model":"grok-bot:gpt-5.6-luna","stream":streaming,"messages":[{"role":"user","content":"read"}],"tools":[{"name":"read","input_schema":{"type":"object"}}]})
             } else {
-                json!({"model":"grok-bot:claude-fable-5-1","stream":streaming,"input":"read","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],"grok_bot":{"max_mode":true,"parameters":{"context":"1m"}}})
+                json!({"model":"grok-bot:gpt-5.6-luna","stream":streaming,"input":"read","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],"grok_bot":{"max_mode":true,"parameters":{"context":"1m"}}})
             };
             let thinking = proto::StreamResponse {
                 thinking_part: Some(proto::ThinkingStreamPart {
@@ -450,7 +456,14 @@ async fn native_functions_and_signed_thinking_survive_both_interfaces() {
             let (bytes, completed, fixture) = exercise(
                 path,
                 body,
-                vec![vec![thinking, tool_frame("read", r#"{"path":"file"}"#), usage_frame()]],
+                vec![vec![
+                    thinking,
+                    tool_frame(
+                        if path.ends_with("responses") { "mcp__responses__read" } else { "read" },
+                        r#"{"path":"file"}"#,
+                    ),
+                    usage_frame(),
+                ]],
                 true,
             )
             .await;
@@ -470,7 +483,10 @@ async fn native_functions_and_signed_thinking_survive_both_interfaces() {
                 }
             }
             let calls = fixture.calls.lock().unwrap();
-            assert_eq!(calls[0].tools[0].name, "read");
+            assert_eq!(
+                calls[0].tools[0].name,
+                if path.ends_with("responses") { "mcp__responses__read" } else { "read" }
+            );
             if path.ends_with("responses") {
                 assert!(calls[0].requested_model.as_ref().unwrap().max_mode);
                 assert_eq!(calls[0].requested_model.as_ref().unwrap().parameters[0].value, "1m");
@@ -512,19 +528,19 @@ fn responses_options_are_preserved_or_rejected_before_upstream_dispatch() {
 }
 
 #[test]
-fn routing_pins_bot_and_accepts_future_models_without_agent_catalog_entitlement() {
+fn routing_pins_bot_and_only_exposes_verified_models() {
     let registry = crate::Registry::new();
     let managed = managed();
     assert_eq!(
         registry
-            .provider_for_request("future-model", Some(&managed), "session")
+            .provider_for_request("default", Some(&managed), "session")
             .unwrap()
             .name(),
         "grok_bot"
     );
     assert_eq!(
         registry
-            .provider_for_model("grok-bot:claude-fable-5-1")
+            .provider_for_model("grok-bot:gpt-5.6-luna")
             .unwrap()
             .name(),
         "grok_bot"
@@ -538,7 +554,7 @@ fn routing_pins_bot_and_accepts_future_models_without_agent_catalog_entitlement(
     );
     assert!(
         registry
-            .failover_provider("grok-bot:future-model", "grok_bot", &managed)
+            .failover_provider("grok-bot:default-model", "grok_bot", &managed)
             .is_none()
     );
     assert_eq!(
@@ -547,7 +563,7 @@ fn routing_pins_bot_and_accepts_future_models_without_agent_catalog_entitlement(
             .with_model("future-model", None)
             .candidates(ManagedAccountProvider::GrokBot)
             .len(),
-        1
+        0
     );
 }
 
@@ -594,7 +610,7 @@ async fn fetch(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
 
 #[tokio::test]
 async fn hosted_fetch_continuation_retains_each_reasoning_signature_and_unknown_usage() {
-    let body = json!({"model":"grok-bot:future","input":"fetch Rust","tools":[{"type":"web_fetch"}],"stream":false});
+    let body = json!({"model":"grok-bot:default","input":"fetch Rust","tools":[{"type":"web_fetch"}],"stream":false});
     let reasoning = |signature: &str| proto::StreamResponse {
         thinking_part: Some(proto::ThinkingStreamPart {
             text: "reason".into(),
@@ -701,4 +717,188 @@ async fn expired_unrefreshable_bot_credentials_fail_as_auth_before_inference() {
     )
     .unwrap();
     assert_eq!(provider.handle_messages(body, ctx).await.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn public_catalog_filters_old_shared_catalog_and_rejects_unverified_bot_ids() {
+    let catalog = ManagedModelCatalog {
+        models: vec![
+            ("grok-bot:claude-opus-5".into(), "grok_bot".into()),
+            ("grok-bot:grok-4.6".into(), "grok_bot".into()),
+        ]
+        .into(),
+    };
+    let app = crate::server::app_with_monitor(Arc::new(crate::Registry::new()), None)
+        .layer(Extension(catalog));
+    let (base, task) = serve(app).await;
+    let value: Value = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids = value["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|model| model["owned_by"] == "grok_bot")
+        .map(|model| {
+            model["id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("grok-bot:")
+                .unwrap()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids, models::VERIFIED_MODELS.iter().copied().collect());
+    assert!(
+        crate::Registry::new()
+            .provider_for_model("grok-bot:claude-opus-5")
+            .is_none()
+    );
+    task.abort();
+}
+
+#[test]
+fn model_parameter_ids_follow_catalog_and_generic_fallback_hints_are_observable() {
+    for (model, effort, parameter, effective) in [
+        ("grok-4.6", "max", "effort", "xhigh"),
+        ("grok-4.5", "xhigh", "effort", "high"),
+        ("gpt-5.6-luna", "max", "reasoning", "max"),
+        ("gpt-5.4-mini", "none", "reasoning", "none"),
+    ] {
+        let body: MessagesRequest =
+            serde_json::from_value(json!({"messages":[],"output_config":{"effort":effort}}))
+                .unwrap();
+        let prepared = request::prepare(&body, model, "session").unwrap();
+        let params = &prepared.wire.requested_model.unwrap().parameters;
+        assert_eq!((params[0].id.as_str(), params[0].value.as_str()), (parameter, effective));
+        assert_eq!(prepared.diagnostics["requested_effort"], effort);
+    }
+    let body: MessagesRequest = serde_json::from_value(
+        json!({"messages":[],"output_config":{"effort":"xhigh"},"thinking":{"type":"adaptive"}}),
+    )
+    .unwrap();
+    let prepared = request::prepare(&body, "default", "session").unwrap();
+    assert!(prepared.wire.requested_model.unwrap().parameters.is_empty());
+    assert_eq!(prepared.diagnostics["effort_control"], "upstream_default");
+}
+
+#[test]
+fn text_documents_images_in_tool_results_and_schema_less_editor_are_preserved() {
+    let body:MessagesRequest = serde_json::from_value(json!({"messages":[
+        {"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Exact document text"}}]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"screenshot","name":"capture","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"screenshot","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]}]}
+    ],"tools":[{"type":"text_editor_20250728","name":"str_replace_based_edit_tool"}]})).unwrap();
+    let wire = request::prepare(&body, "default", "session").unwrap().wire;
+    assert_eq!(
+        wire.messages[0].parts.as_ref().unwrap().parts[0]
+            .text
+            .as_ref()
+            .unwrap()
+            .text,
+        "Exact document text"
+    );
+    assert_eq!(
+        wire.messages[2].tool_content.as_ref().unwrap().parts[0].experimental_content[0]
+            .image
+            .as_ref()
+            .unwrap()
+            .data,
+        "data:image/png;base64,aGVsbG8="
+    );
+    assert!(
+        wire.tools[0]
+            .parameters
+            .as_ref()
+            .unwrap()
+            .fields
+            .contains_key("required")
+    );
+    let body = request::from_responses(&json!({"input":[{"role":"user","content":[{"type":"input_file","filename":"note.txt","file_data":"data:text/plain;base64,aGVsbG8="}]}]}), "default").unwrap();
+    let wire = request::prepare(&body, "default", "session").unwrap().wire;
+    assert_eq!(
+        wire.messages[0].parts.as_ref().unwrap().parts[0]
+            .text
+            .as_ref()
+            .unwrap()
+            .text,
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn hosted_search_limit_is_enforced_without_network_and_records_tool_error() {
+    for path in ["/v1/messages", "/v1/responses"] {
+        let body = if path.ends_with("messages") {
+            json!({"model":"grok-bot:default","stream":true,"messages":[{"role":"user","content":"search"}],"tools":[{"type":"web_search_20250305","name":"web_search","max_uses":0}]})
+        } else {
+            json!({"model":"grok-bot:default","stream":true,"input":"search","tools":[{"type":"web_search","max_uses":0}]})
+        };
+        let (bytes, completed, fixture) = exercise(
+            path,
+            body,
+            vec![
+                vec![tool_frame("web_search", r#"{"query":"Rust release"}"#), usage_frame()],
+                vec![text_frame("Search limit reached"), usage_frame()],
+            ],
+            true,
+        )
+        .await;
+        assert!(String::from_utf8_lossy(&bytes.unwrap()).contains("Search limit reached"));
+        assert_eq!(fixture.searches.load(Ordering::SeqCst), 0);
+        let details = completed.provider_usage_details.unwrap();
+        assert_eq!(details["inference_rounds"], 2);
+        assert_eq!(details["hosted_tool_events"][0]["limit_reached"], true);
+        assert_eq!(details["hosted_tool_events"][0]["status"], "error");
+        assert!(
+            fixture.calls.lock().unwrap()[1]
+                .messages
+                .last()
+                .unwrap()
+                .tool_content
+                .as_ref()
+                .unwrap()
+                .parts[0]
+                .is_error
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_custom_namespaced_tools_keep_public_identity() {
+    for stream_response in [false, true] {
+        let body = json!({"model":"grok-bot:default","stream":stream_response,"input":"Apply the patch","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"apply_patch","description":"Apply patch text","format":{"type":"text"}}]}]});
+        // The shared compatibility layer chooses a stable encoded namespace.
+        let mut lowered = body.clone();
+        crate::openai::compatibility::ResponsesCompatibility::prepare(
+            &mut lowered,
+            crate::openai::compatibility::OpaqueContextPolicy::Reject,
+        )
+        .unwrap();
+        let tool_name =
+            format!("mcp__responses__{}", lowered["tools"][0]["name"].as_str().unwrap());
+        let (bytes, completed, fixture) = exercise(
+            "/v1/responses",
+            body,
+            vec![vec![
+                tool_frame(&tool_name, r#"{"input":"*** Begin Patch\n*** End Patch"}"#),
+                usage_frame(),
+            ]],
+            true,
+        )
+        .await;
+        assert_eq!(completed.status, crate::monitor::RequestStatus::Completed);
+        let text = String::from_utf8(bytes.unwrap().to_vec()).unwrap();
+        assert!(text.contains("custom_tool_call"), "{text}");
+        assert!(text.contains("apply_patch"), "{text}");
+        assert!(text.contains("functions"), "{text}");
+        assert_eq!(fixture.calls.lock().unwrap()[0].tools[0].name, tool_name);
+    }
 }

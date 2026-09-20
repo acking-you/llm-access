@@ -139,7 +139,7 @@ struct Dispatch {
     account_models: Option<account_models::Plan>,
     active: Arc<dyn Provider>,
     error_policy: crate::error_policy::ErrorPolicy,
-    fallback: Option<Arc<dyn Provider>>,
+    fallback: std::collections::VecDeque<crate::registry::FallbackRoute>,
     model: String,
     context: RequestContext,
     request: ProviderRequest,
@@ -230,11 +230,15 @@ impl Dispatch {
             }
             return Some(Arc::clone(&self.active));
         }
-        let fallback = self.fallback.take()?;
-        self.context.managed_context = Some(managed.next_transport());
+        let fallback = self.fallback.pop_front()?;
+        let next_model = fallback.model;
+        let fallback = fallback.provider;
+        self.context.managed_context = Some(managed.next_transport(&next_model));
         if let Some(monitor) = &self.context.monitor {
             monitor.transport_failover(&self.context.req_id, fallback.name(), status, message);
+            monitor.fallback_model_selected(&self.context.req_id, &next_model);
         }
+        self.model = next_model;
         self.context.provider = fallback.name().to_string();
         self.error_policy = fallback.error_policy();
         self.active = Arc::clone(&fallback);
@@ -281,7 +285,7 @@ fn replay_safe(message: &str) -> bool {
 
 pub(super) async fn dispatch(
     provider: Arc<dyn Provider>,
-    fallback: Option<Arc<dyn Provider>>,
+    fallback: Vec<crate::registry::FallbackRoute>,
     model: String,
     context: RequestContext,
     request: ProviderRequest,
@@ -291,7 +295,7 @@ pub(super) async fn dispatch(
 
 pub(super) async fn dispatch_with_recovery(
     provider: Arc<dyn Provider>,
-    fallback: Option<Arc<dyn Provider>>,
+    fallback: Vec<crate::registry::FallbackRoute>,
     model: String,
     context: RequestContext,
     request: ProviderRequest,
@@ -309,7 +313,7 @@ pub(super) async fn dispatch_with_recovery(
 
 async fn dispatch_inner(
     provider: Arc<dyn Provider>,
-    fallback: Option<Arc<dyn Provider>>,
+    fallback: Vec<crate::registry::FallbackRoute>,
     model: String,
     context: RequestContext,
     request: ProviderRequest,
@@ -317,7 +321,7 @@ async fn dispatch_inner(
 ) -> Response {
     // Preserve ordinary single-transport timing, errors and streaming.
     let exhaust_accounts = context.managed_context.is_some();
-    if (fallback.is_none() && !exhaust_accounts)
+    if (fallback.is_empty() && !exhaust_accounts)
         || (!request.portable() && provider.name() != "antigravity")
     {
         return request.call(provider.as_ref(), &model, context).await;
@@ -342,7 +346,7 @@ async fn dispatch_inner(
         },
         active: Arc::clone(&provider),
         error_policy: provider.error_policy(),
-        fallback,
+        fallback: fallback.into(),
         model,
         context,
         request,
@@ -767,7 +771,7 @@ async fn pump(
         }
         if committed {
             committed = true;
-            state.fallback = None;
+            state.fallback.clear();
             state.commit();
             if tx
                 .send(Ok(Bytes::from(std::mem::take(&mut prelude))))

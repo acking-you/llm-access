@@ -181,7 +181,7 @@ async fn run(stub: Arc<Stub>, original: Value) -> (String, CompletedRequest) {
     headers.insert("x-grok-conv-id", "original-session".parse().unwrap());
     let mut response = dispatch_with_recovery(
         stub,
-        None,
+        vec![],
         "grok-4.6".into(),
         context,
         ProviderRequest::Responses {

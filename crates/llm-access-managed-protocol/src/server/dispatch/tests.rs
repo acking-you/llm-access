@@ -161,10 +161,10 @@ impl Stub {
     }
     fn respond(&self, value: Value, ctx: RequestContext) -> Response {
         let managed = ctx.managed_context.as_ref().unwrap();
-        let upstream = if self.name == "cursor" {
-            ManagedAccountProvider::Cursor
-        } else {
-            ManagedAccountProvider::Grok
+        let upstream = match self.name {
+            "cursor" => ManagedAccountProvider::Cursor,
+            "grok_bot" => ManagedAccountProvider::GrokBot,
+            _ => ManagedAccountProvider::Grok,
         };
         let selected = managed
             .select_initial(managed.candidates(upstream).into_iter().next().unwrap())
@@ -309,7 +309,7 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
                 ),
                 error_policy: Default::default(),
                 recovery_target: None,
-                fallback: None,
+                fallback: Default::default(),
                 model: "grok-4.6".into(),
                 context: context(managed, "grok", monitor),
                 request: request(true),
@@ -347,7 +347,8 @@ async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_l
             );
             let fallback = Stub::provider(second, Response::new(Body::from("success")), &calls);
             let response =
-                dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(responses)).await;
+                dispatch(primary, same_model(fallback), "grok-4.6".into(), ctx, request(responses))
+                    .await;
             assert_eq!(response.status(), StatusCode::OK);
             let response = monitor_response_body(
                 response,
@@ -441,7 +442,7 @@ async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once()
         );
         let mut response = dispatch_with_recovery(
             primary,
-            Some(fallback),
+            same_model(fallback),
             "grok-4.6".into(),
             ctx,
             request(responses),
@@ -497,7 +498,7 @@ async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
         let primary = Stub::provider("cursor", sse(vec![Bytes::from(chunk)]), &calls);
         let fallback = Stub::provider("grok", Response::new(Body::empty()), &calls);
         let response =
-            dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(false)).await;
+            dispatch(primary, same_model(fallback), "grok-4.6".into(), ctx, request(false)).await;
         let response = monitor_response_body(
             response,
             RequestMonitorGuard::new(Some(monitor), "request".into()),
@@ -613,7 +614,8 @@ async fn two_failed_transports_stop_and_return_last_http_error() {
         json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "second rejection"),
         &calls,
     );
-    let response = dispatch(first, Some(second), "grok-4.6".into(), ctx, request(false)).await;
+    let response =
+        dispatch(first, same_model(second), "grok-4.6".into(), ctx, request(false)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(
         String::from_utf8_lossy(
@@ -850,7 +852,8 @@ async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
         &calls,
     );
     let fallback = Stub::provider("cursor", Response::new(Body::empty()), &calls);
-    let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(true)).await;
+    let response =
+        dispatch(primary, same_model(fallback), "grok-4.6".into(), ctx, request(true)).await;
     let response =
         monitor_response_body(response, RequestMonitorGuard::new(Some(monitor), "request".into()));
     assert!(
@@ -876,7 +879,8 @@ async fn raw_body_failure_never_switches_and_downstream_drop_releases_permit() {
         &calls,
     );
     let fallback = Stub::provider("grok", Response::new(Body::empty()), &calls);
-    let response = dispatch(primary, Some(fallback), "grok-4.6".into(), ctx, request(false)).await;
+    let response =
+        dispatch(primary, same_model(fallback), "grok-4.6".into(), ctx, request(false)).await;
     drop(monitor_response_body(
         response,
         RequestMonitorGuard::new(Some(monitor), "request".into()),
@@ -928,16 +932,21 @@ impl crate::registry::ProviderRegistry for TestRegistry {
             .and_then(|name| self.provider(name))
             .or_else(|| self.first.and_then(|name| self.provider(name)))
     }
-    fn failover_provider(
+    fn fallback_routes(
         &self,
         _: &str,
         current: &str,
         _: &crate::provider::ManagedRequestContext,
-    ) -> Option<Arc<dyn Provider>> {
+    ) -> Vec<crate::registry::FallbackRoute> {
         self.handlers
             .iter()
             .find(|(name, _)| name.as_str() != current)
-            .map(|(_, provider)| provider.clone())
+            .map(|(_, provider)| crate::registry::FallbackRoute {
+                provider: provider.clone(),
+                model: "grok-4.6".into(),
+            })
+            .into_iter()
+            .collect()
     }
 }
 
@@ -1132,7 +1141,7 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 first,
-                Some(second),
+                same_model(second),
                 "grok-4.6".into(),
                 context(managed, "cursor", monitor),
                 request(responses),
@@ -1173,7 +1182,7 @@ async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 provider,
-                None,
+                vec![],
                 "grok-4.6".into(),
                 context(managed, "antigravity", monitor),
                 request(responses),
@@ -1208,7 +1217,7 @@ async fn ordinary_requests_also_exhaust_the_account_pool() {
     let (monitor, _) = MonitorHandle::with_completion_channel();
     let reply = dispatch(
         provider,
-        None,
+        vec![],
         "grok-4.6".into(),
         context(managed, "antigravity", monitor),
         request(true),
@@ -1238,7 +1247,7 @@ async fn independent_chain_exhausts_accounts_after_visible_text() {
         let (monitor, _) = MonitorHandle::with_completion_channel();
         let reply = dispatch(
             provider,
-            None,
+            vec![],
             "grok-4.6".into(),
             context(managed, "cursor", monitor),
             request(responses),
@@ -1326,7 +1335,7 @@ async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() 
             let (monitor, mut completions) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 provider,
-                None,
+                vec![],
                 "grok-4.6".into(),
                 context(managed, "antigravity", monitor.clone()),
                 request(responses),
@@ -1411,7 +1420,7 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let reply = dispatch(
                 provider,
-                None,
+                vec![],
                 "grok-4.6".into(),
                 context(managed, "antigravity", monitor),
                 request(responses),
@@ -1441,7 +1450,7 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
     let (monitor, _) = MonitorHandle::with_completion_channel();
     let reply = dispatch(
         provider,
-        None,
+        vec![],
         "grok-4.6".into(),
         context(managed, "antigravity", monitor),
         request(false),
@@ -1456,4 +1465,63 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
     .await
     .unwrap();
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+fn same_model(provider: Arc<dyn Provider>) -> Vec<crate::registry::FallbackRoute> {
+    vec![crate::registry::FallbackRoute {
+        provider,
+        model: "grok-4.6".into(),
+    }]
+}
+
+#[tokio::test]
+async fn authorized_model_changing_third_hop_preserves_history_and_records_final_bot_account() {
+    for responses in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, leases) = managed(&[
+            ("cursor-a", &["grok-4.6"]),
+            ("grok-a", &["grok-4.6"]),
+            ("grok-bot-a", &["default"]),
+        ]);
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        let ctx = context(managed, "cursor", monitor.clone());
+        let failure = || json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota");
+        let first = Stub::provider("cursor", failure(), &calls);
+        let second = Stub::provider("grok", failure(), &calls);
+        let bot = Stub::provider("grok_bot", Response::new(Body::from("bot success")), &calls);
+        let mut routes = same_model(second);
+        routes.push(crate::registry::FallbackRoute {
+            provider: bot,
+            model: "default".into(),
+        });
+        let response = dispatch(first, routes, "grok-4.6".into(), ctx, request(responses)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = monitor_response_body(
+            response,
+            RequestMonitorGuard::new(Some(monitor), "request".into()),
+        );
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+            "bot success"
+        );
+        let completed = completions.try_recv().unwrap();
+        assert_eq!(completed.provider.as_deref(), Some("grok_bot"));
+        assert_eq!(completed.account_name.as_deref(), Some("grok-bot-a"));
+        assert_eq!(completed.model.as_deref(), Some("grok-4.6"));
+        assert_eq!(completed.transport_attempts.len(), 2);
+        assert_eq!(completed.transport_attempts[1]["next_model"], "default");
+        assert_eq!(leases.load(Ordering::SeqCst), 0);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        let mut expected = calls[0].body.clone();
+        expected["model"] = json!("default");
+        assert_eq!(calls[2].body, expected);
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.review.as_deref() == Some("review-id"))
+        );
+    }
 }

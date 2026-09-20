@@ -740,7 +740,15 @@ fn mcp_input_schema_value(tool: &serde_json::Value) -> prost_types::Value {
 /// provide the documented command vocabulary so function-calling models can
 /// select and populate the client-side editor reliably.
 fn text_editor_mcp_schema_value() -> prost_types::Value {
-    let schema = serde_json::json!({
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::StructValue(
+            json_to_prost_struct(&text_editor_input_schema()).expect("text editor schema object"),
+        )),
+    }
+}
+
+pub(crate) fn text_editor_input_schema() -> serde_json::Value {
+    serde_json::json!({
         "type": "object",
         "properties": {
             // Claude Code 2.1.193's `text_editor_20250728` contract has
@@ -758,12 +766,7 @@ fn text_editor_mcp_schema_value() -> prost_types::Value {
             "insert_text": {"type": "string"}
         },
         "required": ["command", "path"]
-    });
-    prost_types::Value {
-        kind: Some(prost_types::value::Kind::StructValue(
-            json_to_prost_struct(&schema).expect("text editor schema object"),
-        )),
-    }
+    })
 }
 
 /// Cursor may qualify MCP names as `provider/tool`, `provider:tool`,

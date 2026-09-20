@@ -8,8 +8,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -17,11 +17,11 @@ use std::{
 use arc_swap::ArcSwap;
 use llm_access_core::store::{
     AccountScope, AdminKey, AdminKeyStore, AuthenticatedKey, ManagedAccountProvider,
-    ManagedAccountRoute, ManagedAccountStore, ProviderRouteStore, PROTOCOL_ANTHROPIC,
-    PROVIDER_CURSOR,
+    ManagedAccountRoute, ManagedAccountStore, PROTOCOL_ANTHROPIC, PROVIDER_CURSOR,
+    ProviderRouteStore,
 };
 use llm_access_support::provider_auth::{
-    validate_provider_key, ProviderAccessRequirement, ProviderAuthError,
+    ProviderAccessRequirement, ProviderAuthError, validate_provider_key,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -155,15 +155,44 @@ impl ManagedDispatchSource {
                 ManagedAccountProvider::Antigravity => "antigravity",
             };
             if let Some(upstream) = account.upstream_snapshot {
+                #[cfg(feature = "cursor-providers")]
+                let upstream = {
+                    let mut upstream = upstream;
+                    if account.upstream_provider == ManagedAccountProvider::GrokBot {
+                        // Apply the verified policy to old persisted shared catalogs
+                        // as well as fresh snapshots before account admission.
+                        upstream.models.retain(|model| {
+                            llm_access_cursor_protocol::providers::grok_bot::models::supported(
+                                &model.model_id,
+                            )
+                        });
+                        for model in &mut upstream.models {
+                            model.aliases.retain(|alias| {
+                                llm_access_cursor_protocol::providers::grok_bot::models::supported(
+                                    alias,
+                                )
+                            });
+                        }
+                    }
+                    upstream
+                };
                 if account.upstream_provider != ManagedAccountProvider::Antigravity {
                     if let Some(usage) = upstream.usage.as_ref() {
                         let used = match account.upstream_provider {
                             ManagedAccountProvider::Cursor => {
                                 usage.api_percent_used.or(usage.total_percent_used)
                             },
-                            ManagedAccountProvider::Grok | ManagedAccountProvider::GrokBot => {
-                                usage.credit_usage_percent
+                            ManagedAccountProvider::Grok => usage.credit_usage_percent,
+                            ManagedAccountProvider::GrokBot
+                                if usage.on_demand_enabled != Some(true) =>
+                            {
+                                if usage.has_available_usage == Some(false) {
+                                    Some(100.0)
+                                } else {
+                                    usage.total_percent_used
+                                }
                             },
+                            ManagedAccountProvider::GrokBot => None,
                             ManagedAccountProvider::Antigravity => None,
                         };
                         if let Some(used) = used.filter(|value| value.is_finite() && *value >= 0.0)

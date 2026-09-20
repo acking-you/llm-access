@@ -44,6 +44,16 @@ struct Turn {
     limited: bool,
 }
 
+#[derive(Default)]
+struct Activity {
+    searches: u64,
+    fetches: u64,
+    rounds: u64,
+    invocations: Vec<String>,
+    tools: Vec<Value>,
+    uses: BTreeMap<String, u64>,
+}
+
 pub async fn run(
     client: Client,
     response: reqwest::Response,
@@ -54,14 +64,16 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let mut response = response;
     let mut total: Option<UsageProvenance> = None;
-    let (mut searches, mut fetches) = (0, 0);
+    let mut activity = Activity::default();
     for iteration in 0..9 {
-        let turn =
-            read_turn(response, &mut encoder, &ctx, &tx, total.as_ref(), (searches, fetches))
-                .await?;
+        activity.rounds += 1;
+        if let Some(invocation) = &request.wire.invocation_id {
+            activity.invocations.push(invocation.clone());
+        }
+        let turn = read_turn(response, &mut encoder, &ctx, &tx, total.as_ref(), &activity).await?;
         total = Some(combine(total.as_ref(), &turn.usage));
         let usage = total.as_ref().expect("turn usage");
-        observe(&mut encoder, &ctx, usage, searches, fetches);
+        observe(&mut encoder, &ctx, usage, &activity);
         request.wire.messages.push(turn.history);
         let mut external = Vec::new();
         let mut hosted = Vec::new();
@@ -78,13 +90,13 @@ pub async fn run(
         if iteration == 8 && !hosted.is_empty() {
             bail!("Grok Bot exceeded the hosted tool round limit");
         }
-        for (call, kind) in hosted {
+        for (call, spec) in hosted {
+            let kind = spec.kind;
             let input: Value = serde_json::from_str(&call.args)?;
             let id = public_tool_id(&call.id);
             let field = if kind == HostedTool::Search { "query" } else { "url" };
             let query = request::required(&input, field)?;
             let (method, payload, start) = if kind == HostedTool::Search {
-                searches += 1;
                 (
                     "RunWebSearch",
                     json!({"searchTerm":query,"modelId":request.wire.requested_model.as_ref().map(|m| m.model_id.as_str()).unwrap_or_default()}),
@@ -94,7 +106,6 @@ pub async fn run(
                     },
                 )
             } else {
-                fetches += 1;
                 let url = url::Url::parse(query).context("Invalid web fetch URL")?;
                 if !matches!(url.scheme(), "http" | "https")
                     || url.host_str().is_none()
@@ -110,11 +121,48 @@ pub async fn run(
             };
             encoder.push_event(&start);
             flush(&mut encoder, &tx).await?;
-            observe(&mut encoder, &ctx, usage, searches, fetches);
-            let result = client
-                .unary("aiserver.v1.AiService", method, payload, &ctx)
-                .await?;
-            let (content, is_error) = hosted_content(kind, &result, query)?;
+            let started = std::time::Instant::now();
+            let uses = activity.uses.entry(call.name.clone()).or_default();
+            let limit_reached = spec.max_uses.is_some_and(|limit| *uses >= limit);
+            let result = if limit_reached {
+                Err(anyhow::anyhow!("max_uses_exceeded"))
+            } else {
+                *uses += 1;
+                if kind == HostedTool::Search {
+                    activity.searches += 1;
+                } else {
+                    activity.fetches += 1;
+                }
+                observe(&mut encoder, &ctx, usage, &activity);
+                client
+                    .unary("aiserver.v1.AiService", method, payload, &ctx)
+                    .await
+            };
+            let status = result.as_ref().err().and_then(|error| {
+                error
+                    .downcast_ref::<client::UpstreamStatus>()
+                    .map(|error| error.status)
+            });
+            let parsed = result.and_then(|result| {
+                hosted_content(kind, &result, query)
+                    .map(|(content, error)| (result, content, error))
+            });
+            let (result, content, is_error, error) = match parsed {
+                Ok((result, content, is_error)) => (result, content, is_error, None),
+                Err(error) => {
+                    let message = error.to_string();
+                    let code = if limit_reached { "max_uses_exceeded" } else { "unavailable" };
+                    let content = json!({"type":if kind == HostedTool::Search {"web_search_tool_result_error"} else {"web_fetch_tool_result_error"},"error_code":code});
+                    (json!({"error":code}), content, true, Some(message))
+                },
+            };
+            activity.tools.push(json!({
+                "tool_call_id":id, "tool_name":call.name, "operation":method,
+                "status":if is_error {"error"} else {"completed"}, "upstream_status":status,
+                "duration_ms":started.elapsed().as_millis() as u64,
+                "error":error, "limit_reached":limit_reached,
+                "result_count":result.get("documents").and_then(Value::as_array).map(Vec::len),
+            }));
             let event = if kind == HostedTool::Search {
                 CursorStreamEvent::HostedSearch {
                     tool_use_id: id,
@@ -133,7 +181,7 @@ pub async fn run(
                 .wire
                 .messages
                 .push(request::tool_result(&call.id, &call.name, &result, is_error));
-            observe(&mut encoder, &ctx, usage, searches, fetches);
+            observe(&mut encoder, &ctx, usage, &activity);
             flush(&mut encoder, &tx).await?;
         }
         if !external.is_empty() {
@@ -162,7 +210,7 @@ async fn read_turn(
     ctx: &RequestContext,
     tx: &Sender<Output>,
     previous: Option<&UsageProvenance>,
-    tool_counts: (u64, u64),
+    activity: &Activity,
 ) -> anyhow::Result<Turn> {
     let mut stream = response.bytes_stream();
     let mut decoder = ConnectFrameDecoder::new();
@@ -316,7 +364,7 @@ async fn read_turn(
             }
             // Basic and extended reports are snapshots, never deltas. Missing
             // reasoning remains unknown; no estimate enters the usage journal.
-            observe(encoder, ctx, &combine(previous, &usage), tool_counts.0, tool_counts.1);
+            observe(encoder, ctx, &combine(previous, &usage), activity);
             if content_bytes > 32 * 1024 * 1024 {
                 bail!("Grok Bot output exceeds limit");
             }
@@ -375,16 +423,16 @@ fn observe(
     encoder: &mut CursorSseEncoder,
     ctx: &RequestContext,
     usage: &UsageProvenance,
-    searches: u64,
-    fetches: u64,
+    activity: &Activity,
 ) {
     encoder.replace_usage(usage.clone());
     if let Some(monitor) = &ctx.monitor {
         monitor.usage_provenance_updated(&ctx.req_id, usage.clone());
-        monitor.provider_usage_details_updated(
-            &ctx.req_id,
-            client::usage_details(usage, searches, fetches),
-        );
+        let mut details = client::usage_details(usage, activity.searches, activity.fetches);
+        details["inference_rounds"] = json!(activity.rounds);
+        details["inference_invocation_ids"] = json!(activity.invocations);
+        details["hosted_tool_events"] = json!(activity.tools);
+        monitor.provider_usage_details_updated(&ctx.req_id, details);
     }
 }
 

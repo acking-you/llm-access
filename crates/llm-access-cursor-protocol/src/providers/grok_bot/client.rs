@@ -150,7 +150,12 @@ impl Client {
             .context("Grok Bot tool timed out")??;
         let status = response.status();
         if !status.is_success() {
-            bail!("Grok Bot {method} returned HTTP {}", status.as_u16());
+            return Err(UpstreamStatus {
+                status: status.as_u16(),
+                message: format!("{method} failed"),
+                retry_after: response.headers().get(http::header::RETRY_AFTER).cloned(),
+            }
+            .into());
         }
         let bytes = limited_bytes(response, MAX_FRAME).await?;
         serde_json::from_slice(&bytes).context("Invalid Grok Bot tool response")
@@ -179,9 +184,14 @@ pub async fn open(
         message: "No eligible Grok Bot OAuth account for this key".into(),
         retry_after: None,
     });
-    for credential in candidates.into_iter().take(3) {
+    let max_swaps = if managed.request_metadata.moderation_fallback.is_some() {
+        managed.account_failover_limit(ManagedAccountProvider::GrokBot)
+    } else {
+        2
+    };
+    for credential in candidates.into_iter().take(max_swaps as usize + 1) {
         let selection = if selected {
-            managed.select_failover(credential, 2)
+            managed.select_failover(credential, max_swaps)
         } else {
             managed.select_initial(credential).map(Some)
         };
@@ -193,10 +203,24 @@ pub async fn open(
                 continue;
             },
         };
-        selected = true;
         if let Some(monitor) = &ctx.monitor {
+            if selected {
+                let status = last_error
+                    .downcast_ref::<UpstreamStatus>()
+                    .map_or(502, |error| error.status);
+                monitor.account_attempt_retry(
+                    &ctx.req_id,
+                    "grok_bot",
+                    status,
+                    &last_error.to_string(),
+                );
+            }
             monitor.account_selected(&ctx.req_id, &selection.credential.account_name);
+            if let Some(model) = &payload.requested_model {
+                monitor.model_resolved(&ctx.req_id, &model.model_id);
+            }
         }
+        selected = true;
         let mut credential = selection.credential;
         if crate::managed_auth::credential_needs_refresh(&credential) {
             match managed.refresh_current(&credential.access_token).await {

@@ -20,7 +20,7 @@ use crate::{
 pub(super) struct ModelRoute {
     pub(super) model: String,
     pub(super) provider: Arc<dyn Provider>,
-    pub(super) fallback: Option<Arc<dyn Provider>>,
+    pub(super) fallback: Vec<crate::registry::FallbackRoute>,
 }
 
 pub(super) struct ModelRouteError {
@@ -58,8 +58,9 @@ pub(super) fn resolve_model_route(
             model: Some(model),
         });
     };
-    let fallback =
-        managed.and_then(|managed| registry.failover_provider(&model, provider.name(), managed));
+    let fallback = managed
+        .map(|managed| registry.fallback_routes(&model, provider.name(), managed))
+        .unwrap_or_default();
     let model = registry.wire_model(provider.name(), &model);
     Ok(ModelRoute {
         model,
@@ -134,7 +135,9 @@ pub(super) async fn handler_models(
 
     if let Some(Extension(managed)) = managed {
         for (id, provider) in managed.models.iter() {
-            if state.registry.provider(provider).is_none() {
+            if state.registry.provider(provider).is_none()
+                || !state.registry.advertise_model(provider, id)
+            {
                 continue;
             }
             let surface = state.registry.advertised_surface_model(provider, id);
