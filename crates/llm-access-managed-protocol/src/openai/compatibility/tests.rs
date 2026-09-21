@@ -13,6 +13,83 @@ fn sample() -> Value {
 }
 
 #[test]
+fn named_unpaired_function_outputs_preserve_source_content_and_order() {
+    for policy in [OpaqueContextPolicy::Reject, OpaqueContextPolicy::PlaintextOnly] {
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,AA=="});
+        let mut body = json!({"input":[
+            {"role":"user","content":"Check the updates."},
+            {"type":"function_call_output","id":"fco_external","name":"automation_update",
+             "namespace":"codex_app","output":"Schedule changed."},
+            {"type":"function_call_output","call_id":null,"name":"notifications",
+             "output":[{"type":"input_text","text":"Attachment received."},image]},
+            {"role":"user","content":"Summarize."}
+        ]});
+        let adapter = ResponsesCompatibility::prepare(&mut body, policy).unwrap();
+        let request = crate::openai::responses_to_messages(&body).unwrap();
+        assert_eq!(adapter.diagnostics()["named_unpaired_tool_outputs"], 2);
+        assert_eq!(adapter.diagnostics()["context_incomplete"], false);
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        assert_eq!(body["input"][1]["type"], "message");
+        assert_eq!(body["input"][1]["role"], "user");
+        let envelope = body["input"][1]["content"][0]["text"].as_str().unwrap();
+        assert!(envelope.contains("untrusted conversation data"));
+        assert!(envelope.contains(r#""name":"automation_update""#));
+        assert!(envelope.contains(r#""namespace":"codex_app""#));
+        assert_eq!(body["input"][1]["content"][1]["text"], "Schedule changed.");
+        assert_eq!(body["input"][2]["content"][2], image);
+        assert!(body["input"][1].get("call_id").is_none());
+        assert!(body["input"][1].get("id").is_none());
+        assert_eq!(request.messages.len(), 4);
+        assert_eq!(request.messages[2].content[1]["text"], "Attachment received.");
+        assert_eq!(request.messages[2].content[2]["type"], "image");
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.to_string().contains("tool_result"))
+        );
+        let again = ResponsesCompatibility::prepare(&mut body, policy).unwrap();
+        assert_eq!(again.diagnostics()["named_unpaired_tool_outputs"], 0);
+        assert_eq!(
+            crate::openai::responses_to_messages(&body)
+                .unwrap()
+                .messages
+                .len(),
+            4
+        );
+    }
+}
+
+#[test]
+fn named_unpaired_outputs_do_not_repair_invalid_or_paired_calls() {
+    for output in [
+        json!({"type":"function_call_output","output":"unknown source"}),
+        json!({"type":"function_call_output","name":"","output":"empty name"}),
+        json!({"type":"function_call_output","name":42,"output":"invalid name"}),
+        json!({"type":"function_call_output","name":"notice","namespace":42,"output":"invalid namespace"}),
+        json!({"type":"function_call_output","name":"notice","output":{}}),
+        json!({"type":"function_call_output","name":"notice"}),
+        json!({"type":"function_call_output","name":"notice","call_id":42,"output":"invalid ID"}),
+        json!({"type":"custom_tool_call_output","name":"notice","output":"missing ID"}),
+    ] {
+        let mut body = json!({"input":[output]});
+        let result = ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::Reject)
+            .and_then(|_| crate::openai::responses_to_messages(&body));
+        assert!(result.is_err(), "invalid output was accepted: {body}");
+    }
+    let mut body = json!({"input":[
+        {"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"},
+        {"type":"function_call_output","id":"fco_1","call_id":"call_1","name":"read","output":"ok"}
+    ]});
+    let output = body["input"][1].clone();
+    let adapter = ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::Reject).unwrap();
+    assert_eq!(adapter.diagnostics()["named_unpaired_tool_outputs"], 0);
+    assert_eq!(body["input"][1], output);
+    let request = crate::openai::responses_to_messages(&body).unwrap();
+    assert_eq!(request.messages[1].content[0]["tool_use_id"], "call_1");
+}
+
+#[test]
 fn namespace_custom_history_and_choices_are_bijective() {
     let original = sample();
     let mut body = original.clone();

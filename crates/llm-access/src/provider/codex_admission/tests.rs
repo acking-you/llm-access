@@ -316,6 +316,52 @@ async fn healthy_ticket_precedes_suspected_affinity_but_capacity_still_applies()
 }
 
 #[tokio::test]
+async fn healthy_ticket_ignores_suspected_affinity_even_when_admission_queues() {
+    for queued in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut second = super::super::tests::codex_route_for_account("b", "token-b");
+        second.account_request_max_concurrency = Some(1);
+        fixture.routes.push(second);
+        let suspect_busy = fixture
+            .limiter
+            .try_acquire("account:codex:a".into(), Some(1), None)
+            .expect("valid test fixture");
+        let healthy_busy = queued.then(|| {
+            fixture
+                .limiter
+                .try_acquire("account:codex:b".into(), Some(1), None)
+                .expect("valid test fixture")
+        });
+        let priorities = HashMap::from([("a".into(), 1), ("b".into(), 0)]);
+        let mut request = fixture.request();
+        request.ticket_priorities = Some(&priorities);
+        let mut meta = Fixture::meta();
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(healthy_busy);
+        };
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(200), admit(request, &mut meta)),
+            release,
+        );
+        let (route, permit, _) = result
+            .expect("healthy capacity must not wait for suspect affinity")
+            .expect("valid test fixture");
+        assert_eq!(route.account_name, "b");
+        let diag: serde_json::Value = serde_json::from_str(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("valid test fixture"),
+        )
+        .expect("valid test fixture");
+        assert_eq!(diag["codex_admission"]["ticket_state"], "healthy");
+        assert_eq!(diag["codex_admission"]["affinity_preserved"], false);
+        drop((permit, suspect_busy));
+        assert!(fixture.limiter.codex_queue.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn mixed_pool_blockers_match_http_usage_and_websocket_rejection_metadata() {
     for endpoint in ["/v1/responses", "/v1/messages"] {
         let mut fixture = Fixture::new();

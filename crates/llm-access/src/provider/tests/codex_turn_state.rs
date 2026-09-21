@@ -715,18 +715,10 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
     assert_eq!(status["sessions"][0]["active"]["ticket"]["value"], standby);
     assert_eq!(status["sessions"][0]["tickets"][1]["ticket"]["value"], replacement);
     assert_eq!(status["sessions"][0]["refill_requested"], false);
-    assert_eq!(status["sessions"][0]["sampling_round"]["attempt"], 1);
-    assert_eq!(status["sessions"][0]["sampling_round"]["limit"], 2);
-    let round_id = status["sessions"][0]["sampling_round"]["id"].clone();
-    // Successful refill must not collapse the remaining samples into a burst,
-    // or stop the scheduled round now that the on-demand pool is healthy.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(probes.load(Ordering::SeqCst), 1);
-    tokio::time::timeout(Duration::from_secs(7), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let status = state.codex_turn_state.status(&config);
-            if probes.load(Ordering::SeqCst) == 2
-                && status["sessions"][0]["sampling_round"].is_null()
+            if status["sessions"][0]["sampling_round"].is_null()
                 && status["sessions"][0]["collecting"] == false
             {
                 break;
@@ -735,27 +727,30 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
         }
     })
     .await
-    .expect("second sample through shared scheduler");
+    .expect("single online sample finishes the round");
+    // Wait beyond the configured inter-sample delay: the periodic budget of
+    // two must not produce a second request for this online trigger.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
     match previous {
         Some(v) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", v),
         None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
     }
     server.abort();
     let times = probe_times.lock().expect("probe times");
-    assert_eq!(times.len(), 2);
-    assert!(times[1].duration_since(times[0]) >= Duration::from_secs(1));
+    assert_eq!(times.len(), 1);
     drop(times);
-    wait_for_usage_event_count(store.as_ref(), 3).await;
+    wait_for_usage_event_count(store.as_ref(), 2).await;
     let events = store.usage_events.lock().expect("usage");
     let mut attempts: Vec<_> = events
         .iter()
         .filter_map(|event| event.routing_diagnostics_json.as_deref())
         .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .filter(|v| v["codex_turn_state_probe"]["selection"]["round_id"] == round_id)
+        .filter(|v| v["codex_turn_state_probe"]["selection"].is_object())
         .filter_map(|v| v["codex_turn_state_probe"]["selection"]["attempt"].as_u64())
         .collect();
     attempts.sort_unstable();
-    assert_eq!(attempts, vec![1, 2]);
+    assert_eq!(attempts, vec![1]);
     assert!(events.iter().any(|e| e
         .routing_diagnostics_json
         .as_deref()
@@ -764,4 +759,196 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
         .routing_diagnostics_json
         .as_deref()
         .is_some_and(|v| v.contains("codex_turn_state_probe"))));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn codex_turn_state_healthy_account_is_first_upstream_for_http_and_websocket() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use futures_util::SinkExt;
+    use tungstenite::client::IntoClientRequest;
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let http_seen = seen.clone();
+    let ws_seen = seen.clone();
+    let completed = json!({"type":"response.completed","response":{"id":"resp-healthy","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}});
+    let ws_completed = completed.clone();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        axum::routing::post(move |headers: HeaderMap| {
+            http_seen.lock().expect("requests").push((
+                headers[header::AUTHORIZATION]
+                    .to_str()
+                    .expect("auth")
+                    .to_owned(),
+                headers.get("x-codex-turn-state").is_some(),
+            ));
+            let response = completed["response"].clone();
+            async move { Json(response) }
+        })
+        .get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
+            let seen = ws_seen.clone();
+            let completed = ws_completed.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    if let Some(Ok(Message::Text(text))) = socket.recv().await {
+                        let frame: serde_json::Value = serde_json::from_str(&text).expect("frame");
+                        seen.lock().expect("requests").push((
+                            headers[header::AUTHORIZATION]
+                                .to_str()
+                                .expect("auth")
+                                .to_owned(),
+                            frame["client_metadata"]["x-codex-turn-state"].is_string(),
+                        ));
+                        socket
+                            .send(Message::Text(completed.to_string().into()))
+                            .await
+                            .expect("completed");
+                    }
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("upstream");
+    let address = listener.local_addr().expect("address");
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream).await.expect("server");
+    });
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{address}"));
+    let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.collection_enabled = false;
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Passthrough;
+    let mut routes = vec![
+        codex_route_for_account("codex-a", "token-a"),
+        codex_route_for_account("codex-b", "token-b"),
+    ];
+    for route in &mut routes {
+        route.account_request_min_start_interval_ms = Some(0);
+    }
+    let state = super::super::ProviderState::new_with_config_store(
+        store.clone(),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: routes.clone(),
+            kiro_route: static_kiro_route(),
+        }),
+        Arc::new(StaticAdminConfigStore {
+            config: config.clone(),
+        }),
+    );
+    let key = store
+        .authenticate_bearer_secret("codex-secret")
+        .await
+        .expect("auth")
+        .expect("key");
+    let prepared =
+        llm_access_codex::request::prepare_gateway_request_from_bytes_for_client_version(
+            "/v1/responses",
+            "",
+            axum::http::Method::POST,
+            &HeaderMap::new(),
+            Bytes::from(json!({"model":"gpt-6-astra","input":"seed"}).to_string()),
+            1 << 20,
+            "0.155.1",
+        )
+        .expect("prepare");
+    // A is the store's first choice, but only B has a healthy ticket.
+    let route = &routes[1];
+    let auth = super::super::CodexAuthSnapshot {
+        access_token: "token-b".into(),
+        account_id: None,
+        installation_id: route.installation_id.clone(),
+        is_fedramp_account: false,
+    };
+    let selected = state
+        .codex_turn_state
+        .select(&key, route, &auth, &prepared, &HeaderMap::new(), &config)
+        .expect("select");
+    let mut bytes = vec![1; 217];
+    bytes[0] = 0x80;
+    bytes[1..9].copy_from_slice(&(chrono::Utc::now().timestamp() as u64).to_be_bytes());
+    let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let mut headers = HeaderMap::new();
+    headers.insert("x-codex-turn-state", ticket.parse().expect("ticket"));
+    let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
+    state
+        .codex_turn_state
+        .observe(&selected, &headers, 200, &mut meta);
+    super::super::codex_turn_state::observe_completion(&meta, r#"{"type":"response.completed"}"#);
+    meta.codex_turn_state_feedback
+        .as_ref()
+        .expect("feedback")
+        .routing_diagnostics(StatusCode::OK, &meta);
+    let response = super::super::provider_entry(
+        state.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model":"gpt-6-astra","input":"hello"}).to_string()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let gateway = Router::new()
+        .route(
+            "/v1/responses",
+            get(
+                |State(state): State<super::super::ProviderState>,
+                 ws: WebSocketUpgrade,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri| async move {
+                    super::super::codex_websocket::codex_websocket_entry(state, ws, headers, uri)
+                        .await
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("gateway");
+    let address = listener.local_addr().expect("address");
+    let gateway_task = tokio::spawn(async move {
+        axum::serve(listener, gateway).await.expect("server");
+    });
+    let mut request = format!("ws://{address}/v1/responses")
+        .into_client_request()
+        .expect("request");
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer codex-secret".parse().expect("auth"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connect");
+    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"hello"}]}).to_string().into())).await.expect("send");
+    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .expect("timeout")
+        .expect("reply")
+        .expect("frame");
+    assert!(frame
+        .to_text()
+        .expect("text")
+        .contains("response.completed"));
+    let _ = socket.close(None).await;
+    gateway_task.abort();
+    upstream_task.abort();
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    assert_eq!(*seen.lock().expect("requests"), vec![
+        ("Bearer token-b".into(), true),
+        ("Bearer token-b".into(), true)
+    ]);
 }

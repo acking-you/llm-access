@@ -189,6 +189,18 @@ fn survey(request: &AdmissionRequest<'_>, now: Instant) -> Survey {
             result.available.push(route.account_name.clone());
         }
     }
+    // Session affinity may wait for an equally healthy account, but must not
+    // hide a better ticket class, including when both accounts are queued.
+    if let (Some(priorities), Some(preferred)) = (request.ticket_priorities, request.preferred) {
+        let priority = priorities.get(preferred).copied().unwrap_or(2);
+        if result
+            .queue_eligible
+            .iter()
+            .any(|account| priorities.get(account).copied().unwrap_or(2) < priority)
+        {
+            result.affinity_hold = false;
+        }
+    }
     result.diagnostics.shortest_cooldown_ms = result.earliest.map(|wait| wait.as_millis() as u64);
     result
 }
@@ -410,7 +422,11 @@ pub(super) async fn admit(
         let chosen = match &ticket {
             _ if automatic => queue.available_for_new_request(&survey.available, now),
             Some(ticket) if now < deadline => {
-                queue.update_eligible(ticket.seq(), &survey.queue_eligible);
+                queue.update_eligible(
+                    ticket.seq(),
+                    &survey.queue_eligible,
+                    request.preferred.filter(|_| survey.affinity_hold),
+                );
                 queue
                     .claim(ticket.seq(), &survey.available, now)
                     .into_iter()

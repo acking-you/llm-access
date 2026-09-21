@@ -794,7 +794,6 @@ fn codex_key_fallback_config_rejects_invalid_chains_and_preserves_order() {
     assert!(config.normalize().is_err());
 }
 
-
 #[tokio::test]
 async fn codex_key_fallback_obeys_key_order_and_disabled_direct_mode_still_falls_back() {
     let fixture = TargetFixture {
@@ -1091,7 +1090,8 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream lock");
-    for code in [429, 502, 503] {
+    for code in [400, 429, 502, 503] {
+        let primary_attempts = if code == 400 { 1 } else { 2 };
         for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"]
         {
             let release = Arc::new(tokio::sync::Notify::new());
@@ -1111,7 +1111,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
                         ];
                         for event in events { yield Ok::<_, std::io::Error>(Bytes::from(format!("event: {}\ndata: {}\n\n", event["type"].as_str().expect("type"), event))); }
                         if first { release.notified().await; }
-                        let kind = match code { 429 => "rate_limit_exceeded", 503 => "overloaded_error", _ => "server_error" };
+                        let kind = match code { 400 => "invalid_request_error", 429 => "rate_limit_exceeded", 503 => "overloaded_error", _ => "server_error" };
                         yield Ok(Bytes::from(format!("event: response.failed\ndata: {}\n\n", json!({"type":"response.failed","response":{"error":{"code":kind,"message":"primary mid-stream failure"}}}))));
                     };
                     // Real Codex upstreams can label an SSE body as JSON.
@@ -1167,8 +1167,8 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             }
             assert_eq!(
                 primary_calls.load(Ordering::SeqCst),
-                2,
-                "exhaust native pool before models"
+                primary_attempts,
+                "retry only recoverable errors in the native pool"
             );
             assert_eq!(calls.lock().expect("calls").len(), 2, "{endpoint}: {code}: {wire}");
             assert!(wire.contains("hello"), "{wire}");
@@ -1178,7 +1178,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             // test-store writes, not for an upstream timer.
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if store.usage_events.lock().expect("events").len() == 4 {
+                    if store.usage_events.lock().expect("events").len() == primary_attempts + 2 {
                         break;
                     }
                     tokio::task::yield_now().await;
@@ -1199,7 +1199,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
                     .iter()
                     .filter(|event| event.status_code >= 400)
                     .count(),
-                3
+                primary_attempts + 1
             );
             let owner = events
                 .iter()
@@ -1253,7 +1253,7 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
         calls.lock().expect("calls").push(token.clone());
         let status = if token == "Bearer token-a" { status.load(Ordering::SeqCst) } else { 200 };
         async move {
-            if status != 200 { return (StatusCode::from_u16(status).expect("status"), Json(json!({"error":{"code": if status == 429 { "rate_limit_exceeded" } else { "server_error" },"message":"account unavailable"}}))).into_response(); }
+            if status != 200 { return (StatusCode::from_u16(status).expect("status"), Json(json!({"error":{"code": match status { 400 | 413 | 422 => "invalid_request_error", 429 => "rate_limit_exceeded", _ => "server_error" },"message":"account unavailable"}}))).into_response(); }
             Json(json!({"id":"resp_ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}})).into_response()
         }
     }));
@@ -1268,7 +1268,8 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
     let upstream_task = tokio::spawn(async move {
         axum::serve(listener, upstream).await.expect("serve");
     });
-    for code in [401, 403, 429, 502, 503] {
+    for code in [400, 413, 422, 401, 403, 429, 502, 503] {
+        let request_error = matches!(code, 400 | 413 | 422);
         seen.lock().expect("calls").clear();
         primary_status.store(code, Ordering::SeqCst);
         let fixture = TargetFixture {
@@ -1286,12 +1287,38 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
         });
         let (status, _) = invoke(state.clone(), "/v1/responses", false, "hello").await;
         assert_eq!(status, StatusCode::OK, "{code}");
-        assert_eq!(*seen.lock().expect("calls"), ["Bearer token-a", "Bearer token-b"], "{code}");
-        assert!(fallback_calls.lock().expect("calls").is_empty());
-        wait_for_usage_event_count(store.as_ref(), 1).await;
+        assert_eq!(
+            *seen.lock().expect("calls"),
+            if request_error {
+                vec!["Bearer token-a"]
+            } else {
+                vec!["Bearer token-a", "Bearer token-b"]
+            },
+            "{code}"
+        );
+        assert_eq!(fallback_calls.lock().expect("calls").len(), usize::from(request_error));
+        wait_for_usage_event_count(store.as_ref(), 1 + usize::from(request_error)).await;
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 1, "pool attempts share one request");
-        assert!(events[0].billable_tokens > 0);
+        assert_eq!(events.len(), 1 + usize::from(request_error), "pool attempts share one request");
+        if !request_error {
+            assert!(events[0].billable_tokens > 0);
+        } else {
+            assert_eq!(events.last().expect("valid test fixture").status_code, 200);
+        }
+        if request_error {
+            let diag: serde_json::Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("valid test fixture"),
+            )
+            .expect("valid test fixture");
+            assert!(diag["codex_attempt_events"]
+                .as_array()
+                .expect("valid test fixture")
+                .iter()
+                .any(|event| event["reason"] == "non_retryable"));
+        }
         assert_eq!(
             state
                 .rpm_limiter
@@ -1304,7 +1331,7 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
                 .rpm_limiter
                 .snapshot("codex:b", 100, Instant::now())
                 .observed,
-            1
+            u64::from(!request_error)
         );
         server.abort();
     }

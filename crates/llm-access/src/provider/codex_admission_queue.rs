@@ -192,10 +192,12 @@ impl CodexAdmissionQueue {
         })
     }
 
-    pub(super) fn update_eligible(&self, seq: u64, accounts: &[String]) {
+    pub(super) fn update_eligible(&self, seq: u64, accounts: &[String], preferred: Option<&str>) {
         if let Ok(mut inner) = self.inner.lock() {
             if let Some(waiter) = inner.waiters.get_mut(&seq) {
                 waiter.eligible_accounts = accounts.to_vec();
+                // Never extend the original grace deadline during a recheck.
+                waiter.preferred_account = preferred.map(str::to_owned);
             }
         }
     }

@@ -24,9 +24,9 @@ fn disjoint_account_groups_and_changed_model_eligibility_do_not_block_each_other
         .expect("valid Codex regression fixture");
     assert_eq!(queue.claim(behind.seq(), &accounts(&["b"]), now), Some("b".into()));
     assert_eq!(queue.claim(head.seq(), &accounts(&["b"]), now), None);
-    queue.update_eligible(head.seq(), &accounts(&["b"]));
+    queue.update_eligible(head.seq(), &accounts(&["b"]), None);
     assert_eq!(queue.claim(behind.seq(), &accounts(&["b"]), now), None);
-    queue.update_eligible(head.seq(), &[]);
+    queue.update_eligible(head.seq(), &[], None);
     assert_eq!(queue.claim(behind.seq(), &accounts(&["b"]), now), Some("b".into()));
 }
 

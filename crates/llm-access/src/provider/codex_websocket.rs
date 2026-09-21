@@ -979,12 +979,47 @@ async fn relay_websocket(
                     )
                     .is_some();
                     let mut route_changed = false;
+                    let ticket_priorities = if key.codex_turn_state_enabled {
+                        match review_deps
+                            .admin_config_store
+                            .get_admin_runtime_config()
+                            .await
+                        {
+                            Ok(config) => Some(
+                                review_deps
+                                    .codex_turn_state
+                                    .routing_priorities(&usage_headers, &config),
+                            ),
+                            Err(_) => {
+                                let _ = downstream
+                                    .send(local_error_message(
+                                        "Turn-state routing configuration is unavailable",
+                                        "gateway_error",
+                                    ))
+                                    .await;
+                                continue;
+                            },
+                        }
+                    } else {
+                        None
+                    };
                     if preferred_account
                         .as_deref()
                         .is_some_and(|account_name| account_name != route.account_name)
                         || current_route_overloaded
                         || defer_session_admission
                         || !failed_accounts.is_empty()
+                        || ticket_priorities.as_ref().is_some_and(|priorities| {
+                            let current = priorities.get(&route.account_name).copied().unwrap_or(2);
+                            route_candidates.iter().any(|candidate| {
+                                !failed_accounts.contains(&candidate.account_name)
+                                    && priorities
+                                        .get(&candidate.account_name)
+                                        .copied()
+                                        .unwrap_or(2)
+                                        < current
+                            })
+                        })
                     {
                         drop(_account_permit.take());
                         let limit_ids_by_account = HashMap::new();
@@ -1000,7 +1035,7 @@ async fn relay_websocket(
                                     routes: &route_candidates,
                                     failed: &failed_accounts,
                                     preferred: preferred_account.as_deref(),
-                                    ticket_priorities: None,
+                                    ticket_priorities: ticket_priorities.as_ref(),
                                     session_counts: None,
                                     selection: CodexRouteSelectionContext {
                                         endpoint: &endpoint,

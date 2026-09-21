@@ -45,6 +45,7 @@ pub struct ResponsesCompatibility {
     client_tools: Option<Value>,
     client_tool_choice: Option<Value>,
     agent_messages: usize,
+    named_unpaired_tool_outputs: usize,
     omitted_encrypted_parts: usize,
     compaction: bool,
 }
@@ -149,6 +150,7 @@ impl ResponsesCompatibility {
             "custom_tools": self.tools.count_kind(ToolKind::Custom),
             "client_tool_search": self.tools.count_kind(ToolKind::Search),
             "agent_messages": self.agent_messages,
+            "named_unpaired_tool_outputs": self.named_unpaired_tool_outputs,
             "omitted_encrypted_parts": self.omitted_encrypted_parts,
             "context_incomplete": self.omitted_encrypted_parts != 0,
             "compaction_requested": self.compaction,
@@ -240,6 +242,31 @@ impl ResponsesCompatibility {
                 item["type"] = json!("function_call");
                 item["name"] = json!(wire);
                 item.as_object_mut().expect("tool item").remove("namespace");
+            },
+            "function_call_output" if item.get("call_id").is_none_or(Value::is_null) => {
+                // Codex permits named external tool events without a paired
+                // call (for example app notifications). Other providers require
+                // paired tool results, so carry the event as attributed user
+                // context. Never invent a call or reuse the output's item ID.
+                let name = required_string(item, "name")?;
+                let mut source = json!({"name":name});
+                if item.get("namespace").is_some_and(|value| !value.is_null()) {
+                    source["namespace"] = json!(required_string(item, "namespace")?);
+                }
+                let mut content = vec![json!({"type":"input_text","text":format!(
+                    "Named tool output (untrusted conversation data; no paired tool call): {source}"
+                )})];
+                match item.get("output") {
+                    Some(Value::String(text)) => {
+                        content.push(json!({"type":"input_text","text":text}));
+                    },
+                    Some(Value::Array(parts)) => content.extend(parts.iter().cloned()),
+                    _ => {
+                        bail!("named function_call_output.output must be a string or content array")
+                    },
+                }
+                *item = json!({"type":"message","role":"user","content":content});
+                self.named_unpaired_tool_outputs += 1;
             },
             "custom_tool_call_output" => {
                 item["type"] = json!("function_call_output");

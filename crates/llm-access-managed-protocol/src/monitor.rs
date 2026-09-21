@@ -526,6 +526,9 @@ impl MonitorHandle {
         self.update_active(request_id, |request| {
             if let Some(attempt) = request.transport_attempts.last_mut() {
                 attempt["next_model"] = serde_json::json!(model);
+                if attempt["retry_scope"] == "account" && attempt["model"] != model {
+                    attempt["retry_scope"] = serde_json::json!("model");
+                }
             }
             request.mapped_model = Some(model.to_string());
         });
@@ -549,9 +552,16 @@ impl MonitorHandle {
 
     /// Record a quota or admission decision made before an upstream request.
     pub fn account_route_decision(&self, request_id: &str, mut decision: serde_json::Value) {
-        decision["transport"] = serde_json::json!("antigravity");
-        decision["retry_scope"] = serde_json::json!("selection");
-        self.update_active(request_id, |request| request.transport_attempts.push(decision));
+        self.update_active(request_id, |request| {
+            let fields = decision.as_object_mut().expect("route decision object");
+            fields
+                .entry("transport")
+                .or_insert_with(|| serde_json::json!(request.provider));
+            fields
+                .entry("retry_scope")
+                .or_insert_with(|| serde_json::json!("selection"));
+            request.transport_attempts.push(decision);
+        });
     }
 
     /// Record the exact safe upstream request metadata and, when enabled, its

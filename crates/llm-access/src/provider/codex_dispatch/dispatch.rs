@@ -2605,7 +2605,6 @@ fn log_codex_error_disposition(
     );
 }
 
-
 fn record_retry_decision(
     meta: &mut ProviderUsageMetadata,
     account: &str,
@@ -2614,22 +2613,16 @@ fn record_retry_decision(
     limit: usize,
     candidate: bool,
 ) -> bool {
-    let automatic = meta
-        .routing_diagnostics_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .is_some_and(|diag| diag["codex_request_chain"].is_object());
-    let reason = if !automatic
-        && matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. })
-    {
-        "non_retryable"
-    } else if attempt >= limit {
-        "attempt_limit"
-    } else if !candidate {
-        "candidate_exhausted"
-    } else {
-        "retryable"
-    };
+    let reason =
+        if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. }) {
+            "non_retryable"
+        } else if attempt >= limit {
+            "attempt_limit"
+        } else if !candidate {
+            "candidate_exhausted"
+        } else {
+            "retryable"
+        };
     super::super::codex_observability::event(
         meta,
         serde_json::json!({"decision":if reason == "retryable" {"retry_account"} else {"retry_stopped"},

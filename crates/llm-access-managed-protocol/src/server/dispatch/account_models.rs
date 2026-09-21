@@ -22,6 +22,7 @@ pub(super) struct Plan {
     pub last_rejection: Option<(u16, String)>,
     selected_pairs: usize,
     selected_accounts: BTreeSet<String>,
+    skipped_current_model: bool,
 }
 
 impl Plan {
@@ -86,6 +87,19 @@ impl Plan {
             last_rejection: None,
             selected_pairs: 0,
             selected_accounts: BTreeSet::new(),
+            skipped_current_model: false,
+        }
+    }
+
+    pub fn skip_model(&mut self, model: &str, status: u16, ctx: &RequestContext) {
+        let before = self.routes.len();
+        self.routes.retain(|route| route.model != model);
+        self.skipped_current_model = true;
+        if let Some(monitor) = &ctx.monitor {
+            monitor.account_route_decision(&ctx.req_id, json!({
+                "reason":"non_retryable_account_error", "retry_scope":"next_model",
+                "model":model, "status_code":status, "skipped_account_routes":before-self.routes.len(),
+            }));
         }
     }
 
@@ -107,8 +121,9 @@ impl Plan {
                     self.selected_pairs += 1;
                     self.selected_accounts.insert(account.clone());
                     if let Some(monitor) = &ctx.monitor {
-                        monitor.account_route_decision(&ctx.req_id, json!({"account_name":account,"requested_model":self.requested_model,"model":route.model,"round":route.round,"reason":if route.round > 0 { "account_pool_exhausted_model_fallback" } else if route.model != self.requested_model { "model_allowance_fallback" } else { "first_available_model_allowance" },"quota":context.model_quota(account, &route.model)}));
+                        monitor.account_route_decision(&ctx.req_id, json!({"account_name":account,"requested_model":self.requested_model,"model":route.model,"round":route.round,"reason":if self.skipped_current_model { "non_retryable_model_fallback" } else if route.round > 0 { "account_pool_exhausted_model_fallback" } else if route.model != self.requested_model { "model_allowance_fallback" } else { "first_available_model_allowance" },"quota":context.model_quota(account, &route.model)}));
                     }
+                    self.skipped_current_model = false;
                     return Some((next, route.model));
                 },
                 Err(error) => {
@@ -440,7 +455,7 @@ mod tests {
         }
     }
 
-    struct BalanceProbe(Arc<Mutex<Vec<(String, String)>>>);
+    struct BalanceProbe(Arc<Mutex<Vec<(String, String)>>>, u16);
     #[async_trait]
     impl Provider for BalanceProbe {
         fn name(&self) -> &'static str {
@@ -462,13 +477,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((account.clone(), model.clone()));
-            let success = account == "b" && model == "claude";
+            let success = model == "claude" && (account == "b" || self.1 == 400);
+            let error_kind = match self.1 {
+                400 => "invalid_request_error",
+                429 => "rate_limit_error",
+                503 => "overloaded_error",
+                _ => "api_error",
+            };
             if !body.stream {
                 if !success {
                     return crate::anthropic::json_error(
-                        http::StatusCode::TOO_MANY_REQUESTS,
-                        "rate_limit_error",
-                        "account upstream exhausted",
+                        http::StatusCode::from_u16(self.1).unwrap(),
+                        error_kind,
+                        "fixture upstream rejection",
                     );
                 }
                 return Json(json!({"id":"success","type":"message","role":"assistant","model":model,"content":[{"type":"text","text":"BALANCE_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1}})).into_response();
@@ -485,7 +506,7 @@ mod tests {
             } else {
                 vec![
                     json!({"type":"message_start","message":{"id":"discarded-account","type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}),
-                    json!({"type":"error","error":{"type":"rate_limit_error","message":"account upstream exhausted"}}),
+                    json!({"type":"error","error":{"type":error_kind,"message":"fixture upstream rejection"}}),
                 ]
             };
             Response::builder()
@@ -519,7 +540,7 @@ mod tests {
                     super::super::ProviderRequest::Messages(serde_json::from_value(json!({"model":"gemini","stream":streaming,"messages":[{"role":"user","content":"test"}]})).unwrap())
                 };
                 let response = super::super::dispatch(
-                    Arc::new(BalanceProbe(calls.clone())),
+                    Arc::new(BalanceProbe(calls.clone(), 429)),
                     vec![],
                     "gemini".into(),
                     ctx,
@@ -539,6 +560,51 @@ mod tests {
                 assert!(calls[1..].iter().all(|(_, model)| model == "claude"));
                 assert!((2..=3).contains(&calls.len()));
                 assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn request_errors_skip_the_current_model_pool_for_http_and_sse() {
+        for responses in [false, true] {
+            for streaming in [false, true] {
+                for status in [400, 429, 502, 503] {
+                    let (ctx, pool) = setup(&[], None);
+                    let calls = Arc::new(Mutex::new(Vec::new()));
+                    let request = if responses {
+                        super::super::ProviderRequest::Responses {
+                            body: json!({"model":"gemini","input":"test","stream":streaming}),
+                            headers: Default::default(),
+                        }
+                    } else {
+                        super::super::ProviderRequest::Messages(serde_json::from_value(json!({"model":"gemini","stream":streaming,"messages":[{"role":"user","content":"test"}]})).unwrap())
+                    };
+                    let response = super::super::dispatch(
+                        Arc::new(BalanceProbe(calls.clone(), status)),
+                        vec![],
+                        "gemini".into(),
+                        ctx,
+                        request,
+                    )
+                    .await;
+                    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let calls = calls.lock().unwrap();
+                    assert_eq!(
+                        calls.iter().filter(|(_, model)| model == "gemini").count(),
+                        if status == 400 { 1 } else { 2 }
+                    );
+                    let claude_attempts =
+                        calls.iter().filter(|(_, model)| model == "claude").count();
+                    if status == 400 {
+                        assert_eq!(claude_attempts, 1);
+                    } else {
+                        assert!((1..=2).contains(&claude_attempts));
+                    }
+                    assert!(String::from_utf8_lossy(&body).contains("BALANCE_OK"));
+                    assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
+                }
             }
         }
     }

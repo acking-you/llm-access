@@ -87,7 +87,7 @@ impl ResponseFeedback {
         p.slots.maintain(blocks, &config, now);
         p.shape_rejections += 1;
         p.business_responses += 1;
-        p.request_refill(now);
+        let refill_enqueued = p.request_refill(now);
         p.last_result = "suspected_invalid";
         let pool_size = p.slots.len();
         drop(p);
@@ -134,13 +134,16 @@ impl ResponseFeedback {
         state.events.push_front(event);
         state.events.truncate(200);
         drop(state);
-        self.runtime.wake_collector();
+        if refill_enqueued {
+            self.runtime.wake_collector();
+        }
         tracing::info!(account = %self.injection.diagnostic["account_name"],
             fingerprint = %used.ticket.fingerprint, pool_size,
             "codex turn-state retained after 312 response; requested scheduled renewal");
         Some(
             json!({"outcome": "suspected_invalid", "response_state_rejected": true, "used_ticket_retained": true, "suspected_invalid_at_ms": now,
             "refresh_trigger_fingerprint": used.ticket.fingerprint, "refill_requested": true,
+            "refill_enqueued": refill_enqueued, "refill_coalesced": !refill_enqueued,
             "collection_enabled": config.collection_enabled,
             "fingerprint": ticket.fingerprint, "blocks": ticket.blocks, "pool_size": pool_size}),
         )
@@ -254,9 +257,11 @@ impl ResponseFeedback {
         };
         let unhealthy =
             matches!(outcome, "shape_mismatch" | "state_time_rejected" | "invalid_state_envelope");
+        let refill_enqueued = unhealthy && p.request_refill(now);
         if unhealthy {
-            p.request_refill(now);
             result["refill_requested"] = json!(true);
+            result["refill_enqueued"] = json!(refill_enqueued);
+            result["refill_coalesced"] = json!(!refill_enqueued);
         }
         p.business_accepted += u64::from(accepted);
         let pool_size = p.slots.len();
@@ -314,7 +319,7 @@ impl ResponseFeedback {
         });
         state.events.truncate(200);
         drop(state);
-        if unhealthy {
+        if refill_enqueued {
             self.runtime.wake_collector();
         }
         tracing::info!(account = %self.injection.diagnostic["account_name"], source = "business", result = outcome, pool_size, "codex turn-state replenishment");

@@ -525,7 +525,7 @@ impl Partition {
             id: uuid::Uuid::new_v4().to_string(),
             trigger: if self.refill_requested { "unhealthy_ticket" } else { "periodic" }.into(),
             attempt: 0,
-            limit: config.max_probes_per_round,
+            limit: if self.refill_requested { 1 } else { config.max_probes_per_round },
             started_at_ms: now,
         });
         round.attempt += 1;
@@ -541,13 +541,15 @@ impl Partition {
         round.clone()
     }
 
-    pub(super) fn request_refill(&mut self, now: i64) {
-        // Concurrent business failures coalesce into the current finite round.
-        // They never reset its budget or bypass this account's sample spacing.
-        if self.round.is_none() {
-            self.refill_requested = true;
-            self.next_probe_ms = now.max(self.next_sample_not_before_ms);
+    pub(super) fn request_refill(&mut self, now: i64) -> bool {
+        // Pending and active work owns its deadline and budget. Business
+        // feedback must not postpone it, extend it, or stack another round.
+        if self.refill_requested || self.probing || self.round.is_some() {
+            return false;
         }
+        self.refill_requested = true;
+        self.next_probe_ms = now.max(self.next_sample_not_before_ms);
+        true
     }
 }
 
@@ -1040,9 +1042,8 @@ mod tests {
         let (target, first) = {
             let mut state = runtime.inner.lock();
             let mut a = state.partitions.get_mut(&ids[0]).expect("a");
-            a.request_refill(now);
             let first = a.begin_sample(&config.codex_turn_state, now);
-            assert_eq!(first.trigger, "unhealthy_ticket");
+            assert_eq!(first.trigger, "periodic");
             a.request_refill(now);
             assert!(!a.refill_requested, "coalesce without stacking another round");
             assert!(!a.sample_due(&config.codex_turn_state, now));
@@ -1078,6 +1079,62 @@ mod tests {
         assert_eq!(second.id, first.id);
         assert_eq!(second.attempt, 2);
         assert_eq!(second.limit, 5);
+    }
+
+    #[tokio::test]
+    async fn business_refill_is_one_sample_and_pending_or_active_work_is_unchanged() {
+        use super::super::tests::{auth, key, request};
+        let runtime = Arc::new(TurnStateRuntime::default());
+        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let route = crate::provider::tests::codex_route_for_account("a", "token");
+        let id = runtime
+            .select(
+                &key("k"),
+                &route,
+                &auth("token"),
+                &request("gpt-6-astra"),
+                &HeaderMap::new(),
+                &config,
+            )
+            .expect("select")
+            .partition
+            .expect("partition");
+        let now = chrono::Utc::now().timestamp_millis();
+        let target = {
+            let mut state = runtime.inner.lock();
+            let mut p = state.partitions.get_mut(&id).expect("partition");
+            p.next_sample_not_before_ms = now + 120_000;
+            assert!(p.request_refill(now));
+            let due = p.next_probe_ms;
+            assert!(!p.request_refill(due + 10));
+            assert_eq!(p.next_probe_ms, due, "pending work must not be postponed");
+            let round = p.begin_sample(&config.codex_turn_state, due);
+            assert_eq!(round.trigger, "unhealthy_ticket");
+            assert_eq!(round.attempt, 1);
+            assert_eq!(round.limit, 1, "business feedback ignores the periodic budget");
+            let in_flight_deadline = p.next_probe_ms;
+            assert!(!p.request_refill(due + 20));
+            assert_eq!(p.next_probe_ms, in_flight_deadline);
+            assert!(!p.refill_requested);
+            p.target.clone()
+        };
+        drop(RoundGuard {
+            runtime: runtime.clone(),
+            id: id.clone(),
+            credential: target.credential,
+            generation: target.generation,
+            cooldown: 180,
+            interval: 120,
+            jitter: 30,
+            continue_round: true,
+        });
+        let mut state = runtime.inner.lock();
+        let mut p = state.partitions.get_mut(&id).expect("partition");
+        assert!(p.round.is_none());
+        assert!(!p.probing);
+        assert!(!p.refill_requested);
+        assert!(p.request_refill(now + 10), "a later business failure can schedule one new sample");
+        assert!(p.next_probe_ms >= p.next_sample_not_before_ms);
     }
 
     #[tokio::test]

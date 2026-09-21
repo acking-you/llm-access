@@ -188,12 +188,16 @@ impl Dispatch {
         if status == 499 || client_disconnect(message) {
             return None;
         }
+        let classified_status = self.error_policy.classify(status, message);
+        let retry_account = crate::error_policy::account_retryable_status(classified_status)
+            && (self.exhaust_account_errors() || replay_safe(message));
         if let Some(plan) = &mut self.account_models {
             if !(400..600).contains(&status) {
                 return None;
             }
-            // Exhaust the finite Antigravity account/model plan on every
-            // upstream failure, including interrupted or partially emitted SSE.
+            if !retry_account {
+                plan.skip_model(&self.model, classified_status, &self.context);
+            }
             let next = plan.select_next(&self.context)?;
             if let Some(monitor) = &self.context.monitor {
                 monitor.transport_failover(
@@ -206,7 +210,7 @@ impl Dispatch {
                     &self.context.req_id,
                     &next.0.current_selection()?.credential.account_name,
                 );
-                monitor.model_resolved(&self.context.req_id, &next.1);
+                monitor.fallback_model_selected(&self.context.req_id, &next.1);
             }
             self.context.managed_context = Some(next.0);
             self.model = next.1;
@@ -218,7 +222,7 @@ impl Dispatch {
             return None;
         }
         let managed = self.context.managed_context.as_ref()?;
-        if let Some(next) = managed.next_account() {
+        if retry_account && let Some(next) = managed.next_account() {
             self.context.managed_context = Some(next);
             if let Some(monitor) = &self.context.monitor {
                 monitor.transport_failover(
@@ -229,6 +233,15 @@ impl Dispatch {
                 );
             }
             return Some(Arc::clone(&self.active));
+        }
+        if !retry_account && let Some(monitor) = &self.context.monitor {
+            monitor.account_route_decision(
+                &self.context.req_id,
+                json!({
+                    "reason":"non_retryable_account_error", "retry_scope":"next_layer",
+                    "model":self.model, "status_code":status, "classified_status":classified_status,
+                }),
+            );
         }
         let fallback = self.fallback.pop_front()?;
         let next_model = fallback.model;
@@ -264,7 +277,7 @@ impl Dispatch {
 /// Only explicit pre-output rejections are replayed. Neither a disconnected
 /// stream nor an ambiguous/active operation is proof that execution stopped.
 fn retryable(status: u16, message: &str) -> bool {
-    matches!(status, 401 | 402 | 429 | 500 | 502 | 503 | 504) && replay_safe(message)
+    crate::error_policy::account_retryable_status(status) && replay_safe(message)
 }
 
 fn client_disconnect(message: &str) -> bool {

@@ -513,7 +513,6 @@ async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
     }
 }
 
-
 #[test]
 fn empty_text_and_usage_are_not_visible_output() {
     for data in [
@@ -720,7 +719,8 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
             let body = if responses {
                 json!({"model":"grok-4.6","stream":false,"input":[
                     {"role":"user","content":"run this tool"},
-                    {"type":"reasoning","summary":[],"encrypted_content":"opaque-moderation-history"}
+                    {"type":"reasoning","summary":[],"encrypted_content":"opaque-moderation-history"},
+                    {"type":"function_call_output","name":"automation_update","namespace":"codex_app","output":"Schedule changed."}
                 ],"tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]})
             } else {
                 json!({"model":"grok-4.6","stream":false,"max_tokens":128,"messages":[{"role":"user","content":"run this tool"}],
@@ -805,6 +805,10 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 "review-id"
             );
             if responses {
+                assert_eq!(
+                    completed.responses_adaptation.as_ref().unwrap()["named_unpaired_tool_outputs"],
+                    1
+                );
                 assert_eq!(output["output"][0]["type"], "custom_tool_call");
                 assert_eq!(output["output"][0]["namespace"], "functions");
                 assert_eq!(output["output"][0]["name"], "exec");
@@ -819,6 +823,14 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 assert_eq!(records.len(), 2);
                 assert_eq!(records[0].body, records[1].body);
                 assert_eq!(records[0].session, records[1].session);
+                if responses {
+                    let request = crate::openai::responses_to_messages(&records[1].body).unwrap();
+                    assert_eq!(request.messages.last().unwrap().role, "user");
+                    assert_eq!(
+                        request.messages.last().unwrap().content[1]["text"],
+                        "Schedule changed."
+                    );
+                }
                 assert!(
                     !records[1]
                         .body
@@ -1167,6 +1179,65 @@ async fn trusted_fallback_exhausts_every_account_before_switching_transport() {
 }
 
 #[tokio::test]
+async fn trusted_request_errors_skip_accounts_and_advance_transport_for_http_and_sse() {
+    for responses in [false, true] {
+        for streaming in [false, true] {
+            let (managed, leases) = exhaustion_context();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let rejection = if streaming {
+                Response::builder().header("content-type", "text/event-stream")
+                    .body(Body::from(event(json!({"type":"error","error":{"type":"invalid_request_error","message":"unsupported parameter"}})))).unwrap()
+            } else {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "unsupported parameter",
+                )
+            };
+            let first = Arc::new(ExhaustionProvider {
+                name: "cursor",
+                upstream: ManagedAccountProvider::Cursor,
+                calls: calls.clone(),
+                replies: Mutex::new([rejection].into()),
+            });
+            let success = if streaming {
+                let mut frames = event(if responses {
+                    json!({"type":"response.output_text.delta","delta":"NEXT_LAYER_OK"})
+                } else { json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"NEXT_LAYER_OK"}}) }).to_vec();
+                frames.extend(event(if responses { json!({"type":"response.completed","response":{"status":"completed","output":[]}}) } else { json!({"type":"message_stop"}) }));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from(frames))
+                    .unwrap()
+            } else {
+                Response::new(Body::from("NEXT_LAYER_OK"))
+            };
+            let second = Arc::new(ExhaustionProvider {
+                name: "grok",
+                upstream: ManagedAccountProvider::Grok,
+                calls: calls.clone(),
+                replies: Mutex::new([success].into()),
+            });
+            let (monitor, _) = MonitorHandle::with_completion_channel();
+            let reply = dispatch(
+                first,
+                same_model(second),
+                "grok-4.6".into(),
+                context(managed, "cursor", monitor),
+                request(responses),
+            )
+            .await;
+            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("NEXT_LAYER_OK"));
+            assert_eq!(*calls.lock().unwrap(), ["cursor-a-0", "grok-a-0"]);
+            assert_eq!(leases.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
     for responses in [false, true] {
         for late in [false, true] {
@@ -1264,7 +1335,6 @@ async fn independent_chain_exhausts_accounts_after_visible_text() {
     }
 }
 
-
 // Exercise the dispatcher and downstream monitor together, including body
 // failures that used to bypass the finite account plan after visible text.
 #[tokio::test]
@@ -1323,9 +1393,9 @@ async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() 
                         stream_error,
                         early_eof,
                         json_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            "account request failed",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "overloaded_error",
+                            "account unavailable",
                         ),
                         last,
                     ]
@@ -1396,9 +1466,23 @@ async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() 
 }
 
 #[tokio::test]
-async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops() {
+async fn antigravity_only_retries_recoverable_http_errors_in_the_account_pool() {
     for responses in [false, true] {
-        for status in [400, 401, 403, 409, 429, 500, 502, 503, 504, 499] {
+        for (status, attempts) in [
+            (400, 1),
+            (401, 4),
+            (403, 1),
+            (404, 1),
+            (409, 1),
+            (413, 1),
+            (422, 1),
+            (429, 4),
+            (500, 4),
+            (502, 4),
+            (503, 4),
+            (504, 4),
+            (499, 1),
+        ] {
             let (managed, leases) = exhaustion_context();
             let calls = Arc::new(Mutex::new(Vec::new()));
             let provider = Arc::new(ExhaustionProvider {
@@ -1427,7 +1511,7 @@ async fn antigravity_http_errors_exhaust_pool_but_downstream_cancellation_stops(
             )
             .await;
             assert_eq!(reply.status().as_u16(), status);
-            assert_eq!(calls.lock().unwrap().len(), if status == 499 { 1 } else { 4 });
+            assert_eq!(calls.lock().unwrap().len(), attempts, "status {status}");
             assert_eq!(leases.load(Ordering::SeqCst), 0);
         }
     }

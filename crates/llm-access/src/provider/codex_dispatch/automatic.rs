@@ -318,6 +318,19 @@ impl PendingFallback {
     }
 }
 
+fn stream_account_retryable(status: u16, message: &str) -> bool {
+    use super::super::{
+        codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
+        codex_upstream_error::classify_codex_upstream_failure,
+    };
+    let error = classify_codex_upstream_failure(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+        &Default::default(),
+        Bytes::from(json!({"error":{"message":message}}).to_string()),
+    );
+    !matches!(codex_error_disposition(&error), CodexErrorDisposition::ReturnToClient { .. })
+}
+
 fn streaming_primary(response: Response, mut pending: PendingFallback) -> Response {
     let (parts, body) = response.into_parts();
     let body = async_stream::stream! {
@@ -345,7 +358,8 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             if failure.0 == 499 { return; }
             let current_id = pending.current_id().to_owned();
             pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
-            let retry_primary = pending.automatic.pool.has_remaining();
+            let retry_primary = stream_account_retryable(failure.0, &failure.1)
+                && pending.automatic.pool.has_remaining();
             if retry_primary {
                 // The successor was reserved before upstream dispatch, so an
                 // asynchronously finalized source already links to this Usage.
@@ -469,6 +483,11 @@ impl ControlStore for ChainStore {
         event.event_id = chain.attempt_usage_event_ids[chain.attempt].clone();
         if diagnostics["codex_key_route"]["mode"] != "model_chain" {
             if let Some((status, message)) = self.relay_failure.lock().get(&event.event_id) {
+                diagnostics["codex_stream_retry"] = json!({
+                    "status_code":status,
+                    "account_retryable":stream_account_retryable(*status, message),
+                    "scope":if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
+                });
                 if event.status_code < 400 || event.status_code == 499 {
                     event.status_code = i64::from(*status);
                     event.error_message = Some(message.clone());

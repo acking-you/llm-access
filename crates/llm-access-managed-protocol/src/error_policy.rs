@@ -37,3 +37,9 @@ pub fn anthropic_error_kind(status: u16) -> &'static str {
         _ => "api_error",
     }
 }
+
+/// Credentials, balance and transient capacity can recover on another account.
+/// Request/permission/conflict errors require another provider or model layer.
+pub fn account_retryable_status(status: u16) -> bool {
+    matches!(status, 401 | 402 | 408 | 429 | 500 | 502 | 503 | 504)
+}

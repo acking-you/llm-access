@@ -225,6 +225,21 @@ impl AntigravityProvider {
                             {
                                 continue;
                             }
+                            if !llm_access_managed_protocol::error_policy::account_retryable_status(
+                                status.as_u16(),
+                            ) {
+                                // Another endpoint/account cannot fix a request
+                                // rejection. Let the dispatcher advance its model
+                                // or provider layer using this original error.
+                                return Err((
+                                    status,
+                                    if text.is_empty() {
+                                        "Antigravity upstream rejected request".into()
+                                    } else {
+                                        text
+                                    },
+                                ));
+                            }
                             last = Some((
                                 status,
                                 if text.is_empty() {
