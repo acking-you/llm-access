@@ -12,6 +12,7 @@ mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
 mod email;
+mod fallback_service;
 mod geoip;
 /// Shared early inference admission across API and Cursor/Grok.
 pub mod global_request_limiter;

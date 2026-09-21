@@ -10,7 +10,15 @@ use parking_lot::Mutex;
 
 use super::*;
 
-static ROUND_ROBIN: LazyLock<Mutex<LruCache<String, u64>>> = LazyLock::new(|| {
+#[derive(Hash, PartialEq, Eq)]
+struct RoundRobinKey {
+    key_id: String,
+    stage_id: String,
+    priority: u16,
+    model: String,
+}
+
+static ROUND_ROBIN: LazyLock<Mutex<LruCache<RoundRobinKey, u64>>> = LazyLock::new(|| {
     Mutex::new(LruCache::new(NonZeroUsize::new(4096).expect("positive capacity")))
 });
 
@@ -22,6 +30,7 @@ pub(super) struct NodeContext {
     pub service_id: Option<String>,
     pub requested_model: String,
     pub priority: u16,
+    pub strategy: FallbackRoutingStrategy,
     pub weight: u32,
     pub policy: FallbackNodePolicy,
     pub protocol: Option<FallbackServiceProtocol>,
@@ -29,16 +38,16 @@ pub(super) struct NodeContext {
 }
 
 #[derive(Clone)]
-pub(super) struct GraphTarget {
+pub(super) struct ResolvedTarget {
     pub target: ModerationFallbackTarget,
-    pub node: NodeContext,
+    pub node: Option<NodeContext>,
 }
 
 pub(super) fn resolve(
     config: &AdminRuntimeConfig,
     key: &AuthenticatedKey,
     model: &str,
-) -> Vec<GraphTarget> {
+) -> Vec<ResolvedTarget> {
     let Some(graph) = &key.codex_fallback.graph else {
         return Vec::new();
     };
@@ -96,69 +105,83 @@ pub(super) fn resolve(
                     )
                 }
             };
-            candidates.push(GraphTarget {
+            candidates.push(ResolvedTarget {
                 target: ModerationFallbackTarget {
                     provider_type: node.provider_type.clone(),
                     base_url,
                     api_key,
                     model: target_model.to_string(),
                 },
-                node: NodeContext {
+                node: Some(NodeContext {
                     stage_id: stage.id.clone(),
                     node_id: node.id.clone(),
                     name: node.name.clone(),
                     service_id: node.service_id.clone(),
                     requested_model: model.to_string(),
                     priority: node.priority,
+                    strategy: stage.strategy,
                     weight: rule.weight.unwrap_or(node.weight),
                     policy: node.policy.clone(),
                     protocol,
                     deadline: None,
-                },
+                }),
             });
         }
-        candidates.sort_by_key(|target| target.node.priority);
-        while !candidates.is_empty() {
-            let count = candidates
-                .iter()
-                .take_while(|target| target.node.priority == candidates[0].node.priority)
-                .count();
-            let mut peers: Vec<_> = candidates.drain(..count).collect();
-            match stage.strategy {
-                FallbackRoutingStrategy::Ordered => result.extend(peers),
-                FallbackRoutingStrategy::RoundRobin => {
-                    let identity =
-                        format!("{}:{}:{}:{}", key.key_id, stage.id, peers[0].node.priority, model);
-                    let mut scheduler = ROUND_ROBIN.lock();
-                    let cursor = scheduler.get(&identity).copied().unwrap_or_default();
-                    scheduler.put(identity, cursor.wrapping_add(1));
-                    let offset = (cursor % peers.len() as u64) as usize;
-                    peers.rotate_left(offset);
-                    result.extend(peers);
-                },
-                FallbackRoutingStrategy::Weighted => {
-                    while !peers.is_empty() {
-                        let total: u64 = peers.iter().map(|p| u64::from(p.node.weight)).sum();
-                        let mut ticket = rand::random_range(0..total);
-                        let index = peers
-                            .iter()
-                            .position(|p| {
-                                let weight = u64::from(p.node.weight);
-                                if ticket < weight {
-                                    true
-                                } else {
-                                    ticket -= weight;
-                                    false
-                                }
-                            })
-                            .expect("positive eligible weights");
-                        result.push(peers.remove(index));
-                    }
-                },
-            }
-        }
+        candidates.sort_by_key(|target| target.node.as_ref().expect("graph node").priority);
+        result.extend(candidates);
     }
     result
+}
+
+/// Choose peers only when the chain reaches this priority group. Resolving an
+/// unused fallback stage must not consume its round-robin turn.
+pub(super) fn order_group(key_id: &str, targets: &mut [ResolvedTarget]) {
+    let Some(first) = targets.first().and_then(|target| target.node.as_ref()) else {
+        return;
+    };
+    match first.strategy {
+        FallbackRoutingStrategy::Ordered => {},
+        FallbackRoutingStrategy::RoundRobin => {
+            let identity = RoundRobinKey {
+                key_id: key_id.to_owned(),
+                stage_id: first.stage_id.clone(),
+                priority: first.priority,
+                model: first.requested_model.clone(),
+            };
+            let offset = {
+                let mut scheduler = ROUND_ROBIN.lock();
+                let cursor = scheduler.get(&identity).copied().unwrap_or_default();
+                scheduler.put(identity, cursor.wrapping_add(1));
+                (cursor % targets.len() as u64) as usize
+            };
+            targets.rotate_left(offset);
+        },
+        FallbackRoutingStrategy::Weighted => {
+            // Weighted sampling without replacement: failures visit each remaining
+            // peer once, with no temporary vectors or shifts of selected entries.
+            for start in 0..targets.len().saturating_sub(1) {
+                let peers = &mut targets[start..];
+                let total: u64 = peers
+                    .iter()
+                    .map(|p| u64::from(p.node.as_ref().expect("graph node").weight))
+                    .sum();
+                let mut ticket = rand::random_range(0..total);
+                let index = peers
+                    .iter()
+                    .position(|p| {
+                        let weight = u64::from(p.node.as_ref().expect("graph node").weight);
+                        if ticket < weight {
+                            true
+                        } else {
+                            ticket -= weight;
+                            false
+                        }
+                    })
+                    .expect("positive eligible weights");
+                peers.swap(0, index);
+            }
+        },
+    }
 }
 
 #[cfg(test)]
@@ -183,12 +206,12 @@ mod tests {
         let plan = resolve(&AdminRuntimeConfig::default(), &key, "M");
         assert_eq!(
             plan.iter()
-                .map(|p| p.node.node_id.as_str())
+                .map(|p| p.node.as_ref().expect("graph node").node_id.as_str())
                 .collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
         assert_eq!(plan[0].target.model, "alias");
-        assert_eq!(plan[0].node.weight, 20);
+        assert_eq!(plan[0].node.as_ref().expect("graph node").weight, 20);
         assert_eq!(plan[1].target.model, "M");
         assert_eq!(plan[2].target.model, "M");
     }

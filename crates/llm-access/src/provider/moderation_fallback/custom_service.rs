@@ -4,6 +4,7 @@ mod chat;
 use llm_access_core::store::FallbackServiceProtocol;
 
 use super::*;
+use crate::fallback_service::endpoint_url;
 
 pub(super) struct Prepared {
     pub body: Bytes,
@@ -95,13 +96,6 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
     })
 }
 
-pub(super) fn endpoint_url(base: &str, endpoint: &str) -> Result<String, String> {
-    let mut url = url::Url::parse(base).map_err(|_| "Invalid custom service base URL")?;
-    let path = url.path().trim_end_matches('/');
-    let path = if path.is_empty() { "/v1" } else { path };
-    url.set_path(&format!("{path}/{endpoint}"));
-    Ok(url.to_string())
-}
 
 /// Apply both idle and total deadlines to the raw upstream before translating
 /// it.
@@ -187,21 +181,4 @@ pub(super) async fn adapt(response: Response, prepared: Prepared, model: &str) -
         }
     };
     ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(stream)).into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn api_base_path_is_preserved_without_duplicate_version() {
-        assert_eq!(
-            endpoint_url("https://example.test", "responses").expect("valid test fixture"),
-            "https://example.test/v1/responses"
-        );
-        assert_eq!(
-            endpoint_url("https://example.test/proxy/v1/", "chat/completions")
-                .expect("valid test fixture"),
-            "https://example.test/proxy/v1/chat/completions"
-        );
-    }
 }

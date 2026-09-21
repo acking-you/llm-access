@@ -21,7 +21,8 @@ determine execution order: the entry stage and explicit next-stage links do.
   weights 30 and 70 receive initial shares of 30% and 70%, regardless of other
   models configured in those nodes. Zero effective weight excludes a node.
   Round-robin counters are local to one API process and reset on restart or
-  eviction; they are not a distributed scheduling guarantee.
+  eviction; they are not a distributed scheduling guarantee. A counter advances
+  only when execution reaches its stage and priority group, not during resolution.
 - A node owns bounded retry, delay/backoff, headers/body-idle deadlines and an
   optional total node budget. Failure exhausts that node before selecting another
   node. Client cancellation ends the request. Retries respect Retry-After.
@@ -104,3 +105,57 @@ which was deleted after testing. Frontend typecheck/build and all 16 routing/Usa
 tests passed. The broader frontend suite has an unchanged Grok refresh-feedback
 test whose fixed 2026-09-20 expiry is now in the past.
 Workspace Clippy passed with `--all-targets -- -D warnings`.
+
+## Review and resource checks (2026-09-21)
+
+The attempt template now drops the full model-rule catalog after resolution and
+moves the resolved targets into the chain. Each target carries its own optional
+node context, so reordering cannot separate an endpoint from its policy. Priority
+selection runs when a group receives traffic; skipped stages consume no round-robin
+turns. Weighted ordering swaps in place without temporary peer vectors.
+
+Service discovery and inference share the HTTP connection pool, URL joining and
+protocol authentication. Chat tool arguments append to typed string buffers rather
+than copying the entire prefix for every delta. The adapter enforces its 32 MiB
+aggregate limit on raw bytes before SSE parsing, including incomplete frames and
+comments, so an unterminated event cannot bypass the bound.
+
+The Key form loads the canvas editor on demand. Canvas rendering, connection
+measurement and policy fields are separate modules. Node moves reuse immutable
+model catalogs; connection observers respond to topology or actual size changes,
+coalesce measurements into animation frames and avoid unchanged state updates.
+Service lookup/discovery requests abort on unmount or service change. Catalog
+revisions and draft identity checks prevent delayed responses from replacing a
+newer saved service or discarding edits made during a save. Invalid
+status-code drafts remain visible and block application across tab/node switches.
+
+Local microbenchmarks on 64 nodes with 256 model rules each:
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| 100 frontend node moves, median of 7 runs | 445 ms | 0.052 ms |
+| 250 backend attempt-input clones, debug build | 193 ms | 0.143 ms |
+
+These measure isolated data operations, not production request latency or RSS.
+Reproduce the current frontend benchmark with
+`node --expose-gc tests/benchmark-fallback-graph.mjs` from the frontend directory;
+its optional module URL can point to a saved pre-change `fallback-graph.ts`.
+The Rust comparison is
+`cargo test -p llm-access --lib benchmark_attempt_input_clone -- --ignored --nocapture`,
+with the repository target and runtime library environment configured.
+
+The main JS bundle fell from 758.15 kB to 736.51 kB; the editor is a separate
+25.22 kB on-demand chunk. Browser instrumentation recorded zero connection-port
+measurements while editing an ordinary retry interval. Desktop and 390px browser
+checks passed, including invalid status draft preservation, model discovery,
+weight/alias edits, node moves, cycle rejection, draft reopening and Key submission.
+Frontend typecheck/build and 42 routing/Usage tests passed. The 95 affected backend
+tests passed serially, as did the manual benchmark and all-targets Clippy for
+`llm-access` with `-D warnings`. An existing turn-state persistence test failed in
+parallel but passed serially; its fixture reads a process-wide upstream URL that
+other tests modify. That unrelated implementation is unchanged.
+
+The storage/cache/restart/redaction roundtrip also passed against a fresh isolated
+schema-only Neon branch (123 seconds). The temporary branch was deleted after use.
+Browser checks with delayed responses verified that stale catalog/discovery results
+are ignored and newer service drafts survive an in-flight save.

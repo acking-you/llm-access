@@ -80,29 +80,17 @@ pub(crate) async fn probe_fallback_models(
     else {
         return not_found("Fallback service not found").into_response();
     };
-    let mut url = match url::Url::parse(&service.base_url) {
+    let url = match crate::fallback_service::endpoint_url(&service.base_url, "models") {
         Ok(url) => url,
-        Err(_) => return bad_request("Invalid service URL").into_response(),
+        Err(message) => return bad_request(&message).into_response(),
     };
-    let path = url.path().trim_end_matches('/');
-    let path = if path.is_empty() { "/v1" } else { path };
-    url.set_path(&format!("{path}/models"));
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return internal_error("Failed to create probe client").into_response(),
-    };
-    let request = client.get(url);
-    let request = if service.protocol == core_store::FallbackServiceProtocol::AnthropicMessages {
-        request
-            .header("x-api-key", &service.api_key)
-            .header("anthropic-version", "2023-06-01")
-    } else {
-        request.bearer_auth(&service.api_key)
-    };
+    let request = crate::fallback_service::authenticate(
+        crate::fallback_service::CLIENT
+            .get(url)
+            .timeout(Duration::from_secs(15)),
+        service.protocol,
+        &service.api_key,
+    );
     let mut response = match request.send().await {
         Ok(response) if response.status().is_success() => response,
         Ok(response) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":format!("Model discovery returned HTTP {}. Models can also be entered manually.",response.status().as_u16())}))).into_response(),

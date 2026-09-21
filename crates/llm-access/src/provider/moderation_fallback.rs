@@ -52,16 +52,7 @@ const MAX_FALLBACK_RESPONSE_BYTES: usize = super::MAX_PROVIDER_PROXY_BODY_BYTES;
 const MAX_FALLBACK_USAGE_DETAIL_BYTES: usize = 8 * 1024 * 1024;
 const FALLBACK_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
-static FALLBACK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_idle_timeout(std::time::Duration::from_secs(600))
-        .pool_max_idle_per_host(4)
-        .tcp_keepalive(std::time::Duration::from_secs(30))
-        .build()
-        .expect("moderation fallback client should build")
-});
+use crate::fallback_service::CLIENT as FALLBACK_CLIENT;
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackInput {
@@ -86,7 +77,7 @@ pub(super) struct ModerationFallbackInput {
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackConfig {
-    graph: Option<Vec<graph::GraphTarget>>,
+    graph: Option<Vec<graph::ResolvedTarget>>,
     node: Option<graph::NodeContext>,
     base_url: String,
     api_key: String,
@@ -395,15 +386,11 @@ async fn dispatch_fallback_attempt(
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
     if let Some(prepared) = &custom {
+        request = crate::fallback_service::authenticate(request, prepared.protocol, api_key);
         if prepared.protocol == llm_access_core::store::FallbackServiceProtocol::AnthropicMessages {
-            request = request
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01");
             if let Some(beta) = input.request_headers.get("anthropic-beta") {
                 request = request.header("anthropic-beta", beta);
             }
-        } else {
-            request = request.bearer_auth(api_key);
         }
     } else {
         request = request

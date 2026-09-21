@@ -155,6 +155,49 @@ fn completed(
     Ok(response)
 }
 
+#[derive(Default, serde::Serialize)]
+struct ToolCall {
+    id: String,
+    function: ToolFunction,
+}
+
+#[derive(Default, serde::Serialize)]
+struct ToolFunction {
+    name: String,
+    arguments: String,
+}
+
+impl ToolCall {
+    fn append(&mut self, delta: &Value) {
+        if let Some(id) = delta["id"].as_str() {
+            self.id.clear();
+            self.id.push_str(id);
+        }
+        if let Some(name) = delta["function"]["name"].as_str() {
+            self.function.name.push_str(name);
+        }
+        if let Some(arguments) = delta["function"]["arguments"].as_str() {
+            // Keep capacity across deltas; copying the accumulated JSON string on
+            // each token makes long tool arguments quadratic in time and allocation.
+            self.function.arguments.push_str(arguments);
+        }
+    }
+}
+
+fn bounded_chunks(body: Body) -> impl futures_util::Stream<Item = Result<Bytes, io::Error>> {
+    stream! {
+        let mut chunks = body.into_data_stream();
+        let mut remaining = MAX_FALLBACK_RESPONSE_BYTES;
+        while let Some(chunk) = chunks.next().await {
+            match chunk {
+                Ok(chunk) if chunk.len() <= remaining => { remaining -= chunk.len(); yield Ok(chunk); },
+                Ok(_) => { yield Err(io::Error::other("Custom service stream exceeds size limit")); return; },
+                Err(_) => { yield Err(io::Error::other("Custom Chat Completions stream failed")); return; },
+            }
+        }
+    }
+}
+
 pub(super) async fn response(response: Response, model: &str) -> Response {
     if !response.status().is_success() {
         return response;
@@ -190,19 +233,18 @@ pub(super) async fn response(response: Response, model: &str) -> Response {
     let model = model.to_string();
     let body = stream! {
         let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
-        let mut events = response.into_body().into_data_stream().eventsource();
+        // Bound raw bytes before SSE parsing, including unterminated frames.
+        let events = bounded_chunks(response.into_body()).eventsource();
+        futures_util::pin_mut!(events);
         let mut text = String::new();
         let mut reasoning = String::new();
-        let mut calls = BTreeMap::<usize, Value>::new();
+        let mut calls = BTreeMap::<usize, ToolCall>::new();
         let mut usage = Value::Null;
         let mut finished = None;
         let mut started_text = false;
-        let mut total = 0usize;
         yield Ok::<Bytes, io::Error>(encode_json_sse_chunk(&json!({"type":"response.created","response":{"id":id,"object":"response","status":"in_progress","model":model,"output":[]}})));
         while let Some(event) = events.next().await {
             let event = match event { Ok(event) => event, Err(_) => { yield Err(io::Error::other("Custom Chat Completions stream failed")); return; } };
-            total = total.saturating_add(event.data.len());
-            if total > MAX_FALLBACK_RESPONSE_BYTES { yield Err(io::Error::other("Custom service stream exceeds size limit")); return; }
             if event.data.trim() == "[DONE]" { break; }
             let value: Value = match serde_json::from_str(&event.data) { Ok(value) => value, Err(_) => { yield Err(io::Error::other("Invalid custom service stream JSON")); return; } };
             if !value["error"].is_null() { yield Err(io::Error::other("Custom service reported a stream error")); return; }
@@ -222,13 +264,7 @@ pub(super) async fn response(response: Response, model: &str) -> Response {
             if let Some(parts) = delta["tool_calls"].as_array() {
                 for part in parts {
                     let Some(index) = part["index"].as_u64().filter(|index| *index < 1024) else { yield Err(io::Error::other("Invalid tool-call index")); return; };
-                    let call = calls.entry(index as usize).or_insert_with(|| json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
-                    if let Some(id) = part["id"].as_str() { call["id"] = json!(id); }
-                    for field in ["name", "arguments"] {
-                        if let Some(part) = part["function"][field].as_str() {
-                            let mut value = call["function"][field].as_str().unwrap_or_default().to_string(); value.push_str(part); call["function"][field] = json!(value);
-                        }
-                    }
+                    calls.entry(index as usize).or_default().append(part);
                 }
             }
             if let Some(reason) = choice["finish_reason"].as_str() { finished = Some(reason.to_string()); }
@@ -253,6 +289,34 @@ pub(super) async fn response(response: Response, model: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn unterminated_sse_frame_is_bounded_before_parsing() {
+        let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);
+        let chunks =
+            futures_util::stream::iter((0..33).map(move |_| Ok::<_, io::Error>(chunk.clone())))
+                .chain(futures_util::stream::pending());
+        let response = ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(chunks))
+            .into_response();
+        let response = super::response(response, "model").await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(5), read_limited_body(response)).await;
+        assert!(result
+            .expect("must fail before awaiting more bytes")
+            .is_err());
+    }
+
+    #[test]
+    fn tool_fragments_append_without_copying_the_existing_prefix() {
+        let mut call = ToolCall::default();
+        call.function.arguments.reserve(8192);
+        let allocation = call.function.arguments.as_ptr();
+        for _ in 0..1000 {
+            call.append(&json!({"function":{"arguments":"abcd"}}));
+        }
+        assert_eq!(call.function.arguments, "abcd".repeat(1000));
+        assert_eq!(call.function.arguments.as_ptr(), allocation);
+    }
+
     #[test]
     fn request_preserves_model_function_schema_and_tool_history() {
         let value = request(&json!({"model":"alias","input":[

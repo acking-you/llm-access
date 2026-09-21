@@ -7,13 +7,14 @@ const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 struct Chain {
-    nodes: Option<Vec<graph::NodeContext>>,
+    graph_enabled: bool,
+    continue_after_stream_failure: bool,
     node_attempt: u8,
     node_started: tokio::time::Instant,
     retry_at: Option<tokio::time::Instant>,
     terminated: bool,
     input: ModerationFallbackInput,
-    targets: Vec<ModerationFallbackTarget>,
+    targets: Vec<graph::ResolvedTarget>,
     invocation_id: String,
     next_index: usize,
     active_index: usize,
@@ -23,20 +24,33 @@ struct Chain {
 }
 
 impl Chain {
-    fn new(input: ModerationFallbackInput) -> Self {
-        let mut targets = vec![ModerationFallbackTarget {
-            provider_type: input.config.provider_type.clone(),
-            base_url: input.config.base_url.clone(),
-            api_key: input.config.api_key.clone(),
-            model: input.config.model.clone(),
-        }];
-        targets.extend(input.config.additional_targets.clone());
-        let nodes = input.config.graph.as_ref().map(|plan| {
-            targets = plan.iter().map(|entry| entry.target.clone()).collect();
-            plan.iter().map(|entry| entry.node.clone()).collect()
+    fn new(mut input: ModerationFallbackInput) -> Self {
+        let graph_enabled = input.config.graph.is_some();
+        // The resolved plan is the only routing state needed during dispatch.
+        // Drop the full model catalog before cloning the per-attempt input.
+        let continue_after_stream_failure = input
+            .key
+            .codex_fallback
+            .graph
+            .take()
+            .is_none_or(|graph| graph.continue_after_stream_failure);
+        let targets = input.config.graph.take().unwrap_or_else(|| {
+            std::iter::once(ModerationFallbackTarget {
+                provider_type: input.config.provider_type.clone(),
+                base_url: input.config.base_url.clone(),
+                api_key: input.config.api_key.clone(),
+                model: input.config.model.clone(),
+            })
+            .chain(std::mem::take(&mut input.config.additional_targets))
+            .map(|target| graph::ResolvedTarget {
+                target,
+                node: None,
+            })
+            .collect()
         });
         Self {
-            nodes,
+            graph_enabled,
+            continue_after_stream_failure,
             node_attempt: 0,
             node_started: tokio::time::Instant::now(),
             retry_at: None,
@@ -56,26 +70,50 @@ impl Chain {
         !self.terminated && (self.retry_at.is_some() || self.next_index < self.targets.len())
     }
 
+    fn prepare_group(&mut self) {
+        let Some(node) = self.targets[self.next_index].node.as_ref() else {
+            return;
+        };
+        let same_group = |other: &graph::ResolvedTarget| {
+            other.node.as_ref().is_some_and(|other| {
+                other.stage_id == node.stage_id && other.priority == node.priority
+            })
+        };
+        if self.next_index > 0 && same_group(&self.targets[self.next_index - 1]) {
+            return;
+        }
+        let count = self.targets[self.next_index..]
+            .iter()
+            .take_while(|target| same_group(target))
+            .count();
+        graph::order_group(
+            &self.input.key.key_id,
+            &mut self.targets[self.next_index..self.next_index + count],
+        );
+    }
+
     async fn next(&mut self) -> Response {
         let retry = self.retry_at.take();
         if let Some(at) = retry {
             tokio::time::sleep_until(at).await;
             self.node_attempt += 1;
         } else {
+            self.prepare_group();
             self.active_index = self.next_index;
             self.node_attempt = 0;
             self.node_started = tokio::time::Instant::now();
         }
-        let target = &self.targets[self.active_index];
+        let target = &self.targets[self.active_index].target;
         // One Antigravity account owns independent model allowances. Give its
         // data plane the contiguous, key-authorized chain so it can select the
         // funded model before dispatch and avoid retrying account/model pairs.
         let mut group_end = self.active_index + 1;
-        if self.nodes.is_none()
+        if !self.graph_enabled
             && self.input.key.codex_fallback.enabled
             && target.provider_type == "antigravity"
         {
             while let Some(next) = self.targets.get(group_end) {
+                let next = &next.target;
                 if next.provider_type != target.provider_type
                     || next.base_url != target.base_url
                     || next.api_key != target.api_key
@@ -86,10 +124,7 @@ impl Chain {
             }
         }
         let mut input = self.input.clone();
-        let mut node = self
-            .nodes
-            .as_ref()
-            .map(|nodes| nodes[self.active_index].clone());
+        let mut node = self.targets[self.active_index].node.clone();
         if let Some(node) = &mut node {
             node.deadline = node
                 .policy
@@ -115,7 +150,10 @@ impl Chain {
             api_key: target.api_key.clone(),
             model: target.model.clone(),
             provider_type: target.provider_type.clone(),
-            additional_targets: self.targets[self.active_index + 1..group_end].to_vec(),
+            additional_targets: self.targets[self.active_index + 1..group_end]
+                .iter()
+                .map(|entry| entry.target.clone())
+                .collect(),
         };
         if let Some(mut chain) = input
             .usage_meta
@@ -176,7 +214,7 @@ impl Chain {
     }
 
     fn failed(&mut self, status: u16, message: String, retry_after: Option<Duration>) {
-        let target = &self.targets[self.active_index];
+        let target = &self.targets[self.active_index].target;
         let trace = self.trace.as_ref().expect("attempt has trace");
         self.failures.push(json!({
             "attempt": self.active_index + 1,
@@ -186,11 +224,11 @@ impl Chain {
             "error": message.chars().take(2048).collect::<String>(),
             "source_usage_event_id": trace.source_usage_event_id,
             "provider_usage_event_id": trace.cursor_usage_event_id,
-            "node_id": self.nodes.as_ref().map(|nodes| &nodes[self.active_index].node_id),
+            "node_id": self.targets[self.active_index].node.as_ref().map(|node| &node.node_id),
             "node_attempt": self.node_attempt + 1,
         }));
-        if let Some(nodes) = &self.nodes {
-            let policy = &nodes[self.active_index].policy;
+        if let Some(node) = &self.targets[self.active_index].node {
+            let policy = &node.policy;
             if policy.retry_statuses.contains(&status) && self.node_attempt < policy.retries {
                 let multiplier =
                     if policy.exponential_backoff { 1u64 << self.node_attempt } else { 1 };
@@ -390,7 +428,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             let (status, message) = failure;
             if status == 499 || client_disconnect(&message) { return; }
             chain.failed(status, message, None);
-            if chain.input.key.codex_fallback.graph.as_ref().is_some_and(|graph| !graph.continue_after_stream_failure) {
+            if !chain.continue_after_stream_failure {
                 yield Ok(terminal_error(&chain, status));
                 return;
             }
@@ -443,6 +481,83 @@ mod tests {
         super::tests::{test_key, RecordingStore},
         *,
     };
+
+    fn catalog_input() -> ModerationFallbackInput {
+        let models: Vec<_> = (0..256)
+            .map(|index| json!({"model":format!("model-{index}")}))
+            .collect();
+        let stages: Vec<_> = (0..16).map(|stage| json!({
+            "id":format!("stage-{stage}"), "name":"Stage",
+            "next": if stage < 15 { Some(format!("stage-{}", stage + 1)) } else { None },
+            "nodes":(0..4).map(|node| json!({"id":format!("node-{stage}-{node}"),"provider_type":"cursor","models":models})).collect::<Vec<_>>()
+        })).collect();
+        let mut key = test_key();
+        key.codex_fallback.graph = Some(
+            serde_json::from_value(
+                json!({"entry":"stage-0","continue_after_stream_failure":false,"stages":stages}),
+            )
+            .expect("graph fixture"),
+        );
+        key.codex_fallback.targets.clear();
+        key.codex_fallback
+            .graph
+            .as_ref()
+            .expect("graph")
+            .validate()
+            .expect("valid graph");
+        let config =
+            ModerationFallbackConfig::for_key(&AdminRuntimeConfig::default(), &key, "model-0");
+        let limiter = Arc::new(crate::provider::RequestLimiter::default());
+        ModerationFallbackInput {
+            key,
+            config,
+            provider_type: ProviderType::Codex,
+            endpoint: "/v1/responses".into(),
+            query: None,
+            original_model: Some("model-0".into()),
+            request_headers: HeaderMap::new(),
+            client_body: Bytes::new(),
+            body: Bytes::new(),
+            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
+            capture_success_details: false,
+            permit: Arc::new(
+                limiter
+                    .try_acquire("catalog".into(), None, None)
+                    .expect("permit"),
+            ),
+            usage_meta: ProviderUsageMetadata::synthetic_request("POST", "/v1/responses"),
+            control_store: Arc::new(RecordingStore::default()),
+            review_id: String::new(),
+            review_diagnostics: None,
+        }
+    }
+
+    #[test]
+    fn attempts_retain_only_the_resolved_plan_and_stream_policy() {
+        let chain = Chain::new(catalog_input());
+        assert_eq!(chain.targets.len(), 64);
+        assert!(chain.input.config.graph.is_none());
+        assert!(chain.input.key.codex_fallback.graph.is_none());
+        assert!(!chain.continue_after_stream_failure);
+        assert!(chain.graph_enabled);
+    }
+
+    #[test]
+    #[ignore = "manual allocation benchmark; run with --ignored --nocapture"]
+    fn benchmark_attempt_input_clone() {
+        let input = catalog_input();
+        let chain = Chain::new(input.clone());
+        for (label, input) in [("before", &input), ("after", &chain.input)] {
+            let start = std::time::Instant::now();
+            for _ in 0..250 {
+                std::hint::black_box(input.clone());
+            }
+            eprintln!(
+                "attempt_input_clone {label}: 250 clones, 64 nodes / 16384 model rules, {:?}",
+                start.elapsed()
+            );
+        }
+    }
 
     const MODELS: [&str; 3] = ["grok-4.6", "gemini-3.8-flash-tiered", "claude-sonnet-4-6"];
 

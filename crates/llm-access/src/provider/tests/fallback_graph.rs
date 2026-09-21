@@ -15,6 +15,7 @@ struct Fixture {
     slow_headers: Arc<HashSet<String>>,
     stalled_bodies: Arc<HashSet<String>>,
     retry_after: Option<u64>,
+    scripted_failures: Arc<Mutex<HashMap<String, std::collections::VecDeque<bool>>>>,
 }
 
 async fn upstream(
@@ -44,7 +45,14 @@ async fn upstream(
         )
             .into_response();
     }
-    if fixture.failures.contains(&channel) {
+    let failed = fixture
+        .scripted_failures
+        .lock()
+        .expect("fixture lock")
+        .get_mut(&channel)
+        .and_then(std::collections::VecDeque::pop_front)
+        .unwrap_or_else(|| fixture.failures.contains(&channel));
+    if failed {
         let mut response = (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":{"message":"fixture unavailable"}})),
@@ -401,5 +409,39 @@ async fn dropping_downstream_does_not_start_the_next_graph_node() {
     drop(stream);
     tokio::task::yield_now().await;
     assert_eq!(fixture.calls.lock().expect("valid test fixture").len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn round_robin_only_advances_groups_that_receive_traffic() {
+    let fixture = Fixture {
+        scripted_failures: Arc::new(Mutex::new(HashMap::from([(
+            "a".into(),
+            [false, true, false, true].into(),
+        )]))),
+        ..Default::default()
+    };
+    let first = uuid::Uuid::new_v4().simple().to_string();
+    let second = uuid::Uuid::new_v4().simple().to_string();
+    let graph = json!({"entry":first,"stages":[
+        {"id":first,"name":"First","next":second,"strategy":"ordered","nodes":[node("a",None)]},
+        {"id":second,"name":"Second","strategy":"round_robin","nodes":[node("c",None),node("d",None)]}
+    ]});
+    let protocols = ["a", "c", "d"].map(|id| (id, FallbackServiceProtocol::Responses));
+    let (state, _, server) = setup(fixture.clone(), graph, &protocols).await;
+    for _ in 0..4 {
+        let (status, reply) = invoke(state.clone(), "/v1/responses", false).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    assert_eq!(
+        fixture
+            .calls
+            .lock()
+            .expect("fixture lock")
+            .iter()
+            .map(|call| call.0.clone())
+            .collect::<Vec<_>>(),
+        ["a", "a", "c", "a", "a", "d"]
+    );
     server.abort();
 }
