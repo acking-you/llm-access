@@ -1515,6 +1515,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         structured_review_context: None,
         session_lease: None,
         codex_turn_state_feedback: None,
+        codex_turn_state_metrics: None,
     }
 }
 
@@ -19857,6 +19858,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         structured_review_context: None,
         session_lease: None,
         codex_turn_state_feedback: None,
+        codex_turn_state_metrics: None,
     };
 
     let route = static_kiro_route();
@@ -19961,6 +19963,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         structured_review_context: None,
         session_lease: None,
         codex_turn_state_feedback: None,
+        codex_turn_state_metrics: None,
     };
 
     let route = static_kiro_route();
@@ -20074,6 +20077,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         structured_review_context: None,
         session_lease: None,
         codex_turn_state_feedback: None,
+        codex_turn_state_metrics: None,
     };
 
     super::record_kiro_usage(super::KiroUsageRecord {
@@ -20149,6 +20153,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         structured_review_context: None,
         session_lease: None,
         codex_turn_state_feedback: None,
+        codex_turn_state_metrics: None,
     };
 
     meta.observe_stream_write(12, Some("message_start"));

@@ -2005,6 +2005,7 @@ async fn send_codex_attempt(
         usage_meta,
     } = context;
     usage_meta.codex_turn_state_feedback = None;
+    usage_meta.codex_turn_state_metrics = None;
     let injection =
         turn_state
             .select(key, route, auth, prepared, request_headers, config)
@@ -2126,7 +2127,14 @@ async fn send_codex_attempt(
             allow_same_account_retry,
         },
     )
-    .await?;
+    .await
+    .inspect_err(|error| {
+        if matches!(error, CodexRequestSendError::Transport) {
+            if let Some(metrics) = &usage_meta.codex_turn_state_metrics {
+                metrics.failure();
+            }
+        }
+    })?;
     usage_meta.mark_upstream_headers();
     turn_state.observe(&injection, response.headers(), response.status().as_u16(), usage_meta);
     Ok(response)
@@ -2427,6 +2435,10 @@ fn classify_codex_upstream_outcome(
             ctx,
         } => (error, ctx),
     };
+    // Finalize the failed ticket before a retry replaces the attempt metadata.
+    if let Some(metrics) = &ctx.usage_meta.codex_turn_state_metrics {
+        metrics.failure();
+    }
     if is_codex_upstream_quota(&error) {
         capture_codex_route_rejection(&mut ctx.usage_meta, "upstream_quota");
     }

@@ -3,6 +3,7 @@
 
 mod collector;
 mod feedback;
+mod metrics;
 pub(crate) mod persistence;
 mod state;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use llm_access_core::store::{
     ProviderCodexRoute, ProviderProxyConfig, ProxyGroup, TurnStateAccountMode, TurnStateFallback,
 };
 use llm_access_support::gc::{GcMap, GcWheel};
+pub(super) use metrics::RequestMetrics;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -280,6 +282,10 @@ impl Injection {
 
     pub fn capture(&self, runtime: &TurnStateRuntime, meta: &mut ProviderUsageMetadata) {
         meta.codex_turn_state_feedback = None;
+        meta.codex_turn_state_metrics = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| Arc::new(RequestMetrics::new(snapshot.metrics.clone())));
         let mut state = runtime.inner.lock();
         if let Some(mut key) = state.keys.get_mut(&self.key_id) {
             if self.diagnostic["is_compact"] == true {
@@ -783,6 +789,11 @@ impl TurnStateRuntime {
         status: u16,
         meta: &mut ProviderUsageMetadata,
     ) {
+        if !(200..300).contains(&status) && status != 499 {
+            if let Some(metrics) = &meta.codex_turn_state_metrics {
+                metrics.failure();
+            }
+        }
         if injection.partition.is_none() || meta.codex_turn_state_feedback.is_some() {
             return;
         }

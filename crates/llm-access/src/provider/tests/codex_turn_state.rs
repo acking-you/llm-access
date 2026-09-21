@@ -30,7 +30,7 @@ async fn codex_turn_state_business_http_round_trip_includes_compact_and_guardian
             let mut response = if index == 1 {
                 Json(json!({"object":"response.compaction", "output":[{"type":"compaction","encrypted_content":"opaque-fixture"}], "usage":completed["usage"]})).into_response()
             } else if index == 2 {
-                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {}\n\n", json!({"type":"response.completed","response":completed}))).into_response()
+                ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {}\n\ndata: {}\n\n", json!({"type":"response.output_text.delta","delta":"OK"}), json!({"type":"response.completed","response":completed}))).into_response()
             } else if index == 4 {
                 ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"invalid_value\",\"message\":\"invalid test argument\"}}}\n\n").into_response()
             } else { Json(completed).into_response() };
@@ -129,6 +129,96 @@ async fn codex_turn_state_business_http_round_trip_includes_compact_and_guardian
     assert_eq!(status["sessions"][0]["ticket_count"], 5);
     assert_eq!(status["totals"]["business_accepted"], 5);
     assert_eq!(status["totals"]["probes"], 0);
+    let metrics = &status["sessions"][0]["tickets"][0]["metrics"];
+    assert_eq!(
+        metrics["successes"], 4,
+        "compact, stream, guardian and buffered success share the used ticket"
+    );
+    assert_eq!(metrics["failures"], 1, "HTTP 200 with response.failed is a failure");
+    assert_eq!(
+        metrics["first_output_samples"], 1,
+        "buffered responses have no measured first token"
+    );
+    assert!(metrics["average_first_output_ms"].is_u64());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn codex_turn_state_metrics_survive_stream_preflight_retry() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let mut bytes = vec![1_u8; 217];
+    bytes[0] = 0x80;
+    bytes[1..9].copy_from_slice(&(chrono::Utc::now().timestamp() as u64).to_be_bytes());
+    let ticket = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    let app = Router::new().fallback(move || {
+        let index = seen.fetch_add(1, Ordering::SeqCst);
+        let ticket = ticket.clone();
+        async move {
+            let value = if index == 1 {
+                json!({"type":"response.failed","response":{"error":{"code":"server_is_overloaded","message":"overloaded"}}})
+            } else {
+                json!({"type":"response.completed","response":{"id":"resp-retry","object":"response","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}})
+            };
+            let mut response = ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {value}\n\n")).into_response();
+            response.headers_mut().insert("x-codex-turn-state", ticket.parse().expect("state header"));
+            response
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("listener address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("upstream server");
+    });
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{address}"));
+    let store = Arc::new(RecordingControlStore::default());
+    store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
+    let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Passthrough;
+    config.codex_turn_state.collection_enabled = false;
+    let state = super::super::ProviderState::new_with_config_store(
+        store.clone(),
+        static_codex_route_store(),
+        Arc::new(StaticAdminConfigStore {
+            config: config.clone(),
+        }),
+    );
+    // Bootstrap a ticket, then fail before stream commitment and retry it.
+    for index in 0..2 {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"gpt-6-astra","input":"hello","stream":true}).to_string(),
+            ))
+            .expect("request fixture");
+        let response = super::super::provider_entry(state.clone(), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("consume response");
+        assert!(String::from_utf8_lossy(&body).contains("response.completed"));
+        wait_for_usage_event_count(store.as_ref(), index + 1).await;
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    server.abort();
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    let status = state.codex_turn_state.status(&config);
+    let metrics = &status["sessions"][0]["tickets"][0]["metrics"];
+    assert_eq!(metrics["successes"], 1);
+    assert_eq!(metrics["failures"], 1, "retry must not erase the failed attempt");
+    assert_eq!(metrics["first_output_samples"], 0, "completion is not a first token");
 }
 
 #[tokio::test]
@@ -167,8 +257,10 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
             assert!(!headers.contains_key("x-codex-turn-state"), "state belongs to each frame");
             while let Some(Ok(Message::Text(text))) = socket.recv().await {
                 let index = { let mut seen = capture.lock().expect("frames"); let index=seen.len(); seen.push(serde_json::from_str(&text).expect("frame JSON")); index };
-                let metadata = json!({"type":"response.metadata","headers":{"x-codex-turn-state":returned[index]}});
+                let metadata = json!({"type":"response.metadata","headers":{"x-codex-turn-state":returned[index.min(3)]}});
                 socket.send(Message::Text(metadata.to_string().into())).await.expect("metadata");
+                socket.send(Message::Text(json!({"type":"response.output_text.delta","delta":"OK"}).to_string().into())).await.expect("first token");
+                if index == 4 { continue; } // The client cancels before completion.
                 let terminal = if index == 2 {
                     json!({"type":"response.failed","response":{"error":{"code":"invalid_value","message":"failed fixture"}}})
                 } else { json!({"type":"response.completed","response":{"id":format!("resp-ws-{index}"),"status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}) };
@@ -302,7 +394,7 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
             .send(tungstenite::Message::Text(frame.to_string().into()))
             .await
             .expect("send frame");
-        for _ in 0..2 {
+        for _ in 0..3 {
             let response = tokio::time::timeout(Duration::from_secs(5), socket.next())
                 .await
                 .expect("reply timeout")
@@ -312,7 +404,26 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
         }
         wait_for_usage_event_count(store.as_ref(), index + 1).await;
     }
+    socket
+        .send(tungstenite::Message::Text(
+            json!({"type":"response.create","model":"gpt-6-astra","input":[{"role":"user","content":"cancel me"}]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .expect("cancel request");
+    for event_type in ["response.metadata", "response.output_text.delta"] {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("partial reply timeout")
+            .expect("partial reply")
+            .expect("partial frame");
+        let value: serde_json::Value = serde_json::from_str(frame.to_text().expect("text frame"))
+            .expect("partial response JSON");
+        assert_eq!(value["type"], event_type, "unexpected partial response: {value}");
+    }
     let _ = socket.close(None).await;
+    wait_for_usage_event_count(store.as_ref(), 5).await;
     gateway_task.abort();
     upstream_task.abort();
     match previous {
@@ -335,8 +446,12 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
     );
     assert_eq!(frames[3]["client_metadata"]["x-codex-turn-state"], tickets[0]);
     let events = store.usage_events.lock().expect("usage");
-    assert_eq!(events.len(), 4, "metadata events must preserve the pending usage record");
-    for (index, event) in events.iter().enumerate() {
+    assert_eq!(
+        events.len(),
+        5,
+        "metadata and partial output must preserve the pending usage record"
+    );
+    for (index, event) in events.iter().take(4).enumerate() {
         let diagnostics: serde_json::Value = serde_json::from_str(
             event
                 .routing_diagnostics_json
@@ -365,7 +480,16 @@ async fn websocket_turn_state_round_trip(bind_proxy: bool) {
             index != 2 && !(bind_proxy && index == 0)
         );
     }
-    assert_eq!(state.codex_turn_state.status(&config)["sessions"][0]["ticket_count"], 3);
+    let snapshot = state.codex_turn_state.status(&config);
+    assert_eq!(snapshot["sessions"][0]["ticket_count"], 3);
+    let metrics = &snapshot["sessions"][0]["tickets"][0]["metrics"];
+    let expected = if bind_proxy { 3 } else { 2 };
+    assert_eq!(metrics["successes"], expected);
+    assert_eq!(
+        metrics["failures"], 0,
+        "failed request with injection disabled must not affect a ticket"
+    );
+    assert_eq!(metrics["first_output_samples"], expected);
     if bind_proxy {
         assert_eq!(tunnels[0].1.load(Ordering::SeqCst), 1, "only the disabled-key turn uses A");
         assert_eq!(

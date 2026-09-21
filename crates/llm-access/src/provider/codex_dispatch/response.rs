@@ -78,6 +78,9 @@ pub(super) async fn adapt_codex_upstream_response(
         let bytes = match response.bytes().await {
             Ok(bytes) => bytes,
             Err(_) => {
+                if let Some(metrics) = &usage_meta.codex_turn_state_metrics {
+                    metrics.failure();
+                }
                 return CodexUpstreamOutcome::Responded(
                     (StatusCode::BAD_GATEWAY, "codex upstream response read failed")
                         .into_response(),
@@ -168,6 +171,9 @@ pub(super) async fn adapt_codex_upstream_response(
         usage_meta.mark_stream_finish();
         if let Some(feedback) = &usage_meta.codex_turn_state_feedback {
             feedback.mark_completed();
+        }
+        if let Some(metrics) = &usage_meta.codex_turn_state_metrics {
+            metrics.mark_completed();
         }
         let mut completed_response = rewrite_json_value_model_alias(
             completed.response,
@@ -275,6 +281,9 @@ pub(super) async fn adapt_codex_upstream_response(
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,
         Err(_) => {
+            if let Some(metrics) = &usage_meta.codex_turn_state_metrics {
+                metrics.failure();
+            }
             return CodexUpstreamOutcome::Responded(
                 (StatusCode::BAD_GATEWAY, "codex upstream response read failed").into_response(),
             );

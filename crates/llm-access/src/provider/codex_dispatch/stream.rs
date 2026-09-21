@@ -249,6 +249,7 @@ pub(super) async fn stream_codex_upstream_response(
                 .take(128)
                 .collect(),
         );
+        super::super::codex_turn_state::observe_completion(&ctx.usage_meta, &event.data);
         if let Some(error) = classify_codex_sse_event_failure(
             status,
             &upstream_headers,
@@ -344,7 +345,6 @@ pub(super) async fn stream_codex_upstream_response(
         let mut affinity_recorded = false;
         for preflight in preflight_events {
             guard.usage_collector.observe_event(&preflight.event);
-            super::super::codex_turn_state::observe_completion(&guard.usage_meta, &preflight.event.data);
             if let Some(lease) = &guard.usage_meta.session_lease {
                 if matches!(preflight.event.event.as_str(), "response.created" | "response.completed" | "response.incomplete" | "message" | "") {
                     if let Ok(value) = serde_json::from_str::<Value>(&preflight.event.data) { lease.remember_response(&value); }

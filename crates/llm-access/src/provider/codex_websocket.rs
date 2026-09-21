@@ -1564,6 +1564,9 @@ async fn relay_websocket(
                         .await
                         .is_err()
                     {
+                        if let Some(metrics) = &meta.codex_turn_state_metrics {
+                            metrics.failure();
+                        }
                         if prepare_websocket_account_retry(
                             &route_candidates,
                             &route,
@@ -1644,16 +1647,19 @@ async fn relay_websocket(
     let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
 
+    let mut downstream_closed = false;
     loop {
         tokio::select! {
             downstream_message = downstream_rx.next() => {
                 let Some(downstream_message) = downstream_message else {
+                    downstream_closed = true;
                     let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                     break;
                 };
                 let message = match downstream_message {
                     Ok(message) => message,
                     Err(_) => {
+                        downstream_closed = true;
                         let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                         break;
                     },
@@ -1967,6 +1973,7 @@ async fn relay_websocket(
                         }
                     },
                     DownstreamMessage::Close(_) => {
+                        downstream_closed = true;
                         let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                         break;
                     },
@@ -1990,6 +1997,11 @@ async fn relay_websocket(
                             review_deps.codex_turn_state.observe(&pending.turn_state, &observed, 200, &mut pending.meta);
                         }
                         let terminal = responses_protocol.then(|| terminal_response_event(text.as_str())).flatten();
+                        if let Some(pending) = &pending_usage {
+                            if terminal.is_some() || pending.meta.codex_turn_state_metrics.as_ref().is_some_and(|metrics| metrics.needs_first_output()) {
+                                super::codex_turn_state::observe_completion(&pending.meta, text.as_str());
+                            }
+                        }
                         if let Some(lease) = pending_usage.as_ref().and_then(|pending| pending.meta.session_lease.as_ref()) {
                             if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) { lease.remember_response(&value); }
                         }
@@ -2042,11 +2054,11 @@ async fn relay_websocket(
                             response_in_flight = false;
                         }
                         if downstream_tx.send(DownstreamMessage::Text(outbound_text.into())).await.is_err() {
+                            downstream_closed = true;
                             break;
                         }
                         if let Some((event_type, mut pending)) = terminal.and_then(|event_type| pending_usage.take().map(|pending| (event_type, pending))) {
                             pending.meta.observe_stream_write(text.len(), Some(event_type));
-                            super::codex_turn_state::observe_completion(&pending.meta, text.as_str());
                             let status = if let Some(error) = classified_error.as_ref() {
                                 pending.meta.capture_error_class(error.class.as_str());
                                 pending.meta.error_message = Some(error.message.clone());
@@ -2092,16 +2104,19 @@ async fn relay_websocket(
                     },
                     UpstreamMessage::Binary(payload) => {
                         if downstream_tx.send(DownstreamMessage::Binary(payload.as_ref().to_vec().into())).await.is_err() {
+                            downstream_closed = true;
                             break;
                         }
                     },
                     UpstreamMessage::Ping(payload) => {
                         if downstream_tx.send(DownstreamMessage::Ping(payload.as_ref().to_vec().into())).await.is_err() {
+                            downstream_closed = true;
                             break;
                         }
                     },
                     UpstreamMessage::Pong(payload) => {
                         if downstream_tx.send(DownstreamMessage::Pong(payload.as_ref().to_vec().into())).await.is_err() {
+                            downstream_closed = true;
                             break;
                         }
                     },
@@ -2115,6 +2130,11 @@ async fn relay_websocket(
         }
     }
     if let Some(mut pending) = pending_usage {
+        if downstream_closed {
+            if let Some(metrics) = &pending.meta.codex_turn_state_metrics {
+                metrics.cancel();
+            }
+        }
         pending.meta.capture_error_class("websocket_disconnect");
         pending.meta.error_message =
             Some("Codex websocket disconnected before terminal response".to_string());

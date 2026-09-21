@@ -1,12 +1,17 @@
 //! Opaque envelopes and a bounded, expiry-ordered account ticket pool.
 
+use std::{cmp::Reverse, sync::Arc};
+
 use axum::http;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use llm_access_core::store::{CodexTurnStateConfig, TurnStateRefreshMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::Egress;
+use super::{
+    metrics::{TicketMetrics, TicketMetricsView},
+    Egress,
+};
 
 pub(super) const HEADER: &str = "x-codex-turn-state";
 pub(super) const MAX_TICKETS: usize = 5;
@@ -115,6 +120,7 @@ pub(super) struct Snapshot {
     pub version: u64,
     pub source: TicketSource,
     pub suspected_invalid_at_ms: Option<i64>,
+    pub metrics: Arc<parking_lot::Mutex<TicketMetrics>>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -160,6 +166,7 @@ pub(crate) struct TicketStatus {
     pub proxy_name: Option<String>,
     pub source: TicketSource,
     pub active: bool,
+    pub metrics: TicketMetricsView,
 }
 
 impl Slots {
@@ -239,6 +246,7 @@ impl Slots {
             version: self.version,
             source,
             suspected_invalid_at_ms: None,
+            metrics: Arc::default(),
         });
         self.tickets
             .sort_by_key(|s| (s.ticket.issued_at_ms, s.version));
@@ -299,16 +307,16 @@ impl Slots {
         {
             return self.active().cloned();
         }
-        // Rotate only the final fallback, when every retained ticket is marked.
-        let selected = self
-            .tickets
-            .iter()
-            .filter(|s| {
+        // Reliability, then observed first-output latency, then round-robin.
+        // At most five fixed-size metrics snapshots; no request history scan.
+        let selected = self.tickets.iter().max_by_key(|s| {
+            (
+                s.metrics.lock().rank(),
                 self.last_fallback_version
-                    .is_none_or(|last| s.version > last)
-            })
-            .min_by_key(|s| s.version)
-            .or_else(|| self.tickets.iter().min_by_key(|s| s.version))?;
+                    .is_none_or(|last| s.version > last),
+                Reverse(s.version),
+            )
+        })?;
         self.active_version = Some(selected.version);
         self.last_fallback_version = Some(selected.version);
         self.active().cloned()
@@ -420,6 +428,7 @@ impl Slots {
                 source: s.source,
                 suspected_invalid_at_ms: s.suspected_invalid_at_ms,
                 active: Some(s.version) == self.active_version,
+                metrics: s.metrics.lock().view(),
             }
         })
     }

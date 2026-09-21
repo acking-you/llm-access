@@ -21,7 +21,8 @@ function TicketCell({ value, ttl }: { value: JsonValue | undefined; ttl: number 
   const ticket = asObject(value);
   if (!ticket.fingerprint) return <span className="muted">无票据</span>;
   const remaining = numberValue(ticket.remaining_seconds);
-  return <div style={{ minWidth: 150 }}><Pill tone={ticket.usable && !ticket.suspected_invalid_at_ms ? "success" : "warning"}>{!ticket.usable ? "不可用" : ticket.suspected_invalid_at_ms ? `可能已失效 · 仅作最后备选 · 剩余 ${Math.floor(remaining / 60)} 分钟` : `健康可用 · 剩余 ${Math.floor(remaining / 60)} 分钟`}</Pill><ProgressBar value={100 * remaining / ttl} /><small className="mono">v{text(ticket.version)} · {text(ticket.fingerprint)}</small><div className="small">{ticket.source === "business" ? "业务回票" : "后台采集"}{ticket.active ? " · 当前使用" : ""}</div><div className="small">{text(ticket.proxy_name, "账号出口")} · {text(ticket.blocks)} blocks</div>{ticket.suspected_invalid_at_ms ? <div className="small">标记时间：{formatTime(ticket.suspected_invalid_at_ms)}</div> : null}<TurnStateTicketDetail value={ticket.ticket} /></div>;
+  const metrics = asObject(ticket.metrics);
+  return <div style={{ minWidth: 150 }}><Pill tone={ticket.usable && !ticket.suspected_invalid_at_ms ? "success" : "warning"}>{!ticket.usable ? "不可用" : ticket.suspected_invalid_at_ms ? `可能已失效 · 仅作最后备选 · 剩余 ${Math.floor(remaining / 60)} 分钟` : `健康可用 · 剩余 ${Math.floor(remaining / 60)} 分钟`}</Pill><ProgressBar value={100 * remaining / ttl} /><small className="mono">v{text(ticket.version)} · {text(ticket.fingerprint)}</small><div className="small">{ticket.source === "business" ? "业务回票" : "后台采集"}{ticket.active ? " · 当前使用" : ""}</div><div className="small">{text(ticket.proxy_name, "账号出口")} · {text(ticket.blocks)} blocks</div>{ticket.suspected_invalid_at_ms ? <div className="small">标记时间：{formatTime(ticket.suspected_invalid_at_ms)}</div> : null}{ticket.metrics ? <><div className="small" title="本进程内该票据的请求结果；客户端取消不计失败。全部票据被标记时，优先平滑成功率更高、平均首字更快的票据，同分轮询。">成功 {text(metrics.successes, "0")} · 失败 {text(metrics.failures, "0")}</div><div className="small" title="仅统计完整成功请求的首个文本、推理或工具参数增量；不含心跳和空事件。">平均首字：{metrics.average_first_output_ms == null ? "暂无样本" : `${text(metrics.average_first_output_ms)} ms`} · {text(metrics.first_output_samples, "0")} 个样本</div></> : null}<TurnStateTicketDetail value={ticket.ticket} /></div>;
 }
 
 export function TurnStatePage() {
@@ -89,7 +90,7 @@ export function TurnStatePage() {
       <p className="muted small">变更合并后异步保存，正常关闭时再次写盘。重启按原始有效期和闲置期限恢复，不延长票据寿命。无效回票不会删除未过期的票据；312 会将本次使用的票据标记为可能已失效，并立即请求补票。只有新健康票据入池才会替换旧票据，优先替换被标记的票据，同类按最早到期顺序替换。</p>
     </Panel>
     <Panel title="账号票据池" meta={`本机磁盘与内存 · 调度器最近扫描：${snapshot.scheduler_last_scan_at_ms ? formatTime(snapshot.scheduler_last_scan_at_ms) : "尚未扫描"}`}>
-      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池；每次业务请求延长闲置保留期，当前为 {numberValue(config.idle_lifetime_seconds, 3600)} 秒（默认 1 小时，不能短于票据有效期）。后台采集和页面刷新不会续期；关闭采集后仍会按期回收。缩短保留期不会提前撤销旧的到期安排。每账号最多五张票据。使用时优先选择未标记票据，同类持续复用最早到期的一张；只有该账号没有其他可用票据时才使用被标记的票据。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
+      <p className="muted small">代理组仅用于后台采集，默认不改变业务请求的账号代理；只有开启「票据绑定代理」才跟随票据出口。账号首次转发请求后进入采集池；每次业务请求延长闲置保留期，当前为 {numberValue(config.idle_lifetime_seconds, 3600)} 秒（默认 1 小时，不能短于票据有效期）。后台采集和页面刷新不会续期；关闭采集后仍会按期回收。缩短保留期不会提前撤销旧的到期安排。每账号最多五张票据。使用时优先选择未标记且最早到期的票据；全部被标记时，优先平滑成功率更高、平均首字更快的票据，同分轮询。正常请求完整成功后可补票；全局开关仅控制后台探测，Key 开关统一控制所有请求的获取和注入，包括 Compact 和 Guardian。探测会消耗账号用量；块数是 ccodex 的本地判定规则。</p>
       <p className="muted small">本进程累计回收 {text(asObject(snapshot.gc).accounts_reclaimed, "0")} 个账号池、{text(asObject(snapshot.gc).keys_reclaimed, "0")} 个 Key 观测项。续期只延长账号池保留时间，票据自身仍按签发时间过期。</p>
       <DataTable rows={sessions} columns={columns} emptyTitle="尚无活跃采集账号" emptyDescription="Codex 账号转发请求后，共享后台调度器会开始维护最多五张票据；正常业务响应也会补充票据。" />
     </Panel>
@@ -100,7 +101,7 @@ export function TurnStatePage() {
         { key: "id", label: "采集使用", render: (r) => r.id === config.proxy_group_id ? "当前采集组" : "—" },
       ]} rowActions={(r) => <><button onClick={() => { setGroup(r); setDialogError(null); }}>编辑</button><button disabled={pending || r.id === config.proxy_group_id} title={r.id === config.proxy_group_id ? "先在策略中取消使用此组" : "移除代理组"} onClick={() => void save({ proxy_groups: groups.filter((g) => g.id !== r.id) })}>移除</button></>} emptyDescription="没有代理组、后台采集开启且有启用注入的 Codex Key 时，调度器会从账号当前绑定的有效代理自动建立默认组。没有可用代理时沿用账号出口。" />
       <p className="small"><a href="/console/system/proxies">管理系统代理池</a> · 默认组包含账号固定代理及继承的 Codex 全局代理，去重并排除直连、已停用和不存在的代理。生成后可编辑，不自动改写成员；已有代理组时保留原配置。组只引用代理 ID，不复制地址和密码。</p>
-      <p className="muted small">每次按权重随机抽取代理，可连续抽中同一代理；权重为 0、停用或不存在的代理不参与。每轮最多采样 {String(config.max_probes_per_round)} 次，同账号两次采样间隔为 {String(config.probe_interval_seconds)} 秒 + 0～{String(config.probe_jitter_seconds)} 秒随机抖动。不同账号独立调度；业务发现异常票据或定时补票条件满足时启动一轮，重复触发合并。优先使用未标记且最早生产的票据；全部票据都被标记为失效时，最终备选按 round-robin 轮换。补票仍优先替换疑似失效、即将过期的票据。</p>
+      <p className="muted small">每次按权重随机抽取代理，可连续抽中同一代理；权重为 0、停用或不存在的代理不参与。每轮最多采样 {String(config.max_probes_per_round)} 次，同账号两次采样间隔为 {String(config.probe_interval_seconds)} 秒 + 0～{String(config.probe_jitter_seconds)} 秒随机抖动。不同账号独立调度；业务发现异常票据或定时补票条件满足时启动一轮，重复触发合并。优先使用未标记且最早生产的票据；全部票据都被标记为可能失效时，先比较平滑成功率，再比较平均首字延迟，仍同分才轮询。补票仍优先替换疑似失效、即将过期的票据。</p>
     </Panel>
     <Panel title="Key 注入观测" meta={<span>本节点活跃 Key · <a href="/console/codex/keys">修改各 Key 开关</a></span>}>
       <DataTable rows={keys} columns={[

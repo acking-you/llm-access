@@ -243,6 +243,7 @@ struct ProviderUsageMetadata {
     structured_review_context: Option<StructuredReviewContext>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
     codex_turn_state_feedback: Option<Arc<codex_turn_state::ResponseFeedback>>,
+    codex_turn_state_metrics: Option<Arc<codex_turn_state::RequestMetrics>>,
 }
 
 #[derive(Debug, Clone)]

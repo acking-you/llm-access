@@ -364,6 +364,7 @@ fn wire_injection_is_header_only_for_http_and_metadata_for_websocket() {
         credential: None,
         expected_blocks: 10,
         snapshot: Some(Snapshot {
+            metrics: Arc::default(),
             suspected_invalid_at_ms: None,
             ticket: value.clone(),
             egress: egress(),
@@ -1124,6 +1125,101 @@ fn suspect_tickets_are_retained_skipped_and_replaced_before_older_healthy_ticket
         }
         assert!(slots.acquire(10, &config, now + 3_700_000).is_none());
     }
+}
+
+#[test]
+fn all_marked_selection_uses_metrics_and_never_outranks_a_healthy_ticket() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    let mut snapshots = Vec::new();
+    for salt in 0..3 {
+        slots.offer(
+            ticket(now + i64::from(salt) * 1000, 10, salt),
+            egress(),
+            10,
+            &config,
+            now,
+            TicketSource::Background,
+        );
+    }
+    for _ in 0..3 {
+        let snapshot = slots.acquire(10, &config, now).expect("unexpired ticket");
+        slots.mark_suspected_invalid(&snapshot, now);
+        snapshots.push(snapshot);
+    }
+    snapshots[0].metrics.lock().record(false, None);
+    for _ in 0..3 {
+        snapshots[1].metrics.lock().record(true, Some(100));
+    }
+    snapshots[2].metrics.lock().record(true, Some(10));
+    assert_eq!(
+        slots
+            .acquire(10, &config, now)
+            .expect("unexpired ticket")
+            .version,
+        snapshots[1].version
+    );
+    for _ in 0..2 {
+        snapshots[2].metrics.lock().record(true, Some(10));
+    }
+    assert_eq!(
+        slots
+            .acquire(10, &config, now)
+            .expect("unexpired ticket")
+            .version,
+        snapshots[2].version
+    );
+    for _ in 0..8 {
+        snapshots[2].metrics.lock().record(false, None);
+    }
+    assert_eq!(
+        slots
+            .acquire(10, &config, now)
+            .expect("unexpired ticket")
+            .version,
+        snapshots[1].version
+    );
+    // Inventory/collection checks do not consume a selection or change metrics.
+    slots.needs_collection(10, &config, now);
+    let status = slots.tickets_status(10, &config, now);
+    assert_eq!(status[1].metrics.successes, 3);
+    assert_eq!(status[2].metrics.failures, 8);
+    slots.offer(ticket(now + 10_000, 10, 4), egress(), 10, &config, now, TicketSource::Business);
+    let healthy = slots.acquire(10, &config, now).expect("unexpired ticket");
+    assert!(healthy.suspected_invalid_at_ms.is_none());
+    assert_eq!(healthy.metrics.lock().view().successes, 0);
+    snapshots[0].metrics.lock().record(true, Some(1));
+    assert_eq!(
+        healthy.metrics.lock().view().successes,
+        0,
+        "late feedback stays with the replaced ticket"
+    );
+    assert!(slots.acquire(10, &config, now + 3_700_000).is_none());
+}
+
+#[test]
+fn restoring_tickets_does_not_restore_process_local_request_metrics() {
+    let now = 1_800_000_000_000;
+    let config = CodexTurnStateConfig::default();
+    let mut slots = Slots::default();
+    slots.offer(ticket(now, 10, 1), egress(), 10, &config, now, TicketSource::Background);
+    let used = slots.acquire(10, &config, now).expect("unexpired ticket");
+    used.metrics.lock().record(true, Some(25));
+    slots.mark_suspected_invalid(&used, now);
+    let json = serde_json::to_string(&slots.disk_snapshot()).expect("serialize ticket snapshot");
+    assert!(!json.contains("metrics") && !json.contains("successes"));
+    let mut restored = Slots::restore(
+        serde_json::from_str(&json).expect("deserialize ticket snapshot"),
+        10,
+        &config,
+        now,
+        &HashMap::new(),
+    );
+    let recovered = restored.acquire(10, &config, now).expect("restored ticket");
+    assert!(recovered.suspected_invalid_at_ms.is_some());
+    assert_eq!(recovered.metrics.lock().view().successes, 0);
+    assert!(!Arc::ptr_eq(&used.metrics, &recovered.metrics));
 }
 
 #[tokio::test]

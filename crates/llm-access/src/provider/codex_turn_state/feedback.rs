@@ -329,16 +329,24 @@ impl ResponseFeedback {
 
 /// Call on upstream events before protocol adaptation changes their names.
 pub(crate) fn observe_completion(meta: &ProviderUsageMetadata, text: &str) {
-    if let Some(feedback) = &meta.codex_turn_state_feedback {
+    if meta.codex_turn_state_feedback.is_some() || meta.codex_turn_state_metrics.is_some() {
         if let Ok(value) = serde_json::from_str::<Value>(text) {
-            if value["type"] == "response.completed"
+            let completed = value["type"] == "response.completed"
                 || (value["object"] == "response" && value["status"] == "completed")
-                || (feedback.injection.diagnostic["is_compact"] == true
+                || (meta
+                    .codex_turn_state_feedback
+                    .as_ref()
+                    .is_some_and(|feedback| feedback.injection.diagnostic["is_compact"] == true)
                     && value["object"] == "response.compaction"
                     && value["output"].is_array()
-                    && value.get("error").is_none_or(Value::is_null))
-            {
-                feedback.mark_completed();
+                    && value.get("error").is_none_or(Value::is_null));
+            if let Some(metrics) = &meta.codex_turn_state_metrics {
+                metrics.observe(&value, completed);
+            }
+            if completed {
+                if let Some(feedback) = &meta.codex_turn_state_feedback {
+                    feedback.mark_completed();
+                }
             }
         }
     }

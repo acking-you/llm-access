@@ -262,6 +262,9 @@ fn sse_payloads(bytes: &[u8]) -> Vec<SsePayload> {
 }
 pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<'_>) {
     record.meta.mark_stream_finish();
+    if let Some(metrics) = &record.meta.codex_turn_state_metrics {
+        metrics.finish(record.status, record.meta);
+    }
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -332,6 +335,9 @@ pub async fn record_codex_usage(
     usage: UsageBreakdown,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
+    if let Some(metrics) = &meta.codex_turn_state_metrics {
+        metrics.finish(status, meta);
+    }
     let is_review = meta.structured_review_context.is_some();
     let capture_request_details =
         should_capture_request_details(status, key.codex_full_request_logging_enabled, is_review);
