@@ -21,6 +21,8 @@ use crate::records::{
 
 pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigRecord> {
     Ok(RuntimeConfigRecord {
+        fallback_services: serde_json::from_str(row.get::<_, &str>(83))
+            .context("decode fallback services")?,
         codex_turn_state: serde_json::from_str(row.get::<_, &str>(81))
             .context("decode turn-state policy")?,
         proxy_groups: serde_json::from_str(row.get::<_, &str>(82))

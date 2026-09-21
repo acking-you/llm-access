@@ -80,7 +80,7 @@ export function UsageFallbackDetail(props: {
         <h3>模型调用链溯源</h3>
         <Pill tone={fallback.role === "source" ? "warning" : "info"}>{fallback.role === "source" ? "原始请求" : "内部调用"}</Pill>
       </div>
-      <p className="console-muted">{fallback.billingScope === "fallback_observation" ? "此回退步骤仅记录用量，不计入 Codex Key 额度或 Codex RPM；关联的内部调用记录实际上游成本。" : "源请求与内部调用分别记录本步骤用量和实际上游成本。"}同一回退链共享 Invocation ID。连接失败等未进入目标服务的尝试可能只有源记录。是否执行成功请结合 HTTP 状态和流结束状态。</p>
+      <p className="console-muted">{fallback.targetProvider === "custom" ? "自定义服务的上游用量记录在本次尝试中，不计入 Codex Key 额度或 Codex RPM。" : fallback.billingScope === "fallback_observation" ? "此回退步骤仅记录用量，不计入 Codex Key 额度或 Codex RPM；关联的内部调用记录实际上游成本。" : "源请求与内部调用分别记录本步骤用量和实际上游成本。"}同一回退链共享 Invocation ID。连接失败等未进入目标服务的尝试可能只有源记录。是否执行成功请结合 HTTP 状态和流结束状态。</p>
       <KeyValueGrid items={[
         { label: "触发原因", value: fallback.trigger === "codex_primary_error" ? "Codex 主链路失败，进入独立模型链" : fallback.trigger === "turn_state_unavailable" ? "无可用票据，进入独立模型链" : fallback.trigger === "key_route" ? "Key 独立模型链" : fallback.trigger === "key_route_review" ? "模型链安全审核" : "审核拒绝回退" },
         { label: "目标渠道", value: fallback.targetProvider || "查看内部调用" },
@@ -99,6 +99,12 @@ export function UsageFallbackDetail(props: {
           {attempt.sourceEventId ? <button type="button" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
         </div>)}
       </div> : null}
+      {fallback.graph && <KeyValueGrid items={[
+        { label: "命中图节点", value: fallback.graph.name || fallback.graph.nodeId },
+        { label: "路由层", value: fallback.graph.stageId },
+        { label: "模型传递", value: `${fallback.graph.requestedModel} → ${fallback.graph.upstreamModel}` },
+        { label: "有效权重 / 节点尝试", value: `${fallback.graph.weight} / ${fallback.graph.attempt}` },
+      ]} />}
       <section className="console-fallback-route" aria-label="完整路由变化">
         <div className="console-fallback-heading">
           <h4>完整路由变化</h4>

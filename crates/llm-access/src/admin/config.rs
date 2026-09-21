@@ -2,6 +2,9 @@
 
 use super::*;
 
+pub(super) static RUNTIME_CONFIG_UPDATE_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
 /// Secrets are exposed only by the access-checked admin configuration
 /// endpoints, not by the shared runtime config's general-purpose serialization.
 #[derive(serde::Serialize)]
@@ -56,6 +59,7 @@ pub(crate) async fn post_llm_gateway_config(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
+    let _guard = RUNTIME_CONFIG_UPDATE_LOCK.lock().await;
     let current = match state.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
         Err(_) => return internal_error("Failed to load llm gateway config").into_response(),
@@ -103,6 +107,13 @@ pub(crate) fn apply_runtime_config_update(
     current: AdminRuntimeConfig,
     request: UpdateAdminRuntimeConfig,
 ) -> Result<AdminRuntimeConfig, AdminHttpError> {
+    let fallback_services = match request.fallback_services {
+        Some(services) => {
+            core_store::normalize_fallback_services(services, &current.fallback_services)
+                .map_err(bad_request)?
+        },
+        None => current.fallback_services,
+    };
     let codex_turn_state = request.codex_turn_state.unwrap_or(current.codex_turn_state);
     let proxy_groups = request.proxy_groups.unwrap_or(current.proxy_groups);
     codex_turn_state
@@ -652,6 +663,7 @@ pub(crate) fn apply_runtime_config_update(
     )?;
 
     Ok(AdminRuntimeConfig {
+        fallback_services,
         codex_turn_state,
         proxy_groups,
         global_request_rpm_limit,

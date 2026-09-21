@@ -65,6 +65,14 @@ impl PrimaryPool {
 }
 
 pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) -> bool {
+    if let Some(graph) = &key.codex_fallback.graph {
+        return graph
+            .stages
+            .iter()
+            .flat_map(|stage| &stage.nodes)
+            .any(|node| node.enabled);
+    }
+
     key.codex_fallback.targets.iter().any(|target| {
         (target.provider_type == "cursor" && !config.moderation_fallback_api_key.is_empty())
             || config
@@ -135,7 +143,10 @@ pub async fn dispatch_codex_proxy(
             },
         };
     let id = uuid::Uuid::new_v4().to_string();
-    let mut ids: Vec<_> = (0..=key.codex_fallback.targets.len().clamp(1, 8))
+    let mut ids: Vec<_> = (0..=key.codex_fallback.graph.as_ref().map_or_else(
+        || key.codex_fallback.targets.len().clamp(1, 8),
+        |graph| graph.attempt_capacity(),
+    ))
         .map(|index| format!("llm-usage-{id}-{index}"))
         .collect();
     if let Some(root) = super::super::request_usage::current_id() {

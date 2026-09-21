@@ -1,6 +1,82 @@
 use super::{super::PostgresControlRepository, *};
 
 #[tokio::test]
+async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restart() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_test_key_bundle(&url).await.expect("fixture");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let mut config = repo.get_admin_runtime_config().await.expect("config");
+    config.fallback_services = llm_access_core::store::normalize_fallback_services(
+        vec![serde_json::from_value(serde_json::json!({
+            "id":"service", "name":"Test", "base_url":"https://example.test/v1",
+            "protocol":"responses", "api_key":"test-service-secret"
+        }))
+        .expect("service")],
+        &[],
+    )
+    .expect("normalize");
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("save catalog");
+    let graph: llm_access_core::store::FallbackGraph = serde_json::from_value(serde_json::json!({
+        "entry":"first", "stages":[{"id":"first", "name":"First", "strategy":"weighted", "nodes":[
+            {"id":"node", "provider_type":"custom", "service_id":"service", "weight":100,
+             "models":[{"model":"caller-model", "upstream_model":"vendor-model", "weight":30}],
+             "policy":{"retries":2, "total_timeout_seconds":60}}
+        ]}]
+    }))
+    .expect("graph");
+    graph.validate().expect("valid graph");
+    let expected = llm_access_core::store::CodexFallbackConfig {
+        enabled: true,
+        targets: vec![],
+        graph: Some(graph),
+        ..Default::default()
+    };
+    repo.patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
+        codex_fallback: Some(expected.clone()),
+        updated_at_ms: 10,
+        ..Default::default()
+    })
+    .await
+    .expect("patch")
+    .expect("key");
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("restart");
+    assert_eq!(
+        restarted
+            .authenticate_bearer_secret("secret")
+            .await
+            .expect("auth")
+            .expect("key")
+            .codex_fallback,
+        expected
+    );
+    let saved = restarted
+        .get_admin_runtime_config()
+        .await
+        .expect("config reload");
+    assert_eq!(saved.fallback_services[0].api_key, "test-service-secret");
+    assert!(!serde_json::to_string(&saved)
+        .expect("valid test fixture")
+        .contains("test-service-secret"));
+    let mut record = crate::records::RuntimeConfigRecord::default();
+    record.apply_admin_runtime_config(&saved);
+    let encoded = serde_json::to_vec(&record).expect("private cache serialization");
+    let decoded: crate::records::RuntimeConfigRecord =
+        serde_json::from_slice(&encoded).expect("valid test fixture");
+    assert_eq!(decoded.fallback_services[0].api_key, "test-service-secret");
+}
+
+#[tokio::test]
 async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
     let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");

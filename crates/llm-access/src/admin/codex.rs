@@ -75,6 +75,10 @@ pub(crate) async fn create_llm_gateway_key(
         Ok(config) => config,
         Err(message) => return bad_request(message).into_response(),
     };
+    if let Err(response) = fallback_services::validate_graph_services(&state, &codex_fallback).await
+    {
+        return response.into_response();
+    }
     let secret = generate_secret();
     if request.cursor_cache_hit_rate_bps > 10_000 {
         return bad_request("cursor_cache_hit_rate_bps must be between 0 and 10000")
@@ -125,6 +129,11 @@ pub(crate) async fn patch_llm_gateway_key(
         Ok(patch) => patch,
         Err(response) => return response.into_response(),
     };
+    if let Some(policy) = &patch.codex_fallback {
+        if let Err(response) = fallback_services::validate_graph_services(&state, policy).await {
+            return response.into_response();
+        }
+    }
     match state.admin_key_store.patch_admin_key(&key_id, patch).await {
         Ok(Some(key)) => match resolve_key_effective_kiro_cache_policy(&state, key).await {
             Ok(key) => Json(key).into_response(),

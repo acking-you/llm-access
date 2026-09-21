@@ -156,6 +156,8 @@ pub struct KeyUsageRollup {
 /// Runtime configuration row.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuntimeConfigRecord {
+    #[serde(default, serialize_with = "serialize_fallback_services")]
+    pub fallback_services: Vec<core_store::FallbackService>,
     /// Global turn-state policy.
     #[serde(default)]
     pub codex_turn_state: core_store::CodexTurnStateConfig,
@@ -530,9 +532,23 @@ fn default_global_request_rpm_limit_record() -> i64 {
     core_store::default_global_request_rpm_limit() as i64
 }
 
+fn serialize_fallback_services<S: serde::Serializer>(
+    services: &[core_store::FallbackService],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(
+        &services
+            .iter()
+            .map(core_store::FallbackService::storage_value)
+            .collect::<Vec<_>>(),
+        serializer,
+    )
+}
+
 impl Default for RuntimeConfigRecord {
     fn default() -> Self {
         Self {
+            fallback_services: Vec::new(),
             codex_turn_state: Default::default(),
             proxy_groups: Vec::new(),
             id: "default".to_string(),
@@ -656,6 +672,7 @@ impl RuntimeConfigRecord {
     /// Convert the storage row into the admin response view.
     pub fn to_admin_runtime_config(&self) -> AdminRuntimeConfig {
         AdminRuntimeConfig {
+            fallback_services: self.fallback_services.clone(),
             codex_turn_state: self.codex_turn_state.clone(),
             proxy_groups: self.proxy_groups.clone(),
             auth_cache_ttl_seconds: self.auth_cache_ttl_seconds as u64,
@@ -769,6 +786,7 @@ impl RuntimeConfigRecord {
 
     /// Apply the admin-visible config fields and preserve internal-only fields.
     pub fn apply_admin_runtime_config(&mut self, config: &AdminRuntimeConfig) {
+        self.fallback_services = config.fallback_services.clone();
         self.id = "default".to_string();
         self.auth_cache_ttl_seconds = config.auth_cache_ttl_seconds as i64;
         self.max_request_body_bytes = config.max_request_body_bytes as i64;

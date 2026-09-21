@@ -57,7 +57,7 @@ pub(super) async fn dispatch(
         &mut meta,
         &json!({
             "codex_key_route": {"mode": "model_chain", "codex_account_dispatch": false,
-                "targets": key.codex_fallback.targets, "gateway_moderation": "bypassed"},
+                "targets": key.codex_fallback.targets, "graph_enabled": key.codex_fallback.graph.is_some(), "gateway_moderation": "bypassed"},
             "special_request_type": "codex_key_fallback",
         })
         .to_string(),
@@ -75,7 +75,7 @@ pub(super) async fn dispatch(
             "codex_request_chain": automatic.chain,
             "codex_key_route": {"mode":"model_chain", "trigger":automatic.trigger,
                 "gateway_moderation":"bypassed", "codex_account_dispatch":false,
-                "targets":key.codex_fallback.targets},
+                "targets":key.codex_fallback.targets, "graph_enabled":key.codex_fallback.graph.is_some()},
         })
         .to_string(),
     );
@@ -206,7 +206,11 @@ pub(super) async fn dispatch(
         .request_limiter
         .try_acquire(format!("fallback:{}", key.key_id), None, None)
         .expect("unlimited fallback scope");
-    let fallback_config = ModerationFallbackConfig::for_key(&config, &key);
+    let fallback_config = ModerationFallbackConfig::for_key(
+        &config,
+        &key,
+        original_model.as_deref().unwrap_or_default(),
+    );
     let capture_success_details =
         key.codex_full_request_logging_enabled || meta.structured_review_context.is_some();
     dispatch_moderation_fallback(ModerationFallbackInput {

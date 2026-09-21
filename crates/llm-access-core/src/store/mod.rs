@@ -14,6 +14,12 @@ pub use codex_session_capacity::CodexSessionCapacityConfig;
 mod codex_session_snapshot;
 pub use codex_session_snapshot::CodexSessionSnapshot;
 mod codex_fallback;
+mod fallback_graph;
+pub use fallback_graph::{
+    normalize_fallback_services, FallbackGraph, FallbackModelRule, FallbackNode,
+    FallbackNodePolicy, FallbackRoutingStrategy, FallbackService, FallbackServiceProtocol,
+    FallbackStage,
+};
 mod codex_reset_credit;
 mod codex_status;
 mod codex_turn_state;

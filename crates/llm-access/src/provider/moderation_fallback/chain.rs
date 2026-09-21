@@ -7,6 +7,11 @@ const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 struct Chain {
+    nodes: Option<Vec<graph::NodeContext>>,
+    node_attempt: u8,
+    node_started: tokio::time::Instant,
+    retry_at: Option<tokio::time::Instant>,
+    terminated: bool,
     input: ModerationFallbackInput,
     targets: Vec<ModerationFallbackTarget>,
     invocation_id: String,
@@ -26,7 +31,16 @@ impl Chain {
             model: input.config.model.clone(),
         }];
         targets.extend(input.config.additional_targets.clone());
+        let nodes = input.config.graph.as_ref().map(|plan| {
+            targets = plan.iter().map(|entry| entry.target.clone()).collect();
+            plan.iter().map(|entry| entry.node.clone()).collect()
+        });
         Self {
+            nodes,
+            node_attempt: 0,
+            node_started: tokio::time::Instant::now(),
+            retry_at: None,
+            terminated: false,
             input,
             targets,
             invocation_id: uuid::Uuid::new_v4().to_string(),
@@ -39,17 +53,28 @@ impl Chain {
     }
 
     fn has_next(&self) -> bool {
-        self.next_index < self.targets.len()
+        !self.terminated && (self.retry_at.is_some() || self.next_index < self.targets.len())
     }
 
     async fn next(&mut self) -> Response {
-        self.active_index = self.next_index;
-        let target = &self.targets[self.next_index];
+        let retry = self.retry_at.take();
+        if let Some(at) = retry {
+            tokio::time::sleep_until(at).await;
+            self.node_attempt += 1;
+        } else {
+            self.active_index = self.next_index;
+            self.node_attempt = 0;
+            self.node_started = tokio::time::Instant::now();
+        }
+        let target = &self.targets[self.active_index];
         // One Antigravity account owns independent model allowances. Give its
         // data plane the contiguous, key-authorized chain so it can select the
         // funded model before dispatch and avoid retrying account/model pairs.
-        let mut group_end = self.next_index + 1;
-        if self.input.key.codex_fallback.enabled && target.provider_type == "antigravity" {
+        let mut group_end = self.active_index + 1;
+        if self.nodes.is_none()
+            && self.input.key.codex_fallback.enabled
+            && target.provider_type == "antigravity"
+        {
             while let Some(next) = self.targets.get(group_end) {
                 if next.provider_type != target.provider_type
                     || next.base_url != target.base_url
@@ -61,12 +86,36 @@ impl Chain {
             }
         }
         let mut input = self.input.clone();
+        let mut node = self
+            .nodes
+            .as_ref()
+            .map(|nodes| nodes[self.active_index].clone());
+        if let Some(node) = &mut node {
+            node.deadline = node
+                .policy
+                .total_timeout_seconds
+                .map(|seconds| self.node_started + Duration::from_secs(seconds));
+            if let Some(effort) = node.policy.reasoning_effort {
+                input.key.reasoning_effort = effort;
+            }
+            if let Some(seconds) = node.policy.headers_timeout_seconds {
+                input.key.codex_fallback.first_output_timeout_seconds = Some(seconds);
+            }
+            merge_routing_diagnostics_json(&mut input.usage_meta, &json!({"fallback_graph": {
+                "stage_id":node.stage_id, "node_id":node.node_id, "node_name":node.name,
+                "service_id":node.service_id, "requested_model":node.requested_model,
+                "upstream_model":target.model, "priority":node.priority, "effective_weight":node.weight,
+                "node_attempt": self.node_attempt + 1, "headers_timeout_seconds":node.policy.headers_timeout_seconds,
+            }}).to_string());
+        }
         input.config = ModerationFallbackConfig {
+            graph: None,
+            node,
             base_url: target.base_url.clone(),
             api_key: target.api_key.clone(),
             model: target.model.clone(),
             provider_type: target.provider_type.clone(),
-            additional_targets: self.targets[self.next_index + 1..group_end].to_vec(),
+            additional_targets: self.targets[self.active_index + 1..group_end].to_vec(),
         };
         if let Some(mut chain) = input
             .usage_meta
@@ -93,8 +142,19 @@ impl Chain {
         }
         self.executed_attempts += 1;
         let mut trace = new_moderation_fallback_trace(&input);
+        if input
+            .config
+            .node
+            .as_ref()
+            .is_some_and(|node| node.protocol.is_some())
+        {
+            // External services do not produce an internal gateway Usage event.
+            trace.cursor_usage_event_id.clear();
+        }
         trace.invocation_id.clone_from(&self.invocation_id);
-        self.next_index = group_end;
+        if retry.is_none() {
+            self.next_index = group_end;
+        }
         merge_routing_diagnostics_json(
             &mut input.usage_meta,
             &json!({
@@ -115,7 +175,7 @@ impl Chain {
         dispatch_fallback_attempt(input, trace).await
     }
 
-    fn failed(&mut self, status: u16, message: String) {
+    fn failed(&mut self, status: u16, message: String, retry_after: Option<Duration>) {
         let target = &self.targets[self.active_index];
         let trace = self.trace.as_ref().expect("attempt has trace");
         self.failures.push(json!({
@@ -126,12 +186,49 @@ impl Chain {
             "error": message.chars().take(2048).collect::<String>(),
             "source_usage_event_id": trace.source_usage_event_id,
             "provider_usage_event_id": trace.cursor_usage_event_id,
+            "node_id": self.nodes.as_ref().map(|nodes| &nodes[self.active_index].node_id),
+            "node_attempt": self.node_attempt + 1,
         }));
+        if let Some(nodes) = &self.nodes {
+            let policy = &nodes[self.active_index].policy;
+            if policy.retry_statuses.contains(&status) && self.node_attempt < policy.retries {
+                let multiplier =
+                    if policy.exponential_backoff { 1u64 << self.node_attempt } else { 1 };
+                let delay = Duration::from_millis(
+                    policy.retry_delay_ms.saturating_mul(multiplier).min(60_000),
+                )
+                .max(retry_after.unwrap_or_default());
+                let at = tokio::time::Instant::now() + delay.min(Duration::from_secs(3600));
+                if delay <= Duration::from_secs(3600)
+                    && policy
+                        .total_timeout_seconds
+                        .is_none_or(|seconds| at < self.node_started + Duration::from_secs(seconds))
+                {
+                    self.retry_at = Some(at);
+                    return;
+                }
+            }
+            self.terminated =
+                !policy.fallback_statuses.is_empty() && !policy.fallback_statuses.contains(&status);
+        }
     }
 }
 
 pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
     let mut chain = Chain::new(input);
+    if !chain.has_next() {
+        let trace = new_moderation_fallback_trace(&chain.input);
+        let protocol = resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
+        return fallback_preflight_failure(
+            &mut chain.input,
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No fallback node accepts the original request model",
+            "fallback_graph_no_matching_model",
+            &trace,
+        )
+        .await;
+    }
     loop {
         let response = chain.next().await;
         if response.status().is_success() {
@@ -141,9 +238,10 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
                 response
             };
         }
-        if !chain.has_next() || response.status().as_u16() == 499 {
+        if response.status().as_u16() == 499 {
             return response;
         }
+        let retry_after = response_retry_after(&response);
         let (status, message) = rejection(response).await;
         // A client disconnect is terminal. Do not spend another fallback
         // target on a request whose downstream has already gone away.
@@ -161,8 +259,46 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
                     .source_usage_event_id,
             );
         }
-        chain.failed(status, message);
+        chain.failed(status, message, retry_after);
+        if !chain.has_next() {
+            let protocol =
+                resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
+            let mut response = fallback_error_response(
+                protocol,
+                &chain.input.endpoint,
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                &chain
+                    .trace
+                    .as_ref()
+                    .expect("attempt trace")
+                    .source_usage_event_id,
+            );
+            if let Some(delay) = retry_after {
+                if let Ok(value) = delay.as_secs().to_string().parse() {
+                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+            }
+            return response;
+        }
     }
+}
+
+fn response_retry_after(response: &Response) -> Option<Duration> {
+    response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    httpdate::parse_http_date(value)
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::SystemTime::now()).ok())
+                })
+        })
 }
 
 async fn rejection(response: Response) -> (u16, String) {
@@ -253,7 +389,11 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             drop(chunks);
             let (status, message) = failure;
             if status == 499 || client_disconnect(&message) { return; }
-            chain.failed(status, message);
+            chain.failed(status, message, None);
+            if chain.input.key.codex_fallback.graph.as_ref().is_some_and(|graph| !graph.continue_after_stream_failure) {
+                yield Ok(terminal_error(&chain, status));
+                return;
+            }
             if chain.has_next() {
                 for chunk in continuation.next_attempt() { yield Ok(chunk); }
             }
@@ -269,10 +409,11 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 if response.status().is_success() && is_event_stream(response.headers()) {
                     continue 'attempt;
                 }
+                let retry_after = response_retry_after(&response);
                 let (status, message) = rejection(response).await;
                 let status = if (200..300).contains(&status) { 502 } else { status };
                 if status == 499 || client_disconnect(&message) { return; }
-                chain.failed(status, message);
+                chain.failed(status, message, retry_after);
                 if !chain.has_next() {
                     yield Ok(terminal_error(&chain, status));
                     return;

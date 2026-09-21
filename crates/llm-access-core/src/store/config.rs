@@ -44,6 +44,10 @@ use super::{
 /// Runtime config view shared by admin handlers and persistent stores.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AdminRuntimeConfig {
+    /// Reusable external fallback connections; API keys are
+    /// serialization-redacted.
+    #[serde(default)]
+    pub fallback_services: Vec<super::FallbackService>,
     /// Global background ticket collection and injection policy.
     #[serde(default)]
     pub codex_turn_state: super::CodexTurnStateConfig,
@@ -250,6 +254,7 @@ pub const fn default_global_request_rpm_limit() -> u64 {
 impl Default for AdminRuntimeConfig {
     fn default() -> Self {
         Self {
+            fallback_services: Vec::new(),
             codex_turn_state: Default::default(),
             proxy_groups: Vec::new(),
             auth_cache_ttl_seconds: DEFAULT_AUTH_CACHE_TTL_SECONDS,
@@ -345,6 +350,8 @@ impl Default for AdminRuntimeConfig {
 /// Admin request body for patching runtime config.
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 pub struct UpdateAdminRuntimeConfig {
+    /// Replace service catalog. An empty credential retains that service's key.
+    pub fallback_services: Option<Vec<super::FallbackService>>,
     /// Replace the global turn-state policy.
     pub codex_turn_state: Option<super::CodexTurnStateConfig>,
     /// Replace the reusable proxy groups.

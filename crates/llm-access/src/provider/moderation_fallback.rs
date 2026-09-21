@@ -2,6 +2,8 @@
 //! rejection.
 
 mod chain;
+mod custom_service;
+mod graph;
 
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
@@ -84,6 +86,8 @@ pub(super) struct ModerationFallbackInput {
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackConfig {
+    graph: Option<Vec<graph::GraphTarget>>,
+    node: Option<graph::NodeContext>,
     base_url: String,
     api_key: String,
     model: String,
@@ -92,7 +96,22 @@ pub(super) struct ModerationFallbackConfig {
 }
 
 impl ModerationFallbackConfig {
-    pub(super) fn for_key(config: &AdminRuntimeConfig, key: &AuthenticatedKey) -> Self {
+    pub(super) fn for_key(
+        config: &AdminRuntimeConfig,
+        key: &AuthenticatedKey,
+        model: &str,
+    ) -> Self {
+        if key.codex_fallback.graph.is_some() {
+            return Self {
+                graph: Some(graph::resolve(config, key, model)),
+                node: None,
+                base_url: String::new(),
+                api_key: String::new(),
+                model: model.to_string(),
+                provider_type: "custom".into(),
+                additional_targets: Vec::new(),
+            };
+        }
         let global = Self::from(config);
         let mut endpoints = vec![ModerationFallbackTarget {
             provider_type: global.provider_type,
@@ -128,6 +147,8 @@ impl ModerationFallbackConfig {
             .next()
             .expect("validated fallback chain is nonempty");
         Self {
+            graph: None,
+            node: None,
             base_url: first.base_url,
             api_key: first.api_key,
             model: first.model,
@@ -140,6 +161,8 @@ impl ModerationFallbackConfig {
 impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
     fn from(config: &AdminRuntimeConfig) -> Self {
         Self {
+            graph: None,
+            node: None,
             base_url: config.moderation_fallback_base_url.clone(),
             api_key: config.moderation_fallback_api_key.clone(),
             model: config.moderation_fallback_model.clone(),
@@ -305,11 +328,42 @@ async fn dispatch_fallback_attempt(
         diagnostics["moderation_fallback_chain"]["internal_stream_for_headers"] = json!(true);
         input.usage_meta.routing_diagnostics_json = Some(diagnostics.to_string());
     }
-    let upstream_url = match fallback_url(
-        &input.config.base_url,
-        input.response_adapter.upstream_endpoint(&input.endpoint),
-        input.query.as_deref(),
-    ) {
+    let custom = if input
+        .config
+        .node
+        .as_ref()
+        .is_some_and(|node| node.protocol.is_some())
+    {
+        match custom_service::prepare(&input, &upstream_body) {
+            Ok(prepared) => {
+                upstream_body = prepared.body.clone();
+                Some(prepared)
+            },
+            Err(message) => {
+                return fallback_preflight_failure(
+                    &mut input,
+                    protocol_family,
+                    StatusCode::BAD_REQUEST,
+                    &message,
+                    "fallback_node_protocol",
+                    &trace,
+                )
+                .await
+            },
+        }
+    } else {
+        None
+    };
+    let upstream_url = match custom
+        .as_ref()
+        .map(|prepared| Ok(prepared.url.clone()))
+        .unwrap_or_else(|| {
+            fallback_url(
+                &input.config.base_url,
+                input.response_adapter.upstream_endpoint(&input.endpoint),
+                input.query.as_deref(),
+            )
+        }) {
         Ok(url) => url,
         Err(message) => {
             return fallback_preflight_failure(
@@ -338,75 +392,122 @@ async fn dispatch_fallback_attempt(
 
     let mut request = FALLBACK_CLIENT
         .post(upstream_url)
-        .headers(forwarded_request_headers(&input.request_headers))
-        .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
-        .header("x-api-key", api_key)
-        .header(MODERATION_FALLBACK_HOP_HEADER, "1")
-        .header(llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER, &trace.trigger)
-        .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
-        .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
-        .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
-        .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
-        .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider)
         .header(header::CONTENT_TYPE, "application/json")
         .body(upstream_body.clone());
-    if let Some(chain) = &trace.request_chain {
-        request = request.header(
-            llm_access_core::usage::REQUEST_CHAIN_HEADER,
-            serde_json::to_string(&chain.header_view()).expect("request chain serializes"),
-        );
-    }
-    if input.config.provider_type == "cursor" {
-        if let Some(seconds) = input.key.codex_fallback.first_output_timeout_seconds {
+    if let Some(prepared) = &custom {
+        if prepared.protocol == llm_access_core::store::FallbackServiceProtocol::AnthropicMessages {
             request = request
-                .header("x-llm-access-upstream-headers-timeout-ms", seconds.saturating_mul(1000));
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01");
+            if let Some(beta) = input.request_headers.get("anthropic-beta") {
+                request = request.header("anthropic-beta", beta);
+            }
+        } else {
+            request = request.bearer_auth(api_key);
         }
+    } else {
         request = request
-            .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
-    }
-    request = request.header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str());
-    if input.config.provider_type == "antigravity" && !input.config.additional_targets.is_empty() {
-        request = request.header(
-            "x-llm-access-account-models",
-            serde_json::to_string(
-                &input
-                    .config
-                    .additional_targets
-                    .iter()
-                    .map(|target| &target.model)
-                    .collect::<Vec<_>>(),
-            )
-            .expect("model list JSON"),
-        );
-    }
-    if !trace.review_id.is_empty() {
-        request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
-    }
-    if protocol_family == ProtocolFamily::Anthropic
-        && !input.request_headers.contains_key("anthropic-version")
-    {
-        request = request.header("anthropic-version", "2023-06-01");
-    }
-
-    // The channel owns its retry and account-pool budget. A shorter outer
-    // headers deadline would cancel that work and advance to another model.
-    let response =
-        match send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None).await {
-            Ok(response) => response,
-            Err(error) => {
-                let message = format!("moderation fallback transport failed: {error}");
-                return fallback_preflight_failure(
-                    &mut input,
-                    protocol_family,
-                    StatusCode::BAD_GATEWAY,
-                    &message,
-                    "moderation_fallback_transport",
-                    &trace,
+            .headers(forwarded_request_headers(&input.request_headers))
+            .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+            .header("x-api-key", api_key)
+            .header(MODERATION_FALLBACK_HOP_HEADER, "1")
+            .header(llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER, &trace.trigger)
+            .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
+            .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
+            .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
+            .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
+            .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider);
+        if let Some(chain) = &trace.request_chain {
+            request = request.header(
+                llm_access_core::usage::REQUEST_CHAIN_HEADER,
+                serde_json::to_string(&chain.header_view()).expect("request chain serializes"),
+            );
+        }
+        if input.config.provider_type == "cursor" {
+            if let Some(seconds) = input.key.codex_fallback.first_output_timeout_seconds {
+                request = request.header(
+                    "x-llm-access-upstream-headers-timeout-ms",
+                    seconds.saturating_mul(1000),
+                );
+            }
+            request = request
+                .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
+        }
+        request =
+            request.header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str());
+        if input.config.provider_type == "antigravity"
+            && !input.config.additional_targets.is_empty()
+        {
+            request = request.header(
+                "x-llm-access-account-models",
+                serde_json::to_string(
+                    &input
+                        .config
+                        .additional_targets
+                        .iter()
+                        .map(|target| &target.model)
+                        .collect::<Vec<_>>(),
                 )
-                .await;
+                .expect("model list JSON"),
+            );
+        }
+        if !trace.review_id.is_empty() {
+            request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
+        }
+        if protocol_family == ProtocolFamily::Anthropic
+            && !input.request_headers.contains_key("anthropic-version")
+        {
+            request = request.header("anthropic-version", "2023-06-01");
+        }
+    }
+    // An explicit graph deadline bounds this node, including managed pool
+    // selection. Existing account-level deadlines remain enforced downstream.
+    let node = input.config.node.as_ref();
+    let headers_deadline = node
+        .and_then(|node| node.policy.headers_timeout_seconds)
+        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds));
+    let deadline = [headers_deadline, node.and_then(|node| node.deadline)]
+        .into_iter()
+        .flatten()
+        .min();
+    let sending = send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None);
+    let received = if let Some(deadline) = deadline {
+        match tokio::time::timeout_at(deadline, sending).await {
+            Ok(result) => {
+                result.map_err(|error| (StatusCode::BAD_GATEWAY, error.without_url().to_string()))
             },
-        };
+            Err(_) => Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "Fallback node headers or total deadline exceeded".to_string(),
+            )),
+        }
+    } else {
+        sending
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error.without_url().to_string()))
+    };
+    let response = match received {
+        Ok(response) => response,
+        Err((status, error)) => {
+            let message = format!("moderation fallback transport failed: {error}");
+            return fallback_preflight_failure(
+                &mut input,
+                protocol_family,
+                status,
+                &message,
+                "moderation_fallback_transport",
+                &trace,
+            )
+            .await;
+        },
+    };
     input.usage_meta.mark_upstream_headers();
+    let response = custom_service::transport_response(response, input.config.node.as_ref());
+    let response = if let Some(prepared) = custom {
+        custom_service::adapt(response, prepared, &target_model).await
+    } else {
+        response
+    };
 
     let mut status = response.status();
     let mut response_headers = response.headers().clone();
@@ -592,7 +693,7 @@ struct ModerationFallbackStreamingInput {
 }
 
 fn streaming_response(
-    response: reqwest::Response,
+    response: Response,
     response_headers: HeaderMap,
     mut streaming: ModerationFallbackStreamingInput,
 ) -> Response {
@@ -630,7 +731,7 @@ fn streaming_response(
 }
 
 fn passthrough_streaming_response(
-    response: reqwest::Response,
+    response: Response,
     response_headers: HeaderMap,
     protocol_family: ProtocolFamily,
     mut guard: ModerationFallbackStreamGuard,
@@ -683,7 +784,7 @@ fn passthrough_streaming_response(
 }
 
 fn chat_streaming_response(
-    response: reqwest::Response,
+    response: Response,
     mut response_headers: HeaderMap,
     tool_name_restore_map: BTreeMap<String, String>,
     mut guard: ModerationFallbackStreamGuard,
@@ -1139,49 +1240,21 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 }
 
 fn fallback_body_stream(
-    response: reqwest::Response,
+    response: Response,
 ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, io::Error>> + Send>> {
-    Box::pin(stream! {
-        let mut chunks = response.bytes_stream();
-        loop {
-            match tokio::time::timeout(FALLBACK_BODY_IDLE_TIMEOUT, chunks.next()).await {
-                Ok(Some(Ok(bytes))) => {
-
-                    yield Ok(bytes);
-                },
-                Ok(Some(Err(error))) => { yield Err(io::Error::other(error)); return; },
-                Ok(None) => return,
-                Err(_) => {
-                    yield Err(io::Error::new(io::ErrorKind::TimedOut, "moderation fallback response body timed out"));
-                    return;
-                },
-            }
-        }
-    })
+    // Raw transport enforces each node's deadlines before protocol conversion.
+    Box::pin(
+        response
+            .into_body()
+            .into_data_stream()
+            .map(|chunk| chunk.map_err(io::Error::other)),
+    )
 }
 
-async fn read_limited_body(response: reqwest::Response) -> Result<Bytes, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_FALLBACK_RESPONSE_BYTES as u64)
-    {
-        return Err("moderation fallback response is too large".to_string());
-    }
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = tokio::time::timeout(FALLBACK_BODY_IDLE_TIMEOUT, stream.next())
+async fn read_limited_body(response: Response) -> Result<Bytes, String> {
+    axum::body::to_bytes(response.into_body(), MAX_FALLBACK_RESPONSE_BYTES)
         .await
-        .map_err(|_| "moderation fallback response body timed out".to_string())?
-    {
-        let chunk =
-            chunk.map_err(|error| format!("moderation fallback response failed: {error}"))?;
-
-        if body.len().saturating_add(chunk.len()) > MAX_FALLBACK_RESPONSE_BYTES {
-            return Err("moderation fallback response is too large".to_string());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(body))
+        .map_err(|error| format!("fallback body incomplete or too large: {error}"))
 }
 
 fn completed_json_from_sse(bytes: &[u8], protocol: ProtocolFamily) -> Result<Bytes, String> {
@@ -1977,6 +2050,8 @@ mod tests {
             body: Bytes::from_static(br#"{"model":"grok-4.6"}"#),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig {
+                graph: None,
+                node: None,
                 base_url: "http://127.0.0.1:19090".into(),
                 api_key: "test".into(),
                 model: "grok-4.6".into(),

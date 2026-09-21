@@ -52,6 +52,7 @@ const SAMPLE_PNG_BASE64: &str =
 
 mod codex_alignment;
 mod codex_turn_state;
+mod fallback_graph;
 mod key_fallback;
 mod review_rate_limit;
 mod stream_completion;

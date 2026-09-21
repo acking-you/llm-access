@@ -31,6 +31,19 @@ const provider = {
   },
 };
 
+test("custom graph usage keeps original/alias identities without inventing an internal event", () => {
+  const result = moderationFallback({ id: "custom-attempt", model: "caller", routing_diagnostics_json: {
+    special_request_type: "codex_key_fallback",
+    fallback_graph: { stage_id: "first", node_id: "node-a", node_name: "Channel A", requested_model: "caller", upstream_model: "vendor", effective_weight: 30, node_attempt: 2 },
+    moderation_fallback: { target_provider: "custom", target_model: "vendor", trace: { source_usage_event_id: "custom-attempt", cursor_usage_event_id: "" } },
+  } });
+  assert.equal(result.graph.requestedModel, "caller");
+  assert.equal(result.graph.upstreamModel, "vendor");
+  assert.equal(result.graph.weight, 30);
+  assert.equal(result.graph.attempt, 2);
+  assert.deepEqual(fallbackRouteEventIds(result, "custom-attempt"), ["custom-attempt"]);
+});
+
 test("source fallback exposes the target and nested trace without inferring credential transport", () => {
   const result = moderationFallback(source);
   assert.equal(result.role, "source");

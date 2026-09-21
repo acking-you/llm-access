@@ -75,6 +75,8 @@ mod admin_moderation;
 mod codex;
 mod common;
 mod config;
+mod fallback_services;
+pub(crate) use fallback_services::*;
 mod managed_accounts;
 pub(crate) use managed_accounts::{
     normalize_new_account as normalize_new_managed_account, CreateManagedAccountRequest,

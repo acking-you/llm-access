@@ -15,6 +15,8 @@ pub struct CodexFallbackTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexFallbackConfig {
+    /// Explicit graph mode. Legacy targets must be empty when a graph is set.
+    pub graph: Option<super::FallbackGraph>,
     /// Legacy explicit fallback opt-in. This never bypasses Codex account
     /// selection; configured managed services enable automatic fallback too.
     pub enabled: bool,
@@ -30,6 +32,7 @@ pub struct CodexFallbackConfig {
 impl Default for CodexFallbackConfig {
     fn default() -> Self {
         Self {
+            graph: None,
             enabled: false,
             first_output_timeout_seconds: Some(10),
             targets: vec![
@@ -54,6 +57,13 @@ impl CodexFallbackConfig {
             .is_some_and(|seconds| seconds == 0 || seconds > 300)
         {
             return Err("first_output_timeout_seconds must be null or between 1 and 300");
+        }
+        if let Some(graph) = &self.graph {
+            if !self.targets.is_empty() {
+                return Err("codex_fallback cannot configure both graph and legacy targets");
+            }
+            graph.validate()?;
+            return Ok(self);
         }
         if self.targets.is_empty() || self.targets.len() > 8 {
             return Err("codex_fallback.targets must contain between 1 and 8 targets");

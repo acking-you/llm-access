@@ -14,6 +14,7 @@ export interface ModerationFallback {
   sourceKeyId: string;
   sourceProvider: string;
   transport: string;
+  graph: { stageId: string; nodeId: string; name: string; requestedModel: string; upstreamModel: string; weight: number; attempt: number } | null;
   attempt: number;
   targetCount: number;
   previousAttempts: { model: string; provider: string; status: string; error: string; sourceEventId: string; providerEventId: string }[];
@@ -95,10 +96,13 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
   const fallback = object(diagnostics.moderation_fallback);
   const trace = role === "source" ? object(fallback.trace) : fallback;
   const chain = object(diagnostics.moderation_fallback_chain);
+  const graph = object(diagnostics.fallback_graph);
   const targetModel = string(fallback.target_model) || string(row.mapped_model)
     || (role === "provider" ? string(row.model) : "");
   return {
     role,
+    graph: string(graph.node_id) ? { stageId: string(graph.stage_id), nodeId: string(graph.node_id), name: string(graph.node_name),
+      requestedModel: string(graph.requested_model), upstreamModel: string(graph.upstream_model), weight: number(graph.effective_weight), attempt: number(graph.node_attempt) } : null,
     billingScope: string(diagnostics.billing_scope),
     label: `${string(trace.trigger) === "codex_primary_error" ? "Codex 主链路回退" : string(trace.trigger) === "turn_state_unavailable" ? "缺票模型链" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
     targetModel,

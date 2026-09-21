@@ -417,6 +417,14 @@ fn router_with_global_limiter(
         .route("/version", get(version))
         .route("/admin/llm-gateway/turn-state", get(admin::get_codex_turn_state))
         .route(
+            "/admin/llm-gateway/fallback-services",
+            get(admin::list_fallback_services).post(admin::save_fallback_service),
+        )
+        .route(
+            "/admin/llm-gateway/fallback-services/{id}/models",
+            post(admin::probe_fallback_models),
+        )
+        .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),
         )
