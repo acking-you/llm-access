@@ -22,8 +22,17 @@ async fn upstream(
     State(fixture): State<Fixture>,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-    Json(body): Json<serde_json::Value>,
+    body: Bytes,
 ) -> Response {
+    let body = if headers
+        .get(header::CONTENT_ENCODING)
+        .is_some_and(|v| v == "zstd")
+    {
+        zstd::stream::decode_all(std::io::Cursor::new(body)).expect("decode native body")
+    } else {
+        body.to_vec()
+    };
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("fixture JSON");
     let channel = if uri.path().starts_with("/v1/") {
         if headers
             .get(header::AUTHORIZATION)
@@ -153,7 +162,7 @@ async fn setup(
         policy.targets.clear();
         policy.graph = Some(graph);
     }
-    let state = super::super::ProviderState::new_with_config_store(
+    let mut state = super::super::ProviderState::new_with_config_store(
         store.clone(),
         Arc::new(EmptyProviderRouteStore),
         Arc::new(StaticAdminConfigStore {
@@ -183,6 +192,12 @@ async fn setup(
             },
         }),
     );
+    let mut admin = test_review_admin_key().await;
+    admin.id = "key-usage".into();
+    admin.moderation_enabled = false;
+    state.set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+        key: admin,
+    }));
     (state, store, server)
 }
 
@@ -594,4 +609,255 @@ async fn inner_routes_share_node_deadline_and_respect_fallback_statuses() {
         );
         server.abort();
     }
+}
+
+fn explicit_native_graph(first: serde_json::Value) -> serde_json::Value {
+    json!({"start_from_graph":true, "entry":"first", "stages":[
+        {"id":"first","name":"Custom first","next":"native","nodes":[first]},
+        {"id":"native","name":"Codex pool","next":"last","nodes":[
+            {"id":"codex","provider_type":"codex","models":[{"model":"*"}]}]},
+        {"id":"last","name":"Last","nodes":[node("b",None)]}
+    ]})
+}
+
+#[tokio::test]
+async fn explicit_fallback_entry_uses_custom_without_native_and_records_one_root() {
+    for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"] {
+        for stream in [false, true] {
+            let fixture = Fixture::default();
+            let (state, store, server) =
+                setup(fixture.clone(), explicit_native_graph(node("a", Some("alias"))), &[
+                    ("a", FallbackServiceProtocol::Responses),
+                    ("b", FallbackServiceProtocol::Responses),
+                ])
+                .await;
+            let (status, body) = invoke(state, endpoint, stream).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint} {body}");
+            assert!(body.contains("hello"), "{body}");
+            assert_eq!(fixture.calls.lock().expect("calls").len(), 1);
+            wait_for_usage_event_count(&store, 1).await;
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(events.len(), 1, "custom success must not create a synthetic Codex attempt");
+            let diag: serde_json::Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("json");
+            assert_eq!(diag["codex_request_chain"]["attempt"], 0);
+            assert_eq!(diag["fallback_graph"]["requested_model"], "gpt-5.5");
+            assert_eq!(diag["graph_admission"]["validated"], true);
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_fallback_crosses_native_boundary_and_honors_terminal_policy() {
+    for (stream, stop) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture {
+            failures: Arc::new(if stream { HashSet::new() } else { HashSet::from(["a".into()]) }),
+            stream_failures: Arc::new(if stream {
+                HashSet::from(["a".into()])
+            } else {
+                HashSet::new()
+            }),
+            ..Default::default()
+        };
+        let mut first = node("a", Some("alias"));
+        if stop {
+            first["policy"] = json!({"fallback_statuses":[429]});
+        }
+        let (state, store, server) = setup(fixture.clone(), explicit_native_graph(first), &[
+            ("a", FallbackServiceProtocol::Responses),
+            ("b", FallbackServiceProtocol::Responses),
+        ])
+        .await;
+        let (status, body) = invoke(state, "/v1/responses", stream).await;
+        if !stop {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("hello"), "{body}");
+        }
+        let calls = fixture.calls.lock().expect("calls");
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            if stop { vec!["a"] } else { vec!["a", "b"] }
+        );
+        drop(calls);
+        wait_for_usage_event_count(&store, if stop { 1 } else { 3 }).await;
+        let events = store.usage_events.lock().expect("events");
+        assert_eq!(events.len(), if stop { 1 } else { 3 });
+        let attempts: Vec<_> = events
+            .iter()
+            .map(|e| {
+                serde_json::from_str::<serde_json::Value>(
+                    e.routing_diagnostics_json.as_deref().expect("diag"),
+                )
+                .expect("json")["codex_request_chain"]["attempt"]
+                    .as_u64()
+                    .expect("attempt")
+            })
+            .collect();
+        assert_eq!(attempts, if stop { vec![0] } else { vec![0, 1, 2] });
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.full_request_json.is_some())
+                .count(),
+            1
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_fallback_graph_enforces_key_concurrency_and_fails_closed_without_policy() {
+    let fixture = Fixture::default();
+    let (mut state, store, server) = setup(
+        fixture.clone(),
+        explicit_native_graph(node("a", None)),
+        &[("a", FallbackServiceProtocol::Responses)],
+    )
+    .await;
+    let held = state
+        .request_limiter
+        .try_acquire("key:key-usage".into(), Some(1), None)
+        .expect("permit");
+    assert_eq!(
+        invoke(state.clone(), "/v1/responses", false).await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(held);
+    state.set_admin_key_store(Arc::new(llm_access_core::store::EmptyAdminKeyStore));
+    assert_eq!(invoke(state, "/v1/responses", false).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fixture.calls.lock().expect("calls").is_empty());
+    assert_eq!(store.usage_events.lock().expect("events").len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "serialize the process-global native fixture endpoint"
+)]
+async fn explicit_fallback_custom_failure_reaches_real_native_pool_once() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("env lock");
+    let fixture = Fixture {
+        failures: Arc::new(HashSet::from(["a".into()])),
+        ..Default::default()
+    };
+    let (mut state, store, server) =
+        setup(fixture.clone(), explicit_native_graph(node("a", Some("alias"))), &[
+            ("a", FallbackServiceProtocol::Responses),
+            ("b", FallbackServiceProtocol::Responses),
+        ])
+        .await;
+    let config = state
+        .admin_config_store
+        .get_admin_runtime_config()
+        .await
+        .expect("config");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var(
+        "CODEX_UPSTREAM_BASE_URL",
+        format!("{}/native", config.moderation_fallback_base_url),
+    );
+    let mut route = codex_route_for_account("native-graph", "native-token");
+    route.request_max_concurrency = Some(1);
+    state.route_store = Arc::new(StaticRouteStore {
+        codex_route: route,
+        kiro_route: static_kiro_route(),
+    });
+    let (status, body) = invoke(state, "/v1/responses", false).await;
+    match previous {
+        Some(v) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", v),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    };
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("hello"), "{body}");
+    let calls = fixture.calls.lock().expect("calls");
+    assert_eq!(
+        calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        ["a", "native"],
+        "events: {:?}",
+        store
+            .usage_events
+            .lock()
+            .expect("events")
+            .iter()
+            .map(|e| (&e.error_class, &e.error_message, &e.routing_diagnostics_json))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(calls[1].2["model"], "gpt-5.5", "external alias must not leak into Codex");
+    drop(calls);
+    wait_for_usage_event_count(&store, 2).await;
+    let events = store.usage_events.lock().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].account_name.as_deref(), Some("native-graph"));
+    let diag: serde_json::Value =
+        serde_json::from_str(events[1].routing_diagnostics_json.as_deref().expect("diag"))
+            .expect("json");
+    assert_eq!(diag["fallback_graph"]["node_id"], "codex");
+    assert_ne!(diag["billing_scope"], "fallback_observation");
+    assert_eq!(diag["codex_request_chain"]["attempt"], 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_fallback_rejects_upstream_bound_history_before_any_provider() {
+    let fixture = Fixture::default();
+    let (state, store, server) =
+        setup(fixture.clone(), explicit_native_graph(node("a", None)), &[(
+            "a",
+            FallbackServiceProtocol::Responses,
+        )])
+        .await;
+    let response = super::super::provider_entry(state, Request::builder().method("POST").uri("/v1/responses")
+        .header(header::AUTHORIZATION,"Bearer codex-secret").header(header::CONTENT_TYPE,"application/json")
+        .body(Body::from(json!({"model":"gpt-5.5","input":"hello","previous_response_id":"upstream-private"}).to_string())).expect("request")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(fixture.calls.lock().expect("calls").is_empty());
+    assert_eq!(store.usage_events.lock().expect("events").len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_fallback_existing_ban_cannot_be_bypassed_by_custom_entry() {
+    let fixture = Fixture::default();
+    let (mut state, store, server) = setup(
+        fixture.clone(),
+        explicit_native_graph(node("a", None)),
+        &[("a", FallbackServiceProtocol::Responses)],
+    )
+    .await;
+    store
+        .moderation_snapshot
+        .lock()
+        .expect("snapshot")
+        .banned_sessions
+        .push(llm_access_core::store::ModerationBannedSessionRef {
+            session_key: "codex:key-usage:blocked-session".into(),
+            hit_key: "blocked-review".into(),
+            review_confirmed: true,
+        });
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("reload");
+    state.set_moderation_gate(gate);
+    let response = super::super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("session-id", "blocked-session")
+            .body(Body::from(json!({"model":"gpt-5.5","input":"hello"}).to_string()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(fixture.calls.lock().expect("calls").is_empty());
+    assert!(store.usage_events.lock().expect("events")[0].session_blocked);
+    server.abort();
 }

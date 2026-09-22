@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { RouteGraph } from "./fallback-graph";
+import { API_ENTRY, type RouteGraph } from "./fallback-graph";
 
 interface Connection {
   from: string;
@@ -12,7 +12,7 @@ export function useFallbackConnections(graph: RouteGraph) {
   const scene = useRef<HTMLDivElement>(null);
   const [paths, setPaths] = useState<Connection[]>([]);
   const topology = JSON.stringify([
-    { from: "entry", to: graph.entry },
+    { from: API_ENTRY, to: graph.entry },
     ...graph.stages.map((stage) => ({ from: stage.id, to: stage.next })),
   ]);
 

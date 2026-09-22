@@ -165,6 +165,8 @@ impl Chain {
             }}).to_string());
         }
         input.config = ModerationFallbackConfig {
+            stopped: input.config.stopped.clone(),
+            progress: input.config.progress.clone(),
             graph: None,
             node,
             base_url: target.base_url.clone(),
@@ -189,6 +191,9 @@ impl Chain {
             })
         {
             chain.attempt += self.executed_attempts;
+            if let Some(progress) = &input.config.progress {
+                *progress.lock() = chain.attempt;
+            }
             chain.previous_usage_event_id = chain
                 .attempt
                 .checked_sub(1)
@@ -272,6 +277,11 @@ impl Chain {
             }
             self.terminated =
                 !policy.fallback_statuses.is_empty() && !policy.fallback_statuses.contains(&status);
+            if self.terminated {
+                if let Some(stopped) = &self.input.config.stopped {
+                    stopped.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
             self.next_managed_route =
                 !self.terminated && self.managed_index + 1 < resolved.managed_routes.len();
         }
@@ -455,6 +465,9 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             if status == 499 || client_disconnect(&message) { return; }
             chain.failed(status, message, None);
             if !chain.continue_after_stream_failure {
+                if let Some(stopped) = &chain.input.config.stopped {
+                    stopped.store(true, std::sync::atomic::Ordering::Release);
+                }
                 yield Ok(terminal_error(&chain, status));
                 return;
             }

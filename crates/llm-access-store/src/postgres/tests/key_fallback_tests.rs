@@ -26,7 +26,7 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
         .await
         .expect("save catalog");
     let graph: llm_access_core::store::FallbackGraph = serde_json::from_value(serde_json::json!({
-        "entry":"first", "stages":[{"id":"first", "name":"First", "strategy":"weighted", "nodes":[
+        "start_from_graph":true, "entry":"first", "stages":[{"id":"first", "name":"First", "next":"native", "strategy":"weighted", "nodes":[
             {"id":"node", "provider_type":"custom", "service_id":"service", "weight":100,
              "models":[{"model":"caller-model", "upstream_model":"vendor-model", "weight":30}],
              "policy":{"retries":2, "total_timeout_seconds":60}},
@@ -34,7 +34,7 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
              "managed_routing":{"strategy":"round_robin","routes":[
                 {"id":"build","provider":"grok","model":"grok-4.6","weight":30},
                 {"id":"bot","provider":"grok_bot","model":"grok-4.20","weight":70}]}}
-        ]}]
+        ]},{"id":"native","name":"Codex pool","nodes":[{"id":"native-node","provider_type":"codex","models":[{"model":"*"}]}]}]
     }))
     .expect("graph");
     graph.validate().expect("valid graph");

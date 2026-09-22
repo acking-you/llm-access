@@ -77,6 +77,8 @@ pub(super) struct ModerationFallbackInput {
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackConfig {
+    pub(super) stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(super) progress: Option<Arc<parking_lot::Mutex<usize>>>,
     graph: Option<Vec<graph::ResolvedTarget>>,
     node: Option<graph::NodeContext>,
     base_url: String,
@@ -94,6 +96,8 @@ impl ModerationFallbackConfig {
     ) -> Self {
         if key.codex_fallback.graph.is_some() {
             return Self {
+                stopped: None,
+                progress: None,
                 graph: Some(graph::resolve(config, key, model)),
                 node: None,
                 base_url: String::new(),
@@ -138,6 +142,8 @@ impl ModerationFallbackConfig {
             .next()
             .expect("validated fallback chain is nonempty");
         Self {
+            stopped: None,
+            progress: None,
             graph: None,
             node: None,
             base_url: first.base_url,
@@ -152,6 +158,8 @@ impl ModerationFallbackConfig {
 impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
     fn from(config: &AdminRuntimeConfig) -> Self {
         Self {
+            stopped: None,
+            progress: None,
             graph: None,
             node: None,
             base_url: config.moderation_fallback_base_url.clone(),
@@ -2049,6 +2057,8 @@ mod tests {
             body: Bytes::from_static(br#"{"model":"grok-4.7"}"#),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig {
+                stopped: None,
+                progress: None,
                 graph: None,
                 node: None,
                 base_url: "http://127.0.0.1:19090".into(),

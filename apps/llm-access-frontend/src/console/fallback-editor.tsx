@@ -13,7 +13,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { gatewayApi } from "./gateway-api";
 import { asArray, type JsonObject } from "./model";
 import {
+  API_ENTRY,
   graphErrors,
+  explicitGraph,
+  nativeStage,
+  connectStages,
   graphId,
   matchingRule,
   moveNode,
@@ -51,7 +55,7 @@ export default function GraphEditor({
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
 }) {
-  const [graph, setGraph] = useState(initial);
+  const [graph, setGraph] = useState(() => explicitGraph(initial));
   const [selected, setSelected] = useState(
     initial.stages[0]?.nodes[0]?.id ?? "",
   );
@@ -120,7 +124,8 @@ export default function GraphEditor({
     [graph],
   );
   const count = graph.stages.reduce(
-    (sum, stage) => sum + stage.nodes.length,
+    (sum, stage) =>
+      sum + stage.nodes.filter((node) => node.provider_type !== "codex").length,
     0,
   );
 
@@ -162,7 +167,7 @@ export default function GraphEditor({
       discoveryAbort.current?.abort();
       discoveryRequest.current += 1;
     };
-  }, [node?.service_id]);
+  }, [node?.id, node?.service_id]);
 
   const updateNode = (patch: Partial<RouteNode>) =>
     setGraph((current) => patchNode(current, selected, patch));
@@ -244,15 +249,18 @@ export default function GraphEditor({
     setSelected("");
     setStageSelection(next ?? "");
   };
-  const connect = (target: string) => {
-    if (!connectFrom) {
+  const connect = (target: string, source = connectFrom) => {
+    if (!source) {
       setStageSelection(target);
       setSelected("");
       return;
     }
-    if (connectFrom === "entry")
-      setGraph((current) => ({ ...current, entry: target }));
-    else updateStage(connectFrom, { next: target });
+    if (source === target) {
+      setError("不能连接到自身。");
+      setConnectFrom(null);
+      return;
+    }
+    setGraph((current) => connectStages(current, source, target));
     setConnectFrom(null);
   };
   const saveService = async () => {
@@ -307,11 +315,13 @@ export default function GraphEditor({
         },
       );
       if (requestId === discoveryRequest.current)
-        setDiscovered(
-          asArray(result.models).filter(
-            (item): item is string => typeof item === "string",
+        setDiscovered([
+          ...new Set(
+            asArray(result.models).filter(
+              (item): item is string => typeof item === "string",
+            ),
           ),
-        );
+        ]);
     } catch (cause) {
       if (!controller.signal.aborted && requestId === discoveryRequest.current)
         setError(String(cause));
@@ -319,6 +329,9 @@ export default function GraphEditor({
       if (requestId === discoveryRequest.current) setDiscovering(false);
     }
   };
+  const filteredModels = discovered.filter((model) =>
+    model.toLowerCase().includes(modelSearch.toLowerCase()),
+  );
   const addModel = (name = "") => {
     if (
       node &&
@@ -348,7 +361,8 @@ export default function GraphEditor({
       aria-labelledby="fb-title"
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        if (connectFrom) setConnectFrom(null);
+        else onClose();
       }}
     >
       <div className="fb-workspace">
@@ -361,7 +375,9 @@ export default function GraphEditor({
             <h2 id="fb-title">Fallback 编排</h2>
           </div>
           <span className="fb-counter">
-            {graph.stages.length} 层 / {count} 节点
+            {graph.stages.length} 层 /{" "}
+            {graph.stages.reduce((sum, stage) => sum + stage.nodes.length, 0)}{" "}
+            节点
           </span>
           <button
             type="button"
@@ -391,12 +407,42 @@ export default function GraphEditor({
           <button
             type="button"
             className="ghost"
-            disabled={graph.stages.length >= 16 || count >= 64}
+            disabled={
+              graph.stages.filter(
+                (stage) =>
+                  !stage.nodes.some((node) => node.provider_type === "codex"),
+              ).length >= 16 || count >= 64
+            }
             onClick={addStage}
           >
             <Plus size={15} />
             添加 fallback 层
           </button>
+          {!graph.stages.some((stage) =>
+            stage.nodes.some((node) => node.provider_type === "codex"),
+          ) && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                const stage = nativeStage();
+                const last = ordered.at(-1);
+                setGraph((current) => ({
+                  ...current,
+                  stages: [
+                    ...current.stages.map((s) =>
+                      s.id === last?.id ? { ...s, next: stage.id } : s,
+                    ),
+                    stage,
+                  ],
+                }));
+                setSelected(stage.nodes[0].id);
+                setStageSelection(stage.id);
+              }}
+            >
+              添加 Codex 账号池
+            </button>
+          )}
           <label className="fb-toggle">
             <input
               type="checkbox"
@@ -545,6 +591,73 @@ export default function GraphEditor({
                     onClick={() => void saveService()}
                   >
                     {busy ? "保存中…" : "保存服务连接"}
+                  </button>
+                </div>
+              </>
+            ) : node?.provider_type === "codex" ? (
+              <>
+                <div className="fb-inspector-head">
+                  <Server size={18} />
+                  <h3>Codex 账号池</h3>
+                </div>
+                <div className="fb-inspector-content">
+                  <p className="fb-native-note">
+                    此节点使用当前 Key 的 Codex 账号组、账号选择、冷却、RPM 与
+                    Turn State
+                    设置。账号池独占一层，每个请求最多进入一次；池内先耗尽可用账号，再进入下一层。
+                  </p>
+                  <label className="fb-toggle">
+                    <input
+                      type="checkbox"
+                      checked={node.enabled}
+                      onChange={(event) =>
+                        updateNode({ enabled: event.target.checked })
+                      }
+                    />
+                    启用 Codex 账号池
+                  </label>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() =>
+                      setGraph((current) =>
+                        connectStages(current, API_ENTRY, selectedStage.id),
+                      )
+                    }
+                  >
+                    设为 API 入口
+                  </button>
+                  <Field label="下一 fallback 层">
+                    <select
+                      aria-label="Codex 下一 fallback 层"
+                      value={selectedStage.next ?? ""}
+                      onChange={(event) =>
+                        event.target.value
+                          ? connect(event.target.value, selectedStage.id)
+                          : updateStage(selectedStage.id, { next: null })
+                      }
+                    >
+                      <option value="">结束 / 断开</option>
+                      {graph.stages
+                        .filter((s) => s.id !== selectedStage.id)
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                    </select>
+                  </Field>
+                  <p className="fb-muted">
+                    从 API
+                    入口拖线到自定义服务可将它提前。拖动本层输出端口可调整后续顺序。关闭节点后请求会跳过账号池。
+                  </p>
+                  <button
+                    type="button"
+                    className="ghost"
+                    disabled={graph.stages.length <= 1}
+                    onClick={() => removeStage(selectedStage.id)}
+                  >
+                    移除 Codex 账号池
                   </button>
                 </div>
               </>
@@ -705,6 +818,114 @@ export default function GraphEditor({
                           账号池。账号选择和池内重试沿用渠道策略。
                         </p>
                       )}
+                      {node.provider_type === "custom" && (
+                        <>
+                          <button
+                            type="button"
+                            className="ghost"
+                            disabled={!selectedService || busy}
+                            onClick={() => void discover()}
+                          >
+                            <RefreshCw size={14} />
+                            {discovering ? "读取中…" : "从服务读取可选模型"}
+                          </button>
+                          {discovered.length > 0 && (
+                            <div className="fb-discovery">
+                              <input
+                                aria-label="筛选可选模型"
+                                placeholder="搜索服务返回的模型"
+                                value={modelSearch}
+                                onChange={(event) =>
+                                  setModelSearch(event.target.value)
+                                }
+                              />
+                              <div className="fb-discovery-actions">
+                                <span>
+                                  {filteredModels.length} 个候选 · 已选{" "}
+                                  {node.models.length}/256
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={node.models.length >= 256}
+                                  onClick={() =>
+                                    updateNode({
+                                      models: [
+                                        ...node.models,
+                                        ...filteredModels
+                                          .filter(
+                                            (model) =>
+                                              !node.models.some(
+                                                (rule) => rule.model === model,
+                                              ),
+                                          )
+                                          .slice(0, 256 - node.models.length)
+                                          .map((model) => ({
+                                            model,
+                                            upstream_model: null,
+                                            weight: null,
+                                            enabled: true,
+                                          })),
+                                      ],
+                                    })
+                                  }
+                                >
+                                  选择筛选结果
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    updateNode({
+                                      models: node.models.filter(
+                                        (rule) =>
+                                          !filteredModels.includes(rule.model),
+                                      ),
+                                    })
+                                  }
+                                >
+                                  移除筛选结果
+                                </button>
+                              </div>
+                              <div
+                                className="fb-discovery-options"
+                                aria-label="可选模型列表"
+                              >
+                                {!filteredModels.length && (
+                                  <p className="fb-muted">没有匹配的模型</p>
+                                )}
+                                {filteredModels.map((model) => (
+                                  <label key={model}>
+                                    <input
+                                      type="checkbox"
+                                      disabled={
+                                        node.models.length >= 256 &&
+                                        !node.models.some(
+                                          (rule) => rule.model === model,
+                                        )
+                                      }
+                                      checked={node.models.some(
+                                        (rule) => rule.model === model,
+                                      )}
+                                      onChange={(event) =>
+                                        event.target.checked
+                                          ? addModel(model)
+                                          : updateNode({
+                                              models: node.models.filter(
+                                                (rule) => rule.model !== model,
+                                              ),
+                                            })
+                                      }
+                                    />
+                                    <span>{model}</span>
+                                  </label>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                          <small className="fb-muted">
+                            读取清单不会自动启用模型；未列出的模型也可以手动添加。
+                          </small>
+                        </>
+                      )}
                       <div className="fb-section-label">
                         <strong>承接的请求模型</strong>
                         <button
@@ -799,60 +1020,6 @@ export default function GraphEditor({
                           </div>
                         ))}
                       </div>
-                      {node.provider_type === "custom" && (
-                        <>
-                          <button
-                            type="button"
-                            className="ghost"
-                            disabled={!selectedService || busy}
-                            onClick={() => void discover()}
-                          >
-                            <RefreshCw size={14} />
-                            {discovering ? "读取中…" : "从服务读取可选模型"}
-                          </button>
-                          {discovered.length > 0 && (
-                            <div className="fb-discovery">
-                              <input
-                                aria-label="筛选可选模型"
-                                placeholder="搜索服务返回的模型"
-                                value={modelSearch}
-                                onChange={(event) =>
-                                  setModelSearch(event.target.value)
-                                }
-                              />
-                              {discovered
-                                .filter((model) =>
-                                  model
-                                    .toLowerCase()
-                                    .includes(modelSearch.toLowerCase()),
-                                )
-                                .map((model) => (
-                                  <label key={model}>
-                                    <input
-                                      type="checkbox"
-                                      checked={node.models.some(
-                                        (rule) => rule.model === model,
-                                      )}
-                                      onChange={(event) =>
-                                        event.target.checked
-                                          ? addModel(model)
-                                          : updateNode({
-                                              models: node.models.filter(
-                                                (rule) => rule.model !== model,
-                                              ),
-                                            })
-                                      }
-                                    />
-                                    <span>{model}</span>
-                                  </label>
-                                ))}
-                            </div>
-                          )}
-                          <small className="fb-muted">
-                            读取清单不会自动启用模型；未列出的模型也可以手动添加。
-                          </small>
-                        </>
-                      )}
                     </>
                   )}
                   {tab === "routing" && (
@@ -1009,9 +1176,9 @@ export default function GraphEditor({
                       aria-label="下一 fallback 层"
                       value={selectedStage.next ?? ""}
                       onChange={(event) =>
-                        updateStage(selectedStage.id, {
-                          next: event.target.value || null,
-                        })
+                        event.target.value
+                          ? connect(event.target.value, selectedStage.id)
+                          : updateStage(selectedStage.id, { next: null })
                       }
                     >
                       <option value="">结束</option>
@@ -1043,13 +1210,12 @@ export default function GraphEditor({
                     type="button"
                     className="ghost"
                     onClick={() =>
-                      setGraph((current) => ({
-                        ...current,
-                        entry: selectedStage.id,
-                      }))
+                      setGraph((current) =>
+                        connectStages(current, API_ENTRY, selectedStage.id),
+                      )
                     }
                   >
-                    设为 Codex 后的入口层
+                    设为 API 入口层
                   </button>
                   <p className="fb-muted">
                     此层中，模型匹配的节点按优先级与策略依次尝试，全部无法完成后进入下一层。

@@ -299,7 +299,7 @@ pub struct FallbackNode {
     pub id: String,
     /// Operator-facing display name.
     pub name: String,
-    /// cursor, antigravity, or custom.
+    /// codex (native account pool), cursor, antigravity, or custom.
     pub provider_type: String,
     /// Reusable connection ID for custom nodes only.
     pub service_id: Option<String>,
@@ -372,6 +372,10 @@ pub struct FallbackStage {
 #[serde(deny_unknown_fields)]
 /// A connected, acyclic chain of horizontal routing stages.
 pub struct FallbackGraph {
+    #[serde(default)]
+    /// Start at `entry` without an implicit native Codex attempt. Older graphs
+    /// keep their original Codex-first behavior until explicitly converted.
+    pub start_from_graph: bool,
     /// ID of the first fallback stage.
     pub entry: String,
     /// Stage definitions; explicit links determine execution order.
@@ -421,11 +425,13 @@ impl FallbackGraph {
 
     /// Validate topology, model rules and bounded execution policies.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.stages.is_empty() || self.stages.len() > 16 {
-            return Err("fallback graph must contain 1 to 16 stages");
+        if self.stages.is_empty() || self.stages.len() > 17 {
+            return Err("fallback graph must contain 1 to 16 external stages and optionally one \
+                        native stage");
         }
         let mut stage_ids = BTreeSet::new();
         let mut node_ids = BTreeSet::new();
+        let mut native_nodes = 0;
         for stage in &self.stages {
             if !valid_id(&stage.id) || !stage_ids.insert(&stage.id) || stage.name.len() > 200 {
                 return Err(
@@ -439,8 +445,30 @@ impl FallbackGraph {
                 if !valid_id(&node.id) || !node_ids.insert(&node.id) || node.name.len() > 200 {
                     return Err("fallback node ids must be valid and globally unique");
                 }
-                if !matches!(node.provider_type.as_str(), "cursor" | "antigravity" | "custom") {
-                    return Err("fallback provider must be cursor, antigravity or custom");
+                if !matches!(
+                    node.provider_type.as_str(),
+                    "codex" | "cursor" | "antigravity" | "custom"
+                ) {
+                    return Err("fallback provider must be codex, cursor, antigravity or custom");
+                }
+                if node.provider_type == "codex" {
+                    native_nodes += 1;
+                    if !self.start_from_graph
+                        || native_nodes > 1
+                        || stage.nodes.len() != 1
+                        || node.managed_routing.is_some()
+                        || node.policy != FallbackNodePolicy::default()
+                        || node.models
+                            != vec![FallbackModelRule {
+                                model: "*".into(),
+                                ..Default::default()
+                            }]
+                        || node.weight != 100
+                        || node.priority != 0
+                    {
+                        return Err("native Codex must be a single, unique stage in an \
+                                    explicit-entry graph, inheriting account-pool policy");
+                    }
                 }
                 if node.provider_type == "custom" {
                     if !node.service_id.as_deref().is_some_and(valid_id) {
@@ -500,7 +528,10 @@ impl FallbackGraph {
                 }
             }
         }
-        if node_ids.len() > 64 {
+        if self.stages.len() - native_nodes > 16 {
+            return Err("at most 16 external fallback stages are allowed");
+        }
+        if node_ids.len() - native_nodes > 64 {
             return Err("at most 64 fallback nodes are allowed");
         }
         self.ordered_stages()?;
@@ -566,6 +597,39 @@ mod tests {
         graph.stages[0].next = Some("b".into());
         assert!(graph.validate().is_ok());
         graph.stages[1].nodes[0].models[0].model = "*".into();
+        assert!(graph.validate().is_err());
+    }
+
+    #[test]
+    fn explicit_entry_native_pool_is_unique_and_round_trips() {
+        let mut graph = graph();
+        assert!(!graph.start_from_graph, "old JSON retains implicit native entry");
+        graph.start_from_graph = true;
+        graph.stages[0].next = Some("native".into());
+        graph.stages.push(serde_json::from_value(serde_json::json!({
+            "id":"native","name":"Codex","nodes":[{"id":"native-node","provider_type":"codex","models":[{"model":"*"}]}]
+        })).expect("native fixture"));
+        graph.validate().expect("custom then native");
+        let saved = serde_json::to_string(&graph).expect("serialize");
+        assert_eq!(serde_json::from_str::<FallbackGraph>(&saved).expect("reload"), graph);
+        for patch in [
+            serde_json::json!({"weight":5}),
+            serde_json::json!({"policy":{"retries":1}}),
+            serde_json::json!({"models":[{"model":"M"}]}),
+            serde_json::json!({"service_id":"s"}),
+        ] {
+            let mut value = serde_json::to_value(&graph).expect("value");
+            value["stages"][1]["nodes"][0]
+                .as_object_mut()
+                .expect("node")
+                .extend(patch.as_object().expect("patch").clone());
+            assert!(serde_json::from_value::<FallbackGraph>(value)
+                .expect("deserialize")
+                .validate()
+                .is_err());
+        }
+        let duplicate = graph.stages[1].nodes[0].clone();
+        graph.stages[0].nodes.push(duplicate);
         assert!(graph.validate().is_err());
     }
 

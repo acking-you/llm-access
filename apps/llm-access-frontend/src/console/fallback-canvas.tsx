@@ -1,6 +1,7 @@
 import { GripVertical, Link2, Plus, Settings2, Trash2 } from "lucide-react";
 import { useMemo } from "react";
 import {
+  API_ENTRY,
   orderedStages,
   previewStage,
   providerName,
@@ -8,6 +9,7 @@ import {
   type RouteNode,
   type RouteStage,
 } from "./fallback-graph";
+import { useWireDrag } from "./fallback-wire-drag";
 import { useFallbackConnections } from "./fallback-connections";
 
 interface CanvasProps {
@@ -17,7 +19,7 @@ interface CanvasProps {
   stageSelection: string;
   connectFrom: string | null;
   onConnectFrom: (id: string | null) => void;
-  onConnect: (id: string) => void;
+  onConnect: (id: string, source?: string) => void;
   onSelect: (stage: RouteStage, node?: RouteNode) => void;
   onMoveNode: (nodeId: string, stageId: string) => void;
   onRemoveStage: (id: string) => void;
@@ -38,13 +40,15 @@ export function FallbackCanvas({
   onAddNode,
 }: CanvasProps) {
   const { scene, paths } = useFallbackConnections(graph);
+  const wire = useWireDrag(scene, onConnect, onConnectFrom);
   const ordered = useMemo(() => orderedStages(graph), [graph]);
   const visibleStages = [
     ...ordered,
     ...graph.stages.filter((stage) => !ordered.includes(stage)),
   ];
   const count = graph.stages.reduce(
-    (sum, stage) => sum + stage.nodes.length,
+    (sum, stage) =>
+      sum + stage.nodes.filter((node) => node.provider_type !== "codex").length,
     0,
   );
   return (
@@ -53,7 +57,7 @@ export function FallbackCanvas({
         {connectFrom ? (
           <>
             <Link2 size={14} />
-            点击目标层的输入端口完成连接。
+            拖到目标输入端口后松开，或点击目标端口。
             <button type="button" onClick={() => onConnectFrom(null)}>
               取消连线
             </button>
@@ -61,8 +65,7 @@ export function FallbackCanvas({
         ) : (
           <>
             <GripVertical size={14} />
-            拖动节点可更换所在层；连接端口决定 fallback
-            顺序。同层每次只选择一个节点。
+            拖拽输出端口到输入端口可调整顺序；其余层会自动接回。同层节点按策略选择。
           </>
         )}
       </div>
@@ -81,6 +84,7 @@ export function FallbackCanvas({
               <path d="M 0 0 L 10 5 L 0 10 z" />
             </marker>
           </defs>
+          {wire.draft && <path className="fb-draft-wire" d={wire.draft} />}
           {paths.map((path) => (
             <path
               key={`${path.from}:${path.to}`}
@@ -90,17 +94,19 @@ export function FallbackCanvas({
           ))}
         </svg>
         <div className="fb-primary">
-          <span className="fb-node-kicker">PRIMARY · 固定入口</span>
-          <strong>Codex 账号池</strong>
-          <small>先尝试原生账号池，无法完成后进入 fallback</small>
+          <span className="fb-node-kicker">API REQUEST · 请求入口</span>
+          <strong>Codex API</strong>
+          <small>从连接的节点开始，可优先选择任意服务</small>
           <button
             type="button"
-            data-port="entry:out"
+            data-port={`${API_ENTRY}:out`}
             aria-label="连接 Codex 入口"
-            className={`fb-port out ${connectFrom === "entry" ? "active" : ""}`}
-            onClick={() =>
-              onConnectFrom(connectFrom === "entry" ? null : "entry")
-            }
+            className={`fb-port out ${connectFrom === API_ENTRY ? "active" : ""}`}
+            {...wire.handlers(API_ENTRY)}
+            onClick={() => {
+              if (!wire.consumeClick())
+                onConnectFrom(connectFrom === API_ENTRY ? null : API_ENTRY);
+            }}
           />
         </div>
         {visibleStages.map((stage, stageIndex) => {
@@ -148,11 +154,13 @@ export function FallbackCanvas({
                 <span className="fb-stage-meta">
                   {detached
                     ? "未连接"
-                    : stage.strategy === "weighted"
-                      ? "按模型加权"
-                      : stage.strategy === "ordered"
-                        ? "按节点顺序"
-                        : "同级轮询"}
+                    : stage.nodes.some((node) => node.provider_type === "codex")
+                      ? "池内账号策略"
+                      : stage.strategy === "weighted"
+                        ? "按模型加权"
+                        : stage.strategy === "ordered"
+                          ? "按节点顺序"
+                          : "同级轮询"}
                 </span>
                 <button
                   type="button"
@@ -172,7 +180,7 @@ export function FallbackCanvas({
                   return (
                     <button
                       type="button"
-                      draggable
+                      draggable={item.provider_type !== "codex"}
                       key={item.id}
                       className={`fb-node ${selected === item.id ? "selected" : ""} ${!item.enabled || (model && !state.eligible) ? "excluded" : ""}`}
                       onDragStart={(event) => {
@@ -225,51 +233,62 @@ export function FallbackCanvas({
                           }
                         </small>
                       )}
-                      <div className="fb-node-bottom">
-                        <span>P{item.priority}</span>
-                        <span>
-                          {model && state.eligible
-                            ? `${state.standby ? "后备 · " : ""}${(state.share * 100).toFixed(1)}%`
-                            : `默认权重 ${item.weight}`}
-                        </span>
-                        <span>
-                          {item.policy.retries
-                            ? `重试 ${item.policy.retries}`
-                            : "单次尝试"}
-                        </span>
-                      </div>
+                      {item.provider_type === "codex" ? (
+                        <div className="fb-node-bottom">
+                          <span>Key 账号组</span>
+                          <span>池内重试与冷却</span>
+                        </div>
+                      ) : (
+                        <div className="fb-node-bottom">
+                          <span>P{item.priority}</span>
+                          <span>
+                            {model && state.eligible
+                              ? `${state.standby ? "后备 · " : ""}${(state.share * 100).toFixed(1)}%`
+                              : `默认权重 ${item.weight}`}
+                          </span>
+                          <span>
+                            {item.policy.retries
+                              ? `重试 ${item.policy.retries}`
+                              : "单次尝试"}
+                          </span>
+                        </div>
+                      )}
                     </button>
                   );
                 })}
               </div>
-              <div className="fb-stage-add">
-                <span>添加同层节点</span>
-                {(["custom", "cursor", "antigravity"] as const).map(
-                  (provider) => (
-                    <button
-                      type="button"
-                      key={provider}
-                      disabled={stage.nodes.length >= 16 || count >= 64}
-                      onClick={() => onAddNode(stage.id, provider)}
-                    >
-                      <Plus size={13} />
-                      {provider === "custom"
-                        ? "自定义服务"
-                        : provider === "cursor"
-                          ? "Cursor"
-                          : "Antigravity"}
-                    </button>
-                  ),
-                )}
-              </div>
+              {!stage.nodes.some((node) => node.provider_type === "codex") && (
+                <div className="fb-stage-add">
+                  <span>添加同层节点</span>
+                  {(["custom", "cursor", "antigravity"] as const).map(
+                    (provider) => (
+                      <button
+                        type="button"
+                        key={provider}
+                        disabled={stage.nodes.length >= 16 || count >= 64}
+                        onClick={() => onAddNode(stage.id, provider)}
+                      >
+                        <Plus size={13} />
+                        {provider === "custom"
+                          ? "自定义服务"
+                          : provider === "cursor"
+                            ? "Cursor"
+                            : "Antigravity"}
+                      </button>
+                    ),
+                  )}
+                </div>
+              )}
               <button
                 type="button"
                 data-port={`${stage.id}:out`}
                 aria-label={`从 ${stage.name} 连接下一层`}
                 className={`fb-port out ${connectFrom === stage.id ? "active" : ""}`}
-                onClick={() =>
-                  onConnectFrom(connectFrom === stage.id ? null : stage.id)
-                }
+                {...wire.handlers(stage.id)}
+                onClick={() => {
+                  if (!wire.consumeClick())
+                    onConnectFrom(connectFrom === stage.id ? null : stage.id);
+                }}
               />
             </section>
           );

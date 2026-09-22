@@ -34,6 +34,10 @@ pub(super) async fn dispatch(
     automatic: super::automatic::AutomaticRequest,
 ) -> Response {
     key.codex_fallback.enabled = true;
+    let graph_admitted = request
+        .extensions()
+        .get::<super::graph_admission::GraphAdmitted>()
+        .cloned();
     let context = request
         .extensions()
         .get::<StructuredReviewContext>()
@@ -74,7 +78,7 @@ pub(super) async fn dispatch(
         &json!({
             "codex_request_chain": automatic.chain,
             "codex_key_route": {"mode":"model_chain", "trigger":automatic.trigger,
-                "gateway_moderation":"bypassed", "codex_account_dispatch":false,
+                "gateway_moderation":if graph_admitted.is_some() { "checked_at_graph_entry" } else { "bypassed" }, "codex_account_dispatch":false,
                 "targets":key.codex_fallback.targets, "graph_enabled":key.codex_fallback.graph.is_some()},
         })
         .to_string(),
@@ -203,15 +207,23 @@ pub(super) async fn dispatch(
             .await
         },
     };
-    let permit = deps
-        .request_limiter
-        .try_acquire(format!("fallback:{}", key.key_id), None, None)
-        .expect("unlimited fallback scope");
-    let fallback_config = ModerationFallbackConfig::for_key(
+    let permit = if let Some(admitted) = graph_admitted {
+        merge_routing_diagnostics_json(&mut meta, &admitted.diagnostics.to_string());
+        admitted.permit
+    } else {
+        Arc::new(
+            deps.request_limiter
+                .try_acquire(format!("fallback:{}", key.key_id), None, None)
+                .expect("unlimited fallback scope"),
+        )
+    };
+    let mut fallback_config = ModerationFallbackConfig::for_key(
         &config,
         &key,
         original_model.as_deref().unwrap_or_default(),
     );
+    fallback_config.stopped = Some(automatic.stopped.clone());
+    fallback_config.progress = Some(automatic.progress.clone());
     let capture_success_details =
         key.codex_full_request_logging_enabled || meta.structured_review_context.is_some();
     dispatch_moderation_fallback(ModerationFallbackInput {
@@ -226,7 +238,7 @@ pub(super) async fn dispatch(
         response_adapter: adapter,
         config: fallback_config,
         capture_success_details,
-        permit: Arc::new(permit),
+        permit,
         usage_meta: meta,
         control_store: deps.control_store,
         review_id,

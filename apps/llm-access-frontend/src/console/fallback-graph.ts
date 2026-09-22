@@ -1,5 +1,8 @@
 import type { JsonObject } from "./model";
 
+// The API port uses a namespace that cannot collide with a valid stage ID.
+export const API_ENTRY = "api:entry";
+
 export interface ModelRule {
   model: string;
   upstream_model: string | null;
@@ -32,7 +35,7 @@ export interface ManagedRouting {
 export interface RouteNode {
   id: string;
   name: string;
-  provider_type: "custom" | "cursor" | "antigravity";
+  provider_type: "codex" | "custom" | "cursor" | "antigravity";
   service_id: string | null;
   enabled: boolean;
   priority: number;
@@ -49,6 +52,7 @@ export interface RouteStage {
   nodes: RouteNode[];
 }
 export interface RouteGraph {
+  start_from_graph?: boolean;
   entry: string;
   stages: RouteStage[];
   continue_after_stream_failure: boolean;
@@ -80,11 +84,13 @@ export function newNode(
   return {
     id: graphId("node"),
     name:
-      provider === "custom"
-        ? "自定义服务"
-        : provider === "cursor"
-          ? "Cursor"
-          : "Antigravity",
+      provider === "codex"
+        ? "Codex 账号池"
+        : provider === "custom"
+          ? "自定义服务"
+          : provider === "cursor"
+            ? "Cursor"
+            : "Antigravity",
     provider_type: provider,
     service_id: null,
     enabled: true,
@@ -205,12 +211,21 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
   const errors: string[] = [];
   const ids = new Set<string>();
   const stageIds = new Set<string>();
-  if (!graph.stages.length || graph.stages.length > 16)
-    errors.push("需要 1–16 个路由层。");
+  const native = graph.stages
+    .flatMap((stage) => stage.nodes)
+    .filter((node) => node.provider_type === "codex");
+  if (!graph.stages.length || graph.stages.length - native.length > 16)
+    errors.push("最多 16 个外部路由层及 1 个 Codex 账号池。");
+  if (native.length > 1 || (native.length && !graph.start_from_graph))
+    errors.push("显式入口图中只能有一个 Codex 账号池。");
   for (const stage of graph.stages) {
     if (!idPattern.test(stage.id) || stageIds.has(stage.id))
       errors.push("路由层 ID 无效或重复。");
     stageIds.add(stage.id);
+    if (new TextEncoder().encode(stage.name).length > 200)
+      errors.push("路由层名称不能超过 200 字节。");
+    if (!["weighted", "ordered", "round_robin"].includes(stage.strategy))
+      errors.push("路由层选择策略无效。");
     if (!stage.nodes.length || stage.nodes.length > 16)
       errors.push(`${stage.name}：需要 1–16 个节点。`);
     for (const node of stage.nodes) {
@@ -218,6 +233,14 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
       if (!idPattern.test(node.id) || ids.has(node.id))
         errors.push(`${label}：节点 ID 无效或重复。`);
       ids.add(node.id);
+      if (new TextEncoder().encode(node.name).length > 200)
+        errors.push(`${label}：节点名称不能超过 200 字节。`);
+      if (
+        !["codex", "custom", "cursor", "antigravity"].includes(
+          node.provider_type,
+        )
+      )
+        errors.push(`${label}：节点类型无效。`);
       if (
         !integer(node.priority, 0, 65535) ||
         !integer(node.weight, 0, 1000000)
@@ -252,6 +275,25 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
         if (rule.weight !== null && !integer(rule.weight, 0, 1000000))
           errors.push(`${label}：模型权重需要为 0–1000000 的整数。`);
       }
+      if (
+        node.provider_type === "codex" &&
+        (stage.nodes.length !== 1 ||
+          node.managed_routing ||
+          node.service_id ||
+          node.priority !== 0 ||
+          node.weight !== 100 ||
+          node.models.length !== 1 ||
+          node.models[0].model !== "*" ||
+          !node.models[0].enabled ||
+          node.models[0].upstream_model !== null ||
+          node.models[0].weight !== null ||
+          Object.entries(nodePolicy()).some(
+            ([key, value]) =>
+              JSON.stringify(node.policy[key as keyof NodePolicy]) !==
+              JSON.stringify(value),
+          ))
+      )
+        errors.push(`${label}：账号池独占一层，继承 Key 的账号与重试策略。`);
       if (node.managed_routing) errors.push(...managedRoutingErrors(node));
       const policy = node.policy;
       if (
@@ -276,7 +318,7 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
           );
     }
   }
-  if (ids.size > 64) errors.push("整张图最多 64 个节点。");
+  if (ids.size - native.length > 64) errors.push("整张图最多 64 个节点。");
   const ordered = orderedStages(graph);
   if (
     !ordered.length ||
@@ -360,6 +402,11 @@ export function moveNode(
   if (!source || !target || source === target || target.nodes.length >= 16)
     return graph;
   const node = source.nodes.find((node) => node.id === nodeId)!;
+  if (
+    node.provider_type === "codex" ||
+    target.nodes.some((n) => n.provider_type === "codex")
+  )
+    return graph;
   return {
     ...graph,
     stages: graph.stages.map((stage) =>
@@ -403,11 +450,13 @@ export function parseStatusCodes(value: string): number[] | null {
 }
 
 export function providerName(node: Pick<RouteNode, "provider_type">): string {
-  return node.provider_type === "custom"
-    ? "自定义服务"
-    : node.provider_type === "cursor"
-      ? "Cursor"
-      : "Antigravity";
+  return node.provider_type === "codex"
+    ? "Codex 账号池"
+    : node.provider_type === "custom"
+      ? "自定义服务"
+      : node.provider_type === "cursor"
+        ? "Cursor"
+        : "Antigravity";
 }
 
 export const managedProviderNames = {
@@ -433,7 +482,12 @@ export function newManagedRoute(
   return {
     id: graphId("route"),
     provider,
-    model: provider === "grok_bot" ? "default" : provider === "antigravity" ? "" : "grok-4.7",
+    model:
+      provider === "grok_bot"
+        ? "default"
+        : provider === "antigravity"
+          ? ""
+          : "grok-4.7",
     enabled: true,
     weight: 100,
   };
@@ -507,4 +561,54 @@ export function previewManagedRoutes(routing: ManagedRouting) {
           ? 1 / eligible.length
           : route.weight / total,
   }));
+}
+
+/** Opening an old draft preserves its native-first execution explicitly. */
+export function explicitGraph(graph: RouteGraph): RouteGraph {
+  if (graph.start_from_graph) return graph;
+  const stage = nativeStage();
+  stage.next = graph.entry;
+  return {
+    ...graph,
+    start_from_graph: true,
+    entry: stage.id,
+    stages: [stage, ...graph.stages],
+  };
+}
+export function nativeStage(): RouteStage {
+  return {
+    id: graphId("stage"),
+    name: "Codex 账号池",
+    strategy: "ordered",
+    next: null,
+    nodes: [newNode("codex")],
+  };
+}
+
+/** Reconnecting inserts one stage after the source, retaining every other stage.
+ * Moving the API entry is the same operation with no predecessor. */
+export function connectStages(
+  graph: RouteGraph,
+  source: string,
+  target: string,
+): RouteGraph {
+  if (
+    source === target ||
+    !graph.stages.some((s) => s.id === target) ||
+    (source !== API_ENTRY && !graph.stages.some((s) => s.id === source))
+  )
+    return graph;
+  const connected = orderedStages(graph);
+  const stages = [
+    ...connected,
+    ...graph.stages.filter((s) => !connected.includes(s)),
+  ].filter((s) => s.id !== target);
+  const index =
+    source === API_ENTRY ? 0 : stages.findIndex((s) => s.id === source) + 1;
+  stages.splice(index, 0, graph.stages.find((s) => s.id === target)!);
+  return {
+    ...graph,
+    entry: stages[0].id,
+    stages: stages.map((s, i) => ({ ...s, next: stages[i + 1]?.id ?? null })),
+  };
 }

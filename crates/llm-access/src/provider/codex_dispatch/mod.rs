@@ -17,6 +17,8 @@ mod cpu;
 mod diagnostics;
 mod dispatch;
 mod fallback;
+mod graph_admission;
+mod graph_plan;
 mod response;
 mod retry;
 mod stream;

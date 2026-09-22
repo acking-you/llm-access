@@ -48,7 +48,9 @@ export function CodexFallbackEditor({
         </button>
       </div>
       <div className="fb-summary-chain">
-        <span>Codex 主账号池</span>
+        <span>
+          {graph?.start_from_graph ? "Codex API 入口" : "Codex 主账号池"}
+        </span>
         <ArrowDown size={15} />
         {graph
           ? stages.map((stage) => (

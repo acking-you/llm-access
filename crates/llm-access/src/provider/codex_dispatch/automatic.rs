@@ -1,7 +1,7 @@
 //! One owner for Codex primary failure, model fallback and request-log
 //! identity.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -22,7 +22,10 @@ use llm_access_core::{
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
-use super::super::{errors::summarize_error_bytes, ProviderDispatchDeps};
+use super::{
+    super::{errors::summarize_error_bytes, ProviderDispatchDeps},
+    graph_plan::Segment,
+};
 
 #[derive(Clone)]
 pub(crate) struct AutomaticRequest {
@@ -31,6 +34,8 @@ pub(crate) struct AutomaticRequest {
     pub diagnostics: Value,
     pub pool: Arc<PrimaryPool>,
     pub planned_ids: Arc<Mutex<Vec<String>>>,
+    pub progress: Arc<Mutex<usize>>,
+    pub stopped: Arc<AtomicBool>,
 }
 
 impl AutomaticRequest {
@@ -66,6 +71,9 @@ impl PrimaryPool {
 
 pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) -> bool {
     if let Some(graph) = &key.codex_fallback.graph {
+        if graph.start_from_graph {
+            return true;
+        }
         return graph
             .stages
             .iter()
@@ -132,6 +140,18 @@ pub async fn dispatch_codex_proxy(
     {
         return (StatusCode::PAYLOAD_TOO_LARGE, "request body is too large").into_response();
     }
+    let explicit = key
+        .codex_fallback
+        .graph
+        .as_ref()
+        .is_some_and(|graph| graph.start_from_graph);
+    let mut segments = match super::graph_plan::plan(&key) {
+        Ok(plan) => plan,
+        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+    };
+    let Some(segment) = segments.pop_front() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph").into_response();
+    };
     let (mut parts, body) = request.into_parts();
     let body =
         match to_bytes(body, usize::try_from(config.max_request_body_bytes).unwrap_or(usize::MAX))
@@ -142,6 +162,14 @@ pub async fn dispatch_codex_proxy(
                 return (StatusCode::BAD_REQUEST, "request body is too large").into_response()
             },
         };
+    if explicit {
+        match super::graph_admission::check(&key, &parts, &body, &config, &deps).await {
+            Ok(admitted) => {
+                parts.extensions.insert(admitted);
+            },
+            Err(response) => return response,
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     let mut ids: Vec<_> = (0..=key.codex_fallback.graph.as_ref().map_or_else(
         || key.codex_fallback.targets.len().clamp(1, 8),
@@ -161,6 +189,7 @@ pub async fn dispatch_codex_proxy(
         previous_usage_event_id: None,
     };
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
+    let progress = Arc::new(Mutex::new(0));
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -170,22 +199,22 @@ pub async fn dispatch_codex_proxy(
         planned_ids: planned_ids.clone(),
         observed_notify: tokio::sync::Notify::new(),
         relay_failure: Mutex::new(HashMap::new()),
+        progress: progress.clone(),
     });
     deps.control_store = journal.clone();
-    let automatic = AutomaticRequest {
+    let mut automatic = AutomaticRequest {
         chain,
         trigger: "codex_primary_error",
         diagnostics: json!({}),
         pool: Arc::default(),
         planned_ids,
+        progress,
+        stopped: Arc::default(),
     };
-    parts.extensions.insert(automatic.clone());
-    let response = super::dispatch::dispatch_codex_proxy(
-        key.clone(),
-        Request::from_parts(parts.clone(), Body::from(body.clone())),
-        deps.clone(),
-    )
-    .await;
+    if explicit {
+        automatic.trigger = "graph_entry";
+    }
+    let response = dispatch_segment(&segment, &key, &parts, &body, &deps, &mut automatic).await;
     let pending = PendingFallback {
         key,
         parts,
@@ -194,7 +223,18 @@ pub async fn dispatch_codex_proxy(
         journal,
         automatic,
         config,
+        segment,
+        segments,
     };
+    if !pending.segment.is_native()
+        && (pending.segments.is_empty()
+            || pending
+                .automatic
+                .stopped
+                .load(std::sync::atomic::Ordering::Acquire))
+    {
+        return response;
+    }
     if response.status().is_success() {
         if response
             .headers()
@@ -217,6 +257,48 @@ pub async fn dispatch_codex_proxy(
     pending.dispatch(status, error).await
 }
 
+async fn dispatch_segment(
+    segment: &Segment,
+    key: &AuthenticatedKey,
+    parts: &axum::http::request::Parts,
+    body: &Bytes,
+    deps: &ProviderDispatchDeps,
+    automatic: &mut AutomaticRequest,
+) -> Response {
+    let mut parts = parts.clone();
+    let mut key = key.clone();
+    match segment {
+        Segment::Native(node) => {
+            if let Some(node) = node {
+                // An external observation's billing/provider metadata must not
+                // be inherited by the real native account attempt.
+                automatic.diagnostics = json!({
+                    "graph_previous_failure": automatic.diagnostics["graph_previous_failure"],
+                    "fallback_graph": node,
+                    "codex_key_route": {"mode":"native_pool", "codex_account_dispatch":true, "trigger":"graph_node"},
+                });
+            }
+            parts.extensions.insert(automatic.clone());
+            super::dispatch::dispatch_codex_proxy(
+                key,
+                Request::from_parts(parts, Body::from(body.clone())),
+                deps.clone(),
+            )
+            .await
+        },
+        Segment::External(graph) => {
+            key.codex_fallback.graph = graph.clone();
+            super::fallback::dispatch(
+                key,
+                Request::from_parts(parts, Body::from(body.clone())),
+                deps.clone(),
+                automatic.clone(),
+            )
+            .await
+        },
+    }
+}
+
 struct PendingFallback {
     key: AuthenticatedKey,
     parts: axum::http::request::Parts,
@@ -225,107 +307,182 @@ struct PendingFallback {
     journal: Arc<ChainStore>,
     automatic: AutomaticRequest,
     config: AdminRuntimeConfig,
+    segment: Segment,
+    segments: VecDeque<Segment>,
 }
 
 impl PendingFallback {
-    fn current_id(&self) -> &str {
-        &self.automatic.chain.attempt_usage_event_ids[self.automatic.chain.attempt]
+    fn current_id(&self) -> String {
+        self.automatic.planned_ids.lock()[*self.automatic.progress.lock()].clone()
     }
 
     fn prepare_primary_retry(&mut self) {
         let chain = &mut self.automatic.chain;
         chain.previous_usage_event_id = Some(chain.attempt_usage_event_ids[chain.attempt].clone());
         chain.attempt += 1;
+        *self.automatic.progress.lock() = chain.attempt;
         chain.attempt_usage_event_ids = self.journal.planned_ids.lock().clone();
         self.parts.extensions.insert(self.automatic.clone());
     }
 
     async fn dispatch(self, status: StatusCode, error: String) -> Response {
-        let Self {
-            key,
-            parts,
-            body,
-            deps,
-            journal,
-            mut automatic,
-            config,
-        } = self;
-        automatic.chain.attempt_usage_event_ids = journal.planned_ids.lock().clone();
-        let current_id = automatic.chain.attempt_usage_event_ids[automatic.chain.attempt].clone();
-        if !journal.observed.lock().contains_key(&current_id) {
-            let endpoint =
-                super::super::codex_auth::normalized_codex_gateway_path(parts.uri.path())
-                    .unwrap_or_else(|| parts.uri.path().into());
-            journal
-                .apply_usage_rollup_owned(UsageEvent {
-                    event_id: current_id.clone(),
-                    routing_diagnostics_json: Some(
-                        json!({"codex_request_chain":automatic.chain}).to_string(),
-                    ),
-                    created_at_ms: chrono::Utc::now().timestamp_millis(),
-                    provider_type: ProviderType::Codex,
-                    protocol_family: super::super::codex_auth::codex_protocol_family_for_endpoint(
-                        &endpoint,
-                    ),
-                    model: serde_json::from_slice::<Value>(&body)
-                        .ok()
-                        .and_then(|value| value["model"].as_str().map(str::to_owned)),
-                    request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
-                    key_id: key.key_id.clone(),
-                    key_name: key.key_name.clone(),
-                    request_method: parts.method.to_string(),
-                    request_headers_json: llm_access_codex::request::serialize_headers_json(
-                        &parts.headers,
-                    ),
-                    request_url: parts.uri.to_string(),
-                    endpoint,
-                    status_code: i64::from(status.as_u16()),
-                    error_message: Some(error.clone()),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or_else(
-                    |error| tracing::warn!(%error, "failed to record Codex primary rejection"),
-                );
-        }
-        automatic.diagnostics = journal
-            .observed
-            .lock()
-            .get(&current_id)
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        if automatic.diagnostics["codex_primary_error_class"] == "turn_state_unavailable" {
-            automatic.trigger = "turn_state_unavailable";
-            automatic.diagnostics["codex_turn_state"]["outcome"] = json!("model_fallback");
-            automatic.diagnostics["codex_turn_state"]["actual_proxy"] =
-                json!({"kind":"model_chain"});
-        }
-        if !automatic.diagnostics["codex_turn_state"].is_object() {
-            automatic.diagnostics["codex_turn_state"] = json!({"enabled":key.codex_turn_state_enabled,
+        self.dispatch_next(status, error).await
+    }
+
+    fn dispatch_next(
+        self,
+        status: StatusCode,
+        error: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+        Box::pin(async move {
+            let Self {
+                key,
+                parts,
+                body,
+                deps,
+                journal,
+                mut automatic,
+                config,
+                segment,
+                mut segments,
+            } = self;
+            automatic.chain.attempt = *automatic.progress.lock();
+            automatic.chain.attempt_usage_event_ids = journal.planned_ids.lock().clone();
+            let current_id =
+                automatic.chain.attempt_usage_event_ids[automatic.chain.attempt].clone();
+            if !journal.observed.lock().contains_key(&current_id) {
+                let endpoint =
+                    super::super::codex_auth::normalized_codex_gateway_path(parts.uri.path())
+                        .unwrap_or_else(|| parts.uri.path().into());
+                let mut rejected_diagnostics = automatic.diagnostics.clone();
+                rejected_diagnostics["codex_request_chain"] = json!(automatic.chain);
+                journal
+                    .apply_usage_rollup_owned(UsageEvent {
+                        event_id: current_id.clone(),
+                        routing_diagnostics_json: Some(rejected_diagnostics.to_string()),
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                        provider_type: ProviderType::Codex,
+                        protocol_family:
+                            super::super::codex_auth::codex_protocol_family_for_endpoint(&endpoint),
+                        model: serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|value| value["model"].as_str().map(str::to_owned)),
+                        request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
+                        key_id: key.key_id.clone(),
+                        key_name: key.key_name.clone(),
+                        request_method: parts.method.to_string(),
+                        request_headers_json: llm_access_codex::request::serialize_headers_json(
+                            &parts.headers,
+                        ),
+                        request_url: parts.uri.to_string(),
+                        endpoint,
+                        status_code: i64::from(status.as_u16()),
+                        error_message: Some(error.clone()),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_else(
+                        |error| tracing::warn!(%error, "failed to record Codex primary rejection"),
+                    );
+            }
+            automatic.diagnostics = journal
+                .observed
+                .lock()
+                .get(&current_id)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if segment.is_native() {
+                if automatic.diagnostics["codex_primary_error_class"] == "turn_state_unavailable" {
+                    automatic.trigger = "turn_state_unavailable";
+                    automatic.diagnostics["codex_turn_state"]["outcome"] = json!("model_fallback");
+                    automatic.diagnostics["codex_turn_state"]["actual_proxy"] =
+                        json!({"kind":"model_chain"});
+                }
+                if !automatic.diagnostics["codex_turn_state"].is_object() {
+                    automatic.diagnostics["codex_turn_state"] = json!({"enabled":key.codex_turn_state_enabled,
             "injected":false,"outcome":"primary_unavailable","collection_enabled":config.codex_turn_state.collection_enabled,
             "bind_ticket_to_proxy":config.codex_turn_state.bind_ticket_to_proxy,"proxy_binding_applied":false,
             "state_fallback":config.codex_turn_state.state_fallback,"collection_proxy_group_id":config.codex_turn_state.proxy_group_id,
             "actual_proxy":{"kind":"model_chain"}});
-        }
-        let primary_injected = automatic.diagnostics["codex_turn_state"]["injected"].clone();
-        automatic.diagnostics["codex_turn_state"]["primary_injected"] = primary_injected;
-        automatic.diagnostics["codex_turn_state"]["injected"] = json!(false);
-        automatic.diagnostics["codex_turn_state"]["proxy_binding_applied"] = json!(false);
-        automatic.diagnostics["codex_turn_state"]["actual_proxy"] = json!({"kind":"model_chain"});
-        if automatic.trigger != "turn_state_unavailable" {
-            automatic.diagnostics["codex_turn_state"]["outcome"] = json!("primary_unavailable");
-        }
-        automatic.diagnostics["codex_primary_failure"] =
-            json!({"status_code":status.as_u16(), "message":error, "usage_event_id":current_id});
-        automatic.chain.attempt += 1;
-        automatic.chain.previous_usage_event_id = Some(current_id);
-        super::fallback::dispatch(
-            key,
-            Request::from_parts(parts, Body::from(body)),
-            deps,
-            automatic,
-        )
-        .await
+                }
+                let primary_injected =
+                    automatic.diagnostics["codex_turn_state"]["injected"].clone();
+                automatic.diagnostics["codex_turn_state"]["primary_injected"] = primary_injected;
+                automatic.diagnostics["codex_turn_state"]["injected"] = json!(false);
+                automatic.diagnostics["codex_turn_state"]["proxy_binding_applied"] = json!(false);
+                automatic.diagnostics["codex_turn_state"]["actual_proxy"] =
+                    json!({"kind":"model_chain"});
+                if automatic.trigger != "turn_state_unavailable" {
+                    automatic.diagnostics["codex_turn_state"]["outcome"] =
+                        json!("primary_unavailable");
+                }
+            }
+            let failure_key = if segment.is_native() {
+                "codex_primary_failure"
+            } else {
+                "graph_previous_failure"
+            };
+            automatic.diagnostics[failure_key] = json!({"status_code":status.as_u16(), "message":error, "usage_event_id":current_id});
+            if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
+                || status.as_u16() == 499
+            {
+                return super::super::errors::codex_surface_error_response(
+                    parts.uri.path(),
+                    status,
+                    &error,
+                );
+            }
+            let Some(next) = segments.pop_front() else {
+                return super::super::errors::codex_surface_error_response(
+                    parts.uri.path(),
+                    status,
+                    &error,
+                );
+            };
+            automatic.chain.attempt += 1;
+            automatic.chain.previous_usage_event_id = Some(current_id);
+            *automatic.progress.lock() = automatic.chain.attempt;
+            let response =
+                dispatch_segment(&next, &key, &parts, &body, &deps, &mut automatic).await;
+            let pending = PendingFallback {
+                key,
+                parts,
+                body,
+                deps,
+                journal,
+                automatic,
+                config,
+                segment: next,
+                segments,
+            };
+            if !pending.segment.is_native()
+                && (pending.segments.is_empty()
+                    || pending
+                        .automatic
+                        .stopped
+                        .load(std::sync::atomic::Ordering::Acquire))
+            {
+                return response;
+            }
+            if response.status().is_success() {
+                if response
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("text/event-stream"))
+                {
+                    return streaming_primary(response, pending);
+                }
+                return response;
+            }
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap_or_default();
+            pending
+                .dispatch_next(status, summarize_error_bytes(&bytes))
+                .await
+        })
     }
 }
 
@@ -364,12 +521,15 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 let (events, failure) = attempt.push(&chunk);
                 for event in events { for chunk in continuation.forward(event) { yield Ok(chunk); } }
                 if let Some(failure) = failure { break failure; }
-                if attempt.completed() { return; }
+                if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
             let current_id = pending.current_id().to_owned();
             pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
-            let retry_primary = stream_account_retryable(failure.0, &failure.1)
+            let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
+            if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
+            let retry_primary = pending.segment.is_native() && continue_stream
+                && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining();
             if retry_primary {
                 // The successor was reserved before upstream dispatch, so an
@@ -449,6 +609,7 @@ struct ChainStore {
     planned_ids: Arc<Mutex<Vec<String>>>,
     observed_notify: tokio::sync::Notify,
     relay_failure: Mutex<HashMap<String, (u16, String)>>,
+    progress: Arc<Mutex<usize>>,
 }
 
 #[async_trait]
@@ -492,6 +653,10 @@ impl ControlStore for ChainStore {
                 .unwrap_or_else(|_| self.root.clone());
         chain.attempt_usage_event_ids = self.planned_ids.lock().clone();
         event.event_id = chain.attempt_usage_event_ids[chain.attempt].clone();
+        {
+            let mut progress = self.progress.lock();
+            *progress = (*progress).max(chain.attempt);
+        }
         if diagnostics["codex_key_route"]["mode"] != "model_chain" {
             if let Some((status, message)) = self.relay_failure.lock().get(&event.event_id) {
                 diagnostics["codex_stream_retry"] = json!({

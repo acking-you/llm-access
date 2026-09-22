@@ -1,9 +1,47 @@
 # Codex fallback routing graph
 
-The React operations console owns per-key graph editing. Codex remains the primary
-account pool. A fallback graph consists of a linked sequence of stages; each stage
+The React operations console owns per-key graph editing. The API entry connects
+to the first configured stage. The native Codex account pool can be first, between
+external stages, last, disabled, or omitted. A graph consists of a linked sequence of stages; each stage
 contains horizontally competing provider/service nodes. Drawing position does not
 determine execution order: the entry stage and explicit next-stage links do.
+
+## API entry and native account pool
+
+`start_from_graph: true` makes `entry` the real API request entry. A missing or
+false flag preserves the old implicit Codex-first route. Opening an old graph in
+the editor creates an explicit native-first draft; nothing changes server-side
+until the operator applies the draft and saves the Key. JSON persistence needs no
+new column. Deploy the matching API before serving the updated console; older
+APIs reject the new field rather than silently ignoring entry changes.
+
+A `provider_type: "codex"` node occupies its own stage. There may be at most one,
+in addition to up to 16 external stages / 64 external nodes. Its fixed `*` rule
+uses the original request model, and its account selection, retries, concurrency,
+RPM, cooldowns, session affinity and Turn State settings come from the existing
+Key/account configuration. Node aliases, service credentials, inner managed
+routes and extra node retry policies are rejected for the native pool. This keeps
+account retry ownership unambiguous and prevents cycling back into the pool.
+
+Explicit graphs perform body validation, Key concurrency/pacing and synchronous
+moderation before their first provider call, even if the native pool is absent.
+One Key permit spans all attempts and the response body. Native attempts still
+perform their own account/ticket/global admission. A failed policy lookup or
+review is terminal. Typed internal review calls retain their nonrecursive scope.
+Usage keeps one request chain and one full source payload across external/native
+boundaries; native attempts retain actual account billing and identity.
+
+Graph routing applies to the existing supported POST inference, compact and
+Guardian endpoints. Model discovery and independently deployed image/other
+auxiliary APIs keep their own endpoint contracts; the graph is not an arbitrary
+HTTP reverse-proxy map.
+
+WebSocket inference continues to negotiate HTTP before accepting a connection,
+so a graph can switch providers using full client history. Upstream-specific
+response IDs and encrypted state are not portable across services. Explicit graphs
+with enabled external nodes reject `previous_response_id`; callers must provide
+replayable history and configure encrypted-content stripping as needed.
+Compaction requires a node whose protocol actually supports the compact endpoint.
 
 ## Routing contract
 
@@ -212,3 +250,24 @@ The storage/cache/restart/redaction roundtrip also passed against a fresh isolat
 schema-only Neon branch (123 seconds). The temporary branch was deleted after use.
 Browser checks with delayed responses verified that stale catalog/discovery results
 are ignored and newer service drafts survive an in-flight save.
+
+## Editor interactions
+
+Drag an output port onto an input port, or click the two ports with keyboard or
+pointer. Reconnecting moves the target stage immediately after its source (or to
+the API entry) and reconnects the other stages in their existing order. It never
+silently drops stages or creates a cycle. The same operation is available in the
+inspector. A deliberate disconnect is an incomplete draft and blocks apply until
+all stages are connected again. Native pool cards expose their existing policy
+scope and enable/remove/entry controls rather than inactive external-service fields.
+
+The service model catalog stays above selected model forms, with its own 250px
+scroll area (240px on mobile), search, selected count, and filtered bulk selection.
+Selection respects the 256-model limit and does not overwrite aliases or weights
+on existing rules. Switching nodes/services invalidates pending discovery.
+
+Browser acceptance can run against a separate Vite dev server on port 19291:
+`PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs node tests/fallback-editor.browser.mjs`
+from `apps/llm-access-frontend` (optional `PLAYWRIGHT_EXECUTABLE` and
+`FALLBACK_TEST_ORIGIN`). Its service/model responses are intercepted fixtures;
+no live Key or shared service is modified.

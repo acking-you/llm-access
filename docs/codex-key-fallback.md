@@ -1,5 +1,7 @@
 # Codex key 独立模型链
 
+> 本页保留早期列表模式的演进记录。当前入口、Codex 账号池节点、审核、流式切换和图形交互以 [Fallback 路由图](fallback-routing-graph.md) 为准；不要据此页的早期描述推断当前 `enabled` 或入口行为。
+
 在 `/console/codex/keys` 创建或编辑 Key，开启「仅使用备用模型链」。每个 Key 保存自己的有序模型列表；默认关闭，开启后的默认顺序为 Cursor / `grok-4.6` → Antigravity / `gemini-3.8-flash-tiered`。
 
 创建 `POST /admin/llm-gateway/keys` 和修改 `PATCH /admin/llm-gateway/keys/{id}` 都接受可选的 `codex_fallback`：

@@ -119,3 +119,30 @@
 .fb-managed-error { font-size: 12px; color: #a94635; overflow-wrap: anywhere; }
 .fb-tabs { flex-wrap: wrap; }
 .fb-managed-routes > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 7px; background: transparent; color: inherit; }
+
+/* Only the inspector scrolls. Its children must never shrink a model catalog
+   into an unusable sliver when selected model forms grow. */
+.fb-inspector-content > * { flex-shrink: 0; }
+.fb-inspector-head, .fb-tabs { flex-shrink: 0; }
+.fb-discovery { display: flex; flex-direction: column; min-height: 240px; max-height: none; padding: 12px; gap: 10px; }
+.fb-discovery-options { height: 250px; min-height: 180px; overflow-y: auto; overscroll-behavior: contain; }
+.fb-discovery-options > label { display: flex; align-items: flex-start; gap: 9px; padding: 9px 4px; font-size: 12px; overflow-wrap: anywhere; cursor: pointer; }
+.fb-discovery-options > label:hover { background: #2b978414; }
+.fb-discovery-options > label > span { min-width: 0; }
+.fb-discovery-options input { margin-top: 2px; }
+.fb-discovery-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 11px; }
+.fb-discovery-actions button { border: 1px solid var(--border); border-radius: 5px; padding: 5px 7px; background: transparent; }
+.fb-provider-dot.codex { background: #2b9a87; }
+.fb-port { touch-action: none; min-width: 24px; min-height: 24px !important; width: 24px; height: 24px; left: calc(50% - 12px); }
+.fb-port.in { top: -13px; }
+.fb-port.out { bottom: -13px; }
+.fb-connections > path.fb-draft-wire { stroke-dasharray: 6 4; stroke-width: 3; }
+.fb-canvas-help { flex-wrap: wrap; }
+.fb-native-note { padding: 14px; border: 1px solid #2b978455; border-radius: 8px; font-size: 12px; line-height: 1.8; }
+.fb-body { grid-template-columns: minmax(0, 1fr) minmax(370px, 410px); }
+@media (max-width: 1000px) { .fb-body { grid-template-columns: minmax(0, 1fr) 340px; } }
+@media (max-width: 720px) { .fb-body { display: flex; } .fb-discovery-options { height: 240px; } }
+
+/* Connection gestures must not move their target when the help text changes. */
+.fb-canvas-help { height: 64px; box-sizing: border-box; overflow: hidden; }
+@media (max-width: 720px) { .fb-canvas-help { height: 96px; } }

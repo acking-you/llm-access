@@ -89,6 +89,10 @@ pub async fn dispatch_codex_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    let graph_admitted = request
+        .extensions()
+        .get::<super::graph_admission::GraphAdmitted>()
+        .cloned();
     let automatic = request
         .extensions()
         .get::<super::automatic::AutomaticRequest>()
@@ -142,6 +146,12 @@ pub async fn dispatch_codex_proxy(
             &mut usage_meta,
             &json!({"codex_request_chain":automatic.chain}).to_string(),
         );
+    }
+    if let Some(automatic) = &automatic {
+        merge_routing_diagnostics_json(&mut usage_meta, &automatic.diagnostics.to_string());
+    }
+    if let Some(admitted) = &graph_admitted {
+        merge_routing_diagnostics_json(&mut usage_meta, &admitted.diagnostics.to_string());
     }
     // Candidate load only. Permit wait is `select_codex_route_with_account_permit`.
     let mut routes = match route_store.resolve_codex_route_report(&key).await {
@@ -499,7 +509,7 @@ pub async fn dispatch_codex_proxy(
     // Nested policy-review calls carry a typed extension. They must bypass the
     // source key's moderation route or the recalled keyword in the review
     // payload would recursively trigger another review.
-    if structured_review_context.is_none() {
+    if structured_review_context.is_none() && graph_admitted.is_none() {
         if let ModerationDecision::Block {
             review_id,
         } = enforce_existing_moderation_ban(
@@ -756,12 +766,18 @@ pub async fn dispatch_codex_proxy(
         Ok(method) => method,
         Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response(),
     };
-    let key_permit = match try_acquire_key_permit(
-        &request_limiter,
-        &key,
-        routes[0].request_max_concurrency,
-        routes[0].request_min_start_interval_ms,
-    ) {
+    let key_permit = match if graph_admitted.is_some() {
+        // The request-wide graph permit is held across every segment and stream.
+        // Native lifecycle code still owns a separate, unlimited local permit.
+        request_limiter.try_acquire(format!("graph-native:{}", key.key_id), None, None)
+    } else {
+        try_acquire_key_permit(
+            &request_limiter,
+            &key,
+            routes[0].request_max_concurrency,
+            routes[0].request_min_start_interval_ms,
+        )
+    } {
         Ok(permit) => permit,
         Err(rejection) => {
             let error_message = codex_key_limit_message(&rejection);
