@@ -236,7 +236,7 @@ pub fn grok_compaction_headers(req: &MessagesRequest) -> Vec<(String, String)> {
 pub fn normalized_reasoning_effort<'a>(model: &str, effort: &'a str) -> &'a str {
     match effort {
         "none" | "fast" | "minimal" => "low",
-        "max" | "ultra" if model == "grok-4.6" => "xhigh",
+        "max" | "ultra" if matches!(model, "grok-4.6" | "grok-4.7") => "xhigh",
         "max" | "ultra" => "high",
         "xhigh" if model == "grok-4.5" => "high",
         _ => effort,
@@ -1017,6 +1017,7 @@ mod tests {
         assert_eq!(body, serde_json::json!({"reasoning":{"effort":"xhigh","summary":"auto"}}));
         assert!(!normalize_responses_reasoning(&mut body, "grok-4.6"));
         assert_eq!(normalized_reasoning_effort("grok-4.5", "max"), "high");
+        assert_eq!(normalized_reasoning_effort("grok-4.7", "max"), "xhigh");
         assert_eq!(normalized_reasoning_effort("grok-4.6", "minimal"), "low");
         assert_eq!(normalized_reasoning_effort("grok-4.6", "low"), "low");
     }

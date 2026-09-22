@@ -82,12 +82,12 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
     // Preserve agent/plan/ask mode when translating a shared family alias.
     for prefix in crate::registry::CURSOR_PREFIXES {
         if let Some(rest) = model.strip_prefix(prefix)
-            && is_grok46_family(rest)
+            && is_grok_family(rest)
         {
             return format!("{prefix}{}", apply_effort_to_cursor_model(rest, effort));
         }
     }
-    if is_grok46_family(model) {
+    if is_grok_family(model) {
         let fast = if model.ends_with("-fast") { "-fast" } else { "" };
         let tier = match effort {
             Some("low" | "fast" | "minimal") => Some("low"),
@@ -97,8 +97,9 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
             _ => None,
         };
         if let Some(tier) = tier {
-            return format!("cursor-grok-4.6-{tier}{fast}");
+            return format!("grok-4.7-{tier}{fast}");
         }
+        return resolve_grok_model(model).expect("validated Grok model");
     }
     let Some(effort) = effort else {
         return model.to_string();
@@ -135,8 +136,26 @@ pub fn apply_effort_to_cursor_model(model: &str, effort: Option<&str>) -> String
     model.to_string()
 }
 
-fn is_grok46_family(model: &str) -> bool {
-    model == "grok-4.6" || model == "cursor-grok-4.6" || model.starts_with("cursor-grok-4.6-")
+fn is_grok_family(model: &str) -> bool {
+    grok_tier(model).is_some()
+}
+
+fn grok_tier(model: &str) -> Option<&str> {
+    let model = model.strip_prefix("cursor-").unwrap_or(model);
+    let suffix = model
+        .strip_prefix("grok-4.6")
+        .or_else(|| model.strip_prefix("grok-4.7"))?;
+    match suffix {
+        "" => Some("high"),
+        "-low" | "-medium" | "-high" | "-xhigh" | "-low-fast" | "-medium-fast" | "-high-fast"
+        | "-xhigh-fast" => Some(&suffix[1..]),
+        _ => None,
+    }
+}
+
+/// Keep old input aliases, but send the exact current Cursor catalog ID.
+fn resolve_grok_model(model: &str) -> Option<String> {
+    grok_tier(model).map(|tier| format!("grok-4.7-{tier}"))
 }
 
 /// Resolve a model string into a (model_id, mode) pair.
@@ -164,14 +183,17 @@ pub fn resolve_cursor_model(model: &str) -> Result<CursorModelResolution, String
         return resolve_prefixed_cursor_model(rest, CursorAgentMode::Agent);
     }
 
+    if let Some(model_id) = resolve_grok_model(&normalized) {
+        return Ok(CursorModelResolution {
+            model_id,
+            mode: CursorAgentMode::Agent,
+        });
+    }
+
     // Legacy exact names + Anthropic-style aliases.
     // Wire ids must match Cursor CLI `agent models` catalog (2026.07+), not
     // display names. Bare "cursor" is NOT a valid upstream model id.
     match normalized.as_str() {
-        "grok-4.6" | "cursor-grok-4.6" => Ok(CursorModelResolution {
-            model_id: "cursor-grok-4.6-high".to_string(),
-            mode: CursorAgentMode::Agent,
-        }),
         "cursor" | "cursor-agent" | "auto" => Ok(CursorModelResolution {
             // CLI default is Auto; Composer is a safe concrete Agent model.
             model_id: "composer-2.5".to_string(),
@@ -682,15 +704,16 @@ pub fn cursor_anthropic_surface_models() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn grok46_shared_and_explicit_aliases_resolve_exact_cursor_catalog_tiers() {
+    fn grok_aliases_resolve_current_cursor_catalog_tiers() {
         use super::*;
-        assert_eq!(resolve_cursor_model("grok-4.6").unwrap().model_id, "cursor-grok-4.6-high");
+        assert_eq!(resolve_cursor_model("grok-4.6").unwrap().model_id, "grok-4.7-high");
+        assert_eq!(resolve_cursor_model("grok-4.7").unwrap().model_id, "grok-4.7-high");
         for prefix in ["", "cursor:", "cursor-agent:", "cursor-plan:", "cursor-ask:"] {
             for effort in ["low", "medium", "high", "xhigh"] {
                 let routed =
                     apply_effort_to_cursor_model(&format!("{prefix}grok-4.6"), Some(effort));
                 let resolved = resolve_cursor_model(&routed).unwrap();
-                assert_eq!(resolved.model_id, format!("cursor-grok-4.6-{effort}"));
+                assert_eq!(resolved.model_id, format!("grok-4.7-{effort}"));
                 if prefix == "cursor-plan:" {
                     assert_eq!(resolved.mode, CursorAgentMode::Plan);
                 }
@@ -701,11 +724,11 @@ mod tests {
         }
         assert_eq!(
             apply_effort_to_cursor_model("cursor-grok-4.6-high-fast", Some("low")),
-            "cursor-grok-4.6-low-fast"
+            "grok-4.7-low-fast"
         );
         assert_eq!(
             apply_effort_to_cursor_model("cursor-grok-4.6-xhigh-fast", None),
-            "cursor-grok-4.6-xhigh-fast"
+            "grok-4.7-xhigh-fast"
         );
     }
     use super::*;
@@ -864,7 +887,7 @@ mod tests {
 
     #[test]
     fn current_catalog_families_work_before_the_live_catalog_is_warm() {
-        for model in ["kimi-k3-high", "glm-5.2-max", "cursor-grok-4.6-high-fast"] {
+        for model in ["kimi-k3-high", "glm-5.2-max", "grok-4.7-high-fast"] {
             assert_eq!(resolve_cursor_model(model).expect(model).model_id, model);
         }
     }

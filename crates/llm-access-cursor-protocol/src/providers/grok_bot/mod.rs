@@ -73,20 +73,14 @@ impl Provider for GrokBotProvider {
         "grok_bot"
     }
     fn supported_models(&self) -> Vec<String> {
-        models::VERIFIED_MODELS
+        models::SUPPORTED_MODELS
             .iter()
             .map(|id| format!("grok-bot:{id}"))
             .collect()
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
-        let model = body
-            .model
-            .as_deref()
-            .unwrap_or("default")
-            .strip_prefix("grok-bot:")
-            .unwrap_or(body.model.as_deref().unwrap_or("default"))
-            .to_owned();
+        let model = models::resolve_model(body.model.as_deref().unwrap_or("default")).to_owned();
         let mut request =
             match request::prepare(&body, &model, ctx.session_id.as_deref().unwrap_or(&ctx.req_id))
             {

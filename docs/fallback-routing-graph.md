@@ -63,6 +63,19 @@ never fetch account inventories, never expose credentials, and never overwrite
 routing edits. Usage `fallback_graph.managed_route` identifies the selected route,
 transport, upstream model, weight and strategy.
 
+## Default Grok model
+
+New Keys and new Cursor-node inner routes default to `grok-4.7`. Grok Build
+sends `grok-4.7`; Cursor resolves it to `grok-4.7-high` (or the selected effort
+and fast variant). Grok Bot routes default to `default`, and explicit
+`grok-bot:grok-4.7` requests resolve to that same upstream model. The earlier
+`grok-4.6` names follow these mappings while request diagnostics retain the
+caller model. Account catalog/quota checks use the resolved upstream model too.
+
+Existing saved fallback targets and the runtime fallback model are updated
+through the admin API. Changing a target must preserve original-model matching,
+weights, timeouts, retries, and unrelated model choices.
+
 ## Per-key encrypted history removal
 
 `codex_strip_encrypted_content` defaults to false. When enabled it removes

@@ -5119,7 +5119,7 @@ async fn fake_cursor_responses_json_success(
             json!({
                 "id": "resp_cursor_fallback",
                 "created_at": 123,
-                "model": "grok-4.6",
+                "model": "grok-4.7",
                 "output": [{
                     "id": "item_cursor_fallback",
                     "type": "message",
@@ -11542,7 +11542,7 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
                 moderation_fallback_base_url: fallback_base_url,
                 moderation_fallback_api_key: "cursor-fallback-secret".to_string(),
                 moderation_fallback_api_key_configured: true,
-                moderation_fallback_model: "grok-4.6".to_string(),
+                moderation_fallback_model: "grok-4.7".to_string(),
                 ..AdminRuntimeConfig::default()
             },
         }),
@@ -11641,7 +11641,7 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
         fallback_requests[0].authorization.as_deref(),
         Some("Bearer cursor-fallback-secret")
     );
-    assert_eq!(fallback_requests[0].body["model"], "grok-4.6");
+    assert_eq!(fallback_requests[0].body["model"], "grok-4.7");
     // The client remains non-streaming; the timed Cursor hop observes packets
     // internally.
     assert_eq!(fallback_requests[0].body["stream"], true);
@@ -11662,7 +11662,7 @@ async fn codex_chat_reviewed_block_uses_cursor_responses_fallback_and_restores_c
         .expect("fallback usage event");
     assert_eq!(fallback_usage.endpoint, "/v1/chat/completions");
     assert_eq!(fallback_usage.model.as_deref(), Some("gpt-5.5"));
-    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.6"));
+    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.7"));
     assert_eq!(fallback_usage.input_uncached_tokens, 10);
     assert_eq!(fallback_usage.input_cached_tokens, 2);
     assert_eq!(fallback_usage.output_tokens, 3);
@@ -17754,7 +17754,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
                 moderation_fallback_base_url: fallback_base_url,
                 moderation_fallback_api_key: "cursor-fallback-secret".to_string(),
                 moderation_fallback_api_key_configured: true,
-                moderation_fallback_model: "grok-4.6".to_string(),
+                moderation_fallback_model: "grok-4.7".to_string(),
                 ..AdminRuntimeConfig::default()
             },
         }),
@@ -17790,7 +17790,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
         .await
         .expect("fallback response body");
     let body: serde_json::Value = serde_json::from_slice(&body).expect("fallback response JSON");
-    assert_eq!(body["model"], "grok-4.6");
+    assert_eq!(body["model"], "grok-4.7");
     assert_eq!(
         *direct_captured
             .request_count
@@ -17820,7 +17820,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
     );
     drop(fallback_headers);
     let fallback_bodies = fallback_captured.bodies.lock().expect("fallback bodies");
-    assert_eq!(fallback_bodies[0]["model"], "grok-4.6");
+    assert_eq!(fallback_bodies[0]["model"], "grok-4.7");
     assert_eq!(fallback_bodies[0]["tools"][0]["name"], "web_search");
     drop(fallback_bodies);
     assert_eq!(
@@ -17838,7 +17838,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
         .find(|event| event.account_name.as_deref() == Some("moderation-fallback/cursor"))
         .expect("fallback usage event");
     assert_eq!(fallback_usage.model.as_deref(), Some("claude-fable-5"));
-    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.6"));
+    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.7"));
     assert_eq!(fallback_usage.input_uncached_tokens, 3);
     assert_eq!(fallback_usage.output_tokens, 2);
     assert!(!fallback_usage.usage_missing);

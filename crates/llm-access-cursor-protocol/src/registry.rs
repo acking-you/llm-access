@@ -28,7 +28,8 @@ pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
 pub const CURSOR_PREFIXES: &[&str] = &["cursor:", "cursor-agent:", "cursor-plan:", "cursor-ask:"];
 
 /// Grok models implemented by the xAI transport.
-pub(crate) const GROK_MODELS: &[&str] = &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6"];
+pub(crate) const GROK_MODELS: &[&str] =
+    &["grok-composer-2.5-fast", "grok-4.5", "grok-4.6", "grok-4.7"];
 
 /// Provider registry used by the HTTP protocol surface.
 pub struct Registry {
@@ -55,7 +56,7 @@ impl Registry {
 
         models.insert(
             "grok_bot".into(),
-            crate::providers::grok_bot::models::VERIFIED_MODELS
+            crate::providers::grok_bot::models::SUPPORTED_MODELS
                 .iter()
                 .map(|id| format!("grok-bot:{id}"))
                 .collect(),
@@ -97,6 +98,7 @@ impl Registry {
         }
         if provider == "cursor" {
             models.push("cursor:grok-4.6".to_string());
+            models.push("cursor:grok-4.7".to_string());
             for alias in ANTHROPIC_STYLE_ALIASES {
                 if !models.iter().any(|value| value == alias) {
                     models.push((*alias).to_string());
@@ -159,7 +161,7 @@ impl Registry {
         None
     }
 
-    /// Resolve the shared Grok 4.6 alias using only the key-admitted accounts.
+    /// Resolve the shared Grok aliases using only the key-admitted accounts.
     /// Keep the initial transport stable while the eligible pool is unchanged.
     /// The shared dispatcher may switch after a replay-safe failure; normal
     /// turns are not randomly moved across provider-specific continuations.
@@ -184,7 +186,7 @@ impl Registry {
         {
             return self.provider("grok_bot");
         }
-        if normalize_incoming_model(raw_model) == "grok-4.6"
+        if matches!(normalize_incoming_model(raw_model).as_str(), "grok-4.6" | "grok-4.7")
             && let Some(managed) = managed
         {
             let cursor = managed.candidates(ManagedAccountProvider::Cursor).len();
@@ -375,24 +377,20 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
                     .map(|model| model.model_id)
             },
             ManagedAccountProvider::Grok => {
-                Some(model.strip_prefix("grok:").unwrap_or(&model).to_string())
+                Some(crate::providers::grok::translate::model_allowlist::resolve_model(&model))
             },
-            ManagedAccountProvider::GrokBot => Some(
-                model
-                    .strip_prefix("grok-bot:")
-                    .unwrap_or(&model)
-                    .to_string(),
-            ),
+            ManagedAccountProvider::GrokBot => {
+                Some(crate::providers::grok_bot::models::resolve_model(&model).to_string())
+            },
             _ => None,
         }
     }
     fn wire_model(&self, provider: &str, model: &str) -> String {
         match provider {
-            "grok" => model.strip_prefix("grok:").unwrap_or(model),
-            "grok_bot" => model.strip_prefix("grok-bot:").unwrap_or(model),
-            _ => model,
+            "grok" => crate::providers::grok::translate::model_allowlist::resolve_model(model),
+            "grok_bot" => crate::providers::grok_bot::models::resolve_model(model).to_string(),
+            _ => model.to_string(),
         }
-        .to_string()
     }
     fn advertised_surface_model(&self, provider: &str, model: &str) -> String {
         if provider == "cursor" {
@@ -418,6 +416,48 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_grok_aliases_use_matching_catalog_and_wire_models() {
+        use llm_access_managed_protocol::registry::ProviderRegistry;
+        let registry = Registry::new();
+        for alias in ["grok-4.6", "grok-4.7"] {
+            for (provider, upstream, prefix, expected) in [
+                ("grok", ManagedAccountProvider::Grok, "grok:", "grok-4.7"),
+                ("grok_bot", ManagedAccountProvider::GrokBot, "grok-bot:", "default"),
+                ("cursor", ManagedAccountProvider::Cursor, "cursor:", "grok-4.7-high"),
+            ] {
+                let input = format!("{prefix}{alias}");
+                assert_eq!(registry.provider_for_model(&input).unwrap().name(), provider);
+                assert_eq!(
+                    registry.catalog_model_id(upstream, &input, None).as_deref(),
+                    Some(expected)
+                );
+                let wire = registry.wire_model(provider, &input);
+                if provider == "cursor" {
+                    assert_eq!(
+                        crate::providers::cursor::model::resolve_cursor_model(&wire)
+                            .unwrap()
+                            .model_id,
+                        expected
+                    );
+                } else {
+                    assert_eq!(wire, expected);
+                }
+                if provider == "grok_bot" {
+                    let body = serde_json::from_value(serde_json::json!({"model":input,"max_tokens":64,"messages":[{"role":"user","content":"hello"}]})).unwrap();
+                    let request =
+                        crate::providers::grok_bot::request::prepare(&body, &wire, "test").unwrap();
+                    assert_eq!(request.wire.requested_model.unwrap().model_id, "default");
+                    let catalog = crate::catalog::catalog_model(&input, provider);
+                    assert_eq!(catalog["supports_reasoning_effort"], false);
+                    assert!(catalog["context_window"].is_null());
+                }
+            }
+        }
+        assert_eq!(registry.wire_model("grok", "grok:grok-4.5"), "grok-4.5");
+        assert_eq!(registry.wire_model("grok_bot", "grok-bot:gemini-3-flash"), "gemini-3-flash");
+    }
+
     struct Pool {
         credentials: Vec<crate::provider::ManagedCredential>,
         quotas: BTreeMap<String, llm_access_core::store::ManagedAccountModelQuota>,
@@ -432,8 +472,8 @@ mod tests {
                 .find(|candidate| candidate.account_name == account)
                 .map(|candidate| candidate.upstream)?;
             let model = match upstream {
-                ManagedAccountProvider::Cursor => "cursor-grok-4.6-high",
-                ManagedAccountProvider::Grok => "grok-4.6",
+                ManagedAccountProvider::Cursor => "grok-4.7-high",
+                ManagedAccountProvider::Grok => "grok-4.7",
                 ManagedAccountProvider::GrokBot => "default",
                 _ => return None,
             };
@@ -710,7 +750,7 @@ mod tests {
             let surface = registry.advertised_surface_model("grok_bot", id);
             assert_eq!(surface, "grok-bot:grok-4.6");
             assert_eq!(registry.provider_for_model(&surface).unwrap().name(), "grok_bot");
-            assert_eq!(registry.wire_model("grok_bot", &surface), "grok-4.6");
+            assert_eq!(registry.wire_model("grok_bot", &surface), "default");
         }
     }
 

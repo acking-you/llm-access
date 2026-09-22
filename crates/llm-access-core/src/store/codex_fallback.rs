@@ -38,7 +38,7 @@ impl Default for CodexFallbackConfig {
             targets: vec![
                 CodexFallbackTarget {
                     provider_type: "cursor".into(),
-                    model: "grok-4.6".into(),
+                    model: super::DEFAULT_MODERATION_FALLBACK_MODEL.into(),
                 },
                 CodexFallbackTarget {
                     provider_type: "antigravity".into(),

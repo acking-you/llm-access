@@ -57,7 +57,7 @@ impl ManagedAccountPool for Pool {
     }
     fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
         Some(
-            super::models::VERIFIED_MODELS
+            super::models::SUPPORTED_MODELS
                 .iter()
                 .map(|id| id.to_string())
                 .collect::<Vec<_>>()
@@ -755,7 +755,7 @@ async fn public_catalog_filters_old_shared_catalog_and_rejects_unverified_bot_id
                 .unwrap()
         })
         .collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(ids, models::VERIFIED_MODELS.iter().copied().collect());
+    assert_eq!(ids, models::SUPPORTED_MODELS.iter().copied().collect());
     assert!(
         crate::Registry::new()
             .provider_for_model("grok-bot:claude-opus-5")

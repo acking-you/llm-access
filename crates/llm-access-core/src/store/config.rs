@@ -1034,7 +1034,7 @@ mod tests {
         let config = super::AdminRuntimeConfig::default();
 
         assert_eq!(config.moderation_fallback_base_url, "http://127.0.0.1:19090");
-        assert_eq!(config.moderation_fallback_model, "grok-4.6");
+        assert_eq!(config.moderation_fallback_model, "grok-4.7");
         assert!(config.moderation_fallback_api_key.is_empty());
         assert!(!config.moderation_fallback_api_key_configured);
     }

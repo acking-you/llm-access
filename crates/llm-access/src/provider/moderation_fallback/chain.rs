@@ -585,7 +585,7 @@ mod tests {
         }
     }
 
-    const MODELS: [&str; 3] = ["grok-4.6", "gemini-3.8-flash-tiered", "claude-sonnet-4-6"];
+    const MODELS: [&str; 3] = ["grok-4.7", "gemini-3.8-flash-tiered", "claude-sonnet-4-6"];
 
     #[derive(Clone)]
     enum Reply {
@@ -663,7 +663,7 @@ mod tests {
                     let frame = if text_first { event("response.output_text.delta", json!({"type":"response.output_text.delta","delta":"early text"})) } else { event("response.reasoning_summary_text.delta", json!({"type":"response.reasoning_summary_text.delta","delta":"thinking only"})) };
                     yield Ok(Bytes::from(frame));
                 } else {
-                    yield Ok(Bytes::from(event("message_start", json!({"type":"message_start","message":{"id":"slow-response","type":"message","role":"assistant","model":"grok-4.6","content":[],"usage":{"input_tokens":11}}}))));
+                    yield Ok(Bytes::from(event("message_start", json!({"type":"message_start","message":{"id":"slow-response","type":"message","role":"assistant","model":"grok-4.7","content":[],"usage":{"input_tokens":11}}}))));
                     yield Ok(Bytes::from(event("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))));
                     yield Ok(Bytes::from(event("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"early text"}}))));
                 }
@@ -1467,7 +1467,7 @@ mod tests {
             exercise(vec![Reply::DelayedSuccess, Reply::Success, Reply::Success], true, false)
                 .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("grok-4.6"));
+        assert!(body.contains("grok-4.7"));
         assert_eq!(seen.len(), 1, "must not advance while the channel is still retrying");
         assert_eq!(events.len(), 1);
     }

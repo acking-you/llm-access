@@ -18,8 +18,12 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         _ => false,
     };
     let (reasoning_effort, reasoning_efforts, supports_backend_search) = match (owned_by, id) {
-        ("grok", "grok-4.6" | "grok:grok-4.6") => ("high", grok46_reasoning_efforts(), true),
-        ("cursor", id) if id.contains("grok-4.6") => ("high", grok46_reasoning_efforts(), true),
+        ("grok", "grok-4.6" | "grok:grok-4.6" | "grok-4.7" | "grok:grok-4.7") => {
+            ("high", grok_reasoning_efforts(), true)
+        },
+        ("cursor", id) if id.contains("grok-4.6") || id.contains("grok-4.7") => {
+            ("high", grok_reasoning_efforts(), true)
+        },
         ("grok", "grok-4.5") => ("high", grok45_reasoning_efforts(), false),
         ("grok", _) => ("high", generic_reasoning_efforts(), false),
         ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), true),
@@ -40,9 +44,18 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         "supports_backend_search": supports_backend_search,
     });
     if owned_by == "grok_bot" {
-        model["context_window"] = json!(crate::providers::grok_bot::models::context_window(id));
-        model["catalog_source"] = json!("inference_verified_2026_09_20");
-        let raw = id.strip_prefix("grok-bot:").unwrap_or(id);
+        model["context_window"] = json!(crate::providers::grok_bot::models::context_window(
+            crate::providers::grok_bot::models::resolve_model(id)
+        ));
+        model["catalog_source"] = json!(if matches!(
+            id.strip_prefix("grok-bot:").unwrap_or(id),
+            "grok-4.6" | "grok-4.7"
+        ) {
+            "configured_shared_alias"
+        } else {
+            "inference_verified_2026_09_20"
+        });
+        let raw = crate::providers::grok_bot::models::resolve_model(id);
         if let Some(parameter) = crate::providers::grok_bot::models::effort_parameter(raw) {
             model["supports_reasoning_effort"] = json!(true);
             model["reasoning_efforts"] = json!(
@@ -60,7 +73,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
     model
 }
 
-fn grok46_reasoning_efforts() -> Value {
+fn grok_reasoning_efforts() -> Value {
     json!([
         {
             "value": "xhigh",
@@ -135,7 +148,7 @@ fn cursor_reasoning_efforts() -> Value {
 
 fn cursor_honors_effort(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
-    if lower.contains("grok-4.6") {
+    if lower.contains("grok-4.6") || lower.contains("grok-4.7") {
         return true;
     }
     if lower.contains("grok") || lower == "auto" {

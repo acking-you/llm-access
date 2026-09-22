@@ -110,7 +110,7 @@ export function UsageFallbackDetail(props: {
           <h4>完整路由变化</h4>
           <Pill tone="info">{routeSteps.length} 个 Usage 节点</Pill>
         </div>
-        <p className="console-muted">源请求的模型是逻辑目标；内部调用节点显示实际 provider、账号和映射模型。这样可以区分“配置目标 grok-4.6”和 Cursor 实际执行的模型。</p>
+        <p className="console-muted">源请求的模型是逻辑目标；内部调用节点显示实际 provider、账号和映射模型。这样可以区分“配置目标 grok-4.7”和 Cursor 实际执行的模型。</p>
         {routeLoading ? <span className="console-fallback-route-loading" role="status"><LoaderCircle size={15} className="spin" /> 正在加载关联 Usage…</span> : null}
         {!routeLoading && routeSteps.length ? <ol className="console-fallback-route-list">
           {routeSteps.map((step, index) => {

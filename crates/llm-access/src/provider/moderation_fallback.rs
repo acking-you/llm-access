@@ -1937,13 +1937,13 @@ mod tests {
             Some(serde_json::from_slice(&body).expect("request json"));
         let sse = concat!(
             "event: response.created\n",
-            r#"data: {"type":"response.created","response":{"id":"resp_1","created_at":123,"model":"grok-4.6"}}"#,
+            r#"data: {"type":"response.created","response":{"id":"resp_1","created_at":123,"model":"grok-4.7"}}"#,
             "\n\n",
             "event: response.output_text.delta\n",
-            r#"data: {"type":"response.output_text.delta","response_id":"resp_1","created_at":123,"model":"grok-4.6","delta":"hello"}"#,
+            r#"data: {"type":"response.output_text.delta","response_id":"resp_1","created_at":123,"model":"grok-4.7","delta":"hello"}"#,
             "\n\n",
             "event: response.completed\n",
-            r#"data: {"type":"response.completed","response":{"id":"resp_1","created_at":123,"model":"grok-4.6","output":[],"usage":{"input_tokens":11,"output_tokens":6,"output_tokens_details":{"reasoning_tokens":4},"num_sources_used":3,"cost_in_usd_ticks":99}}}"#,
+            r#"data: {"type":"response.completed","response":{"id":"resp_1","created_at":123,"model":"grok-4.7","output":[],"usage":{"input_tokens":11,"output_tokens":6,"output_tokens_details":{"reasoning_tokens":4},"num_sources_used":3,"cost_in_usd_ticks":99}}}"#,
             "\n\n"
         );
         Response::builder()
@@ -1988,9 +1988,9 @@ mod tests {
     fn rewrite_preserves_request_and_changes_only_model() {
         let body =
             Bytes::from_static(br#"{"model":"old","stream":true,"tools":[{"name":"web_search"}]}"#);
-        let rewritten = rewrite_request_model(&body, "grok-4.6", false).expect("rewrite");
+        let rewritten = rewrite_request_model(&body, "grok-4.7", false).expect("rewrite");
         let value: Value = serde_json::from_slice(&rewritten).expect("json");
-        assert_eq!(value["model"], "grok-4.6");
+        assert_eq!(value["model"], "grok-4.7");
         assert_eq!(value["stream"], true);
         assert_eq!(value["tools"][0]["name"], "web_search");
     }
@@ -2046,14 +2046,14 @@ mod tests {
             original_model: Some("claude-sonnet-4-6".into()),
             request_headers: HeaderMap::new(),
             client_body: Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
-            body: Bytes::from_static(br#"{"model":"grok-4.6"}"#),
+            body: Bytes::from_static(br#"{"model":"grok-4.7"}"#),
             response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig {
                 graph: None,
                 node: None,
                 base_url: "http://127.0.0.1:19090".into(),
                 api_key: "test".into(),
-                model: "grok-4.6".into(),
+                model: "grok-4.7".into(),
                 provider_type: "cursor".into(),
                 additional_targets: Vec::new(),
             },
@@ -2069,8 +2069,8 @@ mod tests {
         let mut guard = ModerationFallbackStreamGuard::new(
             input,
             StatusCode::OK,
-            Bytes::from_static(br#"{"model":"grok-4.6"}"#),
-            "grok-4.6".into(),
+            Bytes::from_static(br#"{"model":"grok-4.7"}"#),
+            "grok-4.7".into(),
             trace,
         );
 
@@ -2186,7 +2186,7 @@ mod tests {
             moderation_fallback_base_url: base_url,
             moderation_fallback_api_key: "cursor-secret".to_string(),
             moderation_fallback_api_key_configured: true,
-            moderation_fallback_model: "grok-4.6".to_string(),
+            moderation_fallback_model: "grok-4.7".to_string(),
             ..Default::default()
         };
         let usage_meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages")
@@ -2269,7 +2269,7 @@ mod tests {
             .expect("body lock")
             .clone()
             .expect("captured body");
-        assert_eq!(sent_body["model"], "grok-4.6");
+        assert_eq!(sent_body["model"], "grok-4.7");
         assert_eq!(sent_body["tools"][0]["name"], "web_search");
 
         let events = store.events.lock().expect("events lock");
@@ -2278,7 +2278,7 @@ mod tests {
         assert_eq!(event.provider_type, ProviderType::Kiro);
         assert_eq!(event.protocol_family, ProtocolFamily::Anthropic);
         assert_eq!(event.model.as_deref(), Some("claude-sonnet-4-6"));
-        assert_eq!(event.mapped_model.as_deref(), Some("grok-4.6"));
+        assert_eq!(event.mapped_model.as_deref(), Some("grok-4.7"));
         assert_eq!(event.event_id, source_usage_event_id);
         assert_eq!(event.input_uncached_tokens, 7);
         assert_eq!(event.output_tokens, 5);
@@ -2290,7 +2290,7 @@ mod tests {
         assert!(event
             .upstream_request_body_json
             .as_deref()
-            .is_some_and(|body| body.contains(r#""model":"grok-4.6""#)));
+            .is_some_and(|body| body.contains(r#""model":"grok-4.7""#)));
         assert!(event
             .routing_diagnostics_json
             .as_deref()
@@ -2368,7 +2368,7 @@ mod tests {
             moderation_fallback_base_url: base_url,
             moderation_fallback_api_key: "cursor-secret".to_string(),
             moderation_fallback_api_key_configured: true,
-            moderation_fallback_model: "grok-4.6".to_string(),
+            moderation_fallback_model: "grok-4.7".to_string(),
             ..Default::default()
         };
         let usage_meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/chat/completions")
@@ -2414,7 +2414,7 @@ mod tests {
             .expect("body lock")
             .clone()
             .expect("captured body");
-        assert_eq!(sent_body["model"], "grok-4.6");
+        assert_eq!(sent_body["model"], "grok-4.7");
 
         let events = store.events.lock().expect("events lock");
         assert_eq!(events.len(), 1);

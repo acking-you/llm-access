@@ -210,7 +210,7 @@ pub const fn default_managed_cache_hit_rate_bps() -> u16 {
 /// Default local Cursor-compatible service origin for moderation fallback.
 pub const DEFAULT_MODERATION_FALLBACK_BASE_URL: &str = "http://127.0.0.1:19090";
 /// Default fallback model exposed by the local Cursor/Grok service.
-pub const DEFAULT_MODERATION_FALLBACK_MODEL: &str = "grok-4.6";
+pub const DEFAULT_MODERATION_FALLBACK_MODEL: &str = "grok-4.7";
 
 /// Default public auth-cache TTL used when no runtime config row exists yet.
 pub const DEFAULT_AUTH_CACHE_TTL_SECONDS: u64 = 60;

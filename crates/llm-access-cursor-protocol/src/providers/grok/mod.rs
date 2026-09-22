@@ -207,7 +207,8 @@ impl GrokProvider {
         ctx: RequestContext,
         inbound_headers: &HeaderMap,
     ) -> Response {
-        if let Err(error) = assert_allowed_model(&resolve_model(&model)) {
+        let model = resolve_model(&model);
+        if let Err(error) = assert_allowed_model(&model) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
         if let Some(monitor) = &ctx.monitor {

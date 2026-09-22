@@ -14,7 +14,7 @@ export function defaultCodexFallback(): JsonObject {
     first_output_timeout_seconds: 10,
     graph: null,
     targets: [
-      { provider_type: "cursor", model: "grok-4.6" },
+      { provider_type: "cursor", model: "grok-4.7" },
       { provider_type: "antigravity", model: "gemini-3.8-flash-tiered" },
     ],
   };

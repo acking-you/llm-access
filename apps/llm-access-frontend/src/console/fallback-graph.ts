@@ -433,7 +433,7 @@ export function newManagedRoute(
   return {
     id: graphId("route"),
     provider,
-    model: "",
+    model: provider === "grok_bot" ? "default" : provider === "antigravity" ? "" : "grok-4.7",
     enabled: true,
     weight: 100,
   };

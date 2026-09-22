@@ -1,8 +1,10 @@
 //! Bot inference allowlist verified against desktop 0.57.1 on 2026-09-20.
 //! AiService.AvailableModels also includes models rejected by Bot inference.
+//! Shared Grok aliases are served through the upstream `default` model.
 
-pub const VERIFIED_MODELS: &[&str] = &[
+pub const SUPPORTED_MODELS: &[&str] = &[
     "default",
+    "grok-4.7",
     "grok-4.6",
     "grok-4.5",
     "composer-2.5",
@@ -14,8 +16,16 @@ pub const VERIFIED_MODELS: &[&str] = &[
     "gemini-2.5-flash",
 ];
 
+/// Shared Grok aliases use the Bot service's current default model.
+pub fn resolve_model(model: &str) -> &str {
+    match model.strip_prefix("grok-bot:").unwrap_or(model) {
+        "grok-4.6" | "grok-4.7" => "default",
+        model => model,
+    }
+}
+
 pub fn supported(model: &str) -> bool {
-    VERIFIED_MODELS.contains(&model.strip_prefix("grok-bot:").unwrap_or(model))
+    SUPPORTED_MODELS.contains(&model.strip_prefix("grok-bot:").unwrap_or(model))
 }
 
 pub fn context_window(model: &str) -> Option<u64> {

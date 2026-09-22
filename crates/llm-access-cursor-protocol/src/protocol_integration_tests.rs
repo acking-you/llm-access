@@ -372,7 +372,7 @@ mod routing_entitlements {
     }
 
     fn both() -> (ManagedRequestContext, Arc<AtomicUsize>) {
-        managed(&[("cursor-a", &["cursor-grok-4.6-high"]), ("grok-a", &["grok-4.6"])])
+        managed(&[("cursor-a", &["grok-4.7-high"]), ("grok-a", &["grok-4.7"])])
     }
 
     #[test]
@@ -399,7 +399,7 @@ mod routing_entitlements {
                 .failover_provider("grok:grok-4.6", "grok", &ctx)
                 .is_none()
         );
-        let (ctx, _) = managed(&[("cursor-a", &["claude-sonnet-5"]), ("grok-a", &["grok-4.6"])]);
+        let (ctx, _) = managed(&[("cursor-a", &["claude-sonnet-5"]), ("grok-a", &["grok-4.7"])]);
         assert!(ctx.candidates(ManagedAccountProvider::Cursor).is_empty());
         assert!(
             registry
@@ -413,7 +413,7 @@ mod routing_entitlements {
                 .is_none(),
             "unknown catalog is not a cross-transport entitlement"
         );
-        let (ctx, _) = managed(&[("cursor-a", &["cursor-grok-4.6-low"])]);
+        let (ctx, _) = managed(&[("cursor-a", &["grok-4.7-low"])]);
         assert!(ctx.candidates(ManagedAccountProvider::Cursor).is_empty());
         let ctx = ctx.with_model("grok-4.6", Some("low".into()));
         assert!(

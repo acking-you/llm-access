@@ -25,7 +25,7 @@ async fn target(
         .expect("valid key fallback fixture")
         .push((headers.clone(), body.clone()));
     let model = body["model"].as_str().expect("valid key fallback fixture");
-    let status = if model == "grok-4.6" { fixture.first_status } else { fixture.second_status };
+    let status = if model == "grok-4.7" { fixture.first_status } else { fixture.second_status };
     if status >= 400 {
         return (
             StatusCode::from_u16(status).expect("valid key fallback fixture"),
@@ -70,7 +70,7 @@ async fn target(
                 json!({"type":"message_stop"})
             );
         }
-        if model == "grok-4.6" && fixture.first_stream_error > 0 {
+        if model == "grok-4.7" && fixture.first_stream_error > 0 {
             let split = if body.get("messages").is_some() {
                 "event: content_block_stop"
             } else {
@@ -567,7 +567,7 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             assert!(body.contains("hello"));
             let calls = calls.lock().expect("valid key fallback fixture");
             assert_eq!(calls.len(), if first_status == 200 { 1 } else { 2 });
-            assert_eq!(calls[0].1["model"], "grok-4.6");
+            assert_eq!(calls[0].1["model"], "grok-4.7");
             if calls.len() == 2 {
                 assert_eq!(calls[1].1["model"], "gemini-3.8-flash-tiered");
             }
