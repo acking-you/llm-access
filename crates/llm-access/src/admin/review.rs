@@ -127,6 +127,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_token_request(
         let secret = generate_secret();
         Some(NewAdminKey {
             codex_turn_state_enabled: true,
+            codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
@@ -390,6 +391,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
             }),
             Some(NewAdminKey {
                 codex_turn_state_enabled: true,
+                codex_strip_encrypted_content: false,
                 codex_fallback: Default::default(),
                 cursor_cache_hit_rate_bps: 0,
                 reasoning_effort: Default::default(),

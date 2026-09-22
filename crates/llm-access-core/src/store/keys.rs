@@ -108,6 +108,9 @@ pub struct AdminKey {
     /// Whether this key uses collected account-bound turn-state tickets.
     #[serde(default = "default_true")]
     pub codex_turn_state_enabled: bool,
+    /// Remove encrypted replay state before upstream dispatch.
+    #[serde(default)]
+    pub codex_strip_encrypted_content: bool,
     /// Whether every Codex request should retain full request payload
     /// diagnostics.
     #[serde(default)]
@@ -387,6 +390,8 @@ pub struct NewAdminKey {
     /// Use collected Codex account tickets; defaults are supplied by the admin
     /// API.
     pub codex_turn_state_enabled: bool,
+    /// Remove encrypted replay state before upstream dispatch.
+    pub codex_strip_encrypted_content: bool,
     /// Per-key managed-provider chain.
     pub codex_fallback: crate::store::CodexFallbackConfig,
     /// Cursor cache estimate in basis points; only fills missing upstream cache
@@ -467,6 +472,8 @@ pub struct AdminKeyPatch {
     pub codex_responses_lite_enabled: Option<bool>,
     /// Whether this key uses collected account-bound turn-state tickets.
     pub codex_turn_state_enabled: Option<bool>,
+    /// Remove encrypted replay state before upstream dispatch.
+    pub codex_strip_encrypted_content: Option<bool>,
     /// New Codex full request logging toggle.
     pub codex_full_request_logging_enabled: Option<bool>,
     /// Skip account RPM admission and accounting for this Codex key.
@@ -553,6 +560,7 @@ mod tests {
             codex_fast_mode: CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: true,
+            codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             codex_strict_session_rejection_enabled: false,

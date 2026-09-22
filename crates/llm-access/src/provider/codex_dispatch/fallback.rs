@@ -144,6 +144,7 @@ pub(super) async fn dispatch(
                 body,
                 max_body,
                 CodexRequestPolicy {
+                    strip_encrypted_content: key.codex_strip_encrypted_content,
                     reasoning_effort: Some(key.reasoning_effort),
                     client_version: &version,
                     responses_lite_enabled: key.codex_responses_lite_enabled,

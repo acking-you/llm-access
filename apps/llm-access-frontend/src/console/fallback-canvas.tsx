@@ -207,6 +207,24 @@ export function FallbackCanvas({
                               )
                               .join(" · ") || "请选择模型"}
                       </span>
+                      {item.managed_routing && (
+                        <small className="fb-managed-summary">
+                          节点内{" "}
+                          {
+                            item.managed_routing.routes.filter(
+                              (route) => route.enabled && route.weight > 0,
+                            ).length
+                          }{" "}
+                          条路由 ·{" "}
+                          {
+                            {
+                              weighted: "加权",
+                              ordered: "顺序",
+                              round_robin: "轮询",
+                            }[item.managed_routing.strategy]
+                          }
+                        </small>
+                      )}
                       <div className="fb-node-bottom">
                         <span>P{item.priority}</span>
                         <span>

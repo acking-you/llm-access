@@ -272,6 +272,7 @@ pub async fn dispatch_codex_proxy(
         let body = body.clone();
         let client_version = runtime_config.client_version.clone();
         let responses_lite_enabled = key.codex_responses_lite_enabled;
+        let strip_encrypted_content = key.codex_strip_encrypted_content;
         let reasoning_effort = Some(key.reasoning_effort);
         let check_usage_allowance = runtime_config.usage_pre_subtraction_enabled
             && runtime_config.usage_pre_subtraction_tokens > 0;
@@ -284,6 +285,7 @@ pub async fn dispatch_codex_proxy(
                 body.clone(),
                 max_request_body_bytes,
                 CodexRequestPolicy {
+                    strip_encrypted_content,
                     reasoning_effort,
                     client_version: &client_version,
                     responses_lite_enabled,

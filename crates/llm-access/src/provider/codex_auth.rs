@@ -873,6 +873,7 @@ mod tests {
             ),
             1024 * 1024,
             llm_access_codex::request::CodexRequestPolicy {
+                strip_encrypted_content: false,
                 reasoning_effort: None,
                 client_version: "0.144.1",
                 responses_lite_enabled: false,

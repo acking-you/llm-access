@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 fn policy(enabled: bool) -> CodexRequestPolicy<'static> {
     CodexRequestPolicy {
+        strip_encrypted_content: false,
         reasoning_effort: None,
         client_version: "0.153.4",
         responses_lite_enabled: enabled,

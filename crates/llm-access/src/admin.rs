@@ -707,6 +707,9 @@ fn default_turn_state_enabled() -> bool {
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default = "default_turn_state_enabled")]
     codex_turn_state_enabled: bool,
+    /// Remove encrypted replay state before upstream dispatch.
+    #[serde(default)]
+    codex_strip_encrypted_content: bool,
     #[serde(default)]
     codex_fallback: core_store::CodexFallbackConfig,
     /// Managed-provider cache estimate in basis points; only fills missing
@@ -778,6 +781,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     #[serde(default)]
     codex_responses_lite_enabled: Option<bool>,
     codex_turn_state_enabled: Option<bool>,
+    /// Remove encrypted replay state before upstream dispatch.
+    codex_strip_encrypted_content: Option<bool>,
     #[serde(default)]
     codex_full_request_logging_enabled: Option<bool>,
     /// Skip account RPM admission and accounting for this Codex key.

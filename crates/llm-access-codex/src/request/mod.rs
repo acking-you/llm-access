@@ -26,6 +26,7 @@ pub use account_session_identity::{
 };
 mod chat_completions;
 mod cpa_identity;
+mod encrypted_history;
 mod endpoint_contract;
 mod environment_context;
 mod fields;
@@ -33,6 +34,7 @@ mod headers;
 mod identity;
 mod installation_identity;
 mod last_message;
+pub use encrypted_history::strip_encrypted_history;
 mod native_responses;
 mod normalization;
 mod path;
@@ -2577,6 +2579,7 @@ mod tests {
                 body,
                 1024 * 1024,
                 CodexRequestPolicy {
+                    strip_encrypted_content: false,
                     reasoning_effort: None,
                     client_version: "0.146.0",
                     responses_lite_enabled: false,
@@ -2620,6 +2623,7 @@ mod tests {
                 ),
                 1024 * 1024,
                 CodexRequestPolicy {
+                    strip_encrypted_content: false,
                     reasoning_effort: None,
                     client_version: "0.146.0",
                     responses_lite_enabled: true,

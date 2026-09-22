@@ -559,6 +559,7 @@ pub(crate) fn normalize_key_patch(
         codex_fast_mode: request.codex_fast_mode,
         codex_responses_lite_enabled: request.codex_responses_lite_enabled,
         codex_turn_state_enabled: request.codex_turn_state_enabled,
+        codex_strip_encrypted_content: request.codex_strip_encrypted_content,
         codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,
         codex_account_rpm_exempt: request.codex_account_rpm_exempt,
         codex_strict_session_rejection_enabled: request.codex_strict_session_rejection_enabled,

@@ -80,44 +80,10 @@ pub(crate) async fn probe_fallback_models(
     else {
         return not_found("Fallback service not found").into_response();
     };
-    let url = match crate::fallback_service::endpoint_url(&service.base_url, "models") {
-        Ok(url) => url,
-        Err(message) => return bad_request(&message).into_response(),
-    };
-    let request = crate::fallback_service::authenticate(
-        crate::fallback_service::CLIENT
-            .get(url)
-            .timeout(Duration::from_secs(15)),
-        service.protocol,
-        &service.api_key,
-    );
-    let mut response = match request.send().await {
-        Ok(response) if response.status().is_success() => response,
-        Ok(response) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":format!("Model discovery returned HTTP {}. Models can also be entered manually.",response.status().as_u16())}))).into_response(),
-        Err(_) => return (StatusCode::BAD_GATEWAY, Json(json!({"error":"Model discovery failed or timed out. Models can also be entered manually."}))).into_response(),
-    };
-    let mut bytes = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 1024 * 1024 => {
-                bytes.extend_from_slice(&chunk)
-            },
-            Ok(None) => break,
-            _ => {
-                return bad_request("Model discovery response exceeds the limit or is incomplete")
-                    .into_response()
-            },
-        }
-    }
-    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(_) => return bad_request("Model discovery did not return JSON").into_response(),
-    };
-    let Some(models) = value.get("data").and_then(serde_json::Value::as_array) else {
-        return bad_request(
-            "Model discovery requires a data array; enter models manually for this service",
-        )
-        .into_response();
+    let models = match discover_models(&service.base_url, &service.api_key, service.protocol).await
+    {
+        Ok(models) => models,
+        Err(response) => return response,
     };
     let mut ids: Vec<_> = models
         .iter()
@@ -156,4 +122,101 @@ pub(super) async fn validate_graph_services(
         return Err(bad_request("Every custom node must reference a saved fallback service"));
     }
     Ok(())
+}
+
+/// Fetch only the model catalog from the configured managed connection. No
+/// inventory loading and no credentials cross the administrator response.
+pub(crate) async fn probe_managed_fallback_models(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    if !matches!(provider.as_str(), "cursor" | "antigravity") {
+        return bad_request("Managed provider must be cursor or antigravity").into_response();
+    }
+    let config = match state.admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => config,
+        Err(_) => return internal_error("Failed to load managed connection").into_response(),
+    };
+    let (base, key) = crate::fallback_service::managed_endpoint(&config, &provider, "");
+    if base.is_empty() || key.is_empty() {
+        return bad_request(
+            "Managed fallback connection is not configured; models can be entered manually",
+        )
+        .into_response();
+    }
+    let models =
+        match discover_models(base, key, core_store::FallbackServiceProtocol::Responses).await {
+            Ok(models) => models,
+            Err(response) => return response,
+        };
+    let mut models: Vec<_> = models
+        .iter()
+        .filter_map(|row| {
+            let model = row.get("id")?.as_str()?;
+            let owner = if provider == "antigravity" {
+                "antigravity"
+            } else {
+                row.get("owned_by")?.as_str()?
+            };
+            (!model.is_empty()
+                && model.len() <= 200
+                && matches!(owner, "cursor" | "grok" | "grok_bot" | "antigravity"))
+            .then_some((owner, model))
+        })
+        .collect();
+    models.sort_unstable();
+    models.dedup();
+    Json(json!({"models": models.into_iter().map(|(provider, model)| json!({"provider":provider,"model":model})).collect::<Vec<_>>()})).into_response()
+}
+
+async fn discover_models(
+    base: &str,
+    key: &str,
+    protocol: core_store::FallbackServiceProtocol,
+) -> Result<Vec<serde_json::Value>, Response> {
+    let url = crate::fallback_service::endpoint_url(base, "models")
+        .map_err(|message| bad_request(&message).into_response())?;
+    let request = crate::fallback_service::authenticate(
+        crate::fallback_service::CLIENT
+            .get(url)
+            .timeout(Duration::from_secs(15)),
+        protocol,
+        key,
+    );
+    let mut response = match request.send().await {
+        Ok(response) if response.status().is_success() => response,
+        Ok(response) => return Err((StatusCode::BAD_GATEWAY, Json(json!({"error":format!("Model discovery returned HTTP {}. Models can also be entered manually.",response.status().as_u16())}))).into_response()),
+        Err(_) => return Err((StatusCode::BAD_GATEWAY, Json(json!({"error":"Model discovery failed or timed out. Models can also be entered manually."}))).into_response()),
+    };
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= 1024 * 1024 => {
+                bytes.extend_from_slice(&chunk)
+            },
+            Ok(None) => break,
+            _ => {
+                return Err(bad_request(
+                    "Model discovery response exceeds the limit or is incomplete",
+                )
+                .into_response())
+            },
+        }
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| bad_request("Model discovery did not return JSON").into_response())?;
+    value
+        .get_mut("data")
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
+        .ok_or_else(|| {
+            bad_request(
+                "Model discovery requires a data array; enter models manually for this service",
+            )
+            .into_response()
+        })
 }

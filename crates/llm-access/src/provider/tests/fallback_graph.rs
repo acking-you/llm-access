@@ -24,12 +24,23 @@ async fn upstream(
     headers: HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let channel = uri
-        .path()
-        .split('/')
-        .nth(1)
-        .expect("valid test fixture")
-        .to_string();
+    let channel = if uri.path().starts_with("/v1/") {
+        if headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            == Some("Bearer cursor-fixture-key")
+        {
+            "cursor".to_string()
+        } else {
+            "antigravity".to_string()
+        }
+    } else {
+        uri.path()
+            .split('/')
+            .nth(1)
+            .expect("valid test fixture")
+            .to_string()
+    };
     fixture.calls.lock().expect("valid test fixture").push((
         channel.clone(),
         headers,
@@ -126,6 +137,7 @@ async fn setup(
     let base = format!("http://{}", listener.local_addr().expect("valid test fixture"));
     let app = Router::new()
         .route("/{channel}/v1/{*path}", post(upstream))
+        .route("/v1/{*path}", post(upstream))
         .with_state(fixture);
     let server = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -146,6 +158,16 @@ async fn setup(
         Arc::new(EmptyProviderRouteStore),
         Arc::new(StaticAdminConfigStore {
             config: AdminRuntimeConfig {
+                moderation_fallback_base_url: base.clone(),
+                moderation_fallback_api_key: "cursor-fixture-key".into(),
+                moderation_fallback_additional_targets: vec![
+                    llm_access_core::store::ModerationFallbackTarget {
+                        provider_type: "antigravity".into(),
+                        base_url: base.clone(),
+                        api_key: "antigravity-fixture-key".into(),
+                        model: "gemini-fixture".into(),
+                    },
+                ],
                 fallback_services: protocols
                     .iter()
                     .map(|(id, protocol)| FallbackService {
@@ -444,4 +466,132 @@ async fn round_robin_only_advances_groups_that_receive_traffic() {
         ["a", "a", "c", "a", "a", "d"]
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn inner_routes_retry_then_switch_transport_and_preserve_next_stage_model() {
+    let fixture = Fixture {
+        failures: Arc::new(HashSet::from(["cursor".into(), "antigravity".into()])),
+        ..Default::default()
+    };
+    let graph = json!({"entry":"managed","stages":[
+        {"id":"managed","name":"Managed","next":"next","strategy":"ordered","nodes":[
+            {"id":"cursor","provider_type":"cursor","models":[{"model":"gpt-5.5"}],
+             "policy":{"retries":1,"retry_delay_ms":0},"managed_routing":{"strategy":"ordered","routes":[
+                {"id":"build","provider":"grok","model":"grok-4.6","weight":1},
+                {"id":"disabled","provider":"cursor","model":"grok-4.6","weight":0},
+                {"id":"bot","provider":"grok_bot","model":"grok-4.20","weight":1}]}},
+            {"id":"ag","provider_type":"antigravity","models":[{"model":"gpt-5.5"}],
+             "managed_routing":{"strategy":"ordered","routes":[
+                {"id":"gemini","provider":"antigravity","model":"gemini-fixture","weight":1},
+                {"id":"claude","provider":"antigravity","model":"claude-fixture","weight":1}]}}
+        ]},
+        {"id":"next","name":"Next","nodes":[node("final",None)]}
+    ]});
+    let (state, store, server) =
+        setup(fixture.clone(), graph, &[("final", FallbackServiceProtocol::Responses)]).await;
+    let (status, _) = invoke(state, "/v1/responses", false).await;
+    assert_eq!(status, StatusCode::OK);
+    let calls = fixture.calls.lock().expect("calls");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(_, _, body)| body["model"].as_str().expect("model"))
+            .collect::<Vec<_>>(),
+        [
+            "grok:grok-4.6",
+            "grok:grok-4.6",
+            "grok-bot:grok-4.20",
+            "grok-bot:grok-4.20",
+            "gemini-fixture",
+            "claude-fixture",
+            "gpt-5.5"
+        ]
+    );
+    assert!(store
+        .usage_events
+        .lock()
+        .expect("usage")
+        .iter()
+        .any(|event| event
+            .routing_diagnostics_json
+            .as_deref()
+            .is_some_and(|raw| raw.contains("managed_route") && raw.contains("grok_bot"))));
+    server.abort();
+}
+
+#[tokio::test]
+async fn fallback_encryption_switch_cleans_original_body_before_external_dispatch() {
+    let fixture = Fixture::default();
+    let graph =
+        json!({"entry":"one","stages":[{"id":"one","name":"One","nodes":[node("target",None)]}]});
+    let (state, store, server) =
+        setup(fixture.clone(), graph, &[("target", FallbackServiceProtocol::Responses)]).await;
+    store
+        .codex_strip_encrypted_content
+        .store(true, Ordering::SeqCst);
+    let body = json!({"model":"gpt-5.5","input":[
+        {"type":"reasoning","id":"rs_valid","encrypted_content":"do-not-forward","summary":[{"type":"summary_text","text":"readable history"}]},
+        {"role":"user","content":"hello"}
+    ]});
+    let response = super::super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("consume response");
+    let calls = fixture.calls.lock().expect("calls");
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].2.to_string().contains("do-not-forward"));
+    assert!(calls[0].2.to_string().contains("readable history"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn inner_routes_share_node_deadline_and_respect_fallback_statuses() {
+    for deadline in [false, true] {
+        let fixture = Fixture {
+            failures: Arc::new(HashSet::from(["cursor".into()])),
+            slow_headers: Arc::new(if deadline {
+                HashSet::from(["cursor".into()])
+            } else {
+                HashSet::new()
+            }),
+            ..Default::default()
+        };
+        let policy = if deadline {
+            json!({"total_timeout_seconds":1})
+        } else {
+            json!({"fallback_statuses":[500]})
+        };
+        let graph = json!({"entry":"one","stages":[
+            {"id":"one","name":"One","next":"next","nodes":[{"id":"cursor","provider_type":"cursor",
+                "models":[{"model":"gpt-5.5"}],"policy":policy,"managed_routing":{"strategy":"ordered","routes":[
+                    {"id":"first","provider":"grok","model":"grok-4.6","weight":1},
+                    {"id":"second","provider":"cursor","model":"grok-4.6","weight":1}]}}]},
+            {"id":"next","name":"Next","nodes":[node("final",None)]}
+        ]});
+        let (state, _, server) =
+            setup(fixture.clone(), graph, &[("final", FallbackServiceProtocol::Responses)]).await;
+        let start = std::time::Instant::now();
+        let (status, _) = invoke(state, "/v1/responses", false).await;
+        assert_eq!(status, if deadline { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
+        let calls = fixture.calls.lock().expect("calls");
+        assert_eq!(calls.len(), if deadline { 2 } else { 1 });
+        assert_eq!(calls[0].2["model"], "grok:grok-4.6");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "node deadline must not reset for each inner route"
+        );
+        server.abort();
+    }
 }

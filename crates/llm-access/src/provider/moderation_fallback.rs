@@ -280,7 +280,11 @@ async fn dispatch_fallback_attempt(
     }
 
     let target_model = input.config.model.trim().to_string();
-    let mut upstream_body = match rewrite_request_model(&input.body, &target_model) {
+    let mut upstream_body = match rewrite_request_model(
+        &input.body,
+        &target_model,
+        input.key.codex_strip_encrypted_content,
+    ) {
         Ok(body) => body,
         Err(message) => {
             return fallback_preflight_failure(
@@ -1126,12 +1130,19 @@ fn resolved_protocol_family(provider_type: ProviderType, endpoint: &str) -> Prot
     }
 }
 
-fn rewrite_request_model(body: &Bytes, target_model: &str) -> Result<Bytes, &'static str> {
+fn rewrite_request_model(
+    body: &Bytes,
+    target_model: &str,
+    strip_encrypted_content: bool,
+) -> Result<Bytes, &'static str> {
     let mut value = serde_json::from_slice::<Value>(body)
         .map_err(|_| "moderation fallback request body is not valid JSON")?;
     let Some(object) = value.as_object_mut() else {
         return Err("moderation fallback request body must be a JSON object");
     };
+    if strip_encrypted_content {
+        llm_access_codex::request::strip_encrypted_history(object);
+    }
     object.insert("model".to_string(), Value::String(target_model.to_string()));
     serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -1959,6 +1970,7 @@ mod tests {
             reasoning_effort: Default::default(),
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: true,
+            codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
@@ -1976,7 +1988,7 @@ mod tests {
     fn rewrite_preserves_request_and_changes_only_model() {
         let body =
             Bytes::from_static(br#"{"model":"old","stream":true,"tools":[{"name":"web_search"}]}"#);
-        let rewritten = rewrite_request_model(&body, "grok-4.6").expect("rewrite");
+        let rewritten = rewrite_request_model(&body, "grok-4.6", false).expect("rewrite");
         let value: Value = serde_json::from_slice(&rewritten).expect("json");
         assert_eq!(value["model"], "grok-4.6");
         assert_eq!(value["stream"], true);

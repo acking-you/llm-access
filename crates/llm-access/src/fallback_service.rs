@@ -36,6 +36,31 @@ pub(crate) fn authenticate(
     }
 }
 
+/// Resolve managed connection credentials independently from a node-local model
+/// pin. Model-specific endpoints win; otherwise use the provider's connection.
+pub(crate) fn managed_endpoint<'a>(
+    config: &'a llm_access_core::store::AdminRuntimeConfig,
+    provider: &str,
+    model: &str,
+) -> (&'a str, &'a str) {
+    let exact = config
+        .moderation_fallback_additional_targets
+        .iter()
+        .find(|target| target.provider_type == provider && target.model == model);
+    if provider == "cursor" && (config.moderation_fallback_model == model || exact.is_none()) {
+        return (&config.moderation_fallback_base_url, &config.moderation_fallback_api_key);
+    }
+    exact
+        .or_else(|| {
+            config
+                .moderation_fallback_additional_targets
+                .iter()
+                .find(|target| target.provider_type == provider)
+        })
+        .map(|target| (target.base_url.as_str(), target.api_key.as_str()))
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

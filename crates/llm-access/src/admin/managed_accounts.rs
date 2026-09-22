@@ -246,6 +246,7 @@ async fn create_key(
     }
     let key = NewAdminKey {
         codex_turn_state_enabled: true,
+        codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         reasoning_effort: request.reasoning_effort,
@@ -774,6 +775,7 @@ fn normalize_key_patch_for_managed(
     request.codex_fast_mode = None;
     request.codex_responses_lite_enabled = None;
     request.codex_turn_state_enabled = None;
+    request.codex_strip_encrypted_content = None;
     request.codex_strict_session_rejection_enabled = None;
     request.codex_image_generation_enabled = None;
     request.codex_image_standalone_generation_enabled = None;

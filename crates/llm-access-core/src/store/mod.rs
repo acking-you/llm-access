@@ -16,9 +16,9 @@ pub use codex_session_snapshot::CodexSessionSnapshot;
 mod codex_fallback;
 mod fallback_graph;
 pub use fallback_graph::{
-    normalize_fallback_services, FallbackGraph, FallbackModelRule, FallbackNode,
-    FallbackNodePolicy, FallbackRoutingStrategy, FallbackService, FallbackServiceProtocol,
-    FallbackStage,
+    normalize_fallback_services, FallbackGraph, FallbackManagedRoute, FallbackManagedRouting,
+    FallbackModelRule, FallbackNode, FallbackNodePolicy, FallbackRoutingStrategy, FallbackService,
+    FallbackServiceProtocol, FallbackStage,
 };
 mod codex_reset_credit;
 mod codex_status;

@@ -164,7 +164,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/llm-gateway/keys",
       description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
-      template: { name: "", codex_turn_state_enabled: true, reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 8000 },
+      template: { name: "", codex_strip_encrypted_content: false, codex_turn_state_enabled: true, reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 8000 },
     },
   },
   "codex-accounts": {
@@ -526,6 +526,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),
       codex_turn_state_enabled: row.codex_turn_state_enabled ?? true,
+      codex_strip_encrypted_content: row.codex_strip_encrypted_content ?? false,
       codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
       codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
       ...(kind === "codex-keys" ? { codex_account_rpm_exempt: row.codex_account_rpm_exempt ?? false } : {}),

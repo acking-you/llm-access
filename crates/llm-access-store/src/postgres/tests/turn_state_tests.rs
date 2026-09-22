@@ -169,6 +169,7 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         .expect("read")
         .expect("key");
     assert!(key.codex_turn_state_enabled);
+    assert!(!key.codex_strip_encrypted_content);
     // The API authenticates through its local replica. Prime that path before
     // toggling the policy so the test also catches stale live key settings.
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
@@ -184,6 +185,7 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         let patched = repo
             .patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
                 codex_turn_state_enabled: Some(enabled),
+                codex_strip_encrypted_content: Some(!enabled),
                 updated_at_ms: key.updated_at + if enabled { 2 } else { 1 },
                 ..Default::default()
             })
@@ -191,12 +193,21 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
             .expect("patch")
             .expect("key");
         assert_eq!(patched.codex_turn_state_enabled, enabled);
+        assert_eq!(patched.codex_strip_encrypted_content, !enabled);
         let auth = repo
             .authenticate_bearer_secret("secret")
             .await
             .expect("auth")
             .expect("key");
         assert_eq!(auth.codex_turn_state_enabled, enabled);
+        assert_eq!(auth.codex_strip_encrypted_content, !enabled);
+        assert_eq!(
+            cache
+                .authenticate(&key.key_hash)
+                .expect("local key")
+                .codex_strip_encrypted_content,
+            !enabled
+        );
         assert_eq!(
             cache
                 .authenticate(&key.key_hash)
@@ -225,6 +236,24 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
                 .codex_turn_state_enabled,
             enabled
         );
+        assert_eq!(
+            restarted
+                .get_admin_key("key-1")
+                .await
+                .expect("read")
+                .expect("key")
+                .codex_strip_encrypted_content,
+            !enabled
+        );
+        assert_eq!(
+            restarted
+                .authenticate_bearer_secret("secret")
+                .await
+                .expect("auth")
+                .expect("key")
+                .codex_strip_encrypted_content,
+            !enabled
+        );
         let listed = restarted
             .list_admin_keys_page(Some("codex"), AdminPageRequest {
                 limit: 10,
@@ -232,6 +261,15 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
             })
             .await
             .expect("page");
+        assert_eq!(
+            listed
+                .keys
+                .iter()
+                .find(|key| key.id == "key-1")
+                .expect("listed key")
+                .codex_strip_encrypted_content,
+            !enabled
+        );
         assert_eq!(
             listed
                 .keys

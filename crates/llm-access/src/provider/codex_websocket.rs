@@ -847,6 +847,7 @@ async fn relay_websocket(
                         guardian_role,
                         &client_version,
                         key.codex_responses_lite_enabled,
+                        key.codex_strip_encrypted_content,
                     ) {
                         Ok(frame) => frame,
                         Err(message) => {
@@ -1684,6 +1685,7 @@ async fn relay_websocket(
                             guardian_role,
                             &client_version,
                             key.codex_responses_lite_enabled,
+                        key.codex_strip_encrypted_content,
                         ) {
                             Ok(frame) => frame,
                             Err(message) => {
@@ -2554,6 +2556,7 @@ fn validate_client_frame(
     guardian_role: Option<CodexGuardianRole>,
     client_version: &str,
     responses_lite_enabled: bool,
+    strip_encrypted_content: bool,
 ) -> Result<(Value, bool), String> {
     if text.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
         return Err("Codex websocket frame is too large".to_string());
@@ -2564,6 +2567,7 @@ fn validate_client_frame(
         prepare_responses_websocket_request_for_role(
             &mut value,
             CodexRequestPolicy {
+                strip_encrypted_content,
                 reasoning_effort: None,
                 client_version,
                 responses_lite_enabled,
@@ -2811,7 +2815,7 @@ mod tests {
         let endpoint = "/v1/guardian-classifier";
         let role = Some(CodexGuardianRole::Classifier);
         let (wire, lite) =
-            validate_client_frame(&child.to_string(), endpoint, role, "0.153.4", true)
+            validate_client_frame(&child.to_string(), endpoint, role, "0.153.4", true, false)
                 .expect("Guardian frame");
         let prepared = websocket_prepared_request(
             &wire,
@@ -3053,6 +3057,7 @@ mod tests {
             None,
             "0.146.0",
             true,
+            false,
         )
         .expect_err("unknown websocket fields must be rejected");
         assert!(error.contains("unsupported top-level"));
@@ -3063,6 +3068,7 @@ mod tests {
             None,
             "0.146.0",
             true,
+            false,
         )
         .expect_err("realtime events require type");
         assert!(error.contains("requires a non-empty string `type`"));
@@ -3089,7 +3095,7 @@ mod tests {
             .to_string();
 
             let (enabled, use_responses_lite) =
-                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", true)
+                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", true, false)
                     .expect("enabled websocket Lite request");
             let expected_instructions =
                 llm_access_codex::models::codex_model_transport_profile(model)
@@ -3110,7 +3116,7 @@ mod tests {
             assert_eq!(enabled["access_programs"], json!({"cyber": "standard"}));
 
             let (disabled, use_responses_lite) =
-                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", false)
+                validate_client_frame(&frame, "/v1/responses", None, "0.146.0", false, false)
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
             assert!(disabled.get("instructions").is_some());
@@ -3141,13 +3147,19 @@ mod tests {
         };
 
         let (_, first_standard) =
-            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true)
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true, false)
                 .expect("first standard request");
-        let (_, lite) =
-            validate_client_frame(&frame("gpt-5.6-sol"), "/v1/responses", None, "0.146.0", true)
-                .expect("Lite request");
+        let (_, lite) = validate_client_frame(
+            &frame("gpt-5.6-sol"),
+            "/v1/responses",
+            None,
+            "0.146.0",
+            true,
+            false,
+        )
+        .expect("Lite request");
         let (_, second_standard) =
-            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true)
+            validate_client_frame(&frame("gpt-5.5"), "/v1/responses", None, "0.146.0", true, false)
                 .expect("second standard request");
 
         assert!(!first_standard);

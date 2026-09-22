@@ -141,3 +141,41 @@ test("status lists reject incomplete or forbidden input without losing text", ()
   assert.deepEqual(parseStatusCodes(" 429, 503 "), [429, 503]);
   assert.deepEqual(parseStatusCodes(""), []);
 });
+
+test("managed inner model pins and weights preserve outer routing", async () => {
+  const { previewManagedRoutes, managedUpstreamModel } = await import("../src/console/fallback-graph.ts");
+  const policy = graph();
+  const managed = policy.stages[1].nodes[0];
+  managed.provider_type = "cursor"; managed.service_id = null;
+  managed.models[0].upstream_model = null;
+  managed.managed_routing = { strategy: "weighted", routes: [
+    { id: "build", provider: "grok", model: "grok-4.6", weight: 25, enabled: true },
+    { id: "cursor", provider: "cursor", model: "grok-4.6", weight: 75, enabled: true },
+    { id: "bot", provider: "grok_bot", model: "grok-4.20", weight: 0, enabled: true },
+  ] };
+  assert.deepEqual(graphErrors(policy), []);
+  assert.deepEqual(previewManagedRoutes(managed.managed_routing).map((route) => route.share), [0.25, 0.75, 0]);
+  assert.deepEqual(previewStage(policy.stages[1], "M").map((item) => item.share), [0.2,0.8,0]);
+  assert.equal(managedUpstreamModel(managed.managed_routing.routes[0]), "grok:grok-4.6");
+  assert.equal(previewStage(policy.stages[0], "M")[0].upstream, "M");
+  const restored = graphFromConfig({graph: policy});
+  restored.stages[1].nodes[0].managed_routing.routes[0].weight = 999;
+  assert.equal(managed.managed_routing.routes[0].weight,25, "editor draft must not mutate saved config");
+  managed.managed_routing.routes[0].model = "cursor:grok-4.6";
+  assert.ok(graphErrors(policy).some((error) => error.includes("跨渠道")));
+});
+
+test("managed ordered/round-robin preview and disabled candidates match dispatch", async () => {
+  const { previewManagedRoutes } = await import("../src/console/fallback-graph.ts");
+  const n = newNode("antigravity");
+  n.managed_routing = { strategy: "ordered", routes: [
+    {id:"a",provider:"antigravity",model:"gemini-a",weight:100,enabled:false},
+    {id:"b",provider:"antigravity",model:"gemini-b",weight:100,enabled:true},
+    {id:"c",provider:"antigravity",model:"claude-c",weight:100,enabled:true},
+  ]};
+  assert.deepEqual(previewManagedRoutes(n.managed_routing).map((r)=>r.share),[0,1,0]);
+  n.managed_routing.strategy="round_robin";
+  assert.deepEqual(previewManagedRoutes(n.managed_routing).map((r)=>r.share),[0,0.5,0.5]);
+  n.managed_routing.routes.forEach((r)=>r.enabled=false);
+  assert.equal(previewStage({nodes:[n],strategy:"weighted"},"gpt-original")[0].eligible,false);
+});

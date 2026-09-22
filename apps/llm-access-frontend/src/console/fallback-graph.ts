@@ -17,6 +17,18 @@ export interface NodePolicy {
   retry_statuses: number[];
   fallback_statuses: number[];
 }
+export type RoutingStrategy = "weighted" | "ordered" | "round_robin";
+export interface ManagedRoute {
+  id: string;
+  provider: "cursor" | "grok" | "grok_bot" | "antigravity";
+  model: string;
+  enabled: boolean;
+  weight: number;
+}
+export interface ManagedRouting {
+  strategy: RoutingStrategy;
+  routes: ManagedRoute[];
+}
 export interface RouteNode {
   id: string;
   name: string;
@@ -27,12 +39,13 @@ export interface RouteNode {
   weight: number;
   models: ModelRule[];
   policy: NodePolicy;
+  managed_routing: ManagedRouting | null;
 }
 export interface RouteStage {
   id: string;
   name: string;
   next: string | null;
-  strategy: "weighted" | "ordered" | "round_robin";
+  strategy: RoutingStrategy;
   nodes: RouteNode[];
 }
 export interface RouteGraph {
@@ -82,6 +95,7 @@ export function newNode(
         ? []
         : [{ model: "*", upstream_model: null, weight: null, enabled: true }],
     policy: nodePolicy(),
+    managed_routing: null,
   };
 }
 export function graphFromConfig(value: JsonObject): RouteGraph {
@@ -106,6 +120,15 @@ export function graphFromConfig(value: JsonObject): RouteGraph {
           weight: node.weight ?? 100,
           enabled: node.enabled ?? true,
           service_id: node.service_id ?? null,
+          managed_routing: node.managed_routing
+            ? {
+                strategy: node.managed_routing.strategy ?? "weighted",
+                routes: node.managed_routing.routes.map((route) => ({
+                  ...route,
+                  enabled: route.enabled ?? true,
+                })),
+              }
+            : null,
           policy: {
             ...nodePolicy(),
             ...node.policy,
@@ -229,6 +252,7 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
         if (rule.weight !== null && !integer(rule.weight, 0, 1000000))
           errors.push(`${label}：模型权重需要为 0–1000000 的整数。`);
       }
+      if (node.managed_routing) errors.push(...managedRoutingErrors(node));
       const policy = node.policy;
       if (
         !integer(policy.retries, 0, 5) ||
@@ -277,7 +301,13 @@ export function matchingRule(
   const rule =
     node.models.find((rule) => rule.model === model) ??
     node.models.find((rule) => rule.model === "*");
-  return node.enabled && rule?.enabled && (rule.weight ?? node.weight) > 0
+  return node.enabled &&
+    rule?.enabled &&
+    (rule.weight ?? node.weight) > 0 &&
+    (!node.managed_routing ||
+      node.managed_routing.routes.some(
+        (route) => route.enabled && route.weight > 0,
+      ))
     ? rule
     : undefined;
 }
@@ -305,7 +335,12 @@ export function previewStage(stage: RouteStage, model: string) {
       eligible: !!match,
       weight: match?.weight ?? 0,
       share,
-      upstream: match?.rule.upstream_model ?? model,
+      upstream: node.managed_routing
+        ? node.managed_routing.routes
+            .filter((route) => route.enabled && route.weight > 0)
+            .map(managedUpstreamModel)
+            .join(" / ")
+        : (match?.rule.upstream_model ?? model),
       standby:
         !!match && matches.some((peer) => peer.node.priority < node.priority),
     };
@@ -373,4 +408,103 @@ export function providerName(node: Pick<RouteNode, "provider_type">): string {
     : node.provider_type === "cursor"
       ? "Cursor"
       : "Antigravity";
+}
+
+export const managedProviderNames = {
+  cursor: "Cursor",
+  grok: "Grok Build",
+  grok_bot: "Grok Bot",
+  antigravity: "Antigravity",
+};
+export function managedUpstreamModel(
+  route: Pick<ManagedRoute, "provider" | "model">,
+): string {
+  const prefix = {
+    cursor: "cursor:",
+    grok: "grok:",
+    grok_bot: "grok-bot:",
+    antigravity: "",
+  }[route.provider];
+  return route.model.includes(":") ? route.model : prefix + route.model;
+}
+export function newManagedRoute(
+  provider: ManagedRoute["provider"],
+): ManagedRoute {
+  return {
+    id: graphId("route"),
+    provider,
+    model: "",
+    enabled: true,
+    weight: 100,
+  };
+}
+export function managedRoutingErrors(node: RouteNode): string[] {
+  const routing = node.managed_routing;
+  if (!routing) return [];
+  const label = node.name || "未命名节点";
+  const errors: string[] = [];
+  if (
+    node.provider_type === "custom" ||
+    !routing.routes.length ||
+    routing.routes.length > 8
+  )
+    errors.push(`${label}：托管节点内需要 1–8 条路由。`);
+  if (node.models.some((rule) => rule.upstream_model !== null))
+    errors.push(`${label}：节点内路由已指定模型，请先清空请求模型的上游别名。`);
+  const ids = new Set<string>(),
+    models = new Set<string>();
+  for (const route of routing.routes) {
+    const [prefix, model] = route.model.split(":");
+    const allowed =
+      node.provider_type === "cursor"
+        ? ["cursor", "grok", "grok_bot"]
+        : ["antigravity"];
+    const validPrefix =
+      !route.model.includes(":") ||
+      (!!model &&
+        (
+          {
+            cursor: ["cursor", "cursor-agent", "cursor-plan", "cursor-ask"],
+            grok: ["grok"],
+            grok_bot: ["grok-bot"],
+            antigravity: [],
+          }[route.provider] ?? []
+        ).some((value) => value === prefix));
+    const identity = `${route.provider}/${managedUpstreamModel(route)}`;
+    if (
+      !allowed.includes(route.provider) ||
+      !validPrefix ||
+      !idPattern.test(route.id) ||
+      ids.has(route.id) ||
+      !modelPattern.test(route.model) ||
+      route.model === "*" ||
+      models.has(identity) ||
+      !integer(route.weight, 0, 1000000)
+    )
+      errors.push(
+        `${label}：节点内模型不能为空、重复或跨渠道，权重应为 0–1000000。`,
+      );
+    ids.add(route.id);
+    models.add(identity);
+  }
+  return errors;
+}
+export function previewManagedRoutes(routing: ManagedRouting) {
+  const eligible = routing.routes.filter(
+    (route) => route.enabled && route.weight > 0,
+  );
+  const total = eligible.reduce((sum, route) => sum + route.weight, 0);
+  return routing.routes.map((route) => ({
+    ...route,
+    upstream: managedUpstreamModel(route),
+    share: !eligible.includes(route)
+      ? 0
+      : routing.strategy === "ordered"
+        ? route === eligible[0]
+          ? 1
+          : 0
+        : routing.strategy === "round_robin"
+          ? 1 / eligible.length
+          : route.weight / total,
+  }));
 }

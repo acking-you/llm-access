@@ -37,6 +37,46 @@ determine execution order: the entry stage and explicit next-stage links do.
   chain-level stop-on-stream-failure policy. Tool submission retains its existing
   terminal-success boundary.
 
+## Managed routes inside a node
+
+`managed_routing` is optional. Without it, existing request-model rules and
+node-local aliases behave unchanged. When enabled it contains `strategy`
+(`weighted`, `ordered`, `round_robin`) and 1–8 `routes`, each with a stable `id`,
+`provider`, explicit `model`, `enabled`, and `weight` (0–1,000,000).
+Cursor nodes accept `cursor`, `grok` (Grok Build), and `grok_bot`; Antigravity nodes
+accept `antigravity`. Cursor pool models are pinned with their transport prefix,
+so shared model names never silently select another transport. Node aliases and
+inner routing cannot both be configured; the editor asks operators to clear old
+aliases explicitly. Changing channel clears the old model.
+
+Outer model matching and node weighting happen first. Inner weights choose a
+transport/model only after that node is reached, independently of outer shares.
+Each route uses the node retry policy; remaining candidates are visited without
+replacement before switching nodes. The total node deadline covers all inner
+attempts. Zero-weight/disabled routes are skipped; a node with no active route is
+skipped. Per-process bounded round-robin counters separate node and inner route
+scheduling. Quota-based routing is not offered by this configuration.
+
+The inspector's “节点内路由” tab supports manual model IDs or on-demand model
+catalog discovery from the configured managed service. Catalog reads are bounded,
+never fetch account inventories, never expose credentials, and never overwrite
+routing edits. Usage `fallback_graph.managed_route` identifies the selected route,
+transport, upstream model, weight and strategy.
+
+## Per-key encrypted history removal
+
+`codex_strip_encrypted_content` defaults to false. When enabled it removes
+`encrypted_content` from outbound Responses history and drops opaque reasoning /
+compaction checkpoints. Readable reasoning summaries remain assistant text;
+function calls, results, and application data inside them are preserved. The
+same policy covers HTTP, WebSocket, Guardian, compact, and fallback requests.
+Responses are unchanged, so a client can still store returned encrypted history;
+the gateway removes it again when this Key replays it. Context that only exists
+inside ciphertext cannot be recovered. Original client diagnostics remain intact.
+
+Migration 0109 persists the switch; admin creation, sparse patches, cloning,
+authentication cache, local dispatch replicas and restart reads preserve it.
+
 ## Service objects and protocols
 
 Reusable service objects contain stable ID, display name, base URL, protocol and

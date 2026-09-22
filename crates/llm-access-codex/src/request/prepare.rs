@@ -186,6 +186,8 @@ pub fn is_codex_usage_pre_subtraction_candidate(
 /// Server and per-key policy that controls the Codex upstream wire contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexRequestPolicy<'a> {
+    /// Explicit per-key removal of opaque encrypted replay context.
+    pub strip_encrypted_content: bool,
     /// Authenticated key effort, when called by the gateway.
     pub reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
     /// Effective server-owned Codex client version.
@@ -201,6 +203,7 @@ impl<'a> CodexRequestPolicy<'a> {
             client_version,
             reasoning_effort: None,
             responses_lite_enabled: true,
+            strip_encrypted_content: false,
         }
     }
 }
@@ -482,6 +485,9 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     } else if is_responses_prompt_path(gateway_path) {
         response_adapter = GatewayResponseAdapter::Responses;
         if let Some(Value::Object(root)) = json_value.as_mut() {
+            if policy.strip_encrypted_content {
+                super::encrypted_history::strip_encrypted_history(root);
+            }
             validate_native_responses_contract(gateway_path, root)?;
             if let Some(prompt_cache_key) = extract_non_empty_string(root.get("prompt_cache_key")) {
                 thread_anchor = Some(prompt_cache_key.to_string());
@@ -530,6 +536,12 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         let Some(Value::Object(root)) = json_value.as_mut() else {
             return Err(bad_request("responses request requires a JSON object body"));
         };
+        // Native Responses history was already cleaned before validation.
+        if policy.strip_encrypted_content
+            && matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
+        {
+            super::encrypted_history::strip_encrypted_history(root);
+        }
         validate_responses_prompt_source(normalized_path, root)?;
         use_responses_lite = apply_codex_model_transport_profile(
             normalized_path,
@@ -640,6 +652,9 @@ pub fn prepare_responses_websocket_request_for_role(
         root.remove("service_tier");
     }
     strip_responses_input_item_namespaces(root);
+    if policy.strip_encrypted_content {
+        super::encrypted_history::strip_encrypted_history(root);
+    }
     normalize_input_replay_items(root);
     normalize_native_responses_request("/v1/responses", root)?;
     validate_responses_prompt_source("/v1/responses", root)?;

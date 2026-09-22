@@ -104,6 +104,7 @@ fn kiro_key(id: &str, hash: &str, names: Vec<&str>) -> KeyDispatchEntry {
         billable_tokens_used: 0,
         codex_responses_lite_enabled: true,
         codex_turn_state_enabled: true,
+        codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,

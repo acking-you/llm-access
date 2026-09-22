@@ -199,6 +199,98 @@ impl Default for FallbackNodePolicy {
     }
 }
 
+/// A pinned transport and model inside one managed node. These weights are
+/// independent of the node's competition with other nodes in its stage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackManagedRoute {
+    /// Stable route identity for diagnostics and editing.
+    pub id: String,
+    /// cursor, grok (Grok Build), grok_bot, or antigravity.
+    pub provider: String,
+    /// Model within this transport, optionally with its matching prefix.
+    pub model: String,
+    #[serde(default = "default_continue_stream")]
+    /// Disabled routes do not participate.
+    pub enabled: bool,
+    /// Relative selection weight; zero disables selection.
+    pub weight: u32,
+}
+
+impl FallbackManagedRoute {
+    /// Pin the transport, including shared names such as grok-4.6. A prefixed
+    /// model must belong to this route; validation rejects cross-channel pins.
+    pub fn upstream_model(&self) -> String {
+        let prefix = match self.provider.as_str() {
+            "cursor" => "cursor:",
+            "grok" => "grok:",
+            "grok_bot" => "grok-bot:",
+            _ => "",
+        };
+        if self.model.contains(':') || prefix.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{prefix}{}", self.model)
+        }
+    }
+}
+
+/// Optional inner routing. None preserves model passthrough/node aliases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FallbackManagedRouting {
+    #[serde(default)]
+    /// Selection and failure order within this node.
+    pub strategy: FallbackRoutingStrategy,
+    /// Independently configured transport/model choices.
+    pub routes: Vec<FallbackManagedRoute>,
+}
+
+impl FallbackManagedRouting {
+    fn validate(&self, provider: &str) -> Result<(), &'static str> {
+        if self.routes.is_empty() || self.routes.len() > 8 || provider == "custom" {
+            return Err("managed routing requires 1 to 8 routes in a managed node");
+        }
+        let mut ids = BTreeSet::new();
+        let mut models = BTreeSet::new();
+        for route in &self.routes {
+            let valid_provider = match provider {
+                "cursor" => matches!(route.provider.as_str(), "cursor" | "grok" | "grok_bot"),
+                "antigravity" => route.provider == "antigravity",
+                _ => false,
+            };
+            let valid_prefix = match route.model.split_once(':') {
+                None => true,
+                Some((prefix, model)) => {
+                    !model.is_empty()
+                        && match route.provider.as_str() {
+                            "cursor" => matches!(
+                                prefix,
+                                "cursor" | "cursor-agent" | "cursor-plan" | "cursor-ask"
+                            ),
+                            "grok" => prefix == "grok",
+                            "grok_bot" => prefix == "grok-bot",
+                            _ => false,
+                        }
+                },
+            };
+            if !valid_provider
+                || !valid_prefix
+                || !valid_id(&route.id)
+                || !ids.insert(&route.id)
+                || !valid_model(&route.model)
+                || route.model == "*"
+                || !models.insert((route.provider.as_str(), route.upstream_model()))
+                || route.weight > 1_000_000
+            {
+                return Err("managed routes require unique ids/models, matching transports and \
+                            weights 0 to 1000000");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 /// One managed provider or external service in a horizontal stage.
@@ -221,6 +313,8 @@ pub struct FallbackNode {
     pub models: Vec<FallbackModelRule>,
     /// Node retry and timeout policy.
     pub policy: FallbackNodePolicy,
+    /// Optional independent model/transport routing inside a managed node.
+    pub managed_routing: Option<FallbackManagedRouting>,
 }
 
 impl Default for FallbackNode {
@@ -235,6 +329,7 @@ impl Default for FallbackNode {
             weight: 100,
             models: Vec::new(),
             policy: FallbackNodePolicy::default(),
+            managed_routing: None,
         }
     }
 }
@@ -374,6 +469,14 @@ impl FallbackGraph {
                                     and weights; custom nodes cannot use *");
                     }
                 }
+                if let Some(routing) = &node.managed_routing {
+                    routing.validate(&node.provider_type)?;
+                    if node.models.iter().any(|rule| rule.upstream_model.is_some()) {
+                        return Err(
+                            "managed inner routing supplies its own models; remove node aliases"
+                        );
+                    }
+                }
                 let policy = &node.policy;
                 if policy.retries > 5
                     || policy.retry_delay_ms > 60_000
@@ -409,7 +512,13 @@ impl FallbackGraph {
         self.stages
             .iter()
             .flat_map(|stage| &stage.nodes)
-            .map(|node| usize::from(node.policy.retries) + 1)
+            .map(|node| {
+                (usize::from(node.policy.retries) + 1)
+                    * node
+                        .managed_routing
+                        .as_ref()
+                        .map_or(1, |routing| routing.routes.len())
+            })
             .sum()
     }
 }
@@ -485,5 +594,39 @@ mod tests {
             normalize_fallback_services(vec![edited], &[service]).expect("valid test fixture");
         assert_eq!(saved[0].api_key, "test-secret");
         assert_eq!(saved[0].name, "Renamed");
+    }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+    #[test]
+    fn inner_routes_reject_cross_pool_models_and_ambiguous_aliases() {
+        let mut graph = tests::graph();
+        let node = &mut graph.stages[0].nodes[0];
+        node.provider_type = "cursor".into();
+        node.service_id = None;
+        node.managed_routing = Some(FallbackManagedRouting {
+            strategy: FallbackRoutingStrategy::Weighted,
+            routes: vec![FallbackManagedRoute {
+                id: "grok".into(),
+                provider: "grok".into(),
+                model: "grok-4.6".into(),
+                enabled: true,
+                weight: 100,
+            }],
+        });
+        assert!(graph.validate().is_err(), "inner models cannot silently override an alias");
+        graph.stages[0].nodes[0].models[0].upstream_model = None;
+        graph.validate().expect("valid inner routing");
+        let route = &mut graph.stages[0].nodes[0]
+            .managed_routing
+            .as_mut()
+            .expect("routing")
+            .routes[0];
+        route.model = "cursor:grok-4.6".into();
+        assert!(graph.validate().is_err(), "Grok Build cannot use a Cursor pin");
+        graph.stages[0].nodes[0].provider_type = "antigravity".into();
+        assert!(graph.validate().is_err(), "wrong pool");
     }
 }

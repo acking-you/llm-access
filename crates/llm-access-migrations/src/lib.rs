@@ -566,6 +566,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "fallback_service_catalog",
         sql: include_str!("../migrations/postgres/0108_fallback_service_catalog.sql"),
     },
+    SqlMigration {
+        version: 109,
+        name: "codex_strip_encrypted_content",
+        sql: include_str!("../migrations/postgres/0109_codex_strip_encrypted_content.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

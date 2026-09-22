@@ -176,6 +176,9 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             codex_fast_mode: core_store::CodexFastMode::parse(
                 row.try_get_optional_string("codex_fast_mode")?.as_deref(),
             ),
+            codex_strip_encrypted_content: row
+                .get_optional_bool("codex_strip_encrypted_content")
+                .unwrap_or(false),
             codex_turn_state_enabled: row
                 .get_optional_bool("codex_turn_state_enabled")
                 .unwrap_or(true),
@@ -292,6 +295,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         codex_fast_mode: bundle.route.codex_fast_mode,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
         codex_turn_state_enabled: bundle.route.codex_turn_state_enabled,
+        codex_strip_encrypted_content: bundle.route.codex_strip_encrypted_content,
         codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
         codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         codex_strict_session_rejection_enabled: bundle.route.codex_strict_session_rejection_enabled,

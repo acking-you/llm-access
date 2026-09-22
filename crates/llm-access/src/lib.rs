@@ -426,6 +426,10 @@ fn router_with_global_limiter(
             post(admin::probe_fallback_models),
         )
         .route(
+            "/admin/llm-gateway/fallback-managed-models/{provider}",
+            post(admin::probe_managed_fallback_models),
+        )
+        .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),
         )

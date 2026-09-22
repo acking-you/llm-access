@@ -29,6 +29,7 @@ import {
   type RouteStage,
   type Service,
 } from "./fallback-graph";
+import { ManagedRoutesFields } from "./fallback-managed-routes";
 import { FallbackCanvas } from "./fallback-canvas";
 import {
   Field,
@@ -55,7 +56,9 @@ export default function GraphEditor({
     initial.stages[0]?.nodes[0]?.id ?? "",
   );
   const [stageSelection, setStageSelection] = useState(initial.entry);
-  const [tab, setTab] = useState<"models" | "routing" | "policy">("models");
+  const [tab, setTab] = useState<"models" | "routing" | "policy" | "managed">(
+    "models",
+  );
   const [model, setModel] = useState("");
   const [services, setServices] = useState<Service[]>([]);
   const [servicesLoaded, setServicesLoaded] = useState(false);
@@ -183,6 +186,8 @@ export default function GraphEditor({
       ),
     }));
   const select = (stage: RouteStage, node?: RouteNode) => {
+    if (node?.provider_type === "custom")
+      setTab((current) => (current === "managed" ? "models" : current));
     setStageSelection(stage.id);
     setSelected(node?.id ?? "");
     setServiceDraft(null);
@@ -586,6 +591,9 @@ export default function GraphEditor({
                     [
                       ["models", "服务与模型"],
                       ["routing", "路由与权重"],
+                      ...(node.provider_type !== "custom"
+                        ? [["managed", "节点内路由"] as const]
+                        : []),
                       ["policy", "重试与超时"],
                     ] as const
                   ).map(([id, label]) => (
@@ -621,6 +629,13 @@ export default function GraphEditor({
                     />
                     启用此节点
                   </label>
+                  {tab === "managed" && node.provider_type !== "custom" && (
+                    <ManagedRoutesFields
+                      key={node.id}
+                      node={node}
+                      onChange={updateNode}
+                    />
+                  )}
                   {tab === "models" && (
                     <>
                       {node.provider_type === "custom" ? (
@@ -754,9 +769,17 @@ export default function GraphEditor({
                                 }
                               />
                             </Field>
-                            <Field label="上游别名">
+                            <Field
+                              label="上游别名"
+                              hint={
+                                node.managed_routing
+                                  ? "已启用节点内路由，请到该页配置每个渠道的模型。"
+                                  : undefined
+                              }
+                            >
                               <input
                                 aria-label={`上游别名 ${index + 1}`}
+                                disabled={!!node.managed_routing}
                                 value={rule.upstream_model ?? ""}
                                 maxLength={200}
                                 placeholder="留空，使用原始请求模型"
@@ -936,8 +959,10 @@ export default function GraphEditor({
                               有效权重{" "}
                               {matchingRule(node, model)?.weight ?? node.weight}
                               ，上游模型{" "}
-                              {matchingRule(node, model)?.upstream_model ??
-                                model}
+                              {node.managed_routing
+                                ? "由节点内路由选择"
+                                : (matchingRule(node, model)?.upstream_model ??
+                                  model)}
                               。
                             </p>
                           ) : (

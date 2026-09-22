@@ -16,6 +16,7 @@ struct RoundRobinKey {
     stage_id: String,
     priority: u16,
     model: String,
+    node_id: Option<String>,
 }
 
 static ROUND_ROBIN: LazyLock<Mutex<LruCache<RoundRobinKey, u64>>> = LazyLock::new(|| {
@@ -38,7 +39,17 @@ pub(super) struct NodeContext {
 }
 
 #[derive(Clone)]
+pub(super) struct ManagedRoute {
+    pub id: String,
+    pub provider: String,
+    pub weight: u32,
+    pub target: ModerationFallbackTarget,
+}
+
+#[derive(Clone)]
 pub(super) struct ResolvedTarget {
+    pub managed_routes: Vec<ManagedRoute>,
+    pub managed_strategy: FallbackRoutingStrategy,
     pub target: ModerationFallbackTarget,
     pub node: Option<NodeContext>,
 }
@@ -76,36 +87,52 @@ pub(super) fn resolve(
                     },
                 }
             } else {
-                let exact = config
-                    .moderation_fallback_additional_targets
-                    .iter()
-                    .find(|endpoint| {
-                        endpoint.provider_type == node.provider_type
-                            && endpoint.model == target_model
-                    });
-                let primary_cursor = node.provider_type == "cursor"
-                    && (config.moderation_fallback_model == target_model || exact.is_none());
-                let endpoint = exact.or_else(|| {
-                    config
-                        .moderation_fallback_additional_targets
-                        .iter()
-                        .find(|endpoint| endpoint.provider_type == node.provider_type)
-                });
-                if primary_cursor {
-                    (
-                        config.moderation_fallback_base_url.clone(),
-                        config.moderation_fallback_api_key.clone(),
-                        None,
-                    )
-                } else {
-                    (
-                        endpoint.map(|e| e.base_url.clone()).unwrap_or_default(),
-                        endpoint.map(|e| e.api_key.clone()).unwrap_or_default(),
-                        None,
-                    )
-                }
+                let (base, key) = crate::fallback_service::managed_endpoint(
+                    config,
+                    &node.provider_type,
+                    target_model,
+                );
+                (base.to_owned(), key.to_owned(), None)
             };
+            let managed_routes = node
+                .managed_routing
+                .as_ref()
+                .map(|routing| {
+                    routing
+                        .routes
+                        .iter()
+                        .filter(|route| route.enabled && route.weight > 0)
+                        .map(|route| {
+                            let model = route.upstream_model();
+                            let (base_url, api_key) = crate::fallback_service::managed_endpoint(
+                                config,
+                                &node.provider_type,
+                                &model,
+                            );
+                            ManagedRoute {
+                                id: route.id.clone(),
+                                provider: route.provider.clone(),
+                                weight: route.weight,
+                                target: ModerationFallbackTarget {
+                                    provider_type: node.provider_type.clone(),
+                                    base_url: base_url.to_owned(),
+                                    api_key: api_key.to_owned(),
+                                    model,
+                                },
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if node.managed_routing.is_some() && managed_routes.is_empty() {
+                continue;
+            }
             candidates.push(ResolvedTarget {
+                managed_routes,
+                managed_strategy: node
+                    .managed_routing
+                    .as_ref()
+                    .map_or(FallbackRoutingStrategy::Ordered, |routing| routing.strategy),
                 target: ModerationFallbackTarget {
                     provider_type: node.provider_type.clone(),
                     base_url,
@@ -139,37 +166,71 @@ pub(super) fn order_group(key_id: &str, targets: &mut [ResolvedTarget]) {
     let Some(first) = targets.first().and_then(|target| target.node.as_ref()) else {
         return;
     };
-    match first.strategy {
+    // Weighted/ordered routing needs no scheduler strings or cache entry.
+    let identity = (first.strategy == FallbackRoutingStrategy::RoundRobin && targets.len() > 1)
+        .then(|| RoundRobinKey {
+            key_id: key_id.to_owned(),
+            stage_id: first.stage_id.clone(),
+            priority: first.priority,
+            model: first.requested_model.clone(),
+            node_id: None,
+        });
+    order_candidates(first.strategy, identity, targets, |target| {
+        target.node.as_ref().expect("graph node").weight
+    });
+}
+
+/// Separate scheduling domains prevent inner routes from changing outer node
+/// probability, or from consuming turns before their node is actually reached.
+pub(super) fn order_managed_routes(key_id: &str, target: &mut ResolvedTarget) {
+    let Some(node) = &target.node else {
+        return;
+    };
+    let identity = (target.managed_strategy == FallbackRoutingStrategy::RoundRobin
+        && target.managed_routes.len() > 1)
+        .then(|| RoundRobinKey {
+            key_id: key_id.to_owned(),
+            stage_id: node.stage_id.clone(),
+            priority: node.priority,
+            model: node.requested_model.clone(),
+            node_id: Some(node.node_id.clone()),
+        });
+    order_candidates(target.managed_strategy, identity, &mut target.managed_routes, |route| {
+        route.weight
+    });
+}
+
+fn order_candidates<T>(
+    strategy: FallbackRoutingStrategy,
+    identity: Option<RoundRobinKey>,
+    candidates: &mut [T],
+    weight: impl Fn(&T) -> u32,
+) {
+    if candidates.len() < 2 {
+        return;
+    }
+    match strategy {
         FallbackRoutingStrategy::Ordered => {},
         FallbackRoutingStrategy::RoundRobin => {
-            let identity = RoundRobinKey {
-                key_id: key_id.to_owned(),
-                stage_id: first.stage_id.clone(),
-                priority: first.priority,
-                model: first.requested_model.clone(),
-            };
+            let identity = identity.expect("multi-candidate round robin has an identity");
             let offset = {
                 let mut scheduler = ROUND_ROBIN.lock();
                 let cursor = scheduler.get(&identity).copied().unwrap_or_default();
                 scheduler.put(identity, cursor.wrapping_add(1));
-                (cursor % targets.len() as u64) as usize
+                (cursor % candidates.len() as u64) as usize
             };
-            targets.rotate_left(offset);
+            candidates.rotate_left(offset);
         },
         FallbackRoutingStrategy::Weighted => {
-            // Weighted sampling without replacement: failures visit each remaining
-            // peer once, with no temporary vectors or shifts of selected entries.
-            for start in 0..targets.len().saturating_sub(1) {
-                let peers = &mut targets[start..];
-                let total: u64 = peers
-                    .iter()
-                    .map(|p| u64::from(p.node.as_ref().expect("graph node").weight))
-                    .sum();
+            // Sample without replacement; failures visit each remaining route once.
+            for start in 0..candidates.len().saturating_sub(1) {
+                let peers = &mut candidates[start..];
+                let total: u64 = peers.iter().map(|peer| u64::from(weight(peer))).sum();
                 let mut ticket = rand::random_range(0..total);
                 let index = peers
                     .iter()
-                    .position(|p| {
-                        let weight = u64::from(p.node.as_ref().expect("graph node").weight);
+                    .position(|peer| {
+                        let weight = u64::from(weight(peer));
                         if ticket < weight {
                             true
                         } else {
@@ -214,5 +275,49 @@ mod tests {
         assert_eq!(plan[0].node.as_ref().expect("graph node").weight, 20);
         assert_eq!(plan[1].target.model, "M");
         assert_eq!(plan[2].target.model, "M");
+    }
+}
+
+#[cfg(test)]
+mod managed_tests {
+    use super::*;
+    fn plan(strategy: &str) -> Vec<ResolvedTarget> {
+        let mut key = super::super::tests::test_key();
+        key.codex_fallback.graph = Some(serde_json::from_value(json!({"entry":"stage","stages":[{
+            "id":"stage","name":"Stage","nodes":[{"id":"managed","provider_type":"cursor","weight":37,
+                "models":[{"model":"M"}],"managed_routing":{"strategy":strategy,"routes":[
+                    {"id":"build","provider":"grok","model":"grok-4.6","weight":1},
+                    {"id":"cursor","provider":"cursor","model":"grok-4.6","weight":3},
+                    {"id":"disabled","provider":"grok_bot","model":"grok-4.20","weight":0}
+                ]}}]}]})).expect("graph"));
+        resolve(&AdminRuntimeConfig::default(), &key, "M")
+    }
+    #[test]
+    fn managed_weights_are_independent_and_transport_is_pinned() {
+        let mut targets = plan("weighted");
+        assert_eq!(targets.len(), 1);
+        let target = &mut targets[0];
+        assert_eq!(target.node.as_ref().expect("node").weight, 37);
+        assert_eq!(target.managed_routes.len(), 2);
+        assert_eq!(target.managed_routes[0].target.model, "grok:grok-4.6");
+        assert_eq!(target.managed_routes[1].target.model, "cursor:grok-4.6");
+        let mut build = 0;
+        for _ in 0..10_000 {
+            order_managed_routes("inner-weight-test", target);
+            build += usize::from(target.managed_routes[0].id == "build");
+        }
+        assert!((2000..3000).contains(&build), "1:3 weight distribution: {build}");
+    }
+    #[test]
+    fn managed_round_robin_is_separate_from_outer_node_rotation() {
+        let key = "inner-round-robin-test";
+        let mut first = plan("round_robin");
+        order_group(key, &mut first);
+        order_managed_routes(key, &mut first[0]);
+        let mut second = plan("round_robin");
+        order_group(key, &mut second);
+        order_managed_routes(key, &mut second[0]);
+        assert_ne!(first[0].managed_routes[0].id, second[0].managed_routes[0].id);
+        assert_eq!(second[0].node.as_ref().expect("node").requested_model, "M");
     }
 }

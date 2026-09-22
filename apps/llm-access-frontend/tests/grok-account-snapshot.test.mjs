@@ -76,7 +76,8 @@ test("expired billing periods cannot be presented as current remaining quota", (
   assert.equal(expired.remainingPercent, 75);
 });
 
-test("refresh feedback does not claim complete quota success for missing data or partial errors", () => {
+test("refresh feedback does not claim complete quota success for missing data or partial errors", (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-09-19T00:00:00Z") });
   assert.equal(grokRefreshFeedback(account({})).tone, "info");
   assert.match(grokRefreshFeedback(account({})).message, /未知/);
   assert.equal(grokRefreshFeedback(account({ credit_usage_percent: 0 })).tone, "success");

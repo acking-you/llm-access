@@ -625,6 +625,7 @@ function fieldLabel(key: string): string {
     max_sessions: "最多缓存账号分区",
     state_fallback: "无票据时的处理",
     bind_ticket_to_proxy: "票据绑定代理（默认关闭）",
+    codex_strip_encrypted_content: "移除请求密文（默认关闭，移除加密历史，保留明文和工具调用）",
     codex_turn_state_enabled: "Turn-state 注入（默认开启）",
     codex_responses_lite_enabled: "Responses Lite",
     codex_full_request_logging_enabled: "Codex 完整请求日志",

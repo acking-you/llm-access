@@ -96,7 +96,7 @@ export function NodePolicyFields({
         label="节点额外重试次数"
         value={node.policy.retries}
         max={5}
-        hint="不含首次调用。托管节点每次调用仍由渠道执行池内账号选择。"
+        hint="不含首次调用。节点内每条候选路由独立重试，账号由所选渠道的号池选择。"
         onChange={(retries) => onChange({ retries: retries ?? 0 })}
       />
       <NumberField

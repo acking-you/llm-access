@@ -10,6 +10,8 @@ struct Chain {
     graph_enabled: bool,
     continue_after_stream_failure: bool,
     node_attempt: u8,
+    managed_index: usize,
+    next_managed_route: bool,
     node_started: tokio::time::Instant,
     retry_at: Option<tokio::time::Instant>,
     terminated: bool,
@@ -45,6 +47,8 @@ impl Chain {
             .map(|target| graph::ResolvedTarget {
                 target,
                 node: None,
+                managed_routes: Vec::new(),
+                managed_strategy: Default::default(),
             })
             .collect()
         });
@@ -52,6 +56,8 @@ impl Chain {
             graph_enabled,
             continue_after_stream_failure,
             node_attempt: 0,
+            managed_index: 0,
+            next_managed_route: false,
             node_started: tokio::time::Instant::now(),
             retry_at: None,
             terminated: false,
@@ -67,7 +73,10 @@ impl Chain {
     }
 
     fn has_next(&self) -> bool {
-        !self.terminated && (self.retry_at.is_some() || self.next_index < self.targets.len())
+        !self.terminated
+            && (self.retry_at.is_some()
+                || self.next_managed_route
+                || self.next_index < self.targets.len())
     }
 
     fn prepare_group(&mut self) {
@@ -97,13 +106,23 @@ impl Chain {
         if let Some(at) = retry {
             tokio::time::sleep_until(at).await;
             self.node_attempt += 1;
+        } else if std::mem::take(&mut self.next_managed_route) {
+            self.managed_index += 1;
+            self.node_attempt = 0;
         } else {
             self.prepare_group();
             self.active_index = self.next_index;
             self.node_attempt = 0;
             self.node_started = tokio::time::Instant::now();
+            self.managed_index = 0;
+            graph::order_managed_routes(
+                &self.input.key.key_id,
+                &mut self.targets[self.active_index],
+            );
         }
-        let target = &self.targets[self.active_index].target;
+        let resolved = &self.targets[self.active_index];
+        let managed_route = resolved.managed_routes.get(self.managed_index);
+        let target = managed_route.map_or(&resolved.target, |route| &route.target);
         // One Antigravity account owns independent model allowances. Give its
         // data plane the contiguous, key-authorized chain so it can select the
         // funded model before dispatch and avoid retrying account/model pairs.
@@ -140,6 +159,8 @@ impl Chain {
                 "stage_id":node.stage_id, "node_id":node.node_id, "node_name":node.name,
                 "service_id":node.service_id, "requested_model":node.requested_model,
                 "upstream_model":target.model, "priority":node.priority, "effective_weight":node.weight,
+                "managed_route": managed_route.map(|route| json!({"id":route.id, "provider":route.provider,
+                    "model":route.target.model, "weight":route.weight, "strategy":resolved.managed_strategy})),
                 "node_attempt": self.node_attempt + 1, "headers_timeout_seconds":node.policy.headers_timeout_seconds,
             }}).to_string());
         }
@@ -214,7 +235,9 @@ impl Chain {
     }
 
     fn failed(&mut self, status: u16, message: String, retry_after: Option<Duration>) {
-        let target = &self.targets[self.active_index].target;
+        let resolved = &self.targets[self.active_index];
+        let managed_route = resolved.managed_routes.get(self.managed_index);
+        let target = managed_route.map_or(&resolved.target, |route| &route.target);
         let trace = self.trace.as_ref().expect("attempt has trace");
         self.failures.push(json!({
             "attempt": self.active_index + 1,
@@ -226,6 +249,7 @@ impl Chain {
             "provider_usage_event_id": trace.cursor_usage_event_id,
             "node_id": self.targets[self.active_index].node.as_ref().map(|node| &node.node_id),
             "node_attempt": self.node_attempt + 1,
+            "managed_route_id": managed_route.map(|route| &route.id),
         }));
         if let Some(node) = &self.targets[self.active_index].node {
             let policy = &node.policy;
@@ -248,6 +272,8 @@ impl Chain {
             }
             self.terminated =
                 !policy.fallback_statuses.is_empty() && !policy.fallback_statuses.contains(&status);
+            self.next_managed_route =
+                !self.terminated && self.managed_index + 1 < resolved.managed_routes.len();
         }
     }
 }
