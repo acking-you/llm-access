@@ -444,6 +444,15 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     let mut thread_anchor = None;
     let mut tool_name_restore_map = BTreeMap::new();
 
+    // The authenticated key owns effort. Apply it before adapters and model
+    // validation so discarded client values cannot reject the request, and
+    // the effective policy still passes through model-specific wire mapping.
+    if let (Some(effort), Some(value)) = (policy.reasoning_effort, json_value.as_mut()) {
+        if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
+            effort.apply(value, gateway_path == "/v1/messages");
+        }
+    }
+
     if gateway_path == "/v1/chat/completions" {
         let Some(Value::Object(root)) = json_value.as_mut() else {
             return Err(bad_request("chat.completions requires a JSON object body"));
@@ -564,11 +573,6 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
 
     let retain_client_body = resolves_codex_session;
     let client_request_body = retain_client_body.then(|| body.clone());
-    if let (Some(effort), Some(value)) = (policy.reasoning_effort, json_value.as_mut()) {
-        if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
-            effort.apply(value, false);
-        }
-    }
     let request_body = match json_value {
         Some(value) => Bytes::from(
             serde_json::to_vec(&value)
@@ -633,6 +637,9 @@ pub fn prepare_responses_websocket_request_for_role(
 ) -> CodexGatewayResult<bool> {
     let guardian = guardian_role.is_some();
     validate_responses_websocket_request(value, policy.client_version)?;
+    if let Some(effort) = policy.reasoning_effort {
+        effort.apply(value, false);
+    }
     let root = value
         .as_object_mut()
         .expect("validated responses websocket frame must be an object");
@@ -673,9 +680,6 @@ pub fn prepare_responses_websocket_request_for_role(
     validate_responses_media_urls(root)?;
     validate_responses_context_window(root, trusted_model_profile)?;
     set_responses_websocket_lite_metadata(root, use_responses_lite)?;
-    if let Some(effort) = policy.reasoning_effort {
-        effort.apply(value, false);
-    }
     Ok(use_responses_lite)
 }
 

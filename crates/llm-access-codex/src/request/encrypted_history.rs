@@ -15,9 +15,35 @@ pub fn strip_encrypted_history(root: &mut Map<String, Value>) {
             return true;
         };
         let encrypted = object.remove("encrypted_content").is_some();
+        // Current Codex also replays encrypted blocks inside tool results and
+        // agent messages. Inspect only these protocol content arrays; never
+        // recurse into tool arguments, JSON result text, or application data.
+        let content_field = match object.get("type").and_then(Value::as_str) {
+            Some("function_call_output" | "custom_tool_call_output") => Some("output"),
+            Some("agent_message" | "message") => Some("content"),
+            None if object.contains_key("role") => Some("content"),
+            _ => None,
+        };
+        if let Some(field) = content_field {
+            if let Some(Value::Array(parts)) = object.get_mut(field) {
+                let original_len = parts.len();
+                parts.retain(|part| {
+                    part.get("type").and_then(Value::as_str) != Some("encrypted_content")
+                });
+                if parts.is_empty() && original_len > 0 {
+                    if field == "output" {
+                        // Keep the output and call_id paired with the call even
+                        // when the operator removes its entire opaque payload.
+                        object.insert(field.to_string(), Value::String(String::new()));
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
         let checkpoint = matches!(
             object.get("type").and_then(Value::as_str),
-            Some("compaction" | "context_compaction")
+            Some("compaction" | "compaction_summary" | "context_compaction")
         );
         if checkpoint
             || (encrypted && object.get("type").and_then(Value::as_str) == Some("reasoning"))
