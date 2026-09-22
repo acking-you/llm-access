@@ -63,6 +63,7 @@ const MAX_IMAGE_REQUEST_BODY_BYTES: usize = 24 * 1024 * 1024;
 /// carry base64 image data (size × `n`), so this is generous, but it is still
 /// capped so a single response cannot exhaust process memory.
 const MAX_IMAGE_UPSTREAM_RESPONSE_BODY_BYTES: u64 = 96 * 1024 * 1024;
+const IMAGEGEN_REQUEST_ID_HEADER: &str = "x-codex-imagegen-request-id";
 
 /// Runtime configuration for one Codex image gateway instance.
 pub struct CodexImageGatewayConfig {
@@ -1100,6 +1101,10 @@ fn upstream_response(
     if let Some(retry_after) = headers.get(reqwest::header::RETRY_AFTER) {
         builder = builder.header(header::RETRY_AFTER, retry_after);
     }
+    // Codex reads this ID from successful and failed image responses alike.
+    if let Some(request_id) = headers.get(IMAGEGEN_REQUEST_ID_HEADER) {
+        builder = builder.header(IMAGEGEN_REQUEST_ID_HEADER, request_id);
+    }
     builder.body(Body::from(bytes)).unwrap_or_else(|_| {
         (StatusCode::BAD_GATEWAY, "failed to build upstream image response").into_response()
     })
@@ -1537,6 +1542,22 @@ mod tests {
         assert_eq!(routes[0].account_request_rpm_limit, 5);
         assert_eq!(routes[1].account_request_rpm_limit, 5);
         assert_eq!(routes[2].account_request_rpm_limit, 9);
+    }
+
+    #[test]
+    fn upstream_image_failures_keep_the_imagegen_request_id() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(IMAGEGEN_REQUEST_ID_HEADER, "imagegen-req-1".parse().expect("id"));
+        headers.insert(reqwest::header::CONTENT_TYPE, "application/json".parse().expect("type"));
+
+        let response = upstream_response(
+            StatusCode::BAD_REQUEST,
+            &headers,
+            Bytes::from_static(br#"{"error":{"message":"bad prompt"}}"#),
+        );
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[IMAGEGEN_REQUEST_ID_HEADER], "imagegen-req-1");
     }
 
     #[tokio::test]

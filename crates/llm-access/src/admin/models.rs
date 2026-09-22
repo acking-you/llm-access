@@ -1,6 +1,7 @@
-//! Kiro model-catalog and cross-provider token-price administration.
+//! Codex/Kiro model-catalog and cross-provider token-price administration.
 
 use super::*;
+use crate::codex_model_catalog::CodexModelCatalogRefresher;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpsertModelTokenPriceRequest {
@@ -10,6 +11,52 @@ pub(crate) struct UpsertModelTokenPriceRequest {
     pub(crate) cached_input_price_per_million_usd: f64,
     pub(crate) cache_write_input_price_per_million_usd: f64,
     pub(crate) output_price_per_million_usd: f64,
+}
+
+pub(crate) async fn get_admin_codex_model_catalog(headers: HeaderMap) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match llm_access_codex::models::codex_model_catalog_status() {
+        Ok(status) => Json(status).into_response(),
+        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
+    }
+}
+
+pub(crate) async fn refresh_admin_codex_model_catalog(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let update = match CodexModelCatalogRefresher::from_http_state(&state)
+        .refresh_once()
+        .await
+    {
+        Ok(Some(update)) => update,
+        Ok(None) => {
+            return AdminHttpError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "No active Codex account is available to fetch the model catalog"
+                    .to_string(),
+            }
+            .into_response()
+        },
+        Err(err) => {
+            return AdminHttpError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!("{err:#}"),
+            }
+            .into_response()
+        },
+    };
+    match llm_access_codex::models::codex_model_catalog_status() {
+        Ok(status) => {
+            Json(serde_json::json!({ "update": update, "status": status })).into_response()
+        },
+        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
+    }
 }
 
 pub(crate) async fn list_admin_kiro_models(

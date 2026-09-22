@@ -82,6 +82,7 @@ pub(crate) use codex_auth::{
 use codex_auth::{header_value, normalized_codex_gateway_path};
 pub(crate) use codex_models::{
     codex_public_model_catalog_response, default_codex_public_model_catalog_response,
+    refresh_codex_model_registry,
 };
 #[cfg(test)]
 use codex_session_affinity::CodexAffinitySource;

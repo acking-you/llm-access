@@ -10,8 +10,9 @@ use axum::{
     Json,
 };
 use llm_access_core::store::{
-    CodexPublicAccountStatus, CodexRateLimitStatus, ProviderCodexRoute, PublicAccessKey,
-    PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
+    AdminCodexAccountStore, CodexPublicAccountStatus, CodexRateLimitStatus, ProviderCodexRoute,
+    PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicStatusStore,
+    PublicUsageLookupKey,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -373,7 +374,12 @@ pub(crate) async fn get_llm_gateway_model_catalog(
                 .into_response();
         },
     };
-    let route = match select_public_codex_catalog_route(&state).await {
+    let route = match select_public_codex_route(
+        state.public_status_store.as_ref(),
+        state.admin_codex_account_store.as_ref(),
+    )
+    .await
+    {
         Ok(Some(route)) => route,
         Ok(None) => {
             return crate::provider::default_codex_public_model_catalog_response(
@@ -396,15 +402,17 @@ pub(crate) async fn get_llm_gateway_model_catalog(
     .await
 }
 
-async fn select_public_codex_catalog_route(
-    state: &HttpState,
+/// Route through the active Codex account with the most remaining quota, used
+/// for account-independent catalog fetches.
+pub(crate) async fn select_public_codex_route(
+    public_status_store: &dyn PublicStatusStore,
+    admin_codex_account_store: &dyn AdminCodexAccountStore,
 ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-    let status = state.public_status_store.codex_rate_limit_status().await?;
+    let status = public_status_store.codex_rate_limit_status().await?;
     let Some(account_name) = preferred_public_codex_account_name(&status) else {
         return Ok(None);
     };
-    state
-        .admin_codex_account_store
+    admin_codex_account_store
         .resolve_admin_codex_account_route(&account_name)
         .await
 }

@@ -143,7 +143,7 @@ pub fn apply_account_default_environment(
         .transpose()
         .map_err(|err| internal_error("failed to load Codex model profile", err))?
         .flatten();
-    validate_responses_context_window(root, profile)?;
+    validate_responses_context_window(root, profile.as_deref())?;
     let request_body = serde_json::to_vec(&value)
         .map_err(|err| internal_error("failed to encode Codex environment context", err))?;
     if request_body.len() > max_request_body_bytes {

@@ -1,8 +1,10 @@
 # Codex 上游协议对齐差距
 
-对照基准:本地 `~/rust_pro/codex` 检出 `78245b47af`(2026-09-19,`rust-v0.156.0-alpha.7` 之后)。
-本仓 Codex 线协议基准是 `DEFAULT_CODEX_CLIENT_VERSION = "0.154.0"`
-(`crates/llm-access-core/src/store/mod.rs`)。两者相距 642 个 commit。
+对照基准:本地 `~/rust_pro/codex` 检出 `49e95cc73f`(2026-09-22,#47332
+「Add GPT-6 Sol and Luna to the model catalog」)。上一轮基准是 `78245b47af`,
+本轮增量 183 个 commit,见第 9 条。本仓 Codex 线协议基准是
+`DEFAULT_CODEX_CLIENT_VERSION = "0.155.1"`(`crates/llm-access-core/src/store/mod.rs`),
+等于当前最新稳定版 `rust-v0.155.1`。
 
 本文只记录影响 **API 调用线协议** 的差异,不含上游沙箱、TUI、插件等与网关无关的改动。
 每项标注上游落地版本,便于判断是否已经影响线上。
@@ -170,7 +172,7 @@ reasoning effort 变更;不支持的模型必须使用请求级 effort 并忽略
 有意支持的持久化 effort 能力,不是漂移,所以已还原,未擅自删除该功能。
 
 当前状态:字段已接入但不改变行为,并加了一个 canary 测试
-(`no_pinned_model_yet_accepts_durable_reasoning_effort_updates`)断言所有固定画像该位为
+(`no_bundled_model_yet_accepts_durable_reasoning_effort_updates`)断言所有内置画像该位为
 false。一旦上游给某个模型打开它,该测试会主动失败,届时需要你决定:继续为该模型转发
 durable effort 项,还是改为服从请求级 effort。
 
@@ -180,10 +182,10 @@ durable effort 项,还是改为服从请求级 effort。
 
 ## 8. 已确认对齐的部分
 
-- **模型目录**:本仓 `codex_models.json` 与上游 `models-manager/models.json` 对
-  `gpt-6-astra` 的字段集合完全一致(无多无缺,值亦相同)。上游多出
-  `gpt-daybreak-blue-latest` / `gpt-daybreak-red-latest` 两条 entry,我们通过
-  `access_programs.cyber` 走 daybreak,路线不同但可用。
+- **模型目录**:本仓 `codex_models.json` 与上游 `models-manager/models.json`(`49e95cc73f`)
+  逐字段一致,仅排除 `gpt-daybreak-blue-latest` / `gpt-daybreak-red-latest` 两条 entry——
+  我们通过 `access_programs.cyber` 走 daybreak,路线不同但可用。运行时目录由第 10 条的
+  注册表维护,内置文件只是种子。
 - **顶层字段 allowlist**:`request/fields.rs` 与上游 `ResponsesApiRequest`
   (`codex-api/src/common.rs`)的序列化字段逐个吻合,含 `access_programs`。
 - **`access_programs`**:`{"cyber": "standard"}` 与上游 `AccessPrograms` 一致,
@@ -200,6 +202,58 @@ durable effort 项,还是改为服从请求级 effort。
   上游新增的 `response.new_tool_event`、`response.cancelled`、`response.output_audio.*`、
   `response.reasoning_text.delta` 等不会被吞掉。
 
+## 9. `78245b47af..49e95cc73f` 增量
+
+| 上游改动 | 线协议影响 | 本仓处理 |
+|---|---|---|
+| #47332 新增 `gpt-6-sol` / `gpt-6-luna` | 两者都是 Lite(`code_mode_only`、272K/872K 上下文),`minimal_client_version` 0.155.0;`shell_type` 为 `shell_command`,关闭 plugin/app 使用说明;Luna 无 `ultra` 档 | 已同步内置目录;运行时由注册表自动发现(第 10 条) |
+| #47130 `gpt-5.6-sol` 去掉 `ultrafast` 档;#47085 描述与优先级调整;#47118 Code Mode 工具消息可由目录覆盖 | 仅目录数据 | 随目录同步,网关原样透传目录字段 |
+| #47327 图片生成失败时保留 request ID | 客户端在失败响应上也读 `x-codex-imagegen-request-id` | 已对齐:`llm-access-codex-image` 在成功与失败响应上都转发该头 |
+| #47162 Guardian v2 classifier 应用 workspace routing | classifier 请求也带 `x-openai-account-routing-override` | 无需改动:第 2 条的 `codex_account_routing_override()` 已覆盖 HTTP 与 WS 全部 `/responses` 请求 |
+| #47081 MCP attribution 累积 | 只发往 `api.openai.com` 与 ChatGPT 自有域名 | 无需改动:经网关的客户端不会发送该元数据 |
+| Guardian thread context / extra policy / SQLite 清理(#47125、#47272、#47275、#47302、#47303) | 客户端本地行为 | 无线协议变化 |
+
+实验性 `rust-v0.156/0.157` alpha 不是抬 `DEFAULT_CODEX_CLIENT_VERSION` 的依据;新模型只要求
+0.155.0,当前 0.155.1 已满足。
+
+## 10. 模型目录注册表(自动跟随上游)
+
+此前模型列表完全由内置 `codex_models.json` 决定:上游发布新模型后,`/v1/models`、
+`/api/llm-gateway/model-catalog.json` 都会把它过滤掉,请求校验也返回
+「unsupported Codex model」,每次都要手工同步文件并发版。
+
+现在 `llm-access-codex::models` 维护一个进程级 `CodexModelRegistry`:
+
+- **种子**:启动时从内置 `codex_models.json` 解析,离线或上游不可用时照常工作。
+- **合并**:`register_upstream_model_catalog` 合并上游 `/models` 返回的目录。只新增或更新,
+  不删除——单个账号的目录可能缺少其它账号能用的模型,而上游本身会拒绝账号无权使用的模型。
+  同一模型在不同账号目录里若有差异,以最近一次合并为准。
+  `gpt-reserve` 是账号专属模型,从不进入共享注册表,仍只随账号自己的目录透传。
+- **校验**:与上游解码器一致,整份目录要么全部接受要么全部拒绝;任一模型同时缺少
+  `model_messages.instructions_template` 与 `base_instructions` 即拒绝整份目录。
+  指令模板按字面使用(上游已删除 personality 变量替换),模板缺失时才回退到 legacy
+  `base_instructions`。
+- **并发**:写入方先完整解析,再在写锁内替换 `Arc` 快照;请求准备只取读锁拿画像。
+
+目录来源(`crates/llm-access`):
+
+- **后台刷新**:`codex_model_catalog.rs` 在每个节点启动即拉取一次,之后每 4 分 30 秒一次
+  (与 Codex app-server 的 models refresh worker 同频),失败或暂无可用账号时 60 秒后重试,
+  单次超时 30 秒。它不依赖 primary-only 的 `refresh_scheduler`,因为注册表是进程内状态。
+  账号选择沿用公开目录的逻辑:剩余额度最多的 active 账号。
+- **请求顺带**:客户端调用 `/v1/models` 或公开目录时,只要请求版本等于服务端版本就顺带合并。
+  更低版本的目录由上游按版本裁剪,不写入共享注册表。
+- **运维接口**:`GET /admin/llm-gateway/model-catalog` 返回注册表状态(模型、来源
+  `bundled`/`upstream`、最近一次上游 ETag 与时间);`POST /admin/llm-gateway/model-catalog/refresh`
+  立即刷新并返回 `added`/`updated`。两者都只作用于处理该请求的节点,其它节点按各自的定时器跟进。
+  控制台「检查缺价模型」会把注册表里未定价的 Codex 模型列出来。
+
+没有实现上游的 `X-Models-Etag` 触发式刷新:该 ETag 按账号变化,在多账号网关上会导致刷新风暴,
+定时刷新已足够。
+
+价格不随注册表自动出现:新模型的默认价格仍需 migration(本轮 `0110` 为 Sol / Luna 补齐),
+或由运营在控制台价格页配置。
+
 ## 处理顺序
 
 1. ~~**Guardian**(第 1 条)~~——已完成,见该节「已完成的改造」。
@@ -207,5 +261,6 @@ durable effort 项,还是改为服从请求级 effort。
 3. ~~`flex` 与 `ForceOn` 的交互语义(第 3 条)~~——已确认 `ForceOn` 覆盖为有意行为并补测。
 4. ~~`supports_reasoning_effort_updates` 字段占位(第 7 条)~~——字段已接入 + canary 测试;
    `configuration_update` 与 Key effort 的优先级待决策,见该节。
-5. `DEFAULT_CODEX_CLIENT_VERSION` 抬到 0.155/0.156 需要配 migration(现有序号至
-   `0102`),必须与以上协议改造一起做,不能单独抬版本号。
+5. ~~`DEFAULT_CODEX_CLIENT_VERSION` 抬到 0.155~~——已为 0.155.1(最新稳定版)。再往上抬
+   仍需配 migration,并与相应协议改造一起做。
+6. ~~模型目录手工对齐~~——改为注册表自动跟随上游,见第 10 条。

@@ -6,6 +6,7 @@ mod admin;
 pub mod allocator;
 mod anthropic_upstream_probe;
 pub mod cluster;
+mod codex_model_catalog;
 mod codex_refresh;
 mod codex_reset_credit;
 mod codex_status;
@@ -436,6 +437,11 @@ fn router_with_global_limiter(
         .route(
             "/admin/llm-access/model-prices",
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
+        )
+        .route("/admin/llm-gateway/model-catalog", get(admin::get_admin_codex_model_catalog))
+        .route(
+            "/admin/llm-gateway/model-catalog/refresh",
+            post(admin::refresh_admin_codex_model_catalog),
         )
         .route(
             "/admin/llm-access/model-prices/{provider_type}/{model}",
@@ -988,6 +994,7 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let ticket_persistence = turn_state_runtime
         .start_persistence(ticket_directory, &service_runtime)
         .await?;
+    codex_model_catalog::CodexModelCatalogRefresher::from_runtime(&service_runtime).spawn();
     if background_enabled {
         refresh_scheduler::spawn_refresh_scheduler(
             vec![
@@ -1751,6 +1758,72 @@ mod tests {
         assert!(model.get("base_instructions").is_none());
         assert_eq!(model["supports_parallel_tool_calls"], true);
         assert_eq!(model["shell_type"], "unified_exec");
+        for slug in ["gpt-6-sol", "gpt-6-luna"] {
+            assert!(models.iter().any(|model| model["slug"] == slug), "model={slug}");
+        }
+    }
+
+    #[tokio::test]
+    async fn router_serves_admin_codex_model_catalog_for_local_request() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/llm-gateway/model-catalog")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        let sol = value["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .find(|model| model["slug"] == "gpt-6-sol")
+            .expect("gpt-6-sol is registered");
+        assert_eq!(sol["minimal_client_version"], "0.155.0");
+        assert_eq!(sol["origin"], "bundled");
+    }
+
+    #[tokio::test]
+    async fn router_codex_model_catalog_refresh_requires_an_active_account() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/llm-gateway/model-catalog/refresh")
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn router_rejects_remote_admin_codex_model_catalog_refresh_without_token() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/llm-gateway/model-catalog/refresh")
+                    .header(header::HOST, "ackingliu.top")
+                    .header("x-forwarded-for", "198.51.100.10")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

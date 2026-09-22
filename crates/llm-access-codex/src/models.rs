@@ -1,35 +1,34 @@
-//! Pure Codex model-list and model-catalog normalization helpers.
+//! Codex model registry and model-catalog normalization helpers.
+//!
+//! The registry is seeded from the bundled catalog and extended at runtime
+//! with catalogs fetched from the upstream Codex `/models` endpoint, so newly
+//! published models become routable without editing the bundled file.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::LazyLock,
+    collections::{BTreeSet, HashMap, HashSet},
+    sync::{Arc, LazyLock, PoisonError, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, Result};
 use llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION;
+use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::{
-    instructions::codex_default_instructions, types::GatewayModelDescriptor, GPT53_CODEX_MODEL_ID,
-    GPT53_CODEX_SPARK_MODEL_ID,
-};
+use crate::{types::GatewayModelDescriptor, GPT53_CODEX_MODEL_ID, GPT53_CODEX_SPARK_MODEL_ID};
 
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
-// Pinned from openai/codex main at
-// 818f1cca8ccf8899f0f4d59336baebaccf358eed.
-// Excludes unpublished daybreak models; Astra is listed for gateway discovery.
+// Seed synced from openai/codex main at
+// 49e95cc73f4eb2999b1d14f863c009168df6122b, excluding unpublished daybreak
+// models. Upstream catalogs extend it at runtime.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
-static DEFAULT_PUBLIC_MODEL_CATALOG: LazyLock<Result<Value, String>> = LazyLock::new(|| {
-    let catalog = serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).map_err(|err| err.to_string())?;
-    normalize_public_model_catalog_value(catalog, false).map_err(|err| err.to_string())
-});
-static CODEX_MODEL_TRANSPORT_PROFILES: LazyLock<
-    Result<HashMap<String, CodexModelTransportProfile>, String>,
-> = LazyLock::new(|| parse_bundled_transport_profiles().map_err(|err| err.to_string()));
-const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
+// Reserve settings are account-specific, so it never gets a shared profile.
+const ACCOUNT_SPECIFIC_MODEL_SLUG: &str = "gpt-reserve";
+static CODEX_MODEL_REGISTRY: LazyLock<Result<CodexModelRegistry, String>> =
+    LazyLock::new(|| CodexModelRegistry::bundled().map_err(|err| err.to_string()));
 
-/// Trusted request-transport capabilities parsed from the pinned Codex catalog.
+/// Trusted request-transport capabilities parsed from a Codex model catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexModelTransportProfile {
     /// Canonical upstream model id.
@@ -62,129 +61,399 @@ pub struct CodexModelTransportProfile {
     pub base_instructions: String,
     /// Whether `reasoning.summary` is accepted by the model.
     pub supports_reasoning_summary_parameter: bool,
-    /// Effective context window declared by the pinned catalog.
+    /// Effective context window declared by the catalog.
     pub context_window: Option<u64>,
-    /// Maximum context window declared by the pinned catalog.
+    /// Maximum context window declared by the catalog.
     pub max_context_window: Option<u64>,
     /// Percentage of the context window available after protocol/output
     /// headroom.
     pub effective_context_window_percent: u64,
 }
 
-fn model_base_instructions(model: &Value) -> String {
-    let Some(template) = model
+fn parse_transport_profile(slug: &str, model: &Value) -> Result<CodexModelTransportProfile> {
+    // Codex uses the template as literal text and promotes the legacy
+    // top-level field only when the template is absent.
+    let base_instructions = model
         .pointer("/model_messages/instructions_template")
         .and_then(Value::as_str)
-        .filter(|instructions| !instructions.trim().is_empty())
-    else {
-        return codex_default_instructions().to_string();
-    };
-    let Some(variables) = model.pointer("/model_messages/instructions_variables") else {
-        return template.to_string();
-    };
-    let personality_default = variables
-        .get("personality_default")
-        .and_then(Value::as_str)
+        .or_else(|| model.get("base_instructions").and_then(Value::as_str))
+        .ok_or_else(|| {
+            anyhow!(
+                "model `{slug}` is missing both `base_instructions` and \
+                 `model_messages.instructions_template`"
+            )
+        })?
+        .to_string();
+    let supported_reasoning_levels = model
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .cloned()
         .unwrap_or_default();
-    template.replace(PERSONALITY_PLACEHOLDER, personality_default)
+    let supported_reasoning_efforts = supported_reasoning_levels
+        .iter()
+        .filter_map(|level| level.get("effort").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(ToString::to_string)
+        .collect::<BTreeSet<_>>();
+    Ok(CodexModelTransportProfile {
+        slug: slug.to_string(),
+        minimal_client_version: model
+            .get("minimal_client_version")
+            .and_then(Value::as_str)
+            .unwrap_or("0.0.0")
+            .to_string(),
+        use_responses_lite: model
+            .get("use_responses_lite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_reasoning_effort_updates: model
+            .get("supports_reasoning_effort_updates")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_image_detail_original: model
+            .get("supports_image_detail_original")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        supports_parallel_tool_calls: model
+            .get("supports_parallel_tool_calls")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        tool_mode: model
+            .get("tool_mode")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        supported_reasoning_efforts,
+        supported_reasoning_levels,
+        default_reasoning_effort: model
+            .get("default_reasoning_level")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        base_instructions,
+        multi_agent_reasoning_effort: model
+            .get("multi_agent_reasoning_effort")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        supports_reasoning_summary_parameter: model
+            .get("supports_reasoning_summary_parameter")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        context_window: model.get("context_window").and_then(Value::as_u64),
+        max_context_window: model.get("max_context_window").and_then(Value::as_u64),
+        effective_context_window_percent: model
+            .get("effective_context_window_percent")
+            .and_then(Value::as_u64)
+            .filter(|percent| (1..=100).contains(percent))
+            .unwrap_or(DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT),
+    })
 }
 
-fn parse_bundled_transport_profiles() -> Result<HashMap<String, CodexModelTransportProfile>> {
-    let value = serde_json::from_str::<Value>(BUNDLED_CODEX_MODELS_JSON)?;
-    let models = value
+/// Where the registry learned a model's current catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexModelOrigin {
+    /// The catalog compiled into this binary.
+    Bundled,
+    /// A catalog fetched from the upstream Codex `/models` endpoint.
+    Upstream,
+}
+
+/// Models changed by merging one upstream catalog.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CodexModelCatalogUpdate {
+    /// Models the registry did not know before.
+    pub added: Vec<String>,
+    /// Known models whose catalog entry changed.
+    pub updated: Vec<String>,
+}
+
+/// Operator-facing summary of the Codex model registry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodexModelCatalogStatus {
+    /// ETag reported with the last merged upstream catalog.
+    pub upstream_etag: Option<String>,
+    /// When an upstream catalog was last merged; absent while only the
+    /// bundled catalog is known.
+    pub upstream_updated_at_ms: Option<i64>,
+    /// Registered models in picker order.
+    pub models: Vec<CodexModelCatalogModel>,
+}
+
+/// One model registered for Codex routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodexModelCatalogModel {
+    /// Canonical upstream model id.
+    pub slug: String,
+    /// Display name advertised by the catalog.
+    pub display_name: Option<String>,
+    /// Picker visibility advertised by the catalog.
+    pub visibility: Option<String>,
+    /// Minimum Codex client version that may expose this model.
+    pub minimal_client_version: String,
+    /// Whether the model requires the Responses Lite wire contract.
+    pub use_responses_lite: bool,
+    /// Catalog that supplied the current entry.
+    pub origin: CodexModelOrigin,
+}
+
+#[derive(Debug)]
+struct CatalogEntry {
+    /// Public catalog item, without the legacy top-level instructions field.
+    item: Value,
+    profile: Arc<CodexModelTransportProfile>,
+    origin: CodexModelOrigin,
+}
+
+#[derive(Debug, Default)]
+struct RegistrySnapshot {
+    entries: HashMap<String, Arc<CatalogEntry>>,
+    upstream_etag: Option<String>,
+    upstream_updated_at_ms: Option<i64>,
+}
+
+impl RegistrySnapshot {
+    /// Entries in Codex picker order: ascending priority, then slug.
+    fn ordered_entries(&self) -> Vec<(&str, &CatalogEntry)> {
+        let mut entries = self
+            .entries
+            .iter()
+            .map(|(slug, entry)| (slug.as_str(), entry.as_ref()))
+            .collect::<Vec<_>>();
+        entries.sort_by(|(left_slug, left), (right_slug, right)| {
+            catalog_priority(&left.item)
+                .cmp(&catalog_priority(&right.item))
+                .then_with(|| left_slug.cmp(right_slug))
+        });
+        entries
+    }
+}
+
+fn catalog_priority(item: &Value) -> i64 {
+    item.get("priority")
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MAX)
+}
+
+/// Parse a whole catalog. Like Codex's own decoder, one unusable model rejects
+/// the catalog instead of being dropped silently.
+fn parse_catalog_entries(
+    catalog: &Value,
+    origin: CodexModelOrigin,
+) -> Result<Vec<(String, CatalogEntry)>> {
+    let models = catalog
         .get("models")
         .and_then(Value::as_array)
-        .ok_or_else(|| anyhow!("bundled Codex catalog is missing a models array"))?;
-    let mut profiles = HashMap::new();
+        .ok_or_else(|| anyhow!("Codex model catalog is missing a models array"))?;
+    let mut seen = HashSet::new();
+    let mut entries = Vec::with_capacity(models.len());
     for model in models {
-        let Some(slug) = model
+        let slug = model
             .get("slug")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|slug| !slug.is_empty())
-        else {
+            .ok_or_else(|| anyhow!("Codex model catalog contains a model without a slug"))?;
+        if slug == ACCOUNT_SPECIFIC_MODEL_SLUG || !seen.insert(slug) {
             continue;
-        };
-        let supported_reasoning_levels = model
-            .get("supported_reasoning_levels")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let supported_reasoning_efforts = supported_reasoning_levels
-            .iter()
-            .filter_map(|level| level.get("effort").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|effort| !effort.is_empty())
-            .map(ToString::to_string)
-            .collect::<BTreeSet<_>>();
-        let profile = CodexModelTransportProfile {
-            slug: slug.to_string(),
-            minimal_client_version: model
-                .get("minimal_client_version")
-                .and_then(Value::as_str)
-                .unwrap_or("0.0.0")
-                .to_string(),
-            use_responses_lite: model
-                .get("use_responses_lite")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            supports_reasoning_effort_updates: model
-                .get("supports_reasoning_effort_updates")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            supports_image_detail_original: model
-                .get("supports_image_detail_original")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            supports_parallel_tool_calls: model
-                .get("supports_parallel_tool_calls")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            tool_mode: model
-                .get("tool_mode")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            supported_reasoning_efforts,
-            supported_reasoning_levels,
-            default_reasoning_effort: model
-                .get("default_reasoning_level")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            base_instructions: model_base_instructions(model),
-            multi_agent_reasoning_effort: model
-                .get("multi_agent_reasoning_effort")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-            supports_reasoning_summary_parameter: model
-                .get("supports_reasoning_summary_parameter")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            context_window: model.get("context_window").and_then(Value::as_u64),
-            max_context_window: model.get("max_context_window").and_then(Value::as_u64),
-            effective_context_window_percent: model
-                .get("effective_context_window_percent")
-                .and_then(Value::as_u64)
-                .filter(|percent| (1..=100).contains(percent))
-                .unwrap_or(DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT),
-        };
-        if profiles.insert(slug.to_string(), profile).is_some() {
-            return Err(anyhow!("bundled Codex catalog contains duplicate model `{slug}`"));
         }
+        let profile = parse_transport_profile(slug, model)?;
+        let mut item = model.clone();
+        if let Some(object) = item.as_object_mut() {
+            object.insert("slug".to_string(), Value::String(slug.to_string()));
+            object.remove("base_instructions");
+        }
+        entries.push((slug.to_string(), CatalogEntry {
+            item,
+            profile: Arc::new(profile),
+            origin,
+        }));
     }
-    if profiles.is_empty() {
-        return Err(anyhow!("bundled Codex catalog contains no transport profiles"));
+    if entries.is_empty() {
+        return Err(anyhow!("Codex model catalog contains no usable models"));
     }
-    Ok(profiles)
+    Ok(entries)
 }
 
-/// Look up the trusted transport profile for one canonical model id.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Read-mostly Codex model registry. Writers validate a whole catalog before
+/// swapping in a new snapshot, so readers never observe a partial merge.
+#[derive(Debug)]
+pub struct CodexModelRegistry {
+    snapshot: RwLock<Arc<RegistrySnapshot>>,
+}
+
+impl CodexModelRegistry {
+    /// Build a registry seeded with the bundled catalog.
+    pub fn bundled() -> Result<Self> {
+        let catalog = serde_json::from_str::<Value>(BUNDLED_CODEX_MODELS_JSON)?;
+        let entries = parse_catalog_entries(&catalog, CodexModelOrigin::Bundled)?
+            .into_iter()
+            .map(|(slug, entry)| (slug, Arc::new(entry)))
+            .collect();
+        Ok(Self {
+            snapshot: RwLock::new(Arc::new(RegistrySnapshot {
+                entries,
+                ..RegistrySnapshot::default()
+            })),
+        })
+    }
+
+    fn snapshot(&self) -> Arc<RegistrySnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Transport profile for one canonical model id.
+    pub fn profile(&self, model: &str) -> Option<Arc<CodexModelTransportProfile>> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .get(model)
+            .map(|entry| Arc::clone(&entry.profile))
+    }
+
+    /// Merge one catalog returned by the upstream Codex `/models` endpoint.
+    ///
+    /// Models are added or replaced but never removed: one account's catalog
+    /// can omit models that other accounts serve, and upstream still rejects
+    /// a model the selected account cannot use.
+    pub fn register_upstream_catalog(
+        &self,
+        catalog: &Value,
+        etag: Option<&str>,
+    ) -> Result<CodexModelCatalogUpdate> {
+        let parsed = parse_catalog_entries(catalog, CodexModelOrigin::Upstream)?;
+        let mut current = self
+            .snapshot
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut entries = current.entries.clone();
+        let mut update = CodexModelCatalogUpdate::default();
+        for (slug, entry) in parsed {
+            match entries.get(&slug) {
+                None => update.added.push(slug.clone()),
+                Some(previous) if previous.item != entry.item => update.updated.push(slug.clone()),
+                Some(_) => {},
+            }
+            entries.insert(slug, Arc::new(entry));
+        }
+        *current = Arc::new(RegistrySnapshot {
+            entries,
+            upstream_etag: etag.map(ToString::to_string),
+            upstream_updated_at_ms: Some(now_ms()),
+        });
+        update.added.sort();
+        update.updated.sort();
+        Ok(update)
+    }
+
+    /// Operator-facing summary of the registered models.
+    pub fn status(&self) -> CodexModelCatalogStatus {
+        let snapshot = self.snapshot();
+        let models = snapshot
+            .ordered_entries()
+            .into_iter()
+            .map(|(slug, entry)| CodexModelCatalogModel {
+                slug: slug.to_string(),
+                display_name: catalog_string(&entry.item, "display_name"),
+                visibility: catalog_string(&entry.item, "visibility"),
+                minimal_client_version: entry.profile.minimal_client_version.clone(),
+                use_responses_lite: entry.profile.use_responses_lite,
+                origin: entry.origin,
+            })
+            .collect();
+        CodexModelCatalogStatus {
+            upstream_etag: snapshot.upstream_etag.clone(),
+            upstream_updated_at_ms: snapshot.upstream_updated_at_ms,
+            models,
+        }
+    }
+
+    fn public_catalog(&self) -> Value {
+        let models = self
+            .snapshot()
+            .ordered_entries()
+            .into_iter()
+            .map(|(_, entry)| entry.item.clone())
+            .collect::<Vec<_>>();
+        json!({ "models": models })
+    }
+
+    fn filter_catalog_for_client_version(
+        &self,
+        mut value: Value,
+        client_version: &str,
+    ) -> Result<Value> {
+        let snapshot = self.snapshot();
+        let models = value
+            .get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow!("upstream models payload is missing a models array"))?;
+        models.retain_mut(|item| {
+            let Some(slug) = item.get("slug").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(entry) = snapshot.entries.get(slug) else {
+                // Retain reserve only from the account's own advertisement,
+                // including its capabilities.
+                return slug == ACCOUNT_SPECIFIC_MODEL_SLUG
+                    && item
+                        .get("minimal_client_version")
+                        .and_then(Value::as_str)
+                        .is_none_or(|minimum| {
+                            codex_client_version_meets_minimum(client_version, minimum)
+                        });
+            };
+            if !codex_model_is_version_compatible(&entry.profile, client_version) {
+                return false;
+            }
+            apply_trusted_profile_to_catalog_item(item, &entry.profile);
+            true
+        });
+        if models.is_empty() {
+            return Err(anyhow!(
+                "Codex catalog contains no models for client version {client_version}"
+            ));
+        }
+        Ok(value)
+    }
+}
+
+fn catalog_string(item: &Value, field: &str) -> Option<String> {
+    item.get(field)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn registry() -> Result<&'static CodexModelRegistry> {
+    CODEX_MODEL_REGISTRY
+        .as_ref()
+        .map_err(|err| anyhow!(err.clone()))
+}
+
+/// Look up the registered transport profile for one canonical model id.
 pub fn codex_model_transport_profile(
     model: &str,
-) -> Result<Option<&'static CodexModelTransportProfile>> {
-    match &*CODEX_MODEL_TRANSPORT_PROFILES {
-        Ok(profiles) => Ok(profiles.get(model)),
-        Err(err) => Err(anyhow!(err.clone())),
-    }
+) -> Result<Option<Arc<CodexModelTransportProfile>>> {
+    Ok(registry()?.profile(model))
+}
+
+/// Merge an upstream Codex `/models` catalog into the process-wide registry.
+pub fn register_upstream_model_catalog(
+    catalog: &Value,
+    etag: Option<&str>,
+) -> Result<CodexModelCatalogUpdate> {
+    registry()?.register_upstream_catalog(catalog, etag)
+}
+
+/// Summarize the process-wide Codex model registry.
+pub fn codex_model_catalog_status() -> Result<CodexModelCatalogStatus> {
+    Ok(registry()?.status())
 }
 
 /// Owner label used on the OpenAI-compatible `/v1/models` response.
@@ -389,53 +658,15 @@ fn apply_trusted_profile_to_catalog_item(item: &mut Value, profile: &CodexModelT
     }
 }
 
-fn filter_catalog_for_client_version(mut value: Value, client_version: &str) -> Result<Value> {
-    let profiles = match &*CODEX_MODEL_TRANSPORT_PROFILES {
-        Ok(profiles) => profiles,
-        Err(err) => return Err(anyhow!(err.clone())),
-    };
-    let models = value
-        .get_mut("models")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| anyhow!("upstream models payload is missing a models array"))?;
-    models.retain_mut(|item| {
-        let Some(slug) = item.get("slug").and_then(Value::as_str) else {
-            return false;
-        };
-        let Some(profile) = profiles.get(slug) else {
-            // Reserve is account-specific and has no bundled model profile.
-            // Retain only an upstream advertisement, including its capabilities.
-            return slug == "gpt-reserve"
-                && item
-                    .get("minimal_client_version")
-                    .and_then(Value::as_str)
-                    .is_none_or(|minimum| {
-                        codex_client_version_meets_minimum(client_version, minimum)
-                    });
-        };
-        if !codex_model_is_version_compatible(profile, client_version) {
-            return false;
-        }
-        apply_trusted_profile_to_catalog_item(item, profile);
-        true
-    });
-    if models.is_empty() {
-        return Err(anyhow!(
-            "Codex catalog contains no models for client version {client_version}"
-        ));
-    }
-    Ok(value)
-}
-
-/// Normalize an account-specific catalog and restrict it to capabilities from
-/// the pinned bundled catalog at the effective client version.
+/// Normalize an account-specific catalog and restrict it to registered models
+/// and their trusted capabilities at the effective client version.
 pub fn normalize_public_model_catalog_value_for_client_version(
     value: Value,
     map_gpt53_codex_to_spark: bool,
     client_version: &str,
 ) -> Result<Value> {
     let value = normalize_public_model_catalog_value(value, map_gpt53_codex_to_spark)?;
-    filter_catalog_for_client_version(value, client_version)
+    registry()?.filter_catalog_for_client_version(value, client_version)
 }
 
 /// Build the standalone service's default public model catalog.
@@ -444,14 +675,12 @@ pub fn default_public_model_catalog_value() -> Result<Value> {
 }
 
 /// Build the standalone service's public catalog for one effective client
-/// version.
+/// version from every registered model.
 pub fn default_public_model_catalog_value_for_client_version(
     client_version: &str,
 ) -> Result<Value> {
-    match &*DEFAULT_PUBLIC_MODEL_CATALOG {
-        Ok(value) => filter_catalog_for_client_version(value.clone(), client_version),
-        Err(err) => Err(anyhow!(err.clone())),
-    }
+    let registry = registry()?;
+    registry.filter_catalog_for_client_version(registry.public_catalog(), client_version)
 }
 
 /// Encode the standalone service's default public model catalog as JSON.
@@ -543,28 +772,71 @@ pub fn append_client_version_query(url: &str, client_version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reserve_catalog_requires_an_upstream_advertisement() {
-        let catalog = serde_json::json!({"models":[{"slug":"gpt-reserve", "minimal_client_version":"0.153.4", "base_instructions":"account policy", "use_responses_lite":false}]});
-        let normalized = super::filter_catalog_for_client_version(catalog.clone(), "0.153.4")
-            .expect("valid protocol fixture");
-        assert_eq!(normalized, catalog);
-        assert!(super::filter_catalog_for_client_version(catalog, "0.152.0").is_err());
-        let bundled = super::default_public_model_catalog_value_for_client_version("0.153.4")
-            .expect("valid protocol fixture");
-        assert!(!bundled["models"]
-            .as_array()
-            .expect("valid protocol fixture")
-            .iter()
-            .any(|model| model["slug"] == "gpt-reserve"));
-    }
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     use super::{
         append_client_version_query, codex_model_transport_profile, gateway_models_owner,
         normalize_public_model_catalog_value_for_client_version, parse_public_model_catalog_json,
-        PERSONALITY_PLACEHOLDER,
+        CodexModelOrigin, CodexModelRegistry, BUNDLED_CODEX_MODELS_JSON,
     };
+
+    fn bundled_registry() -> CodexModelRegistry {
+        CodexModelRegistry::bundled().expect("bundled catalog parses")
+    }
+
+    fn slugs(value: &Value) -> Vec<String> {
+        value["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .filter_map(|item| item["slug"].as_str().map(ToString::to_string))
+            .collect()
+    }
+
+    fn bundled_catalog_item(slug: &str) -> Value {
+        let catalog: Value =
+            serde_json::from_str(BUNDLED_CODEX_MODELS_JSON).expect("bundled catalog parses");
+        catalog["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .find(|item| item["slug"] == slug)
+            .cloned()
+            .expect("bundled model exists")
+    }
+
+    fn upstream_model(slug: &str, priority: i64) -> Value {
+        json!({
+            "slug": slug,
+            "display_name": slug,
+            "priority": priority,
+            "visibility": "list",
+            "minimal_client_version": "0.155.0",
+            "use_responses_lite": true,
+            "supports_parallel_tool_calls": true,
+            "tool_mode": "code_mode_only",
+            "supported_reasoning_levels": [{"effort": "low", "description": "fast"}],
+            "default_reasoning_level": "low",
+            "model_messages": {"instructions_template": "live template"}
+        })
+    }
+
+    #[test]
+    fn reserve_catalog_requires_an_upstream_advertisement() {
+        let registry = bundled_registry();
+        let catalog = json!({"models":[{"slug":"gpt-reserve", "minimal_client_version":"0.153.4", "base_instructions":"account policy", "use_responses_lite":false}]});
+        let normalized = registry
+            .filter_catalog_for_client_version(catalog.clone(), "0.153.4")
+            .expect("valid protocol fixture");
+        assert_eq!(normalized, catalog);
+        assert!(registry
+            .filter_catalog_for_client_version(catalog, "0.152.0")
+            .is_err());
+        let bundled = super::default_public_model_catalog_value_for_client_version("0.153.4")
+            .expect("valid protocol fixture");
+        assert!(!slugs(&bundled).contains(&"gpt-reserve".to_string()));
+    }
+
     #[test]
     fn codex_models_are_tagged_with_static_flow_owner() {
         assert_eq!(gateway_models_owner(), "static-flow");
@@ -711,38 +983,39 @@ mod tests {
         assert!(models
             .iter()
             .all(|item| item["supports_parallel_tool_calls"] == true));
-        assert!(models
-            .iter()
-            .all(|item| item["shell_type"] == "unified_exec"));
+        for model in models {
+            let expected_shell = match model["slug"].as_str() {
+                Some("gpt-6-sol" | "gpt-6-luna") => "shell_command",
+                _ => "unified_exec",
+            };
+            assert_eq!(model["shell_type"], expected_shell, "model={}", model["slug"]);
+        }
     }
 
     #[test]
     fn default_public_model_catalog_tracks_bundled_codex_models() {
         let value = super::default_public_model_catalog_value()
             .expect("default model catalog should build");
-        let slugs = value["models"]
-            .as_array()
-            .expect("models should be an array")
-            .iter()
-            .filter_map(|item| item["slug"].as_str())
-            .collect::<Vec<_>>();
+        let slugs = slugs(&value);
 
-        assert!(slugs.contains(&"gpt-5.5"));
-        assert!(!slugs.contains(&"gpt-5.2"));
-        assert!(!slugs.contains(&"gpt-5.4-mini"));
-        assert!(slugs.contains(&"gpt-5.6-sol"));
-        assert!(slugs.contains(&"gpt-5.6-terra"));
-        assert!(slugs.contains(&"gpt-5.6-luna"));
-        assert!(slugs.contains(&"gpt-6-astra"));
-        assert!(!slugs.contains(&"gpt-5.3-codex"));
-        assert!(!slugs.contains(&"gpt-5.5-mini"));
+        assert_eq!(slugs[..3], ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]);
+        assert!(slugs.contains(&"gpt-5.5".to_string()));
+        assert!(!slugs.contains(&"gpt-5.2".to_string()));
+        assert!(!slugs.contains(&"gpt-5.4-mini".to_string()));
+        assert!(slugs.contains(&"gpt-5.6-sol".to_string()));
+        assert!(slugs.contains(&"gpt-5.6-terra".to_string()));
+        assert!(slugs.contains(&"gpt-5.6-luna".to_string()));
+        assert!(!slugs.contains(&"gpt-5.3-codex".to_string()));
+        assert!(!slugs.contains(&"gpt-5.5-mini".to_string()));
 
         for model in value["models"]
             .as_array()
             .expect("models should be an array")
         {
-            let enables_usage_instructions =
-                !matches!(model["slug"].as_str(), Some("codex-auto-review" | "gpt-6-astra"));
+            let enables_usage_instructions = !matches!(
+                model["slug"].as_str(),
+                Some("codex-auto-review" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna")
+            );
             assert_eq!(model["include_plugin_usage_instructions"], enables_usage_instructions);
             assert_eq!(model["include_apps_usage_instructions"], enables_usage_instructions);
         }
@@ -754,21 +1027,26 @@ mod tests {
             .expect("old-version catalog should build");
         let current = super::default_public_model_catalog_value_for_client_version("0.144.1")
             .expect("current-version catalog should build");
-        let slugs = |value: &serde_json::Value| {
-            value["models"]
-                .as_array()
-                .expect("models array")
-                .iter()
-                .filter_map(|item| item["slug"].as_str().map(ToString::to_string))
-                .collect::<Vec<_>>()
-        };
 
         assert!(!slugs(&old).contains(&"gpt-5.6-luna".to_string()));
         assert!(slugs(&current).contains(&"gpt-5.6-luna".to_string()));
     }
 
     #[test]
-    fn live_catalog_cannot_grant_unpinned_models_or_transport_capabilities() {
+    fn public_catalog_hides_gpt6_sol_and_luna_until_effective_client_0155() {
+        let old = super::default_public_model_catalog_value_for_client_version("0.154.0")
+            .expect("old-version catalog should build");
+        let current = super::default_public_model_catalog_value_for_client_version("0.155.1")
+            .expect("current-version catalog should build");
+
+        for model in ["gpt-6-sol", "gpt-6-luna"] {
+            assert!(!slugs(&old).contains(&model.to_string()), "model={model}");
+            assert!(slugs(&current).contains(&model.to_string()), "model={model}");
+        }
+    }
+
+    #[test]
+    fn live_catalog_cannot_grant_unregistered_models_or_transport_capabilities() {
         let catalog = json!({
             "models": [
                 {
@@ -795,8 +1073,127 @@ mod tests {
     }
 
     #[test]
+    fn upstream_catalog_registers_new_models_without_dropping_known_ones() {
+        let registry = bundled_registry();
+        let mut changed_luna = bundled_catalog_item("gpt-5.6-luna");
+        changed_luna["description"] = json!("changed upstream description");
+        let catalog = json!({"models": [upstream_model("gpt-7-test", 0), changed_luna]});
+
+        let update = registry
+            .register_upstream_catalog(&catalog, Some("etag-1"))
+            .expect("upstream catalog registers");
+
+        assert_eq!(update.added, ["gpt-7-test"]);
+        assert_eq!(update.updated, ["gpt-5.6-luna"]);
+        let profile = registry.profile("gpt-7-test").expect("new model routes");
+        assert_eq!(profile.base_instructions, "live template");
+        assert!(profile.use_responses_lite);
+        assert!(registry.profile("gpt-5.5").is_some());
+
+        let public = registry
+            .filter_catalog_for_client_version(registry.public_catalog(), "0.155.1")
+            .expect("public catalog builds");
+        assert_eq!(slugs(&public)[0], "gpt-7-test");
+        assert!(slugs(&public).contains(&"gpt-6-sol".to_string()));
+        assert!(!slugs(
+            &registry
+                .filter_catalog_for_client_version(registry.public_catalog(), "0.154.0")
+                .expect("old-version catalog builds")
+        )
+        .contains(&"gpt-7-test".to_string()));
+
+        let status = registry.status();
+        assert_eq!(status.upstream_etag.as_deref(), Some("etag-1"));
+        assert!(status.upstream_updated_at_ms.is_some());
+        let origin = |slug: &str| {
+            status
+                .models
+                .iter()
+                .find(|model| model.slug == slug)
+                .map(|model| model.origin)
+        };
+        assert_eq!(origin("gpt-7-test"), Some(CodexModelOrigin::Upstream));
+        assert_eq!(origin("gpt-5.5"), Some(CodexModelOrigin::Bundled));
+
+        let repeat = registry
+            .register_upstream_catalog(&catalog, Some("etag-1"))
+            .expect("repeat catalog registers");
+        assert!(repeat.added.is_empty() && repeat.updated.is_empty());
+    }
+
+    #[test]
+    fn upstream_catalog_is_rejected_whole_when_a_model_lacks_instructions() {
+        let registry = bundled_registry();
+        let mut broken = upstream_model("gpt-7-broken", 1);
+        broken
+            .as_object_mut()
+            .expect("model object")
+            .remove("model_messages");
+        let catalog = json!({"models": [upstream_model("gpt-7-test", 0), broken]});
+
+        let err = registry
+            .register_upstream_catalog(&catalog, None)
+            .expect_err("catalog with an unusable model is rejected");
+
+        assert!(err.to_string().contains("gpt-7-broken"));
+        assert!(registry.profile("gpt-7-test").is_none());
+        assert!(registry.status().upstream_updated_at_ms.is_none());
+    }
+
+    #[test]
+    fn upstream_legacy_base_instructions_are_used_without_a_template() {
+        let registry = bundled_registry();
+        let mut legacy = upstream_model("gpt-7-legacy", 0);
+        legacy
+            .as_object_mut()
+            .expect("model object")
+            .remove("model_messages");
+        legacy["base_instructions"] = json!("legacy instructions");
+
+        registry
+            .register_upstream_catalog(&json!({"models": [legacy]}), None)
+            .expect("legacy catalog registers");
+
+        let profile = registry
+            .profile("gpt-7-legacy")
+            .expect("legacy model routes");
+        assert_eq!(profile.base_instructions, "legacy instructions");
+        let public = registry.public_catalog();
+        let item = public["models"]
+            .as_array()
+            .expect("models array")
+            .iter()
+            .find(|item| item["slug"] == "gpt-7-legacy")
+            .expect("legacy item listed");
+        assert!(item.get("base_instructions").is_none());
+    }
+
+    #[test]
+    fn upstream_catalog_never_registers_account_specific_reserve() {
+        let registry = bundled_registry();
+        let catalog = json!({"models": [
+            {"slug": "gpt-reserve", "base_instructions": "account policy"},
+            upstream_model("gpt-7-test", 0)
+        ]});
+
+        let update = registry
+            .register_upstream_catalog(&catalog, None)
+            .expect("catalog registers");
+
+        assert_eq!(update.added, ["gpt-7-test"]);
+        assert!(registry.profile("gpt-reserve").is_none());
+    }
+
+    #[test]
     fn bundled_lite_transport_profiles_match_current_codex_catalog() {
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "codex-auto-review"] {
+        for model in [
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "codex-auto-review",
+        ] {
             let profile = codex_model_transport_profile(model)
                 .expect("profile catalog should parse")
                 .expect("Lite model profile should exist");
@@ -806,7 +1203,6 @@ mod tests {
             assert_eq!(profile.tool_mode.as_deref(), Some("code_mode_only"));
             assert!(profile.supported_reasoning_efforts.contains("max"));
             assert!(profile.base_instructions.starts_with("You are Codex"));
-            assert!(!profile.base_instructions.contains(PERSONALITY_PLACEHOLDER));
             assert_eq!(profile.effective_context_window_percent, 95);
             assert_eq!(profile.context_window, Some(272_000));
             assert_eq!(profile.max_context_window, Some(872_000));
@@ -817,16 +1213,28 @@ mod tests {
                 .expect("5.6 model profile should exist");
             assert_eq!(profile.minimal_client_version, "0.144.0");
         }
+        for model in ["gpt-6-sol", "gpt-6-luna"] {
+            let profile = codex_model_transport_profile(model)
+                .expect("profile catalog should parse")
+                .expect("GPT-6 model profile should exist");
+            assert_eq!(profile.minimal_client_version, "0.155.0");
+        }
     }
 
     #[test]
-    fn bundled_standard_profile_renders_default_personality_variable() {
-        let profile = codex_model_transport_profile("gpt-5.5")
-            .expect("profile catalog should parse")
-            .expect("standard model profile should exist");
-
-        assert!(profile.base_instructions.starts_with("You are Codex"));
-        assert!(!profile.base_instructions.contains(PERSONALITY_PLACEHOLDER));
+    fn bundled_profile_instructions_are_the_literal_catalog_template() {
+        for model in ["gpt-5.5", "gpt-6-sol"] {
+            let profile = codex_model_transport_profile(model)
+                .expect("profile catalog should parse")
+                .expect("model profile should exist");
+            assert_eq!(
+                profile.base_instructions,
+                bundled_catalog_item(model)["model_messages"]["instructions_template"]
+                    .as_str()
+                    .expect("bundled template"),
+                "model={model}"
+            );
+        }
     }
 
     #[test]
@@ -851,19 +1259,17 @@ mod tests {
     }
 
     #[test]
-    fn no_pinned_model_yet_accepts_durable_reasoning_effort_updates() {
+    fn no_bundled_model_yet_accepts_durable_reasoning_effort_updates() {
         // Codex gates `configuration_update` reasoning items on this capability
-        // and no upstream model advertises it yet, so every pinned profile must
+        // and no upstream model advertises it yet, so every bundled profile must
         // read false. When a model does turn it on, this test fails on purpose:
         // the gateway then has to decide whether to keep forwarding durable
         // effort items for that model or defer to the request-level effort.
-        let profiles = super::CODEX_MODEL_TRANSPORT_PROFILES
-            .as_ref()
-            .expect("pinned catalog parses");
-        assert!(!profiles.is_empty());
-        for (slug, profile) in profiles {
+        let snapshot = bundled_registry().snapshot();
+        assert!(!snapshot.entries.is_empty());
+        for (slug, entry) in &snapshot.entries {
             assert!(
-                !profile.supports_reasoning_effort_updates,
+                !entry.profile.supports_reasoning_effort_updates,
                 "{slug} now advertises durable reasoning-effort updates"
             );
         }
@@ -881,5 +1287,7 @@ mod tests {
             && item["object"] == "model"
             && item["created"] == 123
             && item["owned_by"] == "static-flow"));
+        assert!(data.iter().any(|item| item["id"] == "gpt-6-sol"));
+        assert!(data.iter().any(|item| item["id"] == "gpt-6-luna"));
     }
 }

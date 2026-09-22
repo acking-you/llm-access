@@ -400,6 +400,7 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         .unwrap_or(super::DEFAULT_PUBLIC_GPT_MODEL_ID);
     let trusted_model_profile = codex_model_transport_profile(profile_model)
         .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
+    let trusted_model_profile = trusted_model_profile.as_deref();
     let reserve = profile_model == "gpt-reserve";
     if reserve && !is_responses_prompt_path(gateway_path) {
         return Err(bad_request(
@@ -648,6 +649,7 @@ pub fn prepare_responses_websocket_request_for_role(
     let reserve = model == "gpt-reserve";
     let trusted_model_profile = codex_model_transport_profile(model)
         .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
+    let trusted_model_profile = trusted_model_profile.as_deref();
     if !guardian
         && !reserve
         && !(policy.responses_lite_enabled

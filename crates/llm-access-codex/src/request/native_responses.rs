@@ -57,7 +57,8 @@ pub fn set_codex_default_instructions(root: &mut Map<String, Value>) {
     );
 }
 
-/// Apply the pinned model's reasoning and Responses Lite transport contract.
+/// Apply the registered model's reasoning and Responses Lite transport
+/// contract.
 ///
 /// `preserve_instructions` keeps a client-owned system prompt intact. Guardian
 /// requests set it because their policy prompt is the request's whole point;
@@ -735,6 +736,7 @@ pub fn validate_responses_websocket_request(
         .ok_or_else(|| bad_request("response.create requires a non-empty string `model`"))?;
     let profile = codex_model_transport_profile(model)
         .map_err(|err| crate::error::internal_error("Failed to load Codex model profiles", err))?;
+    let profile = profile.as_deref();
     if profile.is_none() && model != "gpt-reserve" {
         return Err(bad_request(&format!("unsupported Codex model `{model}`")));
     }
@@ -1187,7 +1189,7 @@ mod tests {
         });
         validate_responses_context_window(
             accepted.as_object().expect("request object"),
-            Some(profile),
+            Some(&profile),
         )
         .expect("roughly 300k tokens should be below the maximum override");
 
@@ -1197,7 +1199,7 @@ mod tests {
         });
         let error = validate_responses_context_window(
             rejected.as_object().expect("request object"),
-            Some(profile),
+            Some(&profile),
         )
         .expect_err("roughly 850k tokens should exceed the effective maximum");
         assert!(error.message.contains("828400-token context window"));

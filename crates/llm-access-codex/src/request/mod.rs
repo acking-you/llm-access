@@ -136,12 +136,12 @@ mod tests {
         types::{GatewayResponseAdapter, PreparedGatewayRequest},
     };
 
-    fn model_instructions(model: &str) -> &'static str {
+    fn model_instructions(model: &str) -> String {
         codex_model_transport_profile(model)
             .expect("model catalog should parse")
             .expect("model profile should exist")
             .base_instructions
-            .as_str()
+            .clone()
     }
 
     fn prepared_responses_request(path: &str, body: serde_json::Value) -> PreparedGatewayRequest {
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(prepared.last_message_content.as_deref(), Some("hello"));
         assert_eq!(upstream["input"][0]["role"], json!("user"));
         assert_eq!(upstream["stream"], json!(true));
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
+        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
         assert!(upstream.get("prompt_cache_key").is_none());
     }
 
@@ -885,7 +885,7 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
+        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
     }
 
     #[tokio::test]
@@ -921,7 +921,7 @@ mod tests {
         assert_eq!(upstream["input"][0]["role"], "developer");
         assert_eq!(upstream["input"][0]["content"][0]["type"], "input_text");
         assert_eq!(upstream["input"][0]["content"][0]["text"], "Return valid JSON only.");
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
+        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
     }
 
     #[tokio::test]
@@ -2034,7 +2034,7 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert_eq!(prepared.upstream_path, "/v1/responses");
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
+        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
         assert_eq!(upstream["input"][0]["role"], "developer");
         assert_eq!(upstream["input"][0]["content"][0]["text"], "Return JSON only.");
         assert_eq!(upstream["input"][1]["role"], "user");
@@ -2180,7 +2180,7 @@ mod tests {
         assert_eq!(upstream["parallel_tool_calls"], json!(true));
         assert_eq!(upstream["reasoning"], json!({"effort":"high","summary":"auto"}));
         assert_eq!(upstream["text"], json!({"verbosity":"low"}));
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5")));
+        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
         assert!(
             upstream.get("stream").is_none(),
             "compact requests should not inject stream control"
@@ -2592,7 +2592,7 @@ mod tests {
             assert!(!prepared.use_responses_lite, "model={model}");
             assert_eq!(upstream["model"], model);
             assert_eq!(upstream["tools"][0]["name"], "lookup");
-            assert_eq!(upstream["instructions"].as_str(), Some(model_instructions(model)));
+            assert_eq!(upstream["instructions"].as_str(), Some(model_instructions(model).as_str()));
             assert!(upstream["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));

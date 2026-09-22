@@ -11926,6 +11926,64 @@ async fn codex_models_fetches_upstream_with_runtime_client_version() {
     assert_eq!(requests[0].body["version_header"], "0.125.0");
 }
 
+#[tokio::test]
+async fn codex_model_registry_refresh_registers_upstream_models_at_server_version() {
+    let queries = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let captured = Arc::clone(&queries);
+    // The registry is process-wide; the probe's minimum version keeps it out
+    // of every public catalog that other tests inspect.
+    let app = Router::new().route(
+        "/v1/models",
+        get(move |request: Request<Body>| {
+            let captured = Arc::clone(&captured);
+            async move {
+                captured
+                    .lock()
+                    .expect("captured queries")
+                    .push(request.uri().query().map(ToString::to_string));
+                (
+                    [(header::ETAG, r#""registry-probe""#)],
+                    Json(json!({"models": [{
+                        "slug": "gpt-registry-probe",
+                        "minimal_client_version": "99.0.0",
+                        "model_messages": {"instructions_template": "probe instructions"}
+                    }]})),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("local addr"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve fake upstream");
+    });
+
+    let update = super::refresh_codex_model_registry(
+        &codex_route_for_account("codex-a", "upstream-token"),
+        static_codex_route_store(),
+        &upstream_base,
+        "0.155.1",
+    )
+    .await
+    .expect("registry refresh");
+    server.abort();
+
+    assert_eq!(update.added, ["gpt-registry-probe"]);
+    assert_eq!(queries.lock().expect("captured queries").as_slice(), [Some(
+        "client_version=0.155.1".to_string()
+    )]);
+    let profile = llm_access_codex::models::codex_model_transport_profile("gpt-registry-probe")
+        .expect("registry loads")
+        .expect("probe model is routable");
+    assert_eq!(profile.base_instructions, "probe instructions");
+    let status = llm_access_codex::models::codex_model_catalog_status().expect("registry status");
+    assert_eq!(status.upstream_etag.as_deref(), Some(r#""registry-probe""#));
+}
+
 #[test]
 fn declared_http_content_length_parses_positive_values() {
     let mut headers = HeaderMap::new();

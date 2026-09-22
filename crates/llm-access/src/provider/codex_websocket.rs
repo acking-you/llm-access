@@ -3135,7 +3135,7 @@ mod tests {
                     .expect("model catalog")
                     .expect("model profile")
                     .base_instructions
-                    .as_str();
+                    .clone();
             assert!(use_responses_lite, "model={model}");
             assert_eq!(enabled["input"][0]["type"], "additional_tools");
             assert_eq!(enabled["input"][1]["content"][0]["text"], expected_instructions);

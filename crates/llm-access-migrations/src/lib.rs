@@ -571,6 +571,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_strip_encrypted_content",
         sql: include_str!("../migrations/postgres/0109_codex_strip_encrypted_content.sql"),
     },
+    SqlMigration {
+        version: 110,
+        name: "codex_gpt6_sol_luna_pricing",
+        sql: include_str!("../migrations/postgres/0110_codex_gpt6_sol_luna_pricing.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -837,6 +842,25 @@ mod tests {
         }
         assert!(migration.sql.contains("('codex', 'gpt-5.3-codex',"));
         assert!(migration.sql.contains("('codex', 'gpt-5.3-codex-spark',"));
+    }
+
+    #[test]
+    fn postgres_migration_110_seeds_gpt6_sol_and_luna_prices_without_overwriting() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 110)
+            .expect("migration 110 registered");
+
+        assert_eq!(migration.name, "codex_gpt6_sol_luna_pricing");
+        assert!(migration
+            .sql
+            .contains("('codex', 'gpt-6-sol', 2.000000, 0.200000, 2.500000, 10.000000, TRUE,"));
+        assert!(migration
+            .sql
+            .contains("('codex', 'gpt-6-luna', 0.100000, 0.010000, 0.125000, 0.500000, TRUE,"));
+        assert!(migration
+            .sql
+            .contains("ON CONFLICT (provider_type, model) DO NOTHING"));
     }
 
     #[test]

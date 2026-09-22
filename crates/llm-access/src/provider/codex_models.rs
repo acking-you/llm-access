@@ -1,12 +1,13 @@
 //! Codex model-catalog fetch/parse + OpenAI-models responses.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use axum::{
     body::Body,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use llm_access_codex::models::CodexModelCatalogUpdate;
 use llm_access_core::store::{ProviderCodexRoute, ProviderRouteStore};
 use serde_json::Value;
 
@@ -20,6 +21,30 @@ use super::{
     CodexAuthSnapshot, DEFAULT_WIRE_ORIGINATOR,
 };
 use crate::{activity::RequestActivityTracker, codex_refresh};
+
+/// Failed upstream Codex `/models` fetch, reported to clients as a bad gateway.
+#[derive(Debug)]
+struct CodexModelsFetchError(String);
+
+impl CodexModelsFetchError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for CodexModelsFetchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CodexModelsFetchError {}
+
+impl IntoResponse for CodexModelsFetchError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_GATEWAY, self.0).into_response()
+    }
+}
 
 pub(crate) async fn codex_openai_models_response(
     route: ProviderCodexRoute,
@@ -42,7 +67,7 @@ pub(crate) async fn codex_openai_models_response(
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let body = match serde_json::to_vec(
         &llm_access_codex::models::openai_models_response_value_from_catalog(
@@ -85,7 +110,7 @@ pub(crate) async fn codex_public_model_catalog_response(
     .await
     {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(error) => return error.into_response(),
     };
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
@@ -149,7 +174,82 @@ async fn fetch_codex_models_payload(
     upstream_base: &str,
     default_codex_client_version: &str,
     request_activity: Option<(&RequestActivityTracker, &str)>,
-) -> Result<(Value, Option<String>), Response> {
+) -> Result<(Value, Option<String>), CodexModelsFetchError> {
+    let client_version = codex_models_client_version(query, default_codex_client_version);
+    let (payload, etag) = fetch_upstream_codex_catalog(
+        route,
+        route_store,
+        request_headers,
+        upstream_base,
+        &client_version,
+        request_activity,
+    )
+    .await?;
+    // Upstream tailors entries to the requested client version, so only a
+    // catalog fetched at the server's own version feeds the shared registry.
+    if client_version == resolve_codex_client_version(Some(default_codex_client_version)) {
+        if let Err(error) = register_upstream_catalog(&payload, etag.as_deref()) {
+            tracing::warn!(
+                account = %route.account_name,
+                error = %format!("{error:#}"),
+                "upstream Codex model catalog was not registered"
+            );
+        }
+    }
+    let payload =
+        llm_access_codex::models::normalize_public_model_catalog_value_for_client_version(
+            payload,
+            route.map_gpt53_codex_to_spark,
+            &client_version,
+        )
+        .map_err(|_| CodexModelsFetchError::new("failed to normalize codex model catalog"))?;
+    Ok((payload, etag))
+}
+
+/// Fetch one route's catalog at the server's client version and merge it into
+/// the shared Codex model registry.
+pub(crate) async fn refresh_codex_model_registry(
+    route: &ProviderCodexRoute,
+    route_store: Arc<dyn ProviderRouteStore>,
+    upstream_base: &str,
+    default_codex_client_version: &str,
+) -> anyhow::Result<CodexModelCatalogUpdate> {
+    let client_version = resolve_codex_client_version(Some(default_codex_client_version));
+    let (payload, etag) = fetch_upstream_codex_catalog(
+        route,
+        route_store,
+        &HeaderMap::new(),
+        upstream_base,
+        &client_version,
+        None,
+    )
+    .await?;
+    register_upstream_catalog(&payload, etag.as_deref())
+}
+
+fn register_upstream_catalog(
+    payload: &Value,
+    etag: Option<&str>,
+) -> anyhow::Result<CodexModelCatalogUpdate> {
+    let update = llm_access_codex::models::register_upstream_model_catalog(payload, etag)?;
+    if !update.added.is_empty() || !update.updated.is_empty() {
+        tracing::info!(
+            added = ?update.added,
+            updated = ?update.updated,
+            "merged upstream Codex model catalog into the registry"
+        );
+    }
+    Ok(update)
+}
+
+async fn fetch_upstream_codex_catalog(
+    route: &ProviderCodexRoute,
+    route_store: Arc<dyn ProviderRouteStore>,
+    request_headers: &HeaderMap,
+    upstream_base: &str,
+    client_version: &str,
+    request_activity: Option<(&RequestActivityTracker, &str)>,
+) -> Result<(Value, Option<String>), CodexModelsFetchError> {
     let mut auth =
         match codex_refresh::ensure_context_for_route(route, route_store.as_ref(), false).await {
             Ok(ctx) => CodexAuthSnapshot {
@@ -158,24 +258,20 @@ async fn fetch_codex_models_payload(
                 installation_id: route.installation_id.clone(),
                 is_fedramp_account: ctx.is_fedramp_account,
             },
-            Err(_) => {
-                return Err((StatusCode::BAD_GATEWAY, "codex auth refresh failed").into_response())
-            },
+            Err(_) => return Err(CodexModelsFetchError::new("codex auth refresh failed")),
         };
-    let client_version = codex_models_client_version(query, default_codex_client_version);
     let upstream_url = llm_access_codex::models::append_client_version_query(
         &compute_codex_upstream_url(upstream_base, "/v1/models"),
-        &client_version,
+        client_version,
     );
-    let client = provider_client(route.proxy.as_ref()).map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "codex proxy configuration failed").into_response()
-    })?;
+    let client = provider_client(route.proxy.as_ref())
+        .map_err(|_| CodexModelsFetchError::new("codex proxy configuration failed"))?;
     let mut response = send_codex_models_request(
         &client,
         &upstream_url,
         request_headers,
         &auth,
-        &client_version,
+        client_version,
         request_activity,
     )
     .await?;
@@ -189,31 +285,19 @@ async fn fetch_codex_models_payload(
                 installation_id: route.installation_id.clone(),
                 is_fedramp_account: ctx.is_fedramp_account,
             },
-            Err(_) => {
-                return Err((StatusCode::BAD_GATEWAY, "codex auth refresh failed").into_response())
-            },
+            Err(_) => return Err(CodexModelsFetchError::new("codex auth refresh failed")),
         };
         response = send_codex_models_request(
             &client,
             &upstream_url,
             request_headers,
             &auth,
-            &client_version,
+            client_version,
             request_activity,
         )
         .await?;
     }
-    let (payload, etag) = parse_codex_models_payload(response).await?;
-    let payload =
-        llm_access_codex::models::normalize_public_model_catalog_value_for_client_version(
-            payload,
-            route.map_gpt53_codex_to_spark,
-            &client_version,
-        )
-        .map_err(|_| {
-            (StatusCode::BAD_GATEWAY, "failed to normalize codex model catalog").into_response()
-        })?;
-    Ok((payload, etag))
+    parse_codex_models_payload(response).await
 }
 fn codex_models_client_version(query: &str, default_codex_client_version: &str) -> String {
     let server_version = resolve_codex_client_version(Some(default_codex_client_version));
@@ -243,7 +327,7 @@ async fn send_codex_models_request(
     auth: &CodexAuthSnapshot,
     client_version: &str,
     request_activity: Option<(&RequestActivityTracker, &str)>,
-) -> Result<reqwest::Response, Response> {
+) -> Result<reqwest::Response, CodexModelsFetchError> {
     let mut request = client
         .get(upstream_url)
         .bearer_auth(&auth.access_token)
@@ -266,19 +350,20 @@ async fn send_codex_models_request(
     if auth.is_fedramp_account {
         request = request.header("x-openai-fedramp", "true");
     }
-    let request = request.build().map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "codex models upstream request failed").into_response()
-    })?;
+    let request = request
+        .build()
+        .map_err(|_| CodexModelsFetchError::new("codex models upstream request failed"))?;
     if let Some((tracker, key_id)) = request_activity {
         tracker.record_upstream_start(key_id);
     }
-    client.execute(request).await.map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "codex models upstream request failed").into_response()
-    })
+    client
+        .execute(request)
+        .await
+        .map_err(|_| CodexModelsFetchError::new("codex models upstream request failed"))
 }
 async fn parse_codex_models_payload(
     response: reqwest::Response,
-) -> Result<(Value, Option<String>), Response> {
+) -> Result<(Value, Option<String>), CodexModelsFetchError> {
     let status = response.status();
     let content_type = response
         .headers()
@@ -291,33 +376,25 @@ async fn parse_codex_models_payload(
         .get(reqwest::header::ETAG)
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
-    let body = response.bytes().await.map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "codex models upstream response read failed").into_response()
-    })?;
+    let body = response
+        .bytes()
+        .await
+        .map_err(|_| CodexModelsFetchError::new("codex models upstream response read failed"))?;
     if !status.is_success() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "codex models upstream returned status={} body={}",
-                status,
-                summarize_body_hint(body.as_ref())
-            ),
-        )
-            .into_response());
+        return Err(CodexModelsFetchError::new(format!(
+            "codex models upstream returned status={} body={}",
+            status,
+            summarize_body_hint(body.as_ref())
+        )));
     }
     if content_type.contains("text/html") {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "codex models upstream returned html body={}",
-                summarize_body_hint(body.as_ref())
-            ),
-        )
-            .into_response());
+        return Err(CodexModelsFetchError::new(format!(
+            "codex models upstream returned html body={}",
+            summarize_body_hint(body.as_ref())
+        )));
     }
-    let value = serde_json::from_slice::<Value>(body.as_ref()).map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "codex models upstream returned invalid json").into_response()
-    })?;
+    let value = serde_json::from_slice::<Value>(body.as_ref())
+        .map_err(|_| CodexModelsFetchError::new("codex models upstream returned invalid json"))?;
     Ok((value, etag))
 }
 fn summarize_body_hint(body: &[u8]) -> String {

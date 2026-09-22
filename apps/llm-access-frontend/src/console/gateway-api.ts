@@ -126,6 +126,7 @@ export const gatewayApi = {
   proxyConfigs: () => request<JsonObject>("/admin/llm-gateway/proxy-configs"),
   proxyBindings: () => request<JsonObject>("/admin/llm-gateway/proxy-bindings"),
   models: () => request<JsonObject>("/admin/kiro-gateway/models"),
+  codexModelCatalog: () => request<JsonObject>("/admin/llm-gateway/model-catalog"),
   model: (modelId: string) =>
     request<JsonObject>(`/admin/kiro-gateway/models/${encodeURIComponent(modelId)}`),
   upstreams: () => request<JsonObject>("/admin/kiro-gateway/anthropic-upstreams"),

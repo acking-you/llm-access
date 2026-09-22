@@ -190,8 +190,11 @@ fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
         };
     }
     // Exact published model policy, not a prefix guess or a Key quota multiplier.
-    // https://developers.openai.com/api/docs/models/gpt-6-astra
-    if event.provider_type != crate::provider::ProviderType::Codex || model != "gpt-6-astra" {
+    // The same rules are published for each model under
+    // https://developers.openai.com/api/docs/models/<model-id>
+    if event.provider_type != crate::provider::ProviderType::Codex
+        || !matches!(model, "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna")
+    {
         return standard_pricing_tier();
     }
     let diagnostics = codex_usage_diagnostics(event);
@@ -1149,6 +1152,29 @@ mod tests {
             "standard"
         );
         assert_eq!(event.billable_tokens, 12);
+    }
+
+    #[test]
+    fn gpt6_sol_and_luna_use_the_published_tier_and_long_context_buckets() {
+        for model in ["gpt-6-sol", "gpt-6-luna"] {
+            let mut event = test_usage_event(model, 1, None, false);
+            event.provider_type = ProviderType::Codex;
+            event.mapped_model = Some(model.to_string());
+            event.input_uncached_tokens = 272_000;
+            event.input_cached_tokens = 0;
+            event.routing_diagnostics_json =
+                Some(serde_json::json!({"codex_usage": {"service_tier": "flex"}}).to_string());
+            let tier = |event: &UsageEvent| {
+                super::AccountModelUsageRollupDelta::from_usage_event(event)
+                    .expect("valid account pricing fixture")
+                    .pricing_tier
+            };
+            assert_eq!(tier(&event), "flex", "model={model}");
+            event.input_cached_tokens = 1;
+            assert_eq!(tier(&event), "long_context_flex", "model={model}");
+            event.routing_diagnostics_json = None;
+            assert_eq!(tier(&event), "long_context_standard", "model={model}");
+        }
     }
 
     #[test]
