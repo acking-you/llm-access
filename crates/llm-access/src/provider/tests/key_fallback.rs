@@ -1341,3 +1341,91 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
     }
     upstream_task.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize process-global upstream test URL")]
+async fn disabled_turn_state_calls_codex_without_tickets_or_model_chain() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let app = Router::new()
+        .route("/v1/responses", post(fake_codex_responses))
+        .route("/v1/responses/compact", post(fake_codex_responses))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("valid turn-state opt-in fixture");
+    let base_url = format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .expect("valid turn-state opt-in fixture")
+    );
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("valid turn-state opt-in fixture");
+    });
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", &base_url);
+    let fixture = TargetFixture {
+        first_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    store
+        .codex_fallback
+        .lock()
+        .expect("valid turn-state opt-in fixture")
+        .enabled = false;
+    assert!(!store.codex_turn_state_enabled.load(Ordering::SeqCst));
+    state.route_store = static_codex_route_store();
+    for endpoint in ["/v1/responses", "/v1/responses/compact"] {
+        let response =
+            super::super::provider_entry(state.clone(), request(endpoint, false, "hello")).await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("valid turn-state opt-in fixture");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(
+        captured
+            .requests
+            .lock()
+            .expect("valid turn-state opt-in fixture")
+            .len(),
+        2
+    );
+    assert!(
+        calls
+            .lock()
+            .expect("valid turn-state opt-in fixture")
+            .is_empty(),
+        "disabled key must not enter the model chain because of missing tickets"
+    );
+    let collector = super::super::codex_turn_state::refresh_provider(
+        &state,
+        Arc::new(llm_access_core::store::EmptyAdminProxyStore),
+    );
+    assert!(
+        collector.urgent_tasks().is_empty(),
+        "default collector must schedule no urgent probes"
+    );
+    assert!(
+        collector
+            .list_tasks()
+            .await
+            .expect("valid turn-state opt-in fixture")
+            .is_empty(),
+        "default collector must schedule no probes"
+    );
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    upstream_task.abort();
+    server.abort();
+}

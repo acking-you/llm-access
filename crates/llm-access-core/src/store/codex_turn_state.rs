@@ -123,7 +123,7 @@ pub struct CodexTurnStateConfig {
 impl Default for CodexTurnStateConfig {
     fn default() -> Self {
         Self {
-            collection_enabled: true,
+            collection_enabled: false,
             collection_model: "gpt-6-astra".into(),
             refresh_mode: TurnStateRefreshMode::Standby,
             proxy_group_id: None,
@@ -236,6 +236,17 @@ pub fn validate_proxy_groups(groups: &[ProxyGroup]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_requires_explicit_opt_in() {
+        assert!(!CodexTurnStateConfig::default().collection_enabled);
+        let implicit: CodexTurnStateConfig =
+            serde_json::from_str("{}").expect("valid turn-state opt-in fixture");
+        assert!(!implicit.collection_enabled);
+        let explicit: CodexTurnStateConfig = serde_json::from_str(r#"{"collection_enabled":true}"#)
+            .expect("valid turn-state opt-in fixture");
+        assert!(explicit.collection_enabled);
+    }
 
     #[test]
     fn sampling_defaults_apply_to_existing_json_and_intervals_are_validated() {

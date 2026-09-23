@@ -323,6 +323,16 @@ impl Provider for AntigravityProvider {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
         let request = messages_to_gemini(&body);
+        // Claude drops a trailing assistant prefill below, so a prefill-only
+        // history maps to no content at all. Reject it here instead of sending
+        // an empty conversation upstream.
+        if request["contents"].as_array().is_none_or(Vec::is_empty) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "messages must include at least one user message",
+            );
+        }
         if let Err(error) = validate_request_schemas(&request) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
@@ -503,7 +513,15 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             }
         }
     }
-    if !claude {
+    if claude {
+        // Cloud Code's Claude adapter exposes Anthropic's contract, which has
+        // no assistant prefill: the turn must end with a user message. Drop the
+        // trailing model content like the Kiro converter does instead of letting
+        // the upstream reject the whole request.
+        while contents.last().is_some_and(|last| last["role"] == "model") {
+            contents.pop();
+        }
+    } else {
         allow_unsigned_tool_history(&mut contents);
     }
     let mut generation = json!({});
@@ -1516,6 +1534,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn claude_drops_trailing_assistant_prefill() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6", "messages":[
+                {"role":"user", "content":"first user"},
+                {"role":"assistant", "content":"first assistant"},
+                {"role":"user", "content":"actual current user"},
+                {"role":"assistant", "content":"prefill that should be dropped"}
+            ]
+        }))
+        .unwrap();
+        let contents = messages_to_gemini(&request)["contents"].clone();
+        let contents = contents.as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents.last().unwrap()["role"], "user");
+        assert_eq!(contents.last().unwrap()["parts"][0]["text"], "actual current user");
+    }
+
+    #[test]
+    fn gemini_keeps_trailing_assistant_content() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model":"gemini-3-flash", "messages":[
+                {"role":"user", "content":"ask"},
+                {"role":"assistant", "content":"partial answer"}
+            ]
+        }))
+        .unwrap();
+        let contents = messages_to_gemini(&request)["contents"].clone();
+        let contents = contents.as_array().unwrap();
+        assert_eq!(contents.len(), 2);
+        assert_eq!(contents.last().unwrap()["role"], "model");
+    }
+
+    #[test]
+    fn claude_assistant_only_history_maps_to_no_contents() {
+        let request: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-sonnet-4-6",
+            "messages":[{"role":"assistant", "content":"prefill only"}]
+        }))
+        .unwrap();
+        assert!(
+            messages_to_gemini(&request)["contents"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -106,7 +106,7 @@ pub struct AdminKey {
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
     /// Whether this key uses collected account-bound turn-state tickets.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]

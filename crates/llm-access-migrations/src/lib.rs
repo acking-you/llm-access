@@ -581,6 +581,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "upstream_model_catalogs",
         sql: include_str!("../migrations/postgres/0111_upstream_model_catalogs.sql"),
     },
+    SqlMigration {
+        version: 112,
+        name: "codex_turn_state_opt_in",
+        sql: include_str!("../migrations/postgres/0112_codex_turn_state_opt_in.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

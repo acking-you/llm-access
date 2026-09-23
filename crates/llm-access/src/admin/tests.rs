@@ -2255,3 +2255,23 @@ fn kiro_auth_from_import_request_preserves_import_metadata() {
     assert_eq!(auth.manual_usage_limit, Some(500.0));
     assert_eq!(auth.pool_strategy.as_deref(), Some(core_store::KIRO_POOL_STRATEGY_CREDIT_FIRST));
 }
+
+#[test]
+fn codex_turn_state_creation_requires_explicit_opt_in() {
+    for (extra, enabled) in [
+        (serde_json::json!({}), false),
+        (serde_json::json!({"codex_turn_state_enabled": true}), true),
+    ] {
+        let mut body = serde_json::json!({"name": "key", "quota_billable_limit": 0});
+        body.as_object_mut()
+            .expect("valid turn-state opt-in fixture")
+            .extend(
+                extra
+                    .as_object()
+                    .expect("valid turn-state opt-in fixture")
+                    .clone(),
+            );
+        let request: CreateLlmGatewayKeyRequest = serde_json::from_value(body).expect("create key");
+        assert_eq!(request.codex_turn_state_enabled, enabled);
+    }
+}

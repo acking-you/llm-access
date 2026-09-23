@@ -735,6 +735,7 @@ async fn codex_turn_state_312_replenishes_on_demand_pool_through_shared_schedule
     let store = Arc::new(RecordingControlStore::default());
     store.codex_turn_state_enabled.store(true, Ordering::SeqCst);
     let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.collection_enabled = true;
     config.codex_turn_state.refresh_mode = llm_access_core::store::TurnStateRefreshMode::OnDemand;
     config.codex_turn_state.check_interval_seconds = 3600;
     config.codex_turn_state.probe_cooldown_seconds = 3600;

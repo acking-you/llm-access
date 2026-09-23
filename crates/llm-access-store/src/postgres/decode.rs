@@ -181,7 +181,7 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
                 .unwrap_or(false),
             codex_turn_state_enabled: row
                 .get_optional_bool("codex_turn_state_enabled")
-                .unwrap_or(true),
+                .unwrap_or(false),
             codex_responses_lite_enabled: row
                 .get_optional_bool("codex_responses_lite_enabled")
                 .unwrap_or(true),

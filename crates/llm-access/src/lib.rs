@@ -2078,7 +2078,7 @@ mod tests {
             .await
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-        assert_eq!(value["config"]["collection_enabled"], true);
+        assert_eq!(value["config"]["collection_enabled"], false);
         assert_eq!(value["config"]["refresh_mode"], "standby");
         assert_eq!(value["sessions"], serde_json::json!([]));
         assert!(value.get("tokens").is_none());

@@ -196,6 +196,7 @@ fn account_pool_survives_token_rotation_but_never_crosses_accounts() {
 fn collection_and_key_injection_switches_are_independent() {
     let runtime = TurnStateRuntime::default();
     let mut config = AdminRuntimeConfig::default();
+    config.codex_turn_state.collection_enabled = true;
     let route = super::super::tests::codex_route_for_account("a", "token");
     let mut key = key("key");
     key.codex_turn_state_enabled = false;

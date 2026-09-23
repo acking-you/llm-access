@@ -1019,7 +1019,8 @@ mod tests {
     async fn account_rounds_are_independent_spaced_and_coalesce_business_triggers() {
         use super::super::tests::{auth, key, request};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let mut ids = Vec::new();
         for account in ["a", "b"] {
             let route = crate::provider::tests::codex_route_for_account(account, account);
@@ -1085,7 +1086,8 @@ mod tests {
     async fn business_refill_is_one_sample_and_pending_or_active_work_is_unchanged() {
         use super::super::tests::{auth, key, request};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let route = crate::provider::tests::codex_route_for_account("a", "token");
         let id = runtime
             .select(
@@ -1141,7 +1143,8 @@ mod tests {
     async fn collection_round_stops_at_its_budget_and_cancellation_releases_only_its_account() {
         use super::super::tests::{auth, key, request};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let route = crate::provider::tests::codex_route_for_account("a", "token");
         let id = runtime
             .select(
@@ -1218,7 +1221,8 @@ mod tests {
     async fn admin_collection_history_persists_weight_and_rejected_ticket_observation() {
         use super::super::tests::{auth, key, request, ticket};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let route = crate::provider::tests::codex_route_for_account("a", "token");
         let selected = runtime
             .select(
@@ -1335,7 +1339,8 @@ mod tests {
     async fn gc_during_probe_records_result_but_never_updates_recreated_pool() {
         use super::super::tests::{auth, key, request, ticket};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let route = crate::provider::tests::codex_route_for_account("a", "token");
         let select = || {
             runtime
@@ -1423,7 +1428,8 @@ mod tests {
     fn delayed_probe_keeps_account_ticket_and_uses_header_receipt_time() {
         use super::super::tests::{auth, key, request, ticket};
         let runtime = Arc::new(TurnStateRuntime::default());
-        let config = llm_access_core::store::AdminRuntimeConfig::default();
+        let mut config = llm_access_core::store::AdminRuntimeConfig::default();
+        config.codex_turn_state.collection_enabled = true;
         let mut route = crate::provider::tests::codex_route_for_account("a", "token");
         let selected = runtime
             .select(

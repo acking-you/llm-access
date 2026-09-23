@@ -245,7 +245,7 @@ async fn create_key(
             .into_response();
     }
     let key = NewAdminKey {
-        codex_turn_state_enabled: true,
+        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,

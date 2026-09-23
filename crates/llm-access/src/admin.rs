@@ -701,13 +701,9 @@ pub(crate) struct ReviewQueueActionRequest {
     admin_note: Option<String>,
 }
 
-fn default_turn_state_enabled() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateLlmGatewayKeyRequest {
-    #[serde(default = "default_turn_state_enabled")]
+    #[serde(default)]
     codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]

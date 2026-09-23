@@ -559,7 +559,7 @@ impl AdminConfigStore for PostgresControlRepository {
                  SELECT 1 FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  WHERE k.provider_type = 'codex' AND k.status = 'active'
-                   AND COALESCE(r.codex_turn_state_enabled, TRUE)
+                   AND COALESCE(r.codex_turn_state_enabled, FALSE)
                )
              ORDER BY proxy_id",
                 &[&available],
@@ -599,12 +599,13 @@ impl AdminConfigStore for PostgresControlRepository {
                  updated_at_ms = $3
              WHERE id = 'default' AND proxy_groups_json::jsonb = '[]'::jsonb
                AND codex_turn_state_json::jsonb ->> 'proxy_group_id' IS NULL
-               AND COALESCE((codex_turn_state_json::jsonb ->> 'collection_enabled')::boolean, TRUE)
+               AND COALESCE((codex_turn_state_json::jsonb ->> 'collection_enabled')::boolean, \
+                 FALSE)
                AND EXISTS (
                  SELECT 1 FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  WHERE k.provider_type = 'codex' AND k.status = 'active'
-                   AND COALESCE(r.codex_turn_state_enabled, TRUE)
+                   AND COALESCE(r.codex_turn_state_enabled, FALSE)
                )",
                 &[
                     &groups,

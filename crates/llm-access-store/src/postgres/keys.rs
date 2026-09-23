@@ -41,7 +41,7 @@ impl PostgresControlRepository {
                     r.request_max_concurrency, r.request_min_start_interval_ms,
                     COALESCE(r.cursor_cache_hit_rate_bps, 8000),
                     COALESCE(r.reasoning_effort, 'medium'), COALESCE(r.codex_turn_state_enabled, \
-                 TRUE), COALESCE(r.codex_strip_encrypted_content, FALSE)
+                 FALSE), COALESCE(r.codex_strip_encrypted_content, FALSE)
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id

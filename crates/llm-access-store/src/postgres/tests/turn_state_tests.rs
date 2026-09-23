@@ -6,6 +6,7 @@ async fn seed_turn_state_proxy_bindings(url: &str) -> Vec<String> {
     seed_test_key_bundle(url).await.expect("key fixture");
     let client = SqlxClient::connect(url).await.expect("fixture connection");
     client.batch_execute(r#"
+        UPDATE llm_key_route_config SET codex_turn_state_enabled = TRUE;
         INSERT INTO llm_proxy_configs
             (proxy_config_id, name, proxy_url, status, created_at_ms, updated_at_ms)
         VALUES ('proxy-a', 'A', 'http://127.0.0.1:19001', 'active', 1, 1),
@@ -45,8 +46,12 @@ async fn turn_state_default_proxy_group_bootstraps_once_and_survives_restart() {
         .expect("peer repository");
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
     repo.attach_local_dispatch(cache);
-    // Both nodes may see no config row on a fresh installation. Exactly one
-    // must initialize the group without producing duplicates or clobbering it.
+    let mut config = repo.get_admin_runtime_config().await.expect("config");
+    config.codex_turn_state.collection_enabled = true;
+    repo.update_admin_runtime_config(config)
+        .await
+        .expect("enable collector");
+    // Concurrent scans must initialize the group once without clobbering it.
     let (first, second) = tokio::join!(
         repo.bootstrap_codex_turn_state_proxy_group(&available),
         peer.bootstrap_codex_turn_state_proxy_group(&available)
@@ -93,6 +98,11 @@ async fn turn_state_default_proxy_group_respects_switches_and_existing_config() 
     let repo = PostgresControlRepository::connect(&url, None)
         .await
         .expect("repository");
+    let mut enabled_config = repo.get_admin_runtime_config().await.expect("config");
+    enabled_config.codex_turn_state.collection_enabled = true;
+    repo.update_admin_runtime_config(enabled_config)
+        .await
+        .expect("enable collector for key gating checks");
     let client = SqlxClient::connect(&url).await.expect("fixture connection");
     assert!(!repo
         .bootstrap_codex_turn_state_proxy_group(&[])
@@ -168,25 +178,26 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         .await
         .expect("read")
         .expect("key");
-    assert!(key.codex_turn_state_enabled);
+    assert!(!key.codex_turn_state_enabled);
     assert!(!key.codex_strip_encrypted_content);
     // The API authenticates through its local replica. Prime that path before
     // toggling the policy so the test also catches stale live key settings.
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
     repo.attach_local_dispatch(std::sync::Arc::clone(&cache));
     assert!(
-        repo.authenticate_bearer_secret("secret")
+        !repo
+            .authenticate_bearer_secret("secret")
             .await
             .expect("prime local auth")
             .expect("key")
             .codex_turn_state_enabled
     );
-    for enabled in [false, true] {
+    for enabled in [true, false] {
         let patched = repo
             .patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
                 codex_turn_state_enabled: Some(enabled),
                 codex_strip_encrypted_content: Some(!enabled),
-                updated_at_ms: key.updated_at + if enabled { 2 } else { 1 },
+                updated_at_ms: key.updated_at + if enabled { 1 } else { 2 },
                 ..Default::default()
             })
             .await
@@ -281,13 +292,13 @@ async fn codex_turn_state_round_trips_through_admin_auth_and_restart() {
         );
     }
     let mut config = repo.get_admin_runtime_config().await.expect("load config");
-    assert!(config.codex_turn_state.collection_enabled);
+    assert!(!config.codex_turn_state.collection_enabled);
     assert!(!config.codex_turn_state.bind_ticket_to_proxy);
     assert_eq!(
         config.codex_turn_state.refresh_mode,
         llm_access_core::store::TurnStateRefreshMode::Standby
     );
-    config.codex_turn_state.collection_enabled = false;
+    config.codex_turn_state.collection_enabled = true;
     config.codex_turn_state.bind_ticket_to_proxy = true;
     config.codex_turn_state.collection_model = "probe-model".into();
     config.codex_turn_state.proxy_group_id = Some("group-a".into());
@@ -523,4 +534,84 @@ async fn turn_state_idle_lease_migration_covers_ttl_and_preserves_longer_setting
         assert!(saved.bind_ticket_to_proxy);
         assert!(saved.validate(&[]).is_ok());
     }
+}
+
+#[tokio::test]
+async fn turn_state_opt_in_migration_disables_existing_switches_and_preserves_settings() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_test_key_bundle(&url).await.expect("key fixture");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let mut config = repo.get_admin_runtime_config().await.expect("config");
+    config.codex_turn_state.collection_enabled = true;
+    config.codex_turn_state.collection_model = "custom-model".into();
+    config.codex_turn_state.state_fallback = llm_access_core::store::TurnStateFallback::Strict;
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("old config");
+    let client = SqlxClient::connect(&url).await.expect("fixture connection");
+    client
+        .batch_execute(
+            "UPDATE llm_key_route_config SET codex_turn_state_enabled = TRUE, \
+             codex_strip_encrypted_content = TRUE",
+        )
+        .await
+        .expect("old key");
+    let migration = llm_access_migrations::postgres_migrations()
+        .iter()
+        .find(|m| m.version == 112)
+        .expect("migration");
+    client
+        .batch_execute(migration.sql)
+        .await
+        .expect("migration applies");
+    let key = repo
+        .get_admin_key("key-1")
+        .await
+        .expect("read")
+        .expect("key");
+    assert!(!key.codex_turn_state_enabled);
+    assert!(key.codex_strip_encrypted_content);
+    config.codex_turn_state.collection_enabled = false;
+    let saved = repo
+        .get_admin_runtime_config()
+        .await
+        .expect("migrated config");
+    assert_eq!(saved.codex_turn_state, config.codex_turn_state);
+    repo.patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
+        codex_turn_state_enabled: Some(true),
+        updated_at_ms: key.updated_at + 1,
+        ..Default::default()
+    })
+    .await
+    .expect("explicit opt in");
+    config.codex_turn_state.collection_enabled = true;
+    repo.update_admin_runtime_config(config.clone())
+        .await
+        .expect("explicit collection");
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("restart");
+    assert!(
+        restarted
+            .get_admin_key("key-1")
+            .await
+            .expect("valid turn-state opt-in fixture")
+            .expect("valid turn-state opt-in fixture")
+            .codex_turn_state_enabled
+    );
+    assert_eq!(
+        restarted
+            .get_admin_runtime_config()
+            .await
+            .expect("valid turn-state opt-in fixture")
+            .codex_turn_state,
+        config.codex_turn_state
+    );
 }
