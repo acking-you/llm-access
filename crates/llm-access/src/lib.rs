@@ -6,7 +6,6 @@ mod admin;
 pub mod allocator;
 mod anthropic_upstream_probe;
 pub mod cluster;
-mod codex_model_catalog;
 mod codex_refresh;
 mod codex_reset_credit;
 mod codex_status;
@@ -31,6 +30,7 @@ mod kiro_status;
 pub mod managed_credential_refresh;
 /// Low-frequency managed account metadata snapshots.
 pub mod managed_snapshot_refresh;
+mod model_catalog_sync;
 /// Keyword moderation gate.
 pub mod moderation;
 /// Unified OAuth management, independent of account routing policy.
@@ -112,6 +112,7 @@ struct HttpState {
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn llm_access_core::store::AdminKiroModelStore>,
     kiro_model_registry: Arc<kiro_models::KiroModelRegistry>,
+    admin_model_catalog_store: Arc<dyn llm_access_core::store::AdminModelCatalogStore>,
     admin_anthropic_upstream_store: Arc<dyn AdminAnthropicUpstreamStore>,
     admin_moderation_store: Arc<dyn AdminModerationStore>,
     moderation_gate: Arc<ModerationGate>,
@@ -394,6 +395,7 @@ fn router_with_global_limiter(
         admin_kiro_account_store: runtime.admin_kiro_account_store(),
         admin_kiro_model_store: runtime.admin_kiro_model_store(),
         kiro_model_registry: runtime.kiro_model_registry(),
+        admin_model_catalog_store: runtime.admin_model_catalog_store(),
         admin_anthropic_upstream_store: runtime.admin_anthropic_upstream_store(),
         admin_moderation_store: runtime.admin_moderation_store(),
         moderation_gate,
@@ -439,10 +441,9 @@ fn router_with_global_limiter(
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
         .route("/admin/llm-gateway/model-catalog", get(admin::get_admin_codex_model_catalog))
-        .route(
-            "/admin/llm-gateway/model-catalog/refresh",
-            post(admin::refresh_admin_codex_model_catalog),
-        )
+        .route("/admin/llm-gateway/model-catalog/sync", post(admin::sync_admin_codex_model_catalog))
+        .route("/admin/kiro-gateway/model-catalog", get(admin::get_admin_kiro_model_catalog))
+        .route("/admin/kiro-gateway/model-catalog/sync", post(admin::sync_admin_kiro_model_catalog))
         .route(
             "/admin/llm-access/model-prices/{provider_type}/{model}",
             delete(admin::delete_admin_model_token_price),
@@ -994,7 +995,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let ticket_persistence = turn_state_runtime
         .start_persistence(ticket_directory, &service_runtime)
         .await?;
-    codex_model_catalog::CodexModelCatalogRefresher::from_runtime(&service_runtime).spawn();
     if background_enabled {
         refresh_scheduler::spawn_refresh_scheduler(
             vec![
@@ -1788,16 +1788,15 @@ mod tests {
             .find(|model| model["slug"] == "gpt-6-sol")
             .expect("gpt-6-sol is registered");
         assert_eq!(sol["minimal_client_version"], "0.155.0");
-        assert_eq!(sol["origin"], "bundled");
+        assert!(value["sync"].is_null());
     }
 
     #[tokio::test]
-    async fn router_codex_model_catalog_refresh_requires_an_active_account() {
+    async fn router_serves_admin_kiro_model_catalog_for_local_request() {
         let response = test_router()
             .oneshot(
                 Request::builder()
-                    .method("POST")
-                    .uri("/admin/llm-gateway/model-catalog/refresh")
+                    .uri("/admin/kiro-gateway/model-catalog")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -1805,25 +1804,59 @@ mod tests {
             .await
             .expect("response");
 
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert!(value["sync"].is_null());
+        assert_eq!(value["models"], serde_json::json!([]));
     }
 
     #[tokio::test]
-    async fn router_rejects_remote_admin_codex_model_catalog_refresh_without_token() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/llm-gateway/model-catalog/refresh")
-                    .header(header::HOST, "ackingliu.top")
-                    .header("x-forwarded-for", "198.51.100.10")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
+    async fn router_model_catalog_sync_requires_an_available_account() {
+        for (uri, status) in [
+            ("/admin/llm-gateway/model-catalog/sync", StatusCode::SERVICE_UNAVAILABLE),
+            ("/admin/kiro-gateway/model-catalog/sync", StatusCode::SERVICE_UNAVAILABLE),
+            ("/admin/llm-gateway/model-catalog/sync?account_name=missing", StatusCode::NOT_FOUND),
+            ("/admin/kiro-gateway/model-catalog/sync?account_name=missing", StatusCode::NOT_FOUND),
+        ] {
+            let response = test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::HOST, "localhost")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
 
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.status(), status, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn router_rejects_remote_admin_model_catalog_sync_without_token() {
+        for uri in
+            ["/admin/llm-gateway/model-catalog/sync", "/admin/kiro-gateway/model-catalog/sync"]
+        {
+            let response = test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::HOST, "ackingliu.top")
+                        .header("x-forwarded-for", "198.51.100.10")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
     }
 
     #[tokio::test]

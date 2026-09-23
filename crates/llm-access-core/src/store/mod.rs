@@ -44,6 +44,7 @@ mod reasoning;
 mod routes;
 pub use reasoning::KeyReasoningEffort;
 mod traits;
+mod upstream_model_catalog;
 mod usage;
 
 /// Return the default public model for Kiro policy-refusal fallback.
@@ -104,11 +105,12 @@ pub use config::{
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
     EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
-    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModerationStore,
-    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore,
-    EmptyManagedAccountStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
-    EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
-    EmptyPublicUsageStore, EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModelCatalogStore,
+    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+    EmptyCodexResetCreditStore, EmptyManagedAccountStore, EmptyProviderRouteStore,
+    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
+    EmptyPublicSubmissionStore, EmptyPublicUsageStore, EmptyUsageAnalyticsStore,
+    NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use grok_reset_credit::*;
 pub use groups::{
@@ -179,11 +181,13 @@ pub use routes::{
 pub use traits::{
     AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
     AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-    CodexResetCreditStore, ControlStore, ManagedAccountStore, ProviderRouteStore,
-    PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-    PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRequestLease, UsageRollupBatchSink,
+    AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
+    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, ManagedAccountStore,
+    ProviderRouteStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
+    PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore, UsageEventSink,
+    UsageRequestLease, UsageRollupBatchSink,
 };
+pub use upstream_model_catalog::UpstreamModelCatalog;
 pub use usage::{
     AccountModelUsageRollupDelta, AdminLegacyKiroProxyMigration, KeyUsageRollupDelta,
     KeyUsageRollupLastUsedCount, KiroLatencyRankingQuery, KiroLatencyRankingRow,

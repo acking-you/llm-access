@@ -59,6 +59,7 @@ mod json;
 mod keys;
 mod kiro_account;
 mod kiro_model;
+mod model_catalog;
 mod moderation;
 mod oauth;
 mod proxy;
@@ -1056,6 +1057,7 @@ mod tests {
     mod codex_snapshot_tests;
     mod key_fallback_tests;
     mod key_fast_mode_tests;
+    mod model_catalog_tests;
     mod rpm_exemption_tests;
     mod session_capacity_tests;
     mod turn_state_tests;
@@ -1173,6 +1175,7 @@ mod tests {
                     llm_proxy_configs,
                     llm_account_groups,
                     llm_runtime_config,
+                    llm_upstream_model_catalogs,
                     llm_usage_segment_events,
                     llm_usage_segment_key_rollups,
                     llm_usage_segments,

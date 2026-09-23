@@ -216,7 +216,7 @@ durable effort 项,还是改为服从请求级 effort。
 实验性 `rust-v0.156/0.157` alpha 不是抬 `DEFAULT_CODEX_CLIENT_VERSION` 的依据;新模型只要求
 0.155.0,当前 0.155.1 已满足。
 
-## 10. 模型目录注册表(自动跟随上游)
+## 10. 模型目录注册表(运维一键同步)
 
 此前模型列表完全由内置 `codex_models.json` 决定:上游发布新模型后,`/v1/models`、
 `/api/llm-gateway/model-catalog.json` 都会把它过滤掉,请求校验也返回
@@ -224,35 +224,47 @@ durable effort 项,还是改为服从请求级 effort。
 
 现在 `llm-access-codex::models` 维护一个进程级 `CodexModelRegistry`:
 
-- **种子**:启动时从内置 `codex_models.json` 解析,离线或上游不可用时照常工作。
-- **合并**:`register_upstream_model_catalog` 合并上游 `/models` 返回的目录。只新增或更新,
+- **种子**:内置 `codex_models.json`,离线或从未同步时照常工作。
+- **同步目录**:`install_synced_model_catalog` 把一份已合并的同步目录叠加到内置目录上,
+  同 slug 以同步目录为准;每次安装整体替换上一份同步目录。
+- **合并**:`merge_synced_model_catalog` 把新拉到的目录合并进已持久化的目录。只新增或更新,
   不删除——单个账号的目录可能缺少其它账号能用的模型,而上游本身会拒绝账号无权使用的模型。
-  同一模型在不同账号目录里若有差异,以最近一次合并为准。
-  `gpt-reserve` 是账号专属模型,从不进入共享注册表,仍只随账号自己的目录透传。
+  `gpt-reserve` 是账号专属模型,从不进入共享目录。
 - **校验**:与上游解码器一致,整份目录要么全部接受要么全部拒绝;任一模型同时缺少
   `model_messages.instructions_template` 与 `base_instructions` 即拒绝整份目录。
   指令模板按字面使用(上游已删除 personality 变量替换),模板缺失时才回退到 legacy
   `base_instructions`。
-- **并发**:写入方先完整解析,再在写锁内替换 `Arc` 快照;请求准备只取读锁拿画像。
+- **并发**:先完整解析,再在写锁内替换 `Arc` 快照;请求准备只取读锁拿画像。
 
-目录来源(`crates/llm-access`):
+同步只由运维显式触发(`crates/llm-access/src/model_catalog_sync.rs`),没有后台定时器,
+请求路径也不再顺带写注册表:
 
-- **后台刷新**:`codex_model_catalog.rs` 在每个节点启动即拉取一次,之后每 4 分 30 秒一次
-  (与 Codex app-server 的 models refresh worker 同频),失败或暂无可用账号时 60 秒后重试,
-  单次超时 30 秒。它不依赖 primary-only 的 `refresh_scheduler`,因为注册表是进程内状态。
-  账号选择沿用公开目录的逻辑:剩余额度最多的 active 账号。
-- **请求顺带**:客户端调用 `/v1/models` 或公开目录时,只要请求版本等于服务端版本就顺带合并。
-  更低版本的目录由上游按版本裁剪,不写入共享注册表。
-- **运维接口**:`GET /admin/llm-gateway/model-catalog` 返回注册表状态(模型、来源
-  `bundled`/`upstream`、最近一次上游 ETag 与时间);`POST /admin/llm-gateway/model-catalog/refresh`
-  立即刷新并返回 `added`/`updated`。两者都只作用于处理该请求的节点,其它节点按各自的定时器跟进。
-  控制台「检查缺价模型」会把注册表里未定价的 Codex 模型列出来。
+- **接口**:`GET /admin/llm-gateway/model-catalog` 返回当前目录(模型、来源
+  `bundled`/`upstream`)与最近一次同步信息(账号、client_version、ETag、时间);
+  `POST /admin/llm-gateway/model-catalog/sync[?account_name=]` 立即同步并返回
+  `fetched_models`/`added`/`updated` 及同步后的目录。控制台入口:Codex →「模型目录」。
+- **请求头**:与 Codex CLI 拉 `/models` 一致——`client_version` 查询参数、`version`、
+  `originator`、`User-Agent: codex_cli_rs/<ver>`、Bearer 与 `chatgpt-account-id`
+  (FedRAMP 账号带 `x-openai-fedramp`)。版本取运行时配置的 `codex_client_version`。
+  上游已删除 `x-codex-installation-id`,不再发送。
+- **账号**:未指定时沿用公开目录的选择逻辑(剩余额度最多的 active 账号);单次超时 30 秒。
+- **持久化**:合并结果写入 `llm_upstream_model_catalogs`(migration `0111`,每个 provider 一行)。
+  顺序是先装入注册表再落库;落库失败时返回错误并注明「已在本节点生效但未持久化」。
+- **启动**:每个节点启动时从该表恢复同步目录;存量目录解析失败会让启动失败,而不是静默回退。
+- **多节点**:同步只立即作用于处理该请求的节点,其它节点在下次启动时加载持久化目录。
 
-没有实现上游的 `X-Models-Etag` 触发式刷新:该 ETag 按账号变化,在多账号网关上会导致刷新风暴,
-定时刷新已足够。
+`/v1/models` 仍按请求账号与上游目录取交集,只是不再写共享注册表。
 
-价格不随注册表自动出现:新模型的默认价格仍需 migration(本轮 `0110` 为 Sol / Luna 补齐),
-或由运营在控制台价格页配置。
+Kiro 用同样的设计:`GET/POST /admin/kiro-gateway/model-catalog[/sync]` 调用
+`List-Available-Models`(IDE 控制面请求头),未指定账号时按名称依次尝试最多 3 个启用账号。
+上游模型若已被某个内置 id 映射覆盖则不重复注册;其余作为 `upstream` 内置模型按原 id
+精确路由(避免 `map_model` 的前缀匹配把 `claude-sonnet-4.7` 映射成 4.5),也可作为自定义
+别名的目标。控制台入口:Kiro →「模型目录」页顶部。控制面被隔离(只配置了 Runtime 上游)时拒绝同步。
+
+没有实现上游的 `X-Models-Etag` 触发式刷新:该 ETag 按账号变化,在多账号网关上会导致刷新风暴。
+
+价格不随目录自动出现:新模型的默认价格仍需 migration(本轮 `0110` 为 Sol / Luna 补齐),
+或由运营在控制台价格页配置;价格页「检查缺价模型」会列出目录里未定价的 Codex 模型。
 
 ## 处理顺序
 
@@ -263,4 +275,4 @@ durable effort 项,还是改为服从请求级 effort。
    `configuration_update` 与 Key effort 的优先级待决策,见该节。
 5. ~~`DEFAULT_CODEX_CLIENT_VERSION` 抬到 0.155~~——已为 0.155.1(最新稳定版)。再往上抬
    仍需配 migration,并与相应协议改造一起做。
-6. ~~模型目录手工对齐~~——改为注册表自动跟随上游,见第 10 条。
+6. ~~模型目录手工对齐~~——改为控制台一键从上游同步并持久化,见第 10 条。

@@ -15,20 +15,22 @@ use llm_access_core::store::{
     PublicAccessKey, PublicUsageLookupKey,
 };
 use llm_access_core::{
+    provider::ProviderType,
     store::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
         AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-        AdminRuntimeConfig, CodexResetCreditStore, ControlStore, EmptyAdminAccountGroupStore,
-        EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore, EmptyAdminCodexAccountStore,
-        EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
-        EmptyAdminKiroModelStore, EmptyAdminModerationStore, EmptyAdminProxyStore,
-        EmptyAdminReviewQueueStore, EmptyCodexResetCreditStore, EmptyProviderRouteStore,
-        EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
-        EmptyPublicSubmissionStore, EmptyPublicUsageStore, KeyUsageRollupDelta, ProviderRouteStore,
-        PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-        PublicUsageStore, UsageEventSink, UsageRollupBatch, UsageRollupBatchSink,
-        UsageRollupDigestMismatch, DEFAULT_CODEX_CLIENT_VERSION,
+        AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
+        AdminReviewQueueStore, AdminRuntimeConfig, CodexResetCreditStore, ControlStore,
+        EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
+        EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
+        EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModelCatalogStore,
+        EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
+        EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
+        EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
+        EmptyPublicUsageStore, KeyUsageRollupDelta, ProviderRouteStore, PublicAccessStore,
+        PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+        UsageEventSink, UsageRollupBatch, UsageRollupBatchSink, UsageRollupDigestMismatch,
+        DEFAULT_CODEX_CLIENT_VERSION,
     },
     usage::UsageEvent,
 };
@@ -74,6 +76,7 @@ pub struct LlmAccessRuntime {
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
+    admin_model_catalog_store: Arc<dyn AdminModelCatalogStore>,
     admin_anthropic_upstream_store: Arc<dyn AdminAnthropicUpstreamStore>,
     admin_moderation_store: Arc<dyn AdminModerationStore>,
     admin_review_queue_store: Arc<dyn AdminReviewQueueStore>,
@@ -110,6 +113,7 @@ struct LlmAccessStores {
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
+    admin_model_catalog_store: Arc<dyn AdminModelCatalogStore>,
     admin_anthropic_upstream_store: Arc<dyn AdminAnthropicUpstreamStore>,
     admin_moderation_store: Arc<dyn AdminModerationStore>,
     admin_review_queue_store: Arc<dyn AdminReviewQueueStore>,
@@ -142,6 +146,7 @@ trait RuntimeRepository:
     + AdminCodexAccountStore
     + AdminKiroAccountStore
     + AdminKiroModelStore
+    + AdminModelCatalogStore
     + AdminAnthropicUpstreamStore
     + AdminModerationStore
     + AdminReviewQueueStore
@@ -169,6 +174,7 @@ impl<T> RuntimeRepository for T where
         + AdminCodexAccountStore
         + AdminKiroAccountStore
         + AdminKiroModelStore
+        + AdminModelCatalogStore
         + AdminAnthropicUpstreamStore
         + AdminModerationStore
         + AdminReviewQueueStore
@@ -196,6 +202,7 @@ trait RuntimeRepository:
     + AdminCodexAccountStore
     + AdminKiroAccountStore
     + AdminKiroModelStore
+    + AdminModelCatalogStore
     + AdminAnthropicUpstreamStore
     + AdminModerationStore
     + AdminReviewQueueStore
@@ -222,6 +229,7 @@ impl<T> RuntimeRepository for T where
         + AdminCodexAccountStore
         + AdminKiroAccountStore
         + AdminKiroModelStore
+        + AdminModelCatalogStore
         + AdminAnthropicUpstreamStore
         + AdminModerationStore
         + AdminReviewQueueStore
@@ -292,6 +300,7 @@ impl LlmAccessRuntime {
             admin_kiro_account_store: Arc::new(EmptyAdminKiroAccountStore),
             admin_kiro_model_store: Arc::new(EmptyAdminKiroModelStore),
             kiro_model_registry: Arc::new(crate::kiro_models::KiroModelRegistry::default()),
+            admin_model_catalog_store: Arc::new(EmptyAdminModelCatalogStore),
             admin_anthropic_upstream_store: Arc::new(EmptyAdminAnthropicUpstreamStore),
             admin_moderation_store: Arc::new(EmptyAdminModerationStore),
             admin_review_queue_store: Arc::new(EmptyAdminReviewQueueStore),
@@ -332,6 +341,7 @@ impl LlmAccessRuntime {
             admin_kiro_account_store: stores.admin_kiro_account_store,
             admin_kiro_model_store: stores.admin_kiro_model_store,
             kiro_model_registry: stores.kiro_model_registry,
+            admin_model_catalog_store: stores.admin_model_catalog_store,
             admin_anthropic_upstream_store: stores.admin_anthropic_upstream_store,
             admin_moderation_store: stores.admin_moderation_store,
             admin_review_queue_store: stores.admin_review_queue_store,
@@ -408,8 +418,20 @@ impl LlmAccessRuntime {
         R: RuntimeRepository + 'static,
     {
         let initial_runtime_config = repository.get_admin_runtime_config().await?;
-        let kiro_model_registry = Arc::new(crate::kiro_models::KiroModelRegistry::from_records(
+        crate::model_catalog_sync::restore_codex_model_catalog(
+            repository
+                .get_upstream_model_catalog(ProviderType::Codex)
+                .await?
+                .as_ref(),
+        )?;
+        let kiro_model_registry = Arc::new(crate::kiro_models::KiroModelRegistry::new(
             repository.list_admin_kiro_model_profiles().await?,
+            crate::model_catalog_sync::persisted_kiro_upstream_models(
+                repository
+                    .get_upstream_model_catalog(ProviderType::Kiro)
+                    .await?
+                    .as_ref(),
+            )?,
         )?);
         let codex_image_log_config = image_log_config_from_runtime(
             config.state_root.join("codex-image-logs"),
@@ -494,6 +516,7 @@ impl LlmAccessRuntime {
         let admin_codex_account_store: Arc<dyn AdminCodexAccountStore> = repository.clone();
         let admin_kiro_account_store: Arc<dyn AdminKiroAccountStore> = repository.clone();
         let admin_kiro_model_store: Arc<dyn AdminKiroModelStore> = repository.clone();
+        let admin_model_catalog_store: Arc<dyn AdminModelCatalogStore> = repository.clone();
         let admin_anthropic_upstream_store: Arc<dyn AdminAnthropicUpstreamStore> =
             repository.clone();
         let admin_moderation_store: Arc<dyn AdminModerationStore> = repository.clone();
@@ -532,6 +555,7 @@ impl LlmAccessRuntime {
             admin_kiro_account_store,
             admin_kiro_model_store,
             kiro_model_registry,
+            admin_model_catalog_store,
             admin_anthropic_upstream_store,
             admin_moderation_store,
             admin_review_queue_store,
@@ -641,6 +665,11 @@ impl LlmAccessRuntime {
     /// Validated in-memory Kiro model registry.
     pub(crate) fn kiro_model_registry(&self) -> Arc<crate::kiro_models::KiroModelRegistry> {
         Arc::clone(&self.kiro_model_registry)
+    }
+
+    /// Persisted upstream model catalogs that seed the model registries.
+    pub fn admin_model_catalog_store(&self) -> Arc<dyn AdminModelCatalogStore> {
+        Arc::clone(&self.admin_model_catalog_store)
     }
 
     /// Admin direct Anthropic upstream store used by Kiro gateway endpoints.

@@ -82,7 +82,7 @@ pub(crate) use codex_auth::{
 use codex_auth::{header_value, normalized_codex_gateway_path};
 pub(crate) use codex_models::{
     codex_public_model_catalog_response, default_codex_public_model_catalog_response,
-    refresh_codex_model_registry,
+    fetch_codex_model_catalog,
 };
 #[cfg(test)]
 use codex_session_affinity::CodexAffinitySource;
@@ -99,6 +99,9 @@ use errors::{
     codex_http_retry_delay, daily_request_limit_cooldown, kiro_rate_limit_cooldown,
     kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
     randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
+};
+pub(crate) use kiro_capabilities::{
+    fetch_kiro_model_catalog_for_sync, ListAvailableModelsResponse,
 };
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]

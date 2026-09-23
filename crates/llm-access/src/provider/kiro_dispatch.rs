@@ -318,15 +318,28 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     // The source payload already contains the authenticated key effort.
     let normalized = normalize_request(&payload)
         .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
+    // A pinned upstream id names the source model, never the fallback model.
+    let mut request_profile = plan.request_profile.clone();
+    if let Some(profile) = request_profile.as_mut() {
+        profile.upstream_model_id = None;
+    }
+    if plan.model_registry.is_upstream_model(&model) {
+        request_profile
+            .get_or_insert_with(KiroRequestProfile::default)
+            .upstream_model_id = Some(model.clone());
+    }
     let conversion = convert_normalized_request_with_resolved_session_and_profile(
         normalized,
         route.request_validation_enabled,
         plan.resolved_session.clone(),
-        plan.request_profile.as_ref(),
+        request_profile.as_ref(),
     )
     .map_err(|err| format!("configured Kiro policy fallback model cannot be converted: {err}"))?;
 
-    let upstream_model_id = map_model(&model).unwrap_or_else(|| model.clone());
+    let upstream_model_id = plan
+        .model_registry
+        .upstream_model_id(&model)
+        .unwrap_or_else(|| model.clone());
     let capabilities = if payload
         .thinking
         .as_ref()
@@ -983,10 +996,16 @@ pub async fn dispatch_kiro_proxy(
         })
         .await;
     }
-    // Unknown model names are accepted only after account-scoped discovery;
-    // the selected route below must independently advertise the same model.
-    let native_model = map_model(&effective_model).is_none();
-    if native_model {
+    // Synced upstream models route by their exact id. Other unknown model
+    // names are accepted only after account-scoped discovery; either way the
+    // selected route below must independently advertise the same model.
+    let synced_model = kiro_model_registry.is_upstream_model(&effective_model);
+    let native_model = synced_model || map_model(&effective_model).is_none();
+    if synced_model {
+        request_profile
+            .get_or_insert_with(KiroRequestProfile::default)
+            .upstream_model_id = Some(effective_model.clone());
+    } else if native_model {
         let mut discovered = false;
         for candidate in routes.iter().take(account_attempt_limit) {
             if let Ok(route) =
@@ -1105,7 +1124,9 @@ pub async fn dispatch_kiro_proxy(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
-    let upstream_model_id = map_model(&effective_model).unwrap_or_else(|| effective_model.clone());
+    let upstream_model_id = kiro_model_registry
+        .upstream_model_id(&effective_model)
+        .unwrap_or_else(|| effective_model.clone());
     let key_permit = match try_acquire_key_permit(
         &request_limiter,
         &key,

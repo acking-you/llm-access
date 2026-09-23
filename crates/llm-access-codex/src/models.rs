@@ -1,13 +1,13 @@
 //! Codex model registry and model-catalog normalization helpers.
 //!
-//! The registry is seeded from the bundled catalog and extended at runtime
-//! with catalogs fetched from the upstream Codex `/models` endpoint, so newly
-//! published models become routable without editing the bundled file.
+//! The registry is seeded from the bundled catalog and overlaid with the
+//! catalog an operator last synced from the upstream Codex `/models`
+//! endpoint, so newly published models become routable without editing the
+//! bundled file.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     sync::{Arc, LazyLock, PoisonError, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{anyhow, Result};
@@ -21,7 +21,7 @@ const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Seed synced from openai/codex main at
 // 49e95cc73f4eb2999b1d14f863c009168df6122b, excluding unpublished daybreak
-// models. Upstream catalogs extend it at runtime.
+// models. Operator-synced upstream catalogs overlay it at runtime.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 // Reserve settings are account-specific, so it never gets a shared profile.
 const ACCOUNT_SPECIFIC_MODEL_SLUG: &str = "gpt-reserve";
@@ -154,29 +154,18 @@ fn parse_transport_profile(slug: &str, model: &Value) -> Result<CodexModelTransp
 pub enum CodexModelOrigin {
     /// The catalog compiled into this binary.
     Bundled,
-    /// A catalog fetched from the upstream Codex `/models` endpoint.
+    /// The catalog an operator last synced from the upstream `/models`
+    /// endpoint.
     Upstream,
 }
 
-/// Models changed by merging one upstream catalog.
+/// Registry changes made by installing a synced catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CodexModelCatalogUpdate {
     /// Models the registry did not know before.
     pub added: Vec<String>,
     /// Known models whose catalog entry changed.
     pub updated: Vec<String>,
-}
-
-/// Operator-facing summary of the Codex model registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct CodexModelCatalogStatus {
-    /// ETag reported with the last merged upstream catalog.
-    pub upstream_etag: Option<String>,
-    /// When an upstream catalog was last merged; absent while only the
-    /// bundled catalog is known.
-    pub upstream_updated_at_ms: Option<i64>,
-    /// Registered models in picker order.
-    pub models: Vec<CodexModelCatalogModel>,
 }
 
 /// One model registered for Codex routing.
@@ -196,6 +185,16 @@ pub struct CodexModelCatalogModel {
     pub origin: CodexModelOrigin,
 }
 
+/// A freshly fetched upstream catalog merged into the persisted one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergedCodexModelCatalog {
+    /// Catalog to persist and install: every previously synced model, with
+    /// entries from the fresh fetch replacing same-slug predecessors.
+    pub catalog: Value,
+    /// Slugs present in the fresh fetch.
+    pub fetched_models: Vec<String>,
+}
+
 #[derive(Debug)]
 struct CatalogEntry {
     /// Public catalog item, without the legacy top-level instructions field.
@@ -207,8 +206,6 @@ struct CatalogEntry {
 #[derive(Debug, Default)]
 struct RegistrySnapshot {
     entries: HashMap<String, Arc<CatalogEntry>>,
-    upstream_etag: Option<String>,
-    upstream_updated_at_ms: Option<i64>,
 }
 
 impl RegistrySnapshot {
@@ -234,18 +231,16 @@ fn catalog_priority(item: &Value) -> i64 {
         .unwrap_or(i64::MAX)
 }
 
-/// Parse a whole catalog. Like Codex's own decoder, one unusable model rejects
-/// the catalog instead of being dropped silently.
-fn parse_catalog_entries(
-    catalog: &Value,
-    origin: CodexModelOrigin,
-) -> Result<Vec<(String, CatalogEntry)>> {
+/// Shared-routing models of one catalog by trimmed slug. The account-specific
+/// reserve model and repeated slugs are skipped; a model without a slug
+/// rejects the catalog.
+fn catalog_models(catalog: &Value) -> Result<Vec<(&str, &Value)>> {
     let models = catalog
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Codex model catalog is missing a models array"))?;
     let mut seen = HashSet::new();
-    let mut entries = Vec::with_capacity(models.len());
+    let mut usable = Vec::with_capacity(models.len());
     for model in models {
         let slug = model
             .get("slug")
@@ -253,53 +248,98 @@ fn parse_catalog_entries(
             .map(str::trim)
             .filter(|slug| !slug.is_empty())
             .ok_or_else(|| anyhow!("Codex model catalog contains a model without a slug"))?;
-        if slug == ACCOUNT_SPECIFIC_MODEL_SLUG || !seen.insert(slug) {
-            continue;
+        if slug != ACCOUNT_SPECIFIC_MODEL_SLUG && seen.insert(slug) {
+            usable.push((slug, model));
         }
-        let profile = parse_transport_profile(slug, model)?;
-        let mut item = model.clone();
-        if let Some(object) = item.as_object_mut() {
-            object.insert("slug".to_string(), Value::String(slug.to_string()));
-            object.remove("base_instructions");
-        }
-        entries.push((slug.to_string(), CatalogEntry {
-            item,
-            profile: Arc::new(profile),
-            origin,
-        }));
     }
-    if entries.is_empty() {
+    if usable.is_empty() {
         return Err(anyhow!("Codex model catalog contains no usable models"));
     }
-    Ok(entries)
+    Ok(usable)
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+/// Parse a whole catalog. Like Codex's own decoder, one unusable model rejects
+/// the catalog instead of being dropped silently.
+fn parse_catalog_entries(
+    catalog: &Value,
+    origin: CodexModelOrigin,
+) -> Result<Vec<(String, CatalogEntry)>> {
+    catalog_models(catalog)?
+        .into_iter()
+        .map(|(slug, model)| {
+            let profile = parse_transport_profile(slug, model)?;
+            let mut item = model.clone();
+            if let Some(object) = item.as_object_mut() {
+                object.insert("slug".to_string(), Value::String(slug.to_string()));
+                object.remove("base_instructions");
+            }
+            Ok((slug.to_string(), CatalogEntry {
+                item,
+                profile: Arc::new(profile),
+                origin,
+            }))
+        })
+        .collect()
 }
 
-/// Read-mostly Codex model registry. Writers validate a whole catalog before
-/// swapping in a new snapshot, so readers never observe a partial merge.
+/// Merge a freshly fetched upstream catalog into the previously persisted one.
+///
+/// Models are added or replaced but never removed: one account's catalog can
+/// omit models that other accounts serve, and upstream still rejects a model
+/// the selected account cannot use. Raw entries, including legacy
+/// `base_instructions`, are kept so the result reinstalls after a restart.
+pub fn merge_synced_model_catalog(
+    previous: Option<&Value>,
+    fetched: &Value,
+) -> Result<MergedCodexModelCatalog> {
+    let mut models = match previous {
+        Some(previous) => catalog_models(previous)?
+            .into_iter()
+            .map(|(slug, model)| (slug.to_string(), model.clone()))
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut fetched_models = Vec::new();
+    for (slug, model) in catalog_models(fetched)? {
+        parse_transport_profile(slug, model)?;
+        let mut model = model.clone();
+        if let Some(object) = model.as_object_mut() {
+            object.insert("slug".to_string(), Value::String(slug.to_string()));
+        }
+        match models.iter_mut().find(|(known, _)| known == slug) {
+            Some(entry) => entry.1 = model,
+            None => models.push((slug.to_string(), model)),
+        }
+        fetched_models.push(slug.to_string());
+    }
+    Ok(MergedCodexModelCatalog {
+        catalog: json!({ "models": models.into_iter().map(|(_, model)| model).collect::<Vec<_>>() }),
+        fetched_models,
+    })
+}
+
+/// Read-mostly Codex model registry: the bundled catalog overlaid with the
+/// last installed synced catalog. Writers validate a whole catalog before
+/// swapping in a new snapshot, so readers never observe a partial install.
 #[derive(Debug)]
 pub struct CodexModelRegistry {
+    bundled: HashMap<String, Arc<CatalogEntry>>,
     snapshot: RwLock<Arc<RegistrySnapshot>>,
 }
 
 impl CodexModelRegistry {
-    /// Build a registry seeded with the bundled catalog.
+    /// Build a registry that knows only the bundled catalog.
     pub fn bundled() -> Result<Self> {
         let catalog = serde_json::from_str::<Value>(BUNDLED_CODEX_MODELS_JSON)?;
-        let entries = parse_catalog_entries(&catalog, CodexModelOrigin::Bundled)?
+        let bundled = parse_catalog_entries(&catalog, CodexModelOrigin::Bundled)?
             .into_iter()
             .map(|(slug, entry)| (slug, Arc::new(entry)))
-            .collect();
+            .collect::<HashMap<_, _>>();
         Ok(Self {
             snapshot: RwLock::new(Arc::new(RegistrySnapshot {
-                entries,
-                ..RegistrySnapshot::default()
+                entries: bundled.clone(),
             })),
+            bundled,
         })
     }
 
@@ -317,45 +357,36 @@ impl CodexModelRegistry {
             .map(|entry| Arc::clone(&entry.profile))
     }
 
-    /// Merge one catalog returned by the upstream Codex `/models` endpoint.
-    ///
-    /// Models are added or replaced but never removed: one account's catalog
-    /// can omit models that other accounts serve, and upstream still rejects
-    /// a model the selected account cannot use.
-    pub fn register_upstream_catalog(
-        &self,
-        catalog: &Value,
-        etag: Option<&str>,
-    ) -> Result<CodexModelCatalogUpdate> {
-        let parsed = parse_catalog_entries(catalog, CodexModelOrigin::Upstream)?;
+    /// Install a synced upstream catalog over the bundled one, replacing any
+    /// previously installed synced catalog.
+    pub fn install_synced_catalog(&self, catalog: &Value) -> Result<CodexModelCatalogUpdate> {
+        let mut entries = self.bundled.clone();
+        for (slug, entry) in parse_catalog_entries(catalog, CodexModelOrigin::Upstream)? {
+            entries.insert(slug, Arc::new(entry));
+        }
         let mut current = self
             .snapshot
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut entries = current.entries.clone();
         let mut update = CodexModelCatalogUpdate::default();
-        for (slug, entry) in parsed {
-            match entries.get(&slug) {
+        for (slug, entry) in &entries {
+            match current.entries.get(slug) {
                 None => update.added.push(slug.clone()),
                 Some(previous) if previous.item != entry.item => update.updated.push(slug.clone()),
                 Some(_) => {},
             }
-            entries.insert(slug, Arc::new(entry));
         }
         *current = Arc::new(RegistrySnapshot {
             entries,
-            upstream_etag: etag.map(ToString::to_string),
-            upstream_updated_at_ms: Some(now_ms()),
         });
         update.added.sort();
         update.updated.sort();
         Ok(update)
     }
 
-    /// Operator-facing summary of the registered models.
-    pub fn status(&self) -> CodexModelCatalogStatus {
-        let snapshot = self.snapshot();
-        let models = snapshot
+    /// Registered models in picker order.
+    pub fn models(&self) -> Vec<CodexModelCatalogModel> {
+        self.snapshot()
             .ordered_entries()
             .into_iter()
             .map(|(slug, entry)| CodexModelCatalogModel {
@@ -366,12 +397,7 @@ impl CodexModelRegistry {
                 use_responses_lite: entry.profile.use_responses_lite,
                 origin: entry.origin,
             })
-            .collect();
-        CodexModelCatalogStatus {
-            upstream_etag: snapshot.upstream_etag.clone(),
-            upstream_updated_at_ms: snapshot.upstream_updated_at_ms,
-            models,
-        }
+            .collect()
     }
 
     fn public_catalog(&self) -> Value {
@@ -443,17 +469,14 @@ pub fn codex_model_transport_profile(
     Ok(registry()?.profile(model))
 }
 
-/// Merge an upstream Codex `/models` catalog into the process-wide registry.
-pub fn register_upstream_model_catalog(
-    catalog: &Value,
-    etag: Option<&str>,
-) -> Result<CodexModelCatalogUpdate> {
-    registry()?.register_upstream_catalog(catalog, etag)
+/// Install a synced upstream catalog into the process-wide registry.
+pub fn install_synced_model_catalog(catalog: &Value) -> Result<CodexModelCatalogUpdate> {
+    registry()?.install_synced_catalog(catalog)
 }
 
-/// Summarize the process-wide Codex model registry.
-pub fn codex_model_catalog_status() -> Result<CodexModelCatalogStatus> {
-    Ok(registry()?.status())
+/// Models registered in the process-wide registry, in picker order.
+pub fn codex_model_catalog_models() -> Result<Vec<CodexModelCatalogModel>> {
+    Ok(registry()?.models())
 }
 
 /// Owner label used on the OpenAI-compatible `/v1/models` response.
@@ -776,8 +799,9 @@ mod tests {
 
     use super::{
         append_client_version_query, codex_model_transport_profile, gateway_models_owner,
-        normalize_public_model_catalog_value_for_client_version, parse_public_model_catalog_json,
-        CodexModelOrigin, CodexModelRegistry, BUNDLED_CODEX_MODELS_JSON,
+        merge_synced_model_catalog, normalize_public_model_catalog_value_for_client_version,
+        parse_public_model_catalog_json, CodexModelOrigin, CodexModelRegistry,
+        BUNDLED_CODEX_MODELS_JSON,
     };
 
     fn bundled_registry() -> CodexModelRegistry {
@@ -1073,15 +1097,15 @@ mod tests {
     }
 
     #[test]
-    fn upstream_catalog_registers_new_models_without_dropping_known_ones() {
+    fn synced_catalog_install_adds_models_without_dropping_bundled_ones() {
         let registry = bundled_registry();
         let mut changed_luna = bundled_catalog_item("gpt-5.6-luna");
         changed_luna["description"] = json!("changed upstream description");
         let catalog = json!({"models": [upstream_model("gpt-7-test", 0), changed_luna]});
 
         let update = registry
-            .register_upstream_catalog(&catalog, Some("etag-1"))
-            .expect("upstream catalog registers");
+            .install_synced_catalog(&catalog)
+            .expect("synced catalog installs");
 
         assert_eq!(update.added, ["gpt-7-test"]);
         assert_eq!(update.updated, ["gpt-5.6-luna"]);
@@ -1102,27 +1126,81 @@ mod tests {
         )
         .contains(&"gpt-7-test".to_string()));
 
-        let status = registry.status();
-        assert_eq!(status.upstream_etag.as_deref(), Some("etag-1"));
-        assert!(status.upstream_updated_at_ms.is_some());
+        let models = registry.models();
+        assert_eq!(models[0].slug, "gpt-7-test");
         let origin = |slug: &str| {
-            status
-                .models
+            models
                 .iter()
                 .find(|model| model.slug == slug)
                 .map(|model| model.origin)
         };
         assert_eq!(origin("gpt-7-test"), Some(CodexModelOrigin::Upstream));
+        assert_eq!(origin("gpt-5.6-luna"), Some(CodexModelOrigin::Upstream));
         assert_eq!(origin("gpt-5.5"), Some(CodexModelOrigin::Bundled));
 
         let repeat = registry
-            .register_upstream_catalog(&catalog, Some("etag-1"))
-            .expect("repeat catalog registers");
+            .install_synced_catalog(&catalog)
+            .expect("repeat catalog installs");
         assert!(repeat.added.is_empty() && repeat.updated.is_empty());
     }
 
     #[test]
-    fn upstream_catalog_is_rejected_whole_when_a_model_lacks_instructions() {
+    fn synced_catalog_install_replaces_the_previous_overlay_only() {
+        let registry = bundled_registry();
+        registry
+            .install_synced_catalog(&json!({"models": [upstream_model("gpt-7-a", 0)]}))
+            .expect("first catalog installs");
+
+        let update = registry
+            .install_synced_catalog(&json!({"models": [upstream_model("gpt-7-b", 0)]}))
+            .expect("second catalog installs");
+
+        assert_eq!(update.added, ["gpt-7-b"]);
+        assert!(registry.profile("gpt-7-a").is_none());
+        assert!(registry.profile("gpt-6-sol").is_some());
+    }
+
+    #[test]
+    fn synced_catalog_merge_keeps_previous_models_and_prefers_fresh_entries() {
+        let mut stale = upstream_model("gpt-7-a", 3);
+        stale["description"] = json!("stale");
+        let previous = json!({"models": [stale, upstream_model("gpt-7-old", 4)]});
+        let mut fresh = upstream_model(" gpt-7-a ", 1);
+        fresh["description"] = json!("fresh");
+        let mut legacy = upstream_model("gpt-7-legacy", 2);
+        legacy
+            .as_object_mut()
+            .expect("model object")
+            .remove("model_messages");
+        legacy["base_instructions"] = json!("legacy instructions");
+        let fetched = json!({"models": [
+            fresh,
+            {"slug": "gpt-reserve", "base_instructions": "account policy"},
+            legacy
+        ]});
+
+        let merged = merge_synced_model_catalog(Some(&previous), &fetched).expect("catalog merges");
+
+        assert_eq!(merged.fetched_models, ["gpt-7-a", "gpt-7-legacy"]);
+        assert_eq!(slugs(&merged.catalog), ["gpt-7-a", "gpt-7-old", "gpt-7-legacy"]);
+        assert_eq!(merged.catalog["models"][0]["description"], "fresh");
+        assert_eq!(merged.catalog["models"][2]["base_instructions"], "legacy instructions");
+
+        let registry = bundled_registry();
+        registry
+            .install_synced_catalog(&merged.catalog)
+            .expect("merged catalog installs");
+        assert_eq!(
+            registry
+                .profile("gpt-7-legacy")
+                .expect("legacy model routes after reinstall")
+                .base_instructions,
+            "legacy instructions"
+        );
+    }
+
+    #[test]
+    fn synced_catalog_is_rejected_whole_when_a_model_lacks_instructions() {
         let registry = bundled_registry();
         let mut broken = upstream_model("gpt-7-broken", 1);
         broken
@@ -1131,17 +1209,19 @@ mod tests {
             .remove("model_messages");
         let catalog = json!({"models": [upstream_model("gpt-7-test", 0), broken]});
 
-        let err = registry
-            .register_upstream_catalog(&catalog, None)
-            .expect_err("catalog with an unusable model is rejected");
+        let merge_err =
+            merge_synced_model_catalog(None, &catalog).expect_err("merge rejects the catalog");
+        let install_err = registry
+            .install_synced_catalog(&catalog)
+            .expect_err("install rejects the catalog");
 
-        assert!(err.to_string().contains("gpt-7-broken"));
+        assert!(merge_err.to_string().contains("gpt-7-broken"));
+        assert!(install_err.to_string().contains("gpt-7-broken"));
         assert!(registry.profile("gpt-7-test").is_none());
-        assert!(registry.status().upstream_updated_at_ms.is_none());
     }
 
     #[test]
-    fn upstream_legacy_base_instructions_are_used_without_a_template() {
+    fn synced_legacy_base_instructions_stay_out_of_the_public_catalog() {
         let registry = bundled_registry();
         let mut legacy = upstream_model("gpt-7-legacy", 0);
         legacy
@@ -1151,13 +1231,9 @@ mod tests {
         legacy["base_instructions"] = json!("legacy instructions");
 
         registry
-            .register_upstream_catalog(&json!({"models": [legacy]}), None)
-            .expect("legacy catalog registers");
+            .install_synced_catalog(&json!({"models": [legacy]}))
+            .expect("legacy catalog installs");
 
-        let profile = registry
-            .profile("gpt-7-legacy")
-            .expect("legacy model routes");
-        assert_eq!(profile.base_instructions, "legacy instructions");
         let public = registry.public_catalog();
         let item = public["models"]
             .as_array()
@@ -1169,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_catalog_never_registers_account_specific_reserve() {
+    fn synced_catalog_never_registers_account_specific_reserve() {
         let registry = bundled_registry();
         let catalog = json!({"models": [
             {"slug": "gpt-reserve", "base_instructions": "account policy"},
@@ -1177,11 +1253,16 @@ mod tests {
         ]});
 
         let update = registry
-            .register_upstream_catalog(&catalog, None)
-            .expect("catalog registers");
+            .install_synced_catalog(&catalog)
+            .expect("catalog installs");
 
         assert_eq!(update.added, ["gpt-7-test"]);
         assert!(registry.profile("gpt-reserve").is_none());
+        assert!(merge_synced_model_catalog(
+            None,
+            &json!({"models": [{"slug": "gpt-reserve", "base_instructions": "policy"}]})
+        )
+        .is_err());
     }
 
     #[test]

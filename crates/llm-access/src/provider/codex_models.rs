@@ -7,7 +7,6 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use llm_access_codex::models::CodexModelCatalogUpdate;
 use llm_access_core::store::{ProviderCodexRoute, ProviderRouteStore};
 use serde_json::Value;
 
@@ -185,17 +184,6 @@ async fn fetch_codex_models_payload(
         request_activity,
     )
     .await?;
-    // Upstream tailors entries to the requested client version, so only a
-    // catalog fetched at the server's own version feeds the shared registry.
-    if client_version == resolve_codex_client_version(Some(default_codex_client_version)) {
-        if let Err(error) = register_upstream_catalog(&payload, etag.as_deref()) {
-            tracing::warn!(
-                account = %route.account_name,
-                error = %format!("{error:#}"),
-                "upstream Codex model catalog was not registered"
-            );
-        }
-    }
     let payload =
         llm_access_codex::models::normalize_public_model_catalog_value_for_client_version(
             payload,
@@ -206,40 +194,24 @@ async fn fetch_codex_models_payload(
     Ok((payload, etag))
 }
 
-/// Fetch one route's catalog at the server's client version and merge it into
-/// the shared Codex model registry.
-pub(crate) async fn refresh_codex_model_registry(
+/// Fetch one route's raw upstream catalog with the server's own Codex client
+/// identity. Upstream tailors entries to the requested client version, so
+/// callers pass the version the shared registry serves.
+pub(crate) async fn fetch_codex_model_catalog(
     route: &ProviderCodexRoute,
     route_store: Arc<dyn ProviderRouteStore>,
     upstream_base: &str,
-    default_codex_client_version: &str,
-) -> anyhow::Result<CodexModelCatalogUpdate> {
-    let client_version = resolve_codex_client_version(Some(default_codex_client_version));
-    let (payload, etag) = fetch_upstream_codex_catalog(
+    client_version: &str,
+) -> anyhow::Result<(Value, Option<String>)> {
+    Ok(fetch_upstream_codex_catalog(
         route,
         route_store,
         &HeaderMap::new(),
         upstream_base,
-        &client_version,
+        client_version,
         None,
     )
-    .await?;
-    register_upstream_catalog(&payload, etag.as_deref())
-}
-
-fn register_upstream_catalog(
-    payload: &Value,
-    etag: Option<&str>,
-) -> anyhow::Result<CodexModelCatalogUpdate> {
-    let update = llm_access_codex::models::register_upstream_model_catalog(payload, etag)?;
-    if !update.added.is_empty() || !update.updated.is_empty() {
-        tracing::info!(
-            added = ?update.added,
-            updated = ?update.updated,
-            "merged upstream Codex model catalog into the registry"
-        );
-    }
-    Ok(update)
+    .await?)
 }
 
 async fn fetch_upstream_codex_catalog(
@@ -342,8 +314,7 @@ async fn send_codex_models_request(
             header_value(request_headers, "originator")
                 .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
         )
-        .header("version", client_version)
-        .header("x-codex-installation-id", &auth.installation_id);
+        .header("version", client_version);
     if let Some(account_id) = auth.account_id.as_deref() {
         request = request.header("chatgpt-account-id", account_id);
     }

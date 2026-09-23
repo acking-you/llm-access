@@ -28,6 +28,7 @@ import {
   Toolbar,
 } from "../components";
 import { gatewayApi, type InventoryProvider } from "../gateway-api";
+import { ModelCatalogSyncPanel } from "../model-catalog-sync";
 import { openOAuthManagerWindow } from "../oauth-manager";
 import { AccountEditor } from "../account-editor";
 import { GrokBotQuotaSummary } from "../grok-bot-quota";
@@ -307,7 +308,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
   "kiro-models": {
     eyebrow: "KIRO CATALOG",
     title: "Kiro 模型目录",
-    description: "管理内置模型覆盖、自定义别名、目标模型与可选 system prompt。",
+    description: "同步上游模型目录，管理内置模型覆盖、自定义别名、目标模型与可选 system prompt。",
     basePath: "/admin/kiro-gateway/models",
     listKey: "models",
     idField: "model_id",
@@ -318,12 +319,12 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "display_name", label: "显示名" },
       { key: "target_model_id", label: "目标", render: (row) => <span className="mono small">{text(row.target_model_id)}</span> },
       { key: "enabled", label: "状态", render: (row) => <Pill tone={row.enabled ? "success" : "danger"}>{row.enabled ? "enabled" : "disabled"}</Pill> },
-      { key: "builtin", label: "来源", render: (row) => <Pill tone={row.builtin ? "neutral" : "info"}>{row.builtin ? "builtin" : "custom"}</Pill> },
+      { key: "builtin", label: "来源", render: (row) => <Pill tone={row.upstream ? "success" : row.builtin ? "neutral" : "info"}>{row.upstream ? "upstream" : row.builtin ? "builtin" : "custom"}</Pill> },
       { key: "system_prompt_bytes", label: "Prompt", render: (row) => `${compactNumber(row.system_prompt_bytes)} B` },
       { key: "subtract_system_prompt_tokens", label: "减去 Prompt tokens", render: (row) => <Pill tone={row.subtract_system_prompt_tokens ? "success" : "neutral"}>{row.subtract_system_prompt_tokens ? `-${compactNumber(row.system_prompt_token_offset)}` : "off"}</Pill> },
       timeColumn,
     ],
-    create: { label: "创建模型", path: "/admin/kiro-gateway/models", description: "自定义模型必须指向一个内置目标模型。", template: { model_id: "", display_name: "", target_model_id: "claude-sonnet-4-6", system_prompt: null, subtract_system_prompt_tokens: false, system_prompt_token_offset: 5000, enabled: true } },
+    create: { label: "创建模型", path: "/admin/kiro-gateway/models", description: "自定义模型必须指向一个内置或上游同步的目标模型。", template: { model_id: "", display_name: "", target_model_id: "claude-sonnet-4-6", system_prompt: null, subtract_system_prompt_tokens: false, system_prompt_token_offset: 5000, enabled: true } },
   },
   "kiro-upstreams": {
     eyebrow: "ANTHROPIC DIRECT",
@@ -1133,6 +1134,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
               { label: props.kind === "codex-accounts" ? "不可用" : "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
             ]}
           />
+
+          {props.kind === "kiro-models" ? <ModelCatalogSyncPanel provider="kiro" collapsible onSynced={() => void load()} /> : null}
 
           <Panel flush>
         <Toolbar search={search} searchPlaceholder="搜索名称、状态、模型或账号" onSearch={(value) => { setSearch(value); setOffset(0); }}>

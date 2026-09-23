@@ -64,11 +64,12 @@ use super::{
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
         AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
-        CodexResetCreditStore, ManagedAccountStore, ProviderRouteStore, PublicAccessStore,
-        PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
-        UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+        AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
+        AdminReviewQueueStore, CodexResetCreditStore, ManagedAccountStore, ProviderRouteStore,
+        PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
+        PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
     },
+    upstream_model_catalog::UpstreamModelCatalog,
     usage::{
         AdminLegacyKiroProxyMigration, ProxyTrafficQuery, ProxyTrafficSnapshot, ProxyTrafficTotals,
         UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventTotals, UsageFilterOptions,
@@ -885,6 +886,26 @@ impl AdminKiroModelStore for EmptyAdminKiroModelStore {
         _model_id: &str,
     ) -> anyhow::Result<Option<AdminKiroModelProfile>> {
         Ok(None)
+    }
+}
+
+/// Empty upstream model-catalog store used by isolated unit tests.
+pub struct EmptyAdminModelCatalogStore;
+
+#[async_trait]
+impl AdminModelCatalogStore for EmptyAdminModelCatalogStore {
+    async fn get_upstream_model_catalog(
+        &self,
+        _provider_type: ProviderType,
+    ) -> anyhow::Result<Option<UpstreamModelCatalog>> {
+        Ok(None)
+    }
+
+    async fn put_upstream_model_catalog(
+        &self,
+        _catalog: &UpstreamModelCatalog,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("model catalog store is not configured")
     }
 }
 

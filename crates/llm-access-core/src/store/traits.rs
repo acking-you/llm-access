@@ -66,6 +66,7 @@ use super::{
         AuthenticatedKey, CodexRouteResolveReport, KiroRouteResolveReport, ProviderCodexAuthUpdate,
         ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
+    upstream_model_catalog::UpstreamModelCatalog,
     usage::{
         AdminLegacyKiroProxyMigration, KiroLatencyRankingQuery, KiroLatencyRankingSnapshot,
         ProxyTrafficQuery, ProxyTrafficSnapshot, UsageChartPoint, UsageEventPage, UsageEventQuery,
@@ -224,6 +225,22 @@ pub trait AdminKiroModelStore: Send + Sync {
         &self,
         model_id: &str,
     ) -> anyhow::Result<Option<AdminKiroModelProfile>>;
+}
+
+/// Persisted upstream model catalogs that seed provider model registries.
+#[async_trait]
+pub trait AdminModelCatalogStore: Send + Sync {
+    /// Load the persisted catalog for one provider.
+    async fn get_upstream_model_catalog(
+        &self,
+        provider_type: ProviderType,
+    ) -> anyhow::Result<Option<UpstreamModelCatalog>>;
+
+    /// Create or replace the persisted catalog for one provider.
+    async fn put_upstream_model_catalog(
+        &self,
+        catalog: &UpstreamModelCatalog,
+    ) -> anyhow::Result<()>;
 }
 
 /// Provider route/account resolution used by data-plane dispatch.

@@ -9,7 +9,7 @@ use std::{
 use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
 use llm_access_kiro::anthropic::{converter::EffortSchemaPath, types::MessagesRequest};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(test)]
@@ -143,18 +143,19 @@ pub(super) fn clear_kiro_runtime_capability_cache_for_tests() {
     clear_kiro_feature_config_cache_for_tests();
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ListAvailableModelsResponse {
+pub(crate) struct ListAvailableModelsResponse {
     #[serde(default)]
     pub models: Vec<AvailableModel>,
+    #[serde(skip_serializing)]
     next_token: Option<String>,
     pub default_model_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct AvailableModel {
+pub(crate) struct AvailableModel {
     pub model_id: String,
     pub model_name: Option<String>,
     pub description: Option<String>,
@@ -165,9 +166,9 @@ pub(super) struct AvailableModel {
     pub additional_model_request_fields_schema: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct ModelTokenLimits {
+pub(crate) struct ModelTokenLimits {
     pub max_input_tokens: Option<u64>,
     pub max_output_tokens: Option<u64>,
 }
@@ -180,12 +181,7 @@ pub(super) async fn resolve_kiro_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
 ) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
-    // An explicitly replaced Runtime must not contact an unrelated production
-    // control plane. Integrators can supply the corresponding management URL.
-    if (std::env::var_os("KIRO_RUNTIME_UPSTREAM_BASE_URL").is_some()
-        || std::env::var_os("KIRO_UPSTREAM_BASE_URL").is_some())
-        && std::env::var_os(KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV).is_none()
-    {
+    if control_plane_isolated() {
         return Ok(None);
     }
     let key = format!(
@@ -212,6 +208,29 @@ pub(super) async fn resolve_kiro_model_catalog(
     let catalog = fetch_model_catalog(route, route_store).await?;
     *cached = Some((Instant::now(), catalog.clone()));
     Ok(Some(catalog))
+}
+
+/// Fetch one route's complete model catalog for an operator sync, bypassing
+/// the per-route discovery cache.
+pub(crate) async fn fetch_kiro_model_catalog_for_sync(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> anyhow::Result<ListAvailableModelsResponse> {
+    if control_plane_isolated() {
+        bail!(
+            "the Kiro control plane is disabled because the Runtime upstream is overridden \
+             without {KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV}"
+        );
+    }
+    fetch_model_catalog(route, route_store).await
+}
+
+/// An explicitly replaced Runtime must not contact an unrelated production
+/// control plane. Integrators can supply the corresponding management URL.
+fn control_plane_isolated() -> bool {
+    (std::env::var_os("KIRO_RUNTIME_UPSTREAM_BASE_URL").is_some()
+        || std::env::var_os("KIRO_UPSTREAM_BASE_URL").is_some())
+        && std::env::var_os(KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV).is_none()
 }
 
 pub(super) async fn resolve_kiro_runtime_capabilities(
@@ -388,7 +407,9 @@ pub(super) async fn public_models(
         .into_iter()
         .filter(|model| model.enabled)
     {
-        let target = llm_access_kiro::anthropic::converter::map_model(&managed.target_model_id)
+        let target = deps
+            .kiro_model_registry
+            .upstream_model_id(&managed.target_model_id)
             .unwrap_or(managed.target_model_id.clone());
         if let Some(model) = models.get(&target) {
             data.insert(

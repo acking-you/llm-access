@@ -3,6 +3,8 @@ import { queryString } from "./model";
 import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 const ADMIN_TOKEN_KEY = "llm-access-console-admin-token";
+// A Kiro sync may try several accounts, each bounded server-side at 30 seconds.
+const MODEL_CATALOG_SYNC_TIMEOUT_MS = 130_000;
 
 function configuredBase(): string {
   const raw = import.meta.env.VITE_LLM_ACCESS_ADMIN_BASE as string | undefined;
@@ -127,6 +129,19 @@ export const gatewayApi = {
   proxyBindings: () => request<JsonObject>("/admin/llm-gateway/proxy-bindings"),
   models: () => request<JsonObject>("/admin/kiro-gateway/models"),
   codexModelCatalog: () => request<JsonObject>("/admin/llm-gateway/model-catalog"),
+  syncCodexModelCatalog: (accountName = "") =>
+    request<JsonObject>(
+      `/admin/llm-gateway/model-catalog/sync${queryString({ account_name: accountName.trim() })}`,
+      json("POST"),
+      { timeoutMs: MODEL_CATALOG_SYNC_TIMEOUT_MS },
+    ),
+  kiroModelCatalog: () => request<JsonObject>("/admin/kiro-gateway/model-catalog"),
+  syncKiroModelCatalog: (accountName = "") =>
+    request<JsonObject>(
+      `/admin/kiro-gateway/model-catalog/sync${queryString({ account_name: accountName.trim() })}`,
+      json("POST"),
+      { timeoutMs: MODEL_CATALOG_SYNC_TIMEOUT_MS },
+    ),
   model: (modelId: string) =>
     request<JsonObject>(`/admin/kiro-gateway/models/${encodeURIComponent(modelId)}`),
   upstreams: () => request<JsonObject>("/admin/kiro-gateway/anthropic-upstreams"),

@@ -11927,25 +11927,28 @@ async fn codex_models_fetches_upstream_with_runtime_client_version() {
 }
 
 #[tokio::test]
-async fn codex_model_registry_refresh_registers_upstream_models_at_server_version() {
+async fn codex_model_catalog_fetch_uses_the_server_client_identity_without_registering() {
+    let captured = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
     let queries = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
-    let captured = Arc::clone(&queries);
-    // The registry is process-wide; the probe's minimum version keeps it out
-    // of every public catalog that other tests inspect.
+    let (captured_headers, captured_queries) = (Arc::clone(&captured), Arc::clone(&queries));
     let app = Router::new().route(
         "/v1/models",
         get(move |request: Request<Body>| {
-            let captured = Arc::clone(&captured);
+            let (headers, queries) = (Arc::clone(&captured_headers), Arc::clone(&captured_queries));
             async move {
-                captured
+                headers
+                    .lock()
+                    .expect("captured headers")
+                    .push(request.headers().clone());
+                queries
                     .lock()
                     .expect("captured queries")
                     .push(request.uri().query().map(ToString::to_string));
                 (
-                    [(header::ETAG, r#""registry-probe""#)],
+                    [(header::ETAG, r#""catalog-probe""#)],
                     Json(json!({"models": [{
-                        "slug": "gpt-registry-probe",
-                        "minimal_client_version": "99.0.0",
+                        "slug": "gpt-fetch-probe",
+                        "minimal_client_version": "0.155.0",
                         "model_messages": {"instructions_template": "probe instructions"}
                     }]})),
                 )
@@ -11962,26 +11965,36 @@ async fn codex_model_registry_refresh_registers_upstream_models_at_server_versio
             .expect("serve fake upstream");
     });
 
-    let update = super::refresh_codex_model_registry(
+    let (catalog, etag) = super::fetch_codex_model_catalog(
         &codex_route_for_account("codex-a", "upstream-token"),
         static_codex_route_store(),
         &upstream_base,
         "0.155.1",
     )
     .await
-    .expect("registry refresh");
+    .expect("catalog fetch");
     server.abort();
 
-    assert_eq!(update.added, ["gpt-registry-probe"]);
+    assert_eq!(catalog["models"][0]["slug"], "gpt-fetch-probe");
+    assert_eq!(etag.as_deref(), Some(r#""catalog-probe""#));
     assert_eq!(queries.lock().expect("captured queries").as_slice(), [Some(
         "client_version=0.155.1".to_string()
     )]);
-    let profile = llm_access_codex::models::codex_model_transport_profile("gpt-registry-probe")
+    let headers = captured.lock().expect("captured headers");
+    let header = |name: &str| {
+        headers[0]
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(ToString::to_string)
+    };
+    assert_eq!(header("authorization").as_deref(), Some("Bearer upstream-token"));
+    assert_eq!(header("version").as_deref(), Some("0.155.1"));
+    assert_eq!(header("user-agent").as_deref(), Some("codex_cli_rs/0.155.1"));
+    assert!(header("originator").is_some());
+    assert!(header("x-codex-installation-id").is_none());
+    assert!(llm_access_codex::models::codex_model_transport_profile("gpt-fetch-probe")
         .expect("registry loads")
-        .expect("probe model is routable");
-    assert_eq!(profile.base_instructions, "probe instructions");
-    let status = llm_access_codex::models::codex_model_catalog_status().expect("registry status");
-    assert_eq!(status.upstream_etag.as_deref(), Some(r#""registry-probe""#));
+        .is_none());
 }
 
 #[test]

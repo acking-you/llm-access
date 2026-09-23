@@ -1,7 +1,7 @@
 //! Codex/Kiro model-catalog and cross-provider token-price administration.
 
 use super::*;
-use crate::codex_model_catalog::CodexModelCatalogRefresher;
+use crate::model_catalog_sync::{self, ModelCatalogSyncError};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpsertModelTokenPriceRequest {
@@ -13,49 +13,127 @@ pub(crate) struct UpsertModelTokenPriceRequest {
     pub(crate) output_price_per_million_usd: f64,
 }
 
-pub(crate) async fn get_admin_codex_model_catalog(headers: HeaderMap) -> Response {
-    if let Err(response) = ensure_admin_access(&headers) {
-        return response.into_response();
-    }
-    match llm_access_codex::models::codex_model_catalog_status() {
-        Ok(status) => Json(status).into_response(),
-        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
+/// Optional account whose credentials fetch the upstream model catalog.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ModelCatalogSyncQuery {
+    account_name: Option<String>,
+}
+
+impl ModelCatalogSyncQuery {
+    fn account_name(&self) -> Option<&str> {
+        self.account_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
     }
 }
 
-pub(crate) async fn refresh_admin_codex_model_catalog(
+pub(crate) async fn get_admin_codex_model_catalog(
     State(state): State<HttpState>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    let update = match CodexModelCatalogRefresher::from_http_state(&state)
-        .refresh_once()
+    match model_catalog_sync::codex_model_catalog_view(state.admin_model_catalog_store.as_ref())
         .await
     {
-        Ok(Some(update)) => update,
-        Ok(None) => {
-            return AdminHttpError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: "No active Codex account is available to fetch the model catalog"
-                    .to_string(),
-            }
-            .into_response()
-        },
+        Ok(view) => Json(view).into_response(),
         Err(err) => {
-            return AdminHttpError {
+            tracing::error!(error = %format!("{err:#}"), "failed to load the Codex model catalog");
+            internal_error("Failed to load the Codex model catalog").into_response()
+        },
+    }
+}
+
+pub(crate) async fn sync_admin_codex_model_catalog(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<ModelCatalogSyncQuery>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let outcome =
+        match model_catalog_sync::sync_codex_model_catalog(&state, query.account_name()).await {
+            Ok(outcome) => outcome,
+            Err(err) => return model_catalog_sync_error(err).into_response(),
+        };
+    match model_catalog_sync::codex_model_catalog_view(state.admin_model_catalog_store.as_ref())
+        .await
+    {
+        Ok(catalog) => {
+            Json(serde_json::json!({ "result": outcome, "catalog": catalog })).into_response()
+        },
+        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
+    }
+}
+
+pub(crate) async fn get_admin_kiro_model_catalog(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match model_catalog_sync::kiro_model_catalog_view(state.admin_model_catalog_store.as_ref())
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => {
+            tracing::error!(error = %format!("{err:#}"), "failed to load the Kiro model catalog");
+            internal_error("Failed to load the Kiro model catalog").into_response()
+        },
+    }
+}
+
+pub(crate) async fn sync_admin_kiro_model_catalog(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<ModelCatalogSyncQuery>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let outcome =
+        match model_catalog_sync::sync_kiro_model_catalog(&state, query.account_name()).await {
+            Ok(outcome) => outcome,
+            Err(err) => return model_catalog_sync_error(err).into_response(),
+        };
+    match model_catalog_sync::kiro_model_catalog_view(state.admin_model_catalog_store.as_ref())
+        .await
+    {
+        Ok(catalog) => {
+            Json(serde_json::json!({ "result": outcome, "catalog": catalog })).into_response()
+        },
+        Err(_) => internal_error("Failed to load the Kiro model catalog").into_response(),
+    }
+}
+
+fn model_catalog_sync_error(error: ModelCatalogSyncError) -> AdminHttpError {
+    match error {
+        ModelCatalogSyncError::AccountNotFound(name) => AdminHttpError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("Account `{name}` was not found"),
+        },
+        ModelCatalogSyncError::NoAccount(message) => AdminHttpError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.to_string(),
+        },
+        ModelCatalogSyncError::Upstream(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "upstream model catalog sync failed");
+            AdminHttpError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!("{err:#}"),
             }
-            .into_response()
         },
-    };
-    match llm_access_codex::models::codex_model_catalog_status() {
-        Ok(status) => {
-            Json(serde_json::json!({ "update": update, "status": status })).into_response()
+        ModelCatalogSyncError::Internal(err) => {
+            tracing::error!(error = %format!("{err:#}"), "model catalog sync failed");
+            AdminHttpError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: err.to_string(),
+            }
         },
-        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
     }
 }
 
@@ -281,6 +359,7 @@ fn admin_kiro_model_summary(model: crate::kiro_models::ManagedKiroModel) -> Admi
         target_model_id: model.target_model_id,
         enabled: model.enabled,
         builtin: model.builtin,
+        upstream: model.upstream,
         overridden: model.overridden,
         system_prompt_bytes,
         system_prompt_sha256,

@@ -576,6 +576,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_gpt6_sol_luna_pricing",
         sql: include_str!("../migrations/postgres/0110_codex_gpt6_sol_luna_pricing.sql"),
     },
+    SqlMigration {
+        version: 111,
+        name: "upstream_model_catalogs",
+        sql: include_str!("../migrations/postgres/0111_upstream_model_catalogs.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
@@ -861,6 +866,22 @@ mod tests {
         assert!(migration
             .sql
             .contains("ON CONFLICT (provider_type, model) DO NOTHING"));
+    }
+
+    #[test]
+    fn postgres_migration_111_keeps_one_synced_catalog_per_provider() {
+        let migration = super::postgres_migrations()
+            .iter()
+            .find(|migration| migration.version == 111)
+            .expect("migration 111 registered");
+
+        assert_eq!(migration.name, "upstream_model_catalogs");
+        assert!(migration
+            .sql
+            .contains("CREATE TABLE IF NOT EXISTS llm_upstream_model_catalogs"));
+        assert!(migration
+            .sql
+            .contains("provider_type TEXT PRIMARY KEY CHECK (provider_type IN ('codex', 'kiro'))"));
     }
 
     #[test]

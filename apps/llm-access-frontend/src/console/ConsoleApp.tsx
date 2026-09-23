@@ -29,6 +29,7 @@ import { App as AiReviewConsole } from "../App";
 import { abortPendingRouteRequests } from "../request-lifecycle";
 import { useTheme } from "../theme";
 import { gatewayApi } from "./gateway-api";
+import { CodexModelsPage } from "./pages/CodexModelsPage";
 import { InventoryPage, type InventoryKind } from "./pages/InventoryPage";
 import { JournalPage } from "./pages/JournalPage";
 import { KiroRuntimePage } from "./pages/KiroRuntimePage";
@@ -53,6 +54,7 @@ type RouteId =
   | "codex-keys"
   | "codex-accounts"
   | "codex-groups"
+  | "codex-models"
   | "requests"
   | "kiro-runtime"
   | "kiro-accounts"
@@ -92,6 +94,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "codex-keys", path: "/console/codex/keys", label: "Codex Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
   { id: "codex-accounts", path: "/console/codex/accounts", label: "Codex 账号池", description: "套餐、健康、限流与代理", icon: Users, group: "Codex" },
   { id: "codex-groups", path: "/console/codex/groups", label: "Codex 账号组", description: "Key 使用的稳定账号集合", icon: Boxes, group: "Codex" },
+  { id: "codex-models", path: "/console/codex/models", label: "模型目录", description: "上游模型目录同步与路由注册", icon: Sparkles, group: "Codex" },
   { id: "requests", path: "/console/codex/requests", label: "申请与贡献", description: "Key、账号贡献与赞助队列", icon: ShieldCheck, group: "Codex" },
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
   { id: "kiro-accounts", path: "/console/kiro/accounts", label: "Kiro 账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
@@ -309,6 +312,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "runtime-settings": return <SettingsPage />;
     case "model-pricing": return <PricingPage />;
     case "codex-turn-state": return <TurnStatePage />;
+    case "codex-models": return <CodexModelsPage />;
     case "proxies": return <ProxiesPage />;
     default: return <OverviewPage onNavigate={navigate} />;
   }

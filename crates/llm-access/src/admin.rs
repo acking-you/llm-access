@@ -204,6 +204,8 @@ pub(crate) struct AdminKiroModelSummary {
     target_model_id: String,
     enabled: bool,
     builtin: bool,
+    /// Built-in model that came from the synced upstream catalog.
+    upstream: bool,
     overridden: bool,
     system_prompt_bytes: usize,
     system_prompt_sha256: Option<String>,
