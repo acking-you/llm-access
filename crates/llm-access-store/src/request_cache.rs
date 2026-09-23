@@ -606,19 +606,19 @@ mod codex_image_cache_tests {
 }
 
 impl RequestCache {
-    // v3: authenticated-key payloads gained the reviewed-moderation fallback
-    // bit. Do not decode pre-migration entries as fallback-disabled for six hours.
-    const AUTH_CACHE_NAMESPACE: &str = "auth:v3";
+    // v4: migration 0112 disables previously implicit turn-state admission.
+    // Never authenticate with pre-migration enabled-key cache entries.
+    const AUTH_CACHE_NAMESPACE: &str = "auth:v4";
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v12: migration 0107 raises idle retention to the ticket lifetime.
+    // v13: migration 0112 disables the background turn-state collector.
     // Older independently deployed services can still mirror pre-migration
     // runtime records; never reuse those entries after the migration.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v12";
-    // v5: three-state Fast policy must not reuse snapshots containing only the old
-    // boolean.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v5";
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v13";
+    // v6: migration 0112 disables turn-state admission in existing routes.
+    // Never dispatch using a pre-migration snapshot with the switch enabled.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v6";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let connection = RequestCacheConnection::new(&config.url)?;
@@ -1354,10 +1354,10 @@ mod tests {
         })
         .expect("build request cache");
 
-        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v3:secret-hash".to_string());
+        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v4:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v5:codex:key-1".to_string()
+            "llma:test:req:v6:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1414,7 +1414,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v12".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v13".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 
