@@ -80,7 +80,8 @@ impl Provider for GrokBotProvider {
     }
 
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
-        let model = models::resolve_model(body.model.as_deref().unwrap_or("default")).to_owned();
+        let model = models::resolve_model(body.model.as_deref().unwrap_or(models::DEFAULT_MODEL))
+            .to_owned();
         let mut request =
             match request::prepare(&body, &model, ctx.session_id.as_deref().unwrap_or(&ctx.req_id))
             {

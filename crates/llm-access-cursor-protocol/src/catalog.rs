@@ -47,14 +47,12 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         model["context_window"] = json!(crate::providers::grok_bot::models::context_window(
             crate::providers::grok_bot::models::resolve_model(id)
         ));
-        model["catalog_source"] = json!(if matches!(
-            id.strip_prefix("grok-bot:").unwrap_or(id),
-            "grok-4.6" | "grok-4.7"
-        ) {
-            "configured_shared_alias"
-        } else {
-            "inference_verified_2026_09_20"
-        });
+        model["catalog_source"] =
+            json!(if id.strip_prefix("grok-bot:").unwrap_or(id) == "grok-4.7" {
+                "configured_shared_alias"
+            } else {
+                "inference_verified_2026_09_20"
+            });
         let raw = crate::providers::grok_bot::models::resolve_model(id);
         if let Some(parameter) = crate::providers::grok_bot::models::effort_parameter(raw) {
             model["supports_reasoning_effort"] = json!(true);

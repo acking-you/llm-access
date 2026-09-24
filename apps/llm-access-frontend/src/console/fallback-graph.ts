@@ -484,7 +484,7 @@ export function newManagedRoute(
     provider,
     model:
       provider === "grok_bot"
-        ? "default"
+        ? "grok-4.6"
         : provider === "antigravity"
           ? ""
           : "grok-4.7",

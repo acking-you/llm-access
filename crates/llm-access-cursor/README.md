@@ -75,10 +75,10 @@ including old persisted snapshots. A Bot-only key also accepts unprefixed
 verified IDs. The catalog entry's `name` is the request ID; parameters are
 separate from that ID.
 
-Ordinary `grok-4.7` / `grok-4.6` requests include Bot's `default` model in the
+Ordinary `grok-4.7` / `grok-4.6` requests include Bot's named `grok-4.6` model in the
 shared quota-aware account pool described below. For other configured models,
 authenticated moderation/per-key fallback exhausts the eligible Cursor/Grok
-accounts before trying `grok-bot:default` with the same key/group's Bot accounts.
+accounts before trying `grok-bot:grok-4.6` with the same key/group's Bot accounts.
 If those fail, the outer configured chain continues. Explicit transport prefixes
 remain pins. This does not authorize accounts outside a key's group or bypass
 formal review, RPM or concurrency policy.
@@ -86,7 +86,7 @@ formal review, RPM or concurrency policy.
 Both interfaces support streaming and buffered JSON:
 
 ```json
-{"model":"grok-bot:default","max_tokens":1024,"stream":true,
+{"model":"grok-bot:grok-4.6","max_tokens":1024,"stream":true,
  "messages":[{"role":"user","content":"Hello"}]}
 ```
 
@@ -114,12 +114,20 @@ restrictions, forced tool choices and state-only `previous_response_id`
 requests return a request error; send the full conversation history.
 
 The catalog proves inference access, not identical tool support on every model.
-Live tool and hosted-search/fetch acceptance used `grok-bot:grok-4.6`.
-On 2026-09-21, `default` and Haiku tool-bearing requests returned upstream
-`ERROR_PROVIDER_ERROR` / 429. The `default` limitation was reproduced on
-2026-09-25, while ordinary `grok-4.7` pool requests successfully selected Bot
-`default` for buffered Responses and streaming Messages. Those failures remain
-visible and allow the configured outer fallback chain to continue.
+Bot defaults to the named `grok-4.6` model, including new console route presets.
+On 2026-09-25, direct Bot inference resolved it to `cursor-grok-4.6-high-fast`
+and returned a native function call. Direct `grok-4.7` tool inference returned
+`ERROR_PROVIDER_ERROR` with an inner provider status of 422, so the shared
+`grok-4.7` alias maps to Bot's verified `grok-4.6` model. Cursor and Grok Build
+retain their own Grok 4.7 mapping.
+A local canary with real authorized accounts also completed buffered Responses,
+streaming Messages, and full function-call/result round trips on both APIs using
+the bare `grok-4.7` pool entry. Account usage identified the Grok Bot account and
+resolved model `cursor-grok-4.6-medium-fast`.
+Explicit `grok-bot:default` still requests the upstream-selected model. Its
+tool-bearing requests returned upstream 429 on 2026-09-21 and 2026-09-25;
+ordinary text requests succeeded. These errors remain visible to the configured
+outer fallback chain. Existing route configurations are not rewritten.
 
 Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
 sets `RequestedModel` (the example context parameter belongs to GPT-5.6 Luna).
@@ -282,7 +290,7 @@ String-valued upstream validation errors are also retained in diagnostics.
 
 The bare `grok-4.7` model (and legacy `grok-4.6` alias) shares the
 key-authorized Cursor, Grok Build and Grok Bot account pool. Bot calls use
-its upstream `default` model. Fixed-account and group restrictions still apply.
+the named `grok-4.6` model. Fixed-account and group restrictions still apply.
 Known exhausted accounts are skipped. The highest remaining-allowance band wins;
 within the same ten-percentage-point band a key/session/account hash keeps
 selection stable, without storing conversation data. Unknown or expired quota
@@ -292,7 +300,7 @@ Account RPM/concurrency and credentials remain enforced by each adapter.
 Pre-output replay-safe failures can exhaust the other authorized transports;
 committed output and nonportable continuations cannot switch transports.
 
-Use `cursor:grok-4.7`, `grok:grok-4.7`, or `grok-bot:default` to pin a
+Use `cursor:grok-4.7`, `grok:grok-4.7`, or `grok-bot:grok-4.6` to pin a
 transport. Prefixes never bypass account eligibility. Cursor resolves the shared
 alias to its catalog model and effort tier. Messages and Responses use the same
 transport resolver.
