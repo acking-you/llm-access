@@ -41,7 +41,7 @@ impl Drop for PersistenceEnv {
 
 #[test]
 fn get_or_create_reuses_conversation_id() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let a = get_or_create("sess-1");
     let b = get_or_create("sess-1");
@@ -51,7 +51,7 @@ fn get_or_create_reuses_conversation_id() {
 
 #[test]
 fn checkpoint_and_blobs_round_trip() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let _ = get_or_create("sess-2");
     save_checkpoint("sess-2", vec![0x0a, 0x02, 0x01, 0x02]);
@@ -70,7 +70,7 @@ fn checkpoint_and_blobs_round_trip() {
 
 #[test]
 fn clear_checkpoint_drops_state_but_keeps_conversation_id() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let created = get_or_create("sess-clear");
     save_checkpoint("sess-clear", vec![0x0a, 0x02, 0x01, 0x02]);
@@ -94,7 +94,7 @@ fn build_run_request_replays_checkpoint_and_blobs() {
         client::build_run_request_with_continuation, model::resolve_cursor_model,
     };
 
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     save_checkpoint("sess-build", vec![0x08, 0x01]);
     let mut blobs = HashMap::new();
@@ -121,7 +121,7 @@ fn build_run_request_replays_checkpoint_and_blobs() {
 
 #[test]
 fn checkpoint_reloads_from_disk_after_memory_drop() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
     save_checkpoint("sess-persist", vec![0x0a, 0x03]);
     drop_unpinned_in_memory_for_test();
@@ -132,7 +132,7 @@ fn checkpoint_reloads_from_disk_after_memory_drop() {
 
 #[test]
 fn expired_in_memory_binding_is_not_resurrected_from_disk_snapshot() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let session = "sess-expired-memory-authoritative";
@@ -162,7 +162,7 @@ fn expired_in_memory_binding_is_not_resurrected_from_disk_snapshot() {
 
 #[test]
 fn persisted_snapshot_owner_must_match_requested_session() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let requested = "sess-owner-requested";
@@ -188,7 +188,7 @@ fn persisted_snapshot_owner_must_match_requested_session() {
 
 #[test]
 fn persisted_snapshot_rejects_kv_hard_limit_before_replay() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let requested = "sess-persist-limit";
@@ -217,7 +217,7 @@ fn persisted_snapshot_rejects_kv_hard_limit_before_replay() {
 
 #[test]
 fn reset_overwrites_poisoned_binding_instead_of_only_deleting() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
     save_checkpoint("sess-reset", vec![0xaa]);
     merge_blobs("sess-reset", &HashMap::from([(vec![0x01], vec![0x02])]));
@@ -232,7 +232,7 @@ fn reset_overwrites_poisoned_binding_instead_of_only_deleting() {
 
 #[test]
 fn continuation_rotates_oversized_store_even_with_referenced_blobs() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let session = "sess-kv-gc";
     let original = get_or_create(session).conversation_id;
@@ -256,7 +256,7 @@ fn continuation_rotates_oversized_store_even_with_referenced_blobs() {
 
 #[test]
 fn oversized_store_rotation_does_not_replay_nested_blob_payloads() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let session = "sess-kv-nested-gc";
     let original = get_or_create(session).conversation_id;
@@ -282,7 +282,7 @@ fn oversized_store_rotation_does_not_replay_nested_blob_payloads() {
 
 #[test]
 fn continuation_rotates_when_oversized_checkpoint_has_no_known_references() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let session = "sess-kv-rotate";
     let original = get_or_create(session).conversation_id;
@@ -307,7 +307,7 @@ fn continuation_rotates_when_oversized_checkpoint_has_no_known_references() {
 #[test]
 fn persisted_conversation_files_are_owner_only() {
     use std::os::unix::fs::PermissionsExt;
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let env = PersistenceEnv::new();
     save_checkpoint("sess-mode", vec![0x01]);
     let meta = std::fs::metadata(env.path()).unwrap();
@@ -326,7 +326,7 @@ fn persisted_conversation_files_are_owner_only() {
 
 #[test]
 fn deferred_eviction_delete_does_not_remove_reloaded_binding() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let session = "sess-deferred-delete";
@@ -454,7 +454,7 @@ fn deferred_eviction_delete_does_not_remove_reloaded_binding() {
 
 #[test]
 fn persisted_sweep_preserves_a_recent_in_memory_binding() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let session = "sess-live-sweep";
@@ -473,7 +473,7 @@ fn persisted_sweep_preserves_a_recent_in_memory_binding() {
 
 #[test]
 fn expire_abandoned_disk_conversations_ignores_memory_map() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
     save_checkpoint("sess-stale-disk", vec![0x02]);
     let path = persist_path("sess-stale-disk").expect("path");
@@ -488,7 +488,7 @@ fn expire_abandoned_disk_conversations_ignores_memory_map() {
 
 #[test]
 fn persisted_conversation_sweep_is_not_run_for_every_request() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let _ = get_or_create("sweep-a");
@@ -503,7 +503,7 @@ fn persisted_conversation_sweep_is_not_run_for_every_request() {
 
 #[test]
 fn pinned_live_conversation_survives_idle_eviction() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let original = get_or_create("sess-pinned");
     let lease = pin("sess-pinned", &original.conversation_id).expect("current binding must pin");
@@ -529,7 +529,7 @@ fn pinned_live_conversation_survives_idle_eviction() {
 
 #[test]
 fn checkpoint_save_rejects_a_rebound_conversation() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     reset_for_test();
     let original = get_or_create("sess-rebound");
     reset("sess-rebound");
@@ -547,7 +547,7 @@ fn checkpoint_save_rejects_a_rebound_conversation() {
 
 #[test]
 fn conditional_checkpoint_save_reports_disk_failure() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let env = PersistenceEnv::new();
     env.block_persistence_at("not-a-directory");
     let created = get_or_create("sess-disk-failure");
@@ -585,7 +585,7 @@ fn conditional_checkpoint_save_reports_disk_failure() {
 
 #[test]
 fn conditional_clear_rolls_back_memory_when_disk_write_fails() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let env = PersistenceEnv::new();
     save_checkpoint("sess-clear-failure", vec![0x0a, 0x01]);
     let binding = continuation_for(Some("sess-clear-failure"))
@@ -607,7 +607,7 @@ fn conditional_clear_rolls_back_memory_when_disk_write_fails() {
 
 #[test]
 fn serialized_writer_persists_the_latest_checkpoint() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let session = "sess-persist-order";
@@ -632,7 +632,7 @@ fn serialized_writer_persists_the_latest_checkpoint() {
 
 #[test]
 fn conditional_stale_binding_cannot_overwrite_rotated_disk_state() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
 
     let session = "sess-persist-rotation-order";
@@ -679,7 +679,7 @@ fn seed_sized_conversation(session_id: &str, payload_bytes: usize) {
 
 #[test]
 fn resident_total_stays_within_the_configured_budget() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _budget = TotalBudgetEnv::set(300);
     reset_for_test();
 
@@ -697,7 +697,7 @@ fn resident_total_stays_within_the_configured_budget() {
 
 #[test]
 fn total_budget_eviction_drops_least_recently_used_first() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _budget = TotalBudgetEnv::set(250);
     reset_for_test();
 
@@ -724,7 +724,7 @@ fn total_budget_eviction_drops_least_recently_used_first() {
 
 #[test]
 fn total_budget_eviction_keeps_a_pinned_live_binding() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _budget = TotalBudgetEnv::set(150);
     reset_for_test();
 
@@ -747,7 +747,7 @@ fn total_budget_eviction_keeps_a_pinned_live_binding() {
 
 #[test]
 fn total_budget_eviction_never_drops_the_session_being_touched() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     // A single entry already exceeds this budget.
     let _budget = TotalBudgetEnv::set(10);
     reset_for_test();
@@ -763,7 +763,7 @@ fn total_budget_eviction_never_drops_the_session_being_touched() {
 
 #[test]
 fn total_budget_eviction_removes_the_persisted_snapshot() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let env = PersistenceEnv::new();
     let _budget = TotalBudgetEnv::set(150);
 
@@ -793,7 +793,7 @@ fn soft_byte_ceiling_leaves_room_for_concurrent_bindings() {
 
 #[test]
 fn last_lease_release_evicts_over_budget_idle_bindings_without_another_request() {
-    let _guard = STORE_TEST_LOCK.lock().unwrap();
+    let _guard = enable_persistence_for_test();
     let _env = PersistenceEnv::new();
     let _budget = TotalBudgetEnv::set(150);
     seed_sized_conversation("release-a", 100);
@@ -812,4 +812,59 @@ fn last_lease_release_evicts_over_budget_idle_bindings_without_another_request()
     assert!(store_lock().map.contains_key("release-b"));
     drop(lease_b);
     assert!(store_lock().pins.is_empty());
+}
+
+#[test]
+fn disabled_by_default_never_retains_or_reloads_conversation_payloads() {
+    let _guard = enable_persistence_for_test();
+    let _env = PersistenceEnv::new();
+    let old = get_or_create("old-persisted-session");
+    save_checkpoint("old-persisted-session", vec![7; 1024]);
+    let path = persist_path("old-persisted-session").unwrap();
+    let new_path = persist_path("new-session").unwrap();
+    let original_file = std::fs::read(&path).unwrap();
+    TEST_PERSISTENCE_ENABLED.store(false, Ordering::Relaxed);
+    assert!(!crate::config::cursor_conversation_persistence_enabled());
+    reset_for_test();
+    // Parallel live-driver fixtures may still own pinned entries. Disabled
+    // retention must add no entries or payloads to that pre-existing state.
+    let baseline = {
+        let store = store_lock();
+        (store.map.len(), store.order.len(), store.pins.len(), store_resident_bytes(&store))
+    };
+    for session in ["old-persisted-session", "new-session"] {
+        let first = continuation_for(Some(session));
+        assert!(!first.has_checkpoint);
+        assert!(first.conversation_state.is_empty());
+        assert!(first.pre_fetched_blobs.is_empty());
+        let id = first.conversation_id.unwrap();
+        assert_ne!(id, old.conversation_id);
+        let lease = pin(session, &id).expect("active Run can still proceed");
+        save_checkpoint(session, vec![1; 1024]);
+        let blobs = HashMap::from([(vec![1], vec![2; 1024])]);
+        merge_blobs(session, &blobs);
+        assert_eq!(
+            save_checkpoint_if_current(session, &id, vec![3; 1024]),
+            ConditionalPersist::Saved
+        );
+        assert_eq!(merge_blobs_if_current(session, &id, &blobs), ConditionalPersist::Saved);
+        assert_eq!(clear_checkpoint_if_current(session, &id), ConditionalPersist::Saved);
+        clear_checkpoint(session);
+        reset(session);
+        drop(lease);
+        assert!(get(session).is_none());
+        assert_ne!(continuation_for(Some(session)).conversation_id.as_deref(), Some(id.as_str()));
+    }
+    let store = store_lock();
+    assert!(store.map.len() <= baseline.0);
+    assert!(store.order.len() <= baseline.1);
+    assert!(store.pins.len() <= baseline.2);
+    assert!(store_resident_bytes(&store) <= baseline.3);
+    for session in ["old-persisted-session", "new-session"] {
+        assert!(!store.map.contains_key(session));
+        assert!(!store.pins.contains_key(session));
+    }
+    drop(store);
+    assert_eq!(std::fs::read(path).unwrap(), original_file);
+    assert!(!new_path.exists());
 }

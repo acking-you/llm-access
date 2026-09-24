@@ -495,10 +495,11 @@ impl CursorHttpClient {
         // an earlier snapshot.  A KV-overflow normalization in that gap binds
         // this request to a fresh conversation; replay the complete history
         // rather than sending the stale delta against an empty checkpoint.
-        let binding_rotated = continuation_binding_changed(
-            options.expected_conversation_id,
-            continuation.conversation_id.as_deref(),
-        );
+        let binding_rotated = super::conversation::persistence_enabled()
+            && continuation_binding_changed(
+                options.expected_conversation_id,
+                continuation.conversation_id.as_deref(),
+            );
         let request_prompt =
             if binding_rotated { options.reset_user_text.unwrap_or(prompt) } else { prompt };
         let request_images =

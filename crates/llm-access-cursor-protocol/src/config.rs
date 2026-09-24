@@ -22,6 +22,14 @@ fn parse_env_bool(raw: &str) -> bool {
     matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
 }
 
+/// Retain Cursor conversation checkpoints and KV blobs between completed runs.
+/// Disabled by default to avoid resident conversation payloads and disk writes.
+/// Active Run/tool-exchange state is independent of this startup setting.
+pub fn cursor_conversation_persistence_enabled() -> bool {
+    non_empty_env("CCP_CURSOR_CONVERSATION_PERSISTENCE_ENABLED")
+        .is_some_and(|value| parse_env_bool(&value))
+}
+
 /// Grok's OpenAI-compatible data-plane endpoint.
 pub fn grok_base_url() -> String {
     non_empty_env("CCP_GROK_BASE_URL").unwrap_or_else(|| DEFAULT_GROK_BASE_URL.to_string())

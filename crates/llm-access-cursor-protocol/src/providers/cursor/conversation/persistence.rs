@@ -85,6 +85,9 @@ pub(super) fn reset_for_test() {
 }
 
 pub(super) fn persist_dir() -> Option<PathBuf> {
+    if !super::persistence_enabled() {
+        return None;
+    }
     if let Ok(dir) = std::env::var("CCP_CURSOR_CONV_DIR") {
         let path = PathBuf::from(dir);
         if !path.as_os_str().is_empty() {

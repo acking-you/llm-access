@@ -173,23 +173,21 @@ pub async fn open(
         .managed_context
         .as_ref()
         .context("Grok Bot requires a managed OAuth account")?;
-    let mut candidates = managed.candidates(ManagedAccountProvider::GrokBot);
-    if candidates.len() > 1 {
-        let offset = NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
-        candidates.rotate_left(offset);
-    }
+    let candidates = managed.quota_ordered_candidates(
+        &[ManagedAccountProvider::GrokBot],
+        ctx.session_id.as_deref(),
+        NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed),
+    );
     let mut selected = false;
     let mut last_error = anyhow::Error::new(UpstreamStatus {
         status: 503,
         message: "No eligible Grok Bot OAuth account for this key".into(),
         retry_after: None,
     });
-    let max_swaps = if managed.request_metadata.moderation_fallback.is_some() {
-        managed.account_failover_limit(ManagedAccountProvider::GrokBot)
-    } else {
-        2
-    };
-    for credential in candidates.into_iter().take(max_swaps as usize + 1) {
+    let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
+    // Admission failures consume no upstream-attempt budget. Exhaust the
+    // authorized account pool before the shared dispatcher changes transport.
+    for credential in candidates {
         let selection = if selected {
             managed.select_failover(credential, max_swaps)
         } else {

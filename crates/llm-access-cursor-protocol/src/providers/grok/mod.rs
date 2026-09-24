@@ -62,14 +62,11 @@ impl GrokProvider {
                 "Grok requests require an llm-access managed key and account route",
             ));
         };
-        let mut candidates = managed.candidates(ManagedAccountProvider::Grok);
-        if candidates.len() > 1 {
-            let offset = llm_access_managed_protocol::provider::session_route_rotation(
-                ctx.session_id.as_deref(),
-                GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize,
-            ) % candidates.len();
-            candidates.rotate_left(offset);
-        }
+        let candidates = managed.quota_ordered_candidates(
+            &[ManagedAccountProvider::Grok],
+            ctx.session_id.as_deref(),
+            GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        );
         let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
         // Admission failures consume no upstream-attempt budget. Scan the
         // whole model pool before considering a different transport/model.

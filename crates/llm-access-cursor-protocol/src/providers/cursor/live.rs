@@ -3611,10 +3611,11 @@ impl CursorHttpClient {
                 names.len()
             );
         }
-        let binding_rotated = continuation_binding_changed(
-            recovery.expected_conversation_id,
-            continuation.conversation_id.as_deref(),
-        );
+        let binding_rotated = super::conversation::persistence_enabled()
+            && continuation_binding_changed(
+                recovery.expected_conversation_id,
+                continuation.conversation_id.as_deref(),
+            );
         let opening_prompt =
             if binding_rotated { recovery.reset_user_text.unwrap_or(prompt) } else { prompt };
         let opening_images =
@@ -8399,7 +8400,7 @@ async fn drive_live_run(
                         if !process_driver_frames!(frames) {
                             break 'driver;
                         }
-                        if latest_checkpoint.as_ref().map(|checkpoint| {
+                        if super::conversation::persistence_enabled() && latest_checkpoint.as_ref().map(|checkpoint| {
                             (checkpoint.as_ptr() as usize, checkpoint.len())
                         }) != checkpoint_before
                         {
@@ -8835,7 +8836,7 @@ async fn drive_live_run(
             .as_ref()
             .map(|outcome| outcome.message.as_str()),
     );
-    if persist_continuation {
+    if persist_continuation && super::conversation::persistence_enabled() {
         let persisted = reconnect
             .conversation_id
             .as_deref()
@@ -12504,7 +12505,7 @@ mod tests {
 
     #[test]
     fn hollow_resume_of_checkpoint_without_output_rotates_the_binding() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-hollow-checkpoint";
         let original =
@@ -12543,7 +12544,7 @@ mod tests {
 
     #[test]
     fn hollow_resume_without_safe_reset_condition_stays_ambiguous() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-hollow-ambiguous";
         let original =
@@ -12587,7 +12588,7 @@ mod tests {
 
     #[test]
     fn hollow_resume_after_thinking_only_rotates_and_is_retryable() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-hollow-thinking";
         let original =
@@ -12626,7 +12627,7 @@ mod tests {
     /// grok-build retry got an instant 409 until the CLI aborted the agent.
     #[test]
     fn heartbeat_alive_hollow_stall_rotates_instead_of_sealing_ambiguous() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-heartbeat-hollow-stall";
         let original =
@@ -12663,7 +12664,7 @@ mod tests {
 
     #[test]
     fn hollow_resume_keeps_kv_overflow_marker_for_late_rotation() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-kv-hollow-detail";
         let original =
@@ -12697,7 +12698,7 @@ mod tests {
 
     #[test]
     fn heartbeat_alive_stall_with_delivered_text_stays_ambiguous() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-heartbeat-partial-stall";
         let original =
@@ -12733,7 +12734,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn probation_expiry_after_tool_results_without_new_checkpoint_replays_fresh_history() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-probation-after-tool-results";
         let checkpoint = vec![0x08, 0x01];
@@ -12805,7 +12806,7 @@ mod tests {
 
     #[test]
     fn hollow_resume_after_confirmed_post_tool_checkpoint_is_retryable() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-confirmed-post-tool-checkpoint";
         let checkpoint = vec![0x08, 0x02];
@@ -14967,7 +14968,7 @@ mod tests {
 
     #[test]
     fn missing_image_connect_end_clears_poisoned_checkpoint() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         super::super::conversation::save_checkpoint("sess-img-missing", vec![0x08, 0x01]);
         assert!(
@@ -14996,7 +14997,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn missing_conversation_connect_end_rotates_binding_without_teardown_repoisoning() {
         let _registry = lock_live_registry_for_test();
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         LiveRunRegistry::clear();
         super::super::conversation::reset_for_test();
         let session_id = "sess-conversation-missing";
@@ -15347,7 +15348,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn trailing_missing_conversation_end_overrides_prior_chunk_turn_ended() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-trailing-conversation-missing";
         let original =
@@ -15450,7 +15451,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn trailing_missing_conversation_end_overrides_prior_client_only_chunk() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-client-only-conversation-missing";
         let original =
@@ -16809,7 +16810,7 @@ mod tests {
 
     #[test]
     fn http_open_missing_conversation_resets_binding() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-open-conversation-missing";
         let original =
@@ -22809,7 +22810,7 @@ mod tests {
     async fn empty_turn_does_not_invent_claude_workflow_for_grok() {
         use super::super::connect::{FLAG_END, encode_connect_frame};
 
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-grok-empty-turn";
         let original =
@@ -22901,7 +22902,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn checkpoint_continue_empty_turn_keeps_completed_tool_state() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-grok-checkpoint-continue-empty-turn";
         let original =
@@ -22968,7 +22969,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
     async fn checkpoint_continue_without_post_tool_confirmation_replays_fresh_history() {
-        let _guard = super::super::conversation::STORE_TEST_LOCK.lock().unwrap();
+        let _guard = super::super::conversation::enable_persistence_for_test();
         super::super::conversation::reset_for_test();
         let session_id = "sess-unconfirmed-checkpoint";
         let original =
@@ -23039,9 +23040,7 @@ mod tests {
         // case cannot evict this freshly-created binding between `get_or_create`
         // and `pin` (the three public scenarios intentionally run as separate
         // async tests under the default parallel test runner).
-        let _store_guard = super::super::conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _store_guard = super::super::conversation::enable_persistence_for_test();
         // Unique per invocation: the three scenario variants run in parallel
         // and a shared session id lets one driver's conversation rotation
         // invalidate another driver's binding mid-run.
@@ -26027,9 +26026,7 @@ mod tests {
         // `conversation::reset_for_test` intentionally serializes global
         // store replacement. Hold the same guard across creation and pin so
         // a parallel test cannot evict this fresh binding in between.
-        let _store_guard = super::super::conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _store_guard = super::super::conversation::enable_persistence_for_test();
         let conversation = super::super::conversation::get_or_create(session);
         let conversation_lease =
             super::super::conversation::pin(session, &conversation.conversation_id)

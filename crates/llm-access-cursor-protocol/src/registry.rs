@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use llm_access_core::store::ManagedAccountProvider;
-use sha2::{Digest, Sha256};
 
 use crate::provider::{ManagedRequestContext, Provider};
 
@@ -162,9 +161,10 @@ impl Registry {
     }
 
     /// Resolve the shared Grok aliases using only the key-admitted accounts.
-    /// Keep the initial transport stable while the eligible pool is unchanged.
+    /// Prefer higher allowance bands, with stable key/session affinity inside
+    /// each band across Cursor, Grok Build and Grok Bot accounts.
     /// The shared dispatcher may switch after a replay-safe failure; normal
-    /// turns are not randomly moved across provider-specific continuations.
+    /// turns remain stable while account eligibility and allowance bands agree.
     /// Explicit prefixes pin the transport, never bypass key/account policy.
     pub fn provider_for_request(
         &self,
@@ -189,10 +189,12 @@ impl Registry {
         if matches!(normalize_incoming_model(raw_model).as_str(), "grok-4.6" | "grok-4.7")
             && let Some(managed) = managed
         {
-            let cursor = managed.candidates(ManagedAccountProvider::Cursor).len();
-            let grok = managed.candidates(ManagedAccountProvider::Grok).len();
-            let provider = shared_grok_transport(cursor, grok, &managed.route.key_id, session_id);
-            return self.provider(provider);
+            let candidates =
+                managed.quota_ordered_candidates(&SHARED_GROK_UPSTREAMS, Some(session_id), 0);
+            if let Some(candidate) = candidates.first() {
+                return self.provider(candidate.upstream.as_storage_str());
+            }
+            return self.provider_for_model(raw_model);
         }
         self.provider_for_model(raw_model)
     }
@@ -206,24 +208,42 @@ impl Registry {
         current: &str,
         managed: &ManagedRequestContext,
     ) -> Option<Arc<dyn Provider>> {
-        if model.starts_with("grok-bot:")
-            || current == "grok_bot"
-            || model.starts_with("grok:")
-            || CURSOR_PREFIXES
-                .iter()
-                .any(|prefix| model.starts_with(prefix))
-        {
-            return None;
+        self.same_model_failovers(model, current, managed)
+            .into_iter()
+            .next()
+    }
+
+    fn same_model_failovers(
+        &self,
+        model: &str,
+        current: &str,
+        managed: &ManagedRequestContext,
+    ) -> Vec<Arc<dyn Provider>> {
+        if model.contains(':') {
+            return Vec::new();
         }
-        let (other, upstream) = match current {
-            "cursor" if GROK_MODELS.contains(&model) => ("grok", ManagedAccountProvider::Grok),
-            "grok" => ("cursor", ManagedAccountProvider::Cursor),
-            _ => return None,
+        let upstreams: &[ManagedAccountProvider] = match normalize_incoming_model(model).as_str() {
+            "grok-4.6" | "grok-4.7" => &SHARED_GROK_UPSTREAMS,
+            model if current == "cursor" && GROK_MODELS.contains(&model) => {
+                &[ManagedAccountProvider::Grok]
+            },
+            _ if current == "grok" => &[ManagedAccountProvider::Cursor],
+            _ => return Vec::new(),
         };
-        managed
-            .has_advertised_model(upstream)
-            .then(|| self.provider(other))
-            .flatten()
+        let mut providers = Vec::new();
+        for candidate in managed.quota_ordered_candidates(upstreams, None, 0) {
+            let name = candidate.upstream.as_storage_str();
+            if name != current
+                && !providers
+                    .iter()
+                    .any(|provider: &Arc<dyn Provider>| provider.name() == name)
+                && managed.has_advertised_model(candidate.upstream)
+                && let Some(provider) = self.provider(name)
+            {
+                providers.push(provider);
+            }
+        }
+        providers
     }
 
     /// Human-readable unknown-model diagnostic.
@@ -238,28 +258,8 @@ impl Registry {
 }
 
 
-fn shared_grok_transport(
-    cursor: usize,
-    grok: usize,
-    key_id: &str,
-    session_id: &str,
-) -> &'static str {
-    if cursor == 0 {
-        return "grok";
-    }
-    if grok == 0 {
-        return "cursor";
-    }
-    let mut hash = Sha256::new();
-    hash.update(b"grok-4.6-transport:v1\0");
-    hash.update(key_id.as_bytes());
-    hash.update([0]);
-    hash.update(session_id.as_bytes());
-    let digest = hash.finalize();
-    let slot = u64::from_be_bytes(digest[..8].try_into().expect("SHA256 prefix"))
-        % (cursor as u64 + grok as u64);
-    if slot < cursor as u64 { "cursor" } else { "grok" }
-}
+const SHARED_GROK_UPSTREAMS: [ManagedAccountProvider; 3] =
+    [ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok, ManagedAccountProvider::GrokBot];
 
 impl Default for Registry {
     fn default() -> Self {
@@ -335,18 +335,22 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
     ) -> Vec<llm_access_managed_protocol::registry::FallbackRoute> {
         use llm_access_managed_protocol::registry::FallbackRoute;
         let mut routes: Vec<_> = self
-            .failover_provider(model, current, managed)
+            .same_model_failovers(model, current, managed)
+            .into_iter()
             .map(|provider| FallbackRoute {
                 model: model.to_string(),
                 provider,
             })
-            .into_iter()
             .collect();
         // Only an authenticated, configured fallback hop authorizes replacing
-        // the requested model. Ordinary and explicitly pinned calls stay pinned.
+        // the requested model. Shared Grok aliases already include Bot/default;
+        // other ordinary models and explicitly pinned calls keep their model.
         if managed.request_metadata.moderation_fallback.is_some()
             && matches!(current, "cursor" | "grok")
             && !model.contains(':')
+            && !routes
+                .iter()
+                .any(|route| route.provider.name() == "grok_bot")
             && managed
                 .clone()
                 .with_model("default", None)
@@ -684,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn bot_default_is_last_only_for_authenticated_unpinned_fallbacks_with_authorized_accounts() {
+    fn bot_default_participates_in_ordinary_shared_alias_fallbacks() {
         use llm_access_managed_protocol::registry::ProviderRegistry;
         let registry = Registry::new();
         let mut context = managed(&[
@@ -694,8 +698,14 @@ mod tests {
         ])
         .with_model("grok-4.6", None);
         let ordinary = registry.fallback_routes("grok-4.6", "cursor", &context);
-        assert_eq!(ordinary.len(), 1);
-        assert_eq!(ordinary[0].provider.name(), "grok");
+        assert_eq!(ordinary.len(), 2);
+        assert_eq!(
+            ordinary
+                .iter()
+                .map(|r| r.provider.name())
+                .collect::<std::collections::BTreeSet<_>>(),
+            ["grok", "grok_bot"].into()
+        );
         context.request_metadata.moderation_fallback =
             Some(llm_access_core::usage::ModerationFallbackTrace {
                 trigger: "key_route".into(),
@@ -712,8 +722,8 @@ mod tests {
             routes
                 .iter()
                 .map(|route| (route.provider.name(), route.model.as_str()))
-                .collect::<Vec<_>>(),
-            vec![("grok", "grok-4.6"), ("grok_bot", "default")]
+                .collect::<std::collections::BTreeSet<_>>(),
+            [("grok", "grok-4.6"), ("grok_bot", "grok-4.6")].into()
         );
         assert!(
             registry
@@ -728,6 +738,63 @@ mod tests {
                 .fallback_routes("grok-4.6", "cursor", &no_bot)
                 .len(),
             1
+        );
+    }
+
+    #[test]
+    fn bot_shares_the_ordinary_grok_pool_and_high_allowance_wins() {
+        use llm_access_managed_protocol::registry::ProviderRegistry;
+        let registry = Registry::new();
+        let context = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.12, 0.4, 0.98])
+            .with_model("grok-4.7", None);
+        for alias in ["grok-4.6", "grok-4.7"] {
+            for i in 0..32 {
+                let provider = registry
+                    .provider_for_request(alias, Some(&context), &format!("session-{i}"))
+                    .unwrap();
+                assert_eq!(provider.name(), "grok_bot");
+                assert_eq!(registry.wire_model(provider.name(), alias), "default");
+            }
+            let fallback = registry.fallback_routes(alias, "grok_bot", &context);
+            assert_eq!(
+                fallback
+                    .iter()
+                    .map(|r| r.provider.name())
+                    .collect::<Vec<_>>(),
+                ["grok", "cursor"]
+            );
+        }
+        let equal = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.94, 0.92, 0.98])
+            .with_model("grok-4.7", None);
+        let seen: std::collections::BTreeSet<_> = (0..64)
+            .map(|i| {
+                registry
+                    .provider_for_request("grok-4.7", Some(&equal), &format!("session-{i}"))
+                    .unwrap()
+                    .name()
+            })
+            .collect();
+        assert_eq!(seen, ["cursor", "grok", "grok_bot"].into());
+        for model in ["cursor:grok-4.7", "grok:grok-4.7", "grok-bot:default"] {
+            assert!(
+                registry
+                    .fallback_routes(model, "grok_bot", &context)
+                    .is_empty()
+            );
+        }
+        let empty_bot = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.0, 0.4, 0.0])
+            .with_model("grok-4.7", None);
+        assert_eq!(
+            registry
+                .provider_for_request("grok-4.7", Some(&empty_bot), "session")
+                .unwrap()
+                .name(),
+            "grok"
+        );
+        assert!(
+            registry
+                .fallback_routes("grok-4.7", "grok", &empty_bot)
+                .is_empty()
         );
     }
 

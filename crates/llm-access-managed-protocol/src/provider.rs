@@ -370,6 +370,50 @@ impl ManagedRequestContext {
         candidates
     }
 
+    /// Prefer funded accounts while keeping key/session affinity among accounts
+    /// in the same ten-percentage-point allowance band. Rendezvous hashing does
+    /// not retain conversation payloads or move every session when a peer
+    /// leaves. Unknown or expired allowances remain eligible, after known
+    /// positive ones.
+    pub fn quota_ordered_candidates(
+        &self,
+        upstreams: &[ManagedAccountProvider],
+        session_id: Option<&str>,
+        sequence: u64,
+    ) -> Vec<ManagedCredential> {
+        use sha2::{Digest, Sha256};
+        let mut candidates: Vec<_> = upstreams
+            .iter()
+            .flat_map(|upstream| self.candidates(*upstream))
+            .collect();
+        candidates.sort_by_cached_key(|candidate| {
+            let model = self
+                .request_model_id(candidate.upstream)
+                .unwrap_or_default();
+            let quota = self.model_quota(&candidate.account_name, &model);
+            let band = quota
+                .as_ref()
+                .filter(|quota| !quota_reset_elapsed(quota))
+                .and_then(|quota| quota.remaining_fraction)
+                .filter(|remaining| remaining.is_finite() && *remaining > 0.0 && *remaining <= 1.0)
+                .map_or(0, |remaining| 1 + ((remaining * 10.0) as u8).min(9));
+            let mut hash = Sha256::new();
+            hash.update(b"managed-allowance-affinity:v1\0");
+            hash.update(self.route.key_id.as_bytes());
+            hash.update([0]);
+            if let Some(session) = session_id.filter(|session| !session.is_empty()) {
+                hash.update(session.as_bytes());
+            } else {
+                hash.update(sequence.to_be_bytes());
+            }
+            hash.update([0]);
+            hash.update(candidate.account_name.as_bytes());
+            let score: [u8; 32] = hash.finalize().into();
+            (std::cmp::Reverse(band), std::cmp::Reverse(score))
+        });
+        candidates
+    }
+
     /// Exhaust the authorized account pool before changing transport or model.
     pub fn account_failover_limit(&self, upstream: ManagedAccountProvider) -> u32 {
         self.candidates(upstream)
@@ -677,24 +721,21 @@ pub fn session_route_rotation(session_id: Option<&str>, fallback: usize) -> usiz
 }
 
 /// Unknown allowances remain eligible. A zero snapshot expires at its reset
-/// time; positive balances never reorder an account's session affinity.
+/// time. Positive balances remain eligible for quota-aware ordering.
 pub(crate) fn model_quota_exhausted(
     quota: Option<&llm_access_core::store::ManagedAccountModelQuota>,
 ) -> bool {
-    quota.is_some_and(|quota| {
-        quota.remaining_fraction == Some(0.0)
-            && !quota
-                .reset_at
-                .as_deref()
-                .and_then(|reset| {
-                    time::OffsetDateTime::parse(
-                        reset,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .ok()
-                })
-                .is_some_and(|reset| reset <= time::OffsetDateTime::now_utc())
-    })
+    quota.is_some_and(|quota| quota.remaining_fraction == Some(0.0) && !quota_reset_elapsed(quota))
+}
+
+fn quota_reset_elapsed(quota: &llm_access_core::store::ManagedAccountModelQuota) -> bool {
+    quota
+        .reset_at
+        .as_deref()
+        .and_then(|reset| {
+            time::OffsetDateTime::parse(reset, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_some_and(|reset| reset <= time::OffsetDateTime::now_utc())
 }
 
 #[cfg(test)]
@@ -786,6 +827,90 @@ mod tests {
             Arc::new(()),
         )
         .with_model("grok-4.6", None)
+    }
+
+    #[test]
+    fn quota_ordering_prefers_funded_accounts_with_stable_near_equal_affinity() {
+        let names = ["low", "high-a", "high-b", "unknown", "empty"];
+        let quotas = [
+            ("low", Some(0.11)),
+            ("high-a", Some(0.93)),
+            ("high-b", Some(0.99)),
+            ("empty", Some(0.0)),
+        ];
+        let context = quota_context(&names, &quotas);
+        let reverse = quota_context(&names.into_iter().rev().collect::<Vec<_>>(), &quotas);
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..64 {
+            let session = format!("session-{i}");
+            let order = context.quota_ordered_candidates(
+                &[ManagedAccountProvider::Grok],
+                Some(&session),
+                0,
+            );
+            let repeated = reverse.quota_ordered_candidates(
+                &[ManagedAccountProvider::Grok],
+                Some(&session),
+                999,
+            );
+            let ids: Vec<_> = order.iter().map(|c| c.account_name.as_str()).collect();
+            assert_eq!(
+                ids,
+                repeated
+                    .iter()
+                    .map(|c| c.account_name.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(&ids[2..], &["low", "unknown"]);
+            seen.insert(ids[0].to_string());
+        }
+        assert_eq!(seen, ["high-a".to_string(), "high-b".to_string()].into());
+        let changed = quota_context(&names, &[
+            ("low", Some(0.95)),
+            ("high-a", Some(0.13)),
+            ("high-b", Some(0.01)),
+            ("empty", Some(0.0)),
+        ]);
+        assert_eq!(
+            changed.quota_ordered_candidates(&[ManagedAccountProvider::Grok], Some("session-0"), 0)
+                [0]
+            .account_name,
+            "low"
+        );
+    }
+
+    #[test]
+    fn expired_or_invalid_allowance_never_outranks_current_positive_allowance() {
+        let mut context = quota_context(&["old", "current", "unknown", "invalid"], &[]);
+        context.pool = Arc::new(QuotaPool {
+            candidates: context.model_candidates(ManagedAccountProvider::Grok),
+            quotas: HashMap::from([
+                ("old".into(), ManagedAccountModelQuota {
+                    remaining_fraction: Some(1.0),
+                    reset_at: Some("2000-01-01T00:00:00Z".into()),
+                }),
+                ("current".into(), ManagedAccountModelQuota {
+                    remaining_fraction: Some(0.01),
+                    reset_at: None,
+                }),
+                ("unknown".into(), ManagedAccountModelQuota {
+                    remaining_fraction: Some(f64::NAN),
+                    reset_at: None,
+                }),
+                ("invalid".into(), ManagedAccountModelQuota {
+                    remaining_fraction: Some(1.5),
+                    reset_at: None,
+                }),
+            ]),
+        });
+        for sequence in 0..32 {
+            assert_eq!(
+                context.quota_ordered_candidates(&[ManagedAccountProvider::Grok], None, sequence)
+                    [0]
+                .account_name,
+                "current"
+            );
+        }
     }
 
     #[test]

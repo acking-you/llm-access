@@ -75,12 +75,13 @@ including old persisted snapshots. A Bot-only key also accepts unprefixed
 verified IDs. The catalog entry's `name` is the request ID; parameters are
 separate from that ID.
 
-Authenticated moderation/per-key fallback first exhausts the eligible
-Cursor/Grok accounts for the configured model, then tries `grok-bot:default`
-using Bot accounts admitted by the same key/group. If those fail, the outer
-configured chain continues. Ordinary explicit requests do not change models,
-and explicit transport prefixes remain pins. This does not authorize accounts
-outside a key's group or bypass formal review, RPM or concurrency policy.
+Ordinary `grok-4.7` / `grok-4.6` requests include Bot's `default` model in the
+shared quota-aware account pool described below. For other configured models,
+authenticated moderation/per-key fallback exhausts the eligible Cursor/Grok
+accounts before trying `grok-bot:default` with the same key/group's Bot accounts.
+If those fail, the outer configured chain continues. Explicit transport prefixes
+remain pins. This does not authorize accounts outside a key's group or bypass
+formal review, RPM or concurrency policy.
 
 Both interfaces support streaming and buffered JSON:
 
@@ -115,8 +116,10 @@ requests return a request error; send the full conversation history.
 The catalog proves inference access, not identical tool support on every model.
 Live tool and hosted-search/fetch acceptance used `grok-bot:grok-4.6`.
 On 2026-09-21, `default` and Haiku tool-bearing requests returned upstream
-`ERROR_PROVIDER_ERROR` / 429; those failures remain visible and allow the
-configured outer fallback chain to continue.
+`ERROR_PROVIDER_ERROR` / 429. The `default` limitation was reproduced on
+2026-09-25, while ordinary `grok-4.7` pool requests successfully selected Bot
+`default` for buffered Responses and streaming Messages. Those failures remain
+visible and allow the configured outer fallback chain to continue.
 
 Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
 sets `RequestedModel` (the example context parameter belongs to GPT-5.6 Luna).
@@ -277,20 +280,31 @@ An empty tool catalog omits the no-op `auto`/`none` choice, which the OAuth
 endpoint otherwise rejects even on a search-free continuation.
 String-valued upstream validation errors are also retained in diagnostics.
 
-The bare `grok-4.6` model is shared by both transports. Routing considers only
-accounts admitted by the key's fixed-account/group policy. A Cursor-only key
-uses Cursor, a Grok-only key uses OAuth; mixed pools distribute sessions across
-both, weighted by their eligible account counts. The key/session hash keeps the
-transport stable across tool-result turns while the eligible pool is unchanged.
-Account RPM, concurrency, credential refresh, and transport-local failover still
-run inside the selected adapter. This does not retry an in-flight conversation
-on a different transport after an upstream failure.
+The bare `grok-4.7` model (and legacy `grok-4.6` alias) shares the
+key-authorized Cursor, Grok Build and Grok Bot account pool. Bot calls use
+its upstream `default` model. Fixed-account and group restrictions still apply.
+Known exhausted accounts are skipped. The highest remaining-allowance band wins;
+within the same ten-percentage-point band a key/session/account hash keeps
+selection stable, without storing conversation data. Unknown or expired quota
+snapshots remain eligible after accounts with known positive allowance.
+Quotas use normalized remaining percentages, not comparable currency balances.
+Account RPM/concurrency and credentials remain enforced by each adapter.
+Pre-output replay-safe failures can exhaust the other authorized transports;
+committed output and nonportable continuations cannot switch transports.
 
-Use `cursor:grok-4.6` to force Cursor or `grok:grok-4.6` to force Grok OAuth;
-neither bypasses account eligibility. Cursor resolves the family alias to its
-live-catalog spelling `cursor-grok-4.6-high`; low/medium/high/xhigh effort selects
-the corresponding tier. Exact `cursor-grok-4.6-*-fast` ids keep the fast lane.
-Messages, token counting, and Responses use the same transport resolver.
+Use `cursor:grok-4.7`, `grok:grok-4.7`, or `grok-bot:default` to pin a
+transport. Prefixes never bypass account eligibility. Cursor resolves the shared
+alias to its catalog model and effort tier. Messages and Responses use the same
+transport resolver.
+
+Cursor conversation retention is **off by default**. Set the service environment
+`CCP_CURSOR_CONVERSATION_PERSISTENCE_ENABLED=true` and restart Cursor to opt in.
+When off, completed-run checkpoint/KV payloads are neither retained in the global
+conversation store nor read from or written to `CCP_CURSOR_CONV_DIR`. Existing
+files are left untouched. Each new run receives full request history. Active
+BiDi tool exchanges and reconnect state remain owned by their live driver until
+it finishes; account affinity is independent of retention. When enabled, the
+existing TTL, memory budget and durable continuation behavior apply.
 
 Codex Responses Lite requests can begin with one developer `additional_tools`
 item instead of top-level `tools`. Grok rejects that item with HTTP 422 and the

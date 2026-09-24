@@ -1936,7 +1936,7 @@ fn account_failover_replacement_token(
         return None;
     }
     for candidate in account_failover_candidates(
-        &managed.candidates(ManagedAccountProvider::Cursor),
+        &managed.quota_ordered_candidates(&[ManagedAccountProvider::Cursor], None, 0),
         current_token,
         model,
         client_type,
@@ -4305,14 +4305,11 @@ impl Provider for CursorProvider {
                 "Cursor requests require an llm-access managed key and account route.",
             );
         };
-        let mut candidates = managed_context.candidates(ManagedAccountProvider::Cursor);
-        if candidates.len() > 1 && managed_context.route.route_strategy_at_event == "auto" {
-            let offset = llm_access_managed_protocol::provider::session_route_rotation(
-                ctx.session_id.as_deref(),
-                CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed) as usize,
-            ) % candidates.len();
-            candidates.rotate_left(offset);
-        }
+        let candidates = managed_context.quota_ordered_candidates(
+            &[ManagedAccountProvider::Cursor],
+            ctx.session_id.as_deref(),
+            CURSOR_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        );
         let mut selection = None;
         let mut last_policy_error = None;
         for candidate in candidates {
@@ -6898,9 +6895,7 @@ mod tests {
 
     #[test]
     fn empty_turn_retry_resets_only_replay_safe_conversations() {
-        let _guard = conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _guard = conversation::enable_persistence_for_test();
         conversation::reset_for_test();
         let session = "sand-gemini-fresh-conversation-retry";
         let original = conversation::get_or_create(session).conversation_id;
@@ -6935,9 +6930,7 @@ mod tests {
 
     #[test]
     fn nested_empty_turn_retry_resets_only_the_composite_agent_conversation() {
-        let _guard = conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _guard = conversation::enable_persistence_for_test();
         conversation::reset_for_test();
         let session = "nested-empty-turn-session";
         let agent = "agent-child";
@@ -7075,9 +7068,7 @@ mod tests {
 
     #[test]
     fn late_retry_binding_snapshot_advances_after_conversation_rotation() {
-        let _guard = conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _guard = conversation::enable_persistence_for_test();
         conversation::reset_for_test();
         let session = format!("late-retry-binding-{}", uuid::Uuid::new_v4());
         let key = live_retry_conversation_key(&session, None);
@@ -8147,9 +8138,7 @@ mod tests {
 
     #[test]
     fn nested_agent_prompt_continuation_ignores_parent_checkpoint() {
-        let _store_guard = crate::providers::cursor::conversation::STORE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _store_guard = crate::providers::cursor::conversation::enable_persistence_for_test();
         let session = format!("parent-session-{}", uuid::Uuid::new_v4());
         // Conversations are keyed by the live run key, exactly as the live
         // driver persists checkpoints for the parent slot.

@@ -46,6 +46,16 @@ pub(crate) const CURSOR_KV_SOFT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_STORE_MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 const STORE_MAX_TOTAL_BYTES_ENV: &str = "CCP_CURSOR_CONV_STORE_MAX_TOTAL_BYTES";
 
+/// Opt-in retention of completed Cursor conversations in RAM and on disk.
+/// Live drivers still own the state needed for an active tool exchange.
+pub(crate) fn persistence_enabled() -> bool {
+    #[cfg(test)]
+    if TEST_PERSISTENCE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    crate::config::cursor_conversation_persistence_enabled()
+}
+
 fn store_max_total_bytes() -> usize {
     super::settings::env_u64(STORE_MAX_TOTAL_BYTES_ENV, DEFAULT_STORE_MAX_TOTAL_BYTES) as usize
 }
@@ -283,6 +293,9 @@ fn normalize_kv_store(
 
 /// Get or create the Cursor conversation binding for a Claude session id.
 pub fn get_or_create(session_id: &str) -> CursorConversation {
+    if !persistence_enabled() {
+        return CursorConversation::fresh(now_millis());
+    }
     let now = now_millis();
     maybe_expire_abandoned_persisted(now);
     let mut store = store_lock();
@@ -333,6 +346,9 @@ pub fn get_or_create(session_id: &str) -> CursorConversation {
 }
 
 pub fn get(session_id: &str) -> Option<CursorConversation> {
+    if !persistence_enabled() {
+        return None;
+    }
     let now = now_millis();
     flush_pending_persisted_deletes();
     let mut store = store_lock();
@@ -376,6 +392,13 @@ pub fn get(session_id: &str) -> Option<CursorConversation> {
 /// The expected id prevents a stale starter from pinning a replacement binding
 /// created after a reset.
 pub(crate) fn pin(session_id: &str, expected_conversation_id: &str) -> Option<ConversationLease> {
+    if !persistence_enabled() {
+        // Generation ownership remains enforced by the live registry; disabled
+        // retention never allocates a second copy of its checkpoint or KV blobs.
+        return Some(ConversationLease {
+            session_id: None,
+        });
+    }
     let now = now_millis();
     let mut store = store_lock();
     let entry = store.map.get_mut(session_id)?;
@@ -385,24 +408,25 @@ pub(crate) fn pin(session_id: &str, expected_conversation_id: &str) -> Option<Co
     entry.last_seen = now;
     *store.pins.entry(session_id.to_string()).or_default() += 1;
     Some(ConversationLease {
-        session_id: session_id.to_string(),
+        session_id: Some(session_id.to_string()),
     })
 }
 
 #[derive(Debug)]
 pub(crate) struct ConversationLease {
-    session_id: String,
+    session_id: Option<String>,
 }
 
 impl Drop for ConversationLease {
     fn drop(&mut self) {
+        let Some(session_id) = self.session_id.as_ref() else { return };
         let mut store = store_lock();
-        let Some(count) = store.pins.get_mut(&self.session_id) else {
+        let Some(count) = store.pins.get_mut(session_id) else {
             return;
         };
         *count = count.saturating_sub(1);
         if *count == 0 {
-            store.pins.remove(&self.session_id);
+            store.pins.remove(session_id);
             evict_to_total_budget(&mut store, None);
         }
         drop(store);
@@ -438,6 +462,9 @@ fn update_if_current<T>(
     update: impl FnOnce(&mut CursorConversation) -> T,
     rollback: impl FnOnce(&mut CursorConversation, &CursorConversation, T),
 ) -> ConditionalPersist {
+    if !persistence_enabled() {
+        return ConditionalPersist::Saved;
+    }
     // STORE mutation ─► snapshot ─► durable conditional write
     //                                    ├─ success ─► Saved
     //                                    ├─ rebound ─► StaleBinding
@@ -478,6 +505,9 @@ fn update_if_current<T>(
 
 /// Persist the latest checkpoint bytes for a Claude session.
 pub fn save_checkpoint(session_id: &str, checkpoint: Vec<u8>) {
+    if !persistence_enabled() {
+        return;
+    }
     if checkpoint.is_empty() {
         return;
     }
@@ -518,6 +548,9 @@ pub(crate) fn save_checkpoint_if_current(
 /// ClientOnly (Workflow/Skill) teardown must not resume an in-flight MCP exec
 /// on the next Anthropic turn. Native BiDi runs still call [`save_checkpoint`].
 pub fn clear_checkpoint(session_id: &str) {
+    if !persistence_enabled() {
+        return;
+    }
     let now = now_millis();
     {
         let mut store = store_lock();
@@ -552,6 +585,9 @@ pub(crate) fn clear_checkpoint_if_current(
 /// The next request for this Claude session gets a new Cursor conversation id
 /// and replays its full Anthropic history instead of reusing poisoned state.
 pub fn reset(session_id: &str) {
+    if !persistence_enabled() {
+        return;
+    }
     let now = now_millis();
     let fresh = CursorConversation::fresh(now);
     {
@@ -566,6 +602,9 @@ pub fn reset(session_id: &str) {
 
 /// Merge KV blobs into the conversation store (set_blob wins).
 pub fn merge_blobs(session_id: &str, blobs: &HashMap<Vec<u8>, Vec<u8>>) {
+    if !persistence_enabled() {
+        return;
+    }
     if blobs.is_empty() {
         return;
     }
@@ -633,6 +672,12 @@ pub fn continuation_for(session_id: Option<&str>) -> RunContinuation {
     let Some(session_id) = session_id.filter(|s| !s.is_empty()) else {
         return RunContinuation::default();
     };
+    if !persistence_enabled() {
+        return RunContinuation {
+            conversation_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..RunContinuation::default()
+        };
+    }
     let initial = get_or_create(session_id);
     // A completed run is no longer pinned, so this is the safe point to
     // compact stale checkpoint-unreachable blobs or rotate the remote Cursor
@@ -681,3 +726,32 @@ pub(crate) static STORE_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex:
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+static TEST_PERSISTENCE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Existing continuation tests explicitly opt in, just like operators do.
+#[cfg(test)]
+pub(crate) fn enable_persistence_for_test() -> PersistenceTestGuard {
+    let lock = STORE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    TEST_PERSISTENCE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    PersistenceTestGuard {
+        _lock: lock,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct PersistenceTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for PersistenceTestGuard {
+    fn drop(&mut self) {
+        reset_for_test();
+        TEST_PERSISTENCE_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
