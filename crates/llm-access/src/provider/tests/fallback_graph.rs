@@ -312,11 +312,94 @@ async fn all_custom_protocols_serve_responses_messages_and_chat_buffered_and_str
                 if protocol == FallbackServiceProtocol::AnthropicMessages {
                     assert_eq!(calls[0].1["x-api-key"], "external-service-secret");
                     assert!(!calls[0].1.contains_key(header::AUTHORIZATION));
+                    assert_eq!(calls[0].2["output_config"]["effort"], "medium");
+                    assert_eq!(calls[0].2["thinking"]["type"], "adaptive");
                 }
                 server.abort();
             }
         }
     }
+}
+
+#[tokio::test]
+async fn custom_anthropic_reasoning_preserves_format_and_enables_converted_thinking() {
+    for endpoint in ["/api/codex-gateway/v1/messages", "/v1/responses"] {
+        let fixture = Fixture::default();
+        let mut target = node("a", Some("claude-sonnet-4-6"));
+        target["policy"] = json!({"reasoning_effort":"high"});
+        let graph = json!({"entry":"one","stages":[{"id":"one","name":"first","nodes":[target]}]});
+        let (state, _, server) =
+            setup(fixture.clone(), graph, &[("a", FallbackServiceProtocol::AnthropicMessages)])
+                .await;
+        let format = json!({"type":"json_schema","schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}});
+        let messages = endpoint.ends_with("messages");
+        let body = if messages {
+            json!({"model":"gpt-5.5","max_tokens":4096,"messages":[{"role":"user","content":"hello"}],
+                "thinking":{"type":"enabled","budget_tokens":2048,"display":"omitted"},
+                "output_config":{"effort":"low","format":format}})
+        } else {
+            json!({"model":"gpt-5.5","input":"hello","reasoning":{"effort":"low"}})
+        };
+        let response = super::super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("fixture request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response body");
+        let calls = fixture.calls.lock().expect("recorded requests");
+        let wire = &calls[0].2;
+        assert_eq!(wire["output_config"]["effort"], "high");
+        assert_eq!(wire["thinking"]["type"], "adaptive", "{endpoint}: {wire}");
+        assert!(wire["thinking"].get("budget_tokens").is_none());
+        if messages {
+            assert_eq!(wire["output_config"]["format"], format);
+            assert_eq!(wire["thinking"]["display"], "omitted");
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn custom_anthropic_preserves_responses_disabled_thinking() {
+    let fixture = Fixture::default();
+    // Reserve accepts client-defined effort; bundled Codex profiles do not
+    // advertise `none` and correctly reject it before fallback dispatch.
+    let mut target = node("a", Some("claude-sonnet-4-6"));
+    target["models"][0]["model"] = json!("gpt-reserve");
+    let graph = json!({"entry":"one","stages":[{"id":"one","name":"first","nodes":[target]}]});
+    let (state, _, server) =
+        setup(fixture.clone(), graph, &[("a", FallbackServiceProtocol::AnthropicMessages)]).await;
+    let response = super::super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(header::AUTHORIZATION, "Bearer codex-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"gpt-reserve","input":"hello","reasoning":{"effort":"none"}})
+                    .to_string(),
+            ))
+            .expect("fixture request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("response body");
+    let calls = fixture.calls.lock().expect("recorded requests");
+    assert_eq!(calls[0].2["thinking"]["type"], "disabled");
+    assert!(calls[0].2["output_config"].get("effort").is_none());
+    server.abort();
 }
 
 #[tokio::test]

@@ -32,10 +32,17 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
     }
     let messages_downstream = endpoint.ends_with("/messages");
     let mut value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
-    input
-        .key
-        .reasoning_mode
-        .apply(input.key.reasoning_effort, &mut value, messages_downstream);
+    // Resolve policy before adapters add defaults or validate client effort.
+    let reasoning_override = node.policy.reasoning_effort.or_else(|| {
+        input
+            .key
+            .reasoning_mode
+            .should_apply(&value)
+            .then_some(input.key.reasoning_effort)
+    });
+    if let Some(effort) = reasoning_override {
+        effort.apply(&mut value, messages_downstream);
+    }
     let mut restore_names = BTreeMap::new();
     let route = match protocol {
         FallbackServiceProtocol::Responses => {
@@ -49,12 +56,6 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
                 restore_names = names;
                 value["model"] = json!(input.config.model);
             }
-            if let Some(effort) = node.policy.reasoning_effort {
-                if !value["reasoning"].is_object() {
-                    value["reasoning"] = json!({});
-                }
-                value["reasoning"]["effort"] = json!(effort.as_str());
-            }
             "responses"
         },
         FallbackServiceProtocol::AnthropicMessages => {
@@ -64,12 +65,27 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
                         .map_err(|error| error.to_string())?,
                 )
                 .map_err(|error| error.to_string())?;
+                if value.get("thinking").is_none_or(Value::is_null) {
+                    if let Some(effort) = value
+                        .pointer("/output_config/effort")
+                        .and_then(Value::as_str)
+                    {
+                        // Effort alone does not enable Anthropic thinking. This
+                        // also covers Chat requests normalized before fallback.
+                        let disabled = effort == "none";
+                        value["thinking"] =
+                            json!({"type":if disabled { "disabled" } else { "adaptive" }});
+                        if disabled {
+                            value["output_config"]
+                                .as_object_mut()
+                                .expect("effort object")
+                                .remove("effort");
+                        }
+                    }
+                }
             }
             if value["max_tokens"].is_null() {
                 value["max_tokens"] = json!(4096);
-            }
-            if let Some(effort) = node.policy.reasoning_effort {
-                value["output_config"] = json!({"effort":effort.as_str()});
             }
             "messages"
         },
@@ -85,9 +101,6 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
                 value["model"] = json!(input.config.model);
             }
             value = chat::request(&value)?;
-            if let Some(effort) = node.policy.reasoning_effort {
-                value["reasoning_effort"] = json!(effort.as_str());
-            }
             "chat/completions"
         },
     };
