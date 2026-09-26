@@ -1,39 +1,35 @@
-//! Grok Bot's HTTP/1.1 Connect transport, using the shared account policy.
-
+//! OAuth transport for GrokBotService, with shared quota and affinity
+//! admission.
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use llm_access_core::{store::ManagedAccountProvider, usage::UsageUpstreamRequest};
-use prost::Message;
 use serde_json::{Value, json};
 
 use crate::{
     provider::{ManagedCredential, RequestContext},
-    providers::cursor::{auth, connect},
+    providers::cursor::connect,
 };
-
 static NEXT_ACCOUNT: AtomicU64 = AtomicU64::new(0);
-pub const INFERENCE_PATH: &str = "/aiserver.v1.InferenceService/Stream";
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SERVICE: &str = "/aiserver.v1.GrokBotService/";
 
 pub struct Client {
     client: reqwest::Client,
     base: String,
     pub credential: ManagedCredential,
 }
-
 impl Client {
     pub(super) async fn check_inference_credential(&self) -> anyhow::Result<()> {
         super::inference_auth::tokens(&self.client, &self.base, &self.credential, true).await?;
         Ok(())
     }
-
     pub fn new(base: &str, credential: ManagedCredential) -> anyhow::Result<Self> {
         let builder = reqwest::Client::builder()
             .http1_only()
@@ -51,53 +47,36 @@ impl Client {
             credential,
         })
     }
-
-    async fn builder(&self, path: &str, req_id: &str) -> anyhow::Result<reqwest::RequestBuilder> {
-        let tokens =
-            super::inference_auth::tokens(&self.client, &self.base, &self.credential, false)
-                .await?;
-        // Stable across token refreshes and isolated between managed accounts.
-        let machine = auth::cursor_account_digest(&self.credential.access_token);
-        let mut builder = self
+    fn builder(&self, method: &str, ctx: &RequestContext) -> reqwest::RequestBuilder {
+        let mut request = self
             .client
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(if path == INFERENCE_PATH {
-                tokens.inference_token()
-            } else {
-                &tokens.access_token
-            })
+            .post(format!("{}{SERVICE}{method}", self.base))
+            .bearer_auth(&self.credential.access_token)
             .header("connect-protocol-version", "1")
             .header("x-cursor-client-type", "sand")
             .header("x-cursor-client-version", super::CLIENT_VERSION)
             .header("x-cursor-client-os", std::env::consts::OS)
             .header("x-sand-box-namespace", "prod")
-            .header("x-cursor-checksum", super::inference_auth::current_checksum(&machine))
+            .header("x-cursor-checksum", super::request_checksum(&self.credential.access_token))
             .header("x-ghost-mode", "true")
-            .header("x-request-id", req_id)
+            .header("x-request-id", &ctx.req_id)
             .header("user-agent", "connect-es/1.6.1");
         if let Some(team) = self
             .credential
             .selected_team_id
-            .filter(|team| *team > 0 && *team <= 9_007_199_254_740_991)
+            .filter(|n| *n > 0 && *n <= 9_007_199_254_740_991)
         {
-            builder = builder.header("x-cursor-team-id", team.to_string());
+            request = request.header("x-cursor-team-id", team.to_string());
         }
-        Ok(builder)
+        request
     }
-
-    pub async fn inference(
+    async fn execute(
         &self,
-        payload: &super::proto::StreamRequest,
+        request: reqwest::Request,
         ctx: &RequestContext,
+        track: bool,
     ) -> anyhow::Result<reqwest::Response> {
-        let request = self
-            .builder(INFERENCE_PATH, &ctx.req_id)
-            .await?
-            .header("content-type", "application/connect+proto")
-            .header("connect-accept-encoding", "gzip")
-            .body(connect::encode_connect_frame(payload.encode_to_vec(), 0))
-            .build()?;
-        if let Some(monitor) = &ctx.monitor {
+        if track && let Some(monitor) = &ctx.monitor {
             monitor.upstream_request_resolved(
                 &ctx.req_id,
                 UsageUpstreamRequest::from_http_request(
@@ -108,67 +87,77 @@ impl Client {
                 None,
             );
         }
-        let headers_timeout = ctx
-            .managed_context
-            .as_ref()
-            .filter(|managed| managed.request_metadata.moderation_fallback.is_some())
-            .map_or(Some(Duration::from_secs(120)), |managed| {
-                managed.request_metadata.upstream_headers_timeout
-            });
-        let send = self.client.execute(request);
-        let response = if let Some(timeout) = headers_timeout {
-            tokio::time::timeout(timeout, send)
-                .await
-                .map_err(|_| UpstreamStatus {
-                    status: 504,
-                    message: "Grok Bot response headers timed out".into(),
-                    retry_after: None,
-                })??
-        } else {
-            send.await?
-        };
-        if let Some(monitor) = &ctx.monitor {
+        let response = tokio::time::timeout(Duration::from_secs(45), self.client.execute(request))
+            .await
+            .context("Grok Bot response headers timed out")??;
+        if track && let Some(monitor) = &ctx.monitor {
             monitor.upstream_headers_received(&ctx.req_id);
+        }
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let retry_after = response.headers().get(http::header::RETRY_AFTER).cloned();
+            let bytes = limited_bytes(response, 64 * 1024).await?;
+            let message = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| "Grok Bot RPC failed".into());
+            return Err(UpstreamStatus {
+                status,
+                message,
+                retry_after,
+            }
+            .into());
         }
         Ok(response)
     }
-
     pub async fn unary(
         &self,
-        service: &str,
         method: &str,
         body: Value,
         ctx: &RequestContext,
     ) -> anyhow::Result<Value> {
         let request = self
-            .builder(&format!("/{service}/{method}"), &ctx.req_id)
-            .await?
+            .builder(method, ctx)
+            .timeout(Duration::from_secs(45))
             .json(&body)
             .build()?;
-        let response = tokio::time::timeout(Duration::from_secs(60), self.client.execute(request))
-            .await
-            .context("Grok Bot tool timed out")??;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(UpstreamStatus {
-                status: status.as_u16(),
-                message: format!("{method} failed"),
-                retry_after: response.headers().get(http::header::RETRY_AFTER).cloned(),
-            }
-            .into());
-        }
-        let bytes = limited_bytes(response, MAX_FRAME).await?;
-        serde_json::from_slice(&bytes).context("Invalid Grok Bot tool response")
+        let response = self
+            .execute(
+                request,
+                ctx,
+                matches!(method, "CreateGrokBotTemporalAgent" | "SendGrokBotUserMessage"),
+            )
+            .await?;
+        serde_json::from_slice(&limited_bytes(response, MAX_FRAME).await?)
+            .context("Invalid Grok Bot RPC response")
+    }
+    pub async fn watch(
+        &self,
+        agent: &str,
+        ctx: &RequestContext,
+    ) -> anyhow::Result<reqwest::Response> {
+        let payload = json!({"cursors":[{"agentId":agent,"generation":0,"afterUpdatedSeq":"0","sessionId":""}],"includeUnlistedAgents":false,"inlineBodyMaxBytes":MAX_FRAME});
+        let request = self
+            .builder("WatchGrokBotTranscripts", ctx)
+            .header("content-type", "application/connect+json")
+            .body(connect::encode_connect_frame(serde_json::to_vec(&payload)?, 0))
+            .build()?;
+        let response = self.execute(request, ctx, false).await?;
+        ensure!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("application/connect+json")),
+            "Grok Bot returned an unexpected watch content type"
+        );
+        Ok(response)
     }
 }
 
-/// Select through the existing account pool and retain its permit. Only
-/// pre-stream failures may move to another account; hosted tools stay pinned.
-pub async fn open(
-    base: &str,
-    payload: &super::proto::StreamRequest,
-    ctx: &RequestContext,
-) -> anyhow::Result<(Client, reqwest::Response)> {
+/// No message is sent until admission completes. Once an agent is created we
+/// never replay that request against another account on an ambiguous failure.
+pub async fn open(base: &str, ctx: &RequestContext) -> anyhow::Result<Client> {
     let managed = ctx
         .managed_context
         .as_ref()
@@ -178,15 +167,13 @@ pub async fn open(
         ctx.session_id.as_deref(),
         NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed),
     );
+    let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
     let mut selected = false;
     let mut last_error = anyhow::Error::new(UpstreamStatus {
         status: 503,
         message: "No eligible Grok Bot OAuth account for this key".into(),
         retry_after: None,
     });
-    let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
-    // Admission failures consume no upstream-attempt budget. Exhaust the
-    // authorized account pool before the shared dispatcher changes transport.
     for credential in candidates {
         let selection = if selected {
             managed.select_failover(credential, max_swaps)
@@ -201,98 +188,33 @@ pub async fn open(
                 continue;
             },
         };
-        if let Some(monitor) = &ctx.monitor {
-            if selected {
-                let status = last_error
-                    .downcast_ref::<UpstreamStatus>()
-                    .map_or(502, |error| error.status);
-                monitor.account_attempt_retry(
-                    &ctx.req_id,
-                    "grok_bot",
-                    status,
-                    &last_error.to_string(),
-                );
-            }
-            monitor.account_selected(&ctx.req_id, &selection.credential.account_name);
-            if let Some(model) = &payload.requested_model {
-                monitor.model_resolved(&ctx.req_id, &model.model_id);
-            }
-        }
         selected = true;
         let mut credential = selection.credential;
+        if let Some(monitor) = &ctx.monitor {
+            monitor.account_selected(&ctx.req_id, &credential.account_name);
+        }
         if crate::managed_auth::credential_needs_refresh(&credential) {
             match managed.refresh_current(&credential.access_token).await {
                 Ok(Some(rotated)) => credential = rotated,
                 Ok(None) => {
-                    last_error = anyhow::Error::new(UpstreamStatus {
+                    last_error = UpstreamStatus {
                         status: 401,
                         message: "Grok Bot OAuth has expired and cannot be refreshed".into(),
                         retry_after: None,
-                    });
+                    }
+                    .into();
                     continue;
                 },
-                Err(error) => {
-                    last_error = pool_error(error);
+                Err(e) => {
+                    last_error = pool_error(e);
                     continue;
                 },
             }
         }
-        let client = Client::new(base, credential)?;
-        let mut refreshed = false;
-        loop {
-            let response = match client.inference(payload, ctx).await {
-                Ok(response) => response,
-                Err(error) if error.downcast_ref::<UpstreamStatus>().is_some() => {
-                    // A rejected/missing box credential is a pre-inference
-                    // failure. It must not block other accounts in this pool.
-                    last_error = error;
-                    break;
-                },
-                Err(error) => return Err(error),
-            };
-            let status = response.status();
-            if status.is_success() {
-                if !response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.starts_with("application/connect+proto"))
-                {
-                    bail!("Grok Bot returned an unexpected content type");
-                }
-                return Ok((client, response));
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
-                super::inference_auth::tokens(
-                    &client.client,
-                    &client.base,
-                    &client.credential,
-                    true,
-                )
-                .await?;
-                refreshed = true;
-                if let Some(monitor) = &ctx.monitor {
-                    monitor.same_account_retry(&ctx.req_id, "grok_bot_inference_401_refresh");
-                }
-                continue;
-            }
-            let retry_after = response.headers().get(http::header::RETRY_AFTER).cloned();
-            let message =
-                String::from_utf8_lossy(&limited_bytes(response, 64 * 1024).await?).into_owned();
-            last_error = anyhow::Error::new(UpstreamStatus {
-                status: status.as_u16(),
-                message,
-                retry_after,
-            });
-            if !matches!(status.as_u16(), 401 | 402 | 403 | 429 | 500..=599) {
-                return Err(last_error);
-            }
-            break;
-        }
+        return Client::new(base, credential);
     }
     Err(last_error)
 }
-
 #[derive(Debug)]
 pub struct UpstreamStatus {
     pub status: u16,
@@ -329,12 +251,4 @@ pub async fn limited_bytes(response: reqwest::Response, limit: usize) -> anyhow:
         bytes.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(bytes))
-}
-
-pub fn usage_details(
-    usage: &crate::providers::cursor::usage::UsageProvenance,
-    searches: u64,
-    fetches: u64,
-) -> Value {
-    json!({"source":"grok_bot_inference", "tokens":usage, "server_tool_use":{"web_search_requests":searches,"web_fetch_requests":fetches}})
 }

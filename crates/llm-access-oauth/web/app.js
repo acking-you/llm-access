@@ -103,12 +103,12 @@ function render() {
       node("div", { className: "muted" }, availabilityReasons[usable.reason] || "查看账号详情了解当前状态"),
       usable.updated_at_ms ? node("div", { className: "muted" }, `状态更新 ${date(usable.updated_at_ms)}`) : null,
       node("div", { className: "muted" }, `登录状态：${label}`),
-      session.provider === "grok_bot" ? node("div", { className: "muted" }, m.has_inference_renewal_credential ? "Bot 推理续期凭据：已绑定" : "Bot 推理续期凭据：待绑定") : null,
+      session.provider === "grok_bot" ? node("div", { className: "muted" }, m.has_inference_renewal_credential ? "Legacy Box credential: saved (optional)" : "Agent API uses OAuth; no Box credential required") : null,
       node("div", { className: "muted" }, off ? (session.binding ? "账号记录保留" : "登录记录保留") : `到期 ${m.expires_at_ms ? date(m.expires_at_ms) : "未提供"}`),
       node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "含刷新凭据" : "无刷新凭据")));
     const actions = node("div", { className: "actions" });
     if (session.provider === "antigravity" && !session.binding && !off && !missing) actions.append(node("button", { onclick: () => createManagedAccountDialog(session) }, "创建账号"));
-    if (session.provider === "grok_bot" && !off && !missing) actions.append(node("button", { onclick: () => inferenceCredentialDialog(session) }, "绑定推理凭据"));
+    if (session.provider === "grok_bot" && !off && !missing) actions.append(node("button", { onclick: () => inferenceCredentialDialog(session) }, "Legacy Box credential"));
     if (session.binding || (!off && !missing)) actions.append(node("button", { onclick: () => replaceDialog(session) }, "替换 OAuth"));
     if (!off) actions.append(node("button", { className: "link-button", onclick: () => logoutDialog(session) }, "登出"));
     return node("tr", {}, node("td", {}, node("div", { className: "provider-tag" }, names[session.provider]), node("div", { className: "identity" }, title(session)),

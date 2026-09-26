@@ -4,10 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use llm_access_core::store::ManagedAccountProvider;
 
-use crate::{
-    provider::{ManagedRequestContext, Provider},
-    providers::grok_bot::models::DEFAULT_MODEL as BOT_DEFAULT_MODEL,
-};
+use crate::provider::{ManagedRequestContext, Provider};
 
 /// Anthropic-style aliases served by Cursor.
 pub const ANTHROPIC_STYLE_ALIASES: &[&str] = &[
@@ -165,30 +162,17 @@ impl Registry {
 
     /// Resolve the shared Grok aliases using only the key-admitted accounts.
     /// Prefer higher allowance bands, with stable key/session affinity inside
-    /// each band across Cursor, Grok Build and Grok Bot accounts.
-    /// The shared dispatcher may switch after a replay-safe failure; normal
-    /// turns remain stable while account eligibility and allowance bands agree.
-    /// Explicit prefixes pin the transport, never bypass key/account policy.
+    /// each band across Cursor and Grok Build accounts. Grok Bot has no model
+    /// selector. The shared dispatcher may switch after a replay-safe
+    /// failure; normal turns remain stable while account eligibility and
+    /// allowance bands agree. Explicit prefixes pin the transport, never
+    /// bypass key/account policy.
     pub fn provider_for_request(
         &self,
         raw_model: &str,
         managed: Option<&ManagedRequestContext>,
         session_id: &str,
     ) -> Option<Arc<dyn Provider>> {
-        if !raw_model.contains(':')
-            && let Some(managed) = managed
-            && managed.request_metadata.moderation_fallback.is_none()
-            && !managed
-                .candidates(ManagedAccountProvider::GrokBot)
-                .is_empty()
-            && managed
-                .candidates(ManagedAccountProvider::Cursor)
-                .is_empty()
-            && managed.candidates(ManagedAccountProvider::Grok).is_empty()
-            && crate::providers::grok_bot::models::supported(raw_model)
-        {
-            return self.provider("grok_bot");
-        }
         if matches!(normalize_incoming_model(raw_model).as_str(), "grok-4.6" | "grok-4.7")
             && let Some(managed) = managed
         {
@@ -261,8 +245,8 @@ impl Registry {
 }
 
 
-const SHARED_GROK_UPSTREAMS: [ManagedAccountProvider; 3] =
-    [ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok, ManagedAccountProvider::GrokBot];
+const SHARED_GROK_UPSTREAMS: [ManagedAccountProvider; 2] =
+    [ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok];
 
 impl Default for Registry {
     fn default() -> Self {
@@ -337,36 +321,13 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
         managed: &ManagedRequestContext,
     ) -> Vec<llm_access_managed_protocol::registry::FallbackRoute> {
         use llm_access_managed_protocol::registry::FallbackRoute;
-        let mut routes: Vec<_> = self
-            .same_model_failovers(model, current, managed)
+        self.same_model_failovers(model, current, managed)
             .into_iter()
             .map(|provider| FallbackRoute {
                 model: model.to_string(),
                 provider,
             })
-            .collect();
-        // Only an authenticated, configured fallback hop authorizes replacing
-        // the requested model. Shared Grok aliases already include Bot's default;
-        // other ordinary models and explicitly pinned calls keep their model.
-        if managed.request_metadata.moderation_fallback.is_some()
-            && matches!(current, "cursor" | "grok")
-            && !model.contains(':')
-            && !routes
-                .iter()
-                .any(|route| route.provider.name() == "grok_bot")
-            && managed
-                .clone()
-                .with_model(BOT_DEFAULT_MODEL, None)
-                .has_advertised_model(ManagedAccountProvider::GrokBot)
-        {
-            if let Some(provider) = self.provider("grok_bot") {
-                routes.push(FallbackRoute {
-                    provider,
-                    model: BOT_DEFAULT_MODEL.into(),
-                });
-            }
-        }
-        routes
+            .collect()
     }
     fn catalog_model_id(
         &self,
@@ -387,7 +348,7 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
                 Some(crate::providers::grok::translate::model_allowlist::resolve_model(&model))
             },
             ManagedAccountProvider::GrokBot => {
-                Some(crate::providers::grok_bot::models::resolve_model(&model).to_string())
+                crate::providers::grok_bot::models::supported(&model).then(|| "default".into())
             },
             _ => None,
         }
@@ -430,7 +391,6 @@ mod tests {
         for alias in ["grok-4.6", "grok-4.7"] {
             for (provider, upstream, prefix, expected) in [
                 ("grok", ManagedAccountProvider::Grok, "grok:", "grok-4.7"),
-                ("grok_bot", ManagedAccountProvider::GrokBot, "grok-bot:", "grok-4.6"),
                 ("cursor", ManagedAccountProvider::Cursor, "cursor:", "grok-4.7-high"),
             ] {
                 let input = format!("{prefix}{alias}");
@@ -449,15 +409,6 @@ mod tests {
                     );
                 } else {
                     assert_eq!(wire, expected);
-                }
-                if provider == "grok_bot" {
-                    let body = serde_json::from_value(serde_json::json!({"model":input,"max_tokens":64,"messages":[{"role":"user","content":"hello"}]})).unwrap();
-                    let request =
-                        crate::providers::grok_bot::request::prepare(&body, &wire, "test").unwrap();
-                    assert_eq!(request.wire.requested_model.unwrap().model_id, "grok-4.6");
-                    let catalog = crate::catalog::catalog_model(&input, provider);
-                    assert_eq!(catalog["supports_reasoning_effort"], true);
-                    assert_eq!(catalog["context_window"], 256_000);
                 }
             }
         }
@@ -482,7 +433,7 @@ mod tests {
             let model = match upstream {
                 ManagedAccountProvider::Cursor => "grok-4.7-high",
                 ManagedAccountProvider::Grok => "grok-4.7",
-                ManagedAccountProvider::GrokBot => "grok-4.6",
+                ManagedAccountProvider::GrokBot => "default",
                 _ => return None,
             };
             Some(Arc::from([model.to_string()]))
@@ -692,119 +643,83 @@ mod tests {
     }
 
     #[test]
-    fn bot_default_participates_in_ordinary_shared_alias_fallbacks() {
+    fn bot_requires_explicit_default_and_never_receives_named_model_fallbacks() {
         use llm_access_managed_protocol::registry::ProviderRegistry;
         let registry = Registry::new();
-        let mut context = managed(&[
+        let context = managed(&[
             ManagedAccountProvider::Cursor,
             ManagedAccountProvider::Grok,
             ManagedAccountProvider::GrokBot,
         ])
-        .with_model("grok-4.6", None);
-        let ordinary = registry.fallback_routes("grok-4.6", "cursor", &context);
-        assert_eq!(ordinary.len(), 2);
+        .with_model("grok-4.7", None);
+        for model in ["grok-4.6", "grok-4.7", "claude-sonnet-5"] {
+            assert_ne!(
+                registry
+                    .provider_for_request(model, Some(&context), "session")
+                    .unwrap()
+                    .name(),
+                "grok_bot"
+            );
+            assert!(
+                registry
+                    .fallback_routes(model, "cursor", &context)
+                    .iter()
+                    .all(|r| r.provider.name() != "grok_bot")
+            );
+            assert!(
+                registry
+                    .provider_for_model(&format!("grok-bot:{model}"))
+                    .is_none()
+            );
+        }
         assert_eq!(
-            ordinary
-                .iter()
-                .map(|r| r.provider.name())
-                .collect::<std::collections::BTreeSet<_>>(),
-            ["grok", "grok_bot"].into()
-        );
-        context.request_metadata.moderation_fallback =
-            Some(llm_access_core::usage::ModerationFallbackTrace {
-                trigger: "key_route".into(),
-                invocation_id: "fixture".into(),
-                source_usage_event_id: "outer".into(),
-                cursor_usage_event_id: "inner".into(),
-                review_id: "review".into(),
-                source_key_id: "key".into(),
-                source_provider: "codex".into(),
-                request_chain: None,
-            });
-        let routes = registry.fallback_routes("grok-4.6", "cursor", &context);
-        assert_eq!(
-            routes
-                .iter()
-                .map(|route| (route.provider.name(), route.model.as_str()))
-                .collect::<std::collections::BTreeSet<_>>(),
-            [("grok", "grok-4.6"), ("grok_bot", "grok-4.6")].into()
+            registry
+                .provider_for_model("grok-bot:default")
+                .unwrap()
+                .name(),
+            "grok_bot"
         );
         assert!(
             registry
-                .fallback_routes("cursor:grok-4.6", "cursor", &context)
-                .is_empty()
-        );
-        let other = context.clone().with_model("claude-sonnet-5", None);
-        let routes = registry.fallback_routes("claude-sonnet-5", "cursor", &other);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].provider.name(), "grok_bot");
-        assert_eq!(routes[0].model, "grok-4.6");
-        let mut no_bot = managed(&[ManagedAccountProvider::Cursor, ManagedAccountProvider::Grok])
-            .with_model("grok-4.6", None);
-        no_bot.request_metadata = context.request_metadata;
-        assert_eq!(
-            registry
-                .fallback_routes("grok-4.6", "cursor", &no_bot)
-                .len(),
-            1
+                .catalog_model_id(ManagedAccountProvider::GrokBot, "grok-4.7", None)
+                .is_none()
         );
     }
 
     #[test]
-    fn bot_shares_the_ordinary_grok_pool_and_high_allowance_wins() {
-        use llm_access_managed_protocol::registry::ProviderRegistry;
+    fn named_grok_pool_keeps_quota_priority_and_session_affinity() {
         let registry = Registry::new();
-        let context = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.12, 0.4, 0.98])
-            .with_model("grok-4.7", None);
-        for alias in ["grok-4.6", "grok-4.7"] {
-            for i in 0..32 {
-                let provider = registry
-                    .provider_for_request(alias, Some(&context), &format!("session-{i}"))
-                    .unwrap();
-                assert_eq!(provider.name(), "grok_bot");
-                assert_eq!(registry.wire_model(provider.name(), alias), "grok-4.6");
-            }
-            let fallback = registry.fallback_routes(alias, "grok_bot", &context);
+        let context =
+            managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.12, 0.94]).with_model("grok-4.7", None);
+        for i in 0..32 {
             assert_eq!(
-                fallback
-                    .iter()
-                    .map(|r| r.provider.name())
-                    .collect::<Vec<_>>(),
-                ["grok", "cursor"]
+                registry
+                    .provider_for_request("grok-4.7", Some(&context), &format!("session-{i}"))
+                    .unwrap()
+                    .name(),
+                "grok"
             );
         }
-        let equal = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.94, 0.92, 0.98])
-            .with_model("grok-4.7", None);
+        let equal =
+            managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.94, 0.92]).with_model("grok-4.7", None);
         let seen: std::collections::BTreeSet<_> = (0..64)
             .map(|i| {
-                registry
-                    .provider_for_request("grok-4.7", Some(&equal), &format!("session-{i}"))
+                let session = format!("session-{i}");
+                let first = registry
+                    .provider_for_request("grok-4.7", Some(&equal), &session)
                     .unwrap()
-                    .name()
+                    .name();
+                assert_eq!(
+                    first,
+                    registry
+                        .provider_for_request("grok-4.7", Some(&equal), &session)
+                        .unwrap()
+                        .name()
+                );
+                first
             })
             .collect();
-        assert_eq!(seen, ["cursor", "grok", "grok_bot"].into());
-        for model in ["cursor:grok-4.7", "grok:grok-4.7", "grok-bot:default"] {
-            assert!(
-                registry
-                    .fallback_routes(model, "grok_bot", &context)
-                    .is_empty()
-            );
-        }
-        let empty_bot = managed_with_quotas(&SHARED_GROK_UPSTREAMS, &[0.0, 0.4, 0.0])
-            .with_model("grok-4.7", None);
-        assert_eq!(
-            registry
-                .provider_for_request("grok-4.7", Some(&empty_bot), "session")
-                .unwrap()
-                .name(),
-            "grok"
-        );
-        assert!(
-            registry
-                .fallback_routes("grok-4.7", "grok", &empty_bot)
-                .is_empty()
-        );
+        assert_eq!(seen, ["cursor", "grok"].into());
     }
 
     #[test]
@@ -822,11 +737,11 @@ mod tests {
     fn discovered_bot_models_keep_the_bot_transport_prefix() {
         use llm_access_managed_protocol::registry::ProviderRegistry;
         let registry = Registry::new();
-        for id in ["grok-4.6", "grok-bot:grok-4.6"] {
+        for id in ["default", "grok-bot:default"] {
             let surface = registry.advertised_surface_model("grok_bot", id);
-            assert_eq!(surface, "grok-bot:grok-4.6");
+            assert_eq!(surface, "grok-bot:default");
             assert_eq!(registry.provider_for_model(&surface).unwrap().name(), "grok_bot");
-            assert_eq!(registry.wire_model("grok_bot", &surface), "grok-4.6");
+            assert_eq!(registry.wire_model("grok_bot", &surface), "default");
         }
     }
 

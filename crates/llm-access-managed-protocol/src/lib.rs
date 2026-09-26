@@ -15,3 +15,5 @@ pub use anthropic::schema::MessagesRequest;
 pub use provider::{Provider, RequestContext};
 pub mod account_snapshot;
 pub mod managed_auth;
+
+pub mod tool_simulation;

@@ -85,21 +85,9 @@ fn classify(
     if account.is_some() {
         // Account state is the gateway's current eligibility decision. A quota
         // value alone does not redefine it: model buckets and overage differ.
-        if session.provider == OAuthProvider::GrokBot
-            && session.metadata["has_inference_renewal_credential"] != true
-        {
-            ("unknown", "inference_credentials_missing")
-        } else {
-            ("available", "account_active")
-        }
+        ("available", "account_active")
     } else if session.checked_at_ms.is_some() {
-        if session.provider == OAuthProvider::GrokBot
-            && session.metadata["has_inference_renewal_credential"] != true
-        {
-            ("unknown", "inference_credentials_missing")
-        } else {
-            ("available", "oauth_check_succeeded")
-        }
+        ("available", "oauth_check_succeeded")
     } else {
         ("unknown", "not_checked")
     }
@@ -161,11 +149,11 @@ mod tests {
     }
 
     #[test]
-    fn bot_oauth_success_does_not_claim_inference_is_configured() {
+    fn bot_agent_api_uses_oauth_without_legacy_box_credential() {
         let mut session = session();
         session.provider = OAuthProvider::GrokBot;
         let account = json!({"status":"active"});
-        assert_eq!(view(&session, Some(&account), 20)["reason"], "inference_credentials_missing");
+        assert_eq!(view(&session, Some(&account), 20)["reason"], "account_active");
         session.metadata["has_inference_renewal_credential"] = json!(true);
         assert_eq!(view(&session, Some(&account), 20)["reason"], "account_active");
     }

@@ -96,33 +96,23 @@ async fn fetch_grok_bot_snapshot_at(
             response.json::<Value>().await.map_err(anyhow::Error::from)
         }
     };
-    let (me, status, models) = tokio::join!(
+    let (me, status) = tokio::join!(
         call("aiserver.v1.DashboardService", "GetMe", json!({})),
-        call("aiserver.v1.DashboardService", "GetSandUsageStatus", json!({})),
-        // Grok Bot 0.57.1 desktop: fetchAvailableModels, USER_AVAILABLE = 1.
-        // AgentService/GetUsableModels advertises Cursor Agent slugs instead.
-        call(
-            "aiserver.v1.AiService",
-            "AvailableModels",
-            json!({
-                "useModelParameters": true, "scope": 1,
-            })
-        )
+        call("aiserver.v1.DashboardService", "GetSandUsageStatus", json!({}))
     );
     let me = me.context("fetch Grok Bot identity")?;
     let status = status.context("fetch Grok Bot allowance")?;
-    let mut warnings = Vec::new();
-    let models = match models {
-        Ok(value) => parse_grok_bot_models(&value),
-        Err(_) => {
-            warnings.push(
-                "Grok Bot upstream catalog is unavailable; the verified public catalog still \
-                 applies"
-                    .into(),
-            );
-            Vec::new()
-        },
-    };
+    let warnings = Vec::new();
+    let models = vec![ManagedAccountModel {
+        model_id: "default".into(),
+        display_model_id: None,
+        display_name: Some("Grok Bot (server default)".into()),
+        max_mode: None,
+        aliases: Vec::new(),
+        context_window: None,
+        max_completion_tokens: None,
+        quota: None,
+    }];
     let identity = ManagedAccountIdentity {
         email: value_string(&me, "email"),
         user_id: value_string(&me, "userId")
@@ -529,39 +519,6 @@ fn parse_cursor_models(value: &Value) -> Vec<ManagedAccountModel> {
                     .map(str::to_string)
                     .collect(),
                 context_window: None,
-                max_completion_tokens: None,
-                quota: None,
-            })
-        })
-        .collect()
-}
-
-/// AvailableModels exposes parameterized model names, not AgentService slugs.
-/// Keep the request id (`name`), never the internal `serverModelName` or a
-/// display label. Parameters are supplied separately through `grok_bot`.
-fn parse_grok_bot_models(value: &Value) -> Vec<ManagedAccountModel> {
-    value
-        .get("models")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|model| {
-            let model_id = value_string(model, "name")?;
-            crate::providers::grok_bot::models::supported(&model_id).then(|| ManagedAccountModel {
-                model_id,
-                display_model_id: None,
-                display_name: value_string(model, "clientDisplayName"),
-                max_mode: None,
-                aliases: model
-                    .get("idAliases")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter(|alias| crate::providers::grok_bot::models::supported(alias))
-                    .map(str::to_string)
-                    .collect(),
-                context_window: value_u64(model, "contextTokenLimit"),
                 max_completion_tokens: None,
                 quota: None,
             })
@@ -997,7 +954,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bot_allowance_uses_sand_status_and_keeps_catalog_advisory() {
+    async fn bot_allowance_uses_sand_status_without_inference_catalog() {
         use axum::{Json, Router, http::HeaderMap, routing::post};
         async fn allowance(headers: HeaderMap) -> Json<Value> {
             assert_eq!(headers["x-cursor-client-type"], "sand");
@@ -1041,25 +998,13 @@ mod tests {
         assert_eq!(usage.on_demand_enabled, Some(false));
         assert_eq!(usage.period_end.as_deref(), Some("2026-09-08T00:00:00Z"));
         assert!(usage.total_cost_cents.is_none());
-        assert!(!result.snapshot.warnings.is_empty());
+        assert!(result.snapshot.warnings.is_empty());
         server.abort();
     }
 
     #[tokio::test]
-    async fn bot_catalog_uses_parameterized_available_models() {
-        use axum::{Json, Router, http::HeaderMap, routing::post};
-        async fn models(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
-            assert_eq!(headers["x-cursor-client-type"], "sand");
-            assert_eq!(headers["x-cursor-client-version"], "0.57.1");
-            assert_eq!(body, json!({"useModelParameters":true,"scope":1}));
-            Json(json!({"models":[{
-                "name":"grok-4.6", "clientDisplayName":"Grok 4.6",
-                "serverModelName":"internal-serving-model",
-                "idAliases":["grok-latest"], "contextTokenLimit":256000,
-                "supportsMaxMode":true,
-                "variants":[{"parameterValues":[{"id":"effort","value":"high"}]}]
-            }]}))
-        }
+    async fn bot_catalog_advertises_only_server_default() {
+        use axum::{Json, Router, routing::post};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1073,8 +1018,7 @@ mod tests {
                     .route(
                         "/aiserver.v1.DashboardService/GetSandUsageStatus",
                         post(|| async { Json(json!({"usagePercent":0})) }),
-                    )
-                    .route("/aiserver.v1.AiService/AvailableModels", post(models)),
+                    ),
             )
             .await
             .unwrap();
@@ -1085,10 +1029,10 @@ mod tests {
             .unwrap();
         let catalog = result.snapshot.models;
         assert_eq!(catalog.len(), 1);
-        assert_eq!(catalog[0].model_id, "grok-4.6");
-        assert_eq!(catalog[0].display_name.as_deref(), Some("Grok 4.6"));
+        assert_eq!(catalog[0].model_id, "default");
+        assert_eq!(catalog[0].display_name.as_deref(), Some("Grok Bot (server default)"));
         assert!(catalog[0].aliases.is_empty());
-        assert_eq!(catalog[0].context_window, Some(256000));
+        assert_eq!(catalog[0].context_window, None);
         assert_eq!(catalog[0].max_mode, None);
         assert!(result.snapshot.warnings.is_empty());
         server.abort();

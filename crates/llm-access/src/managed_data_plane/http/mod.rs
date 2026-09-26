@@ -61,16 +61,16 @@ const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 pub fn router(state: AppState, admin: Router, registry: Arc<dyn ProviderRegistry>) -> Router {
     let admin = admin.layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     let protocol = llm_access_managed_protocol::server::app_with_monitor(
-        registry,
+        registry.clone(),
         Some(state.monitor.clone()),
     );
     protocol
-        .layer(from_fn_with_state(state, shared_policy_gate))
+        .layer(from_fn_with_state((state, registry), shared_policy_gate))
         .merge(admin)
 }
 
 async fn shared_policy_gate(
-    State(state): State<AppState>,
+    State((state, registry)): State<(AppState, Arc<dyn ProviderRegistry>)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -237,7 +237,7 @@ async fn shared_policy_gate(
                     return ManagedGatewayError::invalid_request(
                         "invalid internal reasoning effort",
                     )
-                    .into_response()
+                    .into_response();
                 },
             },
             None => key.reasoning_effort,
@@ -255,7 +255,7 @@ async fn shared_policy_gate(
                 Some(mode) => mode,
                 None => {
                     return ManagedGatewayError::invalid_request("invalid internal reasoning mode")
-                        .into_response()
+                        .into_response();
                 },
             },
             None => key.reasoning_mode,
@@ -300,7 +300,7 @@ async fn shared_policy_gate(
                         return ManagedGatewayError::invalid_request(
                             "invalid upstream headers timeout",
                         )
-                        .into_response()
+                        .into_response();
                     },
                 },
                 None => None,
@@ -329,8 +329,11 @@ async fn shared_policy_gate(
                         models
                     },
                     _ => {
-                        return (axum::http::StatusCode::BAD_REQUEST, "invalid account model chain")
-                            .into_response()
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "invalid account model chain",
+                        )
+                            .into_response();
                     },
                 },
                 None => Vec::new(),
@@ -383,10 +386,11 @@ async fn shared_policy_gate(
         key_lease,
     );
 
-    let (mut request, context) = match prepare_request(&state, key, context, request).await {
-        Ok(prepared) => prepared,
-        Err(error) => return error.into_response(),
-    };
+    let (mut request, context) =
+        match prepare_request(&state, registry.as_ref(), key, context, request).await {
+            Ok(prepared) => prepared,
+            Err(error) => return error.into_response(),
+        };
     request.extensions_mut().insert(context.clone());
     attach_context(next.run(request).await, context)
 }
@@ -542,6 +546,7 @@ async fn refresh_after_admin_mutation(
 
 async fn prepare_request(
     state: &AppState,
+    registry: &dyn ProviderRegistry,
     key: AuthenticatedKey,
     context: ManagedRequestContext,
     request: Request,
@@ -619,7 +624,9 @@ async fn prepare_request(
             return Err(ManagedGatewayError::permission(moderation_blocked_message(&review_id)));
         },
     }
-    context.request_metadata.key_reasoning_mode.apply(
+    apply_reasoning_policy(
+        registry,
+        context.request_metadata.key_reasoning_mode,
         context
             .request_metadata
             .key_reasoning_effort
@@ -648,6 +655,31 @@ async fn prepare_request(
         .phase_ms
         .insert("pre_handler_total".to_string(), pre_handler_ms);
     Ok((request, context))
+}
+
+fn apply_reasoning_policy(
+    registry: &dyn ProviderRegistry,
+    mode: llm_access_core::store::KeyReasoningMode,
+    effort: llm_access_core::store::KeyReasoningEffort,
+    body: &mut serde_json::Value,
+    messages: bool,
+) {
+    // Optional defaults only apply to capabilities the provider can honor.
+    // Preserve explicit client controls and forced policy for normal provider
+    // validation; never silently discard an unsupported explicit selection.
+    if mode == llm_access_core::store::KeyReasoningMode::Default {
+        let model = body
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| registry.default_model())
+            .unwrap_or_default();
+        if registry.provider_for_model(model).is_some_and(|provider| {
+            registry.catalog_model(model, provider.name())["supports_reasoning_effort"] == false
+        }) {
+            return;
+        }
+    }
+    mode.apply(effort, body, messages);
 }
 
 fn managed_access_requirement(provider: ProviderType) -> ProviderAccessRequirement {
@@ -787,6 +819,53 @@ mod tests {
         last_user_message_content, managed_access_requirement, moderation_fallback_trace,
         trusted_moderation_fallback_trace, ProviderType,
     };
+
+    #[test]
+    fn key_defaults_respect_provider_reasoning_capability() {
+        use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
+        use serde_json::json;
+        let registry = llm_access_cursor_protocol::Registry::new();
+        for messages in [false, true] {
+            let original = json!({"model":"grok-bot:default","input":"hello"});
+            let mut body = original.clone();
+            super::apply_reasoning_policy(
+                &registry,
+                KeyReasoningMode::Default,
+                KeyReasoningEffort::High,
+                &mut body,
+                messages,
+            );
+            assert_eq!(body, original);
+            let field = if messages { "output_config" } else { "reasoning" };
+            body[field] = json!({"effort":"low"});
+            let explicit = body.clone();
+            super::apply_reasoning_policy(
+                &registry,
+                KeyReasoningMode::Default,
+                KeyReasoningEffort::High,
+                &mut body,
+                messages,
+            );
+            assert_eq!(body, explicit);
+            super::apply_reasoning_policy(
+                &registry,
+                KeyReasoningMode::Force,
+                KeyReasoningEffort::High,
+                &mut body,
+                messages,
+            );
+            assert_eq!(body[field]["effort"], "high");
+            let mut supported = json!({"model":"grok:grok-4.7","input":"hello"});
+            super::apply_reasoning_policy(
+                &registry,
+                KeyReasoningMode::Default,
+                KeyReasoningEffort::High,
+                &mut supported,
+                messages,
+            );
+            assert_eq!(supported[field]["effort"], "high");
+        }
+    }
 
     #[test]
     fn rejects_non_cursor_keys() {

@@ -7,6 +7,7 @@ publish = false
 description = "Provider-neutral Messages and Responses protocol kernel"
 
 [dependencies]
+jsonschema = { version = "0.58", default-features = false }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true }

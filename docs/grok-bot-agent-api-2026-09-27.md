@@ -1,0 +1,56 @@
+# Grok Bot agent API and shared tool simulation
+
+The September 27 live probe confirmed that OAuth-authenticated
+`GrokBotService.SendGrokBotUserMessage` works, while the old
+`InferenceService.Stream` rejects this Bot account and `RunInferenceSSE`
+explicitly rejects Sand traffic. The adapter follows desktop 0.59.1's agent
+protocol. It exposes only `grok-bot:default`: the server chooses the underlying
+model. Named models continue through Cursor or Grok Build.
+
+`llm-access-managed-protocol::tool_simulation` is the reusable, stateless part.
+Providers pass a normalized Messages request to `prepare`, send its `prompt`
+through their own text transport, and pass the complete response to `answer`.
+The returned text and calls can then be encoded in the provider's normal API
+response. The module has no account, transport, model-selection, or persistence
+logic. Existing native-tool providers retain their own implementations.
+
+The shared module preserves system text and paired tool history, carries schemas
+in the prompt, and validates the complete JSON answer before exposing any calls.
+It checks exact declared names, argument schemas, required/named/none tool choice,
+and disabled parallel calls. JSON Schema resolution is offline; regex validation
+uses the linear-time engine. Invalid output fails without repairs or partial tool
+dispatch. Existing Responses conversion preserves custom and namespaced tool
+identities. The gateway never executes client tools.
+
+Grok Bot creates a new temporary agent for each request. It watches only that
+agent's default session, waits for running-to-idle completion, and interrupts
+and deletes the agent on completion, errors, timeouts, and client disconnects.
+Creation with an ambiguous response is reconciled by its random agent UUID.
+Cleanup failures are logged and are not reported as successful requests.
+There is no retained gateway conversation; clients send complete history.
+A process crash can prevent cleanup; logs identify the temporary agent UUID.
+
+This is an adapter over a server-managed agent, not constrained model decoding.
+The prompt tells the upstream agent to avoid its computer, connectors, other
+agents and native tools; an empty MCP configuration is sent and native
+interaction requests are rejected. These instructions do not create an upstream
+security sandbox or revoke account-level permissions. The per-agent plugin
+configuration RPC returned `not_found` for fresh Temporal agents in the probe,
+so the adapter does not claim that RPC disables built-in tools.
+
+Responses are buffered until the complete turn and tool batch validate, even
+when the downstream uses SSE. The agent API has no model selector, sampling
+controls, authoritative token usage, or hard output-token limit. `max_tokens`
+is an answer-length instruction; usage provenance remains unknown. Explicit
+reasoning/sampling/structured-output controls and non-text input are rejected.
+Optional key reasoning defaults are applied only where the provider's catalog
+supports reasoning control. Explicit client controls and forced key settings
+still reach provider validation and are rejected when unsupported.
+Model discovery identifies `tool_call_mode: simulated`, server model selection,
+and unknown context size. Legacy Box renewal credentials remain optional admin
+metadata and are not required for the agent API.
+
+The design was informed by
+[sub2api's Basispoints adapter at 9f24d1d](https://github.com/ranxi2001/sub2api/tree/9f24d1d18c39ef078fcb7afa5980ec405a059111/backend/internal/service/basispoints).
+That adapter transports client calls through a native `run_officejs` envelope;
+this implementation uses a text JSON envelope and does not copy its transport.

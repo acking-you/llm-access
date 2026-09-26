@@ -3,7 +3,6 @@
 mod client;
 mod inference_auth;
 pub mod models;
-mod proto;
 pub(crate) mod request;
 mod stream;
 
@@ -28,7 +27,7 @@ pub struct GrokBotProvider {
 }
 
 /// Official stable desktop bundle used to verify the Bot wire contract.
-pub const CLIENT_VERSION: &str = "0.57.1";
+pub const CLIENT_VERSION: &str = "0.59.1";
 
 pub(crate) fn request_checksum(access_token: &str) -> String {
     inference_auth::current_checksum(&crate::providers::cursor::auth::cursor_account_digest(
@@ -82,48 +81,22 @@ impl Provider for GrokBotProvider {
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         let model = models::resolve_model(body.model.as_deref().unwrap_or(models::DEFAULT_MODEL))
             .to_owned();
-        let mut request =
-            match request::prepare(&body, &model, ctx.session_id.as_deref().unwrap_or(&ctx.req_id))
-            {
-                Ok(request) => request,
-                Err(error) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        error.to_string(),
-                    );
-                },
-            };
-        if ctx
-            .managed_context
-            .as_ref()
-            .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some())
-        {
-            // The authenticated fallback already authorizes plaintext-only
-            // cross-provider history. Do not replay foreign opaque signatures
-            // or redacted payloads against the Bot-selected model.
-            let mut omitted = 0usize;
-            for message in &mut request.wire.messages {
-                message.reasoning_parts.retain_mut(|part| {
-                    if part.is_redacted {
-                        omitted += 1;
-                        return false;
-                    }
-                    if part.signature.take().is_some() {
-                        omitted += 1;
-                    }
-                    true
-                });
-            }
-            request.diagnostics["opaque_reasoning_policy"] = serde_json::json!("plaintext_only");
-            request.diagnostics["omitted_opaque_reasoning_parts"] = serde_json::json!(omitted);
-        }
+        let request = match request::prepare(&body, &model) {
+            Ok(request) => request,
+            Err(error) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    error.to_string(),
+                );
+            },
+        };
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &model);
             monitor.usage_provenance_updated(&ctx.req_id, Default::default());
             monitor.provider_request_adapted(&ctx.req_id, "grok_bot", request.diagnostics.clone());
         }
-        let (client, upstream) = match client::open(&self.base, &request.wire, &ctx).await {
+        let client = match client::open(&self.base, &ctx).await {
             Ok(opened) => opened,
             Err(error) => {
                 let status = error
@@ -155,22 +128,31 @@ impl Provider for GrokBotProvider {
         let usage = encoder.usage_handle();
         let (tx, rx) = tokio::sync::mpsc::channel::<stream::Output>(8);
         let (completed, outcome) = tokio::sync::oneshot::channel();
+        let (ready, accepted) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let monitor = ctx.monitor.clone();
             let request_id = ctx.req_id.clone();
-            let result = tokio::select! {
-                _ = tx.closed() => return,
-                result = stream::run(client, upstream, request, encoder, ctx, tx.clone()) => result,
-            };
+            let result = stream::run(client, request, encoder, ctx, tx.clone(), ready).await;
             let result = result.map_err(|error| {
                 let message = error.to_string();
                 let status = error
                     .downcast_ref::<crate::providers::cursor::connect::ConnectEndError>()
                     .map(|e| e.status)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<client::UpstreamStatus>()
+                            .map(|e| e.status)
+                    })
                     .unwrap_or(502);
-                (status, message)
+                (
+                    status,
+                    message,
+                    error
+                        .downcast_ref::<client::UpstreamStatus>()
+                        .and_then(|e| e.retry_after.clone()),
+                )
             });
-            if let Err((status, message)) = &result {
+            if let Err((status, message, _)) = &result {
                 if let Some(monitor) = &monitor {
                     monitor.provider_attempt_failed(&request_id, Some(*status), message);
                 }
@@ -185,6 +167,7 @@ impl Provider for GrokBotProvider {
             // separately for buffered Messages and Responses callers.
             let _ = completed.send(result);
         });
+        let was_accepted = accepted.await.is_ok();
         let chunks = futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|chunk| (chunk, rx))
         });
@@ -194,19 +177,25 @@ impl Provider for GrokBotProvider {
         )
             .into_response();
         response.extensions_mut().insert(usage.clone());
-        if body.stream {
+        if body.stream && was_accepted {
             return response;
         }
         let collected = to_bytes(response.into_body(), 64 * 1024 * 1024).await;
         match outcome.await {
-            Ok(Err((status, message))) => {
+            Ok(Err((status, message, retry_after))) => {
                 let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-                return json_error_with_upstream_details(
+                let mut response = json_error_with_upstream_details(
                     status,
                     crate::retry::anthropic_error_kind_for_status(status.as_u16(), &message),
                     crate::providers::public_upstream_error_message(status, &message),
                     message,
                 );
+                if let Some(value) = retry_after {
+                    response
+                        .headers_mut()
+                        .insert(http::header::RETRY_AFTER, value);
+                }
+                return response;
             },
             Err(_) => {
                 return json_error(
@@ -260,7 +249,7 @@ impl Provider for GrokBotProvider {
     }
 
     async fn handle_count_tokens(&self, body: MessagesRequest, _ctx: RequestContext) -> Response {
-        // No authoritative count endpoint exists on InferenceService. Match
+        // The agent API has no authoritative token-count endpoint. Match
         // the existing local estimate surface without billing the estimate.
         let count = serde_json::to_vec(&body)
             .map(|bytes| bytes.len().div_ceil(4))
