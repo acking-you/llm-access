@@ -496,13 +496,93 @@ async fn native_functions_and_signed_thinking_survive_both_interfaces() {
 }
 
 #[test]
+fn parallel_tool_hints_preserve_tool_choice_and_report_upstream_control() {
+    for parallel in [None, Some(Value::Null), Some(json!(false)), Some(json!(true))] {
+        for choice in [None, Some(Value::Null), Some(json!("auto")), Some(json!("none"))] {
+            let mut body = json!({"input":"hi","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]});
+            if let Some(parallel) = &parallel {
+                body["parallel_tool_calls"] = parallel.clone();
+            }
+            if let Some(choice) = &choice {
+                body["tool_choice"] = choice.clone();
+            }
+            let messages = request::from_responses(&body, "grok-4.6").expect("convert");
+            let prepared = request::prepare(&messages, "grok-4.6", "session").expect("prepare");
+            assert_eq!(prepared.wire.tools.len(), usize::from(choice != Some(json!("none"))));
+            if let Some(parallel) = parallel.as_ref().and_then(Value::as_bool) {
+                assert_eq!(prepared.diagnostics["requested_parallel_tool_calls"], parallel);
+                assert_eq!(prepared.diagnostics["parallel_tool_calls_control"], "upstream_default");
+            } else {
+                assert!(
+                    prepared
+                        .diagnostics
+                        .get("requested_parallel_tool_calls")
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabling_parallel_tools_allows_dispatch_and_preserves_all_native_calls() {
+    for path in ["/v1/messages", "/v1/responses"] {
+        for streaming in [false, true] {
+            let responses = path.ends_with("responses");
+            let body = if responses {
+                json!({"model":"grok-bot:grok-4.6","stream":streaming,"input":"read two files","parallel_tool_calls":false,"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]})
+            } else {
+                json!({"model":"grok-bot:grok-4.6","stream":streaming,"messages":[{"role":"user","content":"read two files"}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true},"tools":[{"name":"read","input_schema":{"type":"object"}}]})
+            };
+            let name = if responses { "mcp__responses__read" } else { "read" };
+            let mut second = tool_frame(name, r#"{"path":"second"}"#);
+            let part = second.tool_call_part.as_mut().unwrap();
+            part.tool_call_id = "second-provider-id".into();
+            part.tool_index = Some(1);
+            let (bytes, completed, fixture) = exercise(
+                path,
+                body,
+                vec![vec![tool_frame(name, r#"{"path":"first"}"#), second, usage_frame()]],
+                true,
+            )
+            .await;
+            let bytes = bytes.expect("response");
+            assert_ne!(completed.status, crate::monitor::RequestStatus::Failed);
+            let diagnostics = &completed.responses_adaptation.as_ref().unwrap()["grok_bot"];
+            assert_eq!(diagnostics["requested_parallel_tool_calls"], false);
+            assert_eq!(diagnostics["parallel_tool_calls_control"], "upstream_default");
+            let text = String::from_utf8_lossy(&bytes);
+            for id in ["call-raw\nprovider-id", "second-provider-id"] {
+                assert!(text.contains(&stream::public_tool_id(id)), "{text}");
+            }
+            if !streaming {
+                let value: Value = serde_json::from_slice(&bytes).unwrap();
+                let calls = value[if responses { "output" } else { "content" }]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(calls.len(), 2);
+                for call in calls {
+                    assert_eq!(call["name"], "read");
+                    assert_eq!(call["type"], if responses { "function_call" } else { "tool_use" });
+                }
+            }
+            let calls = fixture.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].tools.len(), 1);
+            assert_eq!(calls[0].tools[0].name, name);
+        }
+    }
+}
+
+#[test]
 fn responses_options_are_preserved_or_rejected_before_upstream_dispatch() {
     for extra in [
         json!({"max_output_tokens":-1}),
         json!({"max_output_tokens":4294967296_u64}),
         json!({"tool_choice":"required"}),
         json!({"tool_choice":"invalid"}),
-        json!({"parallel_tool_calls":false}),
+        json!({"parallel_tool_calls":"false"}),
+        json!({"parallel_tool_calls":0}),
         json!({"tools":[{"type":"web_search","filters":{"allowed_domains":["example.com"]}}]}),
         json!({"tools":[{"type":"x_search"}]}),
     ] {
@@ -515,6 +595,8 @@ fn responses_options_are_preserved_or_rejected_before_upstream_dispatch() {
     for extra in [
         json!({"previous_response_id":"resp_old"}),
         json!({"tool_choice":"auto"}),
+        json!({"tool_choice":{"type":"auto","disable_parallel_tool_use":"true"}}),
+        json!({"tool_choice":{"type":"auto","disable_parallel_tool_use":1}}),
         json!({"tools":{}}),
         json!({"grok_bot":true}),
     ] {

@@ -176,13 +176,20 @@ pub fn prepare(
             .and_then(Value::as_str)
             .context("tool_choice must have a type")?,
     };
-    if body
+    if let Some(disable_parallel) = body
         .extra
         .get("tool_choice")
         .and_then(|v| v.get("disable_parallel_tool_use"))
-        == Some(&Value::Bool(true))
+        .filter(|v| !v.is_null())
     {
-        bail!("Grok Bot does not support disabling parallel tool use");
+        let disable_parallel = disable_parallel
+            .as_bool()
+            .context("tool_choice.disable_parallel_tool_use must be a boolean")?;
+        // InferenceModelConfig exposes no parallel-tool control. Accept the
+        // client hint without rejecting the request or discarding native calls,
+        // and make the upstream-controlled behavior visible in diagnostics.
+        diagnostics["requested_parallel_tool_calls"] = json!(!disable_parallel);
+        diagnostics["parallel_tool_calls_control"] = json!("upstream_default");
     }
     let tools = body
         .extra
@@ -606,9 +613,11 @@ pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesReque
             bail!("Grok Bot InferenceService supports tool_choice auto or none");
         }
     }
-    if body.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
-        bail!("Grok Bot does not support disabling parallel tool use");
-    }
+    let parallel_tool_calls = body
+        .get("parallel_tool_calls")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_bool().context("parallel_tool_calls must be a boolean"))
+        .transpose()?;
     for tool in body
         .get("tools")
         .and_then(Value::as_array)
@@ -642,6 +651,16 @@ pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesReque
     }
     let mut messages = crate::openai::responses_to_messages(body)?;
     messages.model = Some(model.into());
+    if let Some(parallel) = parallel_tool_calls {
+        let choice = body
+            .get("tool_choice")
+            .and_then(Value::as_str)
+            .unwrap_or("auto");
+        messages.extra.insert(
+            "tool_choice".into(),
+            json!({"type":choice,"disable_parallel_tool_use":!parallel}),
+        );
+    }
     if let Some(options) = body.get("grok_bot") {
         messages.extra.insert("grok_bot".into(), options.clone());
     }

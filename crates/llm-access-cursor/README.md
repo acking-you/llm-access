@@ -108,10 +108,14 @@ client-side schemas. Binary/remote documents must be supplied as extracted text.
 Tool IDs are reversibly encoded for the public APIs.
 Up to eight hosted-tool rounds are allowed per request; `max_uses` is enforced
 per hosted tool. Tool failures return typed tool errors that the model can handle.
-Unsupported domain/location constraints, constrained output formats, parallel-tool
-disabling and other unsupported tool
-restrictions, forced tool choices and state-only `previous_response_id`
-requests return a request error; send the full conversation history.
+Responses `parallel_tool_calls` and Messages `tool_choice.disable_parallel_tool_use`
+are accepted as compatibility hints. InferenceService exposes no parallel-tool
+control, so it may still return multiple calls; the adapter preserves every call
+and records the requested setting and `upstream_default` control in diagnostics.
+Unsupported domain/location constraints, constrained output formats, other
+unsupported tool restrictions, forced tool choices and state-only
+`previous_response_id` requests return a request error; send the full conversation
+history.
 
 The catalog proves inference access, not identical tool support on every model.
 Bot defaults to the named `grok-4.6` model, including new console route presets.
