@@ -452,13 +452,31 @@ export function KeyEditor(props: KeyEditorProps) {
         <label className="console-form-field"><span>缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={draft.cursorCachePercent} onChange={event => update({ cursorCachePercent: event.target.value })} /><small>默认 80%。上游缺少缓存字段时使用本地估算，并在 Usage 中标明来源。</small></label>
       </section> : null}
 
+      <section className="console-key-section">
+        <div className="console-section-head"><div><h3>审核设置</h3><p>单独控制当前 Key 的请求审核，保存后生效。</p></div></div>
+        <div className="console-key-toggle-grid">
+          <ToggleField
+            checked={draft.moderationEnabled}
+            label={props.provider === "codex" ? "AI Review 审核" : "审核拦截"}
+            description={props.provider === "codex" ? "对命中审核规则的请求进行 AI 复核。关闭后跳过请求内容审核；已有会话封禁需单独解除。" : "对该 Key 启用正式审核策略。"}
+            onChange={(moderationEnabled) => update({ moderationEnabled })}
+          />
+          {props.provider !== "cursor" && props.provider !== "antigravity" ? (
+            <ToggleField
+              checked={draft.moderationFallbackEnabled}
+              label="审核拒绝后按顺序回退"
+              description="AI 审核明确拒绝后，按全局 Fallback 配置依次尝试服务与模型；关闭审核时不生效。"
+              onChange={(moderationFallbackEnabled) => update({ moderationFallbackEnabled })}
+            />
+          ) : null}
+        </div>
+      </section>
+
       {props.provider === "codex" ? <CodexFallbackEditor value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}
 
       <section className="console-key-section">
-        <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>所有 Key 级能力集中在这里，状态可直接辨认。</p></div></div>
+        <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>配置当前 Key 的其他功能与诊断选项。</p></div></div>
         <div className="console-key-toggle-grid">
-          {!(props.provider === "codex" && draft.codexFallback.enabled === true) ? <><ToggleField checked={draft.moderationEnabled} label="审核拦截" description="对该 Key 启用正式审核策略。" onChange={(moderationEnabled) => update({ moderationEnabled })} />
-          {props.provider !== "cursor" && props.provider !== "antigravity" ? <ToggleField checked={draft.moderationFallbackEnabled} label="审核拒绝后按顺序回退" description="codex-auto-review 明确拒绝后，按全局 Fallback 配置依次尝试服务与模型；关闭审核时不生效。" onChange={(moderationFallbackEnabled) => update({ moderationFallbackEnabled })} /> : null}</> : null}
           {(props.provider === "cursor" || props.provider === "antigravity") ? <ToggleField checked={draft.codexFullRequestLoggingEnabled} label="完整请求与响应日志" description="在 Usage 详情保留 Messages / Responses 的完整客户端请求、可用的上游 JSON 和最终响应。" onChange={(codexFullRequestLoggingEnabled) => update({ codexFullRequestLoggingEnabled })} /> : null}
           {props.provider === "codex" ? <><ToggleField checked={draft.codexAccountRpmExempt} label="账号 RPM 豁免" description="此 Key 的 Codex 请求不占用账号 RPM，也不因本地 RPM 已满被拒绝。并发、会话容量和上游限流仍生效，Usage 正常记录。" onChange={(codexAccountRpmExempt) => update({ codexAccountRpmExempt })} /><fieldset className="console-key-fast-mode"><legend>Codex Fast 策略</legend><div className="console-key-fast-options">{[["force_off", "强制关闭"], ["force_on", "强制开启"], ["passthrough", "不做任何拦截"]].map(([value, label]) => <label key={value}><input type="radio" name="codex-fast-mode" value={value} checked={draft.codexFastMode === value} onChange={() => update({ codexFastMode: value })} />{label}</label>)}</div><small>默认强制关闭；强制开启自动发送 priority，不做拦截则跟随请求。仍受账号 Fast 开关限制。</small></fieldset><ToggleField checked={draft.codexStripEncryptedContent} label="移除请求密文" description="移除发往 Codex 和 Fallback 的 encrypted_content 与加密压缩历史，保留可读文本和工具调用。默认关闭；开启后无法使用密文中独有的上下文。" onChange={(codexStripEncryptedContent) => update({ codexStripEncryptedContent })} /><ToggleField checked={draft.codexTurnStateEnabled} label="Turn-state 注入与准入" description="默认关闭，直接请求 Codex。开启后注入账号票据；无票时按全局策略回退模型链、拒绝或透传。后台采集由独立全局开关控制，默认关闭。" onChange={(codexTurnStateEnabled) => update({ codexTurnStateEnabled })} /><ToggleField checked={draft.codexResponsesLiteEnabled} label="Responses Lite" description="启用轻量 Responses 转换。" onChange={(codexResponsesLiteEnabled) => update({ codexResponsesLiteEnabled })} /><ToggleField checked={draft.codexFullRequestLoggingEnabled} label="完整请求日志" description="在 Usage 详情保留完整请求数据。" onChange={(codexFullRequestLoggingEnabled) => update({ codexFullRequestLoggingEnabled })} /><ToggleField checked={draft.codexStrictSessionRejectionEnabled} label="严格会话拒绝" description="会话账号不可用时不自动漂移。" onChange={(codexStrictSessionRejectionEnabled) => update({ codexStrictSessionRejectionEnabled })} /><ToggleField checked={draft.codexImageGenerationEnabled} label="Codex 生图" description="允许该 Key 使用图像生成。" onChange={(codexImageGenerationEnabled) => update({ codexImageGenerationEnabled })} /><ToggleField checked={draft.codexImageStandaloneGenerationEnabled} label="Standalone 生图" description="允许独立图像生成入口。" onChange={(codexImageStandaloneGenerationEnabled) => update({ codexImageStandaloneGenerationEnabled })} /><ToggleField checked={draft.codexImageDirectGenerationEnabled} label="Direct 生图" description="允许直连图像生成路径。" onChange={(codexImageDirectGenerationEnabled) => update({ codexImageDirectGenerationEnabled })} /></> : null}
           {props.provider === "kiro" ? <><ToggleField checked={draft.kiroRequestValidationEnabled} label="请求合法性校验" description="转发前检查 Anthropic 消息结构。" onChange={(kiroRequestValidationEnabled) => update({ kiroRequestValidationEnabled })} /><ToggleField checked={draft.kiroCacheEstimationEnabled} label="Cache Token 估算" description="返回并记录缓存 Token 估算。" onChange={(kiroCacheEstimationEnabled) => update({ kiroCacheEstimationEnabled })} /><ToggleField checked={draft.kiroZeroCacheDebugEnabled} label="0 Cache 诊断" description="0-cache 请求保留完整诊断数据。" onChange={(kiroZeroCacheDebugEnabled) => update({ kiroZeroCacheDebugEnabled })} /><ToggleField checked={draft.kiroFullRequestLoggingEnabled} label="完整请求日志" description="每次请求保留完整上下游数据。" onChange={(kiroFullRequestLoggingEnabled) => update({ kiroFullRequestLoggingEnabled })} /><ToggleField checked={draft.kiroRemoteMediaResolutionEnabled} label="URL 媒体代拉" description="服务端解析远程图片和文档。" onChange={(kiroRemoteMediaResolutionEnabled) => update({ kiroRemoteMediaResolutionEnabled })} /><ToggleField checked={draft.kiroLatencyRoutingEnabled} label="首字延迟路由" description="以近期首字延迟参与账号排序。" onChange={(kiroLatencyRoutingEnabled) => update({ kiroLatencyRoutingEnabled })} /><ToggleField checked={draft.kiroThinkingGuardEnabled} label="Thinking Guard" description="启用最新用户轮次思考审查。" onChange={(kiroThinkingGuardEnabled) => update({ kiroThinkingGuardEnabled })} /></> : null}
