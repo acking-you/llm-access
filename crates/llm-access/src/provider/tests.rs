@@ -507,6 +507,7 @@ impl ControlStore for TestStore {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
@@ -657,6 +658,7 @@ async fn test_review_admin_key() -> AdminKey {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             id: "review-key".to_string(),
             name: "review-key".to_string(),
             secret: "review-secret".to_string(),
@@ -1176,6 +1178,7 @@ struct CapturedAnthropicUpstream {
 
 #[derive(Default)]
 pub(super) struct RecordingControlStore {
+    reasoning_mode: llm_access_core::store::KeyReasoningMode,
     // Exercise cancellation after the store has accepted a usage write.
     usage_write_started: Option<Arc<Notify>>,
     usage_write_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -1240,6 +1243,7 @@ impl ControlStore for RecordingControlStore {
             codex_fallback: self.codex_fallback.lock().expect("fallback policy").clone(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: self.reasoning_mode,
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: self.codex_turn_state_enabled.load(Ordering::SeqCst),
             codex_strip_encrypted_content: self
@@ -2632,6 +2636,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
@@ -15810,7 +15815,7 @@ async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_
             .as_str()
             .expect("current content");
         assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-        assert!(current_content.contains("<thinking_effort>medium</thinking_effort>"));
+        assert!(current_content.contains("<thinking_effort>high</thinking_effort>"));
     }
 }
 
@@ -16030,7 +16035,7 @@ async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
     assert_eq!(generate_requests.len(), 2);
     assert_eq!(
         generate_requests[1].body["additionalModelRequestFields"]["output_config"]["effort"],
-        "medium"
+        "high"
     );
     drop(requests);
     let events = store.usage_events.lock().expect("usage events");
@@ -17216,12 +17221,12 @@ async fn kiro_dispatch_keeps_thinking_model_tags_on_current_turn_only() {
     assert_eq!(current["modelId"], "claude-opus-4.7");
     let current_content = current["content"].as_str().expect("current content");
     assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-    assert!(current_content.contains("<thinking_effort>medium</thinking_effort>"));
+    assert!(current_content.contains("<thinking_effort>xhigh</thinking_effort>"));
     assert!(current_content.contains("Hello"));
     let system_prefix = state["history"][0]["userInputMessage"]["content"]
         .as_str()
         .expect("system prefix");
-    assert!(!system_prefix.contains("<thinking_effort>medium</thinking_effort>"));
+    assert!(!system_prefix.contains("<thinking_effort>xhigh</thinking_effort>"));
     assert!(!system_prefix.contains("claude-opus-4-7-thinking"));
     assert!(system_prefix.contains("You are Claude Code, Anthropic's official CLI for Claude."));
     assert!(!system_prefix.contains("You are powered by the model named Opus 4.7"));
@@ -17293,6 +17298,98 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
 }
 
 #[tokio::test]
+async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffered_requests() {
+    use llm_access_core::store::KeyReasoningMode::{Default as KeyDefault, Force, Passthrough};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_capability_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    let mut results = Vec::new();
+    for stream in [false, true] {
+        for (mode, fields, expected, budget) in [
+            (KeyDefault, json!({}), Some("medium"), false),
+            (
+                KeyDefault,
+                json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
+                Some("high"),
+                false,
+            ),
+            (KeyDefault, json!({"thinking":{"type":"disabled"}}), None, false),
+            (KeyDefault, json!({"thinking":{"type":"enabled","budget_tokens":8192}}), None, true),
+            (Passthrough, json!({}), None, false),
+            (
+                Passthrough,
+                json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}),
+                Some("low"),
+                false,
+            ),
+            (Force, json!({"thinking":{"type":"disabled"}}), Some("medium"), false),
+            (
+                Force,
+                json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
+                Some("medium"),
+                false,
+            ),
+        ] {
+            let store = Arc::new(RecordingControlStore {
+                reasoning_mode: mode,
+                ..Default::default()
+            });
+            let state = super::ProviderState::new(store, static_kiro_route_store());
+            let mut body = json!({"model":"claude-opus-4-7","max_tokens":32768,"messages":[{"role":"user","content":"hello"}],"stream":stream});
+            body.as_object_mut()
+                .expect("request")
+                .extend(fields.as_object().expect("fields").clone());
+            let response = super::provider_entry(
+                state,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await;
+            let status = response.status();
+            let _ = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            let wire = captured
+                .requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .rev()
+                .find(|r| r.path == "/generateAssistantResponse")
+                .map(|r| r.body.clone())
+                .expect("upstream request");
+            results.push((stream, mode, expected, budget, status, wire));
+        }
+    }
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    for (stream, mode, expected, budget, status, wire) in results {
+        assert_eq!(status, StatusCode::OK, "{mode:?} streaming={stream}");
+        assert_eq!(
+            wire["additionalModelRequestFields"]["reasoning"]["effort"].as_str(),
+            expected,
+            "{mode:?} streaming={stream}"
+        );
+        let content = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
+            .as_str()
+            .expect("content");
+        assert_eq!(content.contains("<max_thinking_length>8192</max_thinking_length>"), budget);
+        assert!(!content.contains("<thinking_effort>"));
+    }
+}
+
+#[tokio::test]
 async fn kiro_dispatch_enforces_key_effort_over_client_xhigh() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -17303,7 +17400,10 @@ async fn kiro_dispatch_enforces_key_effort_over_client_xhigh() {
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
     std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
 
-    let store = Arc::new(RecordingControlStore::default());
+    let store = Arc::new(RecordingControlStore {
+        reasoning_mode: llm_access_core::store::KeyReasoningMode::Force,
+        ..Default::default()
+    });
     let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
     let request = |effort: &str| {
         Request::builder()
@@ -17364,7 +17464,10 @@ async fn kiro_dispatch_key_effort_overrides_thinking_model_default() {
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
     std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
 
-    let store = Arc::new(RecordingControlStore::default());
+    let store = Arc::new(RecordingControlStore {
+        reasoning_mode: llm_access_core::store::KeyReasoningMode::Force,
+        ..Default::default()
+    });
     let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
     let response = super::provider_entry(
         state,
@@ -19882,6 +19985,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
@@ -19988,6 +20092,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
@@ -20102,6 +20207,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,

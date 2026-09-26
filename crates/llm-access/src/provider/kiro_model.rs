@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::http::HeaderMap;
-use llm_access_core::store::ProviderKiroRoute;
+use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode, ProviderKiroRoute};
 use llm_access_kiro::{
     anthropic::{
         converter::{
@@ -89,6 +89,82 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
     }
     implicit_effort
 }
+
+/// Apply the key policy without changing explicit client budgets or disabled
+/// thinking unless the operator selected force. The returned effort is a key
+/// default that may be negotiated against the upstream model's capabilities.
+pub(super) fn apply_kiro_key_reasoning(
+    payload: &mut MessagesRequest,
+    mode: KeyReasoningMode,
+    effort: KeyReasoningEffort,
+) -> Option<String> {
+    let explicit_effort = payload
+        .output_config
+        .as_ref()
+        .is_some_and(|config| config.effort.is_some());
+    let can_default = !explicit_effort
+        && payload
+            .thinking
+            .as_ref()
+            .is_none_or(|thinking| thinking.thinking_type == "adaptive");
+    if mode == KeyReasoningMode::Passthrough || (mode == KeyReasoningMode::Default && !can_default)
+    {
+        return None;
+    }
+    payload.thinking = Some(Thinking {
+        thinking_type: "adaptive".to_string(),
+        budget_tokens: 0,
+        display: payload
+            .thinking
+            .as_ref()
+            .and_then(|thinking| thinking.display.clone()),
+    });
+    payload
+        .output_config
+        .get_or_insert(OutputConfig {
+            effort: None,
+            format: None,
+        })
+        .effort = Some(effort.as_str().to_string());
+    Some(effort.as_str().to_string())
+}
+
+/// Client fields take precedence over model aliases, then key defaults, then
+/// the model's implicit defaults. Force mode deliberately replaces all three.
+pub(super) fn resolve_kiro_request_thinking(
+    payload: &mut MessagesRequest,
+    mode: KeyReasoningMode,
+    effort: KeyReasoningEffort,
+) -> Option<String> {
+    if mode == KeyReasoningMode::Force {
+        return apply_kiro_key_reasoning(payload, mode, effort);
+    }
+    let explicit_effort = payload
+        .output_config
+        .as_ref()
+        .is_some_and(|config| config.effort.is_some());
+    let client_thinking = payload.thinking.is_some() || explicit_effort;
+    let model = payload.model.to_lowercase();
+    let explicit_alias = model.contains("thinking")
+        || generation_5_model_spec(&model).is_some_and(|spec| spec.effort().is_some());
+    if !client_thinking && explicit_alias {
+        return override_kiro_thinking_from_model_name(payload);
+    }
+    let key_effort = apply_kiro_key_reasoning(payload, mode, effort);
+    if explicit_effort && payload.thinking.is_none() {
+        // The native runtime requires adaptive mode to carry output_config.effort.
+        payload.thinking = Some(Thinking {
+            thinking_type: "adaptive".to_string(),
+            budget_tokens: 0,
+            display: None,
+        });
+    }
+    if client_thinking || key_effort.is_some() {
+        return key_effort;
+    }
+    override_kiro_thinking_from_model_name(payload)
+}
+
 pub fn resolve_kiro_request_session(
     headers: &HeaderMap,
     metadata: Option<&llm_access_kiro::anthropic::types::Metadata>,
@@ -269,10 +345,156 @@ mod billable_multiplier_tests {
 
 #[cfg(test)]
 mod thinking_override_tests {
+    use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
     use llm_access_kiro::anthropic::types::MessagesRequest;
     use serde_json::json;
 
-    use super::override_kiro_thinking_from_model_name;
+    use super::{
+        apply_kiro_key_reasoning, override_kiro_thinking_from_model_name,
+        resolve_kiro_request_thinking,
+    };
+
+    fn request(fields: serde_json::Value) -> MessagesRequest {
+        let mut body = json!({
+            "model": "claude-opus-5", "max_tokens": 32768,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        body.as_object_mut()
+            .expect("test fixture")
+            .extend(fields.as_object().expect("test fixture").clone());
+        serde_json::from_value(body).expect("request")
+    }
+
+    #[test]
+    fn optional_policy_preserves_explicit_levels_budgets_and_disabled_thinking() {
+        for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough] {
+            for fields in [
+                json!({"thinking":{"type":"disabled"}}),
+                json!({"thinking":{"type":"enabled","budget_tokens":8192}}),
+                json!({"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"max"}}),
+                json!({"model":"claude-opus-5-max","thinking":{"type":"disabled"}}),
+                json!({"model":"claude-opus-5-max","thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}),
+            ] {
+                let mut req = request(fields);
+                let original = serde_json::to_value(&req).expect("test fixture");
+                assert_eq!(
+                    resolve_kiro_request_thinking(&mut req, mode, KeyReasoningEffort::Medium),
+                    None
+                );
+                assert_eq!(serde_json::to_value(&req).expect("test fixture"), original);
+                // Direct Anthropic uses the same key policy, without native alias processing.
+                assert_eq!(
+                    apply_kiro_key_reasoning(&mut req, mode, KeyReasoningEffort::Medium),
+                    None
+                );
+                assert_eq!(serde_json::to_value(&req).expect("test fixture"), original);
+            }
+        }
+    }
+
+    #[test]
+    fn default_effort_fills_absent_effort_and_preserves_other_output_settings() {
+        for fields in [
+            json!({}),
+            json!({"thinking":{"type":"adaptive","display":"omitted"}}),
+            json!({"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}),
+        ] {
+            let mut req = request(fields);
+            let original_format = req
+                .output_config
+                .as_ref()
+                .and_then(|config| config.format.clone());
+            assert_eq!(
+                resolve_kiro_request_thinking(
+                    &mut req,
+                    KeyReasoningMode::Default,
+                    KeyReasoningEffort::High
+                )
+                .as_deref(),
+                Some("high")
+            );
+            assert_eq!(req.thinking.as_ref().expect("test fixture").thinking_type, "adaptive");
+            assert_eq!(
+                req.output_config
+                    .as_ref()
+                    .expect("test fixture")
+                    .effort
+                    .as_deref(),
+                Some("high")
+            );
+            assert_eq!(
+                serde_json::to_value(&req.output_config.as_ref().expect("test fixture").format)
+                    .expect("format JSON"),
+                serde_json::to_value(original_format).expect("format JSON")
+            );
+        }
+    }
+
+    #[test]
+    fn passthrough_adds_no_key_effort_and_default_respects_model_aliases() {
+        let mut req = request(json!({"model":"claude-sonnet-4-6"}));
+        assert_eq!(
+            resolve_kiro_request_thinking(
+                &mut req,
+                KeyReasoningMode::Passthrough,
+                KeyReasoningEffort::Medium
+            ),
+            None
+        );
+        assert!(req.thinking.is_none());
+        assert!(req.output_config.is_none());
+        let mut req = request(json!({"model":"claude-opus-5-max"}));
+        resolve_kiro_request_thinking(
+            &mut req,
+            KeyReasoningMode::Default,
+            KeyReasoningEffort::Medium,
+        );
+        assert_eq!(req.output_config.expect("test fixture").effort.as_deref(), Some("max"));
+        for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough] {
+            let mut req = request(json!({"output_config":{"effort":"high"}}));
+            assert_eq!(
+                resolve_kiro_request_thinking(&mut req, mode, KeyReasoningEffort::Medium),
+                None
+            );
+            assert_eq!(req.thinking.expect("test fixture").thinking_type, "adaptive");
+            assert_eq!(req.output_config.expect("test fixture").effort.as_deref(), Some("high"));
+        }
+    }
+
+    #[test]
+    fn force_replaces_client_thinking_but_preserves_display_and_output_format() {
+        for kind in ["disabled", "enabled", "adaptive"] {
+            let mut req = request(json!({
+                "thinking":{"type":kind,"budget_tokens":8192,"display":"summarized"},
+                "output_config":{"effort":"max","format":{"type":"json_schema","schema":{"type":"object"}}}
+            }));
+            let format = req
+                .output_config
+                .as_ref()
+                .expect("test fixture")
+                .format
+                .clone();
+            assert_eq!(
+                resolve_kiro_request_thinking(
+                    &mut req,
+                    KeyReasoningMode::Force,
+                    KeyReasoningEffort::Low
+                )
+                .as_deref(),
+                Some("low")
+            );
+            let thinking = req.thinking.expect("test fixture");
+            assert_eq!(thinking.thinking_type, "adaptive");
+            assert_eq!(thinking.budget_tokens, 0);
+            assert_eq!(thinking.display.as_deref(), Some("summarized"));
+            let output = req.output_config.expect("test fixture");
+            assert_eq!(output.effort.as_deref(), Some("low"));
+            assert_eq!(
+                serde_json::to_value(output.format).expect("format JSON"),
+                serde_json::to_value(format).expect("format JSON")
+            );
+        }
+    }
 
     #[test]
     fn generation_five_override_preserves_explicit_thinking_display_and_budget() {

@@ -30,6 +30,7 @@ async fn codex_fast_mode_defaults_off_and_round_trips_admin_and_dispatch_snapsho
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             created_at_ms: 1000,
         })
         .await

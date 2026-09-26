@@ -76,7 +76,17 @@ Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate
 
 ## 思考等级、首包和缓存复用
 
-所有渠道的 Key 都支持 `reasoning_effort`，取值 `low`、`medium`、`high`、`xhigh`、`max`，默认 `medium`。客户端参数和模型默认值不能覆盖 Key 配置。Codex HTTP / WebSocket、Kiro、Cursor/Grok 和 Antigravity 分别转换为上游支持的 effort、thinking level 或 budget；具体模型不支持的档位按上游能力转换。源 Key 配置经受信内部调用传给模型链，普通客户端不能用内部请求头覆盖。
+所有类型的 API Key（Codex、Kiro、Cursor/Grok Bot、Antigravity）均通过 `reasoning_mode` 选择思考策略，创建和编辑页都提供以下选项：
+
+| 值 | 界面选项 | 行为 |
+| --- | --- | --- |
+| `default` | 仅作默认值 | 客户端等级、固定预算和关闭思考优先；缺少设置时补充 Key 等级。Kiro 原生模型的显式思考别名也优先于 Key 默认值。 |
+| `passthrough` | 跟随客户端 | Key 不补充等级，保留客户端选择与原有模型默认行为。 |
+| `force` | 强制覆盖 | 替换客户端等级与预算，即使客户端关闭思考也采用 Key 等级。 |
+
+`reasoning_effort` 取值 `low`、`medium`、`high`、`xhigh`、`max`，默认 `medium`。策略在协议转换与模型校验前执行，覆盖 Codex HTTP/WebSocket、Kiro 原生池与直连 Anthropic、Cursor/Grok Bot、Antigravity。具体等级转换和支持范围仍由上游协议决定；选择“跟随客户端”不等于关闭模型自身的默认思考。
+
+迁移 `0113_key_reasoning_mode.sql` 将现有 Kiro Key 设为 `default`，其余现有 Key 保留 `force`；新建 Key 默认 `default`，已选等级不变。需要先应用迁移，更新主 API 和独立 Cursor/Antigravity 数据面服务，再更新控制台。跨池 fallback 使用源 Key 策略，只有受信内部请求可以传递该策略；图中明确配置的节点等级继续强制生效。
 
 `codex_fallback.first_output_timeout_seconds` 默认 10，允许 1–300 秒，`null` 关闭。存在后续 Antigravity 时，每次 Cursor/Grok 调用从发起请求开始等待首个非空上游响应体包；思考、正文和上游心跳都算首包，网关自行发送的 keepalive 不算。收到首包即解除这个期限，后续生成可以超过 10 秒；流式和非流式语义一致，非流式在内部流式收集后返回完整 JSON。首包超时会取消当前尝试、跳过余下 Cursor 目标并继续 Antigravity；Antigravity 不应用此期限。收到部分正文后发生上游错误，仍按同一模型链继续 fallback。旧配置缺少此字段时采用 10 秒。
 

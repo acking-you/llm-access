@@ -94,9 +94,13 @@ pub struct AdminKey {
     /// upstream cache usage.
     #[serde(default = "super::default_managed_cache_hit_rate_bps")]
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     #[serde(default)]
     pub reasoning_effort: crate::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    #[serde(default)]
+    pub reasoning_mode: crate::store::KeyReasoningMode,
     /// Whether Codex fast/priority requests are allowed for this key.
     pub codex_fast_enabled: bool,
     /// How this key handles Codex fast/priority service tiers.
@@ -397,8 +401,11 @@ pub struct NewAdminKey {
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     pub reasoning_effort: crate::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    pub reasoning_mode: crate::store::KeyReasoningMode,
     /// Key id.
     pub id: String,
     /// Human-readable name.
@@ -462,8 +469,11 @@ pub struct AdminKeyPatch {
     pub codex_fallback: Option<crate::store::CodexFallbackConfig>,
     /// Cursor cache estimate in basis points (0..=10000).
     pub cursor_cache_hit_rate_bps: Option<u16>,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     pub reasoning_effort: Option<crate::store::KeyReasoningEffort>,
+    /// How requests use the selected reasoning effort.
+    pub reasoning_mode: Option<crate::store::KeyReasoningMode>,
     /// New Codex fast toggle.
     pub codex_fast_enabled: Option<bool>,
     /// New per-key Codex fast handling mode.
@@ -556,6 +566,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_fast_enabled: false,
             codex_fast_mode: CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,

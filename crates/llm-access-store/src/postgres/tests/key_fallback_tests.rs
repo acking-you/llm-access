@@ -1,6 +1,105 @@
 use super::{super::PostgresControlRepository, *};
 
 #[tokio::test]
+async fn reasoning_mode_round_trips_through_lists_hot_auth_and_restart() {
+    use llm_access_core::store::{AdminKeyPageQuery, AdminKeyPatch, KeyReasoningMode};
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_test_key_bundle(&url).await.expect("fixture");
+    let client = SqlxClient::connect(&url).await.expect("test database");
+    client
+        .batch_execute(
+            "UPDATE llm_keys SET provider_type = 'kiro', protocol_family = 'anthropic' WHERE \
+             key_id = 'key-1'",
+        )
+        .await
+        .expect("Kiro fixture");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
+    repo.attach_local_dispatch(std::sync::Arc::clone(&cache));
+    let key = repo
+        .get_admin_key("key-1")
+        .await
+        .expect("read")
+        .expect("key");
+    assert_eq!(key.reasoning_mode, KeyReasoningMode::Default);
+    repo.authenticate_bearer_secret("secret")
+        .await
+        .expect("prime auth")
+        .expect("key");
+    for (index, mode) in
+        [KeyReasoningMode::Force, KeyReasoningMode::Passthrough, KeyReasoningMode::Default]
+            .into_iter()
+            .enumerate()
+    {
+        let patched = repo
+            .patch_admin_key("key-1", AdminKeyPatch {
+                reasoning_mode: Some(mode),
+                updated_at_ms: key.updated_at + index as i64 + 1,
+                ..Default::default()
+            })
+            .await
+            .expect("patch")
+            .expect("key");
+        assert_eq!(patched.reasoning_mode, mode);
+        assert_eq!(patched.reasoning_effort, key.reasoning_effort);
+        assert_eq!(
+            repo.authenticate_bearer_secret("secret")
+                .await
+                .expect("authenticate")
+                .expect("key")
+                .reasoning_mode,
+            mode
+        );
+        assert_eq!(
+            cache
+                .authenticate(&key.key_hash)
+                .expect("cached key")
+                .reasoning_mode,
+            mode
+        );
+        let restarted = PostgresControlRepository::connect(&url, None)
+            .await
+            .expect("restart");
+        assert_eq!(
+            restarted
+                .authenticate_bearer_secret("secret")
+                .await
+                .expect("fresh auth")
+                .expect("key")
+                .reasoning_mode,
+            mode
+        );
+        let listed = restarted
+            .list_admin_keys_page(Some("kiro"), AdminPageRequest {
+                limit: 10,
+                offset: 0,
+            })
+            .await
+            .expect("Kiro inventory");
+        assert_eq!(listed.keys[0].reasoning_mode, mode);
+        let filtered = restarted
+            .list_admin_keys_filtered_page(
+                Some("kiro"),
+                &AdminKeyPageQuery::default(),
+                AdminPageRequest {
+                    limit: 10,
+                    offset: 0,
+                },
+            )
+            .await
+            .expect("Kiro inventory with summaries");
+        assert_eq!(filtered.keys[0].reasoning_mode, mode);
+    }
+}
+
+#[tokio::test]
 async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restart() {
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");

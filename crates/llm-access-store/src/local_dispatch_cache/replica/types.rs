@@ -190,6 +190,7 @@ impl KeyDispatchEntry {
             codex_fallback: self.policy.codex_fallback.clone(),
             cursor_cache_hit_rate_bps: self.policy.cursor_cache_hit_rate_bps,
             reasoning_effort: self.policy.reasoning_effort,
+            reasoning_mode: self.policy.reasoning_mode,
         }
     }
 
@@ -217,8 +218,11 @@ pub struct KeyRoutePolicy {
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     pub reasoning_effort: llm_access_core::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    pub reasoning_mode: llm_access_core::store::KeyReasoningMode,
     /// Request validation.
     pub request_validation_enabled: bool,
     /// Cache estimation.
@@ -303,6 +307,7 @@ impl Default for KeyRoutePolicy {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: DEFAULT_MANAGED_CACHE_HIT_RATE_BPS,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             request_validation_enabled: true,
             cache_estimation_enabled: true,
             zero_cache_debug_enabled: false,

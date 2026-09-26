@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize};
 
 /// Anthropic-style error response envelope.
 #[derive(Debug, Serialize)]
@@ -61,7 +61,7 @@ const MAX_BUDGET_TOKENS: i32 = 24_576;
 /// Supports:
 /// - `"enabled"`: budget-driven thinking without an explicit effort level
 /// - `"adaptive"`: effort-driven thinking controlled by [`OutputConfig`]
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct Thinking {
     #[serde(rename = "type")]
     pub thinking_type: String,
@@ -69,6 +69,25 @@ pub struct Thinking {
     pub display: Option<String>,
     #[serde(default = "default_budget_tokens", deserialize_with = "deserialize_budget_tokens")]
     pub budget_tokens: i32,
+}
+
+impl Serialize for Thinking {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let has_budget = self.thinking_type == "enabled";
+        let field_count = 1 + usize::from(has_budget) + usize::from(self.display.is_some());
+        let mut state = serializer.serialize_struct("Thinking", field_count)?;
+        state.serialize_field("type", &self.thinking_type)?;
+        if let Some(display) = &self.display {
+            state.serialize_field("display", display)?;
+        }
+        if has_budget {
+            state.serialize_field("budget_tokens", &self.budget_tokens)?;
+        }
+        state.end()
+    }
 }
 
 impl Thinking {
@@ -359,6 +378,26 @@ mod tests {
     use serde_json::json;
 
     use super::{OutputConfig, Thinking};
+
+    #[test]
+    fn thinking_wire_budget_is_only_present_for_enabled_mode() {
+        for thinking_type in ["adaptive", "disabled", "enabled"] {
+            let thinking: Thinking = serde_json::from_value(json!({
+                "type": thinking_type,
+                "display": "omitted",
+                "budget_tokens": 8192
+            }))
+            .expect("thinking request");
+            let value = serde_json::to_value(thinking).expect("thinking JSON");
+            assert_eq!(value["type"], thinking_type);
+            assert_eq!(value["display"], "omitted");
+            if thinking_type == "enabled" {
+                assert_eq!(value["budget_tokens"], 8192);
+            } else {
+                assert!(value.get("budget_tokens").is_none());
+            }
+        }
+    }
 
     #[test]
     fn output_config_preserves_json_schema_format_without_default_effort() {

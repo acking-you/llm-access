@@ -427,7 +427,12 @@ async fn dispatch_anthropic_upstream_routes(
     capture_client_request_body_json(&mut usage_meta, &replay.body);
 
     let parse_started = Instant::now();
-    let prepared = match prepare_direct_anthropic_payload(&replay.body, &deps.kiro_model_registry) {
+    let prepared = match prepare_direct_anthropic_payload(
+        &replay.body,
+        &deps.kiro_model_registry,
+        key.reasoning_mode,
+        key.reasoning_effort,
+    ) {
         Ok(prepared) => prepared,
         Err(err) => return AnthropicUpstreamDispatchOutcome::Handled(err.into_response()),
     };
@@ -1566,8 +1571,13 @@ mod tests {
     };
 
     fn prepare_test_direct_payload(body: &[u8]) -> DirectAnthropicPreparedPayload {
-        prepare_direct_anthropic_payload(body, &crate::kiro_models::KiroModelRegistry::default())
-            .expect("test direct payload should be valid")
+        prepare_direct_anthropic_payload(
+            body,
+            &crate::kiro_models::KiroModelRegistry::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .expect("test direct payload should be valid")
     }
 
     fn test_route(channel_name: &str, weight: u64) -> ProviderAnthropicUpstreamRoute {
@@ -1890,8 +1900,13 @@ data: [DONE]
             "messages": [{"role": "user", "content": "hello"}]
         });
 
-        let prepared = prepare_direct_anthropic_payload(payload.to_string().as_bytes(), &registry)
-            .expect("prepared payload");
+        let prepared = prepare_direct_anthropic_payload(
+            payload.to_string().as_bytes(),
+            &registry,
+            Default::default(),
+            Default::default(),
+        )
+        .expect("prepared payload");
         let (route_payload, mapped_model) = build_route_payload(
             if prepared.authoritative_target {
                 "{}"

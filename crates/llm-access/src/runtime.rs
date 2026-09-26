@@ -2837,6 +2837,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,

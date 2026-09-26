@@ -131,6 +131,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_token_request(
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             id: generate_id("llm-key"),
             name: normalize_name(&format!("wish-{}", current.request_id))
                 .unwrap_or_else(|_| format!("wish-{}", current.request_id)),
@@ -395,6 +396,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
                 codex_fallback: Default::default(),
                 cursor_cache_hit_rate_bps: 0,
                 reasoning_effort: Default::default(),
+                reasoning_mode: Default::default(),
                 id: generate_id("llm-key"),
                 name,
                 key_hash: sha256_hex(secret.as_bytes()),

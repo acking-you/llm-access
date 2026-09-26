@@ -190,6 +190,8 @@ pub struct CodexRequestPolicy<'a> {
     pub strip_encrypted_content: bool,
     /// Authenticated key effort, when called by the gateway.
     pub reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
+    /// How the key effort interacts with explicit client settings.
+    pub reasoning_mode: llm_access_core::store::KeyReasoningMode,
     /// Effective server-owned Codex client version.
     pub client_version: &'a str,
     /// Whether trusted model profiles may activate Responses Lite.
@@ -202,6 +204,7 @@ impl<'a> CodexRequestPolicy<'a> {
         Self {
             client_version,
             reasoning_effort: None,
+            reasoning_mode: llm_access_core::store::KeyReasoningMode::Force,
             responses_lite_enabled: true,
             strip_encrypted_content: false,
         }
@@ -445,12 +448,13 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     let mut thread_anchor = None;
     let mut tool_name_restore_map = BTreeMap::new();
 
-    // The authenticated key owns effort. Apply it before adapters and model
-    // validation so discarded client values cannot reject the request, and
-    // the effective policy still passes through model-specific wire mapping.
+    // Resolve the authenticated key policy before adapters inject model defaults
+    // or validate client effort. Force mode may replace unsupported client values.
     if let (Some(effort), Some(value)) = (policy.reasoning_effort, json_value.as_mut()) {
         if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages" | "/v1/responses") {
-            effort.apply(value, gateway_path == "/v1/messages");
+            policy
+                .reasoning_mode
+                .apply(effort, value, gateway_path == "/v1/messages");
         }
     }
 
@@ -639,7 +643,7 @@ pub fn prepare_responses_websocket_request_for_role(
     let guardian = guardian_role.is_some();
     validate_responses_websocket_request(value, policy.client_version)?;
     if let Some(effort) = policy.reasoning_effort {
-        effort.apply(value, false);
+        policy.reasoning_mode.apply(effort, value, false);
     }
     let root = value
         .as_object_mut()

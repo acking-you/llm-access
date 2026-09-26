@@ -165,7 +165,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/llm-gateway/keys",
       description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
-      template: { name: "", codex_strip_encrypted_content: false, codex_turn_state_enabled: false, reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 8000 },
+      template: { name: "", codex_strip_encrypted_content: false, codex_turn_state_enabled: false, reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 8000 },
     },
   },
   "codex-accounts": {
@@ -239,7 +239,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -366,7 +366,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       label: "创建 Key",
       path: "/admin/cursor-gateway/keys",
       description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent、Grok Build 与 Grok Bot。",
-      template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null },
+      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null },
     },
   },
   "cursor-accounts": {
@@ -431,7 +431,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
     create: { label: "创建 Key", path: "/admin/antigravity-gateway/keys",
       description: "服务端生成 Antigravity Key，可用于 Messages 和 Responses；创建后可配置账号绑定。",
-      template: { name: "", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null } },
+      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null } },
   },
   "antigravity-groups": {
     eyebrow: "ANTIGRAVITY ROUTING", title: "Antigravity 账号组",
@@ -523,6 +523,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       moderation_enabled: row.moderation_enabled ?? false,
       moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
       reasoning_effort: row.reasoning_effort ?? "medium",
+      reasoning_mode: row.reasoning_mode ?? "default",
       ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
       ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),

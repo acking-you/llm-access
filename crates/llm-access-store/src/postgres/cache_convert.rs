@@ -46,6 +46,7 @@ pub fn cached_authenticated_key_from_value(
         codex_fallback: key.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
         reasoning_effort: key.reasoning_effort,
+        reasoning_mode: key.reasoning_mode,
     }
 }
 
@@ -78,6 +79,7 @@ pub fn cached_authenticated_key_from_bundle(
         codex_fallback: bundle.route.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
         reasoning_effort: bundle.route.reasoning_effort,
+        reasoning_mode: bundle.route.reasoning_mode,
     })
 }
 
@@ -104,6 +106,7 @@ pub fn authenticated_key_from_cached(
         codex_fallback: key.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
         reasoning_effort: key.reasoning_effort,
+        reasoning_mode: key.reasoning_mode,
     }
 }
 

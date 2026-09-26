@@ -166,6 +166,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "client_type": request.client_type,
         "effort": request.effort,
         "key_reasoning_effort": request.request_metadata.key_reasoning_effort,
+        "key_reasoning_mode": request.request_metadata.key_reasoning_mode,
         "transport": request.provider,
         "transport_attempts": request.transport_attempts,
         "stream_chunks": request.stream_chunks,

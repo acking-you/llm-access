@@ -250,6 +250,7 @@ async fn create_key(
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         reasoning_effort: request.reasoning_effort,
+        reasoning_mode: request.reasoning_mode,
         id: generate_id(&format!("{}-key", state.scope().provider_type().as_storage_str())),
         name,
         key_hash: sha256_hex(secret.as_bytes()),

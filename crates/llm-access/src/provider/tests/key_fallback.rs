@@ -106,6 +106,13 @@ async fn compact_target(
 async fn setup(
     fixture: TargetFixture,
 ) -> (super::super::ProviderState, Arc<RecordingControlStore>, tokio::task::JoinHandle<()>) {
+    setup_with_reasoning_mode(fixture, llm_access_core::store::KeyReasoningMode::Default).await
+}
+
+async fn setup_with_reasoning_mode(
+    fixture: TargetFixture,
+    reasoning_mode: llm_access_core::store::KeyReasoningMode,
+) -> (super::super::ProviderState, Arc<RecordingControlStore>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("valid key fallback fixture");
@@ -120,7 +127,10 @@ async fn setup(
             .await
             .expect("valid key fallback fixture");
     });
-    let store = Arc::new(RecordingControlStore::default());
+    let store = Arc::new(RecordingControlStore {
+        reasoning_mode,
+        ..Default::default()
+    });
     store
         .codex_fallback
         .lock()
@@ -543,6 +553,38 @@ async fn missing_turn_state_websocket_negotiates_http_before_accepting_connectio
     }
     server.abort();
     target_server.abort();
+}
+
+
+#[tokio::test]
+async fn source_reasoning_mode_survives_pool_fallback_and_ignores_public_override_headers() {
+    use llm_access_core::store::KeyReasoningMode;
+    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
+    {
+        let fixture = TargetFixture {
+            first_status: 429,
+            second_status: 200,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (state, _, server) = setup_with_reasoning_mode(fixture, mode).await;
+        let mut request = request("/v1/responses", false, "hello");
+        request
+            .headers_mut()
+            .insert("x-llm-access-reasoning-mode", "untrusted-mode".parse().expect("header"));
+        let response = super::super::provider_entry(state, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let calls = calls.lock().expect("calls");
+        assert_eq!(calls.len(), 2);
+        for (headers, _) in calls.iter() {
+            assert_eq!(headers["x-llm-access-reasoning-mode"], mode.as_str());
+            assert_eq!(headers["x-llm-access-reasoning-effort"], "medium");
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]

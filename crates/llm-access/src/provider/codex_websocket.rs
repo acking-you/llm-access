@@ -848,7 +848,7 @@ async fn relay_websocket(
                         &client_version,
                         key.codex_responses_lite_enabled,
                         key.codex_strip_encrypted_content,
-                        Some(key.reasoning_effort),
+                        Some((key.reasoning_effort, key.reasoning_mode)),
                     ) {
                         Ok(frame) => frame,
                         Err(message) => {
@@ -1683,7 +1683,7 @@ async fn relay_websocket(
                             &client_version,
                             key.codex_responses_lite_enabled,
                         key.codex_strip_encrypted_content,
-                            Some(key.reasoning_effort),
+                            Some((key.reasoning_effort, key.reasoning_mode)),
                         ) {
                             Ok(frame) => frame,
                             Err(message) => {
@@ -2551,7 +2551,10 @@ fn validate_client_frame(
     client_version: &str,
     responses_lite_enabled: bool,
     strip_encrypted_content: bool,
-    reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
+    reasoning_policy: Option<(
+        llm_access_core::store::KeyReasoningEffort,
+        llm_access_core::store::KeyReasoningMode,
+    )>,
 ) -> Result<(Value, bool), String> {
     if text.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
         return Err("Codex websocket frame is too large".to_string());
@@ -2563,7 +2566,8 @@ fn validate_client_frame(
             &mut value,
             CodexRequestPolicy {
                 strip_encrypted_content,
-                reasoning_effort,
+                reasoning_effort: reasoning_policy.map(|(effort, _)| effort),
+                reasoning_mode: reasoning_policy.map(|(_, mode)| mode).unwrap_or_default(),
                 client_version,
                 responses_lite_enabled,
             },
@@ -3066,7 +3070,7 @@ mod tests {
                 llm_access_core::store::DEFAULT_CODEX_CLIENT_VERSION,
                 true,
                 true,
-                Some(effort),
+                Some((effort, llm_access_core::store::KeyReasoningMode::Force)),
             )
             .expect("key policy must precede validation");
             assert_eq!(value["reasoning"]["effort"], expected);

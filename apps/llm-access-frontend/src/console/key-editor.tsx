@@ -45,6 +45,7 @@ interface KeyDraft {
   moderationFallbackEnabled: boolean;
   codexFallback: JsonObject;
   reasoningEffort: string;
+  reasoningMode: string;
   cursorCachePercent: string;
   codexFastMode: string;
   codexTurnStateEnabled: boolean;
@@ -107,6 +108,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     moderationEnabled: boolValue(keyItem.moderation_enabled),
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
     reasoningEffort: text(keyItem.reasoning_effort, "medium"),
+    reasoningMode: text(keyItem.reasoning_mode, "default"),
     cursorCachePercent: String(numberValue(keyItem.cursor_cache_hit_rate_bps, 8000) / 100),
     codexFallback: isObject(keyItem.codex_fallback) ? structuredClone(keyItem.codex_fallback) : defaultCodexFallback(),
     codexFastMode: text(keyItem.codex_fast_mode, "force_off"),
@@ -145,6 +147,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
   return {
     ...(provider === "cursor" || provider === "codex" || provider === "antigravity" ? { cursor_cache_hit_rate_bps: Math.round(cursorCachePercent * 100) } : {}),
     reasoning_effort: draft.reasoningEffort,
+    reasoning_mode: draft.reasoningMode,
     name: draft.name.trim(),
     status: draft.status,
     quota_billable_limit: quotaLimit,
@@ -421,7 +424,8 @@ export function KeyEditor(props: KeyEditorProps) {
           <label className="console-form-field"><span>名称</span><input value={draft.name} required onChange={(event) => update({ name: event.target.value })} /></label>
           <label className="console-form-field"><span>状态</span><select value={draft.status} onChange={(event) => update({ status: event.target.value })}><option value="active">Active</option><option value="disabled">Disabled</option></select></label>
           <label className="console-form-field"><span>Billable 额度</span><input type="number" min="0" required value={draft.quota} onChange={(event) => update({ quota: event.target.value })} /></label>
-          <label className="console-form-field"><span>思考等级</span><select value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>始终覆盖客户端设置；不支持的等级按上游模型能力转换。</small></label>
+          <label className="console-form-field"><span>思考策略</span><select value={draft.reasoningMode} onChange={event => update({ reasoningMode: event.target.value })}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option></select><small>{draft.reasoningMode === "force" ? "覆盖客户端等级、预算和关闭思考的设置。" : draft.reasoningMode === "passthrough" ? "不使用 Key 的思考等级，保留客户端选择与模型默认行为。" : "客户端明确指定的等级、预算和关闭思考优先；缺少设置时才补充下方等级。"}</small></label>
+          <label className="console-form-field"><span>{draft.reasoningMode === "default" ? "默认思考等级" : "思考等级"}</span><select disabled={draft.reasoningMode === "passthrough"} value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>{"按所选思考策略生效；等级支持范围取决于上游模型。"}</small></label>
           {props.provider !== "kiro" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label>{props.provider === "codex" ? <ToggleField checked={draft.publicVisible} label="公开可见" description={draft.publicVisible ? "当前会出现在公开 Key 列表。" : "仅管理控制台可见。"} onChange={(publicVisible) => update({ publicVisible })} /> : null}</> : null}
         </div>
       </section>

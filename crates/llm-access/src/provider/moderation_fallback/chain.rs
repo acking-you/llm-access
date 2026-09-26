@@ -151,6 +151,7 @@ impl Chain {
                 .map(|seconds| self.node_started + Duration::from_secs(seconds));
             if let Some(effort) = node.policy.reasoning_effort {
                 input.key.reasoning_effort = effort;
+                input.key.reasoning_mode = llm_access_core::store::KeyReasoningMode::Force;
             }
             if let Some(seconds) = node.policy.headers_timeout_seconds {
                 input.key.codex_fallback.first_output_timeout_seconds = Some(seconds);

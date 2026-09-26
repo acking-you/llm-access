@@ -534,6 +534,7 @@ pub(crate) fn normalize_key_patch(
     Ok(AdminKeyPatch {
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         reasoning_effort: request.reasoning_effort,
+        reasoning_mode: request.reasoning_mode,
         name,
         status,
         public_visible: request.public_visible,

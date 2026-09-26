@@ -143,6 +143,8 @@ pub struct ManagedRequestMetadata {
     /// Authenticated source-key effort, retained through model/account
     /// failover.
     pub key_reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
+    /// Authenticated source-key reasoning mode retained through failover.
+    pub key_reasoning_mode: llm_access_core::store::KeyReasoningMode,
     /// Authenticated per-account upstream HTTP header deadline. It never
     /// bounds the account pool or the response body generation time.
     pub upstream_headers_timeout: Option<Duration>,

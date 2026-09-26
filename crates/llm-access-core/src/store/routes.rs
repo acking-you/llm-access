@@ -116,8 +116,11 @@ pub struct AuthenticatedKey {
     /// Managed-provider cache estimate in basis points; only fills missing
     /// upstream cache usage.
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     pub reasoning_effort: crate::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    pub reasoning_mode: crate::store::KeyReasoningMode,
 }
 
 /// Resolved proxy settings for one upstream provider request.

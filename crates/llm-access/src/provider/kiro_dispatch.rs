@@ -68,8 +68,8 @@ use super::{
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
         apply_kiro_model_mapping, build_kiro_cache_context, decode_kiro_events_from_bytes,
-        kiro_affinity_session_id, override_kiro_thinking_from_model_name,
-        remember_kiro_session_affinity, resolve_kiro_request_session,
+        kiro_affinity_session_id, remember_kiro_session_affinity, resolve_kiro_request_session,
+        resolve_kiro_request_thinking,
     },
     kiro_protocol::{
         add_kiro_mcp_headers, add_kiro_upstream_headers, normalized_kiro_messages_path,
@@ -615,19 +615,8 @@ pub async fn dispatch_kiro_proxy(
             &format!("Kiro model mapping configuration is invalid: {err}"),
         );
     }
-    override_kiro_thinking_from_model_name(&mut payload);
-    payload.thinking = Some(llm_access_kiro::anthropic::types::Thinking {
-        thinking_type: "adaptive".into(),
-        budget_tokens: 0,
-        display: payload.thinking.as_ref().and_then(|v| v.display.clone()),
-    });
-    payload
-        .output_config
-        .get_or_insert(llm_access_kiro::anthropic::types::OutputConfig {
-            effort: None,
-            format: None,
-        })
-        .effort = Some(key.reasoning_effort.as_str().into());
+    let implicit_model_effort =
+        resolve_kiro_request_thinking(&mut payload, key.reasoning_mode, key.reasoning_effort);
     let effective_model = payload.model.clone();
     let mut request_profile = managed_model.as_ref().and_then(|model| {
         (model.overridden || !model.builtin).then(|| KiroRequestProfile {
@@ -882,7 +871,6 @@ pub async fn dispatch_kiro_proxy(
         &payload.messages,
         payload.tools.as_deref(),
     ) as i32;
-    let implicit_model_effort = Some(key.reasoning_effort.as_str().to_owned());
     if route_mcp_web_search {
         if let Some(prompt) = request_profile
             .as_ref()

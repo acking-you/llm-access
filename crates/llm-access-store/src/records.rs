@@ -76,8 +76,11 @@ pub struct KeyRouteConfig {
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     pub reasoning_effort: llm_access_core::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    pub reasoning_mode: llm_access_core::store::KeyReasoningMode,
     /// Whether Codex fast/priority requests are enabled for this key.
     pub codex_fast_enabled: bool,
     /// How this key handles Codex fast/priority service tiers.

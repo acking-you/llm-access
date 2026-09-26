@@ -432,8 +432,9 @@ async fn dispatch_fallback_attempt(
             request = request
                 .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
         }
-        request =
-            request.header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str());
+        request = request
+            .header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str())
+            .header("x-llm-access-reasoning-mode", input.key.reasoning_mode.as_str());
         if input.config.provider_type == "antigravity"
             && !input.config.additional_targets.is_empty()
         {
@@ -1225,6 +1226,7 @@ fn should_forward_request_header(name: &HeaderName) -> bool {
             | "x-api-key"
             | "x-llm-access-cursor-cache-rate-bps"
             | "x-llm-access-reasoning-effort"
+            | "x-llm-access-reasoning-mode"
             | "x-llm-access-account-models"
             | MODERATION_FALLBACK_HOP_HEADER
             | MODERATION_FALLBACK_INVOCATION_HEADER
@@ -1791,7 +1793,10 @@ mod tests {
             .append("x-llm-access-cursor-cache-rate-bps", "10000".parse().expect("test fixture"));
         headers.append("x-llm-access-cursor-cache-rate-bps", "0".parse().expect("test fixture"));
         headers.insert("session-id", "preserved".parse().expect("test fixture"));
+        headers.append("x-llm-access-reasoning-mode", "force".parse().expect("test fixture"));
+        headers.append("x-llm-access-reasoning-mode", "passthrough".parse().expect("test fixture"));
         let forwarded = forwarded_request_headers(&headers);
+        assert!(!forwarded.contains_key("x-llm-access-reasoning-mode"));
         assert!(!forwarded.contains_key("x-llm-access-cursor-cache-rate-bps"));
         assert!(!forwarded.contains_key("x-llm-access-account-models"));
         assert_eq!(forwarded["session-id"], "preserved");
@@ -1976,6 +1981,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,

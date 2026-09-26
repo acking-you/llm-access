@@ -23,6 +23,8 @@ pub(super) struct DirectAnthropicPreparedPayload {
 pub(super) fn prepare_direct_anthropic_payload(
     body: &[u8],
     registry: &crate::kiro_models::KiroModelRegistry,
+    mode: llm_access_core::store::KeyReasoningMode,
+    effort: llm_access_core::store::KeyReasoningEffort,
 ) -> Result<DirectAnthropicPreparedPayload, DirectAnthropicPayloadError> {
     let raw = serde_json::from_slice::<Value>(body)
         .map_err(|_| DirectAnthropicPayloadError::InvalidPayload)?;
@@ -36,6 +38,7 @@ pub(super) fn prepare_direct_anthropic_payload(
     let mut request = serde_json::from_value::<MessagesRequest>(raw)
         .map_err(|_| DirectAnthropicPayloadError::InvalidPayload)?;
     let guard_request = request.clone();
+    super::kiro_model::apply_kiro_key_reasoning(&mut request, mode, effort);
     let managed = registry.resolve(&original_model);
     if managed.as_ref().is_some_and(|model| !model.enabled) {
         return Err(DirectAnthropicPayloadError::DisabledModel(original_model));
@@ -142,4 +145,76 @@ pub(super) fn build_route_payload(
     let mut route_payload = payload.clone();
     let mapped_model = apply_model_mapping_to_request(model_name_map_json, &mut route_payload)?;
     Ok((route_payload, mapped_model))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
+    use serde_json::{json, Value};
+
+    use super::{build_route_payload, prepare_direct_anthropic_payload};
+
+    #[test]
+    fn direct_channel_applies_key_policy_without_changing_guard_input() {
+        let cases = [
+            (KeyReasoningMode::Default, json!({}), json!({"type":"adaptive"}), json!("medium")),
+            (
+                KeyReasoningMode::Default,
+                json!({"thinking":{"type":"disabled"}}),
+                json!({"type":"disabled"}),
+                Value::Null,
+            ),
+            (
+                KeyReasoningMode::Default,
+                json!({"thinking":{"type":"enabled","budget_tokens":8192}}),
+                json!({"type":"enabled","budget_tokens":8192}),
+                Value::Null,
+            ),
+            (
+                KeyReasoningMode::Default,
+                json!({"thinking":{"type":"adaptive","display":"summarized"},"output_config":{"effort":"high"}}),
+                json!({"type":"adaptive","display":"summarized"}),
+                json!("high"),
+            ),
+            (KeyReasoningMode::Passthrough, json!({}), Value::Null, Value::Null),
+            (
+                KeyReasoningMode::Passthrough,
+                json!({"output_config":{"effort":"low"}}),
+                Value::Null,
+                json!("low"),
+            ),
+            (
+                KeyReasoningMode::Force,
+                json!({"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}),
+                json!({"type":"adaptive"}),
+                json!("medium"),
+            ),
+        ];
+        for (mode, overrides, thinking, effort) in cases {
+            let mut request = json!({
+                "model":"claude-opus-4-7", "max_tokens":128,
+                "messages":[{"role":"user","content":"hello"}]
+            });
+            request
+                .as_object_mut()
+                .expect("request object")
+                .extend(overrides.as_object().expect("overrides object").clone());
+            let prepared = prepare_direct_anthropic_payload(
+                request.to_string().as_bytes(),
+                &crate::kiro_models::KiroModelRegistry::default(),
+                mode,
+                KeyReasoningEffort::Medium,
+            )
+            .expect("prepared request");
+            let guard = serde_json::to_value(prepared.guard_request).expect("guard JSON");
+            assert_eq!(guard["thinking"], request["thinking"]);
+            assert_eq!(guard["output_config"], request["output_config"]);
+            let (route, _) =
+                build_route_payload("{}", &prepared.preflight.request).expect("route payload");
+            let wire = serde_json::to_value(route).expect("wire JSON");
+            assert_eq!(wire["thinking"], thinking, "mode={mode:?}, request={request}");
+            assert_eq!(wire["output_config"]["effort"], effort, "mode={mode:?}, request={request}");
+        }
+    }
 }

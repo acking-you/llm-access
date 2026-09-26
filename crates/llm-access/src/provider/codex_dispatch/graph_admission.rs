@@ -107,6 +107,7 @@ async fn check_inner(
                 CodexRequestPolicy {
                     strip_encrypted_content: key.codex_strip_encrypted_content,
                     reasoning_effort: Some(key.reasoning_effort),
+                    reasoning_mode: key.reasoning_mode,
                     client_version: &client_version,
                     responses_lite_enabled: key.codex_responses_lite_enabled,
                 },

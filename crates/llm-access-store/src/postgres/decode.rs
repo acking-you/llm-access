@@ -151,6 +151,12 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             request_max_concurrency: row.get(16),
             request_min_start_interval_ms: row.get(17),
             moderation_enabled: row.get_optional_bool("moderation_enabled").unwrap_or(true),
+            reasoning_mode: core_store::KeyReasoningMode::parse(
+                row.try_get_optional_string("reasoning_mode")?
+                    .as_deref()
+                    .unwrap_or("default"),
+            )
+            .context("decode Kiro reasoning mode")?,
             reasoning_effort: core_store::KeyReasoningEffort::parse(
                 row.try_get_optional_string("reasoning_effort")?
                     .as_deref()
@@ -291,6 +297,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         codex_fallback: bundle.route.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
         reasoning_effort: bundle.route.reasoning_effort,
+        reasoning_mode: bundle.route.reasoning_mode,
         codex_fast_enabled: bundle.route.codex_fast_enabled,
         codex_fast_mode: bundle.route.codex_fast_mode,
         codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,

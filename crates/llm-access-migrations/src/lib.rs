@@ -586,6 +586,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_turn_state_opt_in",
         sql: include_str!("../migrations/postgres/0112_codex_turn_state_opt_in.sql"),
     },
+    SqlMigration {
+        version: 113,
+        name: "key_reasoning_mode",
+        sql: include_str!("../migrations/postgres/0113_key_reasoning_mode.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

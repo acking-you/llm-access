@@ -1109,6 +1109,32 @@ mod tests {
     }
 
     #[test]
+    fn optional_key_effort_preserves_client_level_and_budget_in_cloud_code_wire() {
+        use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
+        for mode in
+            [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
+        {
+            let mut body = json!({"model":"gemini-3.8-flash","max_tokens":16384,
+                "messages":[{"role":"user","content":"hello"}],"output_config":{"effort":"low"}});
+            mode.apply(KeyReasoningEffort::Medium, &mut body, true);
+            let request = serde_json::from_value(body).expect("messages request");
+            assert_eq!(
+                messages_to_gemini(&request)["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                if mode == KeyReasoningMode::Force { "medium" } else { "low" }
+            );
+            let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":16384,
+                "messages":[{"role":"user","content":"hello"}],"thinking":{"type":"enabled","budget_tokens":4096}});
+            mode.apply(KeyReasoningEffort::Medium, &mut body, true);
+            let request = serde_json::from_value(body).expect("messages request");
+            assert_eq!(
+                messages_to_gemini(&request)["generationConfig"]["thinkingConfig"]
+                    ["thinkingBudget"],
+                if mode == KeyReasoningMode::Force { 8192 } else { 4096 }
+            );
+        }
+    }
+
+    #[test]
     fn key_effort_maps_to_cloud_code_thinking_contract() {
         for (model, expected) in [
             ("gemini-3.8-flash", json!({"includeThoughts":true,"thinkingLevel":"medium"})),

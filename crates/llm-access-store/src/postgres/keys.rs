@@ -41,7 +41,8 @@ impl PostgresControlRepository {
                     r.request_max_concurrency, r.request_min_start_interval_ms,
                     COALESCE(r.cursor_cache_hit_rate_bps, 8000),
                     COALESCE(r.reasoning_effort, 'medium'), COALESCE(r.codex_turn_state_enabled, \
-                 FALSE), COALESCE(r.codex_strip_encrypted_content, FALSE)
+                 FALSE), COALESCE(r.codex_strip_encrypted_content, FALSE),
+                    COALESCE(r.reasoning_mode, 'default')
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -53,6 +54,8 @@ impl PostgresControlRepository {
         row.map(|row| {
             Ok(AuthenticatedKey {
                 cursor_cache_hit_rate_bps: u16::try_from(row.get::<_, i32>(15))?,
+                reasoning_mode: core_store::KeyReasoningMode::parse(row.get::<_, &str>(19))
+                    .context("decode Kiro reasoning mode")?,
                 reasoning_effort: llm_access_core::store::KeyReasoningEffort::parse(
                     row.get::<_, &str>(16),
                 )
@@ -158,6 +161,7 @@ impl PostgresControlRepository {
                     r.codex_fallback::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
+                    r.reasoning_mode::text AS reasoning_mode,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -224,6 +228,7 @@ impl PostgresControlRepository {
                     r.codex_fallback::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
+                    r.reasoning_mode::text AS reasoning_mode,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -366,6 +371,7 @@ impl PostgresControlRepository {
                     r.codex_fallback::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
+                    r.reasoning_mode::text AS reasoning_mode,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -464,7 +470,8 @@ impl PostgresControlRepository {
                         r.kiro_model_channel_preferences_json,
                         r.moderation_enabled,
                         r.moderation_fallback_enabled,
-                        r.codex_fallback, r.cursor_cache_hit_rate_bps, r.reasoning_effort,
+                        r.codex_fallback, r.cursor_cache_hit_rate_bps, r.reasoning_effort, \
+                 r.reasoning_mode,
                         g.account_names_json AS group_account_names_json,
                         COALESCE(NULLIF(r.route_strategy, ''), 'auto') AS route_strategy_norm
                     FROM llm_keys k
@@ -675,6 +682,7 @@ impl PostgresControlRepository {
                     page_keys.codex_fallback::text AS codex_fallback,
                     page_keys.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     page_keys.reasoning_effort::text AS reasoning_effort,
+                    page_keys.reasoning_mode::text AS reasoning_mode,
                     page_keys.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     page_keys.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -756,6 +764,7 @@ impl PostgresControlRepository {
                     r.codex_fallback::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
+                    r.reasoning_mode::text AS reasoning_mode,
                     r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -858,13 +867,13 @@ impl PostgresControlRepository {
                     kiro_policy_fallback_enabled,
                     kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
                  cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode, \
-                 codex_turn_state_enabled, codex_strip_encrypted_content
+                 codex_turn_state_enabled, codex_strip_encrypted_content, reasoning_mode
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
                     COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
-                 $36, $37, $38
+                 $36, $37, $38, $39
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -916,6 +925,7 @@ impl PostgresControlRepository {
                     codex_fallback = EXCLUDED.codex_fallback,
                     cursor_cache_hit_rate_bps = EXCLUDED.cursor_cache_hit_rate_bps,
                     reasoning_effort = EXCLUDED.reasoning_effort,
+                    reasoning_mode = EXCLUDED.reasoning_mode,
                     codex_fast_mode = EXCLUDED.codex_fast_mode,
                     codex_turn_state_enabled = EXCLUDED.codex_turn_state_enabled,
                     codex_strip_encrypted_content = EXCLUDED.codex_strip_encrypted_content",
@@ -958,6 +968,7 @@ impl PostgresControlRepository {
                     &route.codex_fast_mode.as_str(),
                     &route.codex_turn_state_enabled,
                     &route.codex_strip_encrypted_content,
+                    &route.reasoning_mode.as_str(),
                 ],
             )
             .await
@@ -1144,6 +1155,7 @@ impl AdminKeyStore for PostgresControlRepository {
                     r.codex_fallback::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
+                    r.reasoning_mode::text AS reasoning_mode,
                 r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
                     r.codex_full_request_logging_enabled
                         AS codex_full_request_logging_enabled,
@@ -1239,6 +1251,7 @@ impl AdminKeyStore for PostgresControlRepository {
             codex_fallback: key.codex_fallback.clone(),
             cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             reasoning_effort: key.reasoning_effort,
+            reasoning_mode: key.reasoning_mode,
             codex_fast_enabled: false,
             codex_fast_mode: core_store::CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
@@ -1352,6 +1365,9 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.moderation_enabled {
             bundle.route.moderation_enabled = value;
+        }
+        if let Some(value) = patch.reasoning_mode {
+            bundle.route.reasoning_mode = value;
         }
         if let Some(value) = patch.reasoning_effort {
             bundle.route.reasoning_effort = value;

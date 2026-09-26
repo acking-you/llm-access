@@ -245,6 +245,24 @@ async fn shared_policy_gate(
     } else {
         key.reasoning_effort
     };
+    let reasoning_mode = if moderation_fallback.is_some() {
+        match request.headers().get("x-llm-access-reasoning-mode") {
+            Some(value) => match value
+                .to_str()
+                .ok()
+                .and_then(llm_access_core::store::KeyReasoningMode::parse)
+            {
+                Some(mode) => mode,
+                None => {
+                    return ManagedGatewayError::invalid_request("invalid internal reasoning mode")
+                        .into_response()
+                },
+            },
+            None => key.reasoning_mode,
+        }
+    } else {
+        key.reasoning_mode
+    };
     let cursor_cache_hit_rate_bps = if moderation_fallback.is_some() {
         // Only the authenticated internal credential can carry source-key policy.
         match request.headers().get("x-llm-access-cursor-cache-rate-bps") {
@@ -291,6 +309,7 @@ async fn shared_policy_gate(
             None
         },
         key_reasoning_effort: Some(reasoning_effort),
+        key_reasoning_mode: reasoning_mode,
         account_model_fallbacks: if moderation_fallback.is_some()
             && state.admin.scope().provider_type() == ProviderType::Antigravity
         {
@@ -600,11 +619,14 @@ async fn prepare_request(
             return Err(ManagedGatewayError::permission(moderation_blocked_message(&review_id)));
         },
     }
-    context
-        .request_metadata
-        .key_reasoning_effort
-        .unwrap_or(key.reasoning_effort)
-        .apply(&mut value, path.starts_with("/v1/messages"));
+    context.request_metadata.key_reasoning_mode.apply(
+        context
+            .request_metadata
+            .key_reasoning_effort
+            .unwrap_or(key.reasoning_effort),
+        &mut value,
+        path.starts_with("/v1/messages"),
+    );
     let bytes = Bytes::from(
         serde_json::to_vec(&value)
             .map_err(|_| ManagedGatewayError::invalid_request("invalid inference body"))?,
@@ -782,6 +804,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: false,
             codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,

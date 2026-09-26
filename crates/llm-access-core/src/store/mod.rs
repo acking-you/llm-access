@@ -42,7 +42,7 @@ mod proxy;
 mod public;
 mod reasoning;
 mod routes;
-pub use reasoning::KeyReasoningEffort;
+pub use reasoning::{KeyReasoningEffort, KeyReasoningMode};
 mod traits;
 mod upstream_model_catalog;
 mod usage;

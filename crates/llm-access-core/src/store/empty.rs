@@ -686,6 +686,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             codex_fallback: key.codex_fallback.clone(),
             cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             reasoning_effort: key.reasoning_effort,
+            reasoning_mode: key.reasoning_mode,
             codex_fast_enabled: false,
             codex_fast_mode: crate::store::CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,

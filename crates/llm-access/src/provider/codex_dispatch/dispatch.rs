@@ -284,6 +284,7 @@ pub async fn dispatch_codex_proxy(
         let responses_lite_enabled = key.codex_responses_lite_enabled;
         let strip_encrypted_content = key.codex_strip_encrypted_content;
         let reasoning_effort = Some(key.reasoning_effort);
+        let reasoning_mode = key.reasoning_mode;
         let check_usage_allowance = runtime_config.usage_pre_subtraction_enabled
             && runtime_config.usage_pre_subtraction_tokens > 0;
         super::cpu::run(move || {
@@ -297,6 +298,7 @@ pub async fn dispatch_codex_proxy(
                 CodexRequestPolicy {
                     strip_encrypted_content,
                     reasoning_effort,
+                    reasoning_mode,
                     client_version: &client_version,
                     responses_lite_enabled,
                 },

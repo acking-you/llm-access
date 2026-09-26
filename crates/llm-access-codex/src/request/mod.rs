@@ -2581,6 +2581,7 @@ mod tests {
                 CodexRequestPolicy {
                     strip_encrypted_content: false,
                     reasoning_effort: None,
+                    reasoning_mode: llm_access_core::store::KeyReasoningMode::Force,
                     client_version: "0.146.0",
                     responses_lite_enabled: false,
                 },
@@ -2625,6 +2626,7 @@ mod tests {
                 CodexRequestPolicy {
                     strip_encrypted_content: false,
                     reasoning_effort: None,
+                    reasoning_mode: llm_access_core::store::KeyReasoningMode::Force,
                     client_version: "0.146.0",
                     responses_lite_enabled: true,
                 },

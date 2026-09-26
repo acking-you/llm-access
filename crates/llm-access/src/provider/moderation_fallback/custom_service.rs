@@ -32,6 +32,10 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
     }
     let messages_downstream = endpoint.ends_with("/messages");
     let mut value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
+    input
+        .key
+        .reasoning_mode
+        .apply(input.key.reasoning_effort, &mut value, messages_downstream);
     let mut restore_names = BTreeMap::new();
     let route = match protocol {
         FallbackServiceProtocol::Responses => {

@@ -128,9 +128,13 @@ pub(crate) struct CachedAuthenticatedKey {
     /// upstream cache usage.
     #[serde(default = "llm_access_core::store::default_managed_cache_hit_rate_bps")]
     pub cursor_cache_hit_rate_bps: u16,
-    /// Reasoning effort enforced by this key.
+    /// Selected reasoning effort; Each provider applies it according to
+    /// `reasoning_mode`.
     #[serde(default)]
     pub reasoning_effort: llm_access_core::store::KeyReasoningEffort,
+    /// How requests use the selected reasoning effort.
+    #[serde(default)]
+    pub reasoning_mode: llm_access_core::store::KeyReasoningMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -606,9 +610,9 @@ mod codex_image_cache_tests {
 }
 
 impl RequestCache {
-    // v4: migration 0112 disables previously implicit turn-state admission.
-    // Never authenticate with pre-migration enabled-key cache entries.
-    const AUTH_CACHE_NAMESPACE: &str = "auth:v4";
+    // v5: migration 0113 assigns provider-specific reasoning modes.
+    // Reload policy instead of guessing the mode from old auth entries.
+    const AUTH_CACHE_NAMESPACE: &str = "auth:v5";
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
@@ -616,9 +620,8 @@ impl RequestCache {
     // Older independently deployed services can still mirror pre-migration
     // runtime records; never reuse those entries after the migration.
     const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v13";
-    // v6: migration 0112 disables turn-state admission in existing routes.
-    // Never dispatch using a pre-migration snapshot with the switch enabled.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v6";
+    // v7: request snapshots must include the migrated reasoning mode.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v7";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let connection = RequestCacheConnection::new(&config.url)?;
@@ -1196,6 +1199,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
             codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
@@ -1354,10 +1358,10 @@ mod tests {
         })
         .expect("build request cache");
 
-        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v4:secret-hash".to_string());
+        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v5:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v6:codex:key-1".to_string()
+            "llma:test:req:v7:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1434,6 +1438,7 @@ mod tests {
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
+            reasoning_mode: Default::default(),
             codex_responses_lite_enabled: false,
             codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,

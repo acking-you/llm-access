@@ -92,6 +92,7 @@ pub(super) fn key(id: &str) -> AuthenticatedKey {
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 8000,
         reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
     }
 }
 pub(super) fn auth(token: &str) -> CodexAuthSnapshot {
