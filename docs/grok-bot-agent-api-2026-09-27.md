@@ -42,6 +42,19 @@ or extracts calls from prose. Usage reports `tool_envelope: json_or_raw_string`;
 invalid envelopes report the parse category and location without logging the
 model's argument text.
 
+The desktop host's `normalizeSendMessageTextContent` rewrites escaped newlines
+and quotes outside code spans, including inside JSON strings. This caused both
+invalid tool envelopes (502) and corruption of otherwise valid literal code.
+The Bot adapter therefore requires an outer tilde code fence labeled
+`llm-access` around every complete reply. Four or more tildes are allowed; the
+marker must exceed any closing-fence line in the payload. The native host
+preserves code-range bytes. The adapter removes only the exact outer frame and
+one separator newline, then invokes the unchanged shared tool validator.
+Missing, truncated, early-closing or extra-prose frames fail the request; the
+adapter does not repair the payload or extract an inner call from prose.
+Plain text receives the same protection. Usage records
+`reply_framing: tilde_code_fence` in addition to the inner `tool_envelope`.
+
 Grok Bot creates a new temporary agent for each request. It watches only that
 agent's default session, waits for running-to-idle completion, and interrupts
 and deletes the agent on completion, errors, timeouts, and client disconnects.

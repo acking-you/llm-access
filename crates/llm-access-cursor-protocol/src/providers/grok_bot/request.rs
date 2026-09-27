@@ -11,6 +11,59 @@ pub const AGENT_INSTRUCTIONS: &str =
      requested transport format, never execute them yourself. Send exactly one reply, then end \
      the turn.";
 
+/// The native send_message tool unescapes quotes and line breaks outside code
+/// ranges. A complete fenced frame shields both JSON and literal tool inputs.
+/// These are wire framing rules, independent of the shared inner tool protocol.
+const REPLY_FRAMING: &str =
+    "OUTER WIRE FRAME: Wrap the complete inner response in exactly one tilde code fence. Start \
+     with a line containing four or more tildes immediately followed by llm-access (for example \
+     ~~~~llm-access). End with a line containing exactly the same tildes. Choose more tildes than \
+     any tilde-only line inside the response. Use actual line feeds around the payload; the one \
+     line feed immediately before the closing fence is a transport separator, not payload. \
+     Preserve all payload backslashes, quotes and line breaks exactly. Send no text outside the \
+     fence. This frame protects the payload from send_message text normalization and is required \
+     even for plain text. The inner protocol below, including its no-fences rule, applies only \
+     INSIDE this outer frame.";
+
+pub fn answer(prepared: &Prepared, text: &str) -> anyhow::Result<Answer> {
+    ensure!(text.len() <= MAX_TEXT, "Grok Bot reply exceeds size limit");
+    prepared.answer(unframe_reply(text)?)
+}
+
+fn unframe_reply(text: &str) -> anyhow::Result<&str> {
+    let (opening, rest) = text
+        .split_once('\n')
+        .context("Grok Bot reply is missing its escape-preserving frame")?;
+    let marker = opening
+        .strip_suffix("llm-access")
+        .filter(|marker| marker.len() >= 4 && marker.bytes().all(|b| b == b'~'))
+        .context("Grok Bot reply has an invalid frame opener")?;
+    // Permit one final line feed outside the frame. Never trim the payload.
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    let payload = rest
+        .strip_suffix(marker)
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .context("Grok Bot reply has an incomplete frame")?;
+    // Match native codeRanges: an earlier closing fence would expose subsequent
+    // bytes to normalization. Reject the whole reply, never scan for another frame.
+    for line in payload.split('\n') {
+        let spaces = line.bytes().take_while(|b| *b == b' ').count();
+        if spaces > 3 {
+            continue;
+        }
+        let line = &line[spaces..];
+        let tildes = line.bytes().take_while(|b| *b == b'~').count();
+        ensure!(
+            tildes < marker.len()
+                || !line[tildes..]
+                    .chars()
+                    .all(|c| c.is_whitespace() || c == '\u{feff}'),
+            "Grok Bot reply contains an early frame terminator"
+        );
+    }
+    Ok(payload)
+}
+
 /// Live-verified SendGrokBotUserMessage.text limit (JavaScript string length).
 pub const MAX_INLINE_UTF16: usize = 200_000;
 pub const ATTACHMENT_NAME: &str = "llm-access-request.txt";
@@ -62,7 +115,10 @@ pub fn prepare(
     }
 
     let mut prepared = llm_access_managed_protocol::tool_simulation::prepare(&body)?;
-    prepared.prompt = format!("{AGENT_INSTRUCTIONS}\n{}", prepared.prompt);
+    prepared.prompt = format!(
+        "{AGENT_INSTRUCTIONS}\n{REPLY_FRAMING}\nInner payload contract:\n{}",
+        prepared.prompt
+    );
     ensure!(
         prepared.prompt.len() <= MAX_TEXT,
         "Grok Bot prepared request exceeds the supported 1 MiB attachment limit"
@@ -72,6 +128,7 @@ pub fn prepare(
     prepared.diagnostics["prompt_utf16_units"] = json!(prepared.prompt.encode_utf16().count());
     prepared.diagnostics["prompt_utf8_bytes"] = json!(prepared.prompt.len());
     prepared.diagnostics["inline_text_limit_utf16"] = json!(MAX_INLINE_UTF16);
+    prepared.diagnostics["reply_framing"] = json!("tilde_code_fence");
     prepared.diagnostics["transport"] = json!("grok_bot_temporal");
     prepared.diagnostics["model_selection"] = json!("server_default");
     prepared.diagnostics["conversation_state"] = json!("per_request_agent");
@@ -206,4 +263,81 @@ pub fn from_responses(
         choice["disable_parallel_tool_use"] = json!(!parallel);
     }
     Ok(messages)
+}
+
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn complete_frames_preserve_payload_bytes_and_embedded_shorter_fences() {
+        for payload in [
+            "",
+            "hello",
+            "hello\n",
+            "hello\n\n",
+            "\r\n",
+            r#"\n\r\"\\"#,
+            "```js\ntext(\"ok\");\n```\n~~~~\n~~~",
+            "   ~~~~\t\r",
+        ] {
+            for trailing in ["", "\n"] {
+                let framed = format!("~~~~~llm-access\n{payload}\n~~~~~{trailing}");
+                assert_eq!(unframe_reply(&framed).unwrap(), payload);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_ambiguous_and_unframed_replies_are_rejected() {
+        for reply in [
+            "plain text",
+            "~~~llm-access\ntext\n~~~",
+            "~~~~json\n{}\n~~~~",
+            "prefix\n~~~~llm-access\ntext\n~~~~",
+            "~~~~llm-access\ntext",
+            "~~~~llm-access\ntext\n~~~~\nsuffix",
+            "~~~~llm-access\ntext~~~~",
+            "~~~~llm-access\ntext\n~~~~~",
+            "~~~~llm-access\ntext\n~~~~\n\n",
+            "~~~~llm-access\none\n~~~~\ntwo\n~~~~",
+            "~~~~llm-access\none\n   ~~~~~ \t\r\ntwo\n~~~~",
+            "~~~~llm-access\none\n~~~~\u{feff}\ntwo\n~~~~",
+        ] {
+            assert!(unframe_reply(reply).is_err(), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn framing_preserves_json_and_raw_tool_arguments_without_relaxing_validation() {
+        let body: MessagesRequest = serde_json::from_value(json!({
+            "messages":[{"role":"user","content":"capture code"}],
+            "tools":[{"name":"capture","input_schema":{"type":"object",
+                "properties":{"input":{"type":"string"}},"required":["input"],
+                "additionalProperties":false}}], "tool_choice":{"type":"any"}
+        }))
+        .unwrap();
+        let prepared = prepare(&body, "default", false).unwrap();
+        let code = "const patch = \"a\\n\\\"b\\\"\";\n// 中文 😀\n";
+        let json = json!({"text":"","tool_calls":[{"name":"capture","arguments":{"input":code}}]})
+            .to_string();
+        let raw =
+            format!("{{\"tool_call\":{{\"name\":\"capture\",\"argument\":\"input\"}}}}\n{code}");
+        for payload in [json, raw] {
+            let reply = format!("~~~~llm-access\n{payload}\n~~~~");
+            assert_eq!(answer(&prepared, &reply).unwrap().tool_calls[0].arguments["input"], code);
+            assert!(answer(&prepared, &payload).is_err());
+        }
+        for payload in [
+            r#"{"text":"","tool_calls":[]}"#,
+            r#"{"text":"","tool_calls":[{"name":"other","arguments":{"input":"x"}}]}"#,
+            r#"{"text":"","tool_calls":[{"name":"capture","arguments":{"input":3}}]}"#,
+            "{\"tool_call\":{\"name\":\"capture\",\"argument\":\"other\"}}\nx",
+            "{\"text\":\"literal\nnewline\",\"tool_calls\":[]}",
+        ] {
+            assert!(answer(&prepared, &format!("~~~~llm-access\n{payload}\n~~~~")).is_err());
+        }
+        assert_eq!(prepared.diagnostics["reply_framing"], "tilde_code_fence");
+    }
 }

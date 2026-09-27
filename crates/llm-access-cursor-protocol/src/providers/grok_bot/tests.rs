@@ -170,7 +170,7 @@ async fn exercise(
 ) -> (u16, String, Fixture, crate::monitor::CompletedRequest) {
     let fixture = Fixture {
         calls: Default::default(),
-        output: output.into(),
+        output: format!("~~~~llm-access\n{output}\n~~~~"),
         failure,
         truncate,
     };
@@ -301,7 +301,9 @@ fn tool_envelope_uses_final_message_boundary_not_json_extraction() {
     let prepared =
         request::prepare(&serde_json::from_value(tool_request()).unwrap(), "default", false)
             .unwrap();
-    let valid = r#"{"text":"","tool_calls":[{"name":"weather","arguments":{"city":"Singapore"}}]}"#;
+    let valid = r#"~~~~llm-access
+{"text":"","tool_calls":[{"name":"weather","arguments":{"city":"Singapore"}}]}
+~~~~"#;
     for final_text in ["The result is invalid", "prefix {\"text\":\"\",\"tool_calls\":[]}"] {
         let mut transcript = stream::Transcript::default();
         let entries=[(1,valid),(2,final_text)].into_iter().map(|(seq,text)|json!({"seq":seq.to_string(),"entryKind":"send-message","body":base64::engine::general_purpose::STANDARD.encode(json!({"kind":"send-message","message":{"type":"text","content":text}}).to_string())})).collect::<Vec<_>>();
@@ -629,26 +631,47 @@ fn transcript_filters_other_accounts_and_waits_for_running_to_idle() {
 #[tokio::test]
 async fn custom_namespaced_tools_keep_identity_through_shared_responses_conversion() {
     for streaming in [false, true] {
-        let body = json!({"model":"grok-bot:default","stream":streaming,"input":"Apply a patch","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"apply_patch","description":"Apply patch text","format":{"type":"text"}}]}]});
-        let mut lowered = body.clone();
-        crate::openai::compatibility::ResponsesCompatibility::prepare(
-            &mut lowered,
-            crate::openai::compatibility::OpaqueContextPolicy::Reject,
-        )
-        .unwrap();
-        let tool_name =
-            format!("mcp__responses__{}", lowered["tools"][0]["name"].as_str().unwrap());
-        let output = json!({"text":"","tool_calls":[{"name":tool_name,"arguments":{"input":"*** Begin Patch\n*** End Patch"}}]});
-        let (status, text, _, _) =
-            exercise("/v1/responses", body, &output.to_string(), None, false).await;
-        assert_eq!(status, 200, "{text}");
-        assert!(
-            text.contains("custom_tool_call")
-                && text.contains("apply_patch")
-                && text.contains("functions"),
-            "{text}"
-        );
-        assert!(!text.contains("mcp__responses__"));
+        for raw in [false, true] {
+            let code = "const patch = \"a\\n\\\"b\\\"\";\n// 中文 😀\n";
+            let body = json!({"model":"grok-bot:default","stream":streaming,"input":"Capture code","tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"capture","format":{"type":"text"}}]}]});
+            let mut lowered = body.clone();
+            crate::openai::compatibility::ResponsesCompatibility::prepare(
+                &mut lowered,
+                crate::openai::compatibility::OpaqueContextPolicy::Reject,
+            )
+            .unwrap();
+            let tool_name =
+                format!("mcp__responses__{}", lowered["tools"][0]["name"].as_str().unwrap());
+            let output = if raw {
+                format!("{}\n{code}", json!({"tool_call":{"name":tool_name,"argument":"input"}}))
+            } else {
+                json!({"text":"","tool_calls":[{"name":tool_name,"arguments":{"input":code}}]})
+                    .to_string()
+            };
+            let (status, text, _, _) = exercise("/v1/responses", body, &output, None, false).await;
+            assert_eq!(status, 200, "{text}");
+            let response: Value = if streaming {
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|event| event["type"] == "response.completed")
+                    .unwrap()["response"]
+                    .clone()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+            let calls = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "custom_tool_call")
+                .collect::<Vec<_>>();
+            assert_eq!(calls.len(), 1, "{text}");
+            assert_eq!(calls[0]["name"], "capture");
+            assert_eq!(calls[0]["namespace"], "functions");
+            assert_eq!(calls[0]["input"], code);
+            assert!(!text.contains("mcp__responses__"));
+        }
     }
 }
 

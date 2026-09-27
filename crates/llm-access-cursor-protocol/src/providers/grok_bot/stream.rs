@@ -280,7 +280,7 @@ impl Transcript {
         // Each send-message is a separate upstream assistant message. Only the
         // last complete message at turn completion is the final tool envelope;
         // earlier progress messages remain ordinary text, never executable calls.
-        let mut answer = request.answer(text)?;
+        let mut answer = request::answer(request, text)?;
         let prelude = self
             .replies
             .range(..last)
