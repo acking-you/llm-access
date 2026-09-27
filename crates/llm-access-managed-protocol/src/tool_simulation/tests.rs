@@ -100,3 +100,71 @@ fn tool_names_cannot_alias_choice_controls_and_none_disables_interpretation() {
         assert!(answer.tool_calls.is_empty());
     }
 }
+
+#[test]
+fn raw_string_calls_preserve_code_bytes_and_enforce_the_original_contract() {
+    let mut body = tool_request();
+    body["tools"][0] = json!({"name":"execute","input_schema":{"type":"object",
+        "properties":{"input":{"type":"string","minLength":1}},
+        "required":["input"],"additionalProperties":false}});
+    body["tool_choice"] = json!({"type":"tool","name":"execute","disable_parallel_tool_use":true});
+    let prepared = request(body.clone());
+    assert!(prepared.prompt.contains("raw_string_argument"));
+    let code = "const patch = \"*** Begin Patch\\n*** Add File: \
+                E:\\\\work\\\\test.ps1\";\ntext(`quotes: \" \\ \
+                ${value}`);\n```\n{\"tool_call\":{\"name\":\"other\",\"argument\":\"input\"}}\n";
+    let header = r#"{"tool_call":{"name":"execute","argument":"input"}}"#;
+    let answer = prepared.answer(&format!("{header}\n{code}")).unwrap();
+    assert!(answer.text.is_empty());
+    assert_eq!(answer.tool_calls.len(), 1);
+    assert_eq!(answer.tool_calls[0].arguments["input"], code);
+    for invalid in [
+        format!("{header}\n"),
+        format!("prose\n{header}\n{code}"),
+        format!("```json\n{header}\n{code}"),
+        format!("{{\"tool_call\":{{\"name\":\"other\",\"argument\":\"input\"}}}}\n{code}"),
+        format!("{{\"tool_call\":{{\"name\":\"execute\",\"argument\":\"other\"}}}}\n{code}"),
+        format!(
+            "{{\"tool_call\":{{\"name\":\"execute\",\"argument\":\"input\"}},\"extra\":true}}\\
+             n{code}"
+        ),
+    ] {
+        assert!(prepared.answer(&invalid).is_err());
+    }
+    body["tools"][0]["input_schema"]["properties"]["input"]["enum"] = json!(["allowed"]);
+    assert!(
+        request(body.clone())
+            .answer(&format!("{header}\n{code}"))
+            .is_err()
+    );
+    body["tool_choice"] = json!({"type":"none"});
+    assert!(
+        request(body)
+            .answer(&format!("{header}\n{code}"))
+            .unwrap()
+            .tool_calls
+            .is_empty()
+    );
+}
+
+#[test]
+fn raw_string_calls_do_not_replace_structured_arguments_or_bypass_tool_choice() {
+    let mut body = tool_request();
+    body["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"structured","input_schema":{
+        "type":"object","properties":{"value":{"type":"number"}},"required":["value"]}}));
+    body["tool_choice"] = json!({"type":"tool","name":"structured"});
+    let prepared = request(body);
+    assert!(
+        prepared
+            .answer("{\"tool_call\":{\"name\":\"structured\",\"argument\":\"value\"}}\n12")
+            .is_err()
+    );
+    assert!(
+        prepared
+            .answer("{\"tool_call\":{\"name\":\"weather\",\"argument\":\"city\"}}\nSingapore")
+            .is_err()
+    );
+}

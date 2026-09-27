@@ -12,6 +12,20 @@ use serde_json::{Value, json};
 
 use crate::usage::UsageTracker;
 
+pub(super) async fn collect_response(response: Response) -> Response {
+    let (parts, body) = response.into_parts();
+    let result = match axum::body::to_bytes(body, 16 * 1024 * 1024).await {
+        Ok(bytes) => llm_access_managed_protocol::anthropic::accumulate::message_from_sse(&bytes),
+        Err(error) => Err(error.into()),
+    };
+    let mut response = match result {
+        Ok(message) => axum::Json(message).into_response(),
+        Err(error) => super::upstream_error(axum::http::StatusCode::BAD_GATEWAY, error.to_string()),
+    };
+    response.extensions_mut().extend(parts.extensions);
+    response
+}
+
 pub(super) fn stream_response(
     upstream: reqwest::Response,
     model: &str,
@@ -286,6 +300,50 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn buffered_claude_tool_response_requires_completion_and_keeps_usage() {
+        for finish in [Some("STOP"), Some("OTHER"), None] {
+            let mut candidate = json!({"content":{"parts":[{"functionCall":{"name":"capture","args":{"return":true}}}]}});
+            if let Some(finish) = finish {
+                candidate["finishReason"] = json!(finish);
+            }
+            let input = json!({"candidates":[candidate],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":8}});
+            let tracker = UsageTracker::new(None, "buffered".into());
+            let handle = tracker.handle.clone();
+            let mut state = State::new(
+                futures_util::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(format!(
+                    "data: {input}\n\n"
+                )))]),
+                "claude-sonnet-4-6",
+                tracker,
+            );
+            let mut all = Vec::new();
+            while let Some(chunk) = state.next().await {
+                all.extend(chunk);
+            }
+            let mut response = Body::from(all).into_response();
+            response.extensions_mut().insert(handle);
+            let response = collect_response(response).await;
+            assert!(
+                response
+                    .extensions()
+                    .get::<llm_access_managed_protocol::usage::UsageProvenanceHandle>()
+                    .is_some()
+            );
+            assert_eq!(response.status().as_u16(), if finish == Some("STOP") { 200 } else { 502 });
+            let value: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if finish == Some("STOP") {
+                assert_eq!(value["content"][0]["input"]["return"], true);
+                assert_eq!(value["stop_reason"], "tool_use");
+                assert_eq!(value["usage"]["output_tokens"], 8);
+            }
+        }
+    }
     #[tokio::test]
     async fn utf8_parallel_calls_signatures_and_citations_survive_chunk_boundaries() {
         let value = json!({"candidates":[{"content":{"parts":[{"text":"你好"},{"functionCall":{"id":"up-1","name":"read_file","args":{"path":"a"}},"thoughtSignature":"signed-1"},{"functionCall":{"id":"up-2","name":"read_file","args":{"path":"b"}},"thoughtSignature":"signed-2"}]},"finishReason":"STOP","groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.test/evidence","title":"Evidence"}}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":8}});

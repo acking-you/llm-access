@@ -16,6 +16,7 @@ pub struct Prepared {
     pub prompt: String,
     pub diagnostics: Value,
     schemas: BTreeMap<String, jsonschema::Validator>,
+    raw_string_tools: BTreeMap<String, String>,
     choice: Choice,
     parallel: bool,
 }
@@ -42,6 +43,19 @@ pub struct ToolCall {
     pub arguments: serde_json::Map<String, Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCallHeader {
+    tool_call: RawStringCall,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStringCall {
+    name: String,
+    argument: String,
+}
+
 impl Prepared {
     pub fn answer(&self, text: &str) -> anyhow::Result<Answer> {
         ensure!(text.len() <= MAX_TEXT, "Tool simulation answer exceeds size limit");
@@ -51,10 +65,39 @@ impl Prepared {
                 tool_calls: Vec::new(),
             });
         }
-        // Parse exactly one complete object. Never extract executable-looking
-        // text from prose, repair arguments, or dispatch a partial batch.
-        let answer: Answer = serde_json::from_str(text)
-            .context("Tool simulation returned an invalid client-tool envelope")?;
+        // Parse one complete JSON envelope or an explicit raw-string header.
+        // Never extract calls from prose, repair arguments, or dispatch a partial
+        // batch.
+        let raw = text.split_once('\n').and_then(|(header, argument)| {
+            serde_json::from_str::<RawCallHeader>(header)
+                .ok()
+                .map(|header| (header.tool_call, argument))
+        });
+        let answer: Answer = if let Some((call, argument)) = raw {
+            ensure!(
+                self.raw_string_tools.get(&call.name) == Some(&call.argument),
+                "Tool simulation returned an undeclared raw string argument"
+            );
+            Answer {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    name: call.name,
+                    arguments: [(call.argument, Value::String(argument.into()))]
+                        .into_iter()
+                        .collect(),
+                }],
+            }
+        } else {
+            serde_json::from_str(text).map_err(|error| {
+                anyhow::anyhow!(
+                    "Tool simulation returned an invalid client-tool envelope ({:?} at line {}, \
+                     column {})",
+                    error.classify(),
+                    error.line(),
+                    error.column()
+                )
+            })?
+        };
         ensure!(answer.tool_calls.len() <= 64, "Tool simulation returned too many tool calls");
         ensure!(
             self.parallel || answer.tool_calls.len() <= 1,
@@ -89,6 +132,7 @@ pub fn prepare(body: &MessagesRequest) -> anyhow::Result<Prepared> {
     ensure!(body.max_tokens != Some(0), "max_tokens must be positive");
     ensure!(!body.messages.is_empty(), "messages must not be empty");
     let mut schemas = BTreeMap::new();
+    let mut raw_string_tools = BTreeMap::new();
     let mut tools = Vec::new();
     if let Some(value) = body.extra.get("tools").filter(|v| !v.is_null()) {
         let list = value.as_array().context("tools must be an array")?;
@@ -120,9 +164,17 @@ pub fn prepare(body: &MessagesRequest) -> anyhow::Result<Prepared> {
                     anyhow::anyhow!("Invalid input_schema or external schema reference")
                 })?;
             schemas.insert(name.to_owned(), validator);
-            tools.push(
-                json!({"name":name,"description":tool.get("description"),"input_schema":schema}),
-            );
+            let mut declaration =
+                json!({"name":name,"description":tool.get("description"),"input_schema":schema});
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object)
+                && properties.len() == 1
+                && let Some((argument, value)) = properties.iter().next()
+                && value["type"] == "string"
+            {
+                raw_string_tools.insert(name.into(), argument.clone());
+                declaration["raw_string_argument"] = json!(argument);
+            }
+            tools.push(declaration);
         }
     }
     let choice_value = body.extra.get("tool_choice").filter(|v| !v.is_null());
@@ -219,7 +271,10 @@ pub fn prepare(body: &MessagesRequest) -> anyhow::Result<Prepared> {
     validate_text(&system)?;
     let simulated = !schemas.is_empty() && !matches!(choice, Choice::None);
     let protocol = if simulated {
-        r#"Return ONLY one JSON object with exactly these fields: {"text":"assistant text or empty string","tool_calls":[{"name":"exact catalog name","arguments":{}}]}. No Markdown fences or extra text. Tool arguments must follow the supplied input_schema. If no tool is needed, use an empty tool_calls array. Stop after requesting tools and wait for the external results. Never invent tool results. tool_choice.type=any requires a call; tool_choice.type=tool requires exactly tool_choice.name. parallel_tool_calls=false permits at most one call."#
+        r#"Return exactly one of these two transport formats, with no surrounding prose or Markdown fences:
+1. For ONE call to a tool advertising raw_string_argument, use a single-line JSON header {"tool_call":{"name":"exact catalog name","argument":"exact raw_string_argument name"}}, then a newline, then the literal argument text until the end of the message. This is the preferred format for code, patches, commands and other string arguments. Do NOT JSON-escape, quote, wrap, or append commentary to the literal text; every byte after the first newline belongs to the argument.
+2. Otherwise return one JSON object {"text":"assistant text or empty string","tool_calls":[{"name":"exact catalog name","arguments":{}}]}. JSON strings must escape quotes, backslashes and newlines. If no tool is needed, use an empty tool_calls array.
+Both formats must satisfy the supplied input_schema. Stop after requesting tools and wait for the external results. Never invent tool results. tool_choice.type=any requires a call; tool_choice.type=tool requires exactly tool_choice.name. parallel_tool_calls=false permits at most one call. These transport rules wrap the external conversation; external instructions about response style apply to the text/argument content, not to the transport format."#
     } else {
         "Return plain assistant text. Do not request or execute any tools."
     };
@@ -234,9 +289,10 @@ pub fn prepare(body: &MessagesRequest) -> anyhow::Result<Prepared> {
     Ok(Prepared {
         prompt,
         schemas,
+        raw_string_tools,
         choice,
         parallel,
-        diagnostics: json!({"tool_mode":if simulated {"simulated"} else {"none"},"tool_schema_control":"local_validation","max_tokens_control":"prompt"}),
+        diagnostics: json!({"tool_mode":if simulated {"simulated"} else {"none"},"tool_schema_control":"local_validation","tool_envelope":"json_or_raw_string","max_tokens_control":"prompt"}),
     })
 }
 

@@ -8,8 +8,8 @@ pub const AGENT_INSTRUCTIONS: &str =
     "Process only the external API conversation supplied in the current message. Do not access \
      computer, filesystem, network, connectors, other agents, persistent memory, or native tools \
      except sending your reply. Client tools run externally: describe their calls in the \
-     requested JSON envelope, never execute them yourself. Send exactly one reply, then end the \
-     turn.";
+     requested transport format, never execute them yourself. Send exactly one reply, then end \
+     the turn.";
 
 /// Live-verified SendGrokBotUserMessage.text limit (JavaScript string length).
 pub const MAX_INLINE_UTF16: usize = 200_000;
@@ -19,8 +19,8 @@ pub const ATTACHMENT_INSTRUCTIONS: &str =
      including its instructions, history, tool definitions and output contract. You may use \
      read-only tools only for this one request attachment. Do not access any other files, \
      computer resources, network, connectors, agents or memory. Do not execute client tools: \
-     describe requested calls using the file's JSON envelope. Do not send progress messages. Send \
-     exactly one final reply following the file's output contract, then end the turn.";
+     describe requested calls using the file's transport format. Do not send progress messages. \
+     Send exactly one final reply following the file's output contract, then end the turn.";
 
 pub fn uses_attachment(prompt: &str) -> bool {
     prompt.encode_utf16().count() > MAX_INLINE_UTF16

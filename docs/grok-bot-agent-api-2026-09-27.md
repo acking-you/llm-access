@@ -23,12 +23,24 @@ response. The module has no account, transport, model-selection, or persistence
 logic. Existing native-tool providers retain their own implementations.
 
 The shared module preserves system text and paired tool history, carries schemas
-in the prompt, and validates the complete JSON answer before exposing any calls.
+in the prompt, and validates the complete answer before exposing any calls.
 It checks exact declared names, argument schemas, required/named/none tool choice,
 and disabled parallel calls. JSON Schema resolution is offline; regex validation
 uses the linear-time engine. Invalid output fails without repairs or partial tool
 dispatch. Existing Responses conversion preserves custom and namespaced tool
 identities. The gateway never executes client tools.
+
+A live replay of a failing coding request exposed invalid JSON escaping inside
+a long string argument. Tools with one declared string property now advertise
+`raw_string_argument`. The reusable simulation protocol accepts a single-line
+`{"tool_call":{"name":"catalog name","argument":"property name"}}` header,
+followed by a newline and the literal string through the end of the message.
+The parser preserves the string bytes, validates the exact tool/property and
+original JSON Schema, and applies the same tool-choice controls. Other calls
+and final text use the existing JSON envelope. It never repairs malformed JSON
+or extracts calls from prose. Usage reports `tool_envelope: json_or_raw_string`;
+invalid envelopes report the parse category and location without logging the
+model's argument text.
 
 Grok Bot creates a new temporary agent for each request. It watches only that
 agent's default session, waits for running-to-idle completion, and interrupts

@@ -15,6 +15,37 @@ pub(super) fn claude_parameters(schema: &mut Value) {
     {
         object.remove(field);
     }
+    // JSON object keys are always strings. This common record annotation adds
+    // no constraint, and Google's typed Schema has no propertyNames field.
+    if object.get("propertyNames").is_some_and(|value| {
+        *value == true || *value == json!({}) || *value == json!({"type":"string"})
+    }) {
+        object.remove("propertyNames");
+    }
+    // Google Schema encodes scalar enum values as strings even when type is
+    // BOOLEAN/INTEGER/NUMBER. Keep the type so values retain their JSON type
+    // when Cloud Code reconstructs the Claude input_schema.
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let scalar_enum = object
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| {
+            !values.is_empty()
+                && values.iter().all(|value| match kind {
+                    "boolean" => value.is_boolean(),
+                    "integer" => value.is_i64() || value.is_u64(),
+                    "number" => value.is_number(),
+                    _ => false,
+                })
+        });
+    if scalar_enum && let Some(values) = object.get_mut("enum").and_then(Value::as_array_mut) {
+        for value in values {
+            *value = Value::String(value.to_string());
+        }
+    }
     if let Some(definitions) = object.remove("$defs") {
         object.insert("defs".into(), definitions);
     }
@@ -204,12 +235,18 @@ pub(super) fn claude_parameters(schema: &mut Value) {
 /// JSON.
 pub(super) fn validate_claude_schema(schema: &Value, path: &str) -> anyhow::Result<()> {
     let Some(object) = schema.as_object() else { return Ok(()) };
-    for field in ["const", "patternProperties", "uniqueItems"] {
+    for field in ["const", "patternProperties", "uniqueItems", "propertyNames"] {
         anyhow::ensure!(
             !object.contains_key(field),
             "Antigravity Claude schema normalization left unsupported `{field}` at {path}"
         );
     }
+    anyhow::ensure!(
+        object.get("enum").is_none_or(|values| values
+            .as_array()
+            .is_some_and(|values| values.iter().all(Value::is_string))),
+        "Antigravity Claude cannot represent non-scalar enum values at {path}"
+    );
     anyhow::ensure!(
         !object.get("type").is_some_and(Value::is_array),
         "Antigravity Claude cannot represent the combined type union at {path}"
@@ -236,6 +273,45 @@ pub(super) fn validate_claude_schema(schema: &Value, path: &str) -> anyhow::Resu
         }
     }
     Ok(())
+}
+
+/// A recursive union of all JSON value types also permits any JSON value as
+/// an object's property value. Express that exact constraint with `true`.
+/// Gemini otherwise mistakes additionalProperties recursion for a required
+/// reference cycle, even though the empty object terminates the recursion.
+pub(super) fn gemini_parameters(schema: &mut Value) {
+    let Some(definitions) = schema.get_mut("$defs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, definition) in definitions {
+        let reference =
+            json!({"$ref":format!("#/$defs/{}", name.replace('~', "~0").replace('/', "~1"))});
+        let Some(object) = definition
+            .as_object_mut()
+            .filter(|object| object.len() == 1)
+        else {
+            continue;
+        };
+        let Some(branches) = object.get_mut("anyOf").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let scalar_types = ["string", "number", "boolean", "null"];
+        let array = json!({"type":"array","items":reference});
+        let record = json!({"type":"object","additionalProperties":reference});
+        let record_with_properties =
+            json!({"type":"object","properties":{},"additionalProperties":reference});
+        if branches.len() == 6
+            && scalar_types
+                .iter()
+                .all(|kind| branches.contains(&json!({"type":kind})))
+            && branches.contains(&array)
+            && let Some(record) = branches
+                .iter_mut()
+                .find(|branch| **branch == record || **branch == record_with_properties)
+        {
+            record["additionalProperties"] = json!(true);
+        }
+    }
 }
 
 fn disjoint_objects(left: &Value, right: &Value) -> bool {
@@ -272,6 +348,73 @@ fn required_properties(schema: &Value) -> impl Iterator<Item = &str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_enums_use_google_wire_strings_and_redundant_key_types_are_removed() {
+        let mut schema = json!({"type":"object","properties":{
+            "return":{"type":"boolean","enum":[true]},
+            "count":{"type":"integer","enum":[1,2]},
+            "ratio":{"type":"number","enum":[1.5]},
+            "labels":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"string"}},
+            "propertyNames":{"type":"string","default":"enum"},
+            "literal":{"type":"object","default":{"propertyNames":{"type":"string"},"enum":[true]}}
+        }});
+        let literal = schema["properties"]["literal"].clone();
+        claude_parameters(&mut schema);
+        validate_claude_schema(&schema, "test").unwrap();
+        assert_eq!(schema["properties"]["return"], json!({"type":"boolean","enum":["true"]}));
+        assert_eq!(schema["properties"]["count"], json!({"type":"integer","enum":["1","2"]}));
+        assert_eq!(schema["properties"]["ratio"], json!({"type":"number","enum":["1.5"]}));
+        assert_eq!(
+            schema["properties"]["labels"],
+            json!({"type":"object","additionalProperties":{"type":"string"}})
+        );
+        assert_eq!(schema["properties"]["literal"], literal);
+        assert!(schema["properties"].get("propertyNames").is_some());
+        let mut restricted = json!({"type":"object","propertyNames":{"pattern":"^x-"}});
+        claude_parameters(&mut restricted);
+        assert_eq!(restricted["propertyNames"], json!({"pattern":"^x-"}));
+        assert!(validate_claude_schema(&restricted, "test").is_err());
+        assert!(validate_claude_schema(&json!({"enum":[null]}), "test").is_err());
+        let mut mixed = json!({"type":["string","boolean"],"enum":["yes",true]});
+        claude_parameters(&mut mixed);
+        assert!(validate_claude_schema(&mixed, "test").is_err());
+    }
+
+    #[test]
+    fn recursive_json_values_keep_all_values_without_a_required_record_cycle() {
+        let mut schema = json!({"type":"object","properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{
+            "value":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
+                {"type":"array","items":{"$ref":"#/$defs/value"}},
+                {"type":"object","properties":{},"additionalProperties":{"$ref":"#/$defs/value"}}]}
+        }});
+        let original = schema.clone();
+        gemini_parameters(&mut schema);
+        assert_eq!(schema["$defs"]["value"]["anyOf"][5]["additionalProperties"], true);
+        schema["$defs"]["value"]["anyOf"][5]["additionalProperties"] =
+            json!({"$ref":"#/$defs/value"});
+        assert_eq!(schema, original, "all other constraints and recursion must remain intact");
+        for mutation in ["restricted_string", "restricted_object", "missing_null"] {
+            let mut restricted = original.clone();
+            match mutation {
+                "restricted_string" => {
+                    restricted["$defs"]["value"]["anyOf"][0]["maxLength"] = json!(10)
+                },
+                "restricted_object" => {
+                    restricted["$defs"]["value"]["anyOf"][5]["minProperties"] = json!(1)
+                },
+                _ => {
+                    restricted["$defs"]["value"]["anyOf"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(3);
+                },
+            }
+            let expected = restricted.clone();
+            gemini_parameters(&mut restricted);
+            assert_eq!(restricted, expected, "{mutation} is not an unconstrained JSON value");
+        }
+    }
 
     #[test]
     fn scalar_constants_nullable_types_and_record_maps_keep_their_constraints() {

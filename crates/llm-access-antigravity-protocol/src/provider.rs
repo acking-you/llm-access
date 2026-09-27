@@ -340,8 +340,12 @@ impl Provider for AntigravityProvider {
             return search::handle(request, model, body, ctx).await;
         }
         let stream = body.stream;
+        // Cloud Code's Claude unary endpoint can finish with OTHER and no
+        // candidate for a valid tool request that succeeds on its SSE endpoint.
+        // Use the working upstream transport, retaining the client's response mode.
+        let upstream_stream = stream || model.starts_with("claude-");
         drop(body);
-        let upstream = match self.send(request, &model, stream, &ctx).await {
+        let upstream = match self.send(request, &model, upstream_stream, &ctx).await {
             Ok(r) => r,
             Err((s, m)) => return upstream_error(s, m),
         };
@@ -351,8 +355,9 @@ impl Provider for AntigravityProvider {
             .map(|context| context.request_metadata.cursor_cache_hit_rate_bps);
         let mut usage = crate::usage::UsageTracker::new(ctx.monitor.clone(), ctx.req_id.clone())
             .with_cache_hit_rate_bps(cache_hit_rate_bps);
-        if stream {
-            return stream_response(upstream, &model, usage);
+        if upstream_stream {
+            let response = stream_response(upstream, &model, usage);
+            return if stream { response } else { stream::collect_response(response).await };
         }
         let bytes = match upstream.bytes().await {
             Ok(b) => b,
@@ -549,7 +554,9 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
                 generation["responseSchema"] = schema;
             } else {
                 // The typed responseSchema rejects JSON Schema metadata and unions.
-                generation["responseJsonSchema"] = schema.clone();
+                let mut schema = schema.clone();
+                schema::gemini_parameters(&mut schema);
+                generation["responseJsonSchema"] = schema;
             }
         }
     }
@@ -661,6 +668,8 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
                         .unwrap_or_else(|| json!({"type":"object"}));
                     if schema_field == "parameters" {
                         schema::claude_parameters(&mut parameters);
+                    } else {
+                        schema::gemini_parameters(&mut parameters);
                     }
                     let mut declaration = json!({
                         "name": name,
