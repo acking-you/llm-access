@@ -54,6 +54,7 @@ mod codex_alignment;
 mod codex_turn_state;
 mod fallback_graph;
 mod key_fallback;
+mod kiro_media_alignment;
 mod review_rate_limit;
 mod stream_completion;
 
@@ -20109,7 +20110,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
 
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].endpoint, "/mcp");
+    assert_eq!(events[0].endpoint, "/v1/messages");
     assert_eq!(events[0].last_message_content.as_deref(), Some("search query"));
     assert_eq!(events[0].client_request_body_json, None);
     assert_eq!(events[0].upstream_request_body_json, None);
@@ -20216,7 +20217,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
 
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].endpoint, "/mcp");
+    assert_eq!(events[0].endpoint, "/v1/messages");
     assert_eq!(events[0].status_code, 502);
     assert_eq!(events[0].client_request_body_json.as_deref(), Some(r#"{"client":true}"#));
     assert_eq!(events[0].upstream_request_body_json.as_deref(), Some(r#"{"mcp":true}"#));

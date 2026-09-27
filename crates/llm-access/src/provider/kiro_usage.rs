@@ -583,7 +583,7 @@ pub async fn record_kiro_websearch_usage(
             &multipliers,
         )),
         credit_usage: None,
-        usage_missing: false,
+        usage_missing: !record.status.is_success(),
         credit_usage_missing: true,
         client_request_body_json: capture_request_details
             .then(|| captured_body_json(&record.meta.client_request_body_json))
@@ -600,7 +600,9 @@ pub async fn record_kiro_websearch_usage(
         ..kiro_usage_event_from_meta(
             record.key,
             Some(record.route),
-            "/mcp",
+            // Correlate this public Messages request with its upstream MCP
+            // operation; a different endpoint causes duplicate error usage.
+            "/v1/messages",
             Some(record.model.to_string()),
             record.status,
             record.meta,

@@ -645,9 +645,6 @@ pub async fn dispatch_kiro_proxy(
     let model_group_preferred_account_names =
         kiro_model_group_preferred_account_names_for_model(&routes, preference_model);
     let route_mcp_web_search = websearch::should_route_mcp_web_search(&payload);
-    if !route_mcp_web_search {
-        websearch::remove_web_search_tools(&mut payload);
-    }
     let resolved_session =
         resolve_kiro_request_session(&request_headers, payload.metadata.as_ref());
     let moderation_session_id = resolved_session.conversation_id.clone();
@@ -770,6 +767,29 @@ pub async fn dispatch_kiro_proxy(
                 |response| response.into_response(),
             );
         },
+    }
+    if websearch::has_web_search_tool(&payload) && !route_mcp_web_search {
+        // Kiro MCP supports explicit searches. It does not execute a hosted
+        // search loop during generation. Preserve the original tool contract
+        // for the next provider instead of silently deleting hosted tools.
+        let message = "Kiro does not support automatic or mixed-tool hosted web search; configure \
+                       a fallback provider or use a client-defined search tool";
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        capture_client_request_body_json(&mut usage_meta, &body);
+        record_kiro_pre_dispatch_failure_response(
+            KiroPreDispatchFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                endpoint: public_path,
+                model: Some(&requested_model),
+                status,
+                meta: &mut usage_meta,
+            },
+            "kiro_hosted_web_search_unsupported",
+            message,
+        )
+        .await;
+        return kiro_json_error(status, "api_error", message);
     }
     if routes[0].remote_media_resolution_enabled {
         if let Err(err) = resolve_kiro_remote_media_sources(&mut payload).await {
@@ -1906,7 +1926,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 record_kiro_route_selection_failure_response(
                     control_store.as_ref(),
                     &key,
-                    "/mcp",
+                    "/v1/messages",
                     Some(payload.model.as_str()),
                     &mut usage_meta,
                     response.status(),
@@ -1948,8 +1968,25 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
             &mut route_usage_meta,
         )
         .await
-        {
-            Ok(mcp_response) => {
+        .and_then(|response| {
+            websearch::parse_search_results(&response).ok_or_else(|| {
+                let message = if response
+                    .result
+                    .as_ref()
+                    .is_some_and(|result| result.is_error)
+                {
+                    "Kiro web search returned a tool error"
+                } else {
+                    "Kiro web search returned no valid search result payload"
+                };
+                KiroRouteFailure::synthetic(
+                    StatusCode::BAD_GATEWAY,
+                    message.to_string(),
+                    KiroRouteFailureKind::Fatal,
+                )
+            })
+        }) {
+            Ok(search_results) => {
                 let capture_request_details = route.full_request_logging_enabled;
                 if capture_request_details {
                     capture_upstream_request_body_json(
@@ -1972,7 +2009,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                     payload,
                     query,
                     tool_use_id,
-                    search_results: websearch::parse_search_results(&mcp_response),
+                    search_results: Some(search_results),
                     request_input_tokens,
                     status: StatusCode::OK,
                     control_store,
@@ -2018,30 +2055,37 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                     continue;
                 }
                 let failure = prefer_saved_kiro_rate_limit(failure, &last_upstream_rate_limit);
-                let message = failure.body_text();
-                if websearch::should_propagate_mcp_error_text(&message) {
-                    return kiro_json_error(StatusCode::BAD_GATEWAY, "api_error", &message);
-                }
                 capture_upstream_request_body_json(&mut route_usage_meta, request_body.as_bytes());
+                capture_error_bytes(&mut route_usage_meta, &failure.body);
                 route_usage_meta.mark_stream_finish();
-                return build_kiro_websearch_response(WebsearchResponseInput {
-                    key,
-                    route,
-                    payload,
-                    query,
-                    tool_use_id,
-                    search_results: None,
-                    request_input_tokens,
-                    status: StatusCode::OK,
-                    control_store,
-                    usage_meta: route_usage_meta,
+                if let Err(err) = record_kiro_websearch_usage(KiroWebsearchUsageRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    route: &route,
+                    model: &payload.model,
+                    status: failure.status,
+                    usage: KiroUsageSummary {
+                        input_uncached_tokens: 0,
+                        input_cached_tokens: 0,
+                        output_tokens: 0,
+                        credit_usage: None,
+                        credit_usage_missing: true,
+                        cache_adjustment: None,
+                        upstream_token_usage: None,
+                    },
+                    meta: &route_usage_meta,
                     capture_request_details: true,
-                    _key_permit: key_permit
-                        .take()
-                        .expect("kiro key permit should be held until response is returned"),
-                    _account_permit: account_permit,
                 })
-                .await;
+                .await
+                {
+                    tracing::error!(error = %err, "failed to record Kiro web search failure");
+                    return kiro_json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "api_error",
+                        "failed to record usage",
+                    );
+                }
+                return failure.into_response();
             },
         }
     }

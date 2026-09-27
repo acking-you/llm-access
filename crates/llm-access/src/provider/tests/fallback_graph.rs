@@ -206,6 +206,97 @@ fn node(id: &str, alias: Option<&str>) -> serde_json::Value {
     json!({"id":id,"name":id,"provider_type":"custom","service_id":id,"models":[{"model":"gpt-5.5","upstream_model":alias}]})
 }
 
+#[tokio::test]
+async fn kiro_hosted_search_rejection_falls_through_with_all_tools_intact() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env lock");
+    let kiro_store = Arc::new(RecordingControlStore::default());
+    let kiro_state =
+        super::super::ProviderState::new(kiro_store.clone(), static_kiro_route_store());
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", base);
+    let app = Router::new().route(
+        "/api/kiro-gateway/v1/messages",
+        post(move |request: Request<Body>| {
+            let state = kiro_state.clone();
+            async move { super::super::provider_entry(state, request).await }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let kiro_url = format!("http://{}/api/kiro-gateway/v1", listener.local_addr().expect("addr"));
+    let kiro_server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    for stream in [false, true] {
+        let fixture = Fixture::default();
+        let graph = json!({"entry":"one","stages":[
+            {"id":"one","name":"Kiro","nodes":[node("a", Some("claude-sonnet-4-6"))],"next":"two"},
+            {"id":"two","name":"Next provider","nodes":[node("b", None)]}
+        ]});
+        let (mut state, _, server) = setup(fixture.clone(), graph, &[
+            ("a", FallbackServiceProtocol::AnthropicMessages),
+            ("b", FallbackServiceProtocol::AnthropicMessages),
+        ])
+        .await;
+        let mut config = state
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await
+            .expect("config");
+        let service = config
+            .fallback_services
+            .iter_mut()
+            .find(|service| service.id == "a")
+            .expect("Kiro service");
+        service.base_url.clone_from(&kiro_url);
+        service.api_key = "valid-secret".into();
+        state.admin_config_store = Arc::new(StaticAdminConfigStore {
+            config,
+        });
+        let tools = json!([
+            {"type":"web_search_20250305","name":"web_search","allowed_domains":["kiro.dev"]},
+            {"name":"read_file","description":"Read file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}
+        ]);
+        let response = super::super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/api/codex-gateway/v1/messages")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model":"gpt-5.5","max_tokens":128,"stream":stream,
+                "messages":[{"role":"user","content":"Search and inspect the project"}],
+                "tools":tools,"tool_choice":{"type":"auto"}})
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&body).contains("hello"));
+        let calls = fixture.calls.lock().expect("calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "b");
+        assert_eq!(calls[0].2["tools"], tools);
+        assert_eq!(calls[0].2["model"], "gpt-5.5");
+        server.abort();
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    assert!(captured.requests.lock().expect("requests").is_empty());
+    let events = kiro_store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 2);
+    assert!(events
+        .iter()
+        .all(|event| event.status_code == 503 && event.account_name.is_none()));
+    kiro_server.abort();
+}
+
 async fn invoke(
     state: super::super::ProviderState,
     endpoint: &str,

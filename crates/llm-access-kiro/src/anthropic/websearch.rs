@@ -43,16 +43,21 @@ pub struct McpError {
 
 #[derive(Debug, Deserialize)]
 pub struct McpResult {
+    #[serde(default)]
     pub content: Vec<McpContent>,
-    #[serde(rename = "isError")]
+    #[serde(default, rename = "isError")]
     pub is_error: bool,
+    #[serde(rename = "structuredContent")]
+    pub structured_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct McpContent {
-    #[serde(rename = "type")]
-    pub content_type: String,
-    pub text: String,
+#[serde(tag = "type")]
+pub enum McpContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(other)]
+    Other,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -72,42 +77,34 @@ pub struct WebSearchResult {
 const WEB_SEARCH_QUERY_PREFIX: &str = "Perform a web search for the query: ";
 
 pub fn has_web_search_tool(req: &MessagesRequest) -> bool {
-    req.tools.as_ref().is_some_and(|tools| {
-        tools.len() == 1 && tools.first().is_some_and(|tool| tool.is_web_search())
-    })
+    req.tools
+        .as_ref()
+        .is_some_and(|tools| tools.iter().any(|tool| tool.is_hosted_web_search()))
 }
 
 pub fn should_route_mcp_web_search(req: &MessagesRequest) -> bool {
     has_web_search_tool(req)
+        && req.tools.as_ref().is_some_and(|tools| {
+            tools.len() == 1 && tools[0].max_uses.is_none_or(|limit| limit > 0)
+        })
+        && req
+            ._tool_choice
+            .as_ref()
+            .and_then(|choice| choice.get("type"))
+            .and_then(serde_json::Value::as_str)
+            != Some("none")
         && latest_message_is_user(req)
         && (has_prefixed_search_query(req) || tool_choice_forces_web_search(req))
 }
 
-pub fn remove_web_search_tools(req: &mut MessagesRequest) -> bool {
-    let Some(tools) = req.tools.as_mut() else {
-        return false;
-    };
-    let original_len = tools.len();
-    tools.retain(|tool| !tool.is_web_search());
-    let removed = tools.len() != original_len;
-    if tools.is_empty() {
-        req.tools = None;
-    }
-    if removed && tool_choice_forces_web_search(req) {
-        req._tool_choice = None;
-    }
-    removed
-}
-
 pub fn extract_search_query(req: &MessagesRequest) -> Option<String> {
     let text = latest_user_message_text(req)?;
-
-    let query = if let Some(stripped) = text.strip_prefix(WEB_SEARCH_QUERY_PREFIX) {
-        stripped.to_string()
-    } else {
-        text
-    };
-    let query = query.trim().to_string();
+    let text = text.trim();
+    let query = text
+        .strip_prefix(WEB_SEARCH_QUERY_PREFIX)
+        .unwrap_or(text)
+        .trim()
+        .to_string();
     (!query.is_empty()).then_some(query)
 }
 
@@ -190,21 +187,18 @@ pub fn parse_search_results(mcp_response: &McpResponse) -> Option<WebSearchResul
     if result.is_error {
         return None;
     }
-    let content = result.content.first()?;
-    if content.content_type != "text" {
-        return None;
-    }
-    serde_json::from_str(&content.text).ok()
-}
-
-pub fn should_propagate_mcp_error_text(err_text: &str) -> bool {
-    err_text.contains("quota exhausted")
-        || err_text.contains("no kiro account available")
-        || err_text.contains("Missing API key")
-        || err_text.contains("fixed route account ")
-        || err_text.contains("no configured auto accounts are available")
-        || err_text.contains("fixed route_strategy requires fixed_account_name")
-        || err_text.contains("unsupported route strategy")
+    result
+        .structured_content
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .or_else(|| {
+            result.content.iter().find_map(|content| match content {
+                McpContent::Text {
+                    text,
+                } => serde_json::from_str(text).ok(),
+                McpContent::Other => None,
+            })
+        })
 }
 
 pub fn estimate_output_tokens(summary: &str) -> i32 {
@@ -445,6 +439,38 @@ mod tests {
         *,
     };
 
+    #[test]
+    fn mcp_result_accepts_optional_fields_and_searches_all_text_blocks() {
+        for result in [
+            json!({"content":[
+                {"type":"image", "data":"AA==", "mimeType":"image/png"},
+                {"type":"text", "text":"Search metadata"},
+                {"type":"text", "text":r#"{"results":[{"title":"Example","url":"https://example.com"}]}"#}
+            ]}),
+            json!({"structuredContent":{"results":[{"title":"Example","url":"https://example.com"}]}}),
+        ] {
+            let response: McpResponse =
+                serde_json::from_value(json!({"result":result})).expect("MCP result");
+            assert!(!response.result.as_ref().expect("result").is_error);
+            let results = parse_search_results(&response).expect("search results");
+            assert_eq!(results.results.len(), 1);
+            assert_eq!(results.results[0].url, "https://example.com");
+        }
+    }
+
+    #[test]
+    fn mcp_tool_errors_are_not_search_results() {
+        let response: McpResponse = serde_json::from_value(json!({"result":{
+            "isError":true, "structuredContent":{"results":[]},
+            "content":[{"type":"text","text":"upstream search failed"}]
+        }}))
+        .expect("MCP error result");
+        assert!(parse_search_results(&response).is_none());
+        let empty: McpResponse =
+            serde_json::from_value(json!({"result":{}})).expect("empty MCP result");
+        assert!(parse_search_results(&empty).is_none());
+    }
+
     fn base_request(tools: Option<Vec<Tool>>, content: serde_json::Value) -> MessagesRequest {
         MessagesRequest {
             model: "claude-sonnet-4-6".to_string(),
@@ -526,6 +552,13 @@ mod tests {
         );
         req._tool_choice = Some(serde_json::json!({"type": "tool", "name": "web_search"}));
         assert!(should_route_mcp_web_search(&req));
+
+        req._tool_choice = Some(serde_json::json!({"type": "none"}));
+        req.messages[0].content = serde_json::json!("Perform a web search for the query: Kiro");
+        assert!(!should_route_mcp_web_search(&req));
+        req._tool_choice = Some(serde_json::json!({"type": "any"}));
+        req.tools.as_mut().expect("tools")[0].max_uses = Some(0);
+        assert!(!should_route_mcp_web_search(&req));
     }
 
     #[test]
@@ -655,10 +688,10 @@ mod tests {
     }
 
     #[test]
-    fn remove_web_search_tools_clears_empty_tools_and_forced_choice() {
+    fn custom_search_tool_is_not_a_hosted_search() {
         let mut req = base_request(
             Some(vec![Tool {
-                tool_type: Some("web_search_20250305".to_string()),
+                tool_type: None,
                 name: "web_search".to_string(),
                 description: String::new(),
                 input_schema: Default::default(),
@@ -668,9 +701,8 @@ mod tests {
         );
         req._tool_choice = Some(serde_json::json!({"type": "tool", "name": "web_search"}));
 
-        assert!(remove_web_search_tools(&mut req));
-        assert!(req.tools.is_none());
-        assert!(req._tool_choice.is_none());
+        assert!(!has_web_search_tool(&req));
+        assert!(!should_route_mcp_web_search(&req));
     }
 
     #[test]
@@ -694,7 +726,8 @@ mod tests {
             ]),
             serde_json::json!("test"),
         );
-        assert!(!has_web_search_tool(&req));
+        assert!(has_web_search_tool(&req));
+        assert!(!should_route_mcp_web_search(&req));
     }
 
     #[test]
@@ -736,20 +769,5 @@ mod tests {
         assert_eq!(message_start.data["message"]["stop_details"], serde_json::json!(null));
         assert_eq!(message_start.data["message"]["stop_sequence"], serde_json::json!(null));
         assert_eq!(message_start.data["message"]["usage"]["service_tier"], "standard");
-    }
-
-    #[test]
-    fn websearch_route_related_errors_should_be_propagated() {
-        assert!(should_propagate_mcp_error_text("fixed route account `alpha` is not available"));
-        assert!(should_propagate_mcp_error_text("no configured auto accounts are available"));
-        assert!(should_propagate_mcp_error_text(
-            "fixed route_strategy requires fixed_account_name"
-        ));
-        assert!(should_propagate_mcp_error_text("unsupported route strategy `none`"));
-    }
-
-    #[test]
-    fn websearch_non_route_error_should_fallback() {
-        assert!(!should_propagate_mcp_error_text("MCP error: -1 - temporary endpoint issue"));
     }
 }

@@ -303,11 +303,10 @@ pub struct Tool {
 }
 
 impl Tool {
-    pub fn is_web_search(&self) -> bool {
+    pub fn is_hosted_web_search(&self) -> bool {
         self.tool_type
             .as_ref()
             .is_some_and(|tool_type| tool_type.starts_with("web_search"))
-            || self.name == "web_search"
     }
 }
 

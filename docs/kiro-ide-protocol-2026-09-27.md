@@ -121,3 +121,59 @@ client/key precedence, fallback behavior, and credential exposure.
 These establish local protocol and regression coverage. They do not establish
 live account eligibility or server-side feature rollout. This source-alignment
 change has not been deployed to production.
+
+## Image, document, and web-search alignment (2026-09-28)
+
+The 1.1.70 and 1.0.437 bundles have the same image/document conversion rules,
+MCP envelope, and local `web_fetch` schema. This follow-up fixes gateway gaps
+against that contract; it does not indicate a newly changed upstream endpoint.
+
+| Capability | Bundle evidence and gateway behavior |
+| --- | --- |
+| Images | `lvu` / `avu`: PNG, JPEG, GIF, and WebP still use `images[].source.bytes`. Existing conversion and image-limit coverage remain applicable. |
+| Documents | `mvu` / `gvu` / `fvu`: validate standard base64 and PDF, DOC/XLS, DOCX/XLSX signatures before dispatch. Text, Markdown, HTML, and CSV have no magic-byte requirement. The gateway now applies these checks during normalization and direct conversion, including when strict request validation is disabled. |
+| MCP | `GBi` / `Wk`: `/mcp`, JSON-RPC `tools/call`, optional `isError`, default-empty `content`, optional `structuredContent`, and polymorphic content blocks. The parser now accepts those shapes and finds JSON results beyond the first text block. |
+| Web fetch | `MNr`: `full`, `truncated`, `selective`, and `rendered` remain local IDE tool modes. They are not a new hosted Kiro API. |
+
+Document checks match the IDE's four-byte signatures; they do not parse or
+certify whole files. Non-canonical trailing base64 bits accepted by Node are
+decoded and re-encoded before sending the same bytes upstream. Existing text
+source support and MIME aliases are preserved.
+
+Search results containing an explicit empty `results` array remain successful.
+MCP tool errors, missing/malformed result payloads, and terminal transport or
+JSON-RPC failures now return an error and record failed usage, instead of
+fabricating a successful empty search response. These events use the public
+`/v1/messages` endpoint and its usage ID, with `/mcp` retained as the upstream
+operation. This prevents duplicate rejection records and broken correlation.
+Failed searches carry missing usage and zero estimated billable tokens.
+
+Custom tools named `web_search` are ordinary client-executed tools and now
+survive both single-tool and mixed-tool generation. Only a hosted
+`web_search*` type can select the explicit MCP search shortcut. A request
+containing automatic or mixed hosted search cannot be implemented by that
+shortcut: it now returns HTTP 503 with operator diagnostic
+`kiro_hosted_web_search_unsupported`, before account selection or provider
+traffic. A configured next provider receives the original tool definitions;
+no tool is silently removed and no Kiro account is put into cooldown for
+this capability mismatch. Public error messages retain the gateway's normal
+redaction and usage ID. This change does not add an internal model-driven
+hosted-search agent loop.
+
+Dispatcher regressions exercise buffered and streaming responses, document
+rejection before upstream traffic, retained client tools, current MCP result
+shapes, and failed-search usage. A real local HTTP fallback-chain test sends
+an unsupported hosted-search request through Kiro, then verifies that the
+next provider receives both tools, search domain constraints, and the original
+requested model.
+
+The extracted IDE document validators were also executed directly: 24 fixture
+comparisons confirmed malformed-input rejection, Node-compatible trailing
+bits, and the five binary MIME signature checks used by the Rust regressions.
+
+Follow-up verification: the same affected-crate commands above passed 1,544
+tests using an isolated local Postgres instance. The three pre-existing
+ignored tests remain unchanged. All-target Clippy passed with `-D warnings`;
+only the existing Cargo future-incompatibility notice for `redis 1.6.0`
+remains. The exact changed files were formatted and reviewed. These follow-up
+changes are local and have not been pushed or deployed.

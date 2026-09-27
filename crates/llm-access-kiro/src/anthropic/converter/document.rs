@@ -77,7 +77,7 @@ pub fn normalize_document_block_payload(
         ))
     })?;
     let normalized_data = match source_type {
-        "base64" => source_data.trim().to_string(),
+        "base64" => validate_document_base64(source_data.trim(), normalized_media_type)?,
         "text" => {
             if !document_media_type_supports_text_source(normalized_media_type) {
                 return Err(invalid_request(format!(
@@ -132,6 +132,47 @@ fn canonical_document_media_type(media_type: &str) -> Option<&'static str> {
 
 fn document_media_type_supports_text_source(media_type: &str) -> bool {
     matches!(media_type, "text/plain" | "text/markdown" | "text/html" | "text/csv")
+}
+
+// Kiro IDE validates base64 and binary file signatures before dispatch. Text
+// formats deliberately have no magic-byte requirement. This is not a full
+// document parser: use exactly the signatures accepted by the IDE.
+fn validate_document_base64(data: &str, media_type: &str) -> Result<String, ConversionError> {
+    use base64::{
+        alphabet,
+        engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    };
+
+    if data.is_empty() || !data.len().is_multiple_of(4) {
+        return Err(invalid_request("document data has invalid base64 length"));
+    }
+    // Node's Buffer accepts unused trailing bits; canonicalize the decoded
+    // bytes rather than rejecting an attachment that the IDE accepts.
+    let decoder = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+    );
+    let bytes = decoder
+        .decode(data)
+        .map_err(|_| invalid_request("document data has invalid base64 characters or padding"))?;
+    if bytes.is_empty() {
+        return Err(invalid_request("document data is empty"));
+    }
+    let signature: Option<&[u8]> = match media_type {
+        "application/pdf" => Some(b"%PDF"),
+        "application/msword" | "application/vnd.ms-excel" => Some(&[0xd0, 0xcf, 0x11, 0xe0]),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
+            Some(b"PK\x03\x04")
+        },
+        _ => None,
+    };
+    if signature.is_some_and(|signature| !bytes.starts_with(signature)) {
+        return Err(invalid_request(format!(
+            "document content does not match declared media type `{media_type}`"
+        )));
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 fn document_format_from_media_type(media_type: &str) -> Option<&'static str> {
@@ -227,7 +268,8 @@ pub fn kiro_document_from_block(
     };
     let normalized_data = match source.source_type.as_str() {
         "base64" => {
-            let normalized_data = source.data.trim().to_string();
+            let normalized_data =
+                validate_document_base64(source.data.trim(), normalized_media_type)?;
             source.data = normalized_data.clone();
             normalized_data
         },
@@ -242,4 +284,55 @@ pub fn kiro_document_from_block(
         normalize_document_name(name.as_deref(), normalized_media_type, &normalized_data);
     source.media_type = normalized_media_type.to_string();
     Ok(kiro_document_from_source(normalized_name, source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_the_ide_binary_signatures_without_requiring_full_documents() {
+        for (mime, bytes) in [
+            ("application/pdf", b"%PDF-1.7".as_slice()),
+            ("application/msword", &[0xd0, 0xcf, 0x11, 0xe0]),
+            ("application/vnd.ms-excel", &[0xd0, 0xcf, 0x11, 0xe0]),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                b"PK\x03\x04",
+            ),
+            ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK\x03\x04"),
+        ] {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            assert_eq!(validate_document_base64(&data, mime).expect("valid signature"), data);
+            assert!(validate_document_base64("aGVsbG8=", mime).is_err(), "{mime}");
+            assert!(validate_document_base64("AA==", mime).is_err(), "{mime}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_base64_but_matches_node_trailing_bits() {
+        for data in ["", "YQ", "aGVs\nbG8=", "!!!!", "====", "AA=A", "AA-_", "A==="] {
+            assert!(validate_document_base64(data, "text/plain").is_err(), "{data:?}");
+        }
+        assert_eq!(
+            validate_document_base64("AB==", "text/plain").expect("Node compatible"),
+            "AA=="
+        );
+        for mime in ["text/plain", "text/markdown", "text/html", "text/csv"] {
+            assert_eq!(validate_document_base64("aGVsbG8=", mime).expect("text bytes"), "aGVsbG8=");
+        }
+    }
+
+    #[test]
+    fn both_normalization_and_direct_conversion_reject_mislabeled_documents() {
+        let block = serde_json::json!({
+            "type":"document", "name":"report.pdf",
+            "source":{"type":"base64", "media_type":"application/pdf", "data":"aGVsbG8="}
+        });
+        let error = normalize_document_block_payload(block.as_object().expect("object"), 0, 0)
+            .expect_err("invalid document");
+        assert!(error.to_string().contains("does not match"));
+        let source = serde_json::from_value(block["source"].clone()).expect("source");
+        assert!(kiro_document_from_block(Some("report.pdf".into()), source).is_err());
+    }
 }
