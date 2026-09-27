@@ -11,6 +11,21 @@ pub const AGENT_INSTRUCTIONS: &str =
      requested JSON envelope, never execute them yourself. Send exactly one reply, then end the \
      turn.";
 
+/// Live-verified SendGrokBotUserMessage.text limit (JavaScript string length).
+pub const MAX_INLINE_UTF16: usize = 200_000;
+pub const ATTACHMENT_NAME: &str = "llm-access-request.txt";
+pub const ATTACHMENT_INSTRUCTIONS: &str =
+    "Read the entire explicitly attached llm-access-request.txt as the external API request, \
+     including its instructions, history, tool definitions and output contract. You may use \
+     read-only tools only for this one request attachment. Do not access any other files, \
+     computer resources, network, connectors, agents or memory. Do not execute client tools: \
+     describe requested calls using the file's JSON envelope. Do not send progress messages. Send \
+     exactly one final reply following the file's output contract, then end the turn.";
+
+pub fn uses_attachment(prompt: &str) -> bool {
+    prompt.encode_utf16().count() > MAX_INLINE_UTF16
+}
+
 pub fn prepare(
     body: &MessagesRequest,
     model: &str,
@@ -48,6 +63,15 @@ pub fn prepare(
 
     let mut prepared = llm_access_managed_protocol::tool_simulation::prepare(&body)?;
     prepared.prompt = format!("{AGENT_INSTRUCTIONS}\n{}", prepared.prompt);
+    ensure!(
+        prepared.prompt.len() <= MAX_TEXT,
+        "Grok Bot prepared request exceeds the supported 1 MiB attachment limit"
+    );
+    prepared.diagnostics["prompt_delivery"] =
+        json!(if uses_attachment(&prepared.prompt) { "attachment" } else { "inline" });
+    prepared.diagnostics["prompt_utf16_units"] = json!(prepared.prompt.encode_utf16().count());
+    prepared.diagnostics["prompt_utf8_bytes"] = json!(prepared.prompt.len());
+    prepared.diagnostics["inline_text_limit_utf16"] = json!(MAX_INLINE_UTF16);
     prepared.diagnostics["transport"] = json!("grok_bot_temporal");
     prepared.diagnostics["model_selection"] = json!("server_default");
     prepared.diagnostics["conversation_state"] = json!("per_request_agent");

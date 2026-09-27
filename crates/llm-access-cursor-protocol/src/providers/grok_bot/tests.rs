@@ -123,6 +123,15 @@ async fn rpc(
         .to_string();
     match method.as_str() {
         "CreateGrokBotTemporalAgent" => Json(json!({"agent":{"agentId":agent,"id":"fixture-created"}})).into_response(),
+        "UploadGrokBotAgentAttachmentChunk" => {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            let data = base64::engine::general_purpose::STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+            assert_eq!(body["offset"], "0");
+            assert_eq!(body["totalSize"], data.len().to_string());
+            assert_eq!(body["sha256Hex"], format!("{:x}", Sha256::digest(&data)));
+            Json(json!({"receivedBytes": data.len().to_string(), "path":format!("/home/box/sand-data/agents/{agent}/attachments/request.txt")})).into_response()
+        },
         "SendGrokBotUserMessage" => Json(json!({"dispatched":true,"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL"})).into_response(),
         "WatchGrokBotTranscripts" => {
             use base64::Engine;
@@ -131,6 +140,10 @@ async fn rpc(
             let mut frames = vec![json!({"agentState":{"live":[{"agentId":agent,"isRunning":true}]}}),
                 json!({"rows":{"agentId":"unrelated","entries":[{"entryKind":"send-message","body":"invalid"}]}}),
                 json!({"rows":{"agentId":agent,"entries":[{"seq":"2","entryKind":"send-message","body":encoded}]}})];
+            if state.calls.lock().unwrap().iter().any(|(method,_)|method=="UploadGrokBotAgentAttachmentChunk") {
+                let progress=base64::engine::general_purpose::STANDARD.encode(json!({"kind":"send-message","message":{"type":"text","content":"Reading the request attachment."}}).to_string());
+                frames.push(json!({"rows":{"agentId":agent,"entries":[{"seq":"1","entryKind":"send-message","body":progress}]}}));
+            }
             if let Some(code) = state.failure { frames.push(json!({"turnFailed":{"agentId":agent,"code":code}})); }
             else if !state.truncate { frames.push(json!({"agentState":{"live":[{"agentId":agent}]}})); }
             let mut payload = Vec::new();
@@ -198,6 +211,225 @@ async fn exercise(
 }
 fn tool_request() -> Value {
     json!({"messages":[{"role":"user","content":"weather"}],"tools":[{"name":"weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]})
+}
+
+#[test]
+fn inline_limit_counts_complete_prompt_in_utf16_including_envelope() {
+    let body = |text: String| {
+        serde_json::from_value(json!({"messages":[{"role":"user","content":text}]})).unwrap()
+    };
+    let overhead = request::prepare(&body(String::new()), "default", false)
+        .unwrap()
+        .prompt
+        .encode_utf16()
+        .count();
+    for (units, delivery) in [(200_000, "inline"), (200_001, "attachment")] {
+        let prepared =
+            request::prepare(&body("x".repeat(units - overhead)), "default", false).unwrap();
+        assert_eq!(prepared.diagnostics["prompt_utf16_units"], units);
+        assert_eq!(prepared.diagnostics["prompt_delivery"], delivery);
+    }
+    let cjk = request::prepare(&body("字".repeat(100_001)), "default", false).unwrap();
+    assert!(cjk.prompt.len() > 200_000);
+    assert_eq!(cjk.diagnostics["prompt_delivery"], "inline");
+    let emoji = request::prepare(&body("😀".repeat(100_001)), "default", false).unwrap();
+    assert_eq!(emoji.diagnostics["prompt_delivery"], "attachment");
+}
+
+#[tokio::test]
+async fn large_tool_requests_upload_complete_prompt_for_both_protocols() {
+    use base64::Engine;
+    for path in ["/v1/messages", "/v1/responses"] {
+        for streaming in [false, true] {
+            let text = format!("BEGIN_CONTEXT{}END_CONTEXT", "x".repeat(210_000));
+            let body = if path.ends_with("messages") {
+                json!({"model":"grok-bot:default","stream":streaming,"system":"SYSTEM_CONTEXT","messages":[{"role":"user","content":text}],"tools":tool_request()["tools"]})
+            } else {
+                json!({"model":"grok-bot:default","stream":streaming,"instructions":"SYSTEM_CONTEXT","input":text,"tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]})
+            };
+            let name =
+                if path.ends_with("messages") { "weather" } else { "mcp__responses__weather" };
+            let (status, response, fixture, completed) = exercise(
+                path,
+                body,
+                &json!({"text":"","tool_calls":[{"name":name,"arguments":{"city":"Singapore"}}]})
+                    .to_string(),
+                None,
+                false,
+            )
+            .await;
+            assert_eq!(status, 200, "{response}");
+            assert!(response.contains("Singapore"));
+            assert!(response.contains("Reading the request attachment."));
+            let calls = fixture.calls.lock().unwrap();
+            let upload = &calls
+                .iter()
+                .find(|(method, _)| method == "UploadGrokBotAgentAttachmentChunk")
+                .unwrap()
+                .1;
+            let prompt = String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(upload["data"].as_str().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                prompt.contains(&text)
+                    && prompt.contains("SYSTEM_CONTEXT")
+                    && prompt.contains("input_schema")
+            );
+            let sent = &calls
+                .iter()
+                .find(|(method, _)| method == "SendGrokBotUserMessage")
+                .unwrap()
+                .1;
+            assert_eq!(sent["attachmentNames"], json!([request::ATTACHMENT_NAME]));
+            assert_eq!(sent["attachmentPaths"].as_array().unwrap().len(), 1);
+            assert_eq!(sent["text"], request::ATTACHMENT_INSTRUCTIONS);
+            assert_eq!(calls.last().unwrap().0, "DeleteGrokBotAgent");
+            assert_eq!(
+                completed.responses_adaptation.unwrap()["grok_bot"]["prompt_delivery"],
+                "attachment"
+            );
+        }
+    }
+}
+
+#[test]
+fn tool_envelope_uses_final_message_boundary_not_json_extraction() {
+    use base64::Engine;
+    let prepared =
+        request::prepare(&serde_json::from_value(tool_request()).unwrap(), "default", false)
+            .unwrap();
+    let valid = r#"{"text":"","tool_calls":[{"name":"weather","arguments":{"city":"Singapore"}}]}"#;
+    for final_text in ["The result is invalid", "prefix {\"text\":\"\",\"tool_calls\":[]}"] {
+        let mut transcript = stream::Transcript::default();
+        let entries=[(1,valid),(2,final_text)].into_iter().map(|(seq,text)|json!({"seq":seq.to_string(),"entryKind":"send-message","body":base64::engine::general_purpose::STANDARD.encode(json!({"kind":"send-message","message":{"type":"text","content":text}}).to_string())})).collect::<Vec<_>>();
+        transcript
+            .apply(&json!({"rows":{"agentId":"fixture","entries":entries}}), "fixture")
+            .unwrap();
+        assert!(transcript.answer(&prepared).is_err());
+    }
+}
+
+#[tokio::test]
+async fn unsupported_request_size_fails_before_any_account_or_upstream_call() {
+    for path in ["/v1/messages", "/v1/responses"] {
+        for streaming in [false, true] {
+            let text = "x".repeat(request::MAX_TEXT + 1);
+            let body = if path.ends_with("messages") {
+                json!({"model":crate::registry::GROK_POOL_AUTO,"stream":streaming,"messages":[{"role":"user","content":text}]})
+            } else {
+                json!({"model":crate::registry::GROK_POOL_AUTO,"stream":streaming,"input":text})
+            };
+            let (status, response, fixture, completed) =
+                exercise(path, body, "unused", None, false).await;
+            assert_eq!(status, 400, "{response}");
+            assert!(response.contains("1 MiB"), "{response}");
+            assert!(fixture.calls.lock().unwrap().is_empty());
+            assert!(completed.account_name.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn attachment_failure_preserves_connect_detail_and_deletes_agent() {
+    async fn reject_upload(
+        State(fixture): State<Fixture>,
+        Path(method): Path<String>,
+        headers: HeaderMap,
+        bytes: Bytes,
+    ) -> Response {
+        if method == "UploadGrokBotAgentAttachmentChunk" {
+            fixture.calls.lock().unwrap().push((method, json!({})));
+            return (StatusCode::BAD_REQUEST,Json(json!({"code":"invalid_argument","message":"Error","details":[{"type":"aiserver.v1.ErrorDetails","debug":{"error":"ERROR_BAD_REQUEST","details":{"title":"Bad Request","detail":"Attachment rejected by provider"}}}]}))).into_response();
+        }
+        rpc(State(fixture), Path(method), headers, bytes).await
+    }
+    let fixture = Fixture {
+        calls: Default::default(),
+        output: String::new(),
+        failure: None,
+        truncate: false,
+    };
+    let (base, server) = serve(
+        Router::new()
+            .route("/aiserver.v1.GrokBotService/{method}", post(reject_upload))
+            .with_state(fixture.clone()),
+    )
+    .await;
+    let provider = GrokBotProvider {
+        base,
+    };
+    let body = serde_json::from_value(
+        json!({"model":"default","messages":[{"role":"user","content":"x".repeat(210_000)}]}),
+    )
+    .unwrap();
+    let ctx = RequestContext {
+        req_id: "upload-error".into(),
+        client_request_id: None,
+        stainless_helper: None,
+        session_id: None,
+        provider: "grok_bot".into(),
+        monitor: None,
+        managed_context: Some(managed()),
+        claude_code: Default::default(),
+        hold_http_until_live_open: false,
+    };
+    let response = provider.handle_messages(body, ctx).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response
+        .extensions()
+        .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+        .unwrap();
+    assert!(error.message.contains("Attachment rejected by provider"));
+    let calls = fixture.calls.lock().unwrap();
+    assert!(
+        !calls
+            .iter()
+            .any(|(method, _)| method == "SendGrokBotUserMessage")
+    );
+    assert_eq!(calls.last().unwrap().0, "DeleteGrokBotAgent");
+    server.abort();
+}
+
+#[tokio::test]
+async fn attachment_upload_requires_complete_acknowledgement_and_owned_path() {
+    async fn upload(State(reply): State<Value>) -> Json<Value> {
+        Json(reply)
+    }
+    for reply in [
+        json!({"receivedBytes":"2","path":"/home/box/sand-data/agents/owned/attachments/request.txt"}),
+        json!({"receivedBytes":"3"}),
+        json!({"receivedBytes":"3","path":"/home/box/sand-data/agents/unrelated/attachments/request.txt"}),
+        json!({"receivedBytes":"3","path":"/home/box/sand-data/agents/owned/attachments/../secret"}),
+    ] {
+        let (base, server) = serve(
+            Router::new()
+                .route(
+                    "/aiserver.v1.GrokBotService/UploadGrokBotAgentAttachmentChunk",
+                    post(upload),
+                )
+                .with_state(reply),
+        )
+        .await;
+        let client =
+            client::Client::new(&base, Pool.candidates(ManagedAccountProvider::GrokBot).remove(0))
+                .unwrap();
+        let ctx = RequestContext {
+            req_id: "upload-validation".into(),
+            client_request_id: None,
+            stainless_helper: None,
+            session_id: None,
+            provider: "grok_bot".into(),
+            monitor: None,
+            managed_context: Some(managed()),
+            claude_code: Default::default(),
+            hold_http_until_live_open: false,
+        };
+        assert!(client.upload_request("owned", "abc", &ctx).await.is_err());
+        server.abort();
+    }
 }
 #[tokio::test]
 async fn text_and_tools_work_for_both_protocols_and_stream_modes() {

@@ -77,7 +77,10 @@ async fn generate(
     ctx: &RequestContext,
     ready: oneshot::Sender<()>,
 ) -> anyhow::Result<Answer> {
-    let created = client.unary("CreateGrokBotTemporalAgent", json!({"agentId":agent_id,"name":"llm-access API request","description":request::AGENT_INSTRUCTIONS,"harness":2,"kickstartRequested":false,"introductionSuppressed":true,"language":"en"}), ctx).await?;
+    let attachment = request::uses_attachment(&request.prompt);
+    let instructions =
+        if attachment { request::ATTACHMENT_INSTRUCTIONS } else { request::AGENT_INSTRUCTIONS };
+    let created = client.unary("CreateGrokBotTemporalAgent", json!({"agentId":agent_id,"name":"llm-access API request","description":instructions,"harness":2,"kickstartRequested":false,"introductionSuppressed":true,"language":"en"}), ctx).await?;
     // Never trust a database ID from a response naming a different agent.
     // Cleanup reconciles our request UUID if this response is unexpected.
     ensure!(
@@ -89,16 +92,29 @@ async fn generate(
         .and_then(Value::as_str)
         .map(str::to_owned);
     ensure!(database_id.is_some(), "Invalid Grok Bot agent creation response");
+    let attachment_path = if attachment {
+        Some(
+            client
+                .upload_request(agent_id, &request.prompt, ctx)
+                .await?,
+        )
+    } else {
+        None
+    };
     let watch = client.watch(agent_id, ctx).await?;
-    let sent = client.unary("SendGrokBotUserMessage", json!({"agentId":agent_id,"sessionId":"","messageId":uuid::Uuid::new_v4().to_string(),"text":request.prompt,"sentAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().to_string(),"mcpConfigJson":"{\"mcpServers\":{}}","onePasswordAppInstalled":false}), ctx).await?;
+    let mut message = json!({"agentId":agent_id,"sessionId":"","messageId":uuid::Uuid::new_v4().to_string(),"text":if attachment { instructions } else { &request.prompt },"sentAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().to_string(),"mcpConfigJson":"{\"mcpServers\":{}}","onePasswordAppInstalled":false});
+    if let Some(path) = attachment_path {
+        message["attachmentPaths"] = json!([path]);
+        message["attachmentNames"] = json!([request::ATTACHMENT_NAME]);
+    }
+    let sent = client.unary("SendGrokBotUserMessage", message, ctx).await?;
     ensure!(
         sent["dispatched"] == true
             && sent["delivery"] == "GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL",
         "Grok Bot did not accept the agent message"
     );
     let _ = ready.send(());
-    let text = read_turn(watch, agent_id).await?;
-    request.answer(&text)
+    read_turn(watch, agent_id).await?.answer(request)
 }
 
 async fn cleanup(
@@ -140,7 +156,7 @@ async fn cleanup(
     Ok(())
 }
 
-async fn read_turn(response: reqwest::Response, agent: &str) -> anyhow::Result<String> {
+async fn read_turn(response: reqwest::Response, agent: &str) -> anyhow::Result<Transcript> {
     let mut stream = response.bytes_stream();
     let mut decoder = ConnectFrameDecoder::new();
     let mut transcript = Transcript::default();
@@ -167,7 +183,7 @@ async fn read_turn(response: reqwest::Response, agent: &str) -> anyhow::Result<S
             let value: Value =
                 serde_json::from_slice(&payload).context("Invalid Grok Bot watch frame")?;
             if transcript.apply(&value, agent)? {
-                return transcript.text();
+                return Ok(transcript);
             }
         }
     }
@@ -256,14 +272,29 @@ impl Transcript {
         }
         Ok(false)
     }
-    fn text(&self) -> anyhow::Result<String> {
-        ensure!(!self.replies.is_empty(), "Grok Bot ended without a reply");
-        Ok(self
+    pub(super) fn answer(&self, request: &Prepared) -> anyhow::Result<Answer> {
+        let (&last, text) = self
             .replies
-            .values()
-            .cloned()
+            .last_key_value()
+            .context("Grok Bot ended without a reply")?;
+        // Each send-message is a separate upstream assistant message. Only the
+        // last complete message at turn completion is the final tool envelope;
+        // earlier progress messages remain ordinary text, never executable calls.
+        let mut answer = request.answer(text)?;
+        let prelude = self
+            .replies
+            .range(..last)
+            .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>()
-            .join("\n"))
+            .join("\n");
+        if !prelude.is_empty() {
+            answer.text = if answer.text.is_empty() {
+                prelude
+            } else {
+                format!("{prelude}\n{}", answer.text)
+            };
+        }
+        Ok(answer)
     }
 }
 fn default_session(value: &Value) -> bool {

@@ -38,9 +38,41 @@ Cleanup failures are logged and are not reported as successful requests.
 There is no retained gateway conversation; clients send complete history.
 A process crash can prevent cleanup; logs identify the temporary agent UUID.
 
+The live `SendGrokBotUserMessage.text` limit is 200,000 UTF-16 code units,
+measured on the complete prepared prompt including instructions, tool schemas,
+and serialized history. Boundary probes accepted 200,000 ASCII characters and
+rejected 200,001. They accepted 100,001 Chinese characters (300,003 UTF-8 bytes)
+but rejected 100,001 emoji (200,002 UTF-16 code units).
+
+Prompts above that inline limit use the desktop protocol's
+`UploadGrokBotAgentAttachmentChunk`, with the complete UTF-8 prompt and SHA-256
+in one upload (within the desktop's 4 MiB chunk size). The adapter verifies the
+complete byte acknowledgement and an attachment path belonging to its own
+temporary agent before sending a short message with `attachmentPaths` and
+`attachmentNames`. It neither truncates history nor splits one API request into
+multiple agent turns. A live 260 KB attachment probe recovered independent
+markers from its beginning, middle, and end; the attachment became unreadable
+after deleting that temporary agent.
+
+The transcript may contain progress messages while the agent reads its request
+attachment. At turn completion, the last complete `send-message` is validated as
+the final tool envelope; preceding messages are preserved as assistant text.
+The adapter never searches prose for JSON or executes an earlier message as a
+tool call. An invalid final message still fails the complete request.
+
+The gateway's existing 1 MiB simulation limit remains a local supported-size
+limit, including the final prepared prompt. Larger requests fail during request
+preparation, before account acquisition, OAuth refresh, agent creation, or any
+upstream call. Within a fallback graph this request error advances to the next
+eligible provider/layer without retrying Bot accounts. Usage diagnostics record
+`prompt_delivery`, `prompt_utf16_units`, `prompt_utf8_bytes`, and the inline
+limit. Connect error details are retained rather than reduced to a generic
+`HTTP 400: Error`.
+
 This is an adapter over a server-managed agent, not constrained model decoding.
 The prompt tells the upstream agent to avoid its computer, connectors, other
-agents and native tools; an empty MCP configuration is sent and native
+agents and native tools, with read-only access to the single request attachment
+as the exception for large prompts. An empty MCP configuration is sent and native
 interaction requests are rejected. These instructions do not create an upstream
 security sandbox or revoke account-level permissions. The per-agent plugin
 configuration RPC returned `not_found` for fresh Temporal agents in the probe,

@@ -6,10 +6,12 @@ use std::{
 };
 
 use anyhow::{Context, bail, ensure};
+use base64::Engine;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use llm_access_core::{store::ManagedAccountProvider, usage::UsageUpstreamRequest};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     provider::{ManagedCredential, RequestContext},
@@ -99,7 +101,11 @@ impl Client {
             let bytes = limited_bytes(response, 64 * 1024).await?;
             let message = serde_json::from_slice::<Value>(&bytes)
                 .ok()
-                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                .and_then(|v| {
+                    connect::parse_connect_error(json!({"error": &v}).to_string().as_bytes())
+                        .map(|error| error.message)
+                        .or_else(|| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                })
                 .unwrap_or_else(|| "Grok Bot RPC failed".into());
             return Err(UpstreamStatus {
                 status,
@@ -130,6 +136,55 @@ impl Client {
             .await?;
         serde_json::from_slice(&limited_bytes(response, MAX_FRAME).await?)
             .context("Invalid Grok Bot RPC response")
+    }
+
+    pub async fn upload_request(
+        &self,
+        agent: &str,
+        prompt: &str,
+        ctx: &RequestContext,
+    ) -> anyhow::Result<String> {
+        // The gateway's 1 MiB prepared-prompt cap fits one desktop upload chunk
+        // (4 MiB). Send the complete UTF-8 prompt without summarizing or splitting
+        // turns.
+        ensure!(prompt.len() <= super::request::MAX_TEXT, "Grok Bot attachment exceeds 1 MiB");
+        let sha256 = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+        let uploaded = self
+            .unary(
+                "UploadGrokBotAgentAttachmentChunk",
+                json!({
+                    "agentId":agent, "sessionId":"", "uploadId":uuid::Uuid::new_v4().to_string(),
+                    "fileName":super::request::ATTACHMENT_NAME, "offset":"0",
+                    "totalSize":prompt.len().to_string(),
+                    "data":base64::engine::general_purpose::STANDARD.encode(prompt),
+                    "sha256Hex":sha256,
+                }),
+                ctx,
+            )
+            .await?;
+        ensure!(
+            uploaded["receivedBytes"]
+                .as_str()
+                .and_then(|s| s.parse::<usize>().ok())
+                == Some(prompt.len()),
+            "Grok Bot attachment upload did not acknowledge the complete request"
+        );
+        let path = uploaded["path"]
+            .as_str()
+            .context("Grok Bot attachment upload did not commit the request")?;
+        let prefix = format!("/home/box/sand-data/agents/{agent}/attachments/");
+        let name = path
+            .strip_prefix(&prefix)
+            .context("Grok Bot returned an unrelated attachment path")?;
+        ensure!(
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains(['/', '\\'])
+                && !name.chars().any(char::is_control),
+            "Grok Bot returned an invalid attachment path"
+        );
+        Ok(path.to_owned())
     }
     pub async fn watch(
         &self,
