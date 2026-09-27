@@ -113,7 +113,7 @@ async fn custom_search_tools_survive_single_and_mixed_tool_generation() {
 }
 
 #[tokio::test]
-async fn unsupported_hosted_search_returns_retryable_error_before_upstream() {
+async fn unsupported_hosted_search_constraints_return_retryable_error_before_upstream() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env lock");
     let captured = Arc::new(CapturedKiroUpstream::default());
     let base = spawn_fake_kiro_upstream(captured.clone()).await;
@@ -121,6 +121,7 @@ async fn unsupported_hosted_search_returns_retryable_error_before_upstream() {
     for stream in [false, true] {
         for mixed in [false, true] {
             let mut payload = search_request(stream);
+            payload["tools"][0]["allowed_domains"] = json!(["kiro.dev"]);
             payload["messages"][0]["content"] = json!("Answer my question, searching if needed");
             payload["tool_choice"] = json!({"type":"auto"});
             if mixed {
@@ -146,7 +147,7 @@ async fn unsupported_hosted_search_returns_retryable_error_before_upstream() {
             assert!(events[0]
                 .error_message
                 .as_deref()
-                .is_some_and(|message| message.contains("hosted web search")));
+                .is_some_and(|message| message.contains("allowed_domains")));
             assert!(events[0].account_name.is_none());
         }
     }

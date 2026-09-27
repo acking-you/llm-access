@@ -1638,6 +1638,15 @@ pub async fn non_stream_kiro_response(
     response: reqwest::Response,
     mut ctx: KiroResponseContext,
 ) -> Response {
+    non_stream_kiro_turn(response, &mut ctx, &mut None).await
+}
+
+// Keep account/key permits with the caller across hosted-tool continuations.
+pub(super) async fn non_stream_kiro_turn(
+    response: reqwest::Response,
+    ctx: &mut KiroResponseContext,
+    assistant: &mut Option<llm_access_kiro::wire::AssistantMessage>,
+) -> Response {
     let mut usage_meta = ctx.usage_meta.clone();
     let mut response = response;
     let mut retry_request_body = ctx.upstream_request_body.to_vec();
@@ -2124,7 +2133,7 @@ pub async fn non_stream_kiro_response(
         ctx.request_input_tokens,
         ctx.thinking_enabled,
         ctx.hidden_thinking_enabled,
-        ctx.tool_name_map,
+        ctx.tool_name_map.clone(),
         ctx.structured_output_tool_name.clone(),
     )
     .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
@@ -2305,6 +2314,7 @@ pub async fn non_stream_kiro_response(
         &ctx.cache_ctx,
     );
     let assistant_message = stream_ctx.final_assistant_message();
+    *assistant = Some(assistant_message.clone());
     let mut content = stream_ctx.final_content_blocks();
     if let Some(tool_uses) = assistant_message.tool_uses.clone() {
         content.extend(tool_uses.into_iter().map(|tool_use| {
@@ -2362,6 +2372,7 @@ pub async fn non_stream_kiro_response(
             &ctx.route.account_name,
         );
     }
+    ctx.usage_meta = usage_meta;
     let body = serde_json::json!({
         "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
         "type": "message",

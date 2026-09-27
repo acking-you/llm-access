@@ -1,0 +1,255 @@
+//! Shared output and accounting for gateway-executed tools across model turns.
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use llm_access_core::{
+    store::{
+        AnthropicUpstreamChannelUsageDelta, AuthenticatedKey, CodexSessionSnapshot, ControlStore,
+    },
+    usage::UsageEvent,
+};
+use llm_access_kiro::anthropic::stream::SseEvent;
+use serde_json::{json, Value};
+
+pub(super) struct UsageCollector {
+    inner: Arc<dyn ControlStore>,
+    state: Mutex<(UsageEvent, usize)>,
+}
+
+#[async_trait]
+impl ControlStore for UsageCollector {
+    async fn load_codex_session_snapshots(&self) -> anyhow::Result<Vec<CodexSessionSnapshot>> {
+        self.inner.load_codex_session_snapshots().await
+    }
+    async fn save_codex_session_snapshots(
+        &self,
+        snapshots: &[CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        self.inner.save_codex_session_snapshots(snapshots).await
+    }
+    async fn authenticate_bearer_secret(
+        &self,
+        secret: &str,
+    ) -> anyhow::Result<Option<AuthenticatedKey>> {
+        self.inner.authenticate_bearer_secret(secret).await
+    }
+    async fn record_codex_image_key_usage(
+        &self,
+        key: &str,
+        tokens: Option<u64>,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .record_codex_image_key_usage(key, tokens, at)
+            .await
+    }
+    async fn record_anthropic_upstream_channel_usage(
+        &self,
+        channel: &str,
+        delta: AnthropicUpstreamChannelUsageDelta,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .record_anthropic_upstream_channel_usage(channel, delta)
+            .await
+    }
+    async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
+        self.apply_usage_rollup_owned(event.clone()).await
+    }
+    async fn apply_usage_rollup_owned(&self, mut event: UsageEvent) -> anyhow::Result<()> {
+        let mut state = self.state.lock().expect("hosted usage lock");
+        if state.1 > 0 {
+            let previous = &state.0;
+            event.input_uncached_tokens = event
+                .input_uncached_tokens
+                .saturating_add(previous.input_uncached_tokens);
+            event.input_cached_tokens = event
+                .input_cached_tokens
+                .saturating_add(previous.input_cached_tokens);
+            event.output_tokens = event.output_tokens.saturating_add(previous.output_tokens);
+            event.billable_tokens = event
+                .billable_tokens
+                .saturating_add(previous.billable_tokens);
+            let credits =
+                |value: &Option<String>| value.as_ref().and_then(|value| value.parse::<f64>().ok());
+            event.credit_usage =
+                match (credits(&previous.credit_usage), credits(&event.credit_usage)) {
+                    (Some(a), Some(b)) => Some((a + b).to_string()),
+                    (Some(a), None) | (None, Some(a)) => Some(a.to_string()),
+                    _ => None,
+                };
+            event.usage_missing |= previous.usage_missing;
+            event.credit_usage_missing |= previous.credit_usage_missing;
+        }
+        state.0 = event;
+        state.1 += 1;
+        Ok(())
+    }
+}
+
+pub(super) struct UsageGuard {
+    pub collector: Arc<UsageCollector>,
+    started: Instant,
+    initial_elapsed_ms: i64,
+    committed: bool,
+    pub searches: usize,
+    pub streaming: bool,
+}
+impl UsageGuard {
+    pub fn new(inner: Arc<dyn ControlStore>, base: UsageEvent) -> Self {
+        let initial_elapsed_ms = base.timing.latency_ms.unwrap_or(0);
+        Self {
+            collector: Arc::new(UsageCollector {
+                inner,
+                state: Mutex::new((base, 0)),
+            }),
+            started: Instant::now(),
+            initial_elapsed_ms,
+            committed: false,
+            searches: 0,
+            streaming: false,
+        }
+    }
+    pub fn observe_upstream(&self, meta: &super::ProviderUsageMetadata) {
+        let mut state = self.collector.state.lock().expect("hosted usage lock");
+        state.0.upstream_request.clone_from(&meta.upstream_request);
+        state.0.retry.clone_from(&meta.retry);
+    }
+    fn commit(
+        &mut self,
+        status: StatusCode,
+        error: Option<(&str, &str)>,
+    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        self.committed = true;
+        let (mut event, rounds) = self
+            .collector
+            .state
+            .lock()
+            .expect("hosted usage lock")
+            .clone();
+        event.status_code = i64::from(status.as_u16());
+        // MCP returns no credit meter. Retain known model credits without
+        // claiming they cover the independently executed searches.
+        event.credit_usage_missing |= self.searches > 0;
+        event.timing.latency_ms = Some(
+            self.initial_elapsed_ms
+                .saturating_add(self.started.elapsed().as_millis().min(i64::MAX as u128) as i64),
+        );
+        event.timing.stream_finish_ms = event.timing.latency_ms;
+        if self.streaming {
+            event.stream.stream_completed_cleanly = Some(status.is_success());
+            event.stream.downstream_disconnect = Some(false);
+            event.stream.final_event_type =
+                Some(if status.is_success() { "message_stop" } else { "error" }.into());
+        }
+        if let Some((class, message)) = error {
+            event.error_class = Some(class.into());
+            event.error_message = Some(message.into());
+        }
+        if !status.is_success() && event.error_message.is_none() {
+            event.error_class = Some("hosted_tool_execution_failed".into());
+            event.error_message = Some(format!("Hosted tool execution failed with HTTP {status}"));
+        }
+        if status.as_u16() == 499 {
+            event.usage_missing = true;
+            event.stream.downstream_disconnect = Some(true);
+            event.stream.stream_completed_cleanly = Some(false);
+        }
+        let mut diagnostics = event
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        diagnostics["hosted_tools"] =
+            json!({"model_turns":rounds,"web_search_requests":self.searches});
+        event.routing_diagnostics_json = Some(diagnostics.to_string());
+        let store = self.collector.inner.clone();
+        tokio::spawn(async move {
+            let result = store.apply_usage_rollup_owned(event).await;
+            if let Err(error) = &result {
+                tracing::error!(%error, "failed to persist hosted-tool usage");
+            }
+            result
+        })
+    }
+    pub async fn finish(
+        &mut self,
+        status: StatusCode,
+        error: Option<(&str, &str)>,
+    ) -> anyhow::Result<()> {
+        self.commit(status, error).await?
+    }
+}
+impl Drop for UsageGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.commit(
+                StatusCode::from_u16(499).expect("status"),
+                Some((
+                    "downstream_disconnected",
+                    "Client disconnected during hosted tool execution",
+                )),
+            );
+        }
+    }
+}
+
+/// Each block is emitted only after the provider has validated that model turn.
+/// Hosted tools and client tools share one monotonically increasing block
+/// index.
+pub(super) fn block_events(index: usize, block: &Value) -> Vec<SseEvent> {
+    let mut start = block.clone();
+    let delta = match block["type"].as_str() {
+        Some("text") => {
+            start["text"] = json!("");
+            Some(json!({"type":"text_delta","text":block["text"]}))
+        },
+        Some("thinking") => {
+            start["thinking"] = json!("");
+            start
+                .as_object_mut()
+                .expect("thinking block")
+                .remove("signature");
+            Some(json!({"type":"thinking_delta","thinking":block["thinking"]}))
+        },
+        Some("tool_use" | "server_tool_use") => {
+            start["input"] = json!({});
+            Some(json!({"type":"input_json_delta","partial_json":block["input"].to_string()}))
+        },
+        _ => None,
+    };
+    let mut events = vec![SseEvent::new(
+        "content_block_start",
+        json!({"type":"content_block_start","index":index,"content_block":start}),
+    )];
+    if let Some(delta) = delta {
+        events.push(SseEvent::new(
+            "content_block_delta",
+            json!({"type":"content_block_delta","index":index,"delta":delta}),
+        ));
+    }
+    if block["type"] == "thinking" && block["signature"].is_string() {
+        events.push(SseEvent::new("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":block["signature"]}})));
+    }
+    events.push(SseEvent::new(
+        "content_block_stop",
+        json!({"type":"content_block_stop","index":index}),
+    ));
+    events
+}
+
+pub(super) fn add_usage(total: &mut Value, usage: &Value) {
+    for field in
+        ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+    {
+        let value = total[field]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(usage[field].as_u64().unwrap_or(0));
+        total[field] = json!(value);
+    }
+}

@@ -399,7 +399,7 @@ pub fn generate_search_summary(query: &str, results: &Option<WebSearchResults>) 
     summary
 }
 
-fn create_search_result_blocks(
+pub fn create_search_result_blocks(
     search_results: Option<&WebSearchResults>,
 ) -> Vec<serde_json::Value> {
     search_results

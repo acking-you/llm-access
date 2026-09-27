@@ -146,19 +146,18 @@ JSON-RPC failures now return an error and record failed usage, instead of
 fabricating a successful empty search response. These events use the public
 `/v1/messages` endpoint and its usage ID, with `/mcp` retained as the upstream
 operation. This prevents duplicate rejection records and broken correlation.
-Failed searches carry missing usage and zero estimated billable tokens.
+Failed direct searches carry missing usage and zero estimated billable tokens.
 
 Custom tools named `web_search` are ordinary client-executed tools and now
 survive both single-tool and mixed-tool generation. Only a hosted
-`web_search*` type can select the explicit MCP search shortcut. A request
-containing automatic or mixed hosted search cannot be implemented by that
-shortcut: it now returns HTTP 503 with operator diagnostic
+`web_search*` type can select the explicit MCP search shortcut. Automatic and
+mixed hosted search now use the model/MCP coordinator described below.
+Unsupported search constraints still return HTTP 503 with operator diagnostic
 `kiro_hosted_web_search_unsupported`, before account selection or provider
 traffic. A configured next provider receives the original tool definitions;
-no tool is silently removed and no Kiro account is put into cooldown for
-this capability mismatch. Public error messages retain the gateway's normal
-redaction and usage ID. This change does not add an internal model-driven
-hosted-search agent loop.
+no required capability is silently removed and no Kiro account is put into
+cooldown for a capability mismatch. Public errors retain normal redaction and
+the correlated usage ID.
 
 Dispatcher regressions exercise buffered and streaming responses, document
 rejection before upstream traffic, retained client tools, current MCP result
@@ -177,3 +176,58 @@ ignored tests remain unchanged. All-target Clippy passed with `-D warnings`;
 only the existing Cargo future-incompatibility notice for `redis 1.6.0`
 remains. The exact changed files were formatted and reviewed. These follow-up
 changes are local and have not been pushed or deployed.
+
+## Model-driven hosted search
+
+`kiro_hosted_search.rs` handles automatic basic hosted search, including
+requests that also declare custom tools. It exposes the search query schema
+to Kiro as a native tool, executes requested searches via the selected
+account's MCP client, and appends the actual assistant message and native
+tool results before requesting the next model turn. Conversation identity,
+sealed reasoning, model settings, and account/key permits are retained.
+Client tools remain client-executed: a turn with pending client calls returns
+`stop_reason: tool_use` with their original IDs and inputs.
+
+The existing buffered Kiro response validator is reused for each model turn,
+including refusal handling, token accounting, cache anchors, and retry
+controls. `hosted_tools.rs` supplies shared block-event rendering and usage
+aggregation. One request produces one correlated usage event containing all
+completed model turns, known credits, and a search count. MCP does not return
+a credit meter in the integrated response, so its costs are marked missing
+rather than claiming the known model credits cover searches. If search fails
+after a model turn, the consumed model tokens/credits remain accounted.
+
+Streaming replies send headers and keepalives before the first model turn
+finishes. Validated model content is emitted at **model-turn granularity**,
+followed by `server_tool_use` / `web_search_tool_result` progress and subsequent
+model content. This path does not yet relay individual tokens within each
+model turn. There is one message start/stop and monotonically increasing
+content-block indices. Dropping the response cancels pending work and records
+completed turns as a client disconnect; the coordinator never detaches model
+or MCP execution in the background.
+
+Supported hosted types are `web_search_20250305` and the existing
+`web_search` spelling. The default budget is five searches; callers can select
+up to ten. Model turns are bounded by the search budget plus two recovery
+turns, and accumulated output is bounded. A model that exceeds its search
+budget receives `max_uses_exceeded` and can finish without more searches.
+`tool_choice: none` and zero search uses disable gateway search execution.
+Custom tools named `web_search` remain custom tools.
+
+Domain allow/block lists, user location, dynamic-filtering variants, and
+larger explicit search budgets are not implemented by this adapter and retain
+the early fallback path. Their capability is not inferred from the generic
+MCP envelope. References for the external block shapes and error codes:
+[server tools](https://platform.claude.com/docs/en/agents-and-tools/tool-use/server-tools)
+and [web search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool).
+
+Local HTTP regressions cover model → MCP → model, streaming and buffered
+results, original native tool IDs/history, mixed client calls, bounded
+repeated searches, aggregated tokens/credits, MCP errors, cancellation during
+search, and streaming startup while the first model response body is stalled.
+Automatic no-search answers are also covered. Final affected-crate testing
+passed 1,550 tests against isolated local Postgres, with the same three
+pre-existing tests ignored. All-target Clippy passed with `-D warnings`.
+These tests use local HTTP upstream fixtures;
+live account eligibility and search service availability are not established
+by the suite. Production has not been updated.

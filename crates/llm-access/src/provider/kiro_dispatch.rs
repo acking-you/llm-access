@@ -768,29 +768,28 @@ pub async fn dispatch_kiro_proxy(
             );
         },
     }
-    if websearch::has_web_search_tool(&payload) && !route_mcp_web_search {
-        // Kiro MCP supports explicit searches. It does not execute a hosted
-        // search loop during generation. Preserve the original tool contract
-        // for the next provider instead of silently deleting hosted tools.
-        let message = "Kiro does not support automatic or mixed-tool hosted web search; configure \
-                       a fallback provider or use a client-defined search tool";
-        let status = StatusCode::SERVICE_UNAVAILABLE;
-        capture_client_request_body_json(&mut usage_meta, &body);
-        record_kiro_pre_dispatch_failure_response(
-            KiroPreDispatchFailureRecord {
-                control_store: control_store.as_ref(),
-                key: &key,
-                endpoint: public_path,
-                model: Some(&requested_model),
-                status,
-                meta: &mut usage_meta,
+    let hosted_search =
+        match super::kiro_hosted_search::prepare(&mut payload, &body, route_mcp_web_search) {
+            Ok(plan) => plan,
+            Err(message) => {
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                capture_client_request_body_json(&mut usage_meta, &body);
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&requested_model),
+                        status,
+                        meta: &mut usage_meta,
+                    },
+                    "kiro_hosted_web_search_unsupported",
+                    &message,
+                )
+                .await;
+                return kiro_json_error(status, "api_error", &message);
             },
-            "kiro_hosted_web_search_unsupported",
-            message,
-        )
-        .await;
-        return kiro_json_error(status, "api_error", message);
-    }
+        };
     if routes[0].remote_media_resolution_enabled {
         if let Err(err) = resolve_kiro_remote_media_sources(&mut payload).await {
             let message = err.to_string();
@@ -1626,23 +1625,30 @@ pub async fn dispatch_kiro_proxy(
                 kiro_upstream_error_response(upstream_status, &content_type, bytes)
             });
         }
-        let prepared_response = prepare_kiro_messages_response_for_route(
-            response,
-            &route,
-            payload.stream,
-            KiroStreamPrepareContext {
-                route_store: route_store.as_ref(),
-                rpm_limiter: rpm_limiter.as_ref(),
-                upstream_url: &upstream_url,
-                request_body: &request_body,
-                usage_meta: &mut usage_meta,
-                model: &effective_model,
-                request_input_tokens,
-                empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
-                stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
-            },
-        )
-        .await;
+        // The hosted coordinator validates each buffered model turn before
+        // exposing it. Return streaming headers now so its keepalives cover
+        // the first turn as well as MCP calls and subsequent turns.
+        let prepared_response = if hosted_search.is_some() && payload.stream {
+            Ok(PreparedKiroMessagesResponse::NonStream(response))
+        } else {
+            prepare_kiro_messages_response_for_route(
+                response,
+                &route,
+                payload.stream && hosted_search.is_none(),
+                KiroStreamPrepareContext {
+                    route_store: route_store.as_ref(),
+                    rpm_limiter: rpm_limiter.as_ref(),
+                    upstream_url: &upstream_url,
+                    request_body: &request_body,
+                    usage_meta: &mut usage_meta,
+                    model: &effective_model,
+                    request_input_tokens,
+                    empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
+                    stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
+                },
+            )
+            .await
+        };
         let prepared_response = match prepared_response {
             Ok(response) => response,
             Err(failure) => {
@@ -1769,7 +1775,12 @@ pub async fn dispatch_kiro_proxy(
                 stream_kiro_upstream_response(response, response_ctx).await
             },
             PreparedKiroMessagesResponse::NonStream(response) => {
-                non_stream_kiro_response(response, response_ctx).await
+                if let Some(plan) = hosted_search {
+                    super::kiro_hosted_search::respond(response, response_ctx, plan, payload.stream)
+                        .await
+                } else {
+                    non_stream_kiro_response(response, response_ctx).await
+                }
             },
         };
     }

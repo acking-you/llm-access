@@ -54,6 +54,7 @@ mod codex_alignment;
 mod codex_turn_state;
 mod fallback_graph;
 mod key_fallback;
+mod kiro_hosted_search;
 mod kiro_media_alignment;
 mod review_rate_limit;
 mod stream_completion;

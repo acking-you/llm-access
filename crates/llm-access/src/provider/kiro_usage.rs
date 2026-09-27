@@ -29,7 +29,7 @@ use super::{
     KiroUsageSummary, KiroWebsearchUsageRecord,
 };
 
-fn kiro_usage_event_from_meta(
+pub(super) fn kiro_usage_event_from_meta(
     key: &llm_access_core::store::AuthenticatedKey,
     route: Option<&llm_access_core::store::ProviderKiroRoute>,
     endpoint: impl Into<String>,
