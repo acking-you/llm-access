@@ -1,7 +1,8 @@
 use anyhow::anyhow;
 use llm_access_kiro::{
     auth_file::{
-        KiroAuthRecord, DEFAULT_KIRO_VERSION, DEFAULT_NODE_VERSION, DEFAULT_SYSTEM_VERSION,
+        KiroAuthRecord, DEFAULT_KAS_VERSION, DEFAULT_KIRO_VERSION, DEFAULT_NODE_VERSION,
+        DEFAULT_SYSTEM_VERSION,
     },
     machine_id,
 };
@@ -16,8 +17,8 @@ pub(crate) enum KiroAwsService {
 impl KiroAwsService {
     fn api_name(self) -> &'static str {
         match self {
-            Self::Runtime => "KiroRuntime",
-            Self::ControlPlane => "KiroControlPlaneBearer",
+            Self::Runtime => "kiroruntime",
+            Self::ControlPlane => "kirocontrolplanebearer",
             Self::CodeWhispererRuntime => "codewhispererruntime",
         }
     }
@@ -125,14 +126,18 @@ fn kiro_user_agents(
     machine_id: &str,
     refactored: bool,
 ) -> KiroUserAgents {
-    // KAS is the agent runtime version, distinct from the IDE extension version.
-    let custom = if refactored {
+    // Match the IDE's SDK escapeUserAgent output. The desktop usage/profile
+    // client receives "KiroIDE <version> <machine>" directly. The agent appends
+    // KAS before SDK escaping; only the refactored form splits into UA tuples.
+    let custom = if matches!(service, KiroAwsService::CodeWhispererRuntime) {
+        format!("KiroIDE-{DEFAULT_KIRO_VERSION}-{machine_id}")
+    } else if refactored {
         format!(
-            "KiroIDE/{DEFAULT_KIRO_VERSION} KAS/0.54.0 os/linux \
+            "KiroIDE/{DEFAULT_KIRO_VERSION} KAS/{DEFAULT_KAS_VERSION} os/linux \
              md/appVersion-{DEFAULT_KIRO_VERSION}"
         )
     } else {
-        format!("KiroIDE/{DEFAULT_KIRO_VERSION}/{machine_id}")
+        format!("KiroIDE-{DEFAULT_KIRO_VERSION}-{machine_id}-KAS/{DEFAULT_KAS_VERSION}")
     };
     KiroUserAgents {
         x_amz_user_agent: format!("aws-sdk-js/{client_version} {custom}"),
@@ -147,6 +152,30 @@ fn kiro_user_agents(
 #[cfg(test)]
 mod tests {
     use llm_access_kiro::auth_file::KiroAuthRecord;
+
+    #[test]
+    fn legacy_and_refactored_user_agents_match_kiro_1_1_70() {
+        for service in [super::KiroAwsService::Runtime, super::KiroAwsService::ControlPlane] {
+            for (refactored, custom) in [
+                (false, "KiroIDE-1.1.70-test-machine-KAS/0.66.7"),
+                (true, "KiroIDE/1.1.70 KAS/0.66.7 os/linux md/appVersion-1.1.70"),
+            ] {
+                let agents = super::kiro_user_agents(service, "1.0.0", "test-machine", refactored);
+                assert_eq!(agents.x_amz_user_agent, format!("aws-sdk-js/1.0.0 {custom}"));
+                assert!(agents.user_agent.contains("md/nodejs#24.18.0"));
+                assert!(agents.user_agent.ends_with(custom));
+                assert_eq!(agents.user_agent.matches("KAS/").count(), 1);
+            }
+        }
+        let agents = super::kiro_user_agents(
+            super::KiroAwsService::CodeWhispererRuntime,
+            "1.0.0",
+            "test-machine",
+            false,
+        );
+        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.1.70-test-machine");
+        assert!(!agents.user_agent.contains("KAS/"));
+    }
 
     #[test]
     fn external_idp_internal_headers_are_detected_from_auth_record() {

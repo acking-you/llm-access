@@ -7820,6 +7820,9 @@ async fn fake_kiro_available_models(
                 "modelId": "claude-opus-4.7",
                 "additionalModelRequestFieldsSchema": {
                     "properties": {
+                        "thinking": {"properties": {"type": {
+                            "enum": ["disabled", "adaptive"], "default": "adaptive"
+                        }}},
                         "reasoning": {
                             "properties": {
                                 "effort": {
@@ -7835,6 +7838,9 @@ async fn fake_kiro_available_models(
                 "modelId": "claude-opus-4.6",
                 "additionalModelRequestFieldsSchema": {
                     "properties": {
+                        "thinking": {"properties": {"type": {
+                            "enum": ["disabled", "adaptive"], "default": "adaptive"
+                        }}},
                         "output_config": {
                             "properties": {
                                 "effort": {
@@ -15060,11 +15066,11 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE/1.0.437/")));
+        .is_some_and(|value| value.contains("KiroIDE-1.1.70-")));
     assert!(requests[0]
         .user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("api/KiroRuntime#1.0.0")));
+        .is_some_and(|value| value.contains("api/kiroruntime#1.0.0")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -15992,56 +15998,68 @@ async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
-    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-    let captured = Arc::new(CapturedKiroUpstream::default());
-    let upstream_base = spawn_fake_kiro_refusal_then_model_success_upstream(captured.clone()).await;
-    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
-    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    for (thinking, effort, expected_effort) in [
+        ("adaptive", Some("xhigh"), Some("high")),
+        ("disabled", Some("max"), Some("high")),
+        ("disabled", None, None),
+    ] {
+        super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let captured = Arc::new(CapturedKiroUpstream::default());
+        let upstream_base =
+            spawn_fake_kiro_refusal_then_model_success_upstream(captured.clone()).await;
+        std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+        std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
 
-    let store = Arc::new(RecordingControlStore::default());
-    let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
-    let response = super::provider_entry(
-        state,
-        Request::builder()
-            .method("POST")
-            .uri("/api/kiro-gateway/v1/messages")
-            .header("x-api-key", "valid-secret")
-            .header("x-session-id", "434f1d25-7081-4d9e-bba6-edc4529118e1")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "model": "claude-opus-4-8",
-                    "max_tokens": 128,
-                    "messages": [{"role": "user", "content": "hello"}],
-                    "stream": false,
-                    "thinking": {"type": "adaptive", "display": "summarized"},
-                    "output_config": {"effort": "xhigh"}
-                })
-                .to_string(),
-            ))
-            .expect("request"),
-    )
-    .await;
-    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
-    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let store = Arc::new(RecordingControlStore::default());
+        let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+        let response = super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header("x-session-id", "434f1d25-7081-4d9e-bba6-edc4529118e1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "claude-opus-4-8",
+                        "max_tokens": 128,
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "stream": false,
+                        "thinking": {"type": thinking},
+                        "output_config": {"effort": effort}
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await;
+        std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let requests = captured.requests.lock().expect("captured requests");
-    let generate_requests = requests
-        .iter()
-        .filter(|request| request.path == "/generateAssistantResponse")
-        .collect::<Vec<_>>();
-    assert_eq!(generate_requests.len(), 2);
-    assert_eq!(
-        generate_requests[1].body["additionalModelRequestFields"]["output_config"]["effort"],
-        "high"
-    );
-    drop(requests);
-    let events = store.usage_events.lock().expect("usage events");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].status_code, 200);
-    assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(response.status(), StatusCode::OK);
+        let requests = captured.requests.lock().expect("captured requests");
+        let generate_requests = requests
+            .iter()
+            .filter(|request| request.path == "/generateAssistantResponse")
+            .collect::<Vec<_>>();
+        assert_eq!(generate_requests.len(), 2);
+        assert_eq!(
+            generate_requests[1].body["additionalModelRequestFields"]["output_config"]["effort"]
+                .as_str(),
+            expected_effort
+        );
+        assert_eq!(
+            generate_requests[1].body["additionalModelRequestFields"]["thinking"]["type"],
+            thinking
+        );
+        drop(requests);
+        let events = store.usage_events.lock().expect("usage events");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status_code, 200);
+        assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    }
 }
 
 #[tokio::test]
@@ -17281,12 +17299,12 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.0.437");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.1.70");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("api/KiroRuntime#1.0.0")));
+        .is_some_and(|value| value.contains("api/kiroruntime#1.0.0")));
     let generate_request = requests
         .iter()
         .find(|request| request.path == "/generateAssistantResponse")
@@ -17319,6 +17337,12 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
                 false,
             ),
             (KeyDefault, json!({"thinking":{"type":"disabled"}}), None, false),
+            (
+                KeyDefault,
+                json!({"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}),
+                Some("high"),
+                false,
+            ),
             (KeyDefault, json!({"thinking":{"type":"enabled","budget_tokens":8192}}), None, true),
             (Passthrough, json!({}), None, false),
             (
@@ -17368,17 +17392,34 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
                 .find(|r| r.path == "/generateAssistantResponse")
                 .map(|r| r.body.clone())
                 .expect("upstream request");
-            results.push((stream, mode, expected, budget, status, wire));
+            let expected_thinking = if mode != Force
+                && fields
+                    .pointer("/thinking/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("disabled")
+            {
+                Some("disabled")
+            } else if expected.is_some() {
+                Some("adaptive")
+            } else {
+                None
+            };
+            results.push((stream, mode, expected, budget, expected_thinking, status, wire));
         }
     }
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-    for (stream, mode, expected, budget, status, wire) in results {
+    for (stream, mode, expected, budget, expected_thinking, status, wire) in results {
         assert_eq!(status, StatusCode::OK, "{mode:?} streaming={stream}");
         assert_eq!(
             wire["additionalModelRequestFields"]["reasoning"]["effort"].as_str(),
             expected,
+            "{mode:?} streaming={stream}"
+        );
+        assert_eq!(
+            wire["additionalModelRequestFields"]["thinking"]["type"].as_str(),
+            expected_thinking,
             "{mode:?} streaming={stream}"
         );
         let content = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
@@ -17439,7 +17480,7 @@ async fn kiro_dispatch_enforces_key_effort_over_client_xhigh() {
     assert!(requests[0]
         .user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("api/KiroControlPlaneBearer#1.0.0")));
+        .is_some_and(|value| value.contains("api/kirocontrolplanebearer#1.0.0")));
     assert_eq!(requests[1].path, "/generateAssistantResponse");
     assert_eq!(requests[1].body["additionalModelRequestFields"]["reasoning"]["effort"], "medium");
     let content = requests[1].body["conversationState"]["currentMessage"]["userInputMessage"]

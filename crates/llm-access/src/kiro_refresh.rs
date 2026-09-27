@@ -1228,13 +1228,13 @@ fn social_refresh_user_agent(machine_id: &str) -> String {
 }
 
 fn idc_refresh_amz_user_agent() -> String {
-    format!("aws-sdk-js/{KIRO_IDC_AWS_SDK_VERSION} KiroIDE-{DEFAULT_KIRO_VERSION}")
+    format!("aws-sdk-js/{KIRO_IDC_AWS_SDK_VERSION} KiroIDE")
 }
 
 fn idc_refresh_user_agent() -> String {
     format!(
         "aws-sdk-js/{KIRO_IDC_AWS_SDK_VERSION} ua/2.1 os/{DEFAULT_SYSTEM_VERSION} lang/js \
-         md/nodejs#{DEFAULT_NODE_VERSION} m/E"
+         md/nodejs#{DEFAULT_NODE_VERSION} api/sso-oidc#{KIRO_IDC_AWS_SDK_VERSION} m/E KiroIDE"
     )
 }
 
@@ -1583,6 +1583,16 @@ mod tests {
         std::env::remove_var("KIRO_MANAGEMENT_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_AUTH_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    }
+
+    #[test]
+    fn refresh_user_agents_match_desktop_social_and_oidc_clients() {
+        assert_eq!(super::social_refresh_user_agent("test-machine"), "KiroIDE-1.1.70-test-machine");
+        assert_eq!(super::idc_refresh_amz_user_agent(), "aws-sdk-js/3.980.0 KiroIDE");
+        let oidc = super::idc_refresh_user_agent();
+        assert!(oidc.contains("md/nodejs#24.18.0 api/sso-oidc#3.980.0"));
+        assert!(oidc.ends_with(" KiroIDE"));
+        assert!(!oidc.contains("KAS/"));
     }
 
     #[test]

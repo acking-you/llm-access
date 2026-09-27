@@ -21,7 +21,7 @@ use llm_access_core::{
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            additional_model_request_fields_for_effort, apply_legacy_adaptive_thinking_prefix,
+            apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
             normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
             NormalizedRequest,
@@ -340,34 +340,30 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .model_registry
         .upstream_model_id(&model)
         .unwrap_or_else(|| model.clone());
-    let capabilities = if payload
-        .thinking
-        .as_ref()
-        .is_some_and(|thinking| thinking.thinking_type == "adaptive")
-    {
-        resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
-    } else {
-        resolve_kiro_runtime_features(route, route_store).await
-    };
+    let capabilities =
+        if payload.thinking.as_ref().is_some_and(|thinking| {
+            matches!(thinking.thinking_type.as_str(), "adaptive" | "disabled")
+        }) {
+            resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
+        } else {
+            resolve_kiro_runtime_features(route, route_store).await
+        };
     let preferred_effort = payload
         .output_config
         .as_ref()
         .and_then(|config| config.effort.clone());
-    let adaptive_effort = capabilities
-        .adaptive_effort(&payload, preferred_effort.as_deref())
+    let resolved_effort = capabilities
+        .request_effort(&payload, preferred_effort.as_deref())
         .map_err(|message| {
             format!("configured Kiro policy fallback effort is invalid: {message}")
         })?;
-    if let Some(effort) = adaptive_effort.as_ref() {
+    if let Some(effort) = resolved_effort.as_ref() {
         if let Some(output_config) = payload.output_config.as_mut() {
             output_config.effort = Some(effort.clone());
         }
     }
-    let additional_model_request_fields = adaptive_effort.as_deref().and_then(|effort| {
-        capabilities
-            .effort_schema_path
-            .map(|path| additional_model_request_fields_for_effort(effort, path))
-    });
+    let additional_model_request_fields =
+        capabilities.additional_model_request_fields(&payload, resolved_effort.as_deref());
     let mut conversation_state = conversion
         .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
     if additional_model_request_fields.is_none() {
@@ -1308,8 +1304,8 @@ pub async fn dispatch_kiro_proxy(
         );
         let mut conversation_state = conversion
             .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
-        let adaptive_effort =
-            match capabilities.adaptive_effort(&payload, implicit_model_effort.as_deref()) {
+        let resolved_effort =
+            match capabilities.request_effort(&payload, implicit_model_effort.as_deref()) {
                 Ok(effort) => effort,
                 Err(message) => {
                     let status = StatusCode::BAD_REQUEST;
@@ -1330,7 +1326,7 @@ pub async fn dispatch_kiro_proxy(
                 },
             };
         if let (Some(preferred), Some(resolved)) =
-            (implicit_model_effort.as_deref(), adaptive_effort.as_deref())
+            (implicit_model_effort.as_deref(), resolved_effort.as_deref())
         {
             if preferred != resolved {
                 tracing::info!(
@@ -1341,11 +1337,8 @@ pub async fn dispatch_kiro_proxy(
                 );
             }
         }
-        let additional_model_request_fields = adaptive_effort.as_deref().and_then(|effort| {
-            capabilities
-                .effort_schema_path
-                .map(|path| additional_model_request_fields_for_effort(effort, path))
-        });
+        let additional_model_request_fields =
+            capabilities.additional_model_request_fields(&payload, resolved_effort.as_deref());
         if additional_model_request_fields.is_none() {
             apply_legacy_adaptive_thinking_prefix(
                 &payload,

@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
-use llm_access_kiro::anthropic::{converter::EffortSchemaPath, types::MessagesRequest};
+use llm_access_kiro::anthropic::{
+    converter::{additional_model_request_fields_for_effort, EffortSchemaPath},
+    types::MessagesRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,6 +43,7 @@ pub(super) struct KiroRuntimeCapabilities {
     pub effort_schema_path: Option<EffortSchemaPath>,
     pub effort_levels: Vec<String>,
     pub default_effort_level: Option<String>,
+    pub thinking_toggleable: bool,
     pub model: Option<AvailableModel>,
     pub catalog_available: bool,
 }
@@ -47,7 +51,7 @@ pub(super) struct KiroRuntimeCapabilities {
 impl KiroRuntimeCapabilities {
     pub(super) fn latest_defaults() -> Self {
         Self {
-            // Kiro IDE 1.0.437 uses these values when featureConfiguration is
+            // Kiro IDE 1.1.70 uses these values when featureConfiguration is
             // unavailable; account-scoped values override them at runtime.
             system_prompt_field_enabled: false,
             empty_response_retry_enabled: true,
@@ -59,20 +63,23 @@ impl KiroRuntimeCapabilities {
             effort_schema_path: None,
             effort_levels: Vec::new(),
             default_effort_level: None,
+            thinking_toggleable: false,
             model: None,
             catalog_available: false,
         }
     }
 
-    pub(super) fn adaptive_effort(
+    pub(super) fn request_effort(
         &self,
         request: &MessagesRequest,
         implicit_model_effort: Option<&str>,
     ) -> Result<Option<String>, String> {
-        if request
+        let thinking_type = request
             .thinking
             .as_ref()
-            .is_none_or(|thinking| thinking.thinking_type != "adaptive")
+            .map(|thinking| thinking.thinking_type.as_str());
+        let thinking_disabled = self.thinking_toggleable && thinking_type == Some("disabled");
+        if (thinking_type != Some("adaptive") && !thinking_disabled)
             || self.effort_schema_path.is_none()
         {
             return Ok(None);
@@ -82,6 +89,11 @@ impl KiroRuntimeCapabilities {
             .as_ref()
             .and_then(|config| config.effort.as_deref())
             .map(str::to_string);
+        // Keep the API's passthrough/default policy: disabling thinking alone
+        // does not invent an effort preference from the IDE's UI defaults.
+        if thinking_disabled && request_effort.is_none() {
+            return Ok(None);
+        }
         let effort = if let Some(preferred) = implicit_model_effort {
             if self.effort_levels.iter().any(|level| level == preferred) {
                 preferred.to_string()
@@ -101,14 +113,41 @@ impl KiroRuntimeCapabilities {
                     "Kiro model advertised an empty adaptive effort schema".to_string()
                 })?
         };
+        // Kiro 1.1.70's request builder caps these levels when thinking is off.
+        // Ordering comes from the advertised schema, not a hard-coded ranking.
+        if thinking_disabled && matches!(effort.as_str(), "xhigh" | "max") {
+            return Ok(self
+                .effort_levels
+                .iter()
+                .rev()
+                .find(|level| !matches!(level.as_str(), "xhigh" | "max"))
+                .cloned());
+        }
         if !self.effort_levels.iter().any(|level| level == &effort) {
             return Err(format!(
-                "adaptive effort `{effort}` is not supported by this Kiro model; allowed values: \
-                 {}",
+                "effort `{effort}` is not supported by this Kiro model; allowed values: {}",
                 self.effort_levels.join(", ")
             ));
         }
         Ok(Some(effort))
+    }
+
+    pub(super) fn additional_model_request_fields(
+        &self,
+        request: &MessagesRequest,
+        effort: Option<&str>,
+    ) -> Option<Value> {
+        let mut fields = effort
+            .zip(self.effort_schema_path)
+            .map(|(effort, path)| additional_model_request_fields_for_effort(effort, path));
+        if let Some(thinking) = request.thinking.as_ref().filter(|thinking| {
+            self.thinking_toggleable
+                && matches!(thinking.thinking_type.as_str(), "disabled" | "adaptive")
+        }) {
+            fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] =
+                serde_json::json!({"type": thinking.thinking_type});
+        }
+        fields
     }
 }
 
@@ -264,11 +303,13 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
                 .model
                 .as_ref()
                 .and_then(|model| model.additional_model_request_fields_schema.as_ref())
-                .and_then(effort_schema)
             {
-                capabilities.effort_schema_path = Some(schema.path);
-                capabilities.effort_levels = schema.levels;
-                capabilities.default_effort_level = schema.default_level;
+                capabilities.thinking_toggleable = thinking_toggleable_schema(schema);
+                if let Some(effort) = effort_schema(schema) {
+                    capabilities.effort_schema_path = Some(effort.path);
+                    capabilities.effort_levels = effort.levels;
+                    capabilities.default_effort_level = effort.default_level;
+                }
             }
             Ok(capabilities)
         },
@@ -291,7 +332,7 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
 
 /// Resolves request-wide Runtime flags without requiring model capability
 /// discovery. Kiro applies these flags to every conversation, while the model
-/// schema endpoint is needed only for adaptive-effort requests.
+/// schema endpoint is needed for model-specific thinking and effort controls.
 pub(super) async fn resolve_kiro_runtime_features(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
@@ -614,6 +655,27 @@ struct EffortCapability {
     default_level: Option<String>,
 }
 
+fn thinking_toggleable_schema(schema: &Value) -> bool {
+    let parsed;
+    let schema = if let Some(raw) = schema.as_str() {
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            return false;
+        };
+        parsed = value;
+        &parsed
+    } else {
+        schema
+    };
+    schema
+        .pointer("/properties/thinking/properties/type/enum")
+        .and_then(Value::as_array)
+        .is_some_and(|levels| {
+            ["disabled", "adaptive"]
+                .iter()
+                .all(|kind| levels.iter().any(|level| level.as_str() == Some(kind)))
+        })
+}
+
 fn effort_schema(schema: &Value) -> Option<EffortCapability> {
     let parsed;
     let schema = if let Some(raw) = schema.as_str() {
@@ -675,9 +737,9 @@ mod tests {
 
     use super::{
         cache_capability_result, cached_capabilities, default_control_plane_base_url,
-        effort_schema, CachedCapabilities, EffortCapability, EffortSchemaPath,
-        KiroRuntimeCapabilities, MessagesRequest, TimedCapabilitySuccess, CAPABILITY_CACHE,
-        CAPABILITY_CACHE_TTL,
+        effort_schema, thinking_toggleable_schema, CachedCapabilities, EffortCapability,
+        EffortSchemaPath, KiroRuntimeCapabilities, MessagesRequest, TimedCapabilitySuccess,
+        CAPABILITY_CACHE, CAPABILITY_CACHE_TTL,
     };
 
     fn adaptive_request(effort: Option<&str>) -> MessagesRequest {
@@ -732,6 +794,135 @@ mod tests {
     }
 
     #[test]
+    fn thinking_toggle_requires_both_advertised_modes() {
+        let schema = serde_json::json!({"properties": {"thinking": {"properties": {
+            "type": {"enum": ["disabled", "adaptive"], "default": "adaptive"}
+        }}}});
+        assert!(thinking_toggleable_schema(&schema));
+        assert!(thinking_toggleable_schema(&Value::String(schema.to_string())));
+        for schema in [
+            serde_json::json!({}),
+            serde_json::json!("invalid JSON"),
+            serde_json::json!({"properties": {"thinking": {"properties": {
+                "type": {"enum": ["enabled", "adaptive"]}
+            }}}}),
+        ] {
+            assert!(!thinking_toggleable_schema(&schema));
+        }
+    }
+
+    #[test]
+    fn native_thinking_fields_follow_schema_and_preserve_client_choices() {
+        let mut capabilities = KiroRuntimeCapabilities {
+            thinking_toggleable: true,
+            effort_schema_path: Some(EffortSchemaPath::Reasoning),
+            effort_levels: vec!["low".into(), "high".into(), "xhigh".into(), "max".into()],
+            default_effort_level: Some("high".into()),
+            ..KiroRuntimeCapabilities::latest_defaults()
+        };
+        for (kind, requested_effort, expected) in [
+            (
+                "adaptive",
+                Some("max"),
+                serde_json::json!({
+                    "thinking": {"type": "adaptive"}, "reasoning": {"effort": "max"}
+                }),
+            ),
+            ("disabled", None, serde_json::json!({"thinking": {"type": "disabled"}})),
+            (
+                "disabled",
+                Some("low"),
+                serde_json::json!({
+                    "thinking": {"type": "disabled"}, "reasoning": {"effort": "low"}
+                }),
+            ),
+            (
+                "disabled",
+                Some("xhigh"),
+                serde_json::json!({
+                    "thinking": {"type": "disabled"}, "reasoning": {"effort": "high"}
+                }),
+            ),
+            (
+                "disabled",
+                Some("max"),
+                serde_json::json!({
+                    "thinking": {"type": "disabled"}, "reasoning": {"effort": "high"}
+                }),
+            ),
+        ] {
+            let mut request = adaptive_request(requested_effort);
+            request
+                .thinking
+                .as_mut()
+                .expect("thinking fixture")
+                .thinking_type = kind.into();
+            let effort = capabilities.request_effort(&request, None).expect("effort");
+            assert_eq!(
+                capabilities.additional_model_request_fields(&request, effort.as_deref()),
+                Some(expected),
+                "{kind} {requested_effort:?}"
+            );
+        }
+
+        let mut request = adaptive_request(Some("max"));
+        request
+            .thinking
+            .as_mut()
+            .expect("thinking fixture")
+            .thinking_type = "disabled".into();
+        capabilities.effort_levels = vec!["xhigh".into(), "max".into()];
+        assert_eq!(
+            capabilities
+                .request_effort(&request, None)
+                .expect("resolved effort"),
+            None
+        );
+        assert_eq!(
+            capabilities.additional_model_request_fields(&request, None),
+            Some(serde_json::json!({"thinking": {"type": "disabled"}}))
+        );
+
+        capabilities.thinking_toggleable = false;
+        assert_eq!(
+            capabilities
+                .request_effort(&request, None)
+                .expect("resolved effort"),
+            None
+        );
+        assert_eq!(capabilities.additional_model_request_fields(&request, None), None);
+        capabilities.thinking_toggleable = true;
+        request
+            .thinking
+            .as_mut()
+            .expect("thinking fixture")
+            .thinking_type = "enabled".into();
+        assert_eq!(
+            capabilities
+                .request_effort(&request, None)
+                .expect("resolved effort"),
+            None
+        );
+        assert_eq!(capabilities.additional_model_request_fields(&request, None), None);
+        request.thinking = None;
+        assert_eq!(capabilities.additional_model_request_fields(&request, None), None);
+
+        // Toggle support does not imply the existence of a native effort field.
+        capabilities.effort_schema_path = None;
+        let request = adaptive_request(Some("high"));
+        assert_eq!(
+            capabilities
+                .request_effort(&request, None)
+                .expect("resolved effort"),
+            None
+        );
+        assert_eq!(
+            capabilities.additional_model_request_fields(&request, None),
+            Some(serde_json::json!({"thinking": {"type": "adaptive"}}))
+        );
+    }
+
+    #[test]
     fn implicit_model_effort_negotiates_against_advertised_schema() {
         let capabilities = KiroRuntimeCapabilities {
             system_prompt_field_enabled: false,
@@ -751,20 +942,20 @@ mod tests {
         let implicit = adaptive_request(Some("xhigh"));
         assert_eq!(
             capabilities
-                .adaptive_effort(&implicit, Some("xhigh"))
+                .request_effort(&implicit, Some("xhigh"))
                 .expect("implicit default should negotiate")
                 .as_deref(),
             Some("high")
         );
         assert!(capabilities
-            .adaptive_effort(&implicit, None)
+            .request_effort(&implicit, None)
             .expect_err("explicit unsupported effort must be rejected")
             .contains("allowed values: low, medium, high, max"));
 
         let supported = adaptive_request(Some("max"));
         assert_eq!(
             capabilities
-                .adaptive_effort(&supported, Some("max"))
+                .request_effort(&supported, Some("max"))
                 .expect("supported implicit preference should be preserved")
                 .as_deref(),
             Some("max")
