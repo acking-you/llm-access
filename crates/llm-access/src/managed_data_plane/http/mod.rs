@@ -825,8 +825,10 @@ mod tests {
         use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
         use serde_json::json;
         let registry = llm_access_cursor_protocol::Registry::new();
-        for messages in [false, true] {
-            let original = json!({"model":"grok-bot:default","input":"hello"});
+        for (messages, model) in [false, true].into_iter().flat_map(|messages| {
+            ["grok-bot:default", "grok-pool:auto"].map(|model| (messages, model))
+        }) {
+            let original = json!({"model":model,"input":"hello"});
             let mut body = original.clone();
             super::apply_reasoning_policy(
                 &registry,

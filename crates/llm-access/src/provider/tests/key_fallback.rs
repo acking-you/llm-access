@@ -1133,7 +1133,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
         .lock()
         .expect("upstream lock");
     for code in [400, 429, 502, 503] {
-        let primary_attempts = if code == 400 { 1 } else { 2 };
+        let primary_attempts = 1;
         for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/codex-gateway/v1/messages"]
         {
             let release = Arc::new(tokio::sync::Notify::new());
@@ -1210,7 +1210,7 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             assert_eq!(
                 primary_calls.load(Ordering::SeqCst),
                 primary_attempts,
-                "retry only recoverable errors in the native pool"
+                "429/502/503 must advance directly to the next layer"
             );
             assert_eq!(calls.lock().expect("calls").len(), 2, "{endpoint}: {code}: {wire}");
             assert!(wire.contains("hello"), "{wire}");
@@ -1282,19 +1282,26 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
-async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
+async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failures() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream lock");
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let primary_status = Arc::new(std::sync::atomic::AtomicU16::new(429));
+    let stream_failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let upstream_stream_failure = stream_failure.clone();
     let calls = seen.clone();
     let status = primary_status.clone();
     let upstream = Router::new().route("/v1/responses", post(move |headers: HeaderMap| {
         let token = headers[header::AUTHORIZATION].to_str().expect("token").to_owned();
         calls.lock().expect("calls").push(token.clone());
+        let in_stream = upstream_stream_failure.load(Ordering::SeqCst);
         let status = if token == "Bearer token-a" { status.load(Ordering::SeqCst) } else { 200 };
         async move {
+            if status != 200 && in_stream {
+                let code = match status { 429 => "rate_limit_exceeded", 503 => "server_is_overloaded", _ => "server_error" };
+                return ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {}\n\n", json!({"type":"response.failed","response":{"error":{"code":code,"status":status,"message":"fixture preflight failure"}}}))).into_response();
+            }
             if status != 200 { return (StatusCode::from_u16(status).expect("status"), Json(json!({"error":{"code": match status { 400 | 413 | 422 => "invalid_request_error", 429 => "rate_limit_exceeded", _ => "server_error" },"message":"account unavailable"}}))).into_response(); }
             Json(json!({"id":"resp_ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}})).into_response()
         }
@@ -1310,8 +1317,14 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
     let upstream_task = tokio::spawn(async move {
         axum::serve(listener, upstream).await.expect("serve");
     });
-    for code in [400, 413, 422, 401, 403, 429, 502, 503] {
+    for (code, in_stream) in [400, 413, 422, 401, 403, 429, 502, 503]
+        .into_iter()
+        .map(|code| (code, false))
+        .chain([429, 502, 503].into_iter().map(|code| (code, true)))
+    {
+        stream_failure.store(in_stream, Ordering::SeqCst);
         let request_error = matches!(code, 400 | 413 | 422);
+        let next_layer = request_error || matches!(code, 429 | 502 | 503);
         seen.lock().expect("calls").clear();
         primary_status.store(code, Ordering::SeqCst);
         let fixture = TargetFixture {
@@ -1331,18 +1344,18 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
         assert_eq!(status, StatusCode::OK, "{code}");
         assert_eq!(
             *seen.lock().expect("calls"),
-            if request_error {
+            if next_layer {
                 vec!["Bearer token-a"]
             } else {
                 vec!["Bearer token-a", "Bearer token-b"]
             },
             "{code}"
         );
-        assert_eq!(fallback_calls.lock().expect("calls").len(), usize::from(request_error));
-        wait_for_usage_event_count(store.as_ref(), 1 + usize::from(request_error)).await;
+        assert_eq!(fallback_calls.lock().expect("calls").len(), usize::from(next_layer));
+        wait_for_usage_event_count(store.as_ref(), 1 + usize::from(next_layer)).await;
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 1 + usize::from(request_error), "pool attempts share one request");
-        if !request_error {
+        assert_eq!(events.len(), 1 + usize::from(next_layer), "pool attempts share one request");
+        if !next_layer {
             assert!(events[0].billable_tokens > 0);
         } else {
             assert_eq!(events.last().expect("valid test fixture").status_code, 200);
@@ -1361,6 +1374,26 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
                 .iter()
                 .any(|event| event["reason"] == "non_retryable"));
         }
+        if matches!(code, 429 | 502 | 503) {
+            let diag: serde_json::Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert!(diag["codex_attempt_events"]
+                .as_array()
+                .expect("attempts")
+                .iter()
+                .any(|event| event["decision"] == "fallback_layer" && event["status"] == code));
+            // Generic retryable SSE server errors retain the gateway's 429
+            // surface mapping; the attempt diagnostic keeps the upstream 502.
+            let surface_status = if in_stream && code == 502 { 429 } else { code };
+            assert_eq!(events[0].status_code, i64::from(surface_status));
+            assert_eq!(events[0].quota_failover_count, 0);
+            assert_eq!(events[0].retry.same_account_retry_count, 0);
+        }
         assert_eq!(
             state
                 .rpm_limiter
@@ -1373,7 +1406,7 @@ async fn codex_pool_precedes_model_chain_and_exhausts_credential_failures() {
                 .rpm_limiter
                 .snapshot("codex:b", 100, Instant::now())
                 .observed,
-            u64::from(!request_error)
+            u64::from(!next_layer)
         );
         server.abort();
     }

@@ -7,6 +7,11 @@ explicitly rejects Sand traffic. The adapter follows desktop 0.59.1's agent
 protocol. It exposes only `grok-bot:default`: the server chooses the underlying
 model. Named models continue through Cursor or Grok Build.
 
+The separate `grok-pool:auto` routing alias explicitly opts into choosing among
+Cursor/Grok Build models and Bot's server default according to available quota.
+It does not add model selection to the Bot API. Named Grok requests still cannot
+fall through to Bot.
+
 `llm-access-managed-protocol::tool_simulation` is the reusable, stateless part.
 Providers pass a normalized Messages request to `prepare`, send its `prompt`
 through their own text transport, and pass the complete response to `answer`.

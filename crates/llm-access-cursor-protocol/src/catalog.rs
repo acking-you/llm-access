@@ -1,6 +1,16 @@
 //! Cursor/Grok model discovery metadata.
 use serde_json::{Value, json};
 pub fn catalog_model(id: &str, owned_by: &str) -> Value {
+    if id == crate::registry::GROK_POOL_AUTO {
+        return json!({
+            "id":id, "model":id, "object":"model", "created":0,
+            "owned_by":"cursor", "api_backend":"responses",
+            "display_name":"Grok pool (quota priority)",
+            "context_window":null, "model_selection":"quota_priority",
+            "supports_reasoning_effort":false, "supports_tool_use":true,
+            "tool_call_mode":"provider_dependent", "supports_backend_search":false,
+        });
+    }
     // grok-build's official Grok path is OpenAI Responses (`/v1/responses`).
     // Custom `[model.*]` blocks default to Chat Completions if this field is
     // omitted; advertising `messages` forced Anthropic onto grok-build.

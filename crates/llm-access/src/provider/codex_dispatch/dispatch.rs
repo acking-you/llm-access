@@ -72,6 +72,7 @@ use super::{
         CodexStreamContext, CodexUpstreamResponseContext, CodexUpstreamResponseParts, LimitPermit,
         ProviderDispatchDeps, ProviderUsageMetadata, RpmLimitRejection, RpmLimiter,
     },
+    retry::PrimaryRetryPolicy,
     *,
 };
 use crate::{
@@ -812,10 +813,24 @@ pub async fn dispatch_codex_proxy(
             input.class = super::super::codex_capacity::SessionClass::InternalReview;
         }
     }
-    // Exhaust the eligible Codex accounts before advancing to a managed model.
-    // Local capacity/ticket misses do not consume an upstream attempt.
+    // A configured next layer takes 429/502/503 immediately. Other account
+    // failures retain pool retries; local capacity/ticket misses are not starts.
     let account_attempt_limit =
         if automatic_fallback { routes.len().max(1) } else { runtime_config.account_attempt_limit };
+    let retry_policy = PrimaryRetryPolicy {
+        attempt_limit: account_attempt_limit,
+        next_layer_available: automatic
+            .as_ref()
+            .is_some_and(|request| request.next_layer_available),
+    };
+    merge_routing_diagnostics_json(
+        &mut usage_meta,
+        &json!({"codex_pool_retry": {
+            "next_layer_available": retry_policy.next_layer_available,
+            "immediate_fallback_statuses": [429, 502, 503],
+        }})
+        .to_string(),
+    );
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut same_account_overload_retries = HashSet::new();
@@ -1185,7 +1200,7 @@ pub async fn dispatch_codex_proxy(
                     failed_accounts: &mut failed_accounts,
                     route: &route,
                     attempt_count: &mut attempt_count,
-                    account_attempt_limit,
+                    retry_policy,
                     last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                     gateway_path: &gateway_path,
                     decrement_attempt_on_local_skip: true,
@@ -1261,7 +1276,7 @@ pub async fn dispatch_codex_proxy(
                                 failed_accounts: &mut failed_accounts,
                                 route: &route,
                                 attempt_count: &mut attempt_count,
-                                account_attempt_limit,
+                                retry_policy,
                                 last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                                 gateway_path: &gateway_path,
                                 decrement_attempt_on_local_skip: false,
@@ -1341,7 +1356,7 @@ pub async fn dispatch_codex_proxy(
                         &routes,
                         &mut failed_accounts,
                         attempt_count,
-                        account_attempt_limit,
+                        retry_policy,
                     ) {
                         continue 'account_loop;
                     }
@@ -1452,7 +1467,7 @@ pub async fn dispatch_codex_proxy(
                 .await,
                 &routes,
                 &mut failed_accounts,
-                account_attempt_limit,
+                retry_policy,
                 attempt_count,
                 runtime_config.upstream_error_cooldown,
                 allow_same_account_overload_retry,
@@ -1508,7 +1523,7 @@ pub async fn dispatch_codex_proxy(
                     &routes,
                     &mut failed_accounts,
                     attempt_count,
-                    account_attempt_limit,
+                    retry_policy,
                 ) {
                     continue 'account_loop;
                 }
@@ -1590,7 +1605,7 @@ pub async fn dispatch_codex_proxy(
                             failed_accounts: &mut failed_accounts,
                             route: &route,
                             attempt_count: &mut attempt_count,
-                            account_attempt_limit,
+                            retry_policy,
                             last_upstream_rate_limit: last_upstream_rate_limit.as_ref(),
                             gateway_path: &gateway_path,
                             decrement_attempt_on_local_skip: false,
@@ -1640,7 +1655,7 @@ pub async fn dispatch_codex_proxy(
                         .await,
                         &routes,
                         &mut failed_accounts,
-                        account_attempt_limit,
+                        retry_policy,
                         attempt_count,
                         runtime_config.upstream_error_cooldown,
                         allow_same_account_overload_retry,
@@ -1696,7 +1711,7 @@ pub async fn dispatch_codex_proxy(
                             &routes,
                             &mut failed_accounts,
                             attempt_count,
-                            account_attempt_limit,
+                            retry_policy,
                         ) {
                             continue 'account_loop;
                         }
@@ -1732,7 +1747,7 @@ pub async fn dispatch_codex_proxy(
             &route.account_name,
             &classified_error,
             attempt_count,
-            account_attempt_limit,
+            retry_policy,
             has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name),
         );
         if status == StatusCode::TOO_MANY_REQUESTS
@@ -2252,7 +2267,7 @@ struct CodexAttemptFailureContext<'a> {
     failed_accounts: &'a mut HashSet<String>,
     route: &'a ProviderCodexRoute,
     attempt_count: &'a mut usize,
-    account_attempt_limit: usize,
+    retry_policy: PrimaryRetryPolicy,
     last_upstream_rate_limit: Option<&'a CodexClassifiedUpstreamError>,
     gateway_path: &'a str,
     decrement_attempt_on_local_skip: bool,
@@ -2269,7 +2284,7 @@ fn handle_codex_attempt_failure(
         failed_accounts,
         route,
         attempt_count,
-        account_attempt_limit,
+        retry_policy,
         last_upstream_rate_limit,
         gateway_path,
         decrement_attempt_on_local_skip,
@@ -2341,7 +2356,7 @@ fn handle_codex_attempt_failure(
             if decrement_attempt_on_local_skip {
                 *attempt_count = attempt_count.saturating_sub(1);
             }
-            if *attempt_count >= account_attempt_limit
+            if *attempt_count >= retry_policy.attempt_limit
                 || !has_unfailed_codex_route(routes, failed_accounts)
             {
                 let response = last_upstream_rate_limit.map_or_else(
@@ -2385,7 +2400,7 @@ fn handle_codex_attempt_failure(
                 routes,
                 failed_accounts,
                 *attempt_count,
-                account_attempt_limit,
+                retry_policy,
             ) {
                 CodexAttemptFailureAction::RetryAccount
             } else {
@@ -2443,7 +2458,7 @@ fn classify_codex_upstream_outcome(
     outcome: CodexUpstreamOutcome,
     routes: &[ProviderCodexRoute],
     failed_accounts: &mut HashSet<String>,
-    account_attempt_limit: usize,
+    retry_policy: PrimaryRetryPolicy,
     attempt_count: usize,
     configured_upstream_error_cooldown: Duration,
     allow_same_account_overload_retry: bool,
@@ -2471,7 +2486,7 @@ fn classify_codex_upstream_outcome(
         super::super::codex_observability::event(
             &mut ctx.usage_meta,
             serde_json::json!({"decision":"retry_same_account","account":account_name,
-            "reason":"single_account_overload","status":error.status.as_u16(),"error_class":error.class.as_str(),"attempt":attempt_count,"attempt_limit":account_attempt_limit}),
+            "reason":"single_account_overload","status":error.status.as_u16(),"error_class":error.class.as_str(),"attempt":attempt_count,"attempt_limit":retry_policy.attempt_limit}),
         );
         let rpm_identity = ctx.route.rpm_identity.clone();
         let CodexStreamContext {
@@ -2497,7 +2512,7 @@ fn classify_codex_upstream_outcome(
         &account_name,
         &error,
         attempt_count,
-        account_attempt_limit,
+        retry_policy,
         has_codex_failover_candidate(routes, failed_accounts, &account_name),
     );
     match disposition {
@@ -2642,22 +2657,25 @@ fn record_retry_decision(
     account: &str,
     error: &CodexClassifiedUpstreamError,
     attempt: usize,
-    limit: usize,
+    policy: PrimaryRetryPolicy,
     candidate: bool,
 ) -> bool {
-    let reason =
-        if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. }) {
-            "non_retryable"
-        } else if attempt >= limit {
-            "attempt_limit"
-        } else if !candidate {
-            "candidate_exhausted"
-        } else {
-            "retryable"
-        };
+    let limit = policy.attempt_limit;
+    let reason = if policy.advances_layer(error.status) {
+        "next_layer"
+    } else if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. })
+    {
+        "non_retryable"
+    } else if attempt >= limit {
+        "attempt_limit"
+    } else if !candidate {
+        "candidate_exhausted"
+    } else {
+        "retryable"
+    };
     super::super::codex_observability::event(
         meta,
-        serde_json::json!({"decision":if reason == "retryable" {"retry_account"} else {"retry_stopped"},
+        serde_json::json!({"decision":if reason == "next_layer" {"fallback_layer"} else if reason == "retryable" {"retry_account"} else {"retry_stopped"},
         "account":account, "status":error.status.as_u16(),"error_class":error.class.as_str(),"reason":reason,
         "attempt":attempt,"attempt_limit":limit,"has_alternative":candidate,"downstream_committed":false}),
     );
@@ -2689,17 +2707,19 @@ fn retry_codex_transport_failure(
     routes: &[ProviderCodexRoute],
     failed: &mut HashSet<String>,
     attempt: usize,
-    limit: usize,
+    policy: PrimaryRetryPolicy,
 ) -> bool {
     meta.capture_error_class("upstream_transport");
     capture_error_message(meta, "codex upstream transport failed before downstream response");
     let candidate = has_codex_failover_candidate(routes, failed, &route.account_name);
-    let retry = attempt < limit && candidate;
+    let limit = policy.attempt_limit;
+    let next_layer = policy.advances_layer(StatusCode::BAD_GATEWAY);
+    let retry = !next_layer && attempt < limit && candidate;
     super::super::codex_observability::event(
         meta,
-        serde_json::json!({"decision":if retry {"retry_account"} else {"retry_stopped"},
+        serde_json::json!({"decision":if next_layer {"fallback_layer"} else if retry {"retry_account"} else {"retry_stopped"},
         "account":route.account_name,"status":502,"error_class":"upstream_transport",
-        "reason":if attempt >= limit {"attempt_limit"} else if !candidate {"candidate_exhausted"} else {"retryable"},
+        "reason":if next_layer {"next_layer"} else if attempt >= limit {"attempt_limit"} else if !candidate {"candidate_exhausted"} else {"retryable"},
         "attempt":attempt,"attempt_limit":limit,"has_alternative":candidate,"downstream_committed":false}),
     );
     if retry {

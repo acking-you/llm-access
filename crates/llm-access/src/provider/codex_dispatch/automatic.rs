@@ -36,6 +36,7 @@ pub(crate) struct AutomaticRequest {
     pub planned_ids: Arc<Mutex<Vec<String>>>,
     pub progress: Arc<Mutex<usize>>,
     pub stopped: Arc<AtomicBool>,
+    pub next_layer_available: bool,
 }
 
 impl AutomaticRequest {
@@ -210,6 +211,7 @@ pub async fn dispatch_codex_proxy(
         planned_ids,
         progress,
         stopped: Arc::default(),
+        next_layer_available: !segments.is_empty(),
     };
     if explicit {
         automatic.trigger = "graph_entry";
@@ -442,6 +444,7 @@ impl PendingFallback {
             automatic.chain.attempt += 1;
             automatic.chain.previous_usage_event_id = Some(current_id);
             *automatic.progress.lock() = automatic.chain.attempt;
+            automatic.next_layer_available = !segments.is_empty();
             let response =
                 dispatch_segment(&next, &key, &parts, &body, &deps, &mut automatic).await;
             let pending = PendingFallback {
@@ -529,6 +532,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
+                && !(pending.automatic.next_layer_available && super::retry::immediate_fallback_status(failure.0))
                 && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining();
             if retry_primary {
@@ -662,7 +666,9 @@ impl ControlStore for ChainStore {
                 diagnostics["codex_stream_retry"] = json!({
                     "status_code":status,
                     "account_retryable":stream_account_retryable(*status, message),
-                    "scope":if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
+                    "scope":if diagnostics["codex_pool_retry"]["next_layer_available"] == true
+                        && super::retry::immediate_fallback_status(*status) { "next_layer" }
+                        else if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
                 });
                 if event.status_code < 400 || event.status_code == 499 {
                     event.status_code = i64::from(*status);

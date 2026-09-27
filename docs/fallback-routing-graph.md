@@ -23,6 +23,15 @@ Key/account configuration. Node aliases, service credentials, inner managed
 routes and extra node retry policies are rejected for the native pool. This keeps
 account retry ownership unambiguous and prevents cycling back into the pool.
 
+When another layer follows the native pool, an upstream HTTP 429, 502, or 503
+advances directly to that layer after the first failed Codex account. The same
+rule covers transport failures surfaced as 502 and equivalent SSE errors, while
+retaining account cooldowns and Usage diagnostics. Other failures retain their
+existing pool policy. If the native pool is the last layer, account retries are
+unchanged. The graph's stop-on-stream-failure option still takes precedence after
+streaming has begun; local account-selection misses do not count as upstream
+failures.
+
 Explicit graphs perform body validation, Key concurrency/pacing and synchronous
 moderation before their first provider call, even if the native pool is absent.
 One Key permit spans all attempts and the response body. Native attempts still
@@ -103,11 +112,22 @@ transport, upstream model, weight and strategy.
 
 ## Default Grok model
 
+`grok-pool:auto` explicitly permits the Cursor layer to choose among Cursor's
+Grok 4.7, Grok Build's Grok 4.7, and Grok Bot's server default. Selection uses the
+existing account quota policy: higher remaining allowance bands first, stable
+key/session affinity within a band, and no known-exhausted accounts. Key/group
+authorization and advertised model eligibility still apply. Provider failures
+continue through the remaining eligible transports before the next graph layer.
+This route does not promise a particular underlying model. Requests with explicit
+reasoning effort exclude Bot; optional key reasoning defaults are omitted for
+the automatic pool. Forced key settings remain explicit controls. Use default
+reasoning mode when Bot should be eligible for clients that omit effort.
+
 New Keys and new Cursor-node inner routes default to `grok-4.7`. Grok Build
 sends `grok-4.7`; Cursor resolves it to `grok-4.7-high` (or the selected effort
-and fast variant). Grok Bot routes default to `default`, and explicit
-`grok-bot:grok-4.7` requests resolve to that same upstream model. The earlier
-`grok-4.6` names follow these mappings while request diagnostics retain the
+and fast variant). Grok Bot supports only `grok-bot:default`, with the underlying
+model chosen by its server. Named Grok aliases do not select Grok Bot. The earlier
+`grok-4.6` names follow the Cursor/Grok Build mappings while request diagnostics retain the
 caller model. Account catalog/quota checks use the resolved upstream model too.
 
 Existing saved fallback targets and the runtime fallback model are updated

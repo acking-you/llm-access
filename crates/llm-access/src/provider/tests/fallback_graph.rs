@@ -15,6 +15,7 @@ struct Fixture {
     slow_headers: Arc<HashSet<String>>,
     stalled_bodies: Arc<HashSet<String>>,
     retry_after: Option<u64>,
+    failure_status: Option<u16>,
     scripted_failures: Arc<Mutex<HashMap<String, std::collections::VecDeque<bool>>>>,
 }
 
@@ -74,7 +75,7 @@ async fn upstream(
         .unwrap_or_else(|| fixture.failures.contains(&channel));
     if failed {
         let mut response = (
-            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::from_u16(fixture.failure_status.unwrap_or(503)).expect("fixture status"),
             Json(json!({"error":{"message":"fixture unavailable"}})),
         )
             .into_response();
@@ -885,6 +886,81 @@ async fn explicit_fallback_custom_failure_reaches_real_native_pool_once() {
     assert_ne!(diag["billing_scope"], "fallback_observation");
     assert_eq!(diag["codex_request_chain"]["attempt"], 1);
     server.abort();
+}
+
+#[tokio::test]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "serialize the process-global native fixture endpoint"
+)]
+async fn native_pool_transient_errors_skip_accounts_only_when_a_next_layer_exists() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    for next_layer in [true, false] {
+        for code in [429, 502, 503] {
+            let fixture = Fixture {
+                failures: Arc::new(HashSet::from(["a".into(), "native".into()])),
+                failure_status: Some(code),
+                ..Default::default()
+            };
+            let mut graph = explicit_native_graph(node("a", None));
+            if !next_layer {
+                graph["stages"][1]["next"] = serde_json::Value::Null;
+                graph["stages"].as_array_mut().expect("stages").pop();
+            }
+            let (mut state, store, server) = setup(fixture.clone(), graph, &[
+                ("a", FallbackServiceProtocol::Responses),
+                ("b", FallbackServiceProtocol::Responses),
+            ])
+            .await;
+            let config = state
+                .admin_config_store
+                .get_admin_runtime_config()
+                .await
+                .expect("config");
+            std::env::set_var(
+                "CODEX_UPSTREAM_BASE_URL",
+                format!("{}/native", config.moderation_fallback_base_url),
+            );
+            state.route_store = Arc::new(StaticMultiCodexRouteStore {
+                codex_routes: vec![
+                    codex_route_for_account("a", "token-a"),
+                    codex_route_for_account("b", "token-b"),
+                ],
+                kiro_route: static_kiro_route(),
+            });
+            let (status, body) = invoke(state, "/v1/responses", false).await;
+            assert_eq!(status.as_u16(), if next_layer { 200 } else { code }, "{code}: {body}");
+            let calls = fixture.calls.lock().expect("calls");
+            assert_eq!(
+                calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(),
+                if next_layer { vec!["a", "native", "b"] } else { vec!["a", "native", "native"] },
+                "{code}"
+            );
+            drop(calls);
+            wait_for_usage_event_count(&store, if next_layer { 3 } else { 2 }).await;
+            let events = store.usage_events.lock().expect("events");
+            assert_eq!(events[1].status_code, i64::from(code));
+            if next_layer {
+                let diag: serde_json::Value = serde_json::from_str(
+                    events[2]
+                        .routing_diagnostics_json
+                        .as_deref()
+                        .expect("diagnostics"),
+                )
+                .expect("JSON");
+                assert_eq!(
+                    diag["codex_request_chain"]["previous_usage_event_id"],
+                    events[1].event_id
+                );
+            }
+            server.abort();
+        }
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
 }
 
 #[tokio::test]

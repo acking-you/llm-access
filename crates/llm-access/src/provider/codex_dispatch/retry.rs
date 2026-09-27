@@ -17,6 +17,22 @@ use super::super::{
 
 const CODEX_HTTP_MAX_RETRIES: u64 = 4;
 
+pub(super) fn immediate_fallback_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PrimaryRetryPolicy {
+    pub attempt_limit: usize,
+    pub next_layer_available: bool,
+}
+
+impl PrimaryRetryPolicy {
+    pub fn advances_layer(self, status: StatusCode) -> bool {
+        self.next_layer_available && immediate_fallback_status(status.as_u16())
+    }
+}
+
 pub(in crate::provider) fn record_codex_overload_retry(
     meta: &mut ProviderUsageMetadata,
     attempt: u64,
