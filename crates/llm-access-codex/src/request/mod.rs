@@ -25,6 +25,7 @@ pub use account_session_identity::{
     CodexAccountSessionIdentity,
 };
 mod chat_completions;
+pub use chat_completions::adapt_openai_chat_completions_request;
 mod cpa_identity;
 mod encrypted_history;
 mod endpoint_contract;

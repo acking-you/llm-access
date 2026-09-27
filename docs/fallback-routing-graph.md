@@ -118,10 +118,17 @@ existing account quota policy: higher remaining allowance bands first, stable
 key/session affinity within a band, and no known-exhausted accounts. Key/group
 authorization and advertised model eligibility still apply. Provider failures
 continue through the remaining eligible transports before the next graph layer.
-This route does not promise a particular underlying model. Requests with explicit
-reasoning effort exclude Bot; optional key reasoning defaults are omitted for
-the automatic pool. Forced key settings remain explicit controls. Use default
-reasoning mode when Bot should be eligible for clients that omit effort.
+This route does not promise a particular underlying model or native reasoning
+depth. Reasoning levels are best-effort preferences: Cursor/Grok Build receive
+them, while Bot runs with server defaults and records the requested controls as
+unapplied in Usage diagnostics. Forced key reasoning remains a hard requirement
+and excludes Bot. Optional key reasoning defaults are omitted for
+the automatic pool. Explicit `grok-bot:default` requests remain strict about
+unsupported controls; sampling and structured-output constraints are never
+dropped by the automatic pool. Chat conversion preserves client controls and
+leaves key defaults to the destination provider.
+Hosted tools such as web search are preserved: Bot rejects unsupported tools so
+the request can continue through the remaining eligible providers and layers.
 
 New Keys and new Cursor-node inner routes default to `grok-4.7`. Grok Build
 sends `grok-4.7`; Cursor resolves it to `grok-4.7-high` (or the selected effort

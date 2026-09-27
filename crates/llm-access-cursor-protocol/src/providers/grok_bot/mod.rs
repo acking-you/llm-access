@@ -26,6 +26,17 @@ pub struct GrokBotProvider {
     base: String,
 }
 
+fn best_effort_reasoning(ctx: &RequestContext) -> bool {
+    ctx.managed_context
+        .as_ref()
+        .filter(|managed| {
+            managed.request_metadata.key_reasoning_mode
+                != llm_access_core::store::KeyReasoningMode::Force
+        })
+        .and_then(|managed| managed.requested_model())
+        == Some(crate::registry::GROK_POOL_AUTO)
+}
+
 /// Official stable desktop bundle used to verify the Bot wire contract.
 pub const CLIENT_VERSION: &str = "0.59.1";
 
@@ -81,7 +92,7 @@ impl Provider for GrokBotProvider {
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         let model = models::resolve_model(body.model.as_deref().unwrap_or(models::DEFAULT_MODEL))
             .to_owned();
-        let request = match request::prepare(&body, &model) {
+        let request = match request::prepare(&body, &model, best_effort_reasoning(&ctx)) {
             Ok(request) => request,
             Err(error) => {
                 return json_error(
@@ -226,7 +237,8 @@ impl Provider for GrokBotProvider {
         ctx: RequestContext,
         _headers: http::HeaderMap,
     ) -> Response {
-        let mut messages = match request::from_responses(&body, &model) {
+        let mut messages = match request::from_responses(&body, &model, best_effort_reasoning(&ctx))
+        {
             Ok(messages) => messages,
             Err(error) => {
                 return json_error(

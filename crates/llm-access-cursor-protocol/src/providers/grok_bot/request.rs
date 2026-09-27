@@ -11,11 +11,21 @@ pub const AGENT_INSTRUCTIONS: &str =
      requested JSON envelope, never execute them yourself. Send exactly one reply, then end the \
      turn.";
 
-pub fn prepare(body: &MessagesRequest, model: &str) -> anyhow::Result<Prepared> {
+pub fn prepare(
+    body: &MessagesRequest,
+    model: &str,
+    best_effort_reasoning: bool,
+) -> anyhow::Result<Prepared> {
     ensure!(
         model == "default",
         "Grok Bot supports only grok-bot:default; per-request model selection is unavailable"
     );
+    let mut body = body.clone();
+    let preferences = if best_effort_reasoning {
+        take_reasoning_preferences(&mut body.extra)
+    } else {
+        serde_json::Map::new()
+    };
     for field in [
         "temperature",
         "top_p",
@@ -23,6 +33,8 @@ pub fn prepare(body: &MessagesRequest, model: &str) -> anyhow::Result<Prepared> 
         "stop_sequences",
         "response_format",
         "thinking",
+        "reasoning",
+        "reasoning_effort",
         "output_config",
         "grok_bot",
         "context_management",
@@ -34,18 +46,59 @@ pub fn prepare(body: &MessagesRequest, model: &str) -> anyhow::Result<Prepared> 
         );
     }
 
-    let mut prepared = llm_access_managed_protocol::tool_simulation::prepare(body)?;
+    let mut prepared = llm_access_managed_protocol::tool_simulation::prepare(&body)?;
     prepared.prompt = format!("{AGENT_INSTRUCTIONS}\n{}", prepared.prompt);
     prepared.diagnostics["transport"] = json!("grok_bot_temporal");
     prepared.diagnostics["model_selection"] = json!("server_default");
     prepared.diagnostics["conversation_state"] = json!("per_request_agent");
     prepared.diagnostics["usage_source"] = json!("unavailable");
+    if !preferences.is_empty() {
+        prepared.diagnostics["reasoning_policy"] = json!({
+            "mode":"best_effort", "requested":preferences,
+            "applied":false, "effective":"server_default",
+            "reason":"grok_bot_has_no_reasoning_control"
+        });
+    }
     Ok(prepared)
 }
 
-pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesRequest> {
+/// Only the explicit automatic pool treats reasoning controls as preferences.
+/// Other output settings (including structured formats) remain strict.
+fn take_reasoning_preferences(
+    body: &mut serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut preferences = serde_json::Map::new();
+    for field in ["reasoning", "reasoning_effort", "thinking"] {
+        if let Some(value) = body.remove(field).filter(|value| !value.is_null()) {
+            preferences.insert(field.into(), value);
+        }
+    }
+    if let Some(config) = body.get_mut("output_config").and_then(Value::as_object_mut) {
+        if let Some(effort) = config.remove("effort").filter(|value| !value.is_null()) {
+            preferences.insert("output_config".into(), json!({"effort":effort}));
+        }
+        if config.is_empty() {
+            body.remove("output_config");
+        }
+    }
+    preferences
+}
+
+pub fn from_responses(
+    body: &Value,
+    model: &str,
+    best_effort_reasoning: bool,
+) -> anyhow::Result<MessagesRequest> {
     let mut normalized = body.clone();
     crate::openai::request::normalize_request(&mut normalized)?;
+    let preferences = if best_effort_reasoning {
+        normalized
+            .as_object_mut()
+            .map(take_reasoning_preferences)
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
     for field in
         ["reasoning", "reasoning_effort", "grok_bot", "top_k", "stop_sequences", "output_config"]
     {
@@ -65,6 +118,13 @@ pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesReque
     }
     if let Some(input) = normalized.get("input").and_then(Value::as_array) {
         for item in input {
+            if item["type"] == "reasoning" {
+                ensure!(
+                    item.get("encrypted_content")
+                        .is_none_or(|value| value.is_null() || value.as_str() == Some("")),
+                    "Grok Bot Responses requires plaintext reasoning history"
+                );
+            }
             if matches!(item.get("type").and_then(Value::as_str), None | Some("message")) {
                 if let Some(blocks) = item.get("content").and_then(Value::as_array) {
                     ensure!(
@@ -79,7 +139,7 @@ pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesReque
             ensure!(
                 matches!(
                     item.get("type").and_then(Value::as_str),
-                    None | Some("message" | "function_call" | "function_call_output")
+                    None | Some("message" | "reasoning" | "function_call" | "function_call_output")
                 ),
                 "Grok Bot Responses requires plaintext messages and complete client-tool history"
             );
@@ -108,6 +168,8 @@ pub fn from_responses(body: &Value, model: &str) -> anyhow::Result<MessagesReque
         }
     }
     let mut messages = crate::openai::responses_to_messages(&normalized)?;
+    // Retain the exact requested preferences for the provider diagnostics.
+    messages.extra.extend(preferences);
     messages.model = Some(model.into());
     if let Some(value) = body.get("parallel_tool_calls").filter(|v| !v.is_null()) {
         let parallel = value

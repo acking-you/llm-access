@@ -269,6 +269,106 @@ async fn incomplete_failed_and_invalid_tool_turns_clean_up_without_success() {
         assert_eq!(fixture.calls.lock().unwrap().last().unwrap().0, "DeleteGrokBotAgent");
     }
 }
+
+#[tokio::test]
+async fn automatic_pool_keeps_bot_eligible_with_reasoning_and_client_tools() {
+    for path in ["/v1/messages", "/v1/responses"] {
+        for streaming in [false, true] {
+            let messages = path.ends_with("messages");
+            let mut body = if messages {
+                tool_request()
+            } else {
+                json!({"input":"weather","tools":[{"type":"function","name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]})
+            };
+            body["model"] = json!(crate::registry::GROK_POOL_AUTO);
+            body["stream"] = json!(streaming);
+            if messages {
+                body["thinking"] = json!({"type":"adaptive"});
+                body["output_config"] = json!({"effort":"high"});
+            } else {
+                body["reasoning"] = json!({"effort":"xhigh","summary":"detailed"});
+            }
+            let output = if messages {
+                r#"{"text":"","tool_calls":[{"name":"weather","arguments":{"city":"Singapore"}}]}"#
+            } else {
+                r#"{"text":"","tool_calls":[{"name":"mcp__responses__weather","arguments":{"city":"Singapore"}}]}"#
+            };
+            let (status, text, fixture, completed) =
+                exercise(path, body, output, None, false).await;
+            assert_eq!(status, 200, "{text}");
+            assert!(text.contains("Singapore"), "{text}");
+            assert_eq!(completed.provider.as_deref(), Some("grok_bot"));
+            let diagnostics = completed
+                .responses_adaptation
+                .expect("adaptation diagnostics");
+            assert!(
+                diagnostics
+                    .to_string()
+                    .contains("grok_bot_has_no_reasoning_control")
+            );
+            assert_eq!(fixture.calls.lock().unwrap().last().unwrap().0, "DeleteGrokBotAgent");
+        }
+    }
+}
+
+#[test]
+fn automatic_pool_reasoning_does_not_relax_output_format_or_named_model_controls() {
+    let body = json!({"input":"hello","reasoning":{"effort":"high"}});
+    assert!(request::from_responses(&body, "default", false).is_err());
+    let messages = request::from_responses(&body, "default", true).unwrap();
+    let prepared = request::prepare(&messages, "default", true).unwrap();
+    assert_eq!(
+        prepared.diagnostics["reasoning_policy"]["requested"]["reasoning"],
+        body["reasoning"]
+    );
+    assert_eq!(prepared.diagnostics["reasoning_policy"]["applied"], false);
+    for extra in [
+        json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high","format":{"type":"json_schema"}}}),
+        json!({"temperature":0.1,"reasoning":{"effort":"high"}}),
+    ] {
+        let mut body = json!({"messages":[{"role":"user","content":"hello"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let messages = serde_json::from_value(body).unwrap();
+        assert!(request::prepare(&messages, "default", true).is_err());
+    }
+}
+
+#[tokio::test]
+async fn automatic_pool_accepts_portable_codex_history_and_tool_declarations() {
+    let body = json!({
+        "model":crate::registry::GROK_POOL_AUTO, "reasoning":{"effort":"xhigh"},
+        "input":[
+            {"type":"reasoning","summary":[{"type":"summary_text","text":"Earlier context"}]},
+            {"role":"user","content":"Reply BOT_OK"}
+        ],
+        "tools":[
+            {"type":"namespace","name":"functions","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]},
+            {"type":"custom","name":"exec","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}},
+            {"type":"tool_search","execution":"client","parameters":{"type":"object"}}
+        ]
+    });
+    let (status, text, fixture, _) =
+        exercise("/v1/responses", body, r#"{"text":"BOT_OK","tool_calls":[]}"#, None, false).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("BOT_OK"), "{text}");
+    let calls = fixture.calls.lock().unwrap();
+    let sent = calls
+        .iter()
+        .find(|(method, _)| method == "SendGrokBotUserMessage")
+        .unwrap();
+    assert!(sent.1.to_string().contains("Earlier context"));
+    assert!(sent.1.to_string().contains("functions.lookup"));
+    assert!(
+        request::from_responses(
+            &json!({"input":[{"type":"reasoning","encrypted_content":"unreadable"}]}),
+            "default",
+            true,
+        )
+        .is_err()
+    );
+}
 #[test]
 fn transcript_filters_other_accounts_and_waits_for_running_to_idle() {
     let mut transcript = stream::Transcript::default();
@@ -354,6 +454,7 @@ async fn disconnected_client_still_deletes_its_agent() {
     let prepared = request::prepare(
         &serde_json::from_value(json!({"messages":[{"role":"user","content":"hello"}]})).unwrap(),
         "default",
+        false,
     )
     .unwrap();
     let encoder = crate::providers::cursor::sse::CursorSseEncoder::new("test", "default");
@@ -414,28 +515,35 @@ async fn rpc_rejection_preserves_retry_after_before_stream_headers() {
 #[test]
 fn responses_instructions_and_controls_are_preserved_or_explicitly_rejected() {
     let body = json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"Be brief"}]},{"role":"user","content":"hi"}],"parallel_tool_calls":false});
-    let messages = request::from_responses(&body, "default").unwrap();
-    let prepared = request::prepare(&messages, "default").unwrap();
+    let messages = request::from_responses(&body, "default", false).unwrap();
+    let prepared = request::prepare(&messages, "default", false).unwrap();
     assert!(prepared.prompt.contains("Be brief"));
     for kind in ["x_search", "web_search", "web_fetch", "file_search"] {
-        assert!(
-            request::from_responses(&json!({"input":"hi","tools":[{"type":kind}]}), "default")
+        for best_effort in [false, true] {
+            assert!(
+                request::from_responses(
+                    &json!({"input":"hi","tools":[{"type":kind}]}),
+                    "default",
+                    best_effort
+                )
                 .is_err()
-        );
+            );
+        }
     }
     for body in [
         json!({"input":[{"role":"system","content":[{"type":"input_image","image_url":"https://example.test/image"}]}]}),
         json!({"input":"hi","max_output_tokens":-1}),
         json!({"input":"hi","tool_choice":"invalid"}),
     ] {
-        assert!(request::from_responses(&body, "default").is_err());
+        assert!(request::from_responses(&body, "default", false).is_err());
     }
     let messages=serde_json::from_value(json!({"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":1024}})).unwrap();
-    assert!(request::prepare(&messages, "default").is_err());
+    assert!(request::prepare(&messages, "default", false).is_err());
     assert!(
         request::prepare(
             &serde_json::from_value(json!({"messages":[{"role":"user","content":"hi"}]})).unwrap(),
-            "grok-4.6"
+            "grok-4.6",
+            false,
         )
         .is_err()
     );

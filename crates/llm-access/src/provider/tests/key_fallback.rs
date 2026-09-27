@@ -588,6 +588,46 @@ async fn source_reasoning_mode_survives_pool_fallback_and_ignores_public_overrid
 }
 
 #[tokio::test]
+async fn chat_pool_fallback_preserves_client_reasoning_without_codex_defaults() {
+    use llm_access_core::store::KeyReasoningMode;
+    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
+    {
+        for effort in [None, Some("low")] {
+            let fixture = TargetFixture::default();
+            let calls = fixture.calls.clone();
+            let (state, _, server) = setup_with_reasoning_mode(fixture, mode).await;
+            let (parts, body) = request("/v1/chat/completions", false, "hello").into_parts();
+            let mut body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(body, 1024 * 1024).await.expect("body"))
+                    .expect("JSON");
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            let response = super::super::provider_entry(
+                state,
+                Request::from_parts(parts, Body::from(body.to_string())),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("response");
+            let response: serde_json::Value =
+                serde_json::from_slice(&response).expect("Chat response");
+            assert_eq!(response["object"], "chat.completion");
+            let calls = calls.lock().expect("calls");
+            assert!(!calls.is_empty());
+            for (headers, body) in calls.iter() {
+                assert_eq!(headers["x-llm-access-reasoning-mode"], mode.as_str());
+                assert_eq!(headers["x-llm-access-reasoning-effort"], "medium");
+                assert_eq!(body["reasoning"]["effort"].as_str(), effort);
+            }
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
 async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and_records_each_attempt(
 ) {
     for endpoint in [

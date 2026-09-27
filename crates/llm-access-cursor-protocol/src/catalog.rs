@@ -8,6 +8,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
             "display_name":"Grok pool (quota priority)",
             "context_window":null, "model_selection":"quota_priority",
             "supports_reasoning_effort":false, "supports_tool_use":true,
+            "reasoning_policy":"best_effort",
             "tool_call_mode":"provider_dependent", "supports_backend_search":false,
         });
     }

@@ -1885,17 +1885,27 @@ pub(super) fn prepare_codex_moderation_fallback(
             ModerationFallbackResponseAdapter::Passthrough,
         ));
     }
-    let mut value = serde_json::from_slice::<serde_json::Value>(&prepared.request_body)
-        .map_err(|error| format!("failed to decode normalized fallback request: {error}"))?;
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| "normalized fallback request is not a JSON object".to_string())?;
-    object.insert("stream".to_string(), serde_json::Value::Bool(prepared.wants_stream));
-    let body = serde_json::to_vec(&value)
+    // Convert the original Chat request, before native Codex model defaults or
+    // key policy were applied. The destination receives the key policy through
+    // trusted headers and evaluates it against its own model capabilities.
+    let client = serde_json::from_slice::<serde_json::Value>(
+        prepared
+            .client_request_body
+            .as_ref()
+            .unwrap_or(raw_client_body),
+    )
+    .map_err(|error| format!("failed to decode Chat fallback request: {error}"))?;
+    let object = client
+        .as_object()
+        .ok_or_else(|| "Chat fallback request is not a JSON object".to_string())?;
+    let (adapted, tool_name_restore_map) =
+        llm_access_codex::request::adapt_openai_chat_completions_request(object)
+            .map_err(|error| format!("failed to adapt Chat fallback request: {}", error.message))?;
+    let body = serde_json::to_vec(&adapted)
         .map(Bytes::from)
         .map_err(|error| format!("failed to encode normalized fallback request: {error}"))?;
     Ok((body, ModerationFallbackResponseAdapter::ResponsesToChat {
-        tool_name_restore_map: prepared.tool_name_restore_map.clone(),
+        tool_name_restore_map,
     }))
 }
 

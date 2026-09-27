@@ -263,6 +263,11 @@ impl Registry {
     ) -> Vec<Arc<dyn Provider>> {
         let eligible: Vec<_> = AUTO_GROK_UPSTREAMS
             .into_iter()
+            .filter(|upstream| {
+                *upstream != ManagedAccountProvider::GrokBot
+                    || managed.request_metadata.key_reasoning_mode
+                        != llm_access_core::store::KeyReasoningMode::Force
+            })
             .filter(|upstream| managed.has_advertised_model(*upstream))
             .collect();
         let mut providers = Vec::<Arc<dyn Provider>>::new();
@@ -392,9 +397,6 @@ impl llm_access_managed_protocol::registry::ProviderRegistry for Registry {
     ) -> Option<String> {
         let mut model = normalize_incoming_model(model);
         if model == GROK_POOL_AUTO {
-            if upstream == ManagedAccountProvider::GrokBot && effort.is_some() {
-                return None;
-            }
             model = automatic_pool_model(upstream.as_storage_str()).to_string();
         }
         match upstream {
@@ -831,11 +833,24 @@ mod tests {
                 .provider_for_request(GROK_POOL_AUTO, Some(&explicit_effort), "one")
                 .unwrap()
                 .name(),
+            "grok_bot"
+        );
+        let routes = registry.fallback_routes(GROK_POOL_AUTO, "grok", &explicit_effort);
+        assert_eq!(routes[0].provider.name(), "grok_bot");
+        assert_eq!(routes[0].model, "default");
+        let mut forced = explicit_effort.clone();
+        forced.request_metadata.key_reasoning_mode =
+            llm_access_core::store::KeyReasoningMode::Force;
+        assert_eq!(
+            registry
+                .provider_for_request(GROK_POOL_AUTO, Some(&forced), "one")
+                .unwrap()
+                .name(),
             "grok"
         );
         assert!(
             registry
-                .fallback_routes(GROK_POOL_AUTO, "grok", &explicit_effort)
+                .fallback_routes(GROK_POOL_AUTO, "grok", &forced)
                 .iter()
                 .all(|route| route.provider.name() != "grok_bot")
         );

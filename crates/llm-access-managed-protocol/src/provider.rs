@@ -298,6 +298,7 @@ pub struct ManagedRequestContext {
     _key_lease: Arc<dyn ManagedRequestLease>,
     selection: Arc<Mutex<ManagedSelectionState>>,
     model_filter: Option<(String, Option<String>)>,
+    requested_model: Option<String>,
     require_advertised_model: bool,
     excluded_accounts: BTreeSet<String>,
     pinned_account: Option<String>,
@@ -328,6 +329,7 @@ impl ManagedRequestContext {
             _key_lease: key_lease,
             selection: Arc::new(Mutex::new(ManagedSelectionState::default())),
             model_filter: None,
+            requested_model: None,
             require_advertised_model: false,
             excluded_accounts: BTreeSet::new(),
             pinned_account: None,
@@ -512,8 +514,14 @@ impl ManagedRequestContext {
 
     /// Apply request-model eligibility without querying storage.
     pub fn with_model(mut self, model: &str, effort: Option<String>) -> Self {
+        self.requested_model = Some(model.to_string());
         self.model_filter = Some((model.to_string(), effort));
         self
+    }
+
+    /// Original routing model, retained when a transport uses a concrete model.
+    pub fn requested_model(&self) -> Option<&str> {
+        self.requested_model.as_deref()
     }
 
     pub fn has_advertised_model(&self, upstream: ManagedAccountProvider) -> bool {

@@ -9,8 +9,11 @@ model. Named models continue through Cursor or Grok Build.
 
 The separate `grok-pool:auto` routing alias explicitly opts into choosing among
 Cursor/Grok Build models and Bot's server default according to available quota.
-It does not add model selection to the Bot API. Named Grok requests still cannot
-fall through to Bot.
+It does not add model selection or reasoning-depth control to the Bot API.
+Reasoning levels on this alias are best-effort preferences: Bot uses server
+defaults and records the unapplied request settings in Usage diagnostics. Forced
+key reasoning still excludes Bot. Named Grok requests still cannot fall through
+to Bot.
 
 `llm-access-managed-protocol::tool_simulation` is the reusable, stateless part.
 Providers pass a normalized Messages request to `prepare`, send its `prompt`
@@ -47,10 +50,13 @@ Responses are buffered until the complete turn and tool batch validate, even
 when the downstream uses SSE. The agent API has no model selector, sampling
 controls, authoritative token usage, or hard output-token limit. `max_tokens`
 is an answer-length instruction; usage provenance remains unknown. Explicit
-reasoning/sampling/structured-output controls and non-text input are rejected.
+reasoning controls on `grok-bot:default`, sampling/structured-output controls,
+and non-text input are rejected.
 Optional key reasoning defaults are applied only where the provider's catalog
 supports reasoning control. Explicit client controls and forced key settings
-still reach provider validation and are rejected when unsupported.
+still reach provider validation; only the automatic pool without a forced key
+opts into best-effort reasoning. This does not relax sampling or
+structured-output validation.
 Model discovery identifies `tool_call_mode: simulated`, server model selection,
 and unknown context size. Legacy Box renewal credentials remain optional admin
 metadata and are not required for the agent API.
