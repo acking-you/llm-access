@@ -1,0 +1,247 @@
+use axum::Json;
+use llm_access_core::store::{AnthropicUpstreamChannelUsageDelta, CodexSessionSnapshot};
+
+use super::*;
+use crate::provider::request_usage::{RequestUsage, RequestUsageStore, CURRENT};
+
+#[derive(Default)]
+struct Store {
+    events: Mutex<Vec<UsageEvent>>,
+    persisted: tokio::sync::Notify,
+}
+#[async_trait]
+impl ControlStore for Store {
+    async fn load_codex_session_snapshots(&self) -> anyhow::Result<Vec<CodexSessionSnapshot>> {
+        Ok(vec![])
+    }
+    async fn save_codex_session_snapshots(&self, _: &[CodexSessionSnapshot]) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn authenticate_bearer_secret(
+        &self,
+        _: &str,
+    ) -> anyhow::Result<Option<AuthenticatedKey>> {
+        Ok(None)
+    }
+    async fn record_codex_image_key_usage(
+        &self,
+        _: &str,
+        _: Option<u64>,
+        _: i64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn record_anthropic_upstream_channel_usage(
+        &self,
+        _: &str,
+        _: AnthropicUpstreamChannelUsageDelta,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
+        self.events.lock().push(event.clone());
+        self.persisted.notify_one();
+        Ok(())
+    }
+}
+
+fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
+    let store = Arc::new(Store::default());
+    let context =
+        RequestUsage::new(axum::http::Method::POST, "/v1/responses".parse().expect("uri"));
+    let root = UsageRequestChain {
+        chain_id: "chain".into(),
+        request_usage_event_id: context.id.clone(),
+        attempt_usage_event_ids: vec![context.id.clone(), "attempt-1".into()],
+        attempt: 0,
+        attempt_offset: 0,
+        previous_usage_event_id: None,
+    };
+    let collector = Arc::new(ChainStore {
+        inner: Arc::new(RequestUsageStore {
+            inner: store.clone(),
+            context: context.clone(),
+            key_id: "key".into(),
+        }),
+        original: Bytes::from_static(br#"{"model":"gpt-6-astra","input":"hello"}"#),
+        key_id: "key".into(),
+        planned_ids: Arc::new(Mutex::new(root.attempt_usage_event_ids.clone())),
+        root,
+        observed: Mutex::default(),
+        observed_notify: tokio::sync::Notify::new(),
+        relay_failure: Mutex::default(),
+        progress: Arc::default(),
+        events: Mutex::default(),
+        outcome: Mutex::default(),
+        started: Instant::now(),
+        base: UsageEvent {
+            event_id: context.id.clone(),
+            key_id: "key".into(),
+            provider_type: ProviderType::Codex,
+            model: Some("gpt-6-astra".into()),
+            created_at_ms: 1,
+            request_method: "POST".into(),
+            endpoint: "/v1/responses".into(),
+            ..Default::default()
+        },
+    });
+    (store, context, collector)
+}
+
+async fn recorded(store: &Store) -> UsageEvent {
+    tokio::time::timeout(Duration::from_secs(2), store.persisted.notified())
+        .await
+        .expect("request recorded");
+    let events = store.events.lock();
+    assert_eq!(events.len(), 1);
+    events[0].clone()
+}
+
+#[tokio::test]
+async fn late_provider_finalizer_is_included_once_with_separate_account_costs() {
+    let (store, context, collector) = fixture();
+    let completion = CURRENT
+        .scope(context.clone(), async { Completion::new(collector.clone()) })
+        .await;
+    let mut first = collector.base.clone();
+    first.account_name = Some("a".into());
+    first.status_code = 502;
+    first.input_uncached_tokens = 280_000;
+    first.output_tokens = 10;
+    first.billable_tokens = 280_010;
+    first.routing_diagnostics_json =
+        Some(json!({"codex_request_chain":collector.root}).to_string());
+    let mut placeholder = first.clone();
+    placeholder.input_uncached_tokens = 0;
+    placeholder.output_tokens = 0;
+    placeholder.billable_tokens = 0;
+    placeholder.routing_diagnostics_json = Some(
+        json!({"codex_request_chain":collector.root, "codex_chain_synthetic":true}).to_string(),
+    );
+    collector
+        .apply_usage_rollup(&placeholder)
+        .await
+        .expect("placeholder");
+    collector
+        .apply_usage_rollup(&placeholder)
+        .await
+        .expect("duplicate ignored");
+    let mut chain = collector.root.clone();
+    chain.attempt = 1;
+    let second = UsageEvent {
+        account_name: Some("b".into()),
+        status_code: 200,
+        input_uncached_tokens: 100,
+        output_tokens: 20,
+        billable_tokens: 120,
+        routing_diagnostics_json: Some(json!({"codex_request_chain":chain}).to_string()),
+        ..first.clone()
+    };
+    collector
+        .apply_usage_rollup_owned(second)
+        .await
+        .expect("second");
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let finalizer = tokio::spawn(async move {
+        wait.await.expect("released");
+        collector
+            .apply_usage_rollup(&first)
+            .await
+            .expect("late actual usage");
+        collector
+            .apply_usage_rollup(&first)
+            .await
+            .expect("duplicate real usage ignored");
+    });
+    drop(completion.respond(Json(json!({"status":"completed"})).into_response()));
+    context
+        .record_unhandled(store.clone(), None, StatusCode::BAD_GATEWAY)
+        .await;
+    assert!(
+        store.events.lock().is_empty(),
+        "wait for actual finalizer; generic audit must not duplicate"
+    );
+    release.send(()).expect("release");
+    finalizer.await.expect("finalizer");
+    let event = recorded(&store).await;
+    assert_eq!(event.event_id, context.id);
+    assert_eq!(event.status_code, 200);
+    assert_eq!(event.output_tokens, 30);
+    assert!(event.error_message.is_none());
+    let diag: Value = serde_json::from_str(
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diag["codex_request_chain"]["attempt_count"], 2);
+    let batch =
+        UsageRollupBatch::from_usage_events("test".into(), None, 2, &[event]).expect("billing");
+    assert_eq!(batch.source_event_count, 1);
+    assert_eq!(batch.account_model_deltas.len(), 2);
+    assert_eq!(batch.deltas[0].billable_tokens, 280_130);
+    assert_ne!(
+        batch.account_model_deltas[0].pricing_tier,
+        batch.account_model_deltas[1].pricing_tier
+    );
+}
+
+#[tokio::test]
+async fn disconnect_and_stream_terminal_paths_record_one_final_outcome() {
+    for (frame, consume, expected) in [
+        ("data: {\"type\":\"response.completed\"}\n\n", false, 499),
+        ("data: {\"type\":\"response.completed\"}\n\n", true, 200),
+        (
+            concat!(
+                "data: ",
+                r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"failed"}}}"#,
+                "\n\n"
+            ),
+            true,
+            502,
+        ),
+        ("data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n", true, 499),
+    ] {
+        let (store, context, collector) = fixture();
+        let completion = CURRENT
+            .scope(context.clone(), async { Completion::new(collector) })
+            .await;
+        let response = completion.respond(
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], frame).into_response(),
+        );
+        let mut stream = response.into_body().into_data_stream();
+        if consume {
+            stream.next().await.expect("chunk").expect("bytes");
+        }
+        drop(stream);
+        let event = recorded(&store).await;
+        assert_eq!(event.event_id, context.id);
+        assert_eq!(event.status_code, expected, "{frame}");
+        assert_eq!(event.stream.downstream_disconnect, Some(expected == 499));
+    }
+    let (store, context, collector) = fixture();
+    let completion = CURRENT
+        .scope(context, async { Completion::new(collector) })
+        .await;
+    let response = completion.respond(
+        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], "data: {}\n\n").into_response(),
+    );
+    to_bytes(response.into_body(), 1000).await.expect("body");
+    assert_eq!(recorded(&store).await.status_code, 502, "truncated upstream stream");
+}
+
+#[tokio::test]
+async fn cancellation_before_response_is_recorded_once() {
+    let (store, context, collector) = fixture();
+    let completion = CURRENT
+        .scope(context.clone(), async { Completion::new(collector) })
+        .await;
+    drop(completion);
+    context
+        .record_unhandled(store.clone(), None, StatusCode::BAD_GATEWAY)
+        .await;
+    let event = recorded(&store).await;
+    assert_eq!(event.event_id, context.id);
+    assert_eq!(event.status_code, 499);
+}

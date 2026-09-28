@@ -1,0 +1,283 @@
+//! One terminal request record, with ordered attempts and explicit accounting.
+use llm_access_core::{
+    store::{RequestUsageAccounting, UsageRollupBatch},
+    usage::UsageBody,
+};
+
+use super::*;
+
+pub(super) struct Outcome {
+    status: u16,
+    error: Option<String>,
+    streaming: bool,
+    finished_at: Option<Instant>,
+}
+
+impl Default for Outcome {
+    fn default() -> Self {
+        Self {
+            status: 499,
+            error: Some("Client disconnected before the request completed".into()),
+            streaming: false,
+            finished_at: None,
+        }
+    }
+}
+
+pub(super) struct Completion {
+    store: Arc<ChainStore>,
+}
+
+impl Completion {
+    pub fn new(store: Arc<ChainStore>) -> Self {
+        super::super::super::request_usage::claim_recording();
+        Self {
+            store,
+        }
+    }
+
+    fn finish(&self, status: u16, error: Option<String>) {
+        let mut outcome = self.store.outcome.lock();
+        outcome.status = status;
+        outcome.error = error;
+        outcome.finished_at = Some(Instant::now());
+    }
+
+    pub fn respond(self, response: Response) -> Response {
+        let streaming = response
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        if !streaming {
+            self.finish(response.status().as_u16(), None);
+            return response;
+        }
+        self.store.outcome.lock().streaming = true;
+        let (parts, body) = response.into_parts();
+        let http_status = parts.status.as_u16();
+        let body = async_stream::stream! {
+            let mut chunks = body.into_data_stream();
+            let mut decoder = llm_access_support::sse::SseDecoder::new(16 * 1024 * 1024);
+            let mut completed = false;
+            let mut failure = None;
+            while let Some(chunk) = chunks.next().await {
+                match chunk {
+                    Ok(chunk) => {
+                        match decoder.push(&chunk) {
+                            Ok(events) => for event in events {
+                                use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
+                                if let SsePreludeDecision::Failure(status, message) = classify_sse_attempt(&event, Default::default(), false) {
+                                    failure = Some((status, message));
+                                }
+                                let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+                                let kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("");
+                                completed |= matches!(kind, "response.completed" | "message_stop") || event.data.trim() == "[DONE]";
+                                if kind == "response.incomplete" {
+                                    failure = Some((502, "Request stream was incomplete".into()));
+                                }
+                            },
+                            Err(error) => failure = Some((502, error.to_string())),
+                        }
+                        if let Some((status, message)) = &failure {
+                            self.finish(*status, Some(message.clone()));
+                        } else if completed {
+                            // A consumer can stop polling after receiving the terminal frame.
+                            self.finish(http_status, None);
+                        }
+                        yield Ok::<Bytes, axum::Error>(chunk);
+                    },
+                    Err(error) => {
+                        self.finish(502, Some(error.to_string()));
+                        yield Err(error);
+                        return;
+                    },
+                }
+            }
+            // Dropping the inner body releases its provider finalizer first.
+            drop(chunks);
+            if let Some((status, message)) = failure {
+                self.finish(status, Some(message));
+            } else if (completed && decoder.finish().is_ok()) || http_status >= 400 {
+                self.finish(http_status, None);
+            } else {
+                self.finish(502, Some("Request stream ended before completion".into()));
+            }
+        };
+        Response::from_parts(parts, Body::from_stream(body))
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // Record the response/cancellation time independently of delayed usage.
+        self.store
+            .outcome
+            .lock()
+            .finished_at
+            .get_or_insert_with(Instant::now);
+    }
+}
+
+impl ChainStore {
+    fn complete_usage(&mut self) -> anyhow::Result<UsageEvent> {
+        let events = std::mem::take(self.events.get_mut());
+        let attempts: Vec<_> = events.values().cloned().collect();
+        let mut event = attempts
+            .last()
+            .cloned()
+            .unwrap_or_else(|| self.base.clone());
+        let original_outcome = event.status_code;
+        let outcome = self.outcome.get_mut();
+        event.event_id.clone_from(&self.root.request_usage_event_id);
+        event.created_at_ms = self.base.created_at_ms;
+        event.model.clone_from(&self.base.model);
+        event
+            .request_headers_json
+            .clone_from(&self.base.request_headers_json);
+        event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
+        event.status_code = i64::from(outcome.status);
+        event.timing.latency_ms = Some(
+            outcome
+                .finished_at
+                .unwrap_or_else(Instant::now)
+                .duration_since(self.started)
+                .as_millis()
+                .min(i64::MAX as u128) as i64,
+        );
+        if outcome.streaming {
+            event.timing.stream_finish_ms = event.timing.latency_ms;
+            event.stream.stream_completed_cleanly = Some(outcome.status < 400);
+            event.stream.downstream_disconnect = Some(outcome.status == 499);
+        }
+        if let Some(error) = &outcome.error {
+            event.error_message = Some(error.clone());
+            if event.error_class.is_none() || original_outcome != i64::from(outcome.status) {
+                event.error_class = Some(
+                    if outcome.status == 499 {
+                        "downstream_disconnected"
+                    } else {
+                        "request_chain_failed"
+                    }
+                    .into(),
+                );
+            }
+        } else if outcome.status < 400 {
+            event.error_message = None;
+            event.error_class = None;
+            event.error_body = None;
+        } else if original_outcome < 400 || event.error_message.is_none() {
+            event.error_message = Some(format!("Request failed with HTTP {}", outcome.status));
+        }
+        event.input_uncached_tokens = 0;
+        event.input_cached_tokens = 0;
+        event.output_tokens = 0;
+        event.billable_tokens = 0;
+        let mut credits = None;
+        for attempt in &attempts {
+            event.input_uncached_tokens = event
+                .input_uncached_tokens
+                .saturating_add(attempt.input_uncached_tokens);
+            event.input_cached_tokens = event
+                .input_cached_tokens
+                .saturating_add(attempt.input_cached_tokens);
+            event.output_tokens = event.output_tokens.saturating_add(attempt.output_tokens);
+            event.billable_tokens = event
+                .billable_tokens
+                .saturating_add(attempt.billable_tokens);
+            if let Some(value) = attempt
+                .credit_usage
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                credits = Some(credits.unwrap_or(0.0) + value);
+            }
+        }
+        event.credit_usage = credits.map(|v| v.to_string());
+        let mut diagnostics = event
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let mut accounting = UsageRollupBatch::from_usage_events(
+            self.root.chain_id.clone(),
+            None,
+            self.base.created_at_ms,
+            &attempts,
+        )?;
+        let key = accounting
+            .deltas
+            .pop()
+            .unwrap_or(llm_access_core::store::KeyUsageRollupDelta::from_usage_event(&self.base)?);
+        anyhow::ensure!(accounting.deltas.is_empty(), "request contains multiple source keys");
+        diagnostics["request_accounting"] = serde_json::to_value(RequestUsageAccounting {
+            key,
+            accounts: accounting.account_model_deltas,
+        })?;
+        diagnostics["billing_scope"] = json!("request");
+        diagnostics["codex_request_chain"] = json!({
+            "chain_id": self.root.chain_id,
+            "request_usage_event_id": self.root.request_usage_event_id,
+            "record_kind": "request",
+            "complete": true,
+            "attempt_count": attempts.len(),
+            "attempts": events.iter().map(|(index, attempt)| {
+                let mut detail = attempt.routing_diagnostics_json.as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                if let Some(object) = detail.as_object_mut() { object.remove("codex_request_chain"); }
+                json!({
+                    "attempt": index,
+                    "id": attempt.event_id,
+                    "account_name": attempt.account_name,
+                    "model": attempt.model,
+                    "mapped_model": attempt.mapped_model,
+                    "status_code": attempt.status_code,
+                    "error_class": attempt.error_class,
+                    "error_message": attempt.error_message,
+                    "latency_ms": attempt.timing.latency_ms,
+                    "stream_completed_cleanly": attempt.stream.stream_completed_cleanly,
+                    "downstream_disconnect": attempt.stream.downstream_disconnect,
+                    "input_uncached_tokens": attempt.input_uncached_tokens,
+                    "input_cached_tokens": attempt.input_cached_tokens,
+                    "output_tokens": attempt.output_tokens,
+                    "billable_tokens": attempt.billable_tokens,
+                    "usage_missing": attempt.usage_missing,
+                    "credit_usage": attempt.credit_usage,
+                    "credit_usage_missing": attempt.credit_usage_missing,
+                    "quota_failover_count": attempt.quota_failover_count,
+                    "retry": attempt.retry,
+                    "upstream_request": attempt.upstream_request,
+                    "routing_diagnostics_json": detail,
+                })
+            }).collect::<Vec<_>>(),
+        });
+        event.routing_diagnostics_json = Some(diagnostics.to_string());
+        Ok(event)
+    }
+}
+
+impl Drop for ChainStore {
+    fn drop(&mut self) {
+        // Provider stream finalizers own Arc<ChainStore> too. The last reference
+        // therefore sees their real usage without a timeout or a second write.
+        let event = match self.complete_usage() {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::error!(%error, "failed to consolidate request usage");
+                return;
+            },
+        };
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            if let Err(error) = inner.apply_usage_rollup_owned(event).await {
+                tracing::error!(%error, "failed to persist complete request usage");
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

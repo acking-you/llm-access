@@ -1,5 +1,7 @@
 //! Ordered model failover, including failures after streaming text begins.
-//! Every attempt retains its own usage pair and shares the invocation identity.
+//! Attempts share invocation identity. The outer Codex recorder consolidates
+//! source observations while managed providers retain their actual cost
+//! records.
 
 use super::*;
 

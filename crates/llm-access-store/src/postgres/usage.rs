@@ -266,7 +266,7 @@ impl PostgresControlRepository {
             return Ok(());
         }
         let deltas = aggregate_usage_rollup_deltas(events)?;
-        let account_model_deltas = aggregate_account_model_usage_rollup_deltas(events);
+        let account_model_deltas = aggregate_account_model_usage_rollup_deltas(events)?;
         let skipped = self.upsert_usage_rollup_deltas(&deltas).await?;
         if let Some(cache) = self.local_dispatch() {
             for delta in &deltas {
@@ -706,22 +706,21 @@ impl PostgresControlRepository {
 
 fn aggregate_account_model_usage_rollup_deltas(
     events: &[UsageEvent],
-) -> Vec<AccountModelUsageRollupDelta> {
+) -> anyhow::Result<Vec<AccountModelUsageRollupDelta>> {
     let mut deltas = std::collections::BTreeMap::<
         (String, String, String, String),
         AccountModelUsageRollupDelta,
     >::new();
     for event in events {
-        let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) else {
-            continue;
-        };
-        let key = delta.aggregation_key();
-        deltas
-            .entry(key)
-            .and_modify(|current| current.add_assign(&delta))
-            .or_insert(delta);
+        for delta in AccountModelUsageRollupDelta::all_from_usage_event(event)? {
+            let key = delta.aggregation_key();
+            deltas
+                .entry(key)
+                .and_modify(|current| current.add_assign(&delta))
+                .or_insert(delta);
+        }
     }
-    deltas.into_values().collect()
+    Ok(deltas.into_values().collect())
 }
 
 fn account_model_row_count(deltas: &[AccountModelUsageRollupDelta]) -> usize {

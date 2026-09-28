@@ -62,3 +62,20 @@ test("long primary chains follow each successor once and retain the request owne
   assert.equal(requestChainOutcome(rows).eventId, "p14");
   assert.equal(requestChainIds({ attempt_usage_event_ids: Array.from({length: 14}, (_,n) => `p${n}`) }).length, 14);
 });
+
+
+test("complete request exposes embedded attempts without fetching nonexistent Usage rows", async () => {
+  const row = { id: "root", status_code: 200, mapped_model: "gpt", routing_diagnostics_json: { codex_request_chain: { chain_id: "c", record_kind: "request", complete: true, request_usage_event_id: "root", attempts: [attempt(0, 401), attempt(1, 200)] } } };
+  const chain = row.routing_diagnostics_json.codex_request_chain;
+  const rows = await loadRequestChain(chain, row, async () => { assert.fail("embedded attempts must not be fetched"); });
+  assert.equal(rows.length, 1);
+  assert.equal(requestChainOutcome(rows).tone, "success");
+  assert.equal(requestChainOutcome(rows).eventId, "root");
+  assert.equal(requestChainOutcome([{ ...row, status_code: 503 }]).tone, "danger");
+  assert.match(requestChainOutcome([{ ...row, status_code: 499 }]).label, /中断/);
+  const provider = { ...attempt(1, 200), id: "provider" };
+  const calls = [];
+  const fromProvider = await loadRequestChain({ chain_id: "c", request_usage_event_id: "root", attempt_usage_event_ids: ["root", "not-an-event"] }, provider, async id => { calls.push(id); return row; });
+  assert.deepEqual(calls, ["root"]);
+  assert.equal(requestChainOutcome(fromProvider).eventId, "root");
+});

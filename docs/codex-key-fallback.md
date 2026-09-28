@@ -43,7 +43,9 @@ Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不
 
 ## Usage 溯源
 
-每次模型尝试沿用源/内部两侧的独立 Usage：源 Key 记录用户侧 token/计费，内部 Key 记录实际 provider 账号、成本及账号重试；失败记录与成功记录都保留。连接失败等尚未进入目标服务的尝试只有源记录。
+A Codex request writes one source-key Usage record for the entire automatic fallback chain. Its ID matches the public `x-llm-usage-id`; its status, error and stream outcome describe the final request result. The original request body appears once. `codex_request_chain.attempts` retains ordered failures, successes, models, accounts, token counts and routing diagnostics inside that record. Attempt IDs are correlation IDs, not separate Usage-detail URLs.
+
+Managed providers continue to record their actual internal account costs. `request_accounting` preserves the source key and native account/model pricing deltas from every billable attempt, including partial failed generations; fallback observations are excluded from source-key charges. Consolidation therefore changes request/error counts without changing quota accounting or upstream costs. The request is persisted after the response ends (or is cancelled) and all provider usage finalizers have finished. Old per-attempt records remain readable; this change does not rewrite historical Usage.
 
 - `special_request_type`: `codex_key_fallback` / `codex_key_fallback_provider`。
 - `moderation_fallback.trace.trigger`: `key_route`（主动路由）；`key_route_review` 仅用于旧版审核记录或被其他请求显式选作复核模型的内部调用；原审核拒绝回退仍为 `moderation`。

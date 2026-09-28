@@ -1,10 +1,10 @@
 //! One owner for Codex primary failure, model fallback and request-log
 //! identity.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     sync::{atomic::AtomicBool, Arc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use futures_util::StreamExt;
 use llm_access_core::{
     provider::ProviderType,
     store::{AdminRuntimeConfig, AuthenticatedKey, ControlStore},
-    usage::{UsageBody, UsageEvent, UsageRequestChain},
+    usage::{UsageEvent, UsageRequestChain},
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -26,6 +26,8 @@ use super::{
     super::{errors::summarize_error_bytes, ProviderDispatchDeps},
     graph_plan::Segment,
 };
+
+mod usage;
 
 #[derive(Clone)]
 pub(crate) struct AutomaticRequest {
@@ -191,6 +193,8 @@ pub async fn dispatch_codex_proxy(
     };
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
+    let endpoint = super::super::codex_auth::normalized_codex_gateway_path(parts.uri.path())
+        .unwrap_or_else(|| parts.uri.path().into());
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -201,7 +205,30 @@ pub async fn dispatch_codex_proxy(
         observed_notify: tokio::sync::Notify::new(),
         relay_failure: Mutex::new(HashMap::new()),
         progress: progress.clone(),
+        events: Mutex::new(BTreeMap::new()),
+        outcome: Mutex::new(usage::Outcome::default()),
+        started: Instant::now(),
+        base: UsageEvent {
+            event_id: chain.request_usage_event_id.clone(),
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            provider_type: ProviderType::Codex,
+            key_id: key.key_id.clone(),
+            key_name: key.key_name.clone(),
+            request_method: parts.method.to_string(),
+            request_url: parts.uri.to_string(),
+            protocol_family: super::super::codex_auth::codex_protocol_family_for_endpoint(
+                &endpoint,
+            ),
+            endpoint,
+            request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
+            request_headers_json: llm_access_codex::request::serialize_headers_json(&parts.headers),
+            model: serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|value| value["model"].as_str().map(str::to_owned)),
+            ..Default::default()
+        },
     });
+    let completion = usage::Completion::new(journal.clone());
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
         chain,
@@ -228,6 +255,10 @@ pub async fn dispatch_codex_proxy(
         segment,
         segments,
     };
+    completion.respond(resolve_initial_response(response, pending).await)
+}
+
+async fn resolve_initial_response(response: Response, pending: PendingFallback) -> Response {
     if !pending.segment.is_native()
         && (pending.segments.is_empty()
             || pending
@@ -358,6 +389,7 @@ impl PendingFallback {
                         .unwrap_or_else(|| parts.uri.path().into());
                 let mut rejected_diagnostics = automatic.diagnostics.clone();
                 rejected_diagnostics["codex_request_chain"] = json!(automatic.chain);
+                rejected_diagnostics["codex_chain_synthetic"] = json!(true);
                 journal
                     .apply_usage_rollup_owned(UsageEvent {
                         event_id: current_id.clone(),
@@ -393,6 +425,9 @@ impl PendingFallback {
                 .get(&current_id)
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
+                diagnostics.remove("codex_chain_synthetic");
+            }
             if segment.is_native() {
                 if automatic.diagnostics["codex_primary_error_class"] == "turn_state_unavailable" {
                     automatic.trigger = "turn_state_unavailable";
@@ -601,9 +636,8 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     Response::from_parts(parts, Body::from_stream(body))
 }
 
-/// Every source attempt uses this request-scoped journal adapter. Full payloads
-/// belong to the first source event; later attempts retain only links and
-/// errors.
+/// Collect attempts in memory; persist one complete request after all provider
+/// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
     inner: Arc<dyn ControlStore>,
     original: Bytes,
@@ -614,6 +648,10 @@ struct ChainStore {
     observed_notify: tokio::sync::Notify,
     relay_failure: Mutex<HashMap<String, (u16, String)>>,
     progress: Arc<Mutex<usize>>,
+    events: Mutex<BTreeMap<usize, UsageEvent>>,
+    outcome: Mutex<usage::Outcome>,
+    started: Instant,
+    base: UsageEvent,
 }
 
 #[async_trait]
@@ -681,49 +719,41 @@ impl ControlStore for ChainStore {
             diagnostics["codex_primary_error_class"] = json!(event.error_class);
         }
         diagnostics["codex_request_chain"] = serde_json::to_value(&chain)?;
-        // Guard late finalization and local rejection synthesis with one
-        // journal owner per attempt; no duplicate full request can escape.
-        if self
-            .observed
-            .lock()
-            .insert(event.event_id.clone(), diagnostics.clone())
-            .is_some()
-        {
-            return Ok(());
-        }
-        self.observed_notify.notify_one();
-        if chain.attempt == 0 {
-            if event.status_code >= 400
-                || diagnostics["codex_key_route"]["mode"] == "model_chain"
-                || event.stream.stream_completed_cleanly == Some(false)
+        // A local rejection placeholder may precede a delayed provider
+        // finalizer. Replace that placeholder so actual usage is never lost;
+        // repeated real finalizations still contribute exactly once.
+        let mut observed = self.observed.lock();
+        if let Some(previous) = observed.get(&event.event_id) {
+            if previous["codex_chain_synthetic"] != true
+                || diagnostics["codex_chain_synthetic"] == true
             {
-                event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
+                return Ok(());
             }
-            // One root event is not sufficient if its three body fields each
-            // serialize the complete request. Keep exactly one canonical copy
-            // before the event enters any journal/backlog/analytics writer.
-            if event.full_request_json.is_none() {
-                event.full_request_json = event.client_request_body_json.take();
-            }
-            event.client_request_body_json = None;
-            event.upstream_request_body_json = None;
-            if let Some(preview) = &mut event.last_message_content {
-                if let Some((end, _)) = preview.char_indices().nth(2048) {
-                    preview.truncate(end);
-                }
-            }
-        } else {
-            event.client_request_body_json = None;
-            event.full_request_json = None;
-            event.upstream_request_body_json = None;
-            event.request_headers_json = "{}".into();
-            event.last_message_content = None;
-            event.response_body = None;
-            event.error_body = None;
         }
-        diagnostics["codex_request_chain"] = serde_json::to_value(chain)?;
+        observed.insert(event.event_id.clone(), diagnostics.clone());
+        // The original body is owned once by this collector, never per attempt.
+        event.client_request_body_json = None;
+        event.full_request_json = None;
+        event.upstream_request_body_json = None;
+        event.request_headers_json = "{}".into();
+        if let Some(preview) = &mut event.last_message_content {
+            if let Some((end, _)) = preview.char_indices().nth(2048) {
+                preview.truncate(end);
+            }
+        }
         event.routing_diagnostics_json = Some(diagnostics.to_string());
-        self.inner.apply_usage_rollup_owned(event).await
+        let mut events = self.events.lock();
+        events.insert(chain.attempt, event);
+        if let Some(last) = events.keys().next_back().copied() {
+            for (_, earlier) in events.range_mut(..last) {
+                earlier.response_body = None;
+                earlier.error_body = None;
+            }
+        }
+        drop(events);
+        drop(observed);
+        self.observed_notify.notify_one();
+        Ok(())
     }
     async fn record_codex_image_key_usage(
         &self,

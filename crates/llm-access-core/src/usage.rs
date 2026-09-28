@@ -39,7 +39,8 @@ fn default_fallback_trigger() -> String {
 
 /// Correlation and request-payload ownership for an entire Codex fallback
 /// chain. Model IDs and the next possible primary ID are reserved before
-/// dispatch; only executed attempts have records.
+/// dispatch. Executed attempts are embedded in one terminal source record;
+/// managed-provider cost records retain these links to their request owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRequestChain {
     /// Stable logical request identity, independent of any one provider hop.

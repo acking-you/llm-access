@@ -188,6 +188,11 @@ pub(crate) async fn middleware(
 pub(super) fn current_id() -> Option<String> {
     CURRENT.try_with(|c| c.id.clone()).ok()
 }
+
+/// A request-scoped recorder now owns every terminal path, including drop.
+pub(super) fn claim_recording() {
+    let _ = CURRENT.try_with(|context| context.recorded.store(true, Ordering::Release));
+}
 pub(super) fn unrecorded_id() -> Option<String> {
     CURRENT
         .try_with(|c| (!c.recorded.load(Ordering::Acquire)).then(|| c.id.clone()))

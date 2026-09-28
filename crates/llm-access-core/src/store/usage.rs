@@ -60,6 +60,14 @@ pub struct AccountModelUsageRollupDelta {
 }
 
 impl AccountModelUsageRollupDelta {
+    /// Account costs retained by a complete request, including failed attempts.
+    pub fn all_from_usage_event(event: &UsageEvent) -> anyhow::Result<Vec<Self>> {
+        if let Some(accounting) = RequestUsageAccounting::from_usage_event(event)? {
+            return Ok(accounting.accounts);
+        }
+        Ok(Self::from_usage_event(event).into_iter().collect())
+    }
+
     /// Build an account/model delta when the event has an upstream account.
     pub fn from_usage_event(event: &UsageEvent) -> Option<Self> {
         if is_codex_fallback_observation(event) {
@@ -233,6 +241,9 @@ impl AccountModelUsageRollupDelta {
 impl KeyUsageRollupDelta {
     /// Build a single-key rollup delta from one raw usage event.
     pub fn from_usage_event(event: &UsageEvent) -> anyhow::Result<Self> {
+        if let Some(accounting) = RequestUsageAccounting::from_usage_event(event)? {
+            return Ok(accounting.key);
+        }
         if is_codex_fallback_observation(event) {
             return Ok(Self {
                 key_id: event.key_id.clone(),
@@ -315,6 +326,34 @@ impl KeyUsageRollupDelta {
     }
 }
 
+/// Explicit billing provenance for one request spanning several upstreams.
+/// Stored with request diagnostics so replay retains the original account and
+/// pricing boundaries even though analytics receives just one request event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RequestUsageAccounting {
+    /// The source key's actual charges, excluding fallback observations.
+    pub key: KeyUsageRollupDelta,
+    /// Account/model costs from each billable upstream attempt.
+    pub accounts: Vec<AccountModelUsageRollupDelta>,
+}
+
+impl RequestUsageAccounting {
+    fn from_usage_event(event: &UsageEvent) -> anyhow::Result<Option<Self>> {
+        let Some(raw) = event
+            .routing_diagnostics_json
+            .as_deref()
+            .filter(|raw| raw.contains("\"request_accounting\""))
+        else {
+            return Ok(None);
+        };
+        let diagnostics: serde_json::Value = serde_json::from_str(raw)?;
+        let Some(value) = diagnostics.get("request_accounting") else { return Ok(None) };
+        let accounting: Self = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(accounting.key.key_id == event.key_id, "request accounting key mismatch");
+        Ok(Some(accounting))
+    }
+}
+
 // The source event preserves target token counts for inspection; it represents
 // no Codex upstream work. The linked provider event owns account/key cost.
 fn is_codex_fallback_observation(event: &UsageEvent) -> bool {
@@ -387,7 +426,7 @@ impl UsageRollupBatch {
                     .and_modify(|current| current.add_assign(&delta))
                     .or_insert(delta);
             }
-            if let Some(delta) = AccountModelUsageRollupDelta::from_usage_event(event) {
+            for delta in AccountModelUsageRollupDelta::all_from_usage_event(event)? {
                 let key = delta.aggregation_key();
                 account_model_deltas
                     .entry(key)
@@ -1000,6 +1039,83 @@ mod tests {
                 .expect("primary")
                 .billable_tokens,
             15
+        );
+    }
+
+    #[test]
+    fn complete_request_replay_preserves_attempt_costs_and_counts_one_request() {
+        let native = UsageEvent {
+            provider_type: ProviderType::Codex,
+            key_id: "source".into(),
+            model: Some("gpt-6-astra".into()),
+            account_name: Some("native-a".into()),
+            created_at_ms: 100,
+            input_uncached_tokens: 280_000,
+            output_tokens: 20,
+            billable_tokens: 280_020,
+            ..Default::default()
+        };
+        let next_native = UsageEvent {
+            account_name: Some("native-b".into()),
+            created_at_ms: 200,
+            input_uncached_tokens: 100,
+            output_tokens: 30,
+            billable_tokens: 130,
+            ..native.clone()
+        };
+        let fallback = UsageEvent {
+            account_name: Some("fallback:cursor".into()),
+            created_at_ms: 300,
+            input_uncached_tokens: 800,
+            output_tokens: 50,
+            billable_tokens: 0,
+            routing_diagnostics_json: Some(r#"{"billing_scope":"fallback_observation"}"#.into()),
+            ..native.clone()
+        };
+        let before = UsageRollupBatch::from_usage_events("before".into(), None, 400, &[
+            native,
+            next_native,
+            fallback.clone(),
+        ])
+        .expect("original accounting");
+        let accounting = super::RequestUsageAccounting {
+            key: before.deltas[0].clone(),
+            accounts: before.account_model_deltas.clone(),
+        };
+        let request = UsageEvent {
+            event_id: "one-request".into(),
+            input_uncached_tokens: 280_900,
+            output_tokens: 100,
+            billable_tokens: 280_150,
+            routing_diagnostics_json: Some(
+                serde_json::json!({"billing_scope":"request", "request_accounting":accounting})
+                    .to_string(),
+            ),
+            ..fallback
+        };
+        let replayed = UsageRollupBatch::from_usage_events(
+            "after".into(),
+            None,
+            400,
+            std::slice::from_ref(&request),
+        )
+        .expect("replay");
+        assert_eq!(replayed.source_event_count, 1);
+        assert_eq!(replayed.deltas, before.deltas);
+        assert_eq!(replayed.account_model_deltas, before.account_model_deltas);
+        assert_eq!(replayed.account_model_deltas.len(), 2);
+        assert_ne!(
+            replayed.account_model_deltas[0].pricing_tier,
+            replayed.account_model_deltas[1].pricing_tier
+        );
+        assert_eq!(replayed.last_used_at_ms_counts.len(), 1);
+        assert_eq!(replayed.last_used_at_ms_counts[0].count, 1);
+        let mismatched = UsageEvent {
+            key_id: "another-key".into(),
+            ..request
+        };
+        assert!(
+            UsageRollupBatch::from_usage_events("bad".into(), None, 400, &[mismatched]).is_err()
         );
     }
 

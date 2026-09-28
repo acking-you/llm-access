@@ -346,6 +346,7 @@ async fn custom_graph_retries_peers_then_next_stage_without_leaking_alias_or_cre
     let (status, reply) = invoke(state, "/v1/responses", false).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert!(reply.contains("hello"));
+    wait_for_usage_event_count(&store, 1).await;
     let calls = fixture.calls.lock().expect("valid test fixture");
     assert_eq!(calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(), ["a", "a", "b", "c"]);
     assert_eq!(calls[0].2["model"], "vendor-alias");
@@ -682,6 +683,7 @@ async fn inner_routes_retry_then_switch_transport_and_preserve_next_stage_model(
         setup(fixture.clone(), graph, &[("final", FallbackServiceProtocol::Responses)]).await;
     let (status, _) = invoke(state, "/v1/responses", false).await;
     assert_eq!(status, StatusCode::OK);
+    wait_for_usage_event_count(&store, 1).await;
     let calls = fixture.calls.lock().expect("calls");
     assert_eq!(
         calls
@@ -820,7 +822,7 @@ async fn explicit_fallback_entry_uses_custom_without_native_and_records_one_root
                     .expect("diagnostics"),
             )
             .expect("json");
-            assert_eq!(diag["codex_request_chain"]["attempt"], 0);
+            assert_eq!(request_attempts(&events[0]).len(), 1);
             assert_eq!(diag["fallback_graph"]["requested_model"], "gpt-5.5");
             assert_eq!(diag["graph_admission"]["validated"], true);
             server.abort();
@@ -860,21 +862,23 @@ async fn explicit_fallback_crosses_native_boundary_and_honors_terminal_policy() 
             if stop { vec!["a"] } else { vec!["a", "b"] }
         );
         drop(calls);
-        wait_for_usage_event_count(&store, if stop { 1 } else { 3 }).await;
+        wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), if stop { 1 } else { 3 });
-        let attempts: Vec<_> = events
-            .iter()
-            .map(|e| {
-                serde_json::from_str::<serde_json::Value>(
-                    e.routing_diagnostics_json.as_deref().expect("diag"),
-                )
-                .expect("json")["codex_request_chain"]["attempt"]
-                    .as_u64()
-                    .expect("attempt")
-            })
-            .collect();
-        assert_eq!(attempts, if stop { vec![0] } else { vec![0, 1, 2] });
+        assert_eq!(events.len(), 1);
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts.len(), if stop { 1 } else { 3 });
+        assert_eq!(
+            events[0].status_code,
+            if stop {
+                if stream {
+                    502
+                } else {
+                    503
+                }
+            } else {
+                200
+            }
+        );
         assert_eq!(
             events
                 .iter()
@@ -920,6 +924,7 @@ async fn explicit_fallback_custom_failure_reaches_real_native_pool_once() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("env lock");
     let fixture = Fixture {
         failures: Arc::new(HashSet::from(["a".into()])),
+        failure_status: Some(401),
         ..Default::default()
     };
     let (mut state, store, server) =
@@ -966,16 +971,20 @@ async fn explicit_fallback_custom_failure_reaches_real_native_pool_once() {
     );
     assert_eq!(calls[1].2["model"], "gpt-5.5", "external alias must not leak into Codex");
     drop(calls);
-    wait_for_usage_event_count(&store, 2).await;
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("events");
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[1].account_name.as_deref(), Some("native-graph"));
+    assert_eq!(events.len(), 1);
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status_code"], 401);
+    assert_eq!(attempts[1]["status_code"], 200);
+    assert_eq!(events[0].account_name.as_deref(), Some("native-graph"));
     let diag: serde_json::Value =
-        serde_json::from_str(events[1].routing_diagnostics_json.as_deref().expect("diag"))
+        serde_json::from_str(events[0].routing_diagnostics_json.as_deref().expect("diag"))
             .expect("json");
     assert_eq!(diag["fallback_graph"]["node_id"], "codex");
     assert_ne!(diag["billing_scope"], "fallback_observation");
-    assert_eq!(diag["codex_request_chain"]["attempt"], 1);
+    assert_eq!(diag["codex_request_chain"]["record_kind"], "request");
     server.abort();
 }
 
@@ -1029,22 +1038,13 @@ async fn native_pool_transient_errors_skip_accounts_only_when_a_next_layer_exist
                 "{code}"
             );
             drop(calls);
-            wait_for_usage_event_count(&store, if next_layer { 3 } else { 2 }).await;
+            wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("events");
-            assert_eq!(events[1].status_code, i64::from(code));
-            if next_layer {
-                let diag: serde_json::Value = serde_json::from_str(
-                    events[2]
-                        .routing_diagnostics_json
-                        .as_deref()
-                        .expect("diagnostics"),
-                )
-                .expect("JSON");
-                assert_eq!(
-                    diag["codex_request_chain"]["previous_usage_event_id"],
-                    events[1].event_id
-                );
-            }
+            assert_eq!(events.len(), 1);
+            let attempts = request_attempts(&events[0]);
+            assert_eq!(attempts.len(), if next_layer { 3 } else { 2 });
+            assert_eq!(attempts[1]["status_code"], code);
+            assert_eq!(events[0].status_code, if next_layer { 200 } else { i64::from(code) });
             server.abort();
         }
     }

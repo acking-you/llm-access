@@ -13,7 +13,13 @@ export function usagePermalink(origin: string, id: string): string {
   return `${origin}/console/usage?${new URLSearchParams({ usage_id: id })}`;
 }
 
+export function requestChainAttempts(row: JsonObject): JsonObject[] | null {
+  const chain = object(usageDiagnostics(row).codex_request_chain);
+  return chain.record_kind === "request" && Array.isArray(chain.attempts) ? chain.attempts.map(object) : null;
+}
+
 export function requestChainIds(chain: JsonObject): string[] {
+  if (chain.record_kind === "request") return typeof chain.request_usage_event_id === "string" ? [chain.request_usage_event_id] : [];
   const ids = Array.isArray(chain.attempt_usage_event_ids) ? chain.attempt_usage_event_ids : [];
   return [...new Set([chain.request_usage_event_id, chain.previous_usage_event_id, ...ids].filter((id): id is string => typeof id === "string" && id.length > 0))];
 }
@@ -21,9 +27,24 @@ export function requestChainIds(chain: JsonObject): string[] {
 /** Each finalized primary can introduce its next hop. Follow those links once,
  * in small batches, without reloading the canonical full request. */
 export async function loadRequestChain(chain: JsonObject, event: JsonObject, fetchEvent: (id: string) => Promise<JsonObject>, active: () => boolean = () => true): Promise<JsonObject[]> {
+  if (requestChainAttempts(event)) return [event];
   const found = new Map<string, JsonObject>([[String(event.id), event]]);
   const requested = new Set<string>([String(event.id)]);
   const pending = new Set(requestChainIds(chain));
+  // Internal provider records point to the complete request. Resolve that owner
+  // before looking up attempt IDs from records written by earlier versions.
+  if (typeof chain.request_usage_event_id === "string" && chain.request_usage_event_id !== event.id) {
+    requested.add(chain.request_usage_event_id);
+    try {
+      const owner = { ...await fetchEvent(chain.request_usage_event_id), id: chain.request_usage_event_id };
+      const next = object(usageDiagnostics(owner).codex_request_chain);
+      if (next.chain_id === chain.chain_id) {
+        if (requestChainAttempts(owner)) return [owner];
+        found.set(owner.id, owner);
+        requestChainIds(next).forEach(id => pending.add(id));
+      }
+    } catch { /* Historical owner may have expired; remaining links are useful. */ }
+  }
   while (active()) {
     const batch = [...pending].filter(id => !requested.has(id)).slice(0, 8);
     if (!batch.length) break;
@@ -53,6 +74,15 @@ export function requestChainRole(row: JsonObject): string {
 
 /** Missing IDs can be unexecuted or not yet synchronized, never proof of failure. */
 export function requestChainOutcome(rows: JsonObject[]): { label: string; description: string; tone: Tone; eventId?: string } {
+  const complete = rows.find(row => requestChainAttempts(row) !== null);
+  if (complete) {
+    const status = Number(complete.status_code);
+    const eventId = typeof complete.id === "string" ? complete.id : undefined;
+    const count = requestChainAttempts(complete)!.length;
+    if (status === 499 || complete.downstream_disconnect === true) return { label: "请求已中断", description: "客户端在请求完成前断开连接；已执行的尝试保留在下方。", tone: "warning", eventId };
+    if (status >= 200 && status < 300 && !complete.error_message && complete.stream_completed_cleanly !== false) return { label: count > 1 ? "整条请求成功 · Fallback 已完成" : "整条请求成功", description: `最终模型：${complete.mapped_model || complete.model || "未记录"} · HTTP ${status}。共 ${count} 次尝试，仅计为一次请求。`, tone: "success", eventId };
+    return { label: "整条请求失败", description: `最终 HTTP ${status}。下方保留各次尝试及失败原因。`, tone: "danger", eventId };
+  }
   const ordered = [...rows].sort((a, b) => Number(object(usageDiagnostics(a).codex_request_chain).attempt ?? 0) - Number(object(usageDiagnostics(b).codex_request_chain).attempt ?? 0));
   const last = ordered.at(-1);
   const pending = { label: "最终结果待同步", description: "目前只有部分尝试记录；可刷新链路查看后续结果。", tone: "warning" as Tone };

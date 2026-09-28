@@ -268,6 +268,7 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
             if endpoint.ends_with("/compact") { StatusCode::NOT_FOUND } else { StatusCode::OK };
         assert_eq!(status, expected, "{endpoint}: {}", String::from_utf8_lossy(&response_body));
         assert_eq!(codex_calls.load(Ordering::SeqCst), 0, "no ticket must not call Codex");
+        wait_for_usage_event_count(&store, index + 1).await;
     }
     {
         let calls = calls.lock().expect("calls");
@@ -276,27 +277,11 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
             assert_eq!(headers[MODERATION_FALLBACK_TRIGGER_HEADER], "turn_state_unavailable");
         }
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 15);
-        for chain in events.chunks(3) {
-            assert!(chain[0].full_request_json.is_some());
-            assert_eq!(
-                chain
-                    .iter()
-                    .map(|event| usize::from(event.client_request_body_json.is_some())
-                        + usize::from(event.full_request_json.is_some())
-                        + usize::from(event.upstream_request_body_json.is_some()))
-                    .sum::<usize>(),
-                1,
-                "exactly one full body field across all account/model attempts"
-            );
-            assert!(chain[1..]
-                .iter()
-                .all(|event| event.client_request_body_json.is_none()
-                    && event.full_request_json.is_none()
-                    && event.upstream_request_body_json.is_none()));
-            let first: serde_json::Value =
-                serde_json::from_str(chain[0].routing_diagnostics_json.as_deref().expect("diag"))
-                    .expect("json");
+        assert_eq!(events.len(), 5);
+        for event in events.iter() {
+            let attempts = request_attempts(event);
+            assert_eq!(attempts.len(), 3);
+            let first = &attempts[0]["routing_diagnostics_json"];
             let skips = first["codex_session_events"]
                 .as_array()
                 .expect("account skips")
@@ -309,32 +294,11 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
                     .as_array()
                     .expect("ticket attempts")
                     .len(),
-                MISSING_ACCOUNTS + 1,
-                "all Codex candidates precede model fallback"
+                MISSING_ACCOUNTS + 1
             );
             assert!(skips
                 .iter()
                 .all(|event| event["upstream_attempted"] == false));
-            for (index, event) in chain.iter().enumerate() {
-                let diag: serde_json::Value =
-                    serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
-                        .expect("json");
-                assert_eq!(
-                    diag["codex_request_chain"]["request_usage_event_id"],
-                    chain[0].event_id
-                );
-                assert_eq!(diag["codex_request_chain"]["attempt"], index);
-                assert_eq!(
-                    diag["codex_request_chain"]["chain_id"],
-                    first["codex_request_chain"]["chain_id"]
-                );
-                if index > 0 {
-                    assert_eq!(
-                        diag["codex_request_chain"]["previous_usage_event_id"],
-                        chain[index - 1].event_id
-                    );
-                }
-            }
         }
         let diag: serde_json::Value = serde_json::from_str(
             events
@@ -410,10 +374,10 @@ async fn missing_turn_state_enters_independent_chain_and_returns_to_codex_when_t
     assert_eq!(status, StatusCode::OK);
     assert_eq!(codex_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls.lock().expect("calls").len(), 10);
-    wait_for_usage_event_count(store.as_ref(), 16).await;
+    wait_for_usage_event_count(store.as_ref(), 6).await;
     {
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 16, "account skips share one primary Usage");
+        assert_eq!(events.len(), 6, "account skips share one primary Usage");
         let event = events.last().expect("Codex success");
         assert!(event.error_message.is_none());
         let diag: serde_json::Value =
@@ -628,7 +592,7 @@ async fn chat_pool_fallback_preserves_client_reasoning_without_codex_defaults() 
 }
 
 #[tokio::test]
-async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and_records_each_attempt(
+async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and_records_one_request_with_attempts(
 ) {
     for endpoint in [
         "/v1/responses",
@@ -647,6 +611,7 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             let (status, body) = invoke(state, endpoint, false, "hello").await;
             assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
             assert!(body.contains("hello"));
+            wait_for_usage_event_count(&store, 1).await;
             let calls = calls.lock().expect("valid key fallback fixture");
             assert_eq!(calls.len(), if first_status == 200 { 1 } else { 2 });
             assert_eq!(calls[0].1["model"], "grok-4.7");
@@ -660,7 +625,11 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
                 .usage_events
                 .lock()
                 .expect("valid key fallback fixture");
-            assert_eq!(events.len(), calls.len() + 1);
+            assert_eq!(events.len(), 1);
+            let attempts = request_attempts(&events[0]);
+            assert_eq!(attempts.len(), calls.len() + 1);
+            assert_eq!(events[0].status_code, 200);
+            assert!(events[0].error_message.is_none());
             let last = events.last().expect("valid key fallback fixture");
             assert_eq!(last.model.as_deref(), Some("gpt-5.5"));
             assert_eq!(last.output_tokens, 5);
@@ -676,13 +645,13 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             assert_eq!(diag["moderation_fallback"]["review_id"], "");
             assert_eq!(diag["codex_key_route"]["codex_account_dispatch"], false);
             assert_eq!(last.billable_tokens, 0);
-            assert_eq!(diag["billing_scope"], "fallback_observation");
-            if events.len() == 3 {
-                assert_eq!(events[1].billable_tokens, 0);
+            assert_eq!(diag["billing_scope"], "request");
+            if attempts.len() == 3 {
+                assert_eq!(attempts[1]["billable_tokens"], 0);
                 assert_eq!(
                     diag["moderation_fallback_chain"]["previous_attempts"][0]
                         ["source_usage_event_id"],
-                    events[1].event_id
+                    attempts[1]["id"]
                 );
                 assert_eq!(
                     diag["moderation_fallback_chain"]["previous_attempts"][0]["status_code"],
@@ -710,11 +679,13 @@ async fn codex_key_fallback_streams_and_preserves_final_exhaustion_without_codex
         if second_status == 200 {
             assert!(body.contains("response.completed"));
         }
+        wait_for_usage_event_count(&store, 1).await;
         let events = store
             .usage_events
             .lock()
             .expect("valid key fallback fixture");
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 1);
+        assert_eq!(request_attempts(&events[0]).len(), 3);
         assert_eq!(
             events
                 .last()
@@ -767,6 +738,7 @@ async fn codex_key_fallback_skips_keyword_review_and_existing_bans_for_all_http_
                 .await
                 .expect("body");
             assert!(String::from_utf8_lossy(&body).contains("hello"));
+            wait_for_usage_event_count(&store, 1).await;
             let calls = calls.lock().expect("calls");
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].0[MODERATION_FALLBACK_TRIGGER_HEADER], "codex_primary_error");
@@ -774,9 +746,10 @@ async fn codex_key_fallback_skips_keyword_review_and_existing_bans_for_all_http_
                 .0
                 .contains_key(llm_access_core::usage::MODERATION_FALLBACK_REVIEW_HEADER));
             let events = store.usage_events.lock().expect("events");
-            assert_eq!(events.len(), 2);
+            assert_eq!(events.len(), 1);
+            assert_eq!(request_attempts(&events[0]).len(), 2);
             let diagnostics: serde_json::Value = serde_json::from_str(
-                events[1]
+                events[0]
                     .routing_diagnostics_json
                     .as_deref()
                     .expect("diagnostics"),
@@ -1077,30 +1050,22 @@ async fn codex_primary_errors_enter_chain_once_and_share_one_request_payload() {
         assert_eq!(result, StatusCode::OK, "primary {code}: {body}");
         assert_eq!(primary_calls.load(Ordering::SeqCst), 1, "no primary retry for {code}");
         assert_eq!(calls.lock().expect("calls").len(), 2);
+        wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 3, "{code}");
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.full_request_json.is_some())
-                .count(),
-            1
-        );
-        for (index, event) in events.iter().enumerate() {
-            let diag: serde_json::Value =
-                serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
-                    .expect("json");
-            assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], events[0].event_id);
-            if index > 0 {
-                assert_eq!(
-                    diag["codex_request_chain"]["previous_usage_event_id"],
-                    events[index - 1].event_id
-                );
-                assert_eq!(
-                    diag["moderation_fallback"]["trace"]["source_usage_event_id"],
-                    event.event_id
-                );
-            }
+        assert_eq!(events.len(), 1, "{code}");
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts[0]["status_code"].as_i64().expect("status") >= 400);
+        assert_eq!(attempts[1]["status_code"], 503);
+        assert_eq!(attempts[2]["status_code"], 200);
+        assert_eq!(events[0].status_code, 200);
+        assert!(events[0].error_message.is_none());
+        for attempt in &attempts[1..] {
+            assert_eq!(
+                attempt["routing_diagnostics_json"]["moderation_fallback"]["trace"]
+                    ["source_usage_event_id"],
+                attempt["id"]
+            );
         }
         server.abort();
     }
@@ -1152,8 +1117,11 @@ async fn codex_key_and_global_limits_enter_chain_and_all_chain_errors_surface_la
             let (result, _) = invoke(state, "/v1/responses", false, "hello").await;
             assert_eq!(result.as_u16(), last_status);
             assert_eq!(calls.lock().expect("calls").len(), 2);
+            wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("events");
-            assert_eq!(events.len(), 3);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].status_code, i64::from(last_status));
+            assert_eq!(request_attempts(&events[0]).len(), 3);
             assert_eq!(
                 events
                     .iter()
@@ -1256,59 +1224,22 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             assert!(wire.contains("hello"), "{wire}");
             assert!(!wire.contains("event: error"), "{wire}");
             assert!(!wire.contains("mid-stream failure"), "{wire}");
-            // Source stream guards journal on drop; wait only for their local
-            // test-store writes, not for an upstream timer.
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    if store.usage_events.lock().expect("events").len() == primary_attempts + 2 {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("all attempts journaled");
+            drop(stream);
+            wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("events");
+            assert_eq!(events.len(), 1);
+            let attempts = request_attempts(&events[0]);
+            assert_eq!(attempts.len(), primary_attempts + 2);
             assert_eq!(
-                events
+                attempts
                     .iter()
-                    .filter(|event| event.full_request_json.is_some())
-                    .count(),
-                1
-            );
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| event.status_code >= 400)
+                    .filter(|event| event["status_code"].as_i64().expect("status") >= 400)
                     .count(),
                 primary_attempts + 1
             );
-            let owner = events
-                .iter()
-                .find(|event| event.full_request_json.is_some())
-                .expect("owner");
-            for (index, event) in events.iter().enumerate() {
-                let diag: serde_json::Value =
-                    serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
-                        .expect("json");
-                assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], owner.event_id);
-                assert_eq!(diag["codex_request_chain"]["attempt"], index);
-                if let Some(next) = events.get(index + 1) {
-                    assert!(diag["codex_request_chain"]["attempt_usage_event_ids"]
-                        .as_array()
-                        .expect("successors")
-                        .iter()
-                        .any(|id| id == &next.event_id));
-                }
-                if index > 0 {
-                    assert_eq!(
-                        diag["codex_request_chain"]["previous_usage_event_id"],
-                        events[index - 1].event_id
-                    );
-                }
-                assert!(event.client_request_body_json.is_none());
-                assert!(event.upstream_request_body_json.is_none());
-            }
+            assert_eq!(events[0].status_code, 200);
+            assert_eq!(events[0].stream.stream_completed_cleanly, Some(true));
+            assert!(events[0].error_message.is_none());
             drop(events);
             match previous {
                 Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
@@ -1392,47 +1323,34 @@ async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failure
             "{code}"
         );
         assert_eq!(fallback_calls.lock().expect("calls").len(), usize::from(next_layer));
-        wait_for_usage_event_count(store.as_ref(), 1 + usize::from(next_layer)).await;
+        wait_for_usage_event_count(store.as_ref(), 1).await;
         let events = store.usage_events.lock().expect("events");
-        assert_eq!(events.len(), 1 + usize::from(next_layer), "pool attempts share one request");
+        assert_eq!(events.len(), 1, "pool attempts share one request");
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts.len(), 1 + usize::from(next_layer));
         if !next_layer {
             assert!(events[0].billable_tokens > 0);
         } else {
             assert_eq!(events.last().expect("valid test fixture").status_code, 200);
         }
+        let diag = &attempts[0]["routing_diagnostics_json"];
         if request_error {
-            let diag: serde_json::Value = serde_json::from_str(
-                events[0]
-                    .routing_diagnostics_json
-                    .as_deref()
-                    .expect("valid test fixture"),
-            )
-            .expect("valid test fixture");
             assert!(diag["codex_attempt_events"]
                 .as_array()
-                .expect("valid test fixture")
+                .expect("attempts")
                 .iter()
                 .any(|event| event["reason"] == "non_retryable"));
         }
         if matches!(code, 429 | 502 | 503) {
-            let diag: serde_json::Value = serde_json::from_str(
-                events[0]
-                    .routing_diagnostics_json
-                    .as_deref()
-                    .expect("diagnostics"),
-            )
-            .expect("JSON");
             assert!(diag["codex_attempt_events"]
                 .as_array()
                 .expect("attempts")
                 .iter()
                 .any(|event| event["decision"] == "fallback_layer" && event["status"] == code));
-            // Generic retryable SSE server errors retain the gateway's 429
-            // surface mapping; the attempt diagnostic keeps the upstream 502.
             let surface_status = if in_stream && code == 502 { 429 } else { code };
-            assert_eq!(events[0].status_code, i64::from(surface_status));
-            assert_eq!(events[0].quota_failover_count, 0);
-            assert_eq!(events[0].retry.same_account_retry_count, 0);
+            assert_eq!(attempts[0]["status_code"], surface_status);
+            assert_eq!(attempts[0]["quota_failover_count"], 0);
+            assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 0);
         }
         assert_eq!(
             state

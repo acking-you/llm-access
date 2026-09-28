@@ -1460,6 +1460,35 @@ impl AdminModerationStore for RecordingControlStore {
     }
 }
 
+fn request_attempts(event: &llm_access_core::usage::UsageEvent) -> Vec<serde_json::Value> {
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("request diagnostics"),
+    )
+    .expect("JSON");
+    let chain = &diagnostics["codex_request_chain"];
+    assert_eq!(chain["record_kind"], "request");
+    assert_eq!(chain["complete"], true);
+    assert_eq!(chain["request_usage_event_id"], event.event_id);
+    let attempts = chain["attempts"]
+        .as_array()
+        .expect("embedded attempts")
+        .clone();
+    assert_eq!(chain["attempt_count"], attempts.len());
+    for (index, attempt) in attempts.iter().enumerate() {
+        assert_eq!(attempt["attempt"], index);
+        assert!(attempt.get("full_request_json").is_none());
+        assert!(attempt.get("client_request_body_json").is_none());
+        assert!(attempt.get("upstream_request_body_json").is_none());
+    }
+    assert!(event.full_request_json.is_some());
+    assert!(event.client_request_body_json.is_none());
+    assert!(event.upstream_request_body_json.is_none());
+    attempts
+}
+
 async fn wait_for_usage_event_count(store: &RecordingControlStore, expected: usize) {
     for _ in 0..20 {
         if store.usage_events.lock().expect("usage events").len() >= expected {

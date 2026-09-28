@@ -1496,7 +1496,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
       </div>
       {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
-      {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.codex_request_chain ? "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
+      {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.codex_request_chain ? asObject(diagnostics.codex_request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
       <UsageAccountAttempts detail={detail} />
       <CodexAttemptUsage diagnostics={diagnostics} />
