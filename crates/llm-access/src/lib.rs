@@ -55,6 +55,7 @@ mod usage_budget;
 /// Shared producer-side usage journal used by every llm-access data plane.
 pub mod usage_journal;
 pub mod usage_query;
+mod usage_retention;
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 pub mod usage_worker;
 

@@ -1212,9 +1212,12 @@ impl UsageAccounting {
 
     pub(crate) async fn enqueue_reserved(
         &self,
-        events: Vec<UsageEvent>,
+        mut events: Vec<UsageEvent>,
         reservation: Option<Arc<dyn llm_access_core::store::UsageRequestLease>>,
     ) -> anyhow::Result<()> {
+        for event in &mut events {
+            crate::usage_retention::apply_request_body_retention(event);
+        }
         if let Some(lease) = &reservation {
             lease.account_payload_bytes(events.iter().map(estimate_usage_event_bytes).sum());
         }
@@ -2901,6 +2904,77 @@ mod tests {
         event.response_body = Some("r".repeat(1024 * 1024));
         event.error_body = Some("e".repeat(512 * 1024));
         assert_eq!(super::estimate_usage_event_bytes(&event) - before, 1536 * 1024);
+    }
+
+    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[tokio::test]
+    async fn account_failure_bodies_are_removed_before_budget_and_disk_write() {
+        #[derive(Debug, Default)]
+        struct ObservedLease(std::sync::atomic::AtomicUsize);
+        impl llm_access_core::store::UsageRequestLease for ObservedLease {
+            fn account_payload_bytes(&self, bytes: usize) {
+                self.0.store(bytes, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let (journal_root, journal) = test_journal_sink();
+        let (_backlog_root, backlog) = test_rollup_backlog();
+        let (sink, handle) = super::UsageAccounting::new(
+            Arc::new(RecordingUsageRollupSink::default()),
+            journal.clone(),
+            journal,
+            Arc::new(RwLock::new(AdminRuntimeConfig::default())),
+            backlog,
+            super::PendingUsageRollups::default(),
+            None,
+        )
+        .expect("accounting");
+        let mut event = sample_usage_event("quota-request");
+        event.status_code = 403;
+        event.error_class = Some("moderation_fallback_upstream".into());
+        event.error_body = Some(r#"{"error":{"code":"insufficient_user_quota"}}"#.into());
+        event.client_request_body_json = Some("q".repeat(8 * 1024 * 1024).into());
+        event.upstream_request_body_json = event.client_request_body_json.clone();
+        event.full_request_json = event.client_request_body_json.clone();
+        event.request_body_bytes = Some(8 * 1024 * 1024);
+        let before = super::estimate_usage_event_bytes(&event);
+        let lease = Arc::new(ObservedLease::default());
+        sink.enqueue_reserved(vec![event], Some(lease.clone()))
+            .await
+            .expect("enqueue quota failure");
+        let after = lease.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(before > 24 * 1024 * 1024);
+        assert!(after < 16 * 1024, "body must not be charged before retention: {after}");
+        handle.shutdown().await;
+        let mut events = Vec::new();
+        for directory in ["active", "sealed"] {
+            for entry in
+                std::fs::read_dir(journal_root.path().join(directory)).expect("journal directory")
+            {
+                events.extend(
+                    llm_usage_journal::JournalPreviewReader::open(
+                        &entry.expect("journal entry").path(),
+                    )
+                    .expect("journal reader")
+                    .read_last_events(10)
+                    .expect("persisted events")
+                    .events,
+                );
+            }
+        }
+        assert_eq!(events.len(), 1);
+        let saved = events.pop().expect("quota usage event").into_usage_event();
+        assert!(saved.client_request_body_json.is_none());
+        assert!(saved.upstream_request_body_json.is_none());
+        assert!(saved.full_request_json.is_none());
+        assert!(saved.last_message_content.is_none());
+        assert_eq!(saved.status_code, 403);
+        assert_eq!(saved.billable_tokens, 12);
+        assert_eq!(saved.request_body_bytes, Some(8 * 1024 * 1024));
+        assert_eq!(
+            saved.error_body.as_deref(),
+            Some(r#"{"error":{"code":"insufficient_user_quota"}}"#)
+        );
+        println!("quota usage queue bytes: {before} -> {after}; persisted request bodies: 0");
     }
 
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]

@@ -212,7 +212,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         routing_diagnostics["codex_request_chain"] =
             serde_json::to_value(chain).unwrap_or_default();
     }
-    Some(UsageEvent {
+    let mut event = UsageEvent {
         event_id: request
             .request_metadata
             .usage_event_id
@@ -283,7 +283,9 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             bytes_streamed: Some(request.streamed_bytes.min(i64::MAX as u64) as i64),
         },
         ..UsageEvent::default()
-    })
+    };
+    crate::usage_retention::apply_request_body_retention(&mut event);
+    Some(event)
 }
 
 #[cfg(test)]
@@ -297,6 +299,27 @@ mod tests {
     };
 
     use super::event_from_completed;
+
+    #[test]
+    fn managed_account_failures_drop_request_bodies_before_completion_is_queued() {
+        for provider in ["cursor", "antigravity", "grok", "grok_bot"] {
+            let mut request = completed_request();
+            request.provider = Some(provider.into());
+            request.status = RequestStatus::Failed;
+            request.http_status = Some(429);
+            request.response_body = Some(r#"{"error":{"code":"insufficient_quota"}}"#.into());
+            request.request_metadata.full_request_logging_enabled = true;
+            request.request_metadata.client_request_body_json = Some("client".into());
+            request.request_metadata.upstream_request_body_json = Some("upstream".into());
+            request.request_metadata.full_request_json = Some("full".into());
+            let event = event_from_completed(&request).expect("usage");
+            assert!(event.client_request_body_json.is_none(), "{provider}");
+            assert!(event.upstream_request_body_json.is_none());
+            assert!(event.full_request_json.is_none());
+            assert_eq!(event.response_body, request.response_body);
+            assert_eq!(event.status_code, 429);
+        }
+    }
 
     #[test]
     fn antigravity_usage_and_account_rollups_keep_their_own_provider() {
