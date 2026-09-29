@@ -18812,6 +18812,7 @@ async fn kiro_dispatch_preflights_content_length_without_upstream_or_billing() {
         assert_eq!(error["error"]["type"], "invalid_request_error");
         let message = error["error"]["message"].as_str().expect("error message");
         assert!(message.starts_with("Prompt is too long: input content length"));
+        assert!(message.to_ascii_lowercase().contains("context window"));
         assert!(message.contains("1000000 character limit"));
         assert!(!message.contains("tokens"));
         eprintln!("content length preflight case {index}: {:?}", started.elapsed());

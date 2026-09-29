@@ -9,7 +9,8 @@ use axum::{
 };
 use llm_access_core::store::ProviderKiroRoute;
 use llm_access_kiro::{
-    anthropic::converter::get_context_window_size, parser::decoder::EventStreamDecoder, wire::Event,
+    anthropic::converter::get_context_window_size, parser::decoder::EventStreamDecoder,
+    request_limits::MAX_INPUT_CONTENT_CHARS, wire::Event,
 };
 use rand::Rng;
 use serde_json::{json, Value};
@@ -453,6 +454,17 @@ fn kiro_too_long_message_with_limit(request_input_tokens: i32, limit_tokens: i32
 pub fn kiro_prompt_too_long_message(model: &str, request_input_tokens: i32) -> String {
     kiro_too_long_message_with_limit(request_input_tokens, get_context_window_size(model))
 }
+/// Keep the same compaction markers as token-window errors. Claude Code's
+/// general recognizer accepts `Prompt is too long`; its status-specific 413
+/// adapter also recognizes `context window`.
+/// A character limit is not a token limit, so do not fabricate a token gap.
+pub fn kiro_input_content_too_long_message(input_content_chars: usize) -> String {
+    format!(
+        "Prompt is too long: input content length is at least {input_content_chars} characters, \
+         exceeding the {MAX_INPUT_CONTENT_CHARS} character limit. Reduce the conversation to fit \
+         the context window before retrying."
+    )
+}
 /// The proactive-compaction `Prompt is too long` message for the configured
 /// `trigger`. Exposed so the dispatch gate can record the same text into the
 /// usage/error audit trail before returning the response.
@@ -549,5 +561,21 @@ mod tests {
     fn proactive_response_is_413_invalid_request() {
         let response = kiro_proactive_compact_response(900_000, 780_000);
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn content_length_message_preserves_direct_client_compaction_markers() {
+        let message = kiro_input_content_too_long_message(1_000_001);
+        assert_eq!(
+            message,
+            "Prompt is too long: input content length is at least 1000001 characters, exceeding \
+             the 1000000 character limit. Reduce the conversation to fit the context window \
+             before retrying."
+        );
+        // Preserve both the status-specific 413 marker and the general
+        // prompt-too-long marker used by the reactive-compaction loop.
+        assert!(message.to_ascii_lowercase().contains("context window"));
+        assert!(message.starts_with("Prompt is too long"));
+        assert!(!message.contains("tokens"));
     }
 }

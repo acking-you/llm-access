@@ -50,9 +50,10 @@ use super::{
     },
     errors::{
         anthropic_json_error_body, kiro_chunk_contains_content_length_exceeded,
-        kiro_proactive_compact_message, kiro_proactive_compact_response,
-        kiro_prompt_too_long_message, kiro_prompt_too_long_response_for_body,
-        kiro_rate_limit_cooldown, kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
+        kiro_input_content_too_long_message, kiro_proactive_compact_message,
+        kiro_proactive_compact_response, kiro_prompt_too_long_message,
+        kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
+        kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
         randomized_same_account_retry_delay, same_account_retry_delay,
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
@@ -1375,11 +1376,7 @@ pub async fn dispatch_kiro_proxy(
             .flatten();
         let content_chars = input_content_chars(&conversation_state, system_prompt);
         if content_chars > MAX_INPUT_CONTENT_CHARS {
-            let message = format!(
-                "Prompt is too long: input content length is at least {content_chars} characters, \
-                 exceeding the {MAX_INPUT_CONTENT_CHARS} character limit. Compact the \
-                 conversation or reduce tool results before retrying."
-            );
+            let message = kiro_input_content_too_long_message(content_chars);
             usage_meta.capture_error_class("kiro_input_content_length_exceeded");
             capture_error_message(&mut usage_meta, &message);
             capture_error_body(

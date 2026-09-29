@@ -90,8 +90,34 @@ five synthetic dispatch rejection cases took 1–27 ms locally with no generatio
 calls; this is a local measurement, not a production latency claim. Full
 workspace tests passed (3,385 passed, three pre-existing ignored tests).
 
-The installed Claude Code 2.1.280 client classifies HTTP 413 containing
-`Prompt is too long` as `prompt_too_long`; its numeric token-overflow parser is
-optional. Keeping that prefix preserves error classification without supplying
-fictional token counts. This is a source check, not a claim that every client
-version will compact an oversized conversation successfully.
+## Claude Code automatic compaction
+
+The response is HTTP 413 with `error.type: "invalid_request_error"`. The shared
+`kiro_input_content_too_long_message` builder preserves `Prompt is too long`
+and `context window`, matching the markers used by the existing token-limit
+errors. Its message reports characters, not a fabricated token-overflow gap:
+
+```text
+Prompt is too long: input content length is at least 1000001 characters, exceeding the 1000000 character limit. Reduce the conversation to fit the context window before retrying.
+```
+
+The installed Claude Code 2.1.280 client recognizes the prefix through its
+general error handler. Its status-specific 413 handler also checks
+`context window`. The numeric `N tokens > M tokens` parser is optional; without
+a token gap the client's compaction retry can discard whole earlier exchanges.
+The existing proactive token-limit response retains its numeric format.
+
+Actual Claude Code tests used an isolated local Anthropic-compatible server
+and a fresh configuration, with no external model calls. After two completed
+turns the server returned this 413 on the third turn. The client automatically
+requested a summary, emitted `system/compact_boundary`, retried the original
+turn and completed successfully. The earlier character-only wording also
+completed this flow; adding the second marker aligns all prompt-too-long
+responses rather than fixing a proven failure of that client version.
+In a second scenario the first summary request also returned the same 413;
+the client retried compaction, emitted the boundary and successfully continued.
+
+This verifies error recognition and the client recovery flow. It does not
+guarantee that every oversized request can be compressed: a single exchange,
+an oversized fixed system prompt, or an upstream summary failure may still
+require the caller to reduce content.
