@@ -60,6 +60,7 @@ pub mod mcp;
               migration."
 )]
 pub mod parser;
+pub mod request_limits;
 #[allow(
     missing_docs,
     reason = "Extracted Kiro modules preserve the existing backend runtime surface during \

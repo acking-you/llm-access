@@ -18743,6 +18743,139 @@ async fn kiro_dispatch_records_route_cooldown_usage_with_aws_bedrock_label() {
 }
 
 #[tokio::test]
+async fn kiro_dispatch_preflights_content_length_without_upstream_or_billing() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+
+    let large = "a".repeat(llm_access_kiro::request_limits::MAX_INPUT_CONTENT_CHARS + 1);
+    let cases = [
+        json!([{"role":"user", "content":large}]),
+        json!([
+            {"role":"user", "content":"a".repeat(600_000)},
+            {"role":"assistant", "content":"a".repeat(600_000)},
+            {"role":"user", "content":"continue"}
+        ]),
+        json!([
+            {"role":"user", "content":"read data"},
+            {"role":"assistant", "content":[{"type":"tool_use", "id":"call_1", "name":"read_data", "input":{}}]},
+            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"call_1", "content":large}]}
+        ]),
+        json!([
+            {"role":"user", "content":"read data"},
+            {"role":"assistant", "content":[{"type":"tool_use", "id":"call_1", "name":"read_data", "input":{"data":large}}]},
+            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"call_1", "content":"done"}]}
+        ]),
+        json!([
+            {"role":"user", "content":large},
+            {"role":"assistant", "content":"OK"},
+            {"role":"user", "content":"Create a detailed summary of this conversation."}
+        ]),
+    ];
+    let store = Arc::new(RecordingControlStore::default());
+    let mut route = static_kiro_route();
+    route.compact_trigger_tokens = 0;
+    route.request_validation_enabled = false;
+    let state = super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_route: route,
+        }),
+    );
+    for (index, messages) in cases.into_iter().enumerate() {
+        let body = json!({
+            "model":"claude-opus-5", "max_tokens":128,
+            "messages":messages, "stream":index % 2 == 0,
+            "tools":[{"name":"read_data", "description":"Read data", "input_schema":{"type":"object", "properties":{}}}]
+        });
+        let started = std::time::Instant::now();
+        let response = super::provider_entry(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "case {index}");
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        let error: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        let message = error["error"]["message"].as_str().expect("error message");
+        assert!(message.starts_with("Prompt is too long: input content length"));
+        assert!(message.contains("1000000 character limit"));
+        assert!(!message.contains("tokens"));
+        eprintln!("content length preflight case {index}: {:?}", started.elapsed());
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    assert!(captured
+        .requests
+        .lock()
+        .expect("captured requests")
+        .is_empty());
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 5);
+    for event in events.iter() {
+        assert_eq!(event.status_code, 413);
+        assert_eq!(event.error_class.as_deref(), Some("kiro_input_content_length_exceeded"));
+        assert_eq!(event.billable_tokens, 0);
+        assert_eq!(event.input_uncached_tokens, 0);
+        assert_eq!(event.output_tokens, 0);
+        assert!(!event.credit_usage_missing);
+        assert_eq!(event.timing.upstream_headers_ms, None);
+        assert_eq!(event.retry.same_account_retry_count, 0);
+        assert_eq!(event.quota_failover_count, 0);
+        assert!(event.client_request_body_json.is_some());
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("diagnostics JSON");
+        assert_eq!(diagnostics["kiro_input_content_preflight"]["generation_dispatched"], false);
+    }
+}
+
+#[tokio::test]
+async fn kiro_dispatch_content_length_preflight_allows_multibyte_text_under_limit() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+    let body = json!({
+        "model":"claude-opus-5", "max_tokens":128, "stream":false,
+        "messages":[{"role":"user", "content":"中".repeat(500_000)}]
+    });
+    let store = Arc::new(RecordingControlStore::default());
+    let response = super::provider_entry(
+        super::ProviderState::new(store, static_kiro_route_store()),
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request"),
+    )
+    .await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
+}
+
+#[tokio::test]
 async fn kiro_dispatch_maps_upstream_content_length_errors_to_prompt_too_long() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -18751,7 +18884,9 @@ async fn kiro_dispatch_maps_upstream_content_length_errors_to_prompt_too_long() 
     let upstream_base = spawn_fake_kiro_content_length_error_upstream(captured.clone()).await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
-    let oversized_text = "a".repeat(2 * 1024 * 1024);
+    // Unknown/token-specific upstream limits still retain their normalization;
+    // requests exceeding the known character ceiling are now rejected locally.
+    let oversized_text = "a".repeat(8 * 1024);
     let body = serde_json::json!({
         "model": "claude-sonnet-4-6",
         "max_tokens": 128,

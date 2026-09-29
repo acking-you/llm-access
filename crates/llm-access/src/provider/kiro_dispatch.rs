@@ -33,6 +33,7 @@ use llm_access_kiro::{
     cache_sim::AnchorTokenCounts,
     mcp::MCP_INVOKE_PATH,
     parser::decoder::EventStreamDecoder,
+    request_limits::{input_content_chars, MAX_INPUT_CONTENT_CHARS},
     scheduler::KiroRequestScheduler,
     token,
     wire::KiroRequest,
@@ -1362,6 +1363,57 @@ pub async fn dispatch_kiro_proxy(
             apply_legacy_adaptive_thinking_prefix(
                 &payload,
                 &mut conversation_state.current_message.user_input_message,
+            );
+        }
+        // The native service has a text-character ceiling independent of its
+        // advertised token window. Check the final converted request, including
+        // tool results, before cache projection or any generation/auth-refresh
+        // call. Unlike proactive compaction this also applies to summary calls.
+        let system_prompt = capabilities
+            .system_prompt_field_enabled
+            .then_some(conversion.system_prompt.as_deref())
+            .flatten();
+        let content_chars = input_content_chars(&conversation_state, system_prompt);
+        if content_chars > MAX_INPUT_CONTENT_CHARS {
+            let message = format!(
+                "Prompt is too long: input content length is at least {content_chars} characters, \
+                 exceeding the {MAX_INPUT_CONTENT_CHARS} character limit. Compact the \
+                 conversation or reduce tool results before retrying."
+            );
+            usage_meta.capture_error_class("kiro_input_content_length_exceeded");
+            capture_error_message(&mut usage_meta, &message);
+            capture_error_body(
+                &mut usage_meta,
+                &anthropic_json_error_body("invalid_request_error", &message),
+            );
+            capture_client_request_body_json(&mut usage_meta, &body);
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &serde_json::json!({
+                    "kiro_input_content_preflight": {
+                        "phase": "preflight",
+                        "input_content_chars_lower_bound": content_chars,
+                        "limit_chars": MAX_INPUT_CONTENT_CHARS,
+                        "generation_dispatched": false,
+                    }
+                })
+                .to_string(),
+            );
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &route,
+                endpoint: public_path,
+                model: &effective_model,
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return kiro_json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                &message,
             );
         }
         let cache_ctx =
