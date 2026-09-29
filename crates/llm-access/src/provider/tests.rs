@@ -1198,6 +1198,7 @@ pub(super) struct RecordingControlStore {
     anthropic_channel_errors: Mutex<Vec<(String, String)>>,
     moderation_fallback_enabled: AtomicBool,
     codex_fallback: Mutex<llm_access_core::store::CodexFallbackConfig>,
+    review_codex_fallback_enabled: AtomicBool,
     codex_account_rpm_exempt: AtomicBool,
     kiro_thinking_guard_enabled: AtomicBool,
     kiro_context_compaction_enabled: AtomicBool,
@@ -1234,6 +1235,10 @@ impl ControlStore for RecordingControlStore {
             "review-secret" => ("review-key", "review-key", "codex", "openai"),
             _ => return Ok(None),
         };
+        let mut codex_fallback = self.codex_fallback.lock().expect("fallback policy").clone();
+        if secret == "review-secret" && self.review_codex_fallback_enabled.load(Ordering::SeqCst) {
+            codex_fallback.enabled = true;
+        }
         Ok(Some(AuthenticatedKey {
             request_max_concurrency: Some(1),
             request_min_start_interval_ms: None,
@@ -1245,7 +1250,7 @@ impl ControlStore for RecordingControlStore {
             quota_billable_limit: 1000,
             billable_tokens_used: 0,
             moderation_fallback_enabled: self.moderation_fallback_enabled.load(Ordering::SeqCst),
-            codex_fallback: self.codex_fallback.lock().expect("fallback policy").clone(),
+            codex_fallback,
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: self.reasoning_mode,

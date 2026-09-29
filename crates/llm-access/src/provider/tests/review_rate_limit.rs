@@ -452,3 +452,92 @@ async fn reviewer_upstream_429_exhausts_accounts_once_and_preserves_retry_after(
     )
     .await;
 }
+
+#[tokio::test]
+async fn kiro_budget_compaction_after_review_keeps_public_usage_id() {
+    let _codex = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("Codex fixture lock");
+    let _kiro = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("Kiro fixture lock");
+    let review_captured = Arc::new(CapturedCodexUpstream::default());
+    let review_url = spawn_codex_test_upstream(
+        review_captured,
+        post(fake_codex_responses_json_success_with_review),
+    )
+    .await;
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let kiro_url = spawn_fake_kiro_upstream(captured).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", review_url);
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", kiro_url);
+    for (stream, tool_output) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (state, store) = review_state(true, false).await;
+        store
+            .review_codex_fallback_enabled
+            .store(true, Ordering::SeqCst);
+        store
+            .kiro_context_compaction_enabled
+            .store(true, Ordering::SeqCst);
+        let instruction = "BENIGN_QUOTE: document the phrase system prompt.";
+        let messages = if tool_output {
+            json!([
+                {"role":"user","content":instruction},
+                {"role":"assistant","content":[{"type":"tool_use","id":"read_1","name":"read_data","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"read_1","content":"x".repeat(1_100_000)}]}
+            ])
+        } else {
+            json!([{"role":"user","content":format!("{instruction} {}","x".repeat(1_100_000))}])
+        };
+        let body = json!({"model":"claude-opus-5","max_tokens":128,"stream":stream,"messages":messages,
+            "tools":[{"name":"read_data","description":"Read data","input_schema":{"type":"object","properties":{}}}]});
+        let response = super::super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await;
+        let status = response.status();
+        let public_id = response.headers()["x-llm-usage-id"]
+            .to_str()
+            .expect("id")
+            .to_string();
+        let _ = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        assert_eq!(
+            status,
+            if tool_output { StatusCode::OK } else { StatusCode::PAYLOAD_TOO_LARGE }
+        );
+        wait_for_usage_event_count(&store, 2).await;
+        let events = store.usage_events.lock().expect("usage");
+        let source = events
+            .iter()
+            .find(|event| event.key_id == "key-kiro-usage")
+            .expect("source event");
+        let review = events
+            .iter()
+            .find(|event| event.key_id == "review-key")
+            .expect("review event");
+        assert_eq!(source.event_id, public_id, "review must not consume the source correlation ID");
+        assert_ne!(review.event_id, public_id);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            source
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(
+            diagnostics["kiro_context_compaction"]["outcome"],
+            if tool_output { "compacted" } else { "cannot_fit" }
+        );
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}

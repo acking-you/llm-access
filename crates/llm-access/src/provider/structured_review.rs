@@ -412,21 +412,35 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 })?;
             request.extensions_mut().insert(review_context.clone());
 
-            // `dispatch_codex_proxy` can itself reach a review adapter. Boxing
-            // the nested future gives the recursive async call graph a finite
-            // size; the context extension below also makes nested reviews
-            // bypass source moderation, preventing policy recursion at runtime.
-            let response =
-                Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone())).await;
-            let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                // Inner Codex routing owns account retries. A final 429 must
-                // terminate both the reviewer and the original request, even
-                // when reading its body fails; never replay the whole pool.
-                return Ok(StructuredReviewResponse::RateLimited(response));
-            }
-            let bytes = match to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await {
-                Ok(bytes) => bytes,
+            // Internal review is a separate request. Its automatic Codex chain
+            // must not claim the public request's Usage ID or recording state.
+            // Keep body polling in this scope too: a streaming route can start
+            // another attempt while its response is consumed. Each review retry
+            // gets a fresh context and therefore a distinct Usage ID.
+            let usage_context = super::request_usage::RequestUsage::new(
+                request.method().clone(),
+                request.uri().clone(),
+            );
+            let response = super::request_usage::CURRENT
+                .scope(usage_context, async {
+                    // Boxing gives the recursive review/dispatch call graph a
+                    // finite size; the extension above prevents policy recursion.
+                    let response =
+                        Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone()))
+                            .await;
+                    let status = response.status();
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        // A final 429 terminates review without replaying the pool,
+                        // even when reading the error body fails.
+                        return Ok(StructuredReviewResponse::RateLimited(response));
+                    }
+                    let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await?;
+                    Ok::<_, axum::Error>(StructuredReviewResponse::Completed(status, bytes))
+                })
+                .await;
+            let (status, bytes) = match response {
+                Ok(response @ StructuredReviewResponse::RateLimited(_)) => return Ok(response),
+                Ok(StructuredReviewResponse::Completed(status, bytes)) => (status, bytes),
                 Err(_err) if attempt == 0 => {
                     attempt = 1;
                     tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
