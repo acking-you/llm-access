@@ -119,6 +119,9 @@ pub(crate) struct CachedAuthenticatedKey {
     pub codex_account_rpm_exempt: bool,
     #[serde(default)]
     pub kiro_thinking_guard_enabled: bool,
+    /// Enable deterministic native Kiro request budget compaction.
+    #[serde(default)]
+    pub kiro_context_compaction_enabled: bool,
     #[serde(default)]
     pub moderation_fallback_enabled: bool,
     /// Per-key managed-provider chain, independent of Codex accounts.
@@ -1206,6 +1209,7 @@ mod tests {
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: false,
         }
     }
 
@@ -1445,6 +1449,7 @@ mod tests {
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,
             kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: false,
         };
 
         let json = serde_json::to_string(&payload).expect("serialize auth payload");
@@ -1470,6 +1475,7 @@ mod tests {
 
         assert!(!decoded.codex_full_request_logging_enabled);
         assert!(!decoded.codex_account_rpm_exempt);
+        assert!(!decoded.kiro_context_compaction_enabled);
     }
 
     #[test]

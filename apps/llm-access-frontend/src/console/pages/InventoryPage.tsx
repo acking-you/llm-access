@@ -239,7 +239,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -545,6 +545,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       kiro_remote_media_resolution_enabled: row.kiro_remote_media_resolution_enabled ?? false,
       kiro_latency_routing_enabled: row.kiro_latency_routing_enabled ?? false,
       kiro_thinking_guard_enabled: row.kiro_thinking_guard_enabled ?? false,
+      kiro_context_compaction_enabled: row.kiro_context_compaction_enabled ?? false,
       kiro_cache_policy_override_json: row.kiro_cache_policy_override_json ?? null,
       kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
     };

@@ -1,0 +1,543 @@
+//! Deterministic, opt-in compaction of the final native request. No model
+//! calls.
+//!
+//! User/assistant prose, system instructions, schemas and media are immutable.
+//! Tool outputs are shortened oldest first; only uniquely matched, completed
+//! historical tool exchanges may subsequently be removed. Current calls stay
+//! paired with their results. Failure to fit is explicit, never silent success.
+
+use std::collections::{HashMap, HashSet};
+
+use serde::Serialize;
+
+use crate::{
+    request_limits::{input_content_chars, message_content_chars},
+    token::count_tokens,
+    wire::{ConversationState, Message, ToolResult},
+};
+
+/// Budget of the fully converted input, after output and safety reservations.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Budget {
+    /// Approximate input-token ceiling (not a tokenizer guarantee).
+    pub input_tokens: u64,
+    /// Native cumulative text-character ceiling.
+    pub content_chars: usize,
+}
+
+/// Size of the actual provider request, excluding credentials and envelope IDs.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Size {
+    /// Estimated tokens, including tools, nested arguments/results and media.
+    pub estimated_input_tokens: u64,
+    /// Same Unicode-character lower bound used by the native hard preflight.
+    pub input_content_chars: usize,
+}
+
+impl Size {
+    fn fits(self, budget: Budget) -> bool {
+        self.estimated_input_tokens <= budget.input_tokens
+            && self.input_content_chars <= budget.content_chars
+    }
+}
+
+/// One deterministic transformation, with no raw customer content.
+#[derive(Debug, Serialize)]
+pub struct Stage {
+    /// Stable operation identifier for Usage visualization.
+    pub operation: &'static str,
+    /// Measured input before this stage.
+    pub before: Size,
+    /// Measured input after this stage.
+    pub after: Size,
+    /// Number of tool results shortened during this stage.
+    pub shortened_results: usize,
+    /// Number of complete historical call/result pairs removed.
+    pub removed_exchanges: usize,
+}
+
+/// Versioned diagnostics persisted on both successful and rejected requests.
+#[derive(Debug, Serialize)]
+pub struct Report {
+    /// Diagnostic schema version.
+    pub version: u8,
+    /// within_budget, compacted, or cannot_fit.
+    pub outcome: &'static str,
+    /// Limits that caused work to start.
+    pub triggers: Vec<&'static str>,
+    /// Effective input budget.
+    pub budget: Budget,
+    /// Original provider request size.
+    pub before: Size,
+    /// Final provider request size.
+    pub after: Size,
+    /// Ordered transformations; no content or tool arguments are logged.
+    pub stages: Vec<Stage>,
+    /// This path never requests an LLM summary.
+    pub summary_model_calls: u8,
+}
+
+fn json_tokens(value: &impl Serialize) -> u64 {
+    // Wire values are JSON-safe. Include schema/argument syntax, names, nested
+    // result text and opaque media bytes conservatively instead of omitting them.
+    count_tokens(&serde_json::to_string(value).expect("native wire JSON serialization"))
+}
+
+/// Estimate the complete converted input; opaque media is counted
+/// conservatively.
+pub fn measure(state: &ConversationState, system_prompt: Option<&str>) -> Size {
+    let mut tokens = system_prompt.map_or(0, count_tokens);
+    tokens = tokens.saturating_add(json_tokens(&state.current_message.user_input_message));
+    for message in &state.history {
+        tokens = tokens.saturating_add(json_tokens(message));
+    }
+    Size {
+        estimated_input_tokens: tokens,
+        input_content_chars: input_content_chars(state, system_prompt),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Location {
+    history: Option<usize>,
+    result: usize,
+}
+
+fn result_mut(state: &mut ConversationState, location: Location) -> &mut ToolResult {
+    let context = match location.history {
+        None => {
+            &mut state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+        },
+        Some(index) => match &mut state.history[index] {
+            Message::User(message) => &mut message.user_input_message.user_input_message_context,
+            Message::Assistant(_) => unreachable!("locations only reference user results"),
+        },
+    };
+    &mut context.tool_results[location.result]
+}
+
+fn protected_tool(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "askuserquestion"
+            | "request_user_input"
+            | "enterplanmode"
+            | "exitplanmode"
+            | "update_plan"
+            | "skill"
+            | "activate_skill"
+    )
+}
+
+fn result_chars(result: &ToolResult) -> usize {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.get("text")?.as_str())
+        .map(|text| text.chars().count())
+        .sum()
+}
+
+fn clip(text: &str, cap: usize) -> Option<String> {
+    let length = text.chars().count();
+    if length <= cap {
+        return None;
+    }
+    let marker = format!(
+        "\n[Gateway budget compaction: middle of tool output omitted; original {length} \
+         characters.]\n"
+    );
+    let remaining = cap.saturating_sub(marker.chars().count());
+    let head = remaining / 2;
+    let tail = remaining - head;
+    let start = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
+    let end = text
+        .char_indices()
+        .rev()
+        .nth(tail.saturating_sub(1))
+        .map_or(text.len(), |(i, _)| i);
+    Some(format!("{}{}{}", &text[..start], marker, if tail == 0 { "" } else { &text[end..] }))
+}
+
+/// Reduce a request in place, stopping as soon as both budgets fit. Callers
+/// must reject `cannot_fit`; the report is useful even when nothing can be
+/// removed.
+pub fn compact(
+    state: &mut ConversationState,
+    system_prompt: Option<&str>,
+    budget: Budget,
+) -> Report {
+    let before = measure(state, system_prompt);
+    let mut report = Report {
+        version: 1,
+        outcome: "within_budget",
+        triggers: Vec::new(),
+        budget,
+        before,
+        after: before,
+        stages: Vec::new(),
+        summary_model_calls: 0,
+    };
+    if before.fits(budget) {
+        return report;
+    }
+    if before.estimated_input_tokens > budget.input_tokens {
+        report.triggers.push("input_tokens");
+    }
+    if before.input_content_chars > budget.content_chars {
+        report.triggers.push("input_content_chars");
+    }
+
+    let mut protected = HashSet::new();
+    let mut calls = HashMap::<String, (usize, bool)>::new();
+    for (index, message) in state.history.iter().enumerate() {
+        if let Message::Assistant(message) = message {
+            for call in message
+                .assistant_response_message
+                .tool_uses
+                .iter()
+                .flatten()
+            {
+                if protected_tool(&call.name) {
+                    protected.insert(call.tool_use_id.clone());
+                }
+                calls
+                    .entry(call.tool_use_id.clone())
+                    .and_modify(|value| value.1 = false)
+                    .or_insert((index, true));
+            }
+        }
+    }
+    let mut old = Vec::new();
+    let mut current = Vec::new();
+    let mut results = HashMap::<String, (Location, bool)>::new();
+    for (index, message) in state.history.iter().enumerate() {
+        if let Message::User(message) = message {
+            for (result, value) in message
+                .user_input_message
+                .user_input_message_context
+                .tool_results
+                .iter()
+                .enumerate()
+            {
+                let location = Location {
+                    history: Some(index),
+                    result,
+                };
+                results
+                    .entry(value.tool_use_id.clone())
+                    .and_modify(|value| value.1 = false)
+                    .or_insert((location, true));
+                if !protected.contains(&value.tool_use_id) {
+                    old.push(location);
+                }
+            }
+        }
+    }
+    for (result, value) in state
+        .current_message
+        .user_input_message
+        .user_input_message_context
+        .tool_results
+        .iter()
+        .enumerate()
+    {
+        // Never remove a historical call which the current message completes.
+        calls.remove(&value.tool_use_id);
+        if !protected.contains(&value.tool_use_id) {
+            current.push(Location {
+                history: None,
+                result,
+            });
+        }
+    }
+    for (operation, locations, cap) in [
+        ("shorten_old_tool_outputs", &old, 4096),
+        ("minimize_old_tool_outputs", &old, 512),
+        ("shorten_current_tool_outputs", &current, 4096),
+        ("minimize_current_tool_outputs", &current, 512),
+    ] {
+        if report.after.fits(budget) {
+            break;
+        }
+        let mut stage = Stage {
+            operation,
+            before: report.after,
+            after: report.after,
+            shortened_results: 0,
+            removed_exchanges: 0,
+        };
+        for &location in locations {
+            if report.after.fits(budget) {
+                break;
+            }
+            let result = result_mut(state, location);
+            let previous_tokens = json_tokens(result);
+            let previous_chars = result_chars(result);
+            let mut changed = false;
+            for block in &mut result.content {
+                if let Some(clipped) = block
+                    .get("text")
+                    .and_then(|value| value.as_str())
+                    .and_then(|text| clip(text, cap))
+                {
+                    block.insert("text".into(), clipped.into());
+                    changed = true;
+                }
+            }
+            if changed {
+                report.after.estimated_input_tokens = report
+                    .after
+                    .estimated_input_tokens
+                    .saturating_sub(previous_tokens)
+                    .saturating_add(json_tokens(result));
+                report.after.input_content_chars = report
+                    .after
+                    .input_content_chars
+                    .saturating_sub(previous_chars)
+                    .saturating_add(result_chars(result));
+                stage.shortened_results += 1;
+            }
+        }
+        // Re-measure at stage boundaries: component estimates are not exactly
+        // additive because short-string overhead and JSON framing differ.
+        report.after = measure(state, system_prompt);
+        stage.after = report.after;
+        if stage.shortened_results > 0 {
+            report.stages.push(stage);
+        }
+    }
+    if !report.after.fits(budget) {
+        let mut pairs: Vec<_> = calls
+            .into_iter()
+            .filter_map(|(id, (call_index, unique))| {
+                let (location, result_unique) = results.get(&id)?;
+                (unique
+                    && *result_unique
+                    && !protected.contains(&id)
+                    && location.history? > call_index)
+                    .then_some((call_index, location.history?, id))
+            })
+            .collect();
+        pairs.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+        let mut stage = Stage {
+            operation: "omit_completed_tool_exchanges",
+            before: report.after,
+            after: report.after,
+            shortened_results: 0,
+            removed_exchanges: 0,
+        };
+        for (call_index, result_index, id) in pairs {
+            if report.after.fits(budget) {
+                break;
+            }
+            let previous_tokens = json_tokens(&state.history[call_index])
+                .saturating_add(json_tokens(&state.history[result_index]));
+            let previous_chars = message_content_chars(&state.history[call_index])
+                .saturating_add(message_content_chars(&state.history[result_index]));
+            if let Message::Assistant(message) = &mut state.history[call_index] {
+                let assistant = &mut message.assistant_response_message;
+                if let Some(calls) = &mut assistant.tool_uses {
+                    calls.retain(|call| call.tool_use_id != id);
+                    if calls.is_empty() {
+                        assistant.tool_uses = None;
+                    }
+                }
+                if assistant.content.is_empty() {
+                    assistant.content = "[Earlier completed tool exchange omitted by gateway \
+                                         budget compaction.]"
+                        .into();
+                }
+            }
+            if let Message::User(message) = &mut state.history[result_index] {
+                let user = &mut message.user_input_message;
+                user.user_input_message_context
+                    .tool_results
+                    .retain(|result| result.tool_use_id != id);
+                if user.content.is_empty()
+                    && user.user_input_message_context.tool_results.is_empty()
+                {
+                    user.content =
+                        "[Earlier tool result omitted by gateway budget compaction.]".into();
+                }
+            }
+            report.after.estimated_input_tokens = report
+                .after
+                .estimated_input_tokens
+                .saturating_sub(previous_tokens)
+                .saturating_add(json_tokens(&state.history[call_index]))
+                .saturating_add(json_tokens(&state.history[result_index]));
+            report.after.input_content_chars = report
+                .after
+                .input_content_chars
+                .saturating_sub(previous_chars)
+                .saturating_add(message_content_chars(&state.history[call_index]))
+                .saturating_add(message_content_chars(&state.history[result_index]));
+            stage.removed_exchanges += 1;
+        }
+        report.after = measure(state, system_prompt);
+        stage.after = report.after;
+        if stage.removed_exchanges > 0 {
+            report.stages.push(stage);
+        }
+    }
+    report.outcome = if report.after.fits(budget) { "compacted" } else { "cannot_fit" };
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{HistoryAssistantMessage, HistoryUserMessage, ToolUseEntry};
+
+    fn fixture(output: &str) -> ConversationState {
+        let mut state = ConversationState::new("conversation");
+        state.current_message.user_input_message.content =
+            "Never delete user data. Continue.".into();
+        state
+            .history
+            .push(Message::User(HistoryUserMessage::new("Keep the API compatible.", "model")));
+        let mut assistant = HistoryAssistantMessage::new("I will inspect the file.");
+        assistant.assistant_response_message.tool_uses =
+            Some(vec![ToolUseEntry::new("call", "read_file")
+                .with_input(serde_json::json!({"path":"README.md"}))]);
+        state.history.push(Message::Assistant(assistant));
+        state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results
+            .push(ToolResult::error("call", output));
+        state
+    }
+
+    fn budget(chars: usize) -> Budget {
+        Budget {
+            input_tokens: u64::MAX,
+            content_chars: chars,
+        }
+    }
+
+    #[test]
+    fn within_budget_is_byte_for_byte_unchanged() {
+        let mut state = fixture("normal result");
+        let original = serde_json::to_vec(&state).expect("wire");
+        let report = compact(&mut state, Some("system instructions"), budget(1_000_000));
+        assert_eq!(report.outcome, "within_budget");
+        assert!(report.stages.is_empty());
+        assert_eq!(serde_json::to_vec(&state).expect("wire"), original);
+    }
+
+    #[test]
+    fn huge_current_result_preserves_pair_status_utf8_and_user_instructions() {
+        let mut state = fixture(&format!("BEGIN{}END", "中文😀".repeat(400_000)));
+        let original_history = serde_json::to_vec(&state.history).expect("history");
+        let report = compact(&mut state, Some("system instructions"), budget(1_000_000));
+        assert_eq!(report.outcome, "compacted");
+        assert_eq!(report.summary_model_calls, 0);
+        assert_eq!(serde_json::to_vec(&state.history).expect("history"), original_history);
+        assert_eq!(
+            state.current_message.user_input_message.content,
+            "Never delete user data. Continue."
+        );
+        let result = &state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results[0];
+        assert_eq!(result.tool_use_id, "call");
+        assert_eq!(result.status.as_deref(), Some("error"));
+        assert!(result.is_error);
+        let text = result.content[0]["text"].as_str().expect("text");
+        assert!(text.starts_with("BEGIN"));
+        assert!(text.ends_with("END"));
+        assert!(text.contains("Gateway budget compaction"));
+        assert!(report.after.input_content_chars <= 1_000_000);
+        assert_eq!(
+            report.after.estimated_input_tokens,
+            measure(&state, Some("system instructions")).estimated_input_tokens
+        );
+    }
+
+    #[test]
+    fn old_results_are_shortened_before_current_results() {
+        let mut state = fixture("latest result must survive verbatim");
+        let mut old = HistoryUserMessage::new("old user constraint", "model");
+        old.user_input_message
+            .user_input_message_context
+            .tool_results
+            .push(ToolResult::success("old", "x".repeat(100_000)));
+        state.history.insert(0, Message::User(old));
+        let current = serde_json::to_vec(&state.current_message).expect("current");
+        let report = compact(&mut state, None, budget(10_000));
+        assert_eq!(report.outcome, "compacted");
+        assert_eq!(report.stages.len(), 1);
+        assert_eq!(report.stages[0].operation, "shorten_old_tool_outputs");
+        assert_eq!(serde_json::to_vec(&state.current_message).expect("current"), current);
+    }
+
+    #[test]
+    fn oversized_historical_arguments_are_removed_only_with_completed_result() {
+        let mut state = fixture("latest output");
+        let mut assistant = HistoryAssistantMessage::new("Earlier implementation decision stays.");
+        assistant.assistant_response_message.tool_uses =
+            Some(vec![ToolUseEntry::new("old", "write_file")
+                .with_input(serde_json::json!({"nested":{"data":"x".repeat(100_000)}}))]);
+        let mut old = HistoryUserMessage::new("Earlier user constraint stays.", "model");
+        old.user_input_message
+            .user_input_message_context
+            .tool_results
+            .push(ToolResult::success("old", "written"));
+        state.history.insert(1, Message::Assistant(assistant));
+        state.history.insert(2, Message::User(old));
+        let report = compact(&mut state, None, budget(5_000));
+        assert_eq!(report.outcome, "compacted");
+        assert_eq!(report.stages.last().expect("stage").removed_exchanges, 1);
+        let json = serde_json::to_string(&state).expect("wire");
+        assert!(!json.contains("\"toolUseId\":\"old\""));
+        assert!(json.contains("Earlier implementation decision stays."));
+        assert!(json.contains("Earlier user constraint stays."));
+        assert!(json.contains("\"toolUseId\":\"call\""));
+    }
+
+    #[test]
+    fn protected_content_and_unfinished_arguments_fail_without_erasing_them() {
+        let mut state = fixture("tiny result");
+        if let Message::Assistant(message) = &mut state.history[1] {
+            message
+                .assistant_response_message
+                .tool_uses
+                .as_mut()
+                .expect("calls")[0]
+                .input = serde_json::json!({"data":"x".repeat(100_000)});
+        }
+        let original = serde_json::to_vec(&state).expect("wire");
+        let report = compact(&mut state, Some(&"system".repeat(10_000)), budget(5_000));
+        assert_eq!(report.outcome, "cannot_fit");
+        assert_eq!(serde_json::to_vec(&state).expect("wire"), original);
+    }
+
+    #[test]
+    fn user_answer_tools_are_protected_and_token_budget_is_independent_of_chars() {
+        let mut state = fixture(&"user decision".repeat(5000));
+        if let Message::Assistant(message) = &mut state.history[1] {
+            message
+                .assistant_response_message
+                .tool_uses
+                .as_mut()
+                .expect("calls")[0]
+                .name = "AskUserQuestion".into();
+        }
+        let original = serde_json::to_vec(&state).expect("wire");
+        let report = compact(&mut state, None, Budget {
+            input_tokens: 1000,
+            content_chars: 1_000_000,
+        });
+        assert_eq!(report.outcome, "cannot_fit");
+        assert_eq!(report.triggers, vec!["input_tokens"]);
+        assert_eq!(serde_json::to_vec(&state).expect("wire"), original);
+    }
+}

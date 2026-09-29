@@ -85,3 +85,5 @@ pub mod token;
               migration."
 )]
 pub mod wire;
+
+pub mod budget_compaction;

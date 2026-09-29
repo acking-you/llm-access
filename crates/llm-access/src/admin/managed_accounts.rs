@@ -245,6 +245,7 @@ async fn create_key(
             .into_response();
     }
     let key = NewAdminKey {
+        kiro_context_compaction_enabled: false,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
@@ -791,6 +792,7 @@ fn normalize_key_patch_for_managed(
     request.kiro_remote_media_resolution_enabled = None;
     request.kiro_latency_routing_enabled = None;
     request.kiro_thinking_guard_enabled = None;
+    request.kiro_context_compaction_enabled = None;
     request.kiro_cache_policy_override_json = None;
     request.kiro_billable_model_multipliers_override_json = None;
     normalize_key_patch(request)

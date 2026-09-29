@@ -160,6 +160,9 @@ pub struct AdminKey {
     pub kiro_latency_routing_enabled: bool,
     /// Whether latest-user-turn Kiro probe review is enabled.
     pub kiro_thinking_guard_enabled: bool,
+    /// Enable deterministic native Kiro request budget compaction.
+    #[serde(default)]
+    pub kiro_context_compaction_enabled: bool,
     /// Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<String>,
     /// Kiro billable multiplier override JSON.
@@ -391,6 +394,8 @@ pub fn apply_admin_key_query(keys: &mut Vec<AdminKey>, query: &AdminKeyPageQuery
 /// New admin key row after request validation and secret generation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewAdminKey {
+    /// Enable deterministic native Kiro request budget compaction.
+    pub kiro_context_compaction_enabled: bool,
     /// Use collected Codex account tickets; defaults are supplied by the admin
     /// API.
     pub codex_turn_state_enabled: bool,
@@ -515,6 +520,8 @@ pub struct AdminKeyPatch {
     pub kiro_latency_routing_enabled: Option<bool>,
     /// New latest-user-turn Kiro probe review toggle.
     pub kiro_thinking_guard_enabled: Option<bool>,
+    /// Enable deterministic native Kiro request budget compaction.
+    pub kiro_context_compaction_enabled: Option<bool>,
     /// New Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<Option<String>>,
     /// New Kiro billable model multiplier override JSON.
@@ -587,6 +594,7 @@ mod tests {
             kiro_remote_media_resolution_enabled: false,
             kiro_latency_routing_enabled: true,
             kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: false,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
             kiro_anthropic_upstream_pool_mode: crate::store::default_anthropic_upstream_pool_mode(),

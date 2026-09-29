@@ -590,6 +590,7 @@ struct KiroResponseContext {
 
 #[derive(Clone)]
 struct KiroPolicyFallbackPlan {
+    context_compaction_enabled: bool,
     source_model: String,
     configured_model: String,
     payload: MessagesRequest,
@@ -599,6 +600,7 @@ struct KiroPolicyFallbackPlan {
 }
 
 struct KiroPolicyFallbackRequest {
+    compacted_input_tokens: Option<i32>,
     source_model: String,
     configured_model: String,
     model: String,

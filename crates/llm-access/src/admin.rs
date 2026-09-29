@@ -704,6 +704,8 @@ pub(crate) struct ReviewQueueActionRequest {
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default)]
+    kiro_context_compaction_enabled: bool,
+    #[serde(default)]
     codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]
@@ -818,6 +820,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     kiro_latency_routing_enabled: Option<bool>,
     #[serde(default)]
     kiro_thinking_guard_enabled: Option<bool>,
+    #[serde(default)]
+    kiro_context_compaction_enabled: Option<bool>,
     #[serde(default)]
     kiro_cache_policy_override_json: Option<Option<String>>,
     #[serde(default)]

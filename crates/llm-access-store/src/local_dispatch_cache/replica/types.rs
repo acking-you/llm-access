@@ -152,6 +152,8 @@ pub struct KeyDispatchEntry {
     pub codex_account_rpm_exempt: bool,
     /// Kiro thinking guard.
     pub kiro_thinking_guard_enabled: bool,
+    /// Enable deterministic native Kiro request budget compaction.
+    pub kiro_context_compaction_enabled: bool,
     /// Route strategy storage string.
     pub route_strategy: String,
     /// Optional account group.
@@ -186,6 +188,7 @@ impl KeyDispatchEntry {
             codex_full_request_logging_enabled: self.codex_full_request_logging_enabled,
             codex_account_rpm_exempt: self.codex_account_rpm_exempt,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
+            kiro_context_compaction_enabled: self.kiro_context_compaction_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
             codex_fallback: self.policy.codex_fallback.clone(),
             cursor_cache_hit_rate_bps: self.policy.cursor_cache_hit_rate_bps,

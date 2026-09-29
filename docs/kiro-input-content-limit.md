@@ -16,6 +16,10 @@ legacy thinking-prefix insertion, before cache projection, credential refresh
 for generation, retries or generation dispatch. Existing synchronous moderation
 and account capability resolution still precede it.
 
+Keys may opt into [local budget compaction](kiro-budget-compaction.md) before
+this preflight. It shortens tool outputs and removes only eligible completed
+tool exchanges, then applies the same hard check.
+
 ## What is counted
 
 `llm-access-kiro::request_limits::input_content_chars` counts Unicode scalar

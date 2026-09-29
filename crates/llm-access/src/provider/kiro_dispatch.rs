@@ -287,11 +287,86 @@ fn log_kiro_model_group_preference_routing(
     );
 }
 
+fn record_budget_compaction(meta: &mut ProviderUsageMetadata, report: serde_json::Value) {
+    let mut attempts = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|value| {
+            value["kiro_context_compaction_attempts"]
+                .as_array()
+                .cloned()
+        })
+        .unwrap_or_default();
+    if attempts.len() < 32 {
+        attempts.push(report.clone());
+    }
+    merge_routing_diagnostics_json(
+        meta,
+        &serde_json::json!({
+            "kiro_context_compaction": report,
+            "kiro_context_compaction_attempts": attempts,
+        })
+        .to_string(),
+    );
+}
+
+fn compact_native_kiro_request(
+    state: &mut llm_access_kiro::wire::ConversationState,
+    system_prompt: Option<&str>,
+    payload: &MessagesRequest,
+    capabilities: &super::kiro_capabilities::KiroRuntimeCapabilities,
+    compact_trigger: u64,
+    model: &str,
+) -> serde_json::Value {
+    use llm_access_kiro::budget_compaction::{compact, Budget};
+    let started = Instant::now();
+    let catalog_limit = capabilities
+        .model
+        .as_ref()
+        .and_then(|model| model.token_limits.as_ref())
+        .and_then(|limits| limits.max_input_tokens)
+        .filter(|value| *value > 0);
+    let window = catalog_limit.unwrap_or_else(|| {
+        llm_access_kiro::anthropic::converter::get_context_window_size(model) as u64
+    });
+    // Native generation does not forward Anthropic max_tokens, so reserve the
+    // model's catalog output allowance rather than trusting a smaller client cap.
+    let output_reserve = capabilities
+        .model
+        .as_ref()
+        .and_then(|model| model.token_limits.as_ref())
+        .and_then(|limits| limits.max_output_tokens)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| u64::try_from(payload._max_tokens).unwrap_or(0));
+    let safety_reserve = (window / 20).min(8192);
+    let mut input_tokens = window
+        .saturating_sub(output_reserve)
+        .saturating_sub(safety_reserve);
+    if compact_trigger > 0 && !request_is_compaction_summary(payload) {
+        input_tokens = input_tokens.min(compact_trigger.saturating_sub(1));
+    }
+    let report = compact(state, system_prompt, Budget {
+        input_tokens,
+        content_chars: MAX_INPUT_CONTENT_CHARS,
+    });
+    let mut value = serde_json::to_value(report).expect("compaction diagnostics serialize");
+    value["model"] = model.into();
+    value["context_window_tokens"] = window.into();
+    value["output_reserve_tokens"] = output_reserve.into();
+    value["safety_reserve_tokens"] = safety_reserve.into();
+    value["budget_source"] =
+        if catalog_limit.is_some() { "upstream_catalog" } else { "model_default" }.into();
+    value["duration_ms"] = clamp_duration_ms(started.elapsed()).into();
+    value
+}
+
 pub(super) async fn prepare_kiro_policy_fallback_request(
     plan: &KiroPolicyFallbackPlan,
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     cache_simulator: &llm_access_kiro::cache_sim::KiroCacheSimulator,
+    usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<Option<KiroPolicyFallbackRequest>, String> {
     let mut payload = plan.payload.clone();
     payload.model.clone_from(&plan.configured_model);
@@ -342,14 +417,14 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .model_registry
         .upstream_model_id(&model)
         .unwrap_or_else(|| model.clone());
-    let capabilities =
-        if payload.thinking.as_ref().is_some_and(|thinking| {
+    let capabilities = if plan.context_compaction_enabled
+        || payload.thinking.as_ref().is_some_and(|thinking| {
             matches!(thinking.thinking_type.as_str(), "adaptive" | "disabled")
         }) {
-            resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
-        } else {
-            resolve_kiro_runtime_features(route, route_store).await
-        };
+        resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
+    } else {
+        resolve_kiro_runtime_features(route, route_store).await
+    };
     let preferred_effort = payload
         .output_config
         .as_ref()
@@ -374,6 +449,36 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             &mut conversation_state.current_message.user_input_message,
         );
     }
+    let compacted_input_tokens = if plan.context_compaction_enabled {
+        let system_prompt = capabilities
+            .system_prompt_field_enabled
+            .then_some(conversion.system_prompt.as_deref())
+            .flatten();
+        let report = compact_native_kiro_request(
+            &mut conversation_state,
+            system_prompt,
+            &payload,
+            &capabilities,
+            route.compact_trigger_tokens,
+            &model,
+        );
+        let failed = report["outcome"] == "cannot_fit";
+        let count = report["after"]["estimated_input_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(i32::MAX as u64) as i32;
+        record_budget_compaction(usage_meta, report);
+        if failed {
+            usage_meta.capture_error_class("kiro_context_compaction_cannot_fit");
+            return Err("Prompt is too long: protected content cannot fit the fallback model \
+                        context window after automatic budget compaction. Please compact the \
+                        conversation."
+                .into());
+        }
+        Some(count)
+    } else {
+        None
+    };
     let mut cache_ctx = build_kiro_cache_context(route, &conversation_state, cache_simulator)
         .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
     cache_ctx.system_prompt_token_offset = plan
@@ -401,6 +506,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
     Ok(Some(KiroPolicyFallbackRequest {
+        compacted_input_tokens,
         source_model: plan.source_model.clone(),
         configured_model: plan.configured_model.clone(),
         model,
@@ -889,6 +995,11 @@ pub async fn dispatch_kiro_proxy(
         payload.tools.as_deref(),
     ) as i32;
     if route_mcp_web_search {
+        if key.kiro_context_compaction_enabled {
+            merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
+                "kiro_context_compaction": {"version": 1, "outcome": "not_applicable", "reason": "search_only_mcp", "summary_model_calls": 0}
+            }).to_string());
+        }
         if let Some(prompt) = request_profile
             .as_ref()
             .and_then(|profile| profile.system_prompt.as_ref())
@@ -1114,6 +1225,7 @@ pub async fn dispatch_kiro_proxy(
     let policy_fallback = routes[0]
         .policy_fallback_enabled
         .then(|| KiroPolicyFallbackPlan {
+            context_compaction_enabled: key.kiro_context_compaction_enabled,
             source_model: effective_model.clone(),
             configured_model: routes[0].policy_fallback_model.trim().to_string(),
             payload: payload.clone(),
@@ -1374,6 +1486,55 @@ pub async fn dispatch_kiro_proxy(
             .system_prompt_field_enabled
             .then_some(conversion.system_prompt.as_deref())
             .flatten();
+        let request_input_tokens = if key.kiro_context_compaction_enabled {
+            let report = compact_native_kiro_request(
+                &mut conversation_state,
+                system_prompt,
+                &payload,
+                &capabilities,
+                route.compact_trigger_tokens,
+                &effective_model,
+            );
+            let message = (report["outcome"] == "cannot_fit").then(|| {
+                "Prompt is too long: protected instructions, user content, media or pending tool \
+                 calls cannot fit the model context window after automatic budget compaction. \
+                 Please compact the conversation or reduce the current input."
+                    .to_string()
+            });
+            let input_tokens = report["after"]["estimated_input_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(i32::MAX as u64) as i32;
+            record_budget_compaction(&mut usage_meta, report);
+            if let Some(message) = message {
+                usage_meta.capture_error_class("kiro_context_compaction_cannot_fit");
+                capture_error_message(&mut usage_meta, &message);
+                capture_error_body(
+                    &mut usage_meta,
+                    &anthropic_json_error_body("invalid_request_error", &message),
+                );
+                capture_client_request_body_json(&mut usage_meta, &body);
+                record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    route: &route,
+                    endpoint: public_path,
+                    model: &effective_model,
+                    status: StatusCode::PAYLOAD_TOO_LARGE,
+                    meta: &mut usage_meta,
+                    cache_simulator: kiro_cache_simulator.as_ref(),
+                })
+                .await;
+                return kiro_json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    &message,
+                );
+            }
+            input_tokens
+        } else {
+            request_input_tokens
+        };
         let content_chars = input_content_chars(&conversation_state, system_prompt);
         if content_chars > MAX_INPUT_CONTENT_CHARS {
             let message = kiro_input_content_too_long_message(content_chars);
@@ -1444,7 +1605,7 @@ pub async fn dispatch_kiro_proxy(
         // always exempt. Trigger comes from PG runtime config
         // (route.compact_trigger_tokens; 0 = off).
         let compact_trigger = route.compact_trigger_tokens;
-        if compact_trigger > 0 {
+        if compact_trigger > 0 && !key.kiro_context_compaction_enabled {
             let recovered = kiro_cache_simulator.recover_token_counts_from_runtime_projection(
                 &cache_ctx.projection,
                 cache_ctx.simulation_config,
@@ -3687,6 +3848,68 @@ mod compaction_gate_tests {
             output_config: None,
             metadata: None,
         }
+    }
+
+    #[test]
+    fn budget_uses_catalog_window_output_reserve_and_global_ceiling() {
+        use super::super::kiro_capabilities::{
+            AvailableModel, KiroRuntimeCapabilities, ModelTokenLimits,
+        };
+        let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
+        capabilities.model = Some(AvailableModel {
+            model_id: "claude-opus-5.5".into(),
+            model_name: None,
+            description: None,
+            model_provider: None,
+            rate_multiplier: None,
+            rate_unit: None,
+            token_limits: Some(ModelTokenLimits {
+                max_input_tokens: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+            }),
+            additional_model_request_fields_schema: None,
+        });
+        let req = request(None, vec![("user", json!("hello"))]);
+        let mut state = llm_access_kiro::wire::ConversationState::new("test");
+        let report = super::compact_native_kiro_request(
+            &mut state,
+            None,
+            &req,
+            &capabilities,
+            780_000,
+            "claude-opus-5.5",
+        );
+        assert_eq!(report["context_window_tokens"], 1_000_000);
+        assert_eq!(report["output_reserve_tokens"], 128_000);
+        assert_eq!(report["safety_reserve_tokens"], 8192);
+        assert_eq!(report["budget"]["input_tokens"], 779_999);
+        assert_eq!(report["budget_source"], "upstream_catalog");
+        let report = super::compact_native_kiro_request(
+            &mut state,
+            None,
+            &req,
+            &capabilities,
+            0,
+            "claude-opus-5.5",
+        );
+        assert_eq!(report["budget"]["input_tokens"], 863_808);
+        capabilities
+            .model
+            .as_mut()
+            .expect("model")
+            .token_limits
+            .as_mut()
+            .expect("limits")
+            .max_input_tokens = Some(200_000);
+        let report = super::compact_native_kiro_request(
+            &mut state,
+            None,
+            &req,
+            &capabilities,
+            780_000,
+            "fallback",
+        );
+        assert_eq!(report["budget"]["input_tokens"], 63_808);
     }
 
     #[test]

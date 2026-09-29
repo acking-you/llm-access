@@ -1055,6 +1055,7 @@ mod tests {
     mod antigravity_control_tests;
     mod astra_pricing_tests;
     mod codex_snapshot_tests;
+    mod key_compaction_tests;
     mod key_fallback_tests;
     mod key_fast_mode_tests;
     mod model_catalog_tests;

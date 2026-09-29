@@ -113,7 +113,7 @@ const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
   codex_usage_pre_subtraction_enabled: { description: "只调整符合条件请求的客户端 usage 展示，不改变上游提示词和内部真实用量。" },
   codex_usage_pre_subtraction_tokens: { description: "默认 3560；Usage 日志与账号成本仍使用上游原始 token。", min: 0, max: 1000000 },
   codex_fallback_affinity_enabled: { description: "没有会话 ID 时，通过请求体前缀保持账号绑定。" },
-  kiro_compact_trigger_tokens: { description: "按本地输入 token 数触发压缩；0 表示关闭。" },
+  kiro_compact_trigger_tokens: { description: "未开启 Key 自动预算压缩时，达到阈值返回客户端 compact 错误；开启后作为输入预算上限。0 仅关闭此额外阈值，模型窗口和字符限制仍生效。" },
   kiro_cache_snapshot_max_tokens: { description: "0 表示跟随当前前缀缓存预算。" },
   kiro_cache_snapshot_max_anchor_entries: { description: "0 表示跟随当前会话锚点预算。" },
   usage_journal_max_file_age_ms: { description: "达到时限后封存当前文件，供用量 worker 读取；影响查询可见延迟。" },

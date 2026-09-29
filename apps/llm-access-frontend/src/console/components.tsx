@@ -643,6 +643,7 @@ function fieldLabel(key: string): string {
     kiro_remote_media_resolution_enabled: "远程媒体解析",
     kiro_latency_routing_enabled: "Kiro 延迟路由",
     kiro_thinking_guard_enabled: "Kiro Thinking Guard",
+    kiro_context_compaction_enabled: "原生 Kiro 自动预算压缩（无需模型摘要）",
     clear_last_error: "清除最近错误",
     proxy_url: "完整 Proxy URL",
     proxy_username: "代理用户名",

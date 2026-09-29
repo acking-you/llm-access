@@ -516,6 +516,7 @@ impl ControlStore for TestStore {
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: false,
         }))
     }
 
@@ -655,6 +656,7 @@ impl AdminKeyStore for StaticReviewAdminKeyStore {
 async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
+            kiro_context_compaction_enabled: false,
             codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
@@ -1198,6 +1200,7 @@ pub(super) struct RecordingControlStore {
     codex_fallback: Mutex<llm_access_core::store::CodexFallbackConfig>,
     codex_account_rpm_exempt: AtomicBool,
     kiro_thinking_guard_enabled: AtomicBool,
+    kiro_context_compaction_enabled: AtomicBool,
 }
 
 #[async_trait]
@@ -1254,6 +1257,9 @@ impl ControlStore for RecordingControlStore {
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
+            kiro_context_compaction_enabled: self
+                .kiro_context_compaction_enabled
+                .load(Ordering::SeqCst),
         }))
     }
 
@@ -2679,6 +2685,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
     };
 
     let codex_candidates = store
@@ -20313,6 +20320,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
         kiro_stream_progress: None,
@@ -20421,6 +20429,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
         kiro_stream_progress: None,
@@ -20537,6 +20546,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
     };
     let mut route = static_kiro_route();
     route.full_request_logging_enabled = true;
@@ -21067,4 +21077,219 @@ fn without_usage_id(mut body: serde_json::Value) -> serde_json::Value {
             .expect("message correlation"));
     }
     body
+}
+
+#[tokio::test]
+async fn kiro_budget_compaction_handles_large_tool_results_and_protected_input() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .kiro_context_compaction_enabled
+        .store(true, Ordering::SeqCst);
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    for stream in [false, true] {
+        let request = json!({
+            "model":"claude-opus-5", "max_tokens":128, "stream":stream,
+            "system":"Never delete user files.",
+            "tools":[{"name":"read_data","description":"Read data","input_schema":{"type":"object","properties":{}}}],
+            "messages":[
+                {"role":"user","content":"Keep every original user instruction."},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"read_data","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"中".repeat(1_100_000)}]}
+            ]
+        });
+        let response = super::provider_entry(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("consume response");
+        assert!(!bytes.is_empty());
+    }
+    wait_for_usage_event_count(&store, 2).await;
+    assert_eq!(
+        captured.requests.lock().expect("requests").len(),
+        2,
+        "one generation per request; no summary generation"
+    );
+    {
+        let events = store.usage_events.lock().expect("events");
+        for event in events.iter() {
+            let diagnostics: serde_json::Value = serde_json::from_str(
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            let report = &diagnostics["kiro_context_compaction"];
+            assert_eq!(report["outcome"], "compacted");
+            assert_eq!(report["summary_model_calls"], 0);
+            assert!(
+                report["before"]["input_content_chars"]
+                    .as_u64()
+                    .expect("before")
+                    > 1_000_000
+            );
+            assert!(
+                report["after"]["input_content_chars"]
+                    .as_u64()
+                    .expect("after")
+                    <= 1_000_000
+            );
+            assert!(
+                report["after"]["estimated_input_tokens"]
+                    .as_u64()
+                    .expect("after")
+                    <= report["budget"]["input_tokens"].as_u64().expect("budget")
+            );
+        }
+    }
+    let request = json!({"model":"claude-opus-5", "max_tokens":128, "messages":[{"role":"user","content":"x".repeat(1_100_000)}]});
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request.to_string()))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let error: serde_json::Value = serde_json::from_slice(
+        &to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body"),
+    )
+    .expect("error");
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    assert!(error["error"]["message"]
+        .as_str()
+        .expect("message")
+        .starts_with("Prompt is too long:"));
+    assert!(error["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("context window"));
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    assert_eq!(captured.requests.lock().expect("requests").len(), 2);
+    let events = store.usage_events.lock().expect("events");
+    let failed = events.last().expect("failure");
+    assert_eq!(failed.status_code, 413);
+    assert_eq!(failed.billable_tokens, 0);
+    assert_eq!(failed.error_class.as_deref(), Some("kiro_context_compaction_cannot_fit"));
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        failed
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["kiro_context_compaction"]["outcome"], "cannot_fit");
+}
+
+#[tokio::test]
+async fn kiro_budget_compaction_reapplies_to_policy_fallback_and_records_both_attempts() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    for stream in [false, true] {
+        super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let captured = Arc::new(CapturedKiroUpstream::default());
+        let upstream = spawn_fake_kiro_refusal_then_model_success_upstream(captured.clone()).await;
+        std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream);
+        std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream);
+        let store = Arc::new(RecordingControlStore::default());
+        store
+            .kiro_context_compaction_enabled
+            .store(true, Ordering::SeqCst);
+        let body = json!({
+            "model":"claude-opus-5","max_tokens":128,"stream":stream,
+            "tools":[{"name":"read_data","description":"Read data","input_schema":{"type":"object","properties":{}}}],
+            "messages":[
+                {"role":"user","content":"Keep original constraints."},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"read_data","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"x".repeat(1_100_000)}]}
+            ]
+        });
+        let response = super::provider_entry(
+            super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store()),
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&bytes).contains("fallback ok"));
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+        wait_for_usage_event_count(&store, 1).await;
+        let requests = captured.requests.lock().expect("requests");
+        let generation: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == "/generateAssistantResponse")
+            .collect();
+        assert_eq!(generation.len(), 2);
+        for request in generation {
+            let request: llm_access_kiro::wire::KiroRequest =
+                serde_json::from_value(request.body.clone()).expect("wire");
+            assert!(
+                llm_access_kiro::request_limits::input_content_chars(
+                    &request.conversation_state,
+                    request.system_prompt.as_deref()
+                ) <= 1_000_000
+            );
+        }
+        let events = store.usage_events.lock().expect("events");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let attempts = diagnostics["kiro_context_compaction_attempts"]
+            .as_array()
+            .expect("attempts");
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(attempt["outcome"], "compacted");
+            assert_eq!(attempt["summary_model_calls"], 0);
+        }
+        assert_ne!(attempts[0]["model"], attempts[1]["model"]);
+        // Each model may add different thinking instructions, but both must
+        // receive the original large tool result before local compaction.
+        for attempt in attempts {
+            assert!(
+                attempt["before"]["input_content_chars"]
+                    .as_u64()
+                    .expect("before")
+                    > 1_100_000
+            );
+        }
+    }
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }

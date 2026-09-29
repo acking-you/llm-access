@@ -88,6 +88,7 @@ pub(super) fn key(id: &str) -> AuthenticatedKey {
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 8000,

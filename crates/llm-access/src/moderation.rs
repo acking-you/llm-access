@@ -1322,6 +1322,7 @@ mod tests {
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: false,
         }
     }
 

@@ -121,6 +121,8 @@ pub struct KeyRouteConfig {
     pub kiro_latency_routing_enabled: bool,
     /// Whether latest-user-turn Kiro probe review is enabled.
     pub kiro_thinking_guard_enabled: bool,
+    /// Enable deterministic native Kiro request budget compaction.
+    pub kiro_context_compaction_enabled: bool,
     /// Optional Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<String>,
     /// Optional Kiro billable multiplier override JSON.

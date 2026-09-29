@@ -23,26 +23,30 @@ pub fn input_content_chars(state: &ConversationState, system_prompt: Option<&str
     total = total.saturating_add(char_count(&current.content));
     total = total.saturating_add(tool_result_chars(&current.user_input_message_context));
     for message in &state.history {
-        let count = match message {
-            Message::User(message) => {
-                let user = &message.user_input_message;
-                char_count(&user.content)
-                    .saturating_add(tool_result_chars(&user.user_input_message_context))
-            },
-            Message::Assistant(message) => {
-                let assistant = &message.assistant_response_message;
-                assistant
-                    .tool_uses
-                    .iter()
-                    .flatten()
-                    .fold(char_count(&assistant.content), |count, tool| {
-                        count.saturating_add(json_string_chars(&tool.input))
-                    })
-            },
-        };
+        let count = message_content_chars(message);
         total = total.saturating_add(count);
     }
     total
+}
+
+pub(crate) fn message_content_chars(message: &Message) -> usize {
+    match message {
+        Message::User(message) => {
+            let user = &message.user_input_message;
+            char_count(&user.content)
+                .saturating_add(tool_result_chars(&user.user_input_message_context))
+        },
+        Message::Assistant(message) => {
+            let assistant = &message.assistant_response_message;
+            assistant
+                .tool_uses
+                .iter()
+                .flatten()
+                .fold(char_count(&assistant.content), |count, tool| {
+                    count.saturating_add(json_string_chars(&tool.input))
+                })
+        },
+    }
 }
 
 fn char_count(text: &str) -> usize {

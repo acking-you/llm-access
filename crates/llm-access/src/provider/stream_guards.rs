@@ -125,7 +125,12 @@ fn record_kiro_policy_fallback_prepare_failure(
     refusal: &llm_access_kiro::wire::RefusalDetails,
     message: &str,
 ) {
-    meta.capture_error_class("kiro_policy_fallback_prepare_failed");
+    let budget_failure = message.starts_with("Prompt is too long:");
+    meta.capture_error_class(if budget_failure {
+        "kiro_context_compaction_cannot_fit"
+    } else {
+        "kiro_policy_fallback_prepare_failed"
+    });
     let mut diagnostics = meta
         .routing_diagnostics_json
         .as_deref()
@@ -142,7 +147,7 @@ fn record_kiro_policy_fallback_prepare_failure(
             "upstream_recommended_model": refusal.recommended_model,
             "result": "failed",
             "failure_stage": "prepare",
-            "failure_status": StatusCode::BAD_GATEWAY.as_u16(),
+            "failure_status": if budget_failure { StatusCode::PAYLOAD_TOO_LARGE.as_u16() } else { StatusCode::BAD_GATEWAY.as_u16() },
             "failure_message": rebrand_kiro_for_user(message),
         }),
     );
@@ -591,12 +596,22 @@ pub async fn stream_kiro_upstream_response(
                 &ctx.route,
                 ctx.route_store.as_ref(),
                 ctx.kiro_cache_simulator.as_ref(),
+                &mut ctx.usage_meta,
             )
             .await
             {
                 Ok(fallback) => fallback,
                 Err(message) => {
-                    let status = StatusCode::BAD_GATEWAY;
+                    let status = if message.starts_with("Prompt is too long:") {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else {
+                        StatusCode::BAD_GATEWAY
+                    };
+                    let error_type = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        "invalid_request_error"
+                    } else {
+                        "api_error"
+                    };
                     record_kiro_policy_fallback_prepare_failure(
                         &mut ctx.usage_meta,
                         &plan,
@@ -611,10 +626,10 @@ pub async fn stream_kiro_upstream_response(
                     capture_error_message(&mut ctx.usage_meta, &message);
                     capture_error_body(
                         &mut ctx.usage_meta,
-                        &anthropic_json_error_body("api_error", &message),
+                        &anthropic_json_error_body(error_type, &message),
                     );
                     record_kiro_pre_response_stream_failure(&mut ctx, status).await;
-                    return kiro_json_error(status, "api_error", &message);
+                    return kiro_json_error(status, error_type, &message);
                 },
             };
             if let Some(fallback) = fallback {
@@ -640,6 +655,9 @@ pub async fn stream_kiro_upstream_response(
                         let status = policy_fallback_failure_status(&failure);
                         let message = "AWS Bedrock Runtime policy fallback request failed";
                         ctx.model = fallback.model;
+                        ctx.request_input_tokens = fallback
+                            .compacted_input_tokens
+                            .unwrap_or(ctx.request_input_tokens);
                         ctx.cache_ctx = fallback.cache_ctx;
                         ctx.upstream_request_body = fallback.upstream_request_body;
                         let classified_retry = capture_deferred_kiro_runtime_failover(
@@ -675,7 +693,9 @@ pub async fn stream_kiro_upstream_response(
                         request_body: &fallback.upstream_request_body,
                         usage_meta: &mut ctx.usage_meta,
                         model: &fallback.model,
-                        request_input_tokens: ctx.request_input_tokens,
+                        request_input_tokens: fallback
+                            .compacted_input_tokens
+                            .unwrap_or(ctx.request_input_tokens),
                         empty_response_retry_enabled: fallback.empty_response_retry_enabled,
                         stream_error_retry_enabled: fallback.stream_error_retry_enabled,
                     },
@@ -688,6 +708,9 @@ pub async fn stream_kiro_upstream_response(
                         let message =
                             "AWS Bedrock Runtime policy fallback returned no usable stream";
                         ctx.model = fallback.model;
+                        ctx.request_input_tokens = fallback
+                            .compacted_input_tokens
+                            .unwrap_or(ctx.request_input_tokens);
                         ctx.cache_ctx = fallback.cache_ctx;
                         ctx.upstream_request_body = fallback.upstream_request_body;
                         let classified_retry = capture_deferred_kiro_runtime_failover(
@@ -715,6 +738,9 @@ pub async fn stream_kiro_upstream_response(
                 };
                 ctx.model = fallback.model;
                 ctx.upstream_request_body = fallback.upstream_request_body;
+                ctx.request_input_tokens = fallback
+                    .compacted_input_tokens
+                    .unwrap_or(ctx.request_input_tokens);
                 ctx.cache_ctx = fallback.cache_ctx;
                 ctx.thinking_enabled = fallback.thinking_enabled;
                 ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;
@@ -965,12 +991,14 @@ pub async fn stream_kiro_upstream_response(
                                     &guard.route,
                                     route_store.as_ref(),
                                     kiro_cache_simulator.as_ref(),
+                                        &mut guard.usage_meta,
                                 )
                                 .await
                                 {
                                     Ok(fallback) => fallback,
                                     Err(message) => {
-                                        let status = StatusCode::BAD_GATEWAY;
+                                            let status = if message.starts_with("Prompt is too long:") { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_GATEWAY };
+    let error_type = if status == StatusCode::PAYLOAD_TOO_LARGE { "invalid_request_error" } else { "api_error" };
                                         record_kiro_policy_fallback_prepare_failure(
                                             &mut guard.usage_meta,
                                             &plan,
@@ -989,9 +1017,9 @@ pub async fn stream_kiro_upstream_response(
                                         capture_error_message(&mut guard.usage_meta, &message);
                                         capture_error_body(
                                             &mut guard.usage_meta,
-                                            &anthropic_json_error_body("api_error", &message),
+                                                &anthropic_json_error_body(error_type, &message),
                                         );
-                                        let error_event = kiro_sse_error("api_error", &message);
+                                            let error_event = kiro_sse_error(error_type, &message);
                                         let bytes = Bytes::from(error_event.to_sse_string());
                                         guard.observe_chunk(
                                             &bytes,
@@ -1065,7 +1093,7 @@ pub async fn stream_kiro_upstream_response(
                                         request_body: &fallback.upstream_request_body,
                                         usage_meta: &mut guard.usage_meta,
                                         model: &fallback.model,
-                                        request_input_tokens,
+                                            request_input_tokens: fallback.compacted_input_tokens.unwrap_or(request_input_tokens),
                                         empty_response_retry_enabled: fallback
                                             .empty_response_retry_enabled,
                                         stream_error_retry_enabled: fallback
@@ -1139,7 +1167,7 @@ pub async fn stream_kiro_upstream_response(
                                 guard.cache_ctx = fallback.cache_ctx;
                                 guard.stream_ctx = StreamContext::new_with_thinking_visibility(
                                     &fallback.model,
-                                    request_input_tokens,
+                                        fallback.compacted_input_tokens.unwrap_or(request_input_tokens),
                                     fallback.thinking_enabled,
                                     fallback.hidden_thinking_enabled,
                                     fallback.tool_name_map,
@@ -1810,12 +1838,22 @@ pub(super) async fn non_stream_kiro_turn(
                     &ctx.route,
                     ctx.route_store.as_ref(),
                     ctx.kiro_cache_simulator.as_ref(),
+                    &mut usage_meta,
                 )
                 .await
                 {
                     Ok(fallback) => fallback,
                     Err(message) => {
-                        let status = StatusCode::BAD_GATEWAY;
+                        let status = if message.starts_with("Prompt is too long:") {
+                            StatusCode::PAYLOAD_TOO_LARGE
+                        } else {
+                            StatusCode::BAD_GATEWAY
+                        };
+                        let error_type = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                            "invalid_request_error"
+                        } else {
+                            "api_error"
+                        };
                         record_kiro_policy_fallback_prepare_failure(
                             &mut usage_meta,
                             &plan,
@@ -1830,7 +1868,7 @@ pub(super) async fn non_stream_kiro_turn(
                         capture_error_message(&mut usage_meta, &message);
                         capture_error_body(
                             &mut usage_meta,
-                            &anthropic_json_error_body("api_error", &message),
+                            &anthropic_json_error_body(error_type, &message),
                         );
                         usage_meta.mark_stream_finish();
                         let usage = build_kiro_usage_summary(
@@ -1869,7 +1907,7 @@ pub(super) async fn non_stream_kiro_turn(
                         }
                         return anthropic_json_error(
                             status,
-                            "api_error",
+                            error_type,
                             &rebrand_kiro_for_user(&message),
                         );
                     },
@@ -1885,6 +1923,9 @@ pub(super) async fn non_stream_kiro_turn(
                     retry_request_body = fallback.upstream_request_body.to_vec();
                     ctx.model = fallback.model;
                     ctx.upstream_request_body = fallback.upstream_request_body;
+                    ctx.request_input_tokens = fallback
+                        .compacted_input_tokens
+                        .unwrap_or(ctx.request_input_tokens);
                     ctx.cache_ctx = fallback.cache_ctx;
                     ctx.thinking_enabled = fallback.thinking_enabled;
                     ctx.hidden_thinking_enabled = fallback.hidden_thinking_enabled;

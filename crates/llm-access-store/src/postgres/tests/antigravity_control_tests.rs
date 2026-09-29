@@ -26,6 +26,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         ("mixed", "mixed-secret", vec!["ag-control-fixture", "cursor-control-fixture"]),
     ] {
         repo.create_admin_key(NewAdminKey {
+            kiro_context_compaction_enabled: false,
             codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
@@ -107,6 +108,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,

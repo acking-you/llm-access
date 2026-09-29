@@ -1,3 +1,4 @@
+import { UsageContextCompaction } from "../UsageContextCompaction";
 import { turnStateProxyLabel, turnStateSettingLabel } from "../usage-codex";
 import { turnStateOutcome } from "./TurnStatePage";
 import { TurnStateTicketDetail } from "../TurnStateTicketDetail";
@@ -865,6 +866,9 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const compaction = asObject(diagnostics.kiro_context_compaction);
+  if (compaction.outcome === "compacted") badges.push({ label: "自动预算压缩", tone: "info", title: `${compactNumber(asObject(compaction.before).estimated_input_tokens)} → ${compactNumber(asObject(compaction.after).estimated_input_tokens)} 估算 tokens；无需摘要模型调用` });
+  if (compaction.outcome === "cannot_fit") badges.push({ label: "预算压缩后仍超限", tone: "danger", title: "受保护内容无法缩减，返回客户端压缩错误" });
   const capacity = asObject(diagnostics.codex_session_capacity);
   const assignment = asObject(capacity.assignment);
   const codex = codexUsageEvidence(diagnostics);
@@ -1583,6 +1587,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <CopyBlock title="各次尝试的注入记录" value={JSON.stringify(diagnostics.codex_turn_state_attempts ?? [], null, 2)} />
         <CopyBlock title="上游票据反馈" value={JSON.stringify(diagnostics.codex_turn_state_collection ?? {}, null, 2)} />
       </DetailSection> : null}
+      <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
         <KeyValueGrid items={[
           { label: "Event ID", value: text(detail.id) },

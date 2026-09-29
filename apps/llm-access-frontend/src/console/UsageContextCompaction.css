@@ -1,0 +1,10 @@
+.console-budget-compaction .console-progress-wrap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px;
+}
+
+@media (max-width: 640px) {
+  .console-budget-compaction .console-progress-wrap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -591,6 +591,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "key_reasoning_mode",
         sql: include_str!("../migrations/postgres/0113_key_reasoning_mode.sql"),
     },
+    SqlMigration {
+        version: 114,
+        name: "kiro_context_compaction",
+        sql: include_str!("../migrations/postgres/0114_kiro_context_compaction.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

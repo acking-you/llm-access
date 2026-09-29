@@ -239,6 +239,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         kiro_remote_media_resolution_enabled: None,
         kiro_latency_routing_enabled: None,
         kiro_thinking_guard_enabled: None,
+        kiro_context_compaction_enabled: None,
         kiro_cache_policy_override_json: None,
         kiro_billable_model_multipliers_override_json: None,
     }
@@ -302,6 +303,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         kiro_remote_media_resolution_enabled: false,
         kiro_latency_routing_enabled: true,
         kiro_thinking_guard_enabled: false,
+        kiro_context_compaction_enabled: false,
         kiro_cache_policy_override_json: policy_override_json,
         kiro_billable_model_multipliers_override_json: None,
         kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),

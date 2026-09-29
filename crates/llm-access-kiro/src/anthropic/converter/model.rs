@@ -112,6 +112,12 @@ pub fn map_model(model: &str) -> Option<String> {
 /// Returns the context window size (in tokens) for the given model.
 /// Newer long-context Kiro models get 1M; everything else defaults to 200K.
 pub fn get_context_window_size(model: &str) -> i32 {
+    if matches!(
+        model.trim().to_ascii_lowercase().replace('.', "-").as_str(),
+        "claude-opus-5-5" | "claude-opus-5-5-thinking"
+    ) {
+        return 1_000_000;
+    }
     match map_model(model) {
         Some(mapped)
             if mapped == "claude-sonnet-5"
