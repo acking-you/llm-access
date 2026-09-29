@@ -24,14 +24,15 @@ use crate::geoip::GeoIpResolver;
 
 /// Whether a usage event should retain full request and upstream payloads.
 ///
-/// Errors remain inspectable even when heavyweight success logging is disabled;
-/// structured reviews also need the original request for auditability.
+/// Request-dependent errors remain inspectable when success logging is off.
+/// Rate limits and unavailable services never need a copy of the request.
 pub(super) fn should_capture_request_details(
     status: StatusCode,
     full_request_logging_enabled: bool,
     is_review: bool,
 ) -> bool {
-    is_review || !status.is_success() || full_request_logging_enabled
+    !matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE)
+        && (is_review || !status.is_success() || full_request_logging_enabled)
 }
 
 impl ProviderUsageMetadata {

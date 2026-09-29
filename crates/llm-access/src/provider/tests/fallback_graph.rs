@@ -884,7 +884,7 @@ async fn explicit_fallback_crosses_native_boundary_and_honors_terminal_policy() 
                 .iter()
                 .filter(|e| e.full_request_json.is_some())
                 .count(),
-            1
+            usize::from(!stop || stream)
         );
         server.abort();
     }

@@ -98,6 +98,51 @@ async fn recorded(store: &Store) -> UsageEvent {
 }
 
 #[tokio::test]
+async fn retryable_failures_drop_payloads_before_collection_and_final_record() {
+    for status in [429, 503] {
+        let (_store, _context, mut collector) = fixture();
+        let mut attempt = collector.base.clone();
+        attempt.status_code = status;
+        attempt.error_class = Some("retryable_upstream".into());
+        attempt.error_message = Some("upstream unavailable".into());
+        attempt.error_body = Some("raw error".into());
+        attempt.response_body = Some("raw response".into());
+        attempt.full_request_json = Some("raw request".into());
+        attempt.last_message_content = Some("prompt".into());
+        attempt.billable_tokens = 17;
+        collector
+            .apply_usage_rollup_owned(attempt)
+            .await
+            .expect("attempt");
+        {
+            let events = collector.events.lock();
+            let retained = events.values().next().expect("retained attempt");
+            assert!(retained.error_body.is_none());
+            assert!(retained.response_body.is_none());
+            assert!(retained.last_message_content.is_none());
+        }
+        let collector = Arc::get_mut(&mut collector).expect("sole collector");
+        collector.outcome.get_mut().status = status as u16;
+        collector.outcome.get_mut().error = None;
+        let event = collector.complete_usage().expect("completed usage");
+        assert!(event.full_request_json.is_none(), "original body must not be reattached");
+        assert!(event.error_body.is_none());
+        assert!(event.response_body.is_none());
+        assert_eq!(event.status_code, status);
+        assert_eq!(event.billable_tokens, 17);
+        assert_eq!(event.error_message.as_deref(), Some("upstream unavailable"));
+        let diag: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diag["codex_request_chain"]["attempts"][0]["status_code"], status);
+    }
+}
+
+#[tokio::test]
 async fn late_provider_finalizer_is_included_once_with_separate_account_costs() {
     let (store, context, collector) = fixture();
     let completion = CURRENT

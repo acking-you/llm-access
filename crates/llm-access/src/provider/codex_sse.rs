@@ -531,5 +531,8 @@ mod tests {
     fn successful_guard_reviews_always_capture_request_details() {
         assert!(should_capture_request_details(StatusCode::OK, false, true));
         assert!(!should_capture_request_details(StatusCode::OK, false, false));
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(!should_capture_request_details(status, true, true));
+        }
     }
 }

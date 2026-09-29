@@ -1127,7 +1127,7 @@ async fn codex_key_and_global_limits_enter_chain_and_all_chain_errors_surface_la
                     .iter()
                     .filter(|event| event.full_request_json.is_some())
                     .count(),
-                1
+                usize::from(last_status == 200)
             );
             server.abort();
         }

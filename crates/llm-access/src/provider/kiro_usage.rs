@@ -494,11 +494,14 @@ pub async fn record_kiro_thinking_guard_usage(record: KiroThinkingGuardUsageReco
 }
 pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()> {
     let billable_tokens = kiro_billable_tokens(record.model, record.usage, record.cache_ctx);
-    let capture_request_details = record.status.as_u16() >= 400
-        || record.route.full_request_logging_enabled
-        || (record.route.zero_cache_debug_enabled
-            && record.status.is_success()
-            && record.usage.input_cached_tokens <= 0);
+    let capture_request_details = super::usage_meta::should_capture_request_details(
+        record.status,
+        record.route.full_request_logging_enabled
+            || (record.route.zero_cache_debug_enabled
+                && record.status.is_success()
+                && record.usage.input_cached_tokens <= 0),
+        false,
+    );
     let client_request_body_json = capture_request_details
         .then(|| captured_body_json(&record.meta.client_request_body_json))
         .flatten();
@@ -568,7 +571,11 @@ pub async fn record_kiro_websearch_usage(
 ) -> anyhow::Result<()> {
     let multipliers =
         parse_kiro_billable_model_multipliers_json(&record.route.billable_model_multipliers_json)?;
-    let capture_request_details = record.capture_request_details || !record.status.is_success();
+    let capture_request_details = super::usage_meta::should_capture_request_details(
+        record.status,
+        record.capture_request_details,
+        false,
+    );
     let event = UsageEvent {
         input_uncached_tokens: i64::from(record.usage.input_uncached_tokens.max(0)),
         input_cached_tokens: i64::from(record.usage.input_cached_tokens.max(0)),

@@ -316,7 +316,7 @@ mod tests {
             assert!(event.client_request_body_json.is_none(), "{provider}");
             assert!(event.upstream_request_body_json.is_none());
             assert!(event.full_request_json.is_none());
-            assert_eq!(event.response_body, request.response_body);
+            assert!(event.response_body.is_none());
             assert_eq!(event.status_code, 429);
         }
     }

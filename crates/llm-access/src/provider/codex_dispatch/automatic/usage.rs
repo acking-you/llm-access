@@ -255,6 +255,7 @@ impl ChainStore {
             }).collect::<Vec<_>>(),
         });
         event.routing_diagnostics_json = Some(diagnostics.to_string());
+        crate::usage_retention::apply_request_body_retention(&mut event);
         Ok(event)
     }
 }

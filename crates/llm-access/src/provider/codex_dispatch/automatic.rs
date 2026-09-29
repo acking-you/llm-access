@@ -735,6 +735,7 @@ impl ControlStore for ChainStore {
         event.client_request_body_json = None;
         event.full_request_json = None;
         event.upstream_request_body_json = None;
+        crate::usage_retention::apply_request_body_retention(&mut event);
         event.request_headers_json = "{}".into();
         if let Some(preview) = &mut event.last_message_content {
             if let Some((end, _)) = preview.char_indices().nth(2048) {

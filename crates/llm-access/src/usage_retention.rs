@@ -7,8 +7,18 @@ use serde_json::Value;
 
 /// Account credentials and balance failures do not depend on the prompt. Drop
 /// every request-body copy before charging the queue, even when full logging
-/// was enabled. Keep the upstream error, routing, timings and billing intact.
+/// was enabled. Rate-limit and unavailable failures also drop response/error
+/// bodies. Keep status, error reason, routing, timings and billing intact.
 pub(crate) fn apply_request_body_retention(event: &mut UsageEvent) {
+    // Rate limiting and service unavailability need status, reason and routing
+    // metadata, not payload captures. This also applies when full logging or
+    // review auditing was requested, and when no request body was captured.
+    if matches!(event.status_code, 429 | 503) {
+        clear_request_content(event);
+        event.error_body = None;
+        event.response_body = None;
+        return;
+    }
     if event.client_request_body_json.is_none()
         && event.upstream_request_body_json.is_none()
         && event.full_request_json.is_none()
@@ -19,6 +29,10 @@ pub(crate) fn apply_request_body_retention(event: &mut UsageEvent) {
     if !omit_request_bodies(event) {
         return;
     }
+    clear_request_content(event);
+}
+
+fn clear_request_content(event: &mut UsageEvent) {
     event.client_request_body_json = None;
     event.upstream_request_body_json = None;
     event.full_request_json = None;
@@ -39,9 +53,9 @@ fn omit_request_bodies(event: &UsageEvent) -> bool {
     {
         return true;
     }
-    // A 403 can be moderation, and a 429 can be a transient rate limit. Only
-    // explicit machine codes identify their credential/quota variants. Never
-    // search the request, free-form error text or arbitrary JSON fields.
+    // A 403 can be moderation. Only explicit machine codes identify its
+    // credential/quota variants. Never search the request, free-form error text
+    // or arbitrary JSON fields.
     [event.error_body.as_deref(), event.error_message.as_deref(), event.response_body.as_deref()]
         .into_iter()
         .flatten()
@@ -152,11 +166,11 @@ mod tests {
         for (status, class, error) in [
             (401, None, None),
             (402, None, None),
-            (429, Some("quota_exceeded"), None),
-            (429, Some("upstream_quota_exceeded"), None),
+            (502, Some("quota_exceeded"), None),
+            (502, Some("upstream_quota_exceeded"), None),
             (403, None, Some(r#"{"error":{"code":"insufficient_user_quota"}}"#)),
             (403, None, Some(r#"{"error":{"type":"authentication_error"}}"#)),
-            (429, None, Some(r#"{"error":{"code":"insufficient_quota"}}"#)),
+            (403, None, Some(r#"{"error":{"code":"insufficient_quota"}}"#)),
             (502, None, Some(r#"{"response":{"error":{"code":"usage_limit_reached"}}}"#)),
         ] {
             let mut record = event(status, class, error);
@@ -185,8 +199,7 @@ mod tests {
             (400, Some("context_window_exceeded"), None),
             (400, Some("invalid_request"), None),
             (403, Some("policy_violation"), Some(r#"{"error":{"code":"cyber_policy"}}"#)),
-            (429, None, Some(r#"{"error":{"code":"rate_limit_exceeded"}}"#)),
-            (503, None, Some(r#"{"error":{"code":"server_is_overloaded"}}"#)),
+            (502, None, Some(r#"{"error":{"code":"server_is_overloaded"}}"#)),
             (403, None, Some(r#"{"error":{"message":"user text mentions invalid_api_key"}}"#)),
             (502, None, Some("invalid_api_key is mentioned in free text")),
             (403, None, Some(r#"{"request":{"code":"insufficient_quota"}}"#)),
@@ -222,5 +235,37 @@ mod tests {
         record.session_blocked = true;
         apply_request_body_retention(&mut record);
         assert!(record.full_request_json.is_some());
+    }
+
+    #[test]
+    fn rate_limit_and_unavailable_events_never_retain_payloads() {
+        for status in [429, 503] {
+            for requests_captured in [true, false] {
+                let mut record = event(status, Some("retryable"), Some("raw error body"));
+                record.error_message = Some("upstream temporarily unavailable".into());
+                record.response_body = Some("raw response body".into());
+                record.session_blocked = true;
+                if !requests_captured {
+                    clear_request_content(&mut record);
+                }
+                apply_request_body_retention(&mut record);
+                assert!(record.client_request_body_json.is_none());
+                assert!(record.upstream_request_body_json.is_none());
+                assert!(record.full_request_json.is_none());
+                assert!(record.last_message_content.is_none());
+                assert!(record.error_body.is_none());
+                assert!(record.response_body.is_none());
+                assert_eq!(
+                    record.error_message.as_deref(),
+                    Some("upstream temporarily unavailable")
+                );
+                assert_eq!(record.billable_tokens, 17);
+                assert_eq!(record.request_body_bytes, Some(42));
+                assert_eq!(
+                    record.routing_diagnostics_json.as_deref(),
+                    Some(r#"{"route":"custom"}"#)
+                );
+            }
+        }
     }
 }

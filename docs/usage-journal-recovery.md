@@ -18,9 +18,15 @@ synchronously for capacity on an HTTP runtime thread.
 The producer limits are separate from flush thresholds:
 
 - `LLM_ACCESS_USAGE_PRODUCER_MAX_BYTES`: 256 MiB (268435456 bytes) by default.
-- `LLM_ACCESS_USAGE_PRODUCER_MAX_REQUESTS`: 32 by default.
+- `LLM_ACCESS_USAGE_PRODUCER_MAX_REQUESTS`: 128 by default.
 - `LLM_ACCESS_USAGE_PRODUCER_WAIT_MS`: 10000 ms by default. All three values
   must be positive and are read when each service process starts.
+
+The request limit includes live upstream streams until their terminal usage is
+written. Reaching it does not imply a full journal disk or a stalled writer.
+Startup logs report the effective limits; capacity timeout logs report occupied
+bytes and request slots separately. Increasing the request limit leaves the
+independent byte budget in place.
 
 Reservations initially charge three times the known body size for input/adapted
 views, with a 256 KiB minimum. Unknown-length bodies use the 64 MiB HTTP read
@@ -56,6 +62,17 @@ include occupied/requested capacity and request counts.
 Shutdown closes producer admission, forces a flush, waits for reserved terminal
 records to finish, then closes and drains the writer. This includes recording
 work detached by dropping a response body.
+
+## Failure payload retention
+
+HTTP 429 and 503 usage records retain status, error reason, routing, timing, and
+billing counters, but no request, last-message, response, or error body. This
+policy overrides full request logging and applies before completion queuing and
+journal byte accounting, including intermediate Codex fallback attempts.
+Authentication and quota failures (401/402 or explicit provider machine codes)
+also omit request bodies; their upstream error remains available. Successful
+requests and request-dependent validation/moderation failures keep their existing
+capture policy. This changes newly written records only.
 
 Cursor conversation cache eviction also runs when a binding's final live lease
 is released. Active bindings remain protected; idle bindings no longer require

@@ -1483,7 +1483,11 @@ fn request_attempts(event: &llm_access_core::usage::UsageEvent) -> Vec<serde_jso
         assert!(attempt.get("client_request_body_json").is_none());
         assert!(attempt.get("upstream_request_body_json").is_none());
     }
-    assert!(event.full_request_json.is_some());
+    if matches!(event.status_code, 401 | 402 | 429 | 503) {
+        assert!(event.full_request_json.is_none());
+    } else {
+        assert!(event.full_request_json.is_some());
+    }
     assert!(event.client_request_body_json.is_none());
     assert!(event.upstream_request_body_json.is_none());
     attempts

@@ -19,7 +19,10 @@ use tokio::sync::Notify;
 
 const MIN_REQUEST_RESERVATION: usize = 256 * 1024;
 const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
-const DEFAULT_MAX_REQUESTS: usize = 32;
+// This includes streaming requests until their usage has been written, not
+// just handlers waiting for upstream headers. Keep the independent byte bound
+// while allowing normal long-lived streams to coexist across providers.
+const DEFAULT_MAX_REQUESTS: usize = 128;
 const DEFAULT_WAIT_MS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +93,7 @@ impl UsageAdmission {
                 .is_some(),
             "LLM_ACCESS_USAGE_PRODUCER_WAIT_MS is too large"
         );
-        Ok(Self {
+        let admission = Self {
             state: Mutex::new(State {
                 limits: Limits {
                     bytes: read("LLM_ACCESS_USAGE_PRODUCER_MAX_BYTES", DEFAULT_MAX_BYTES)?,
@@ -100,7 +103,15 @@ impl UsageAdmission {
             }),
             idle: Notify::new(),
             wait_timeout,
-        })
+        };
+        let limits = admission.state.lock().expect("usage admission").limits;
+        tracing::info!(
+            max_requests = limits.requests,
+            max_bytes = limits.bytes,
+            wait_ms = wait_timeout.as_millis() as u64,
+            "configured usage producer admission"
+        );
+        Ok(admission)
     }
     #[cfg(test)]
     pub(crate) fn set_test_limits(&self, bytes: usize, requests: usize) {
@@ -115,7 +126,8 @@ impl UsageAdmission {
     ) -> anyhow::Result<Arc<dyn UsageRequestLease>> {
         self.try_reserve(body_bytes)?.ok_or_else(|| {
             anyhow::anyhow!(
-                "usage journal capacity is occupied; retry after pending records are written"
+                "usage producer capacity is occupied; retry after active requests finish or \
+                 pending records are written"
             )
         })
     }
@@ -201,7 +213,7 @@ impl UsageAdmission {
             "usage producer capacity wait timed out"
         );
         anyhow::bail!(
-            "usage journal capacity wait timed out after {wait_ms} ms (reserved bytes: {}/{}, \
+            "usage producer capacity wait timed out after {wait_ms} ms (reserved bytes: {}/{}, \
              requests: {}/{}); retry later",
             state.bytes,
             state.limits.bytes,
@@ -275,6 +287,22 @@ pub(crate) fn request_body_bytes(request: &axum::extract::Request) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn default_capacity_admits_streaming_load_without_weakening_byte_bound() {
+        let admission = Arc::new(UsageAdmission::default());
+        let mut requests = Vec::new();
+        for _ in 0..128 {
+            requests.push(admission.reserve(128 * 1024).expect("stream reservation"));
+        }
+        assert!(admission.reserve(0).is_err(), "request count remains bounded");
+        assert_eq!(admission.state.lock().expect("state").bytes, 48 * 1024 * 1024);
+        assert_eq!(admission.state.lock().expect("state").limits.bytes, 256 * 1024 * 1024);
+        drop(requests);
+        admission.wait_idle().await;
+        assert_eq!(admission.state.lock().expect("state").bytes, 0);
+        assert!(admission.reserve(0).is_ok(), "completed streams release their slots");
+    }
     #[tokio::test]
     async fn retained_completion_blocks_new_bodies_and_shutdown_waits_for_it() {
         let admission = Arc::new(UsageAdmission::default());
