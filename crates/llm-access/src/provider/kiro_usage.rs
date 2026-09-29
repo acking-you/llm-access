@@ -257,9 +257,6 @@ pub fn anthropic_usage_json_with_policy(
             "ephemeral_5m_input_tokens": cache_creation_input_tokens,
             "ephemeral_1h_input_tokens": 0
         },
-        "output_tokens_details": {
-            "thinking_tokens": 0
-        },
         "service_tier": "standard",
         "inference_geo": "not_available",
     })
@@ -291,7 +288,6 @@ fn anthropic_usage_json_from_upstream(usage: TokenUsage) -> serde_json::Value {
             "ephemeral_5m_input_tokens": clamp_u64_to_i32(usage.cache_write_input_tokens),
             "ephemeral_1h_input_tokens": 0
         },
-        "output_tokens_details": {"thinking_tokens": 0},
         "service_tier": "standard",
         "inference_geo": "not_available",
     })
@@ -516,7 +512,7 @@ pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()
         })
         .flatten();
     let routing_diagnostics_json = kiro_cache_adjustment_routing_diagnostics(
-        record.meta.routing_diagnostics_json.as_deref(),
+        record.meta.kiro_progress_diagnostics_json().as_deref(),
         record.model,
         record.usage,
         &record.cache_ctx.policy,

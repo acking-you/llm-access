@@ -407,6 +407,7 @@ impl KiroStreamRecordGuard {
 
     fn commit_record(&mut self, usage: KiroUsageSummary) -> tokio::task::JoinHandle<()> {
         self.record_committed = true;
+        capture_kiro_runtime_response_diagnostics(&mut self.usage_meta, &self.stream_ctx);
         let control_store = self.control_store.clone();
         let key = self.key.clone();
         let route = self.route.clone();
@@ -934,6 +935,7 @@ pub async fn stream_kiro_upstream_response(
                         guard.usage_meta.mark_first_kiro_frame();
                         first_kiro_frame_marked = true;
                     }
+                    guard.usage_meta.observe_kiro_content(&event);
                     if !initial_events_sent
                         && matches!(
                             event,
@@ -1198,6 +1200,7 @@ pub async fn stream_kiro_upstream_response(
                         return;
                     }
                     for sse_event in translated {
+                        guard.usage_meta.observe_kiro_sse_content(&sse_event);
                         let bytes = Bytes::from(sse_event.to_sse_string());
                         guard.observe_chunk(&bytes, Some(sse_event.event.as_str()));
                         yield Ok::<Bytes, std::io::Error>(bytes);
@@ -1612,6 +1615,7 @@ pub async fn stream_kiro_upstream_response(
             );
         }
         for event in final_events {
+            guard.usage_meta.observe_kiro_sse_content(&event);
             let bytes = Bytes::from(event.to_sse_string());
             guard.observe_chunk(&bytes, Some(event.event.as_str()));
             if event.event == "message_stop" {

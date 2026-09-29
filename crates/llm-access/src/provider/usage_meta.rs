@@ -60,6 +60,7 @@ impl ProviderUsageMetadata {
             quota_failover_count: 0,
             retry: UsageRetryDetails::default(),
             routing_diagnostics_json: None,
+            kiro_stream_progress: None,
             client_ip: "internal".to_string(),
             ip_region: "internal".to_string(),
             request_headers_json: "{}".to_string(),
@@ -114,6 +115,7 @@ impl ProviderUsageMetadata {
             quota_failover_count: 0,
             retry: UsageRetryDetails::default(),
             routing_diagnostics_json: None,
+            kiro_stream_progress: None,
             client_ip,
             ip_region,
             request_headers_json: serialize_headers_json(headers),
@@ -173,7 +175,7 @@ impl ProviderUsageMetadata {
         self.session_blocked = true;
     }
 
-    fn elapsed_ms(&self) -> i64 {
+    pub(super) fn elapsed_ms(&self) -> i64 {
         self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
     }
 

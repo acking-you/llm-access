@@ -36,9 +36,6 @@ pub fn anthropic_usage_json(
             "ephemeral_5m_input_tokens": 0,
             "ephemeral_1h_input_tokens": 0
         },
-        "output_tokens_details": {
-            "thinking_tokens": 0
-        },
         "service_tier": "standard",
         "inference_geo": "not_available",
     })
@@ -144,7 +141,7 @@ mod tests {
         assert_eq!(usage["cache_read_input_tokens"], 20);
         assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 0);
         assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 0);
-        assert_eq!(usage["output_tokens_details"]["thinking_tokens"], 0);
+        assert!(usage.get("output_tokens_details").is_none());
         assert_eq!(usage["service_tier"], "standard");
         assert_eq!(usage["inference_geo"], "not_available");
     }

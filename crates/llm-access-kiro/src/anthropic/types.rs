@@ -95,17 +95,13 @@ impl Thinking {
         self.thinking_type == "enabled" || self.thinking_type == "adaptive"
     }
 
-    /// Whether the caller requested visible Anthropic thinking text.
+    /// Whether to expose Anthropic thinking text to the caller.
     ///
     /// Adaptive `output_config.effort` controls reasoning depth, not display.
-    /// A missing display has the same hidden-summary behavior as `omitted` on
-    /// current Claude Code requests.
+    /// The gateway defaults to visible summaries so clients can show progress
+    /// during long reasoning turns. An explicit `omitted` still hides them.
     pub fn exposes_anthropic_thinking(&self) -> bool {
-        match self.thinking_type.as_str() {
-            "enabled" => true,
-            "adaptive" => self.display.as_deref() == Some("summarized"),
-            _ => false,
-        }
+        self.is_enabled() && self.display.as_deref() != Some("omitted")
     }
 }
 
@@ -425,14 +421,14 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_bare_thinking_does_not_expose_anthropic_thinking() {
+    fn adaptive_bare_thinking_exposes_anthropic_thinking() {
         let thinking: Thinking = serde_json::from_value(json!({
             "type": "adaptive"
         }))
         .expect("thinking should deserialize");
 
         assert!(thinking.is_enabled());
-        assert!(!thinking.exposes_anthropic_thinking());
+        assert!(thinking.exposes_anthropic_thinking());
 
         let format_only_config: OutputConfig = serde_json::from_value(json!({
             "format": {
@@ -449,7 +445,7 @@ mod tests {
         }))
         .expect("output config should deserialize");
         assert!(format_only_config.effort.is_none());
-        assert!(!thinking.exposes_anthropic_thinking());
+        assert!(thinking.exposes_anthropic_thinking());
     }
 
     #[test]
@@ -462,6 +458,18 @@ mod tests {
 
         assert!(thinking.is_enabled());
         assert!(!thinking.exposes_anthropic_thinking());
+    }
+
+    #[test]
+    fn explicit_display_and_disabled_thinking_take_precedence_over_default() {
+        for value in [
+            json!({"type":"enabled", "display":"omitted", "budget_tokens":1024}),
+            json!({"type":"disabled", "display":"summarized"}),
+        ] {
+            let thinking: Thinking =
+                serde_json::from_value(value).expect("valid regression fixture");
+            assert!(!thinking.exposes_anthropic_thinking());
+        }
     }
 
     #[test]

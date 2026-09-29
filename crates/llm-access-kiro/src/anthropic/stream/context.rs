@@ -347,6 +347,7 @@ pub struct StreamContext {
     context_usage_min_request_tokens: u64,
     pub output_tokens: i32,
     received_output_tokens: i32,
+    estimated_native_reasoning_tokens: i32,
     pub credit_usage: f64,
     pub credit_usage_observed: bool,
     pub tool_block_indices: HashMap<String, i32>,
@@ -402,6 +403,7 @@ impl StreamContext {
             context_usage_min_request_tokens: KIRO_CONTEXT_USAGE_MIN_REQUEST_TOKENS,
             output_tokens: 0,
             received_output_tokens: 0,
+            estimated_native_reasoning_tokens: 0,
             credit_usage: 0.0,
             credit_usage_observed: false,
             tool_block_indices: HashMap::new(),
@@ -479,7 +481,7 @@ impl StreamContext {
     }
 
     fn structured_output_mode(&self) -> bool {
-        self.structured_output_tool_name.is_some() && !self.thinking_enabled
+        self.structured_output_tool_name.is_some()
     }
 
     fn thinking_parser_enabled(&self) -> bool {
@@ -564,6 +566,12 @@ impl StreamContext {
     /// terminal metadata event.
     pub fn received_output_tokens(&self) -> i32 {
         self.received_output_tokens.max(0)
+    }
+
+    /// Local estimate of native reasoning text, independent of display policy.
+    /// Kiro does not report an authoritative reasoning-token breakdown.
+    pub fn estimated_native_reasoning_tokens(&self) -> i32 {
+        self.estimated_native_reasoning_tokens
     }
 
     pub fn upstream_failure(&self) -> Option<&KiroRuntimeFailure> {
@@ -807,6 +815,9 @@ impl StreamContext {
         }
         if self.structured_output_mode() {
             self.structured_output_text_buffer.push_str(content);
+            if self.thinking_parser_enabled() && !self.reasoning_content_events_observed {
+                return self.process_content_with_thinking(content);
+            }
             return Vec::new();
         }
         self.assistant_content.push_str(content);
@@ -833,6 +844,15 @@ impl StreamContext {
         signature: Option<&str>,
         redacted_content: Option<&str>,
     ) -> Vec<SseEvent> {
+        // Count work received from upstream even when the caller hides it.
+        // Authoritative upstream totals still take precedence in final_usage.
+        if let Some(text) = text.filter(|value| !value.is_empty()) {
+            let tokens = estimate_tokens(text);
+            self.output_tokens = self.output_tokens.saturating_add(tokens);
+            self.estimated_native_reasoning_tokens = self
+                .estimated_native_reasoning_tokens
+                .saturating_add(tokens);
+        }
         if !self.thinking_parser_enabled() {
             return Vec::new();
         }
@@ -884,7 +904,6 @@ impl StreamContext {
         }
 
         if let Some(text) = text {
-            self.output_tokens += estimate_tokens(text);
             events.extend(self.create_thinking_delta_events(text));
         }
 
@@ -988,6 +1007,11 @@ impl StreamContext {
     }
 
     fn create_text_delta_events(&mut self, text: &str) -> Vec<SseEvent> {
+        // Structured output may stream thinking while withholding ordinary text
+        // until the schema tool or the buffered response has completed.
+        if self.structured_output_mode() && !self.structured_output_emitted {
+            return Vec::new();
+        }
         let mut events = Vec::new();
         if let Some(index) = self.text_block_index {
             if !self.state_manager.is_block_open_of_type(index, "text") {
@@ -1067,28 +1091,6 @@ impl StreamContext {
     // buffered text, then emits tool_use block start/delta/stop events.
     fn process_tool_use(&mut self, tool_use: &crate::wire::ToolUseEvent) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        if self.structured_output_mode()
-            && self.structured_output_tool_name.as_deref() == Some(&tool_use.name)
-        {
-            let buffer = self
-                .structured_output_json_buffers
-                .entry(tool_use.tool_use_id.clone())
-                .or_default();
-            buffer.push_str(&tool_use.input);
-            if tool_use.stop {
-                let json_text = canonicalize_structured_output_json(buffer);
-                self.structured_output_text_buffer = json_text.clone();
-                self.assistant_content = json_text.clone();
-                self.output_tokens = estimate_tokens(&json_text);
-                self.structured_output_emitted = true;
-                self.structured_output_json_buffers
-                    .remove(&tool_use.tool_use_id);
-                events.extend(self.create_text_delta_events(&json_text));
-            }
-            return events;
-        }
-        self.state_manager.set_has_tool_use(true);
-
         if self.thinking_parser_enabled()
             && self.reasoning_content_events_observed
             && self.in_thinking_block
@@ -1131,6 +1133,35 @@ impl StreamContext {
             let buffered = std::mem::take(&mut self.thinking_buffer);
             events.extend(self.create_text_delta_events(&buffered));
         }
+
+        if self.structured_output_mode()
+            && self.structured_output_tool_name.as_deref() == Some(&tool_use.name)
+        {
+            let buffer = self
+                .structured_output_json_buffers
+                .entry(tool_use.tool_use_id.clone())
+                .or_default();
+            buffer.push_str(&tool_use.input);
+            if tool_use.stop {
+                let json_text = canonicalize_structured_output_json(buffer);
+                let preceding_text = std::mem::take(&mut self.structured_output_text_buffer);
+                if !preceding_text.is_empty() {
+                    self.output_tokens = self
+                        .output_tokens
+                        .saturating_add(estimate_tokens(&preceding_text));
+                }
+                self.assistant_content = json_text.clone();
+                self.output_tokens = self
+                    .output_tokens
+                    .saturating_add(estimate_tokens(&json_text));
+                self.structured_output_emitted = true;
+                self.structured_output_json_buffers
+                    .remove(&tool_use.tool_use_id);
+                events.extend(self.create_text_delta_events(&json_text));
+            }
+            return events;
+        }
+        self.state_manager.set_has_tool_use(true);
 
         let block_index = if let Some(index) = self.tool_block_indices.get(&tool_use.tool_use_id) {
             *index
@@ -1206,14 +1237,6 @@ impl StreamContext {
     /// clients always receive at least one non-thinking content block.
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        if self.structured_output_mode() && !self.structured_output_emitted {
-            let buffered = std::mem::take(&mut self.structured_output_text_buffer);
-            if !buffered.is_empty() {
-                self.assistant_content = buffered.clone();
-                self.output_tokens = estimate_tokens(&buffered);
-                events.extend(self.create_text_delta_events(&buffered));
-            }
-        }
         if self.thinking_parser_enabled()
             && self.reasoning_content_events_observed
             && self.in_thinking_block
@@ -1256,6 +1279,27 @@ impl StreamContext {
                 events.extend(self.create_text_delta_events(&buffer_content));
             }
             self.thinking_buffer.clear();
+        }
+
+        if self.structured_output_mode() && !self.structured_output_emitted {
+            let buffered = std::mem::take(&mut self.structured_output_text_buffer);
+            if !buffered.is_empty() {
+                self.assistant_content = buffered.clone();
+                self.output_tokens = self
+                    .output_tokens
+                    .saturating_add(estimate_tokens(&buffered));
+                self.structured_output_emitted = true;
+                let text = self.final_assistant_text();
+                if !text.is_empty() {
+                    events.extend(self.create_text_delta_events(&text));
+                }
+            }
+        }
+        if self.structured_output_emitted
+            && self.tool_block_indices.is_empty()
+            && self.state_manager.get_stop_reason() == "tool_use"
+        {
+            self.state_manager.set_stop_reason("end_turn");
         }
 
         if self.thinking_enabled
@@ -1500,6 +1544,159 @@ mod tests {
         let blocks = context.final_content_blocks();
         assert_eq!(blocks[0]["thinking"], thinking);
         assert_eq!(blocks[0]["signature"], "upstream-signature");
+    }
+
+    #[test]
+    fn reasoning_usage_is_independent_of_visibility_and_upstream_totals_win() {
+        let mut totals = Vec::new();
+        for (visible, hidden) in [(true, false), (false, true), (false, false)] {
+            let mut context = StreamContext::new_with_thinking_visibility(
+                "claude-opus-5.5",
+                10,
+                visible,
+                hidden,
+                HashMap::new(),
+                None,
+            );
+            context.generate_initial_events();
+            let events = context.process_kiro_event(&Event::ReasoningContent(
+                crate::wire::ReasoningContentEvent {
+                    text: Some("Working through a longer reasoning step.".into()),
+                    signature: Some("upstream-signature".into()),
+                    ..Default::default()
+                },
+            ));
+            assert_eq!(!events.is_empty(), visible);
+            let thinking_tokens = context.estimated_native_reasoning_tokens();
+            assert!(thinking_tokens > 0);
+            // Disconnects before terminal metadata still retain this work.
+            assert_eq!(context.final_usage().1, thinking_tokens);
+            assert_eq!(context.received_output_tokens(), thinking_tokens);
+            context.process_assistant_response("Answer");
+            context.generate_final_events();
+            totals.push(context.final_usage().1);
+            assert!(context.final_usage().1 > thinking_tokens);
+            context.upstream_token_usage = Some(crate::wire::TokenUsage {
+                uncached_input_tokens: 20,
+                output_tokens: 7,
+                ..Default::default()
+            });
+            assert_eq!(context.final_usage(), (20, 7));
+        }
+        assert!(totals.iter().all(|total| *total == totals[0]));
+    }
+
+    #[test]
+    fn structured_output_flush_preserves_hidden_reasoning_usage() {
+        let mut context = StreamContext::new_with_thinking_visibility(
+            "claude-opus-5.5",
+            10,
+            false,
+            true,
+            HashMap::new(),
+            Some("json_output".into()),
+        );
+        context.process_reasoning_content(Some("reasoning before JSON"), None, None);
+        let reasoning_tokens = context.final_usage().1;
+        context.process_assistant_response(r#"{"answer":42}"#);
+        context.generate_final_events();
+        assert!(context.final_usage().1 > reasoning_tokens);
+        assert_eq!(context.final_content_blocks(), vec![serde_json::json!({
+            "type":"text", "text":r#"{"answer":42}"#
+        })]);
+    }
+
+    #[test]
+    fn visible_thinking_preserves_json_format_and_closes_before_json_text() {
+        let mut context = StreamContext::new_with_thinking_visibility(
+            "claude-opus-5.5",
+            10,
+            true,
+            false,
+            HashMap::new(),
+            Some("json_output".into()),
+        );
+        context.generate_initial_events();
+        context.process_reasoning_content(Some("reasoning before JSON"), None, None);
+        let reasoning_tokens = context.final_usage().1;
+        let events = context.process_tool_use(&ToolUseEvent {
+            name: "json_output".into(),
+            tool_use_id: "structured-1".into(),
+            input: r#"{"answer":42}"#.into(),
+            stop: true,
+        });
+        let thinking_stop = events
+            .iter()
+            .position(|event| event.event == "content_block_stop")
+            .expect("valid regression fixture");
+        let text_start = events
+            .iter()
+            .position(|event| event.data["content_block"]["type"] == "text")
+            .expect("valid regression fixture");
+        assert!(thinking_stop < text_start);
+        context.process_kiro_event(&Event::Metadata(crate::wire::MetadataEvent {
+            stop_reason: Some("tool_use".into()),
+            token_usage: None,
+            stop_details: None,
+        }));
+        let final_events = context.generate_final_events();
+        assert!(final_events
+            .iter()
+            .any(|event| event.data["delta"]["stop_reason"] == "end_turn"));
+        assert!(context.final_usage().1 > reasoning_tokens);
+        let blocks = context.final_content_blocks();
+        assert_eq!(blocks[0]["thinking"], "reasoning before JSON");
+        assert_eq!(blocks[1]["text"], r#"{"answer":42}"#);
+        assert!(context.final_assistant_message().tool_uses.is_none());
+    }
+
+    #[test]
+    fn structured_output_streams_inline_thinking_without_leaking_tags_or_tools() {
+        for use_schema_tool in [false, true] {
+            let mut totals = Vec::new();
+            for visible in [false, true] {
+                let mut context = StreamContext::new_with_thinking_visibility(
+                    "claude-opus-5.5",
+                    10,
+                    visible,
+                    !visible,
+                    HashMap::new(),
+                    Some("json_output".into()),
+                );
+                let mut events = context.generate_initial_events();
+                for text in ["<thin", "king>reasoning before JSON</thinking>\n\n"] {
+                    events.extend(context.process_assistant_response(text));
+                }
+                if use_schema_tool {
+                    events.extend(context.process_tool_use(&ToolUseEvent {
+                        name: "json_output".into(),
+                        tool_use_id: "structured-1".into(),
+                        input: r#"{"answer":42}"#.into(),
+                        stop: true,
+                    }));
+                } else {
+                    events.extend(context.process_assistant_response(r#"{"answer":42}"#));
+                }
+                events.extend(context.generate_final_events());
+                assert_eq!(
+                    events
+                        .iter()
+                        .any(|event| event.data["delta"]["type"] == "thinking_delta"),
+                    visible
+                );
+                let text: String = events
+                    .iter()
+                    .filter_map(|event| event.data["delta"]["text"].as_str())
+                    .collect();
+                assert_eq!(text, r#"{"answer":42}"#);
+                assert_eq!(context.final_assistant_text(), text);
+                assert!(events
+                    .iter()
+                    .all(|event| event.data["content_block"]["type"] != "tool_use"));
+                totals.push(context.final_usage().1);
+            }
+            assert_eq!(totals[0], totals[1]);
+        }
     }
 
     #[test]

@@ -1515,6 +1515,7 @@ async fn wait_for_moderation_record_count(store: &RecordingControlStore, expecte
 
 fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
     super::ProviderUsageMetadata {
+        kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
         request_url: "/api/kiro-gateway/v1/messages".to_string(),
@@ -2714,7 +2715,7 @@ fn anthropic_usage_json_with_policy_exposes_cache_breakdown_when_available() {
     assert_eq!(usage["output_tokens"], 7);
     assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 45);
     assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 0);
-    assert_eq!(usage["output_tokens_details"]["thinking_tokens"], 0);
+    assert!(usage.get("output_tokens_details").is_none());
     assert_eq!(usage["service_tier"], "standard");
     assert_eq!(usage["inference_geo"], "not_available");
 
@@ -15760,7 +15761,8 @@ async fn kiro_dispatch_streaming_messages_preserve_reasoning_signature() {
     let upstream_base = spawn_fake_kiro_reasoning_upstream(captured.clone()).await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
-    let state = super::ProviderState::new(Arc::new(TestStore), static_kiro_route_store());
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
     let response = super::provider_entry(
         state,
         Request::builder()
@@ -15774,7 +15776,7 @@ async fn kiro_dispatch_streaming_messages_preserve_reasoning_signature() {
                         "max_tokens": 128,
                         "messages": [{"role": "user", "content": "hello"}],
                         "stream": true,
-                        "thinking": {"type": "adaptive", "display": "summarized"},
+                        "thinking": {"type": "adaptive"},
                         "output_config": {"effort": "medium"}
                     }"#,
             ))
@@ -15795,10 +15797,31 @@ async fn kiro_dispatch_streaming_messages_preserve_reasoning_signature() {
     assert!(body.contains(r#""signature":"upstream-signature-47""#));
     assert!(body.contains(r#""type":"text_delta""#));
     assert!(body.contains(r#""text":"最终答案""#));
+
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage events");
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("recorded reasoning diagnostics");
+    let progress = &diagnostics["kiro_stream_progress"];
+    assert!(progress["downstream"]["first_thinking_ms"].is_number());
+    assert!(progress["downstream"]["first_text_ms"].is_number());
+    assert!(
+        diagnostics["kiro_runtime_response"]["estimated_native_reasoning_tokens"]
+            .as_i64()
+            .expect("recorded reasoning diagnostics")
+            > 0
+    );
+    assert_eq!(diagnostics["kiro_runtime_response"]["thinking_visible"], true);
+    assert!(!body.contains("output_tokens_details"));
 }
 
 #[tokio::test]
-async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_effort() {
+async fn kiro_dispatch_streaming_messages_respects_reasoning_display_regardless_of_effort() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -15806,9 +15829,13 @@ async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_
     let upstream_base = spawn_fake_kiro_reasoning_upstream(captured.clone()).await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
-    let state = super::ProviderState::new(Arc::new(TestStore), static_kiro_route_store());
-    for thinking in [json!({"type": "adaptive"}), json!({"type": "adaptive", "display": "omitted"})]
-    {
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let mut output_totals = Vec::new();
+    for (thinking, visible) in [
+        (json!({"type": "adaptive"}), true),
+        (json!({"type": "adaptive", "display": "omitted"}), false),
+    ] {
         let response = super::provider_entry(
             state.clone(),
             Request::builder()
@@ -15836,11 +15863,35 @@ async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_
             .await
             .expect("response body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 response");
-        assert!(!body.contains(r#""type":"thinking_delta""#));
-        assert!(!body.contains(r#""type":"signature_delta""#));
+        assert_eq!(body.contains(r#""type":"thinking_delta""#), visible);
+        assert_eq!(body.contains(r#""type":"signature_delta""#), visible);
         assert!(body.contains(r#""type":"text_delta""#));
         assert!(body.contains(r#""text":"最终答案""#));
+        wait_for_usage_event_count(&store, output_totals.len() + 1).await;
+        let events = store.usage_events.lock().expect("usage events");
+        let event = events.last().expect("recorded request");
+        output_totals.push(event.output_tokens);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("diagnostics JSON");
+        assert_eq!(diagnostics["kiro_runtime_response"]["thinking_visible"], visible);
+        assert!(
+            diagnostics["kiro_runtime_response"]["estimated_native_reasoning_tokens"]
+                .as_i64()
+                .expect("reasoning estimate")
+                > 0
+        );
+        assert_eq!(
+            diagnostics["kiro_stream_progress"]["downstream"]["first_thinking_ms"].is_number(),
+            visible
+        );
+        assert!(diagnostics["kiro_stream_progress"]["upstream"]["first_thinking_ms"].is_number());
     }
+    assert_eq!(output_totals[0], output_totals[1]);
 
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 
@@ -15854,6 +15905,64 @@ async fn kiro_dispatch_streaming_messages_hides_omitted_reasoning_regardless_of_
         assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
         assert!(current_content.contains("<thinking_effort>high</thinking_effort>"));
     }
+}
+
+#[tokio::test]
+async fn kiro_reasoning_disconnect_retains_progress_and_usage() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    let upstream_base =
+        spawn_fake_kiro_reasoning_upstream(Arc::new(CapturedKiroUpstream::default())).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+    let store = Arc::new(RecordingControlStore::default());
+    let response = super::provider_entry(
+        super::ProviderState::new(store.clone(), static_kiro_route_store()),
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"claude-opus-4-7","max_tokens":128,
+                "stream":true,"thinking":{"type":"adaptive"},
+                "messages":[{"role":"user","content":"hello"}]})
+                .to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut saw_thinking = false;
+    while let Some(chunk) = body.next().await {
+        if String::from_utf8_lossy(&chunk.expect("body chunk")).contains("thinking_delta") {
+            saw_thinking = true;
+            break;
+        }
+    }
+    assert!(saw_thinking);
+    drop(body);
+    wait_for_usage_event_count(&store, 1).await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    let events = store.usage_events.lock().expect("usage events");
+    let event = &events[0];
+    assert_eq!(event.stream.downstream_disconnect, Some(true));
+    assert!(event.output_tokens > 0);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("diagnostics JSON");
+    assert!(diagnostics["kiro_stream_progress"]["downstream"]["first_thinking_ms"].is_number());
+    assert!(
+        diagnostics["kiro_runtime_response"]["estimated_native_reasoning_tokens"]
+            .as_i64()
+            .expect("reasoning estimate")
+            > 0
+    );
 }
 
 #[tokio::test]
@@ -15879,7 +15988,7 @@ async fn kiro_dispatch_non_stream_messages_preserve_reasoning_signature() {
                         "max_tokens": 128,
                         "messages": [{"role": "user", "content": "hello"}],
                         "stream": false,
-                        "thinking": {"type": "adaptive", "display": "summarized"},
+                        "thinking": {"type": "adaptive"},
                         "output_config": {"effort": "medium"}
                     }"#,
             ))
@@ -20066,6 +20175,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_thinking_guard_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
+        kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
         request_url: "/api/kiro-gateway/v1/messages".to_string(),
@@ -20173,6 +20283,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_thinking_guard_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
+        kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
         request_url: "/api/kiro-gateway/v1/messages".to_string(),
@@ -20295,6 +20406,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
     let cache_ctx = super::build_kiro_cache_context(&route, &conversation_state, &cache_simulator)
         .expect("cache context");
     let meta = super::ProviderUsageMetadata {
+        kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
         request_url: "/api/kiro-gateway/v1/messages".to_string(),
@@ -20371,6 +20483,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
 #[test]
 fn provider_usage_metadata_tracks_stream_outcome_fields() {
     let mut meta = super::ProviderUsageMetadata {
+        kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
         request_url: "/v1/messages".to_string(),

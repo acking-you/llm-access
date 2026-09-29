@@ -44,6 +44,7 @@ test("aggregates retry evidence and preserves suspended-account scope", () => {
     retriedErrors: 1,
     terminalErrors: 1,
     timeoutEvents: 1,
+    stallWarnings: 0,
     maxRetryAfterMs: 4000,
     suspended403: 1,
     suspendedAccounts: 1,
@@ -63,8 +64,24 @@ test("malformed diagnostics do not create Kiro metrics", () => {
     retriedErrors: 0,
     terminalErrors: 0,
     timeoutEvents: 0,
+    stallWarnings: 0,
     maxRetryAfterMs: 0,
     suspended403: 0,
     suspendedAccounts: 0,
   });
+});
+
+
+test("a recovered stall is neither a timeout nor a retry", () => {
+  const summary = kiroRetrySummary([row({
+    status_code: 200,
+    routing_diagnostics_json: JSON.stringify({
+      kiro_timeouts: { events: [
+        { reason: "stream_stalled", phase: "response_stream_warning", retry_action: "waiting" },
+      ] },
+    }),
+  })]);
+  assert.equal(summary.stallWarnings, 1);
+  assert.equal(summary.timeoutEvents, 0);
+  assert.equal(summary.retryRequests, 0);
 });

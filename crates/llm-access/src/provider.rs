@@ -38,6 +38,7 @@ mod kiro_hosted_search;
 mod kiro_media;
 mod kiro_model;
 mod kiro_policy;
+mod kiro_progress;
 mod kiro_protocol;
 mod kiro_session_affinity;
 mod kiro_stream_retry;
@@ -231,6 +232,7 @@ struct ProviderUsageMetadata {
     quota_failover_count: u64,
     retry: UsageRetryDetails,
     routing_diagnostics_json: Option<String>,
+    kiro_stream_progress: Option<kiro_progress::KiroStreamProgress>,
     client_ip: String,
     ip_region: String,
     request_headers_json: String,

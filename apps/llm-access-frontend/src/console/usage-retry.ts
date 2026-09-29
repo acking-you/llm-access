@@ -9,6 +9,7 @@ export interface KiroRetrySummary {
   retriedErrors: number;
   terminalErrors: number;
   timeoutEvents: number;
+  stallWarnings: number;
   maxRetryAfterMs: number;
   suspended403: number;
   suspendedAccounts: number;
@@ -64,6 +65,10 @@ function isKiroRow(row: JsonObject): boolean {
     || Object.prototype.hasOwnProperty.call(diagnostics, "kiro_route_resolve");
 }
 
+export function isKiroStallWarning(event: { reason?: unknown; phase?: unknown }): boolean {
+  return event.reason === "stream_stalled" || event.phase === "response_stream_warning";
+}
+
 /** Aggregate only the evidence already present on the currently loaded Usage page. */
 export function kiroRetrySummary(rows: JsonObject[]): KiroRetrySummary {
   const summary: KiroRetrySummary = {
@@ -75,6 +80,7 @@ export function kiroRetrySummary(rows: JsonObject[]): KiroRetrySummary {
     retriedErrors: 0,
     terminalErrors: 0,
     timeoutEvents: 0,
+    stallWarnings: 0,
     maxRetryAfterMs: 0,
     suspended403: 0,
     suspendedAccounts: 0,
@@ -89,14 +95,15 @@ export function kiroRetrySummary(rows: JsonObject[]): KiroRetrySummary {
     const errors = asArray(runtime.errors).map(asObject);
     const timeout = asObject(diagnostics.kiro_timeouts);
     const timeouts = asArray(timeout.events).map(asObject);
+    const actualTimeouts = timeouts.filter((event) => !isKiroStallWarning(event));
     const legacyTimeout = asObject(diagnostics.kiro_upstream_headers_timeout);
     const timeoutEvents = timeouts.length > 0
-      ? timeouts.length
+      ? actualTimeouts.length
       : Math.max(0, numberValue(legacyTimeout.count));
     const sameAccountRetries = Math.max(0, numberValue(row.same_account_retry_count));
-    const retryableTimeouts = timeouts.filter((event) => {
+    const retryableTimeouts = actualTimeouts.filter((event) => {
       const action = text(event.retry_action, "unknown");
-      return action !== "terminal" && action !== "unknown";
+      return action !== "terminal" && action !== "unknown" && action !== "waiting";
     }).length;
     const retriedErrors = errors.filter((error) => boolValue(error.retried)).length;
     const terminalErrors = errors.filter((error) => !boolValue(error.retried) && !boolValue(error.retryable)).length;
@@ -108,6 +115,7 @@ export function kiroRetrySummary(rows: JsonObject[]): KiroRetrySummary {
     summary.retriedErrors += retriedErrors;
     summary.terminalErrors += terminalErrors;
     summary.timeoutEvents += timeoutEvents;
+    summary.stallWarnings += timeouts.length - actualTimeouts.length;
     if (retryRequest) summary.retryRequests += 1;
     for (const error of errors) {
       summary.maxRetryAfterMs = Math.max(summary.maxRetryAfterMs, retryAfterMilliseconds(error.retry_after_milliseconds));

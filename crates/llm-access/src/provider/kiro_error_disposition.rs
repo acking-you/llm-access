@@ -258,7 +258,10 @@ pub(super) fn capture_kiro_runtime_response_diagnostics(
 ) {
     let code_reference_count = stream_ctx.code_reference_count();
     let terminal_metadata_observed = stream_ctx.upstream_stop_reason_observed();
-    if code_reference_count == 0 && !terminal_metadata_observed {
+    if code_reference_count == 0
+        && !terminal_metadata_observed
+        && stream_ctx.upstream_reasoning_event_count() == 0
+    {
         return;
     }
     let (diagnostics, mut runtime) = kiro_runtime_response_diagnostics_mut(meta);
@@ -267,6 +270,11 @@ pub(super) fn capture_kiro_runtime_response_diagnostics(
         serde_json::json!(terminal_metadata_observed),
     );
     runtime.insert("code_reference_count".to_string(), serde_json::json!(code_reference_count));
+    runtime.insert(
+        "estimated_native_reasoning_tokens".to_string(),
+        serde_json::json!(stream_ctx.estimated_native_reasoning_tokens()),
+    );
+    runtime.insert("thinking_visible".to_string(), serde_json::json!(stream_ctx.thinking_enabled));
     store_kiro_runtime_response_diagnostics(meta, diagnostics, runtime);
 }
 
