@@ -1,6 +1,6 @@
 //! Usage-metadata capture helpers (request/response body + error capture).
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     body::Bytes,
@@ -60,6 +60,7 @@ impl ProviderUsageMetadata {
             bytes_streamed: None,
             quota_failover_count: 0,
             retry: UsageRetryDetails::default(),
+            kiro_level_retries: Arc::default(),
             routing_diagnostics_json: None,
             kiro_stream_progress: None,
             client_ip: "internal".to_string(),
@@ -113,6 +114,7 @@ impl ProviderUsageMetadata {
             bytes_streamed: None,
             quota_failover_count: 0,
             retry: UsageRetryDetails::default(),
+            kiro_level_retries: Arc::default(),
             routing_diagnostics_json: None,
             kiro_stream_progress: None,
             client_ip,
@@ -260,6 +262,18 @@ impl ProviderUsageMetadata {
     /// Cyber/policy model fallback does not consult this helper.
     pub(super) fn kiro_same_account_retry_available(&self) -> bool {
         self.retry.same_account_retry_count < super::KIRO_SAME_ACCOUNT_RETRY_LIMIT
+            && self.kiro_level_retries.available()
+    }
+
+    /// Called after the retry decision on the single sequential Kiro request
+    /// path.
+    pub(super) fn record_kiro_same_account_retry(
+        &mut self,
+        reason: SameAccountRetryReason,
+        delay: std::time::Duration,
+    ) {
+        self.kiro_level_retries.record_retry();
+        self.record_same_account_retry(reason, delay);
     }
 
     /// Adopt a route attempt's cumulative retry state. Route metadata starts

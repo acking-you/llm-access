@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -113,6 +116,32 @@ use crate::{
         ModerationRequest, MODERATION_PROVIDER_KIRO,
     },
 };
+
+/// Initial attempt plus three retries across all accounts in one native level.
+/// Shared with stream recovery so restarting dispatch cannot replenish retries.
+#[derive(Debug, Default)]
+pub(super) struct KiroLevelRetries {
+    used: AtomicU64,
+}
+
+impl KiroLevelRetries {
+    pub fn available(&self) -> bool {
+        self.used.load(Ordering::Relaxed) < 3
+    }
+
+    pub fn try_retry(&self) -> bool {
+        self.used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| (used < 3).then_some(used + 1))
+            .is_ok()
+    }
+
+    pub(super) fn record_retry(&self) {
+        // Same-account decisions and execution are sequential, including MCP.
+        // Metadata clones share this counter with native stream re-dispatch.
+        let used = self.used.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(used < 3, "Kiro same-level retry budget exhausted");
+    }
+}
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
 const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
@@ -651,6 +680,7 @@ async fn dispatch_kiro_inner(
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
     if let Some(automatic) = &automatic {
+        usage_meta.kiro_level_retries = automatic.kiro_level_retries.clone();
         merge_routing_diagnostics_json(&mut usage_meta, &automatic.diagnostics.to_string());
         merge_routing_diagnostics_json(
             &mut usage_meta,
@@ -1476,6 +1506,7 @@ async fn dispatch_kiro_inner(
                 );
                 if attempted_identities.len() < account_attempt_limit
                     && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+                    && usage_meta.kiro_level_retries.try_retry()
                 {
                     continue;
                 }
@@ -1518,6 +1549,7 @@ async fn dispatch_kiro_inner(
                     );
                     if attempted_identities.len() < account_attempt_limit
                         && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+                        && usage_meta.kiro_level_retries.try_retry()
                     {
                         tracing::warn!(
                             account = %route.account_name,
@@ -1556,6 +1588,7 @@ async fn dispatch_kiro_inner(
             );
             if attempted_identities.len() < account_attempt_limit
                 && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+                && usage_meta.kiro_level_retries.try_retry()
             {
                 continue;
             }
@@ -1849,15 +1882,9 @@ async fn dispatch_kiro_inner(
                     &kiro_request_scheduler,
                 )
                 .await;
-                let next_model_ready = automatic
-                    .as_ref()
-                    .is_some_and(|request| request.next_layer_available)
-                    && super::codex_dispatch::retry::immediate_fallback_status(
-                        failure.status.as_u16(),
-                    );
                 if should_failover
-                    && !next_model_ready
                     && attempted_identities.len() < account_attempt_limit
+                    && usage_meta.kiro_level_retries.try_retry()
                 {
                     usage_meta.mark_failover();
                     continue;
@@ -2023,11 +2050,8 @@ async fn dispatch_kiro_inner(
                 )
                 .await;
                 let will_failover = should_failover
-                    && !super::request_fallback::kiro::advances_layer(
-                        &usage_meta,
-                        failure.status.as_u16(),
-                    )
-                    && attempted_identities.len() < account_attempt_limit;
+                    && attempted_identities.len() < account_attempt_limit
+                    && usage_meta.kiro_level_retries.try_retry();
                 if let Some(runtime_failure) = runtime_failure.as_ref() {
                     let runtime_attempt =
                         usize::try_from(usage_meta.retry.same_account_retry_count)
@@ -2324,6 +2348,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 );
                 if attempted_identities.len() < account_attempt_limit
                     && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
+                    && usage_meta.kiro_level_retries.try_retry()
                 {
                     continue;
                 }
@@ -2420,7 +2445,10 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                     &kiro_request_scheduler,
                 )
                 .await;
-                if should_failover && attempted_identities.len() < account_attempt_limit {
+                if should_failover
+                    && attempted_identities.len() < account_attempt_limit
+                    && usage_meta.kiro_level_retries.try_retry()
+                {
                     usage_meta.adopt_retry_from_route(&route_usage_meta.retry);
                     if let Some(diagnostics) = route_usage_meta.routing_diagnostics_json.as_deref()
                     {
@@ -2670,7 +2698,7 @@ async fn retry_kiro_pre_response_for_route(
     reason: SameAccountRetryReason,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let delay = randomized_same_account_retry_delay(reason);
-    usage_meta.record_same_account_retry(reason, delay);
+    usage_meta.record_kiro_same_account_retry(reason, delay);
     tokio::time::sleep(delay).await;
     call_kiro_generate_for_route_with_usage(
         route,
@@ -2738,10 +2766,6 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                         KiroErrorDisposition::RetrySameAccountThenFailover {
                             ..
                         } if ctx.stream_error_retry_enabled
-                            && !super::request_fallback::kiro::advances_layer(
-                                ctx.usage_meta,
-                                502,
-                            )
                             && retry < max_retries
                             && ctx.usage_meta.kiro_same_account_retry_available() =>
                         {
@@ -2789,7 +2813,6 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
             },
             Err(KiroStreamPeekError::Empty)
                 if ctx.empty_response_retry_enabled
-                    && !super::request_fallback::kiro::advances_layer(ctx.usage_meta, 502)
                     && retry < max_retries
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
             {
@@ -2849,7 +2872,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                 let delay = randomized_same_account_retry_delay(
                     SameAccountRetryReason::StreamTokenIdleTimeout,
                 );
-                ctx.usage_meta.record_same_account_retry(
+                ctx.usage_meta.record_kiro_same_account_retry(
                     SameAccountRetryReason::StreamTokenIdleTimeout,
                     delay,
                 );
@@ -2938,7 +2961,6 @@ async fn prepare_kiro_non_stream_response_for_route(
             Ok(bytes) => bytes,
             Err(error)
                 if ctx.stream_error_retry_enabled
-                    && !super::request_fallback::kiro::advances_layer(ctx.usage_meta, 502)
                     && retry < max_retries
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
             {
@@ -2972,7 +2994,6 @@ async fn prepare_kiro_non_stream_response_for_route(
             Ok(failure) => failure,
             Err(message)
                 if ctx.stream_error_retry_enabled
-                    && !super::request_fallback::kiro::advances_layer(ctx.usage_meta, 502)
                     && retry < max_retries
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
             {
@@ -3011,7 +3032,6 @@ async fn prepare_kiro_non_stream_response_for_route(
                 KiroErrorDisposition::RetrySameAccountThenFailover {
                     ..
                 } if ctx.stream_error_retry_enabled
-                    && !super::request_fallback::kiro::advances_layer(ctx.usage_meta, 502)
                     && retry < max_retries
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
                 {
@@ -3185,7 +3205,7 @@ async fn record_same_account_retry_and_sleep(
     let Some(delay) = same_account_retry_delay(reason, retry_after) else {
         return false;
     };
-    usage_meta.record_same_account_retry(reason, delay);
+    usage_meta.record_kiro_same_account_retry(reason, delay);
     tokio::time::sleep(delay).await;
     true
 }
@@ -3279,25 +3299,14 @@ async fn call_kiro_generate_for_route_inner(
             Ok(response) => response,
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
-                let model_fallback = super::request_fallback::kiro::advances_layer(
-                    usage_meta,
-                    if headers_timeout { 504 } else { 502 },
-                );
                 if headers_timeout {
-                    let will_retry = !model_fallback
-                        && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    let will_retry = attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                         && usage_meta.kiro_same_account_retry_available();
                     record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
                         attempt + 1,
-                        if will_retry {
-                            "same_account"
-                        } else if model_fallback {
-                            "model_chain"
-                        } else {
-                            "route_failure"
-                        },
+                        if will_retry { "same_account" } else { "route_failure" },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -3317,8 +3326,7 @@ async fn call_kiro_generate_for_route_inner(
                     format!("kiro upstream transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
-                if !model_fallback
-                    && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
                         if headers_timeout {
@@ -3342,8 +3350,6 @@ async fn call_kiro_generate_for_route_inner(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
-        let model_fallback =
-            super::request_fallback::kiro::advances_layer(usage_meta, status.as_u16());
         let auth_retry_used = force_refresh
             || !features.auth_expiry_retry_enabled
             || usage_meta
@@ -3409,8 +3415,7 @@ async fn call_kiro_generate_for_route_inner(
                         .with_kind(KiroRouteFailureKind::RetryNext)
                         .with_retry_after(retry_after),
                 );
-                if !model_fallback
-                    && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
                         SameAccountRetryReason::RetryableStatus,
@@ -3885,7 +3890,8 @@ async fn should_failover_after_kiro_route_failure(
                     scheduler.mark_proxy_cooldown(&proxy_key, cooldown, error_message);
                 }
             }
-            true
+            exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);
+            has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },
         KiroRouteFailureKind::LocalRpmLimited(_) => {
             exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);

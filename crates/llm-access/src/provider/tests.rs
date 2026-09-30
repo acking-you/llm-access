@@ -1565,6 +1565,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         bytes_streamed: None,
         quota_failover_count: 0,
         retry: UsageRetryDetails::default(),
+        kiro_level_retries: Arc::default(),
         routing_diagnostics_json: None,
         client_ip: "127.0.0.1".to_string(),
         ip_region: "local".to_string(),
@@ -20362,6 +20363,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_context_compaction_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
+        kiro_level_retries: Arc::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -20468,6 +20470,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_context_compaction_enabled: false,
     };
     let meta = super::ProviderUsageMetadata {
+        kiro_level_retries: Arc::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -20589,6 +20592,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
     let cache_ctx = super::build_kiro_cache_context(&route, &conversation_state, &cache_simulator)
         .expect("cache context");
     let meta = super::ProviderUsageMetadata {
+        kiro_level_retries: Arc::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -20664,6 +20668,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
 #[test]
 fn provider_usage_metadata_tracks_stream_outcome_fields() {
     let mut meta = super::ProviderUsageMetadata {
+        kiro_level_retries: Arc::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),

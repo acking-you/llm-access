@@ -232,6 +232,7 @@ struct ProviderUsageMetadata {
     bytes_streamed: Option<i64>,
     quota_failover_count: u64,
     retry: UsageRetryDetails,
+    kiro_level_retries: Arc<kiro_dispatch::KiroLevelRetries>,
     routing_diagnostics_json: Option<String>,
     kiro_stream_progress: Option<kiro_progress::KiroStreamProgress>,
     client_ip: String,

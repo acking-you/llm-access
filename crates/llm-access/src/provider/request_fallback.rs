@@ -39,6 +39,7 @@ pub(crate) struct AutomaticRequest {
     pub progress: Arc<Mutex<usize>>,
     pub stopped: Arc<AtomicBool>,
     pub next_layer_available: bool,
+    pub kiro_level_retries: Arc<super::kiro_dispatch::KiroLevelRetries>,
     pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
 }
 
@@ -429,6 +430,7 @@ async fn dispatch_proxy(
             key.provider_type == "kiro" && parts.extensions.get::<kiro::GraphAdmitted>().is_none(),
         )),
         next_layer_available: !segments.is_empty(),
+        kiro_level_retries: Arc::default(),
         kiro_permit: Arc::new(Mutex::new(
             parts
                 .extensions
@@ -550,6 +552,7 @@ async fn dispatch_segment(
     let mut key = key.clone();
     match segment {
         Segment::Native(node) => {
+            automatic.kiro_level_retries = Arc::default();
             if let Some(node) = node {
                 // An external observation's billing/provider metadata must not
                 // be inherited by the real native account attempt.
@@ -838,9 +841,10 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
-                && !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0))
+                && (pending.key.provider_type == "kiro" || !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0)))
                 && stream_account_retryable(failure.0, &failure.1)
-                && pending.automatic.pool.has_remaining();
+                && pending.automatic.pool.has_remaining()
+                && (pending.key.provider_type != "kiro" || pending.automatic.kiro_level_retries.try_retry());
             if retry_primary {
                 // The successor was reserved before upstream dispatch, so an
                 // asynchronously finalized source already links to this Usage.

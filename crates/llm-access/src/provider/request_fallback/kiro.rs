@@ -56,15 +56,6 @@ pub(in crate::provider) async fn admit(
     Ok(permit)
 }
 
-pub(in crate::provider) fn advances_layer(meta: &ProviderUsageMetadata, status: u16) -> bool {
-    super::super::codex_dispatch::retry::immediate_fallback_status(status)
-        && meta
-            .routing_diagnostics_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .is_some_and(|value| value["codex_pool_retry"]["next_layer_available"] == true)
-}
-
 /// An upstream failure can be terminal for a node without being terminal for
 /// the request. Native admission rejects caller errors before this point.
 /// Content decisions and unclassified permission refusals remain terminal.

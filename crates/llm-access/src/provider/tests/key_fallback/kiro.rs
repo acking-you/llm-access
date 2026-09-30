@@ -6,6 +6,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    Success,
     Http(u16, &'static str),
     HeadersTimeout,
     StreamTimeout,
@@ -15,6 +16,14 @@ enum Fault {
 
 async fn fixture_response(fault: Fault) -> Response {
     match fault {
+        Fault::Success => (
+            [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+            kiro_eventstream_body(vec![
+                kiro_event_frame("assistantResponseEvent", &json!({"content":"native success"})),
+                kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+            ]),
+        )
+            .into_response(),
         Fault::Http(status, message) => (
             StatusCode::from_u16(status).expect("status"),
             Json(json!({"error":{"message":message}})),
@@ -174,8 +183,9 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         );
         assert_eq!(
             primary_count,
-            if matches!(fault, Fault::HeadersTimeout) { 3 } else { 1 },
-            "429/502/503 advance immediately while 504 keeps native retries: {fault:?}"
+            if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) { 3 } else { 1 },
+            "retryable transport/server errors recover on the same account before fallback: \
+             {fault:?}"
         );
         assert_eq!(body.matches("event: message_start").count(), 1);
         assert_eq!(body.matches("event: message_stop").count(), 1);
@@ -476,7 +486,7 @@ async fn kiro_graph_orders_external_native_external_and_preserves_billing() {
             .collect::<Vec<_>>(),
         vec![503, 502, 200]
     );
-    assert_eq!(native_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(native_calls.load(Ordering::SeqCst), 3);
     assert_eq!(calls.lock().expect("calls").len(), 2);
     assert_eq!(attempts[2]["billable_tokens"], 36, "Kiro fallback pricing is unchanged");
     assert_eq!(attempts[2]["credit_usage_missing"], true);
@@ -754,4 +764,220 @@ async fn kiro_stream_timeout_changes_native_account_before_model_fallback() {
     assert!(calls.lock().expect("fallback calls").is_empty());
     server.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+
+async fn exercise_native_pool(
+    faults: Vec<Fault>,
+    blocked_rpm: usize,
+    request: Request<Body>,
+) -> (Vec<String>, Vec<serde_json::Value>, llm_access_core::usage::UsageEvent) {
+    let native_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls = native_calls.clone();
+    let mcp = request.headers().contains_key("x-test-mcp");
+    let app = Router::new().route(
+        if mcp { "/mcp" } else { "/generateAssistantResponse" },
+        post(move |headers: HeaderMap| {
+            let index = {
+                let mut calls = calls.lock().expect("native calls");
+                let index = calls.len();
+                calls.push(
+                    headers[header::AUTHORIZATION]
+                        .to_str()
+                        .expect("auth")
+                        .to_owned(),
+                );
+                index
+            };
+            fixture_response(
+                *faults
+                    .get(index)
+                    .unwrap_or_else(|| faults.last().expect("fault")),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("addr")),
+    );
+    let primary = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("primary");
+    });
+    let fixture = TargetFixture {
+        first_status: 200,
+        second_status: 200,
+        ..Default::default()
+    };
+    let managed_calls = fixture.calls.clone();
+    let (mut state, store, fallback) = setup(fixture).await;
+    let routes = (0..5)
+        .map(|index| {
+            let name = format!("native-{index}");
+            let mut route = kiro_route_for_account(&name, &format!("token-{index}"));
+            route.account_request_rpm_limit = if index < blocked_rpm { 1 } else { 100 };
+            route.request_max_concurrency = Some(1);
+            route.stream_idle_timeout_ms = 50;
+            if index < blocked_rpm {
+                state
+                    .rpm_limiter
+                    .try_reserve(&format!("kiro:{name}"), 1, Instant::now())
+                    .expect("seed rpm")
+                    .commit();
+            }
+            route
+        })
+        .collect();
+    state.route_store = Arc::new(StaticMultiKiroRouteStore {
+        codex_route: codex_route_for_account("unused", "unused"),
+        kiro_routes: routes,
+    });
+    let response = tokio::time::timeout(
+        Duration::from_secs(15),
+        super::super::super::provider_entry(state, request),
+    )
+    .await
+    .expect("bounded dispatch");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body =
+        tokio::time::timeout(Duration::from_secs(15), to_bytes(response.into_body(), 1024 * 1024))
+            .await
+            .expect("bounded stream")
+            .expect("body");
+    assert!(
+        !String::from_utf8_lossy(&body).contains("event: error"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage").clone();
+    assert_eq!(events.len(), 1, "one consolidated Usage for all retries and nodes");
+    let native = native_calls.lock().expect("native calls").clone();
+    let managed = managed_calls
+        .lock()
+        .expect("fallback calls")
+        .iter()
+        .map(|(_, body)| body.clone())
+        .collect();
+    primary.abort();
+    fallback.abort();
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    (native, managed, events.into_iter().next().expect("usage"))
+}
+
+#[tokio::test]
+async fn kiro_local_rpm_retries_native_pool_before_model_fallback_with_shared_cap() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for stream in [false, true] {
+        let (native, managed, usage) =
+            exercise_native_pool(vec![Fault::Success], 1, kiro_request(stream)).await;
+        assert_eq!(native, ["Bearer token-1"]);
+        assert!(managed.is_empty());
+        assert_eq!(usage.quota_failover_count, 1);
+        assert_eq!(usage.account_name.as_deref(), Some("native-1"));
+
+        // A fifth eligible account exists; four local RPM rejections must stop
+        // after three retries even though none made an upstream HTTP request.
+        let (native, managed, usage) =
+            exercise_native_pool(vec![Fault::Success], 4, kiro_request(stream)).await;
+        assert!(native.is_empty());
+        assert_eq!(managed.len(), 1);
+        let attempts = request_attempts(&usage);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["status_code"], 429);
+        assert_eq!(attempts[0]["quota_failover_count"], 3);
+        assert_eq!(attempts[0]["account_name"], "native-3");
+    }
+}
+
+#[tokio::test]
+async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for stream in [false, true] {
+        let (native, managed, usage) = exercise_native_pool(
+            vec![Fault::Http(503, "temporary"), Fault::Success],
+            0,
+            kiro_request(stream),
+        )
+        .await;
+        assert_eq!(native, ["Bearer token-0", "Bearer token-0"]);
+        assert!(managed.is_empty());
+        assert_eq!(usage.retry.same_account_retry_count, 1);
+
+        let (native, managed, usage) =
+            exercise_native_pool(vec![Fault::Http(503, "temporary")], 0, kiro_request(stream))
+                .await;
+        assert_eq!(native, [
+            "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-1"
+        ]);
+        assert_eq!(managed.len(), 1);
+        let attempts = request_attempts(&usage);
+        assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
+        assert_eq!(attempts[0]["quota_failover_count"], 1);
+
+        let (native, managed, usage) = exercise_native_pool(
+            vec![Fault::Http(429, "rate limit exceeded")],
+            0,
+            kiro_request(stream),
+        )
+        .await;
+        assert_eq!(native, [
+            "Bearer token-0",
+            "Bearer token-1",
+            "Bearer token-2",
+            "Bearer token-3"
+        ]);
+        assert_eq!(managed.len(), 1);
+        assert_eq!(request_attempts(&usage)[0]["quota_failover_count"], 3);
+    }
+}
+
+#[tokio::test]
+async fn kiro_stream_redispatch_does_not_reset_native_retry_budget() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (native, managed, usage) = exercise_native_pool(
+        vec![Fault::Http(503, "temporary"), Fault::Http(503, "temporary"), Fault::StreamTimeout],
+        0,
+        kiro_request(true),
+    )
+    .await;
+    assert_eq!(native, ["Bearer token-0", "Bearer token-0", "Bearer token-0", "Bearer token-1"]);
+    assert_eq!(managed.len(), 1);
+    let attempts = request_attempts(&usage);
+    assert_eq!(attempts.len(), 3, "two native observations and one fallback: {attempts:?}");
+    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
+    assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[1]["status_code"], 504);
+}
+
+
+#[tokio::test]
+async fn kiro_mcp_cloned_metadata_shares_account_and_same_account_retry_budget() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/kiro-gateway/v1/messages")
+        .header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-test-mcp", "1")
+        .body(Body::from(
+            json!({"model":"claude-opus-4-6","max_tokens":128,
+                "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+                "messages":[{"role":"user","content":"Perform a web search for the query: test"}]
+            })
+            .to_string(),
+        ))
+        .expect("request");
+    let (native, managed, usage) =
+        exercise_native_pool(vec![Fault::Http(503, "temporary")], 1, request).await;
+    assert_eq!(native, ["Bearer token-1", "Bearer token-1", "Bearer token-1"]);
+    assert_eq!(managed.len(), 1);
+    let attempts = request_attempts(&usage);
+    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
+    assert_eq!(attempts[0]["quota_failover_count"], 1);
 }
