@@ -58,6 +58,7 @@ mod kiro_media_alignment;
 mod protocol_alignment;
 mod review_rate_limit;
 mod stream_completion;
+mod thinking_guard_fallback;
 
 const SAMPLE_PNG_BYTES: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0,
@@ -79,6 +80,7 @@ fn kiro_thinking_review_usage_state_is_shared_between_dispatch_and_guard() {
         matched_categories: vec!["prompt_exfiltration".to_string()],
         matched_context: None,
         excluded_codex_account_name: None,
+        node_timeout: None,
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
     let guard_context = dispatch_context.clone();
@@ -121,6 +123,7 @@ async fn structured_review_excludes_the_account_held_by_a_source_websocket() {
         matched_categories: Vec::new(),
         matched_context: None,
         excluded_codex_account_name: Some("codex-a".to_string()),
+        node_timeout: None,
         usage_recorded: Arc::new(AtomicBool::new(false)),
     });
 
@@ -1196,6 +1199,7 @@ pub(super) struct RecordingControlStore {
     moderation_fallback_enabled: AtomicBool,
     codex_fallback: Mutex<llm_access_core::store::CodexFallbackConfig>,
     review_codex_fallback_enabled: AtomicBool,
+    review_codex_fallback: Mutex<Option<llm_access_core::store::CodexFallbackConfig>>,
     codex_account_rpm_exempt: AtomicBool,
     kiro_thinking_guard_enabled: AtomicBool,
     kiro_context_compaction_enabled: AtomicBool,
@@ -1233,6 +1237,16 @@ impl ControlStore for RecordingControlStore {
             _ => return Ok(None),
         };
         let mut codex_fallback = self.codex_fallback.lock().expect("fallback policy").clone();
+        if secret == "review-secret" {
+            if let Some(review) = self
+                .review_codex_fallback
+                .lock()
+                .expect("review policy")
+                .as_ref()
+            {
+                codex_fallback = review.clone();
+            }
+        }
         if secret == "review-secret" && self.review_codex_fallback_enabled.load(Ordering::SeqCst) {
             codex_fallback.enabled = true;
         }

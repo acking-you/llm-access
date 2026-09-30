@@ -293,6 +293,8 @@ struct StructuredReviewContext {
     matched_categories: Vec<String>,
     matched_context: Option<String>,
     excluded_codex_account_name: Option<String>,
+    // Internal-only whole-node budget, shared by account/route retries.
+    node_timeout: Option<Duration>,
     usage_recorded: Arc<AtomicBool>,
 }
 

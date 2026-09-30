@@ -35,6 +35,7 @@ pub(super) fn structured_review_routing_diagnostics(
         "matched_keywords": context.matched_keywords,
         "matched_categories": context.matched_categories,
         "matched_context": context.matched_context,
+        "review_node_timeout_ms": context.node_timeout.map(|timeout| timeout.as_millis()),
     })
 }
 

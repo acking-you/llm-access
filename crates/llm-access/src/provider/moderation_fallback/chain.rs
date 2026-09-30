@@ -28,6 +28,15 @@ struct Chain {
 }
 
 impl Chain {
+    fn review_deadline(&self) -> Option<tokio::time::Instant> {
+        self.input
+            .usage_meta
+            .structured_review_context
+            .as_ref()
+            .and_then(|context| context.node_timeout)
+            .map(|timeout| self.node_started + timeout)
+    }
+
     fn new(mut input: ModerationFallbackInput) -> Self {
         let graph_enabled = input.config.graph.is_some();
         // The resolved plan is the only routing state needed during dispatch.
@@ -130,6 +139,7 @@ impl Chain {
         // funded model before dispatch and avoid retrying account/model pairs.
         let mut group_end = self.active_index + 1;
         if !self.graph_enabled
+            && self.review_deadline().is_none()
             && self.input.key.codex_fallback.enabled
             && target.provider_type == "antigravity"
         {
@@ -239,7 +249,33 @@ impl Chain {
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        dispatch_fallback_attempt(input, trace).await
+        if let Some(deadline) = self.review_deadline() {
+            // Keep the entire buffered exchange inside the deadline, including
+            // body conversion and managed account selection. Retries/routes
+            // within this node reuse node_started instead of resetting it.
+            match tokio::time::timeout_at(
+                deadline,
+                dispatch_fallback_attempt(input.clone(), trace.clone()),
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(_) => {
+                    let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
+                    fallback_preflight_failure(
+                        &mut input,
+                        protocol,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Review node total deadline exceeded",
+                        "review_node_timeout",
+                        &trace,
+                    )
+                    .await
+                },
+            }
+        } else {
+            dispatch_fallback_attempt(input, trace).await
+        }
     }
 
     fn failed(&mut self, status: u16, message: String, retry_after: Option<Duration>) {
@@ -259,6 +295,15 @@ impl Chain {
             "node_attempt": self.node_attempt + 1,
             "managed_route_id": managed_route.map(|route| &route.id),
         }));
+        if self
+            .review_deadline()
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
+            // A spent review budget always advances to the next node, even if
+            // the node's ordinary inference policy retries or stops on 504.
+            self.next_managed_route = false;
+            return;
+        }
         if self.input.provider_type == ProviderType::Kiro
             && !super::super::request_fallback::kiro::allows_failure(status, &message)
         {
@@ -279,6 +324,7 @@ impl Chain {
                 .max(retry_after.unwrap_or_default());
                 let at = tokio::time::Instant::now() + delay.min(Duration::from_secs(3600));
                 if delay <= Duration::from_secs(3600)
+                    && self.review_deadline().is_none_or(|deadline| at < deadline)
                     && policy
                         .total_timeout_seconds
                         .is_none_or(|seconds| at < self.node_started + Duration::from_secs(seconds))

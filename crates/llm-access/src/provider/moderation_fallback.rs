@@ -307,9 +307,14 @@ async fn dispatch_fallback_attempt(
         },
     };
     // A buffered provider reply may hide its HTTP headers until generation ends.
-    // Request streaming internally for timed Cursor attempts, then assemble the
-    // same completed JSON contract when the caller requested a buffered reply.
-    let buffer_stream = input.config.provider_type == "cursor"
+    // Request streaming internally for Cursor and bounded review attempts,
+    // then assemble the completed JSON contract inside the node's deadline.
+    let buffer_stream = (input.config.provider_type == "cursor"
+        || input
+            .usage_meta
+            .structured_review_context
+            .as_ref()
+            .is_some_and(|context| context.node_timeout.is_some()))
         && matches!(
             input.response_adapter.upstream_endpoint(&input.endpoint),
             "/v1/responses" | "/v1/messages"
@@ -1078,7 +1083,7 @@ fn merge_fallback_diagnostics(
     merge_routing_diagnostics_json(
         meta,
         &json!({
-            "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else if trace.source_provider == "kiro" { "kiro_key_fallback" } else { "codex_key_fallback" },
+            "special_request_type": meta.structured_review_context.as_ref().map(|context| context.kind.special_request_type()).unwrap_or(if trace.trigger == "moderation" { "moderation_fallback" } else if trace.source_provider == "kiro" { "kiro_key_fallback" } else { "codex_key_fallback" }),
             "billing_scope": if trace.source_provider == "codex" { "fallback_observation" } else { "source_key_fallback" },
             "moderation_fallback": {
                 "attempted": true,

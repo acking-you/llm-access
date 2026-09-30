@@ -105,7 +105,7 @@ const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
   kiro_auth_refresh_max_concurrency: { description: "单个 API 进程的实际认证刷新并发上限。", min: 1, max: 256 },
   kiro_auth_refresh_per_proxy_max_concurrency: { description: "同一代理出口的认证刷新并发上限，减少上游 429。", min: 1, max: 256 },
   kiro_thinking_guard_codex_key_id: { description: "用于执行审核的 Codex Key ID，与转发使用的 Fallback API Key 不同。" },
-  kiro_thinking_guard_timeout_ms: { description: "从关键词命中到结构化审核完成的最长时间。", min: 1000, max: 120000 },
+  kiro_thinking_guard_timeout_ms: { description: "Thinking Guard 每个审核节点的完整请求预算，最多 10 秒；超时后立即进入专用 Codex 审核 Key 的下一个 fallback 节点。Codex 内容审核仍使用此值作为整次审核的总超时。", min: 1000, max: 120000 },
   moderation_fallback_base_url: { description: "从 API 服务端访问的 Cursor-compatible origin，仅填写协议、主机与端口。" },
   moderation_fallback_model: { description: "审核明确拒绝后使用的目标模型；需要被 Fallback 服务支持。" },
   moderation_fallback_api_key: { description: "目标 Cursor API 服务的密钥，默认显示当前值；留空保存会清除。" },

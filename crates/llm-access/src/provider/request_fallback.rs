@@ -211,9 +211,38 @@ async fn native_dispatch(
     deps: ProviderDispatchDeps,
 ) -> Response {
     if key.provider_type == "kiro" {
-        Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await
-    } else {
-        Box::pin(super::codex_dispatch::dispatch::dispatch_codex_proxy(key, request, deps)).await
+        return Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await;
+    }
+    let timeout = request
+        .extensions()
+        .get::<super::StructuredReviewContext>()
+        .and_then(|context| context.node_timeout);
+    let dispatch =
+        Box::pin(super::codex_dispatch::dispatch::dispatch_codex_proxy(key, request, deps));
+    let Some(timeout) = timeout else {
+        return dispatch.await;
+    };
+    // The native account pool is one node. Include admission, all account
+    // retries and the full buffered result in the same absolute budget.
+    match tokio::time::timeout(timeout, async {
+        let response = dispatch.await;
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, 2 * 1024 * 1024).await?;
+        Ok::<_, axum::Error>(Response::from_parts(parts, Body::from(body)))
+    })
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => super::errors::codex_surface_error_response(
+            "/v1/responses",
+            StatusCode::BAD_GATEWAY,
+            "Review node response body could not be read",
+        ),
+        Err(_) => super::errors::codex_surface_error_response(
+            "/v1/responses",
+            StatusCode::GATEWAY_TIMEOUT,
+            "Review node total deadline exceeded",
+        ),
     }
 }
 
@@ -377,6 +406,11 @@ async fn dispatch_proxy(
         },
     });
     let completion = usage::Completion::new(journal.clone());
+    if let Some(context) = parts.extensions.get::<super::StructuredReviewContext>() {
+        // The chain owns a terminal record even if its only node times out
+        // before an individual upstream recorder is installed.
+        context.mark_usage_recorded();
+    }
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
         chain,
@@ -449,6 +483,11 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
     }
     let status = response.status();
     let (parts, body) = response.into_parts();
+    let retry_after = pending
+        .segments
+        .is_empty()
+        .then(|| parts.headers.get(axum::http::header::RETRY_AFTER).cloned())
+        .flatten();
     let error = match to_bytes(body, 64 * 1024).await {
         Ok(bytes) => {
             if pending.key.provider_type == "kiro"
@@ -490,7 +529,13 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
             "Codex primary request failed".into()
         },
     };
-    pending.dispatch(status, error).await
+    let mut response = pending.dispatch(status, error).await;
+    if let Some(value) = retry_after {
+        response
+            .headers_mut()
+            .insert(axum::http::header::RETRY_AFTER, value);
+    }
+    response
 }
 
 async fn dispatch_segment(
@@ -701,12 +746,28 @@ impl PendingFallback {
                 return response;
             }
             let status = response.status();
+            let retry_after = pending
+                .segments
+                .is_empty()
+                .then(|| {
+                    response
+                        .headers()
+                        .get(axum::http::header::RETRY_AFTER)
+                        .cloned()
+                })
+                .flatten();
             let bytes = to_bytes(response.into_body(), 64 * 1024)
                 .await
                 .unwrap_or_default();
-            pending
+            let mut response = pending
                 .dispatch_next(status, summarize_error_bytes(&bytes))
-                .await
+                .await;
+            if let Some(value) = retry_after {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+            response
         })
     }
 }

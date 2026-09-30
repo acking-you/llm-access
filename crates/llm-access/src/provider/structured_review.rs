@@ -54,6 +54,7 @@ use super::{
 
 const REVIEW_MODEL: &str = "codex-auto-review";
 const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_THINKING_GUARD_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_KIRO_REVIEW_INPUT_BYTES: usize = 64 * 1024;
 
 // These mirror Codex Guardian's deliberately separate message/tool budgets:
@@ -172,8 +173,8 @@ pub(super) struct ReviewFailure {
     pub terminal_response: Option<Box<ReviewErrorResponse>>,
 }
 
-/// The nested dispatcher has already exhausted its eligible accounts. Preserve
-/// this admission error across the policy boundary instead of treating it as a
+/// The nested dispatcher has exhausted its eligible accounts/nodes. Preserve
+/// the routing error across the policy boundary instead of treating it as a
 /// moderation decision or starting another fallback from the source request.
 #[derive(Debug)]
 pub(super) struct ReviewErrorResponse {
@@ -203,7 +204,11 @@ impl ReviewErrorResponse {
                     header::CONTENT_TYPE,
                     header::HeaderValue::from_static("application/json"),
                 );
-                Bytes::from_static(br#"{"error":{"type":"rate_limit_error","code":"review_rate_limit_exceeded","message":"Review routing returned HTTP 429; response body unavailable."}}"#)
+                Bytes::from(json!({"error": {
+                    "type": if status == StatusCode::TOO_MANY_REQUESTS { "rate_limit_error" } else { "api_error" },
+                    "code": if status == StatusCode::TOO_MANY_REQUESTS { "review_rate_limit_exceeded" } else { "review_error_body_unavailable" },
+                    "message": format!("Review routing returned HTTP {}; response body unavailable.", status.as_u16()),
+                }}).to_string())
             },
         };
         Self {
@@ -235,7 +240,7 @@ impl ReviewErrorResponse {
 }
 
 enum StructuredReviewResponse {
-    RateLimited(Response),
+    TerminalError(Response),
     Completed(StatusCode, Bytes),
 }
 
@@ -295,12 +300,16 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
 ) -> Result<P::Decision, ReviewFailure> {
-    let review_key = if review.source_key.codex_fallback.enabled {
+    let kind = policy.kind();
+    let thinking_guard = kind == StructuredReviewKind::KiroThinkingGuard;
+    let review_key = if !thinking_guard
+        && review.source_key.provider_type == PROVIDER_CODEX
+        && review.source_key.codex_fallback.enabled
+    {
         review.source_key.clone()
     } else {
         resolve_review_key(config, deps).await?
     };
-    let kind = policy.kind();
     let developer_prompt = policy.developer_prompt();
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
@@ -383,11 +392,15 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         matched_categories: review.signals.categories,
         matched_context: review.signals.matched_context,
         excluded_codex_account_name: review.excluded_codex_account_name.map(ToString::to_string),
+        node_timeout: thinking_guard.then(|| {
+            std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms)
+                .min(MAX_THINKING_GUARD_NODE_TIMEOUT)
+        }),
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
     let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
     let deadline = tokio::time::Instant::now() + timeout;
-    let response = tokio::time::timeout_at(deadline, async {
+    let dispatch = async {
         let mut attempt = 0_u8;
         loop {
             let mut request = Request::builder()
@@ -429,19 +442,21 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                         Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone()))
                             .await;
                     let status = response.status();
-                    if status == StatusCode::TOO_MANY_REQUESTS {
-                        // A final 429 terminates review without replaying the pool,
-                        // even when reading the error body fails.
-                        return Ok(StructuredReviewResponse::RateLimited(response));
+                    if status == StatusCode::TOO_MANY_REQUESTS
+                        || (thinking_guard && !status.is_success())
+                    {
+                        // The chain has already exhausted its eligible nodes.
+                        // Preserve the final error without replaying the chain.
+                        return Ok(StructuredReviewResponse::TerminalError(response));
                     }
                     let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await?;
                     Ok::<_, axum::Error>(StructuredReviewResponse::Completed(status, bytes))
                 })
                 .await;
             let (status, bytes) = match response {
-                Ok(response @ StructuredReviewResponse::RateLimited(_)) => return Ok(response),
+                Ok(response @ StructuredReviewResponse::TerminalError(_)) => return Ok(response),
                 Ok(StructuredReviewResponse::Completed(status, bytes)) => (status, bytes),
-                Err(_err) if attempt == 0 => {
+                Err(_err) if !thinking_guard && attempt == 0 => {
                     attempt = 1;
                     tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
                     continue;
@@ -454,26 +469,36 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                     ));
                 },
             };
-            if attempt == 0 && is_transient_review_status(status) {
+            if !thinking_guard && attempt == 0 && is_transient_review_status(status) {
                 attempt = 1;
                 tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
                 continue;
             }
             break Ok::<_, ReviewFailure>(StructuredReviewResponse::Completed(status, bytes));
         }
-    })
-    .await
-    .map_err(|_| {
-        ReviewFailure::with_usage_state(
-            "review_timeout",
-            "Codex review request timed out",
-            &review_context,
-        )
-    })
-    .and_then(|result| result);
+    };
+    let response = if thinking_guard {
+        // Each node owns its complete request/body deadline. A global timeout
+        // here would prevent later nodes from receiving their own budget.
+        dispatch.await
+    } else {
+        tokio::time::timeout_at(deadline, dispatch)
+            .await
+            .map_err(|_| {
+                ReviewFailure::with_usage_state(
+                    "review_timeout",
+                    "Codex review request timed out",
+                    &review_context,
+                )
+            })
+            .and_then(|result| result)
+    };
     let response = match response {
-        Ok(StructuredReviewResponse::RateLimited(response)) => {
-            let response = ReviewErrorResponse::from_response(response, deadline).await;
+        Ok(StructuredReviewResponse::TerminalError(response)) => {
+            let error_deadline = review_context
+                .node_timeout
+                .map_or(deadline, |timeout| tokio::time::Instant::now() + timeout);
+            let response = ReviewErrorResponse::from_response(response, error_deadline).await;
             let mut failure = ReviewFailure::with_usage_state(
                 "review_non_success_status",
                 format!(
@@ -1339,6 +1364,7 @@ mod tests {
             matched_categories: vec!["cyber".to_string()],
             matched_context: Some("example context".to_string()),
             excluded_codex_account_name: None,
+            node_timeout: None,
             usage_recorded: Arc::new(AtomicBool::new(false)),
         });
         meta.routing_diagnostics_json = Some(
