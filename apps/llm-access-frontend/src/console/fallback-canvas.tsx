@@ -5,6 +5,7 @@ import {
   orderedStages,
   previewStage,
   providerName,
+  isNativeNode,
   type RouteGraph,
   type RouteNode,
   type RouteStage,
@@ -50,7 +51,7 @@ export function FallbackCanvas({
   ];
   const count = graph.stages.reduce(
     (sum, stage) =>
-      sum + stage.nodes.filter((node) => node.provider_type !== "codex").length,
+      sum + stage.nodes.filter((node) => !isNativeNode(node)).length,
     0,
   );
   return (
@@ -156,7 +157,7 @@ export function FallbackCanvas({
                 <span className="fb-stage-meta">
                   {detached
                     ? "未连接"
-                    : stage.nodes.some((node) => node.provider_type === "codex")
+                    : stage.nodes.some((node) => isNativeNode(node))
                       ? "池内账号策略"
                       : stage.strategy === "weighted"
                         ? "按模型加权"
@@ -182,7 +183,7 @@ export function FallbackCanvas({
                   return (
                     <button
                       type="button"
-                      draggable={item.provider_type !== "codex"}
+                      draggable={!isNativeNode(item)}
                       key={item.id}
                       className={`fb-node ${selected === item.id ? "selected" : ""} ${!item.enabled || (model && !state.eligible) ? "excluded" : ""}`}
                       onDragStart={(event) => {
@@ -235,7 +236,7 @@ export function FallbackCanvas({
                           }
                         </small>
                       )}
-                      {item.provider_type === "codex" ? (
+                      {isNativeNode(item) ? (
                         <div className="fb-node-bottom">
                           <span>Key 账号组</span>
                           <span>池内重试与冷却</span>
@@ -259,7 +260,7 @@ export function FallbackCanvas({
                   );
                 })}
               </div>
-              {!stage.nodes.some((node) => node.provider_type === "codex") && (
+              {!stage.nodes.some((node) => isNativeNode(node)) && (
                 <div className="fb-stage-add">
                   <span>添加同层节点</span>
                   {(["custom", "cursor", "antigravity"] as const).map(

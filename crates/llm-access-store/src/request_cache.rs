@@ -106,9 +106,6 @@ pub(crate) struct CachedAuthenticatedKey {
     pub billable_tokens_used: i64,
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
-    /// Whether this key uses collected account-bound turn-state tickets.
-    #[serde(default)]
-    pub codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]
     pub codex_strip_encrypted_content: bool,
@@ -1204,7 +1201,6 @@ mod tests {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1444,7 +1440,6 @@ mod tests {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: false,
-            codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: true,
             codex_account_rpm_exempt: true,

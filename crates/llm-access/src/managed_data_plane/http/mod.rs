@@ -442,19 +442,16 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
             None | Some("moderation") => "moderation",
             Some("key_route") => "key_route",
             Some("key_route_review") => "key_route_review",
-            Some("turn_state_unavailable") => "turn_state_unavailable",
             Some("codex_primary_error") => "codex_primary_error",
             Some("kiro_primary_error") => "kiro_primary_error",
             _ => return None,
         };
-    let review_id = if !matches!(
-        trigger,
-        "key_route" | "turn_state_unavailable" | "codex_primary_error" | "kiro_primary_error"
-    ) {
-        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
-    } else {
-        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
-    };
+    let review_id =
+        if !matches!(trigger, "key_route" | "codex_primary_error" | "kiro_primary_error") {
+            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
+        } else {
+            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
+        };
     let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
     let source_provider =
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
@@ -890,7 +887,6 @@ mod tests {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: false,
-            codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -955,13 +951,6 @@ mod tests {
         );
         let trace = moderation_fallback_trace(&headers).expect("complete key route trace");
         assert_eq!(trace.trigger, "key_route");
-        assert!(trace.review_id.is_empty());
-        headers.insert(
-            llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
-            HeaderValue::from_static("turn_state_unavailable"),
-        );
-        let trace = moderation_fallback_trace(&headers).expect("complete ticket fallback trace");
-        assert_eq!(trace.trigger, "turn_state_unavailable");
         assert!(trace.review_id.is_empty());
         headers.insert(
             llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,
@@ -1075,7 +1064,6 @@ mod tests {
             "moderation",
             "key_route",
             "key_route_review",
-            "turn_state_unavailable",
             "codex_primary_error",
             "kiro_primary_error",
         ] {

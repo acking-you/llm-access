@@ -35,7 +35,7 @@ export interface ManagedRouting {
 export interface RouteNode {
   id: string;
   name: string;
-  provider_type: "codex" | "custom" | "cursor" | "antigravity";
+  provider_type: "codex" | "kiro" | "custom" | "cursor" | "antigravity";
   service_id: string | null;
   enabled: boolean;
   priority: number;
@@ -86,11 +86,13 @@ export function newNode(
     name:
       provider === "codex"
         ? "Codex 账号池"
-        : provider === "custom"
-          ? "自定义服务"
-          : provider === "cursor"
-            ? "Cursor"
-            : "Antigravity",
+        : provider === "kiro"
+          ? "Kiro 账号池"
+          : provider === "custom"
+            ? "自定义服务"
+            : provider === "cursor"
+              ? "Cursor"
+              : "Antigravity",
     provider_type: provider,
     service_id: null,
     enabled: true,
@@ -213,11 +215,11 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
   const stageIds = new Set<string>();
   const native = graph.stages
     .flatMap((stage) => stage.nodes)
-    .filter((node) => node.provider_type === "codex");
+    .filter((node) => isNativeNode(node));
   if (!graph.stages.length || graph.stages.length - native.length > 16)
-    errors.push("最多 16 个外部路由层及 1 个 Codex 账号池。");
+    errors.push("最多 16 个外部路由层及 1 个原生账号池。");
   if (native.length > 1 || (native.length && !graph.start_from_graph))
-    errors.push("显式入口图中只能有一个 Codex 账号池。");
+    errors.push("显式入口图中只能有一个原生账号池。");
   for (const stage of graph.stages) {
     if (!idPattern.test(stage.id) || stageIds.has(stage.id))
       errors.push("路由层 ID 无效或重复。");
@@ -236,7 +238,7 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
       if (new TextEncoder().encode(node.name).length > 200)
         errors.push(`${label}：节点名称不能超过 200 字节。`);
       if (
-        !["codex", "custom", "cursor", "antigravity"].includes(
+        !["codex", "kiro", "custom", "cursor", "antigravity"].includes(
           node.provider_type,
         )
       )
@@ -276,7 +278,7 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
           errors.push(`${label}：模型权重需要为 0–1000000 的整数。`);
       }
       if (
-        node.provider_type === "codex" &&
+        isNativeNode(node) &&
         (stage.nodes.length !== 1 ||
           node.managed_routing ||
           node.service_id ||
@@ -403,8 +405,8 @@ export function moveNode(
     return graph;
   const node = source.nodes.find((node) => node.id === nodeId)!;
   if (
-    node.provider_type === "codex" ||
-    target.nodes.some((n) => n.provider_type === "codex")
+    isNativeNode(node) ||
+    target.nodes.some((n) => isNativeNode(n))
   )
     return graph;
   return {
@@ -449,9 +451,13 @@ export function parseStatusCodes(value: string): number[] | null {
     : null;
 }
 
+export function isNativeNode(node: Pick<RouteNode, "provider_type">): boolean {
+  return node.provider_type === "codex" || node.provider_type === "kiro";
+}
+
 export function providerName(node: Pick<RouteNode, "provider_type">): string {
-  return node.provider_type === "codex"
-    ? "Codex 账号池"
+  return isNativeNode(node)
+    ? `${node.provider_type === "kiro" ? "Kiro" : "Codex"} 账号池`
     : node.provider_type === "custom"
       ? "自定义服务"
       : node.provider_type === "cursor"
@@ -564,9 +570,12 @@ export function previewManagedRoutes(routing: ManagedRouting) {
 }
 
 /** Opening an old draft preserves its native-first execution explicitly. */
-export function explicitGraph(graph: RouteGraph): RouteGraph {
+export function explicitGraph(
+  graph: RouteGraph,
+  provider: "codex" | "kiro" = "codex",
+): RouteGraph {
   if (graph.start_from_graph) return graph;
-  const stage = nativeStage();
+  const stage = nativeStage(provider);
   stage.next = graph.entry;
   return {
     ...graph,
@@ -575,13 +584,13 @@ export function explicitGraph(graph: RouteGraph): RouteGraph {
     stages: [stage, ...graph.stages],
   };
 }
-export function nativeStage(): RouteStage {
+export function nativeStage(provider: "codex" | "kiro" = "codex"): RouteStage {
   return {
     id: graphId("stage"),
-    name: "Codex 账号池",
+    name: providerName({ provider_type: provider }),
     strategy: "ordered",
     next: null,
-    nodes: [newNode("codex")],
+    nodes: [newNode(provider)],
   };
 }
 

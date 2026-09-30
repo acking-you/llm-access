@@ -216,7 +216,6 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
         });
     ModerationFallbackTrace {
         trigger: match diagnostics["codex_key_route"]["trigger"].as_str() {
-            Some("turn_state_unavailable") => "turn_state_unavailable",
             Some("codex_primary_error") => "codex_primary_error",
             Some("kiro_primary_error") => "kiro_primary_error",
             _ if input.key.codex_fallback.enabled
@@ -2001,7 +2000,6 @@ mod tests {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

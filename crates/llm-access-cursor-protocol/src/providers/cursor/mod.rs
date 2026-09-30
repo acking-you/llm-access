@@ -3670,10 +3670,7 @@ fn spawn_live_events_with_late_retries(
                     .is_some_and(|trace| {
                         matches!(
                             trace.trigger.as_str(),
-                            "key_route"
-                                | "turn_state_unavailable"
-                                | "codex_primary_error"
-                                | "kiro_primary_error"
+                            "key_route" | "codex_primary_error" | "kiro_primary_error"
                         )
                     }),
             };

@@ -165,7 +165,6 @@ pub async fn load_codex_dispatch_runtime_config(
             moderation_fallback: super::moderation_fallback::ModerationFallbackConfig::from(
                 &config,
             ),
-            turn_state_config: config,
         }),
         Err(_) => {
             Err((StatusCode::INTERNAL_SERVER_ERROR, "runtime config store error").into_response())

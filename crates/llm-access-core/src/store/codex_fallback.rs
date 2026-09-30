@@ -50,27 +50,17 @@ impl Default for CodexFallbackConfig {
 }
 
 impl CodexFallbackConfig {
-    /// Kiro keeps native admission and dispatch first; its graph only describes
-    /// downstream providers, never a native Codex pool or an admission bypass.
+    /// Kiro graphs retain Kiro admission and may position their native pool.
     pub fn normalize_for_kiro(self) -> Result<Self, &'static str> {
-        let normalized = self.normalize()?;
-        if normalized.graph.as_ref().is_some_and(|graph| {
-            graph.start_from_graph
-                || graph
-                    .stages
-                    .iter()
-                    .flat_map(|stage| &stage.nodes)
-                    .any(|node| node.provider_type == "codex")
-        }) {
-            return Err(
-                "Kiro fallback must follow the Kiro pool and contain only external provider nodes"
-            );
-        }
-        Ok(normalized)
+        self.normalize_for_provider("kiro")
     }
 
     /// Validate and normalize configuration before storing it.
-    pub fn normalize(mut self) -> Result<Self, &'static str> {
+    pub fn normalize(self) -> Result<Self, &'static str> {
+        self.normalize_for_provider("codex")
+    }
+
+    fn normalize_for_provider(mut self, provider: &str) -> Result<Self, &'static str> {
         if self
             .first_output_timeout_seconds
             .is_some_and(|seconds| seconds == 0 || seconds > 300)
@@ -82,6 +72,17 @@ impl CodexFallbackConfig {
                 return Err("codex_fallback cannot configure both graph and legacy targets");
             }
             graph.validate()?;
+            if graph
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.nodes)
+                .any(|node| {
+                    matches!(node.provider_type.as_str(), "codex" | "kiro")
+                        && node.provider_type != provider
+                })
+            {
+                return Err("native fallback pool must match the key provider");
+            }
             return Ok(self);
         }
         if self.targets.is_empty() || self.targets.len() > 8 {
@@ -112,14 +113,18 @@ impl CodexFallbackConfig {
 mod tests {
     use super::*;
     #[test]
-    fn kiro_graph_cannot_skip_admission_or_enter_the_codex_pool() {
+    fn native_graph_pool_must_match_the_key_provider() {
         let config = |provider: &str, direct: bool| {
             serde_json::from_value::<CodexFallbackConfig>(serde_json::json!({
             "enabled":true,"targets":[],"graph":{"start_from_graph":direct,"entry":"first","stages":[{"id":"first","name":"First","nodes":[{"id":"node","name":"Node","provider_type":provider,"models":[{"model":"*"}]}]}]}
         })).expect("graph fixture")
         };
         assert!(config("cursor", false).normalize_for_kiro().is_ok());
-        assert!(config("cursor", true).normalize_for_kiro().is_err());
+        assert!(config("cursor", true).normalize_for_kiro().is_ok());
+        assert!(config("kiro", true).normalize_for_kiro().is_ok());
+        assert!(config("kiro", false).normalize_for_kiro().is_err());
+        assert!(config("kiro", true).normalize().is_err());
+        assert!(config("codex", true).normalize_for_kiro().is_err());
         assert!(config("codex", false).normalize_for_kiro().is_err());
         assert!(CodexFallbackConfig::default().normalize_for_kiro().is_ok());
     }

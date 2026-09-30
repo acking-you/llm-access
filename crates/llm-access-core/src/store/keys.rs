@@ -109,9 +109,6 @@ pub struct AdminKey {
     /// Whether model profiles may activate Responses Lite for this key.
     #[serde(default = "default_true")]
     pub codex_responses_lite_enabled: bool,
-    /// Whether this key uses collected account-bound turn-state tickets.
-    #[serde(default)]
-    pub codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]
     pub codex_strip_encrypted_content: bool,
@@ -396,9 +393,6 @@ pub fn apply_admin_key_query(keys: &mut Vec<AdminKey>, query: &AdminKeyPageQuery
 pub struct NewAdminKey {
     /// Enable deterministic native Kiro request budget compaction.
     pub kiro_context_compaction_enabled: bool,
-    /// Use collected Codex account tickets; defaults are supplied by the admin
-    /// API.
-    pub codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     pub codex_strip_encrypted_content: bool,
     /// Per-key managed-provider chain.
@@ -485,8 +479,6 @@ pub struct AdminKeyPatch {
     pub codex_fast_mode: Option<CodexFastMode>,
     /// New Codex Responses Lite toggle.
     pub codex_responses_lite_enabled: Option<bool>,
-    /// Whether this key uses collected account-bound turn-state tickets.
-    pub codex_turn_state_enabled: Option<bool>,
     /// Remove encrypted replay state before upstream dispatch.
     pub codex_strip_encrypted_content: Option<bool>,
     /// New Codex full request logging toggle.
@@ -577,7 +569,6 @@ mod tests {
             codex_fast_enabled: false,
             codex_fast_mode: CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

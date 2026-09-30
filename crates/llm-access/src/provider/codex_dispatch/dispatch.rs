@@ -120,7 +120,6 @@ pub async fn dispatch_codex_proxy(
         codex_account_cooldowns,
         codex_session_affinity,
         codex_session_rejection,
-        codex_turn_state,
         request_activity,
         moderation_gate,
         global_request_limiter,
@@ -530,7 +529,6 @@ pub async fn dispatch_codex_proxy(
                 routes: &routes,
                 failed: &HashSet::new(),
                 preferred: None,
-                ticket_priorities: None,
                 session_counts: None,
                 selection: CodexRouteSelectionContext {
                     endpoint: &gateway_path,
@@ -893,9 +891,6 @@ pub async fn dispatch_codex_proxy(
     let mut last_upstream_rate_limit = None::<CodexClassifiedUpstreamError>;
     let mut shortest_local_rpm_rejection = None::<RpmLimitRejection>;
     'account_loop: loop {
-        let ticket_priorities = key.codex_turn_state_enabled.then(|| {
-            codex_turn_state.routing_priorities(&request_headers, &runtime_config.turn_state_config)
-        });
         let route_started = Instant::now();
         let selection = if let Some((account_name, rpm_identity)) = required_retry_route.as_ref() {
             select_codex_same_account_retry_with_permit(
@@ -917,7 +912,6 @@ pub async fn dispatch_codex_proxy(
                     routes: &routes,
                     failed: &failed_accounts,
                     preferred: preferred_account_name.as_deref(),
-                    ticket_priorities: ticket_priorities.as_ref(),
                     session_counts: session_counts.as_ref(),
                     selection: CodexRouteSelectionContext {
                         endpoint: &gateway_path,
@@ -1240,11 +1234,8 @@ pub async fn dispatch_codex_proxy(
             },
         };
         let mut response = match send_codex_attempt(CodexAttemptContext {
-            turn_state: &codex_turn_state,
             global_request_limiter: &global_request_limiter,
             global_admitted,
-            key: &key,
-            config: &runtime_config.turn_state_config,
             client: &client,
             method: &method,
             upstream_url: &upstream_url,
@@ -1322,11 +1313,8 @@ pub async fn dispatch_codex_proxy(
                         .record_same_account_retry(SameAccountRetryReason::AuthRefresh, delay);
                     tokio::time::sleep(delay).await;
                     response = match send_codex_attempt(CodexAttemptContext {
-                        turn_state: &codex_turn_state,
                         global_request_limiter: &global_request_limiter,
                         global_admitted,
-                        key: &key,
-                        config: &runtime_config.turn_state_config,
                         client: &client,
                         method: &method,
                         upstream_url: &upstream_url,
@@ -1671,11 +1659,8 @@ pub async fn dispatch_codex_proxy(
                     .to_string(),
                 );
                 response = match send_codex_attempt(CodexAttemptContext {
-                    turn_state: &codex_turn_state,
                     global_request_limiter: &global_request_limiter,
                     global_admitted,
-                    key: &key,
-                    config: &runtime_config.turn_state_config,
                     client: &client,
                     method: &method,
                     upstream_url: &upstream_url,
@@ -2109,9 +2094,6 @@ async fn dispatch_codex_review_fallback(input: CodexReviewFallbackInput<'_>) -> 
 struct CodexAttemptContext<'a> {
     global_request_limiter: &'a crate::global_request_limiter::GlobalRequestLimiter,
     global_admitted: &'a AtomicBool,
-    turn_state: &'a std::sync::Arc<super::super::codex_turn_state::TurnStateRuntime>,
-    key: &'a AuthenticatedKey,
-    config: &'a llm_access_core::store::AdminRuntimeConfig,
     client: &'a reqwest::Client,
     method: &'a reqwest::Method,
     upstream_url: &'a str,
@@ -2131,11 +2113,8 @@ async fn send_codex_attempt(
     context: CodexAttemptContext<'_>,
 ) -> Result<reqwest::Response, CodexRequestSendError> {
     let CodexAttemptContext {
-        turn_state,
         global_request_limiter,
         global_admitted,
-        key,
-        config,
         client,
         method,
         upstream_url,
@@ -2150,57 +2129,6 @@ async fn send_codex_attempt(
         allow_same_account_retry,
         usage_meta,
     } = context;
-    usage_meta.codex_turn_state_feedback = None;
-    usage_meta.codex_turn_state_metrics = None;
-    let injection =
-        turn_state
-            .select(key, route, auth, prepared, request_headers, config)
-            .map_err(|reason| {
-                merge_routing_diagnostics_json(usage_meta, &serde_json::json!({"codex_turn_state": {
-                "enabled": key.codex_turn_state_enabled, "injected": false, "outcome": reason,
-                "account_name": route.account_name,
-            }}).to_string());
-                super::super::codex_turn_state::capture_request_classification(
-                    usage_meta,
-                    prepared,
-                    request_headers,
-                );
-                if reason == "state_unavailable" {
-                    CodexRequestSendError::TurnStateUnavailable
-                } else {
-                    CodexRequestSendError::Preparation(
-                        llm_access_codex::error::CodexGatewayError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            reason,
-                        ),
-                    )
-                }
-            })?;
-    if injection.requires_model_fallback() {
-        injection.capture(turn_state, usage_meta);
-        return Err(CodexRequestSendError::TurnStateUnavailable);
-    }
-    let selected_client = injection
-        .egress
-        .as_ref()
-        .map(|proxy| provider_client(proxy.as_ref()))
-        .transpose()
-        .map_err(|_| CodexRequestSendError::Transport)?;
-    let client = selected_client.as_ref().unwrap_or(client);
-    let mut injected_prepared = prepared.clone();
-    if injection.value().is_some()
-        && !prepared.request_body.is_empty()
-        && prepared
-            .content_type
-            .to_ascii_lowercase()
-            .starts_with("application/json")
-    {
-        let mut body: serde_json::Value = serde_json::from_slice(&prepared.request_body)
-            .map_err(|_| CodexRequestSendError::Transport)?;
-        injection.apply_body(&mut body, false);
-        injected_prepared.request_body = Bytes::from(body.to_string());
-    }
-    let prepared = &injected_prepared;
     let compression_request = prepared.clone();
     let wire_body = super::cpu::run(move || prepare_codex_http_request_body(&compression_request))
         .await
@@ -2219,9 +2147,6 @@ async fn send_codex_attempt(
         )
         .map_err(CodexRequestSendError::Rpm)?
     };
-    // Charge primary admission only when a prepared request has a ticket and
-    // an account RPM reservation. Local misses and the managed chain are free
-    // of this Codex-side admission; actual Codex starts remain accounted for.
     if prepared.method == Method::POST && !global_admitted.load(Ordering::Acquire) {
         global_request_limiter
             .admit()
@@ -2240,25 +2165,24 @@ async fn send_codex_attempt(
     usage_meta.error_message = None;
     usage_meta.error_class = None;
     usage_meta.error_body = None;
-    let request = injection.apply_http(add_codex_upstream_headers(
+    let request = add_codex_upstream_headers(
         client.request(method.clone(), upstream_url),
         request_headers,
         prepared,
         &wire_body,
         auth,
         client_version,
-    ));
+    );
     let retry_request = || {
-        injection.apply_http(add_codex_upstream_headers(
+        add_codex_upstream_headers(
             client.request(method.clone(), upstream_url),
             request_headers,
             prepared,
             &wire_body,
             auth,
             client_version,
-        ))
+        )
     };
-    injection.capture(turn_state, usage_meta);
     let response = send_codex_request_with_http_retries(
         client,
         request,
@@ -2273,16 +2197,8 @@ async fn send_codex_attempt(
             allow_same_account_retry,
         },
     )
-    .await
-    .inspect_err(|error| {
-        if matches!(error, CodexRequestSendError::Transport) {
-            if let Some(metrics) = &usage_meta.codex_turn_state_metrics {
-                metrics.failure();
-            }
-        }
-    })?;
+    .await?;
     usage_meta.mark_upstream_headers();
-    turn_state.observe(&injection, response.headers(), response.status().as_u16(), usage_meta);
     Ok(response)
 }
 
@@ -2411,33 +2327,6 @@ fn handle_codex_attempt_failure(
             );
             usage_meta.capture_error_class("global_request_limit");
             CodexAttemptFailureAction::RespondAndRecord(rejection.into_response())
-        },
-        CodexRequestSendError::TurnStateUnavailable => {
-            // A missing local ticket is an account-selection miss, not an
-            // upstream attempt. Exhaust the eligible Codex pool before the
-            // outer owner starts the independent model chain.
-            failed_accounts.insert(route.account_name.clone());
-            if decrement_attempt_on_local_skip {
-                *attempt_count = attempt_count.saturating_sub(1);
-            }
-            super::super::usage_meta::append_routing_diagnostic_event(
-                usage_meta,
-                "codex_session_events",
-                json!({"decision":"skip", "account":route.account_name,
-                    "reason":"turn_state_unavailable", "phase":"route_preflight",
-                    "upstream_attempted":false}),
-            );
-            if has_unfailed_codex_route(routes, failed_accounts) {
-                usage_meta.mark_failover();
-                return CodexAttemptFailureAction::RetryAccount;
-            }
-            capture_error_message(usage_meta, "No usable account turn-state ticket");
-            usage_meta.capture_error_class("turn_state_unavailable");
-            CodexAttemptFailureAction::RespondAndRecord(codex_surface_error_response(
-                gateway_path,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "No usable account turn-state ticket",
-            ))
         },
         CodexRequestSendError::Preparation(error) => {
             capture_error_message(usage_meta, &error.message);
@@ -2581,10 +2470,6 @@ fn classify_codex_upstream_outcome(
             ctx,
         } => (error, ctx),
     };
-    // Finalize the failed ticket before a retry replaces the attempt metadata.
-    if let Some(metrics) = &ctx.usage_meta.codex_turn_state_metrics {
-        metrics.failure();
-    }
     if is_codex_upstream_quota(&error) {
         capture_codex_route_rejection(&mut ctx.usage_meta, "upstream_quota");
     }

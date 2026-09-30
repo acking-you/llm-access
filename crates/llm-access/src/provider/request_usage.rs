@@ -418,16 +418,34 @@ mod tests {
     #[tokio::test]
     async fn json_plain_text_and_unreadable_http_failures_always_include_id() {
         for response in [
-            (StatusCode::BAD_GATEWAY, "upstream stream was rejected before a valid response could be delivered").into_response(),
-            (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":{"type":"api_error","message":"No usable account turn-state ticket"}}))).into_response(),
-            Response::builder().status(502).body(Body::from_stream(futures_util::stream::iter([Err::<Bytes,_>(std::io::Error::other("read error"))]))).expect("response"),
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream stream was rejected before a valid response could be delivered",
+            )
+                .into_response(),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(
+                    json!({"error":{"type":"api_error","message":"No available upstream account"}}),
+                ),
+            )
+                .into_response(),
+            Response::builder()
+                .status(502)
+                .body(Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+                    std::io::Error::other("read error"),
+                )])))
+                .expect("response"),
         ] {
             let response = attach(response, "llm-usage-test".into()).await;
             assert_eq!(response.headers()["x-llm-usage-id"], "llm-usage-test");
             let bytes = to_bytes(response.into_body(), 10000).await.expect("body");
             let value: Value = serde_json::from_slice(&bytes).expect("json");
             assert_eq!(value["error"]["usage_id"], "llm-usage-test");
-            assert!(value["error"]["message"].as_str().expect("message").ends_with("(usage id: llm-usage-test)"));
+            assert!(value["error"]["message"]
+                .as_str()
+                .expect("message")
+                .ends_with("(usage id: llm-usage-test)"));
         }
     }
     #[tokio::test]

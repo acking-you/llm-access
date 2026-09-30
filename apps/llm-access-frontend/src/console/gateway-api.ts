@@ -103,7 +103,6 @@ export const gatewayApi = {
   },
   getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
-  turnState: () => request<JsonObject>("/admin/llm-gateway/turn-state"),
   config: () => request<JsonObject>("/admin/llm-gateway/config"),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),

@@ -11,6 +11,60 @@ use super::{
     *,
 };
 
+/// Route an explicit graph only after the ordinary Kiro validation boundary.
+#[derive(Clone)]
+pub(in crate::provider) struct GraphEntry;
+
+#[derive(Clone)]
+pub(in crate::provider) struct GraphAdmitted {
+    pub permit: Arc<super::super::LimitPermit>,
+    pub diagnostics: Value,
+}
+
+pub(in crate::provider) async fn admit(
+    key: &AuthenticatedKey,
+    route: &llm_access_core::store::ProviderKiroRoute,
+    automatic: Option<&AutomaticRequest>,
+    input: super::super::kiro_thinking_guard::KiroThinkingGuardInput<'_>,
+    diagnostics: &mut Option<super::super::KiroThinkingGuardDiagnostics>,
+    deps: &ProviderDispatchDeps,
+) -> Result<Arc<super::super::LimitPermit>, Response> {
+    let permit = if let Some(automatic) = automatic {
+        automatic.acquire_kiro_permit(
+            &deps.request_limiter,
+            key,
+            route.request_max_concurrency,
+            route.request_min_start_interval_ms,
+        )
+    } else {
+        super::super::limiter::try_acquire_key_permit(
+            &deps.request_limiter,
+            key,
+            route.request_max_concurrency,
+            route.request_min_start_interval_ms,
+        )
+        .map(Arc::new)
+    }
+    .map_err(|rejection| super::super::limiter::kiro_key_limit_response(&rejection))?;
+    if diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+        *diagnostics =
+            Some(super::super::kiro_thinking_guard::inspect_messages(key, input, deps).await?);
+    }
+    if let Some(automatic) = automatic {
+        automatic.admit_kiro(permit.clone());
+    }
+    Ok(permit)
+}
+
+pub(in crate::provider) fn advances_layer(meta: &ProviderUsageMetadata, status: u16) -> bool {
+    super::super::codex_dispatch::retry::immediate_fallback_status(status)
+        && meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|value| value["codex_pool_retry"]["next_layer_available"] == true)
+}
+
 /// An upstream failure can be terminal for a node without being terminal for
 /// the request. Native admission rejects caller errors before this point.
 /// Content decisions and unclassified permission refusals remain terminal.
@@ -76,11 +130,12 @@ pub(in crate::provider) fn allows_failure(status: u16, message: &str) -> bool {
 }
 
 pub(super) async fn dispatch(
-    key: AuthenticatedKey,
+    mut key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
     automatic: AutomaticRequest,
 ) -> Response {
+    key.codex_fallback.enabled = true;
     let Some(permit) = automatic.kiro_permit.lock().clone() else {
         return super::super::kiro_error::kiro_json_error(
             StatusCode::SERVICE_UNAVAILABLE,

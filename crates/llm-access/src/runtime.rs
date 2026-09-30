@@ -1919,25 +1919,6 @@ struct RecordingAdminConfigStore {
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[async_trait]
 impl AdminConfigStore for RecordingAdminConfigStore {
-    async fn bootstrap_codex_turn_state_proxy_group(
-        &self,
-        available_proxy_ids: &[String],
-    ) -> anyhow::Result<bool> {
-        let changed = self
-            .admin_config_store
-            .bootstrap_codex_turn_state_proxy_group(available_proxy_ids)
-            .await?;
-        // Another node may have initialized the group first. Refresh this
-        // wrapper's snapshot even when the underlying write was a no-op.
-        let current = self.admin_config_store.get_admin_runtime_config().await?;
-        *self
-            .runtime_config
-            .write()
-            .expect("llm access runtime config lock poisoned") = current;
-        self.budget.flush.notify_one();
-        Ok(changed)
-    }
-
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
         Ok(self
             .runtime_config
@@ -2269,83 +2250,6 @@ mod tests {
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     use tokio::sync::Mutex;
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[tokio::test]
-    async fn recording_config_bootstrap_forwards_and_refreshes_local_and_peer_changes() {
-        use llm_access_core::store::{AdminConfigStore, ProxyGroup};
-
-        struct BootstrapStore {
-            config: Mutex<AdminRuntimeConfig>,
-        }
-        #[async_trait::async_trait]
-        impl AdminConfigStore for BootstrapStore {
-            async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
-                Ok(self.config.lock().await.clone())
-            }
-            async fn update_admin_runtime_config(
-                &self,
-                config: AdminRuntimeConfig,
-            ) -> anyhow::Result<AdminRuntimeConfig> {
-                *self.config.lock().await = config.clone();
-                Ok(config)
-            }
-            async fn bootstrap_codex_turn_state_proxy_group(
-                &self,
-                available: &[String],
-            ) -> anyhow::Result<bool> {
-                anyhow::ensure!(available == ["bound-proxy"], "unexpected proxy inventory");
-                let mut config = self.config.lock().await;
-                if !config.proxy_groups.is_empty() {
-                    return Ok(false);
-                }
-                config.proxy_groups.push(ProxyGroup {
-                    id: "default".into(),
-                    name: "Default".into(),
-                    enabled: true,
-                    proxy_config_ids: available.to_vec(),
-                    proxy_weights: Default::default(),
-                });
-                config.codex_turn_state.proxy_group_id = Some("default".into());
-                Ok(true)
-            }
-        }
-
-        let store = Arc::new(BootstrapStore {
-            config: Mutex::new(AdminRuntimeConfig::default()),
-        });
-        for expected_write in [true, false] {
-            let wrapper = super::RecordingAdminConfigStore {
-                admin_config_store: store.clone(),
-                budget: Arc::default(),
-                runtime_config: Arc::new(RwLock::new(AdminRuntimeConfig::default())),
-            };
-            assert_eq!(
-                wrapper
-                    .bootstrap_codex_turn_state_proxy_group(&["bound-proxy".into()])
-                    .await
-                    .expect("bootstrap"),
-                expected_write
-            );
-            let cached = wrapper
-                .get_admin_runtime_config()
-                .await
-                .expect("cached config");
-            assert_eq!(cached.codex_turn_state.proxy_group_id.as_deref(), Some("default"));
-            assert_eq!(cached.proxy_groups[0].proxy_config_ids, ["bound-proxy"]);
-            assert!(wrapper
-                .bootstrap_codex_turn_state_proxy_group(&[])
-                .await
-                .is_err());
-            assert_eq!(
-                wrapper
-                    .get_admin_runtime_config()
-                    .await
-                    .expect("preserved config")
-                    .proxy_groups,
-                cached.proxy_groups
-            );
-        }
-    }
 
     fn temp_storage_config(name: &str) -> crate::config::StorageConfig {
         let unique = std::time::SystemTime::now()
@@ -2842,7 +2746,6 @@ mod tests {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

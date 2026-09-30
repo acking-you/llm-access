@@ -784,17 +784,6 @@ pub trait AdminConfigStore: Send + Sync {
         &self,
         config: AdminRuntimeConfig,
     ) -> anyhow::Result<AdminRuntimeConfig>;
-
-    /// Bootstrap an unconfigured collector from Codex account proxy bindings
-    /// when an active Codex key enables injection. Only currently available
-    /// node-scoped proxy IDs may be included. Preserve existing operator
-    /// settings.
-    async fn bootstrap_codex_turn_state_proxy_group(
-        &self,
-        _available_proxy_ids: &[String],
-    ) -> anyhow::Result<bool> {
-        Ok(false)
-    }
 }
 
 /// Admin key management queries used by the current frontend.

@@ -43,6 +43,20 @@ pub(crate) struct AutomaticRequest {
 }
 
 impl AutomaticRequest {
+    /// Allocate a distinct observation when a native pool changes upstreams.
+    pub fn advance_primary(&mut self) {
+        let previous = self.planned_ids.lock()[self.chain.attempt].clone();
+        self.chain.attempt += 1;
+        let id = format!("llm-usage-{}-primary-{}", self.chain.chain_id, self.chain.attempt);
+        let mut ids = self.planned_ids.lock();
+        if ids.get(self.chain.attempt) != Some(&id) {
+            ids.insert(self.chain.attempt, id);
+        }
+        self.chain.attempt_usage_event_ids = ids.clone();
+        self.chain.previous_usage_event_id = Some(previous);
+        *self.progress.lock() = self.chain.attempt;
+    }
+
     pub fn acquire_kiro_permit(
         &self,
         limiter: &Arc<super::RequestLimiter>,
@@ -151,8 +165,8 @@ pub async fn dispatch_kiro_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    if !key.codex_fallback.enabled || !supported(&key, &request) {
-        return Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await;
+    if !supported(&key, &request) {
+        return native_dispatch(key, request, deps).await;
     }
     dispatch_proxy(key, request, deps).await
 }
@@ -218,18 +232,9 @@ async fn dispatch_proxy(
             )
         },
     };
-    if key.provider_type == "kiro" && !configured(&config, &key) {
-        return native_dispatch(key, request, deps).await;
-    }
     // Installations without a configured model service retain their native
-    // route. Enabling ticket injection still requires its configured fallback.
-    if !supported(&key, &request)
-        || (!configured(&config, &key)
-            && !(key.codex_turn_state_enabled
-                && config.codex_turn_state.state_fallback
-                    == llm_access_core::store::TurnStateFallback::ModelChain)
-            && !key.codex_fallback.enabled)
-    {
+    // route.
+    if !supported(&key, &request) || (!configured(&config, &key) && !key.codex_fallback.enabled) {
         return native_dispatch(key, request, deps).await;
     }
     if request
@@ -249,6 +254,18 @@ async fn dispatch_proxy(
                 message,
             );
         }
+    }
+    if key.provider_type == "kiro"
+        && key
+            .codex_fallback
+            .graph
+            .as_ref()
+            .is_some_and(|graph| graph.start_from_graph)
+        && request.extensions().get::<kiro::GraphAdmitted>().is_none()
+    {
+        let mut request = request;
+        request.extensions_mut().insert(kiro::GraphEntry);
+        return native_dispatch(key, request, deps).await;
     }
     let explicit = key
         .codex_fallback
@@ -280,7 +297,7 @@ async fn dispatch_proxy(
                 )
             },
         };
-    if key.provider_type == "kiro" {
+    if key.provider_type == "kiro" && !explicit {
         let model = serde_json::from_slice::<Value>(&body)
             .ok()
             .and_then(|value| value["model"].as_str().map(str::to_owned));
@@ -297,7 +314,7 @@ async fn dispatch_proxy(
             return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
         }
     }
-    if explicit {
+    if explicit && key.provider_type != "kiro" {
         match super::codex_dispatch::graph_admission::check(&key, &parts, &body, &config, &deps)
             .await
         {
@@ -374,10 +391,20 @@ async fn dispatch_proxy(
         progress,
         // Kiro admission must finish before an infrastructure failure can route
         // to another provider. Local validation/review failures remain terminal.
-        stopped: Arc::new(AtomicBool::new(key.provider_type == "kiro")),
+        stopped: Arc::new(AtomicBool::new(
+            key.provider_type == "kiro" && parts.extensions.get::<kiro::GraphAdmitted>().is_none(),
+        )),
         next_layer_available: !segments.is_empty(),
-        kiro_permit: Arc::default(),
+        kiro_permit: Arc::new(Mutex::new(
+            parts
+                .extensions
+                .get::<kiro::GraphAdmitted>()
+                .map(|admitted| admitted.permit.clone()),
+        )),
     };
+    if let Some(admitted) = parts.extensions.get::<kiro::GraphAdmitted>() {
+        automatic.diagnostics = admitted.diagnostics.clone();
+    }
     if explicit {
         automatic.trigger = "graph_entry";
     }
@@ -484,7 +511,7 @@ async fn dispatch_segment(
                 automatic.diagnostics = json!({
                     "graph_previous_failure": automatic.diagnostics["graph_previous_failure"],
                     "fallback_graph": node,
-                    "codex_key_route": {"mode":"native_pool", "codex_account_dispatch":true, "trigger":"graph_node"},
+                    "codex_key_route": {"mode":"native_pool", "codex_account_dispatch":key.provider_type != "kiro", "trigger":"graph_node"},
                 });
             }
             parts.extensions.insert(automatic.clone());
@@ -531,11 +558,8 @@ impl PendingFallback {
     }
 
     fn prepare_primary_retry(&mut self) {
-        let chain = &mut self.automatic.chain;
-        chain.previous_usage_event_id = Some(chain.attempt_usage_event_ids[chain.attempt].clone());
-        chain.attempt += 1;
-        *self.automatic.progress.lock() = chain.attempt;
-        chain.attempt_usage_event_ids = self.journal.planned_ids.lock().clone();
+        self.automatic.chain.attempt = *self.automatic.progress.lock();
+        self.automatic.advance_primary();
         self.parts.extensions.insert(self.automatic.clone());
     }
 
@@ -607,32 +631,6 @@ impl PendingFallback {
                 .unwrap_or_else(|| json!({}));
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
                 diagnostics.remove("codex_chain_synthetic");
-            }
-            if segment.is_native() && key.provider_type != "kiro" {
-                if automatic.diagnostics["codex_primary_error_class"] == "turn_state_unavailable" {
-                    automatic.trigger = "turn_state_unavailable";
-                    automatic.diagnostics["codex_turn_state"]["outcome"] = json!("model_fallback");
-                    automatic.diagnostics["codex_turn_state"]["actual_proxy"] =
-                        json!({"kind":"model_chain"});
-                }
-                if !automatic.diagnostics["codex_turn_state"].is_object() {
-                    automatic.diagnostics["codex_turn_state"] = json!({"enabled":key.codex_turn_state_enabled,
-            "injected":false,"outcome":"primary_unavailable","collection_enabled":config.codex_turn_state.collection_enabled,
-            "bind_ticket_to_proxy":config.codex_turn_state.bind_ticket_to_proxy,"proxy_binding_applied":false,
-            "state_fallback":config.codex_turn_state.state_fallback,"collection_proxy_group_id":config.codex_turn_state.proxy_group_id,
-            "actual_proxy":{"kind":"model_chain"}});
-                }
-                let primary_injected =
-                    automatic.diagnostics["codex_turn_state"]["injected"].clone();
-                automatic.diagnostics["codex_turn_state"]["primary_injected"] = primary_injected;
-                automatic.diagnostics["codex_turn_state"]["injected"] = json!(false);
-                automatic.diagnostics["codex_turn_state"]["proxy_binding_applied"] = json!(false);
-                automatic.diagnostics["codex_turn_state"]["actual_proxy"] =
-                    json!({"kind":"model_chain"});
-                if automatic.trigger != "turn_state_unavailable" {
-                    automatic.diagnostics["codex_turn_state"]["outcome"] =
-                        json!("primary_unavailable");
-                }
             }
             let failure_key = if segment.is_native() {
                 if key.provider_type == "kiro" {
@@ -777,7 +775,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
-            let retry_primary = pending.key.provider_type != "kiro" && pending.segment.is_native() && continue_stream
+            let retry_primary = pending.segment.is_native() && continue_stream
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 && !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0))
                 && stream_account_retryable(failure.0, &failure.1)
@@ -915,10 +913,9 @@ impl ControlStore for ChainStore {
             if let Some((status, message)) = self.relay_failure.lock().get(&event.event_id) {
                 diagnostics["codex_stream_retry"] = json!({
                     "status_code":status,
-                    "account_retryable":self.base.provider_type != ProviderType::Kiro && stream_account_retryable(*status, message),
-                    "scope":if self.base.provider_type == ProviderType::Kiro
-                        || (diagnostics["codex_pool_retry"]["next_layer_available"] == true
-                            && super::codex_dispatch::retry::immediate_fallback_status(*status)) { "next_layer" }
+                    "account_retryable":stream_account_retryable(*status, message),
+                    "scope":if diagnostics["codex_pool_retry"]["next_layer_available"] == true
+                            && super::codex_dispatch::retry::immediate_fallback_status(*status) { "next_layer" }
                         else if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
                 });
                 if event.status_code < 400 || event.status_code == 499 {

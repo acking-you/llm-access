@@ -82,7 +82,7 @@ export function UsageFallbackDetail(props: {
       </div>
       <p className="console-muted">{fallback.targetProvider === "custom" ? "自定义服务的上游用量记录在本次尝试中，不计入 Codex Key 额度或 Codex RPM。" : fallback.billingScope === "fallback_observation" ? "此回退步骤仅记录用量，不计入 Codex Key 额度或 Codex RPM；关联的内部调用记录实际上游成本。" : "源请求与内部调用分别记录本步骤用量和实际上游成本。"}同一回退链共享 Invocation ID。连接失败等未进入目标服务的尝试可能只有源记录。是否执行成功请结合 HTTP 状态和流结束状态。</p>
       <KeyValueGrid items={[
-        { label: "触发原因", value: fallback.trigger === "kiro_primary_error" ? "Kiro 主链路失败，进入独立模型链" : fallback.trigger === "codex_primary_error" ? "Codex 主链路失败，进入独立模型链" : fallback.trigger === "turn_state_unavailable" ? "无可用票据，进入独立模型链" : fallback.trigger === "key_route" ? "Key 独立模型链" : fallback.trigger === "key_route_review" ? "模型链安全审核" : "审核拒绝回退" },
+        { label: "触发原因", value: fallback.trigger === "kiro_primary_error" ? "Kiro 主链路失败，进入独立模型链" : fallback.trigger === "codex_primary_error" ? "Codex 主链路失败，进入独立模型链" : fallback.trigger === "key_route" ? "Key 独立模型链" : fallback.trigger === "key_route_review" ? "模型链安全审核" : "审核拒绝回退" },
         { label: "目标渠道", value: fallback.targetProvider || "查看内部调用" },
         { label: "目标模型", value: fallback.targetModel || "未记录" },
         ...(fallback.role === "source" ? [{ label: "回退步骤", value: `${fallback.attempt} / ${fallback.targetCount}` }] : []),
@@ -130,7 +130,7 @@ export function UsageFallbackDetail(props: {
           })}
         </ol> : null}
       </section>
-      {!["key_route", "turn_state_unavailable", "codex_primary_error", "kiro_primary_error"].includes(fallback.trigger) || fallback.reviewId ? <div className="console-fallback-review-id">
+      {!["key_route", "codex_primary_error", "kiro_primary_error"].includes(fallback.trigger) || fallback.reviewId ? <div className="console-fallback-review-id">
         <span>Review ID</span>
         <code>{fallback.reviewId || (fallback.trigger === "key_route" ? "本次未触发模型复核" : "未记录")}</code>
         {fallback.reviewId ? <button type="button" className="icon-btn ghost" aria-label="复制 Review ID" title="复制 Review ID" onClick={() => void copyReview()}>{copied ? <Check size={15} /> : <Copy size={15} />}</button> : null}

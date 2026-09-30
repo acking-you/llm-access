@@ -22,11 +22,6 @@ pub use fallback_graph::{
 };
 mod codex_reset_credit;
 mod codex_status;
-mod codex_turn_state;
-pub use codex_turn_state::{
-    validate_proxy_groups, CodexTurnStateConfig, ProxyGroup, TurnStateAccountMode,
-    TurnStateFallback, TurnStateRefreshMode,
-};
 mod config;
 mod empty;
 mod grok_reset_credit;

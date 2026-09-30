@@ -299,7 +299,7 @@ pub struct FallbackNode {
     pub id: String,
     /// Operator-facing display name.
     pub name: String,
-    /// codex (native account pool), cursor, antigravity, or custom.
+    /// codex/kiro (native account pool), cursor, antigravity, or custom.
     pub provider_type: String,
     /// Reusable connection ID for custom nodes only.
     pub service_id: Option<String>,
@@ -373,8 +373,8 @@ pub struct FallbackStage {
 /// A connected, acyclic chain of horizontal routing stages.
 pub struct FallbackGraph {
     #[serde(default)]
-    /// Start at `entry` without an implicit native Codex attempt. Older graphs
-    /// keep their original Codex-first behavior until explicitly converted.
+    /// Start at `entry` without an implicit native attempt. Older graphs
+    /// keep their original native-first behavior until explicitly converted.
     pub start_from_graph: bool,
     /// ID of the first fallback stage.
     pub entry: String,
@@ -447,11 +447,13 @@ impl FallbackGraph {
                 }
                 if !matches!(
                     node.provider_type.as_str(),
-                    "codex" | "cursor" | "antigravity" | "custom"
+                    "codex" | "kiro" | "cursor" | "antigravity" | "custom"
                 ) {
-                    return Err("fallback provider must be codex, cursor, antigravity or custom");
+                    return Err(
+                        "fallback provider must be codex, kiro, cursor, antigravity or custom"
+                    );
                 }
-                if node.provider_type == "codex" {
+                if matches!(node.provider_type.as_str(), "codex" | "kiro") {
                     native_nodes += 1;
                     if !self.start_from_graph
                         || native_nodes > 1
@@ -466,7 +468,7 @@ impl FallbackGraph {
                         || node.weight != 100
                         || node.priority != 0
                     {
-                        return Err("native Codex must be a single, unique stage in an \
+                        return Err("native pool must be a single, unique stage in an \
                                     explicit-entry graph, inheriting account-pool policy");
                     }
                 }

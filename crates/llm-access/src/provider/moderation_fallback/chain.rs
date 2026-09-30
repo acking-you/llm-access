@@ -260,21 +260,12 @@ impl Chain {
             "managed_route_id": managed_route.map(|route| &route.id),
         }));
         if self.input.provider_type == ProviderType::Kiro
-            && self.input.key.codex_fallback.enabled
             && !super::super::request_fallback::kiro::allows_failure(status, &message)
         {
             self.terminated = true;
             if let Some(stopped) = &self.input.config.stopped {
                 stopped.store(true, std::sync::atomic::Ordering::Release);
             }
-            return;
-        }
-        // Once a Kiro 403 is classified as an account/service failure, move
-        // directly to the next model instead of retrying the denied node.
-        if self.input.provider_type == ProviderType::Kiro
-            && self.input.key.codex_fallback.enabled
-            && status == 403
-        {
             return;
         }
         if let Some(node) = &self.targets[self.active_index].node {
@@ -609,13 +600,13 @@ mod tests {
     }
 
     #[test]
-    fn kiro_account_403_skips_node_retries_but_policy_denial_stops() {
+    fn kiro_account_403_obeys_node_policy_but_content_denial_stops() {
         for (message, terminal) in
             [("invalid_api_key", false), ("content policy refusal", true), ("Forbidden", true)]
         {
             let mut input = catalog_input();
             input.provider_type = ProviderType::Kiro;
-            input.key.codex_fallback.enabled = true;
+            input.key.codex_fallback.enabled = false;
             let mut chain = Chain::new(input);
             chain.next_index = 1;
             chain.trace = Some(new_moderation_fallback_trace(&chain.input));
@@ -624,10 +615,17 @@ mod tests {
             policy.retry_statuses = vec![403];
             policy.fallback_statuses = vec![502];
             chain.failed(403, message.into(), None);
-            assert!(chain.retry_at.is_none());
+            assert_eq!(chain.retry_at.is_some(), !terminal);
             assert!(!chain.next_managed_route);
             assert_eq!(chain.terminated, terminal);
             assert_eq!(chain.has_next(), !terminal);
+            if !terminal {
+                chain.retry_at = None;
+                chain.node_attempt = 3;
+                chain.failed(403, message.into(), None);
+                assert!(chain.terminated, "fallback_statuses excludes 403");
+                assert!(!chain.has_next());
+            }
         }
     }
 

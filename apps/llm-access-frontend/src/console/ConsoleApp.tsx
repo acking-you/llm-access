@@ -41,7 +41,6 @@ import { PricingPage } from "./pages/PricingPage";
 import { RequestsPage } from "./pages/RequestsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SystemResourcesPage } from "./pages/SystemResourcesPage";
-import { TurnStatePage } from "./pages/TurnStatePage";
 import { UsagePage } from "./pages/UsagePage";
 
 type RouteId =
@@ -50,7 +49,6 @@ type RouteId =
   | "resources"
   | "usage"
   | "journal"
-  | "codex-turn-state"
   | "codex-keys"
   | "codex-accounts"
   | "codex-groups"
@@ -90,7 +88,6 @@ const ROUTES: RouteDefinition[] = [
   { id: "resources", path: "/console/system/resources", label: "主机与进程", description: "整机资源与 llm-access 进程指标", icon: Cpu, group: "可观测性" },
   { id: "usage", path: "/console/usage", label: "Usage 日志", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
   { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
-  { id: "codex-turn-state", path: "/console/codex/turn-state", label: "Turn State", description: "账号采集、备用票据与 Key 注入", icon: Activity, group: "Codex" },
   { id: "codex-keys", path: "/console/codex/keys", label: "Codex Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
   { id: "codex-accounts", path: "/console/codex/accounts", label: "Codex 账号池", description: "套餐、健康、限流与代理", icon: Users, group: "Codex" },
   { id: "codex-groups", path: "/console/codex/groups", label: "Codex 账号组", description: "Key 使用的稳定账号集合", icon: Boxes, group: "Codex" },
@@ -311,7 +308,6 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;
     case "model-pricing": return <PricingPage />;
-    case "codex-turn-state": return <TurnStatePage />;
     case "codex-models": return <CodexModelsPage />;
     case "proxies": return <ProxiesPage />;
     default: return <OverviewPage onNavigate={navigate} />;

@@ -222,7 +222,6 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         codex_fast_enabled: None,
         codex_fast_mode: None,
         codex_responses_lite_enabled: None,
-        codex_turn_state_enabled: None,
         codex_strip_encrypted_content: None,
         codex_full_request_logging_enabled: None,
         codex_account_rpm_exempt: None,
@@ -286,7 +285,6 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         codex_fast_enabled: true,
         codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: true,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -1908,7 +1906,6 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
         reasoning_mode: None,
         codex_fast_enabled: Some(true),
         codex_responses_lite_enabled: Some(false),
-        codex_turn_state_enabled: Some(false),
         codex_strip_encrypted_content: Some(false),
         codex_full_request_logging_enabled: Some(true),
         codex_account_rpm_exempt: Some(true),
@@ -1928,7 +1925,6 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
 fn normalize_codex_key_patch_preserves_disabled_responses_lite() {
     let patch = normalize_key_patch(PatchLlmGatewayKeyRequest {
         codex_responses_lite_enabled: Some(false),
-        codex_turn_state_enabled: Some(false),
         codex_strip_encrypted_content: Some(false),
         ..empty_key_patch_request()
     })
@@ -2261,25 +2257,6 @@ fn kiro_auth_from_import_request_preserves_import_metadata() {
     assert_eq!(auth.pool_strategy.as_deref(), Some(core_store::KIRO_POOL_STRATEGY_CREDIT_FIRST));
 }
 
-#[test]
-fn codex_turn_state_creation_requires_explicit_opt_in() {
-    for (extra, enabled) in [
-        (serde_json::json!({}), false),
-        (serde_json::json!({"codex_turn_state_enabled": true}), true),
-    ] {
-        let mut body = serde_json::json!({"name": "key", "quota_billable_limit": 0});
-        body.as_object_mut()
-            .expect("valid turn-state opt-in fixture")
-            .extend(
-                extra
-                    .as_object()
-                    .expect("valid turn-state opt-in fixture")
-                    .clone(),
-            );
-        let request: CreateLlmGatewayKeyRequest = serde_json::from_value(body).expect("create key");
-        assert_eq!(request.codex_turn_state_enabled, enabled);
-    }
-}
 
 #[test]
 fn normalize_kiro_key_patch_preserves_fallback_and_validates_deadline() {

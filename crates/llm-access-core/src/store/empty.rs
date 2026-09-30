@@ -690,7 +690,6 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             codex_fast_enabled: false,
             codex_fast_mode: crate::store::CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: key.codex_turn_state_enabled,
             codex_strip_encrypted_content: key.codex_strip_encrypted_content,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,

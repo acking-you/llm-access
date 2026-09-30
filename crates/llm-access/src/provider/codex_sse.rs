@@ -262,9 +262,6 @@ fn sse_payloads(bytes: &[u8]) -> Vec<SsePayload> {
 }
 pub async fn record_codex_preflight_failure(record: CodexPreflightFailureRecord<'_>) {
     record.meta.mark_stream_finish();
-    if let Some(metrics) = &record.meta.codex_turn_state_metrics {
-        metrics.finish(record.status, record.meta);
-    }
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -335,9 +332,6 @@ pub async fn record_codex_usage(
     usage: UsageBreakdown,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
-    if let Some(metrics) = &meta.codex_turn_state_metrics {
-        metrics.finish(status, meta);
-    }
     let is_review = meta.structured_review_context.is_some();
     let capture_request_details =
         should_capture_request_details(status, key.codex_full_request_logging_enabled, is_review);
@@ -358,14 +352,8 @@ pub async fn record_codex_usage(
             captured_body_json(&meta.full_request_json).or_else(|| client_request_body_json.clone())
         })
         .flatten();
-    let feedback_diagnostics = meta
-        .codex_turn_state_feedback
-        .as_ref()
-        .map(|feedback| feedback.routing_diagnostics(status, meta));
     let routing_diagnostics_json = codex_usage_routing_diagnostics(
-        feedback_diagnostics
-            .as_deref()
-            .or(meta.routing_diagnostics_json.as_deref()),
+        meta.routing_diagnostics_json.as_deref(),
         &usage,
         configured_pre_subtraction_tokens(meta.routing_diagnostics_json.as_deref()),
     );

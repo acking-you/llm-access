@@ -44,17 +44,6 @@ test("malformed or historical diagnostics do not invent queue or retry decisions
 });
 
 
-test("turn-state evidence distinguishes actual egress, settings and missing historical data", async () => {
-  const { turnStateProxyLabel, turnStateSettingLabel } = await import("../src/console/usage-codex.ts");
-  assert.equal(turnStateProxyLabel({kind:"direct"}), "直连");
-  assert.equal(turnStateProxyLabel({kind:"proxy", name:"主代理", endpoint:"http://127.0.0.1:9000"}), "主代理 · http://127.0.0.1:9000");
-  assert.equal(turnStateProxyLabel(undefined), "未记录");
-  assert.match(turnStateProxyLabel({kind:"default"}), /继承进程代理/);
-  assert.equal(turnStateSettingLabel(true), "已开启");
-  assert.equal(turnStateSettingLabel(false), "已关闭");
-  assert.equal(turnStateSettingLabel(undefined), "未记录");
-});
-
 test("local pool rejection shows each observed blocker without treating 503 as all accounts overloaded", async () => {
   const { codexPoolRejection } = await import("../src/console/usage-codex.ts");
   const result = codexPoolRejection({codex_pool_rejection: {

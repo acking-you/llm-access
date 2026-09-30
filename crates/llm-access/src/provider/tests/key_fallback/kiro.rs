@@ -154,6 +154,7 @@ async fn exercise_with_targets(
 async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for fault in [
+        Fault::Http(429, "rate limit exceeded"),
         Fault::Http(502, "upstream unavailable"),
         Fault::Http(502, "tcp connect error: Connection refused (os error 111)"),
         Fault::Http(503, "upstream overloaded"),
@@ -172,8 +173,9 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
             "{body}"
         );
         assert_eq!(
-            primary_count, 1,
-            "a configured next layer avoids repeated native header waits: {fault:?}"
+            primary_count,
+            if matches!(fault, Fault::HeadersTimeout) { 3 } else { 1 },
+            "429/502/503 advance immediately while 504 keeps native retries: {fault:?}"
         );
         assert_eq!(body.matches("event: message_start").count(), 1);
         assert_eq!(body.matches("event: message_stop").count(), 1);
@@ -249,18 +251,14 @@ async fn kiro_json_fallback_preserves_anthropic_protocol() {
 }
 
 #[tokio::test]
-async fn kiro_disabled_fallback_keeps_the_native_error() {
+async fn kiro_configured_services_enable_fallback_without_legacy_opt_in() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let (status, _, calls, _, events) =
         exercise(Fault::Http(502, "unavailable"), false, false).await;
-    assert_eq!(status, 502);
-    assert!(calls.is_empty());
+    assert_eq!(status, 200);
+    assert_eq!(calls.len(), 2);
     assert_eq!(events.len(), 1);
-    assert!(!events[0]
-        .routing_diagnostics_json
-        .as_deref()
-        .unwrap_or_default()
-        .contains("codex_request_chain"));
+    assert_eq!(request_attempts(&events[0]).len(), 3);
 }
 
 #[tokio::test]
@@ -277,7 +275,7 @@ async fn kiro_node_terminal_errors_advance_to_the_next_model() {
         let (returned, body, calls, count, events) =
             exercise(Fault::Http(status, message), true, false).await;
         assert_eq!(returned, 200, "{body}");
-        assert_eq!(count, 1, "a node-terminal error must not retry the same node");
+        assert_eq!(count, if status == 403 { 2 } else { 1 }, "{status}: {message}");
         assert_eq!(calls.len(), 2);
         assert_eq!(events.len(), 1);
         assert_eq!(request_attempts(&events[0])[0]["status_code"], status);
@@ -386,4 +384,374 @@ async fn exhausted_kiro_fallback_context_error_still_triggers_client_compaction(
         .as_str()
         .expect("message")
         .contains("context window"));
+}
+
+fn kiro_request(stream: bool) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/api/kiro-gateway/v1/messages")
+        .header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"model":"claude-opus-4-6","max_tokens":128,
+            "messages":[{"role":"user","content":"hello"}],"stream":stream})
+            .to_string(),
+        ))
+        .expect("request")
+}
+
+fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> CodexFallbackConfig {
+    let mut stages = vec![
+        json!({"id":"first","name":"First","next":if native {"native"} else {"last"},
+        "nodes":[{"id":"cursor","name":"Cursor","provider_type":"cursor",
+        "models":[{"model":"*","upstream_model":"grok-4.7"}],
+        "policy":if first_status_retry {json!({"retries":1,"retry_delay_ms":1,"retry_statuses":[403]})} else {json!({})}}]}),
+    ];
+    if native {
+        stages.push(json!({"id":"native","name":"Kiro","next":"last",
+        "nodes":[{"id":"kiro","name":"Kiro","provider_type":"kiro","models":[{"model":"*"}]}]}));
+    }
+    stages.push(
+        json!({"id":"last","name":"Last","nodes":[{"id":"gemini","provider_type":"antigravity",
+        "models":[{"model":"*","upstream_model":"gemini-3.8-flash-tiered"}]}]}),
+    );
+    serde_json::from_value(json!({"enabled":false,"targets":[],"graph":{"start_from_graph":true,
+        "entry":"first","stages":stages}}))
+    .expect("graph")
+}
+
+#[tokio::test]
+async fn kiro_graph_orders_external_native_external_and_preserves_billing() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let native_calls = Arc::new(AtomicUsize::new(0));
+    let count = native_calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let native = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/generateAssistantResponse",
+                post(move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    fixture_response(Fault::Http(502, "unavailable"))
+                }),
+            ),
+        )
+        .await
+        .expect("native");
+    });
+    let fixture = TargetFixture {
+        first_status: 503,
+        second_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(true, false);
+    let mut route = static_kiro_route();
+    route.request_max_concurrency = Some(1);
+    state.route_store = Arc::new(StaticRouteStore {
+        kiro_route: route,
+        codex_route: codex_route_for_account("unused", "unused"),
+    });
+    let response = super::super::super::provider_entry(state, kiro_request(false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 1);
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|a| a["status_code"].as_u64().expect("status"))
+            .collect::<Vec<_>>(),
+        vec![503, 502, 200]
+    );
+    assert_eq!(native_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().expect("calls").len(), 2);
+    assert_eq!(attempts[2]["billable_tokens"], 36, "Kiro fallback pricing is unchanged");
+    assert_eq!(attempts[2]["credit_usage_missing"], true);
+    native.abort();
+    server.abort();
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
+async fn kiro_explicit_entry_keeps_route_validation_and_key_admission() {
+    for valid_route in [false, true] {
+        let fixture = TargetFixture {
+            first_status: 200,
+            second_status: 200,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (mut state, store, server) = setup(fixture).await;
+        *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, false);
+        if valid_route {
+            state.route_store = Arc::new(StaticRouteStore {
+                kiro_route: static_kiro_route(),
+                codex_route: codex_route_for_account("unused", "unused"),
+            });
+        }
+        let response = super::super::super::provider_entry(state, kiro_request(false)).await;
+        assert_eq!(
+            response.status(),
+            if valid_route { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }
+        );
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(calls.lock().expect("calls").len(), usize::from(valid_route));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn kiro_explicit_entry_rejects_invalid_requests_and_holds_one_key_permit() {
+    let fixture = TargetFixture {
+        first_status: 200,
+        second_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, false);
+    let mut route = static_kiro_route();
+    route.request_max_concurrency = Some(1);
+    state.route_store = Arc::new(StaticRouteStore {
+        kiro_route: route,
+        codex_route: codex_route_for_account("unused", "unused"),
+    });
+    let mut invalid = kiro_request(true);
+    *invalid.body_mut() = Body::from("{}");
+    let invalid = super::super::super::provider_entry(state.clone(), invalid).await;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert!(calls.lock().expect("calls").is_empty());
+    let first = super::super::super::provider_entry(state.clone(), kiro_request(true)).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = super::super::super::provider_entry(state.clone(), kiro_request(true)).await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(calls.lock().expect("calls").len(), 1);
+    to_bytes(first.into_body(), 1024 * 1024)
+        .await
+        .expect("finish first");
+    let third = super::super::super::provider_entry(state, kiro_request(false)).await;
+    assert_eq!(third.status(), StatusCode::OK);
+    to_bytes(third.into_body(), 1024 * 1024)
+        .await
+        .expect("finish third");
+    assert_eq!(calls.lock().expect("calls").len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_403_uses_configured_node_retry_before_advancing() {
+    let fixture = TargetFixture {
+        first_status: 403,
+        first_error: Some("invalid_api_key".into()),
+        second_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, true);
+    state.route_store = Arc::new(StaticRouteStore {
+        kiro_route: static_kiro_route(),
+        codex_route: codex_route_for_account("unused", "unused"),
+    });
+    let response = super::super::super::provider_entry(state, kiro_request(false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    wait_for_usage_event_count(&store, 1).await;
+    assert_eq!(calls.lock().expect("calls").len(), 3);
+    assert_eq!(request_attempts(&store.usage_events.lock().expect("usage")[0]).len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn kiro_direct_channels_preserve_each_attempt_and_final_usage() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    std::env::set_var(llm_access_anthropic_pool::ANTHROPIC_UPSTREAM_ALLOW_PRIVATE_HOSTS_ENV, "1");
+    let fixture = TargetFixture {
+        first_status: 200,
+        second_status: 200,
+        ..Default::default()
+    };
+    let managed = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let upstream = tokio::spawn(async move {
+        let app = Router::new().route("/v1/messages", post(move || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    return (StatusCode::GATEWAY_TIMEOUT, Json(json!({"error":{"message":"timeout"}}))).into_response();
+                }
+                Json(json!({"type":"message","id":"m","role":"assistant","model":"claude-opus-4-6",
+                    "content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":17,"output_tokens":9}})).into_response()
+            }
+        }));
+        axum::serve(listener, app).await.expect("upstream");
+    });
+    let first = anthropic_upstream_route(url.clone(), "only");
+    let mut second = first.clone();
+    second.channel_name = "second".into();
+    state.route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
+        codex_route: codex_route_for_account("unused", "unused"),
+        kiro_route: static_kiro_route(),
+        anthropic_pool_mode: "only".into(),
+        anthropic_model_channel_preferences: Default::default(),
+        anthropic_routes: vec![first, second],
+    });
+    let response = super::super::super::provider_entry(state, kiro_request(false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 1);
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status_code"], 504, "{attempts:?}");
+    assert_eq!(attempts[1]["status_code"], 200);
+    assert_ne!(attempts[0]["id"], attempts[1]["id"]);
+    assert_eq!(events[0].output_tokens, 9);
+    assert_eq!(events[0].input_uncached_tokens, 17);
+    assert!(managed.lock().expect("managed").is_empty());
+    server.abort();
+    upstream.abort();
+    std::env::remove_var(llm_access_anthropic_pool::ANTHROPIC_UPSTREAM_ALLOW_PRIVATE_HOSTS_ENV);
+}
+
+#[tokio::test]
+async fn kiro_direct_channel_failure_then_native_has_distinct_usage_and_one_permit() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    std::env::set_var(llm_access_anthropic_pool::ANTHROPIC_UPSTREAM_ALLOW_PRIVATE_HOSTS_ENV, "1");
+    let native = Arc::new(CapturedKiroUpstream::default());
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", spawn_fake_kiro_upstream(native.clone()).await);
+    let fixture = TargetFixture {
+        first_status: 200,
+        second_status: 200,
+        ..Default::default()
+    };
+    let managed = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let upstream = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/v1/messages",
+                post(|| async {
+                    (StatusCode::GATEWAY_TIMEOUT, Json(json!({"error":{"message":"timeout"}})))
+                }),
+            ),
+        )
+        .await
+        .expect("direct upstream");
+    });
+    let mode = "preferred_before_kiro";
+    let mut direct = anthropic_upstream_route(url, mode);
+    direct.request_max_concurrency = Some(1);
+    let mut native_route = static_kiro_route();
+    native_route.request_max_concurrency = Some(1);
+    state.route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
+        codex_route: codex_route_for_account("unused", "unused"),
+        kiro_route: native_route,
+        anthropic_pool_mode: mode.into(),
+        anthropic_model_channel_preferences: Default::default(),
+        anthropic_routes: vec![direct],
+    });
+    let response = super::super::super::provider_entry(state, kiro_request(false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 1);
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[1]["status_code"], 200);
+    assert_ne!(attempts[0]["id"], attempts[1]["id"]);
+    assert_eq!(attempts[1]["account_name"], "kiro-a");
+    assert_eq!(native.requests.lock().expect("native").len(), 1);
+    assert!(managed.lock().expect("managed").is_empty());
+    server.abort();
+    upstream.abort();
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    std::env::remove_var(llm_access_anthropic_pool::ANTHROPIC_UPSTREAM_ALLOW_PRIVATE_HOSTS_ENV);
+}
+
+#[tokio::test]
+async fn kiro_stream_timeout_changes_native_account_before_model_fallback() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        spawn_fake_kiro_stream_idle_once_upstream(captured.clone()).await,
+    );
+    let fixture = TargetFixture {
+        first_status: 200,
+        second_status: 200,
+        ..Default::default()
+    };
+    let calls = fixture.calls.clone();
+    let (mut state, store, server) = setup(fixture).await;
+    let routes = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let mut route = kiro_route_for_account(name, &format!("token-{name}"));
+            route.stream_idle_timeout_ms = 50;
+            route
+        })
+        .collect();
+    state.route_store = Arc::new(StaticMultiKiroRouteStore {
+        codex_route: codex_route_for_account("unused", "unused"),
+        kiro_routes: routes,
+    });
+    let response = super::super::super::provider_entry(state, kiro_request(true)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    assert!(!String::from_utf8_lossy(&bytes).contains("event: error"));
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(
+        attempts.len(),
+        2,
+        "attempts={attempts:?}; native_calls={}; body={}",
+        captured.requests.lock().expect("calls").len(),
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[1]["status_code"], 200);
+    assert_ne!(attempts[0]["account_name"], attempts[1]["account_name"]);
+    assert_eq!(captured.requests.lock().expect("native calls").len(), 2);
+    assert!(calls.lock().expect("fallback calls").is_empty());
+    server.abort();
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }

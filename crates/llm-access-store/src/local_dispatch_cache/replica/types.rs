@@ -142,8 +142,6 @@ pub struct KeyDispatchEntry {
     pub billable_tokens_used: i64,
     /// Responses Lite.
     pub codex_responses_lite_enabled: bool,
-    /// Whether this key uses collected account-bound turn-state tickets.
-    pub codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     pub codex_strip_encrypted_content: bool,
     /// Full Codex request logging.
@@ -183,7 +181,6 @@ impl KeyDispatchEntry {
             quota_billable_limit: self.quota_billable_limit,
             billable_tokens_used: self.billable_tokens_used,
             codex_responses_lite_enabled: self.codex_responses_lite_enabled,
-            codex_turn_state_enabled: self.codex_turn_state_enabled,
             codex_strip_encrypted_content: self.codex_strip_encrypted_content,
             codex_full_request_logging_enabled: self.codex_full_request_logging_enabled,
             codex_account_rpm_exempt: self.codex_account_rpm_exempt,

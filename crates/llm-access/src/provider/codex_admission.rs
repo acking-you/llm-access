@@ -40,7 +40,6 @@ pub(super) struct AdmissionRequest<'a> {
     pub routes: &'a [ProviderCodexRoute],
     pub failed: &'a HashSet<String>,
     pub preferred: Option<&'a str>,
-    pub ticket_priorities: Option<&'a HashMap<String, u8>>,
     pub session_counts: Option<&'a HashMap<String, usize>>,
     pub selection: CodexRouteSelectionContext<'a>,
 }
@@ -66,9 +65,6 @@ fn survey(request: &AdmissionRequest<'_>, now: Instant) -> Survey {
     let mut routes: Vec<_> = request.routes.iter().collect();
     routes.sort_by_key(|route| {
         (
-            request
-                .ticket_priorities
-                .map_or(0, |priorities| priorities.get(&route.account_name).copied().unwrap_or(2)),
             request.preferred != Some(route.account_name.as_str()),
             request
                 .session_counts
@@ -187,18 +183,6 @@ fn survey(request: &AdmissionRequest<'_>, now: Instant) -> Survey {
             result.affinity_hold |= request.preferred == Some(route.account_name.as_str());
         } else {
             result.available.push(route.account_name.clone());
-        }
-    }
-    // Session affinity may wait for an equally healthy account, but must not
-    // hide a better ticket class, including when both accounts are queued.
-    if let (Some(priorities), Some(preferred)) = (request.ticket_priorities, request.preferred) {
-        let priority = priorities.get(preferred).copied().unwrap_or(2);
-        if result
-            .queue_eligible
-            .iter()
-            .any(|account| priorities.get(account).copied().unwrap_or(2) < priority)
-        {
-            result.affinity_hold = false;
         }
     }
     result.diagnostics.shortest_cooldown_ms = result.earliest.map(|wait| wait.as_millis() as u64);
@@ -460,17 +444,9 @@ pub(super) async fn admit(
                         continue;
                     },
                 }
-                let ticket_state = request.ticket_priorities.map(|priorities| {
-                    match priorities.get(&route.account_name).copied().unwrap_or(2) {
-                        0 => "healthy",
-                        1 => "suspected_invalid",
-                        _ => "unavailable",
-                    }
-                });
                 merge_admission(
                     meta,
                     json!({
-                        "ticket_state": ticket_state,
                         "queued": ticket.is_some(), "wait_ms": started.elapsed().as_millis() as u64,
                         "affinity_preserved": request.preferred == Some(route.account_name.as_str()),
                         "budget_ms": policy.max_wait.as_millis() as u64,
@@ -478,7 +454,7 @@ pub(super) async fn admit(
                 );
                 super::codex_observability::event(
                     meta,
-                    json!({"decision":"admitted", "account":route.account_name,"ticket_state":ticket_state,
+                    json!({"decision":"admitted", "account":route.account_name,
                     "queued":ticket.is_some(), "wait_ms":started.elapsed().as_millis() as u64,
                     "preferred_account":request.preferred, "affinity_preserved":request.preferred == Some(route.account_name.as_str())}),
                 );

@@ -246,7 +246,6 @@ async fn create_key(
     }
     let key = NewAdminKey {
         kiro_context_compaction_enabled: false,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
@@ -776,7 +775,6 @@ fn normalize_key_patch_for_managed(
     request.codex_fast_enabled = None;
     request.codex_fast_mode = None;
     request.codex_responses_lite_enabled = None;
-    request.codex_turn_state_enabled = None;
     request.codex_strip_encrypted_content = None;
     request.codex_strict_session_rejection_enabled = None;
     request.codex_image_generation_enabled = None;

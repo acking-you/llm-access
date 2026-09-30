@@ -540,6 +540,7 @@ pub fn classify_sse_attempt(
             "permission_error" | "permission_denied" => 403,
             "invalid_request_error" | "invalid_request" | "context_length_exceeded" => 400,
             "overloaded_error" => 503,
+            "stream_token_idle_timeout" => 504,
             "api_error" | "server_error" => 502,
             _ => 409, // Unknown failure semantics must not create a new Run.
         };

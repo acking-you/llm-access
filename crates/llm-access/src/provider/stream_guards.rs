@@ -1263,6 +1263,7 @@ pub async fn stream_kiro_upstream_response(
             let attempt_number = attempt + 1 - model_attempt_base;
             let stream_retry_input = StreamErrorRetryInput {
                 feature_enabled: stream_error_retry_enabled
+                    && !super::request_fallback::kiro::advances_layer(&guard.usage_meta, 502)
                     && guard.usage_meta.kiro_same_account_retry_available(),
                 retryable_error: false,
                 attempt_number,
@@ -1468,6 +1469,7 @@ pub async fn stream_kiro_upstream_response(
                     && (attempt_content_chars > 0 || !attempt_reasoning_seen);
                 retry_reason = if empty_response
                     && empty_response_retry_enabled
+                    && !super::request_fallback::kiro::advances_layer(&guard.usage_meta, 502)
                     && attempt_number < 3
                     && guard.usage_meta.kiro_same_account_retry_available()
                 {
@@ -1475,6 +1477,7 @@ pub async fn stream_kiro_upstream_response(
                 } else if truncated_response
                     && retry_budget.try_truncated_response_retry(
                         truncated_response_retry_enabled
+                            && !super::request_fallback::kiro::advances_layer(&guard.usage_meta, 502)
                             && guard.usage_meta.kiro_same_account_retry_available(),
                         attempt_number,
                     )
@@ -1726,6 +1729,7 @@ pub(super) async fn non_stream_kiro_turn(
             Err(err)
                 if retry_budget.try_stream_error_retry(StreamErrorRetryInput {
                     feature_enabled: ctx.stream_error_retry_enabled
+                        && !super::request_fallback::kiro::advances_layer(&usage_meta, 502)
                         && usage_meta.kiro_same_account_retry_available(),
                     retryable_error: true,
                     attempt_number: attempt,
@@ -2077,6 +2081,7 @@ pub(super) async fn non_stream_kiro_turn(
             failure.as_ref().and_then(|failure| {
                 try_kiro_runtime_failure_retry(&mut retry_budget, failure, StreamErrorRetryInput {
                     feature_enabled: ctx.stream_error_retry_enabled
+                        && !super::request_fallback::kiro::advances_layer(&usage_meta, 502)
                         && usage_meta.kiro_same_account_retry_available(),
                     retryable_error: false,
                     attempt_number: attempt,

@@ -79,8 +79,6 @@ impl ProviderUsageMetadata {
             activity_key_id: None,
             structured_review_context: None,
             session_lease: None,
-            codex_turn_state_feedback: None,
-            codex_turn_state_metrics: None,
         }
     }
 
@@ -134,8 +132,6 @@ impl ProviderUsageMetadata {
             activity_key_id: None,
             structured_review_context: None,
             session_lease: None,
-            codex_turn_state_feedback: None,
-            codex_turn_state_metrics: None,
         }
     }
 

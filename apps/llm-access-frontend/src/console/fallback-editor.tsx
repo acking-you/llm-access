@@ -25,6 +25,7 @@ import {
   orderedStages,
   patchNode,
   providerName,
+  isNativeNode,
   parseStatusCodes,
   type ModelRule,
   type NodePolicy,
@@ -57,7 +58,7 @@ export default function GraphEditor({
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
 }) {
-  const [graph, setGraph] = useState(() => provider === "kiro" ? { ...initial, start_from_graph: false } : explicitGraph(initial));
+  const [graph, setGraph] = useState(() => explicitGraph(initial, provider));
   const [selected, setSelected] = useState(
     initial.stages[0]?.nodes[0]?.id ?? "",
   );
@@ -127,7 +128,7 @@ export default function GraphEditor({
   );
   const count = graph.stages.reduce(
     (sum, stage) =>
-      sum + stage.nodes.filter((node) => node.provider_type !== "codex").length,
+      sum + stage.nodes.filter((node) => !isNativeNode(node)).length,
     0,
   );
 
@@ -412,7 +413,7 @@ export default function GraphEditor({
             disabled={
               graph.stages.filter(
                 (stage) =>
-                  !stage.nodes.some((node) => node.provider_type === "codex"),
+                  !stage.nodes.some((node) => isNativeNode(node)),
               ).length >= 16 || count >= 64
             }
             onClick={addStage}
@@ -420,14 +421,14 @@ export default function GraphEditor({
             <Plus size={15} />
             添加 fallback 层
           </button>
-          {provider !== "kiro" && !graph.stages.some((stage) =>
-            stage.nodes.some((node) => node.provider_type === "codex"),
+          {!graph.stages.some((stage) =>
+            stage.nodes.some((node) => isNativeNode(node)),
           ) && (
             <button
               type="button"
               className="ghost"
               onClick={() => {
-                const stage = nativeStage();
+                const stage = nativeStage(provider);
                 const last = ordered.at(-1);
                 setGraph((current) => ({
                   ...current,
@@ -442,7 +443,7 @@ export default function GraphEditor({
                 setStageSelection(stage.id);
               }}
             >
-              添加 Codex 账号池
+              添加 {provider === "kiro" ? "Kiro" : "Codex"} 账号池
             </button>
           )}
           <label className="fb-toggle">
@@ -473,7 +474,7 @@ export default function GraphEditor({
         )}
         <div className="fb-body">
           <FallbackCanvas
-            entryLabel={provider === "kiro" ? "Kiro 故障入口" : "Codex API"}
+            entryLabel={provider === "kiro" ? "Kiro API" : "Codex API"}
             graph={graph}
             model={model}
             selected={selected}
@@ -597,17 +598,16 @@ export default function GraphEditor({
                   </button>
                 </div>
               </>
-            ) : node?.provider_type === "codex" ? (
+            ) : node && isNativeNode(node) ? (
               <>
                 <div className="fb-inspector-head">
                   <Server size={18} />
-                  <h3>Codex 账号池</h3>
+                  <h3>{providerName(node)}</h3>
                 </div>
                 <div className="fb-inspector-content">
                   <p className="fb-native-note">
-                    此节点使用当前 Key 的 Codex 账号组、账号选择、冷却、RPM 与
-                    Turn State
-                    设置。账号池独占一层，每个请求最多进入一次；池内先耗尽可用账号，再进入下一层。
+                    此节点使用当前 Key 的账号组、账号选择、冷却与 RPM 设置。
+                    账号池独占一层；遇到可直接切层的错误时进入下一层，其余可重试错误按账号池策略处理。
                   </p>
                   <label className="fb-toggle">
                     <input
@@ -617,7 +617,7 @@ export default function GraphEditor({
                         updateNode({ enabled: event.target.checked })
                       }
                     />
-                    启用 Codex 账号池
+                    启用 {providerName(node)}
                   </label>
                   <button
                     type="button"

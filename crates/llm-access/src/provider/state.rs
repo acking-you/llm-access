@@ -42,9 +42,6 @@ impl ProviderState {
         self.gc_wheel.clone()
     }
 
-    pub(crate) fn turn_state(&self) -> Arc<super::codex_turn_state::TurnStateRuntime> {
-        self.codex_turn_state.clone()
-    }
 
     pub(crate) fn session_persistence(&self) -> super::CodexSessionPersistence {
         super::CodexSessionPersistence {
@@ -153,9 +150,6 @@ impl ProviderState {
             request_limiter: Arc::new(RequestLimiter::default()),
             rpm_limiter: Arc::new(RpmLimiter::default()),
             codex_session_capacity: Arc::new(super::codex_capacity::CodexSessionCapacity::default()),
-            codex_turn_state: Arc::new(super::codex_turn_state::TurnStateRuntime::new(
-                gc_wheel.clone(),
-            )),
             gc_wheel,
             codex_account_cooldowns: Arc::new(CodexAccountCooldowns::default()),
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
@@ -267,7 +261,6 @@ impl ProviderState {
             rpm_limiter: Arc::clone(&self.rpm_limiter),
             global_request_limiter: Arc::clone(&self.global_request_limiter),
             codex_session_capacity: Arc::clone(&self.codex_session_capacity),
-            codex_turn_state: Arc::clone(&self.codex_turn_state),
             codex_account_cooldowns: Arc::clone(&self.codex_account_cooldowns),
             anthropic_channel_cooldowns: Arc::clone(&self.anthropic_channel_cooldowns),
             codex_session_affinity: Arc::clone(&self.codex_session_affinity),

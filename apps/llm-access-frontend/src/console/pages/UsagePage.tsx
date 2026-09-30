@@ -1,7 +1,4 @@
 import { UsageContextCompaction } from "../UsageContextCompaction";
-import { turnStateProxyLabel, turnStateSettingLabel } from "../usage-codex";
-import { turnStateOutcome } from "./TurnStatePage";
-import { TurnStateTicketDetail } from "../TurnStateTicketDetail";
 import { CodexAttemptUsage } from "../codex-attempts";
 import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
 import { CodexSessionUsage } from "../codex-capacity";
@@ -975,11 +972,6 @@ function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
   const chainRole = requestChainRole(row);
   if (chainRole) badges.push({ label: chainRole, tone: "info", title: "HTTP 状态属于本次尝试；点击查看整条请求的最终结果" });
-  const turnState = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state as JsonValue | undefined);
-  const probe = asObject(parseJsonObject(row.routing_diagnostics_json).codex_turn_state_probe as JsonValue | undefined);
-  if (probe.result) badges.push({ label: `票据采集 · ${turnStateOutcome(probe.result)}`, tone: probe.result === "accepted" ? "success" : "warning" });
-  if (turnState.is_compact === true) badges.push({ label: "Compact", tone: "info" });
-  if (turnState.outcome) badges.push({ label: `Turn state · ${turnStateOutcome(turnState.outcome)}`, tone: turnState.injected ? "success" : turnState.enabled === false ? "neutral" : "warning" });
   const status = numberValue(row.status_code);
   const incomplete = row.stream_completed_cleanly === false || row.downstream_disconnect === true;
   badges.push({ label: `HTTP ${status || "—"}${incomplete && status >= 200 && status < 300 ? " · 流未完成" : ""}`, tone: incomplete ? "warning" : status >= 200 && status < 300 ? "success" : "danger" });
@@ -1534,60 +1526,6 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <UsageAccountAttempts detail={detail} />
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
-      {diagnostics.codex_turn_state_probe ? <DetailSection title="Turn State 后台采集记录">
-        <KeyValueGrid items={[
-          { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_probe.result")) },
-          { label: "轮次", value: text(pathValue(diagnostics, "codex_turn_state_probe.selection.round_id")) },
-          { label: "第几次抽取", value: text(pathValue(diagnostics, "codex_turn_state_probe.selection.attempt")) },
-          { label: "采集代理", value: text(pathValue(diagnostics, "codex_turn_state_probe.proxy_name"), "账号出口") },
-          { label: "实际采集出口", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state_probe.proxy")) },
-          { label: "权重 / 可用总权重", value: `${text(pathValue(diagnostics, "codex_turn_state_probe.selection.weight"))} / ${text(pathValue(diagnostics, "codex_turn_state_probe.selection.total_weight"))}` },
-          { label: "实际调用上游", value: pathValue(diagnostics, "codex_turn_state_probe.attempted") ? "是" : "否" },
-          { label: "票据指纹", value: text(pathValue(diagnostics, "codex_turn_state_probe.fingerprint")) },
-          { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state_probe.blocks")) },
-          { label: "签发时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.issued_at_ms")) },
-          { label: "到期时间", value: formatTime(pathValue(diagnostics, "codex_turn_state_probe.expires_at_ms")) },
-          { label: "替换的票据", value: text(pathValue(diagnostics, "codex_turn_state_probe.replaced_fingerprint")) },
-          { label: "入池后可用张数", value: text(pathValue(diagnostics, "codex_turn_state_probe.pool_size")) },
-          { label: "用量归属", value: "账号后台采集，不扣用户 Key 配额" },
-        ]} />
-        <TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state_probe.ticket")} />
-        <CopyBlock title="完整采集记录" value={JSON.stringify(diagnostics.codex_turn_state_probe, null, 2)} />
-      </DetailSection> : null}
-      {diagnostics.codex_turn_state ? <DetailSection title="Turn-state 注入与请求出口（请求时快照）">
-        <KeyValueGrid items={[
-          { label: "结果", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state.outcome")) },
-          { label: "请求类型", value: text(pathValue(diagnostics, "codex_turn_state.request_kind")) },
-          { label: "是否 Compact", value: pathValue(diagnostics, "codex_turn_state.is_compact") === true ? "是" : "否" },
-          { label: "Key 注入开关", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.enabled")) },
-          { label: "后台采集开关", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.collection_enabled")) },
-          { label: "票据绑定代理", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.bind_ticket_to_proxy")) },
-          { label: "本次是否跟随票据出口", value: turnStateSettingLabel(pathValue(diagnostics, "codex_turn_state.proxy_binding_applied")) },
-          { label: "缺票策略", value: pathValue(diagnostics, "codex_turn_state.state_fallback") === "model_chain" ? "独立模型链" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "strict" ? "拒绝请求" : pathValue(diagnostics, "codex_turn_state.state_fallback") === "passthrough" ? "正常请求" : "未记录" },
-          { label: "采集代理组", value: text(pathValue(diagnostics, "codex_turn_state.collection_proxy_group_id"), "账号原有出口") },
-          { label: "实际注入", value: pathValue(diagnostics, "codex_turn_state.injected") === true ? "是" : "否" },
-          { label: "账号", value: text(pathValue(diagnostics, "codex_turn_state.account_name")) },
-          { label: "票据指纹 / 版本", value: `${text(pathValue(diagnostics, "codex_turn_state.fingerprint"))} / ${text(pathValue(diagnostics, "codex_turn_state.version"))}` },
-          { label: "Blocks", value: text(pathValue(diagnostics, "codex_turn_state.blocks")) },
-          { label: "有效期至", value: formatTime(pathValue(diagnostics, "codex_turn_state.expires_at_ms")) },
-          { label: "疑似票据兜底使用", value: pathValue(diagnostics, "codex_turn_state.suspected_ticket_last_resort") === true ? "是，账号没有其他可用票据" : "否" },
-          { label: "可能失效标记时间", value: formatTime(pathValue(diagnostics, "codex_turn_state.suspected_invalid_at_ms")) },
-          { label: "实际请求代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.actual_proxy")) },
-          { label: "账号原有代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.account_proxy")) },
-          { label: "票据采集代理", value: turnStateProxyLabel(pathValue(diagnostics, "codex_turn_state.collection_proxy")) },
-          { label: "票据来源", value: pathValue(diagnostics, "codex_turn_state.ticket_source") === "business" ? "业务回票" : pathValue(diagnostics, "codex_turn_state.injected") ? "后台采集" : "—" },
-          { label: "本次业务补票", value: turnStateOutcome(pathValue(diagnostics, "codex_turn_state_collection.outcome")) },
-          { label: "回票指纹", value: text(pathValue(diagnostics, "codex_turn_state_collection.fingerprint")) },
-          { label: "被替换票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.replaced_fingerprint")) },
-          { label: "可能失效的票据", value: text(pathValue(diagnostics, "codex_turn_state_collection.refresh_trigger_fingerprint")) },
-          { label: "立即补票", value: pathValue(diagnostics, "codex_turn_state_collection.refill_requested") === true ? "已请求" : "否" },
-          { label: "响应拒票", value: pathValue(diagnostics, "codex_turn_state_collection.response_state_rejected") === true ? "是，回票未入池" : "否" },
-        ]} />
-        {pathValue(diagnostics, "codex_turn_state.ticket") ? <div><h4>实际注入的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state.ticket")} /></div> : null}
-        {pathValue(diagnostics, "codex_turn_state_collection.ticket") ? <div><h4>本次业务返回的票据</h4><TurnStateTicketDetail value={pathValue(diagnostics, "codex_turn_state_collection.ticket")} /></div> : null}
-        <CopyBlock title="各次尝试的注入记录" value={JSON.stringify(diagnostics.codex_turn_state_attempts ?? [], null, 2)} />
-        <CopyBlock title="上游票据反馈" value={JSON.stringify(diagnostics.codex_turn_state_collection ?? {}, null, 2)} />
-      </DetailSection> : null}
       <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
         <KeyValueGrid items={[

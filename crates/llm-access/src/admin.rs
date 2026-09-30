@@ -705,8 +705,6 @@ pub(crate) struct ReviewQueueActionRequest {
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default)]
     kiro_context_compaction_enabled: bool,
-    #[serde(default)]
-    codex_turn_state_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]
     codex_strip_encrypted_content: bool,
@@ -787,7 +785,6 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     codex_fast_mode: Option<core_store::CodexFastMode>,
     #[serde(default)]
     codex_responses_lite_enabled: Option<bool>,
-    codex_turn_state_enabled: Option<bool>,
     /// Remove encrypted replay state before upstream dispatch.
     codex_strip_encrypted_content: Option<bool>,
     #[serde(default)]

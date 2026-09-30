@@ -47,12 +47,16 @@ pub(in crate::provider) fn plan(key: &AuthenticatedKey) -> Result<VecDeque<Segme
         })));
     };
     for stage in graph.ordered_stages()? {
-        if let Some(node) = stage.nodes.iter().find(|n| n.provider_type == "codex") {
+        if let Some(node) = stage
+            .nodes
+            .iter()
+            .find(|n| n.provider_type == key.provider_type)
+        {
             flush(&mut stages, &mut result);
             if node.enabled {
                 result.push_back(Segment::Native(Some(json!({
                     "stage_id": stage.id, "node_id": node.id, "node_name": node.name,
-                    "provider_type": "codex", "native_account_pool": true,
+                    "provider_type": key.provider_type, "native_account_pool": true,
                 }))));
             }
         } else {

@@ -40,8 +40,8 @@ impl PostgresControlRepository {
                     r.codex_fallback::text,
                     r.request_max_concurrency, r.request_min_start_interval_ms,
                     COALESCE(r.cursor_cache_hit_rate_bps, 8000),
-                    COALESCE(r.reasoning_effort, 'medium'), COALESCE(r.codex_turn_state_enabled, \
-                 FALSE), COALESCE(r.codex_strip_encrypted_content, FALSE),
+                    COALESCE(r.reasoning_effort, 'medium'), \
+                 COALESCE(r.codex_strip_encrypted_content, FALSE),
                     COALESCE(r.reasoning_mode, 'default'), \
                  COALESCE(r.kiro_context_compaction_enabled, FALSE)
                  FROM llm_keys k
@@ -55,7 +55,7 @@ impl PostgresControlRepository {
         row.map(|row| {
             Ok(AuthenticatedKey {
                 cursor_cache_hit_rate_bps: u16::try_from(row.get::<_, i32>(15))?,
-                reasoning_mode: core_store::KeyReasoningMode::parse(row.get::<_, &str>(19))
+                reasoning_mode: core_store::KeyReasoningMode::parse(row.get::<_, &str>(18))
                     .context("decode Kiro reasoning mode")?,
                 reasoning_effort: llm_access_core::store::KeyReasoningEffort::parse(
                     row.get::<_, &str>(16),
@@ -75,12 +75,11 @@ impl PostgresControlRepository {
                 quota_billable_limit: row.get(5),
                 billable_tokens_used: row.get::<_, i64>(6),
                 codex_responses_lite_enabled: row.get(7),
-                codex_turn_state_enabled: row.get(17),
-                codex_strip_encrypted_content: row.get(18),
+                codex_strip_encrypted_content: row.get(17),
                 codex_full_request_logging_enabled: row.get(8),
                 codex_account_rpm_exempt: row.get(11),
                 kiro_thinking_guard_enabled: row.get(9),
-                kiro_context_compaction_enabled: row.get(20),
+                kiro_context_compaction_enabled: row.get(19),
                 moderation_fallback_enabled: row.get(10),
                 codex_fallback: serde_json::from_str(
                     row.get::<_, Option<&str>>(12).unwrap_or("{}"),
@@ -171,8 +170,7 @@ impl PostgresControlRepository {
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_turn_state_enabled AS \
-                 codex_turn_state_enabled, r.codex_strip_encrypted_content AS \
+                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
                  codex_strip_encrypted_content
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
@@ -239,8 +237,7 @@ impl PostgresControlRepository {
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_turn_state_enabled AS \
-                 codex_turn_state_enabled, r.codex_strip_encrypted_content AS \
+                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
                  codex_strip_encrypted_content
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
@@ -383,8 +380,7 @@ impl PostgresControlRepository {
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_turn_state_enabled AS \
-                 codex_turn_state_enabled, r.codex_strip_encrypted_content AS \
+                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
                  codex_strip_encrypted_content
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
@@ -436,7 +432,7 @@ impl PostgresControlRepository {
                         r.account_group_id, r.model_name_map_json,
                         r.request_max_concurrency, r.request_min_start_interval_ms,
                         r.codex_fast_enabled, r.codex_fast_mode, r.codex_responses_lite_enabled, \
-                 r.codex_turn_state_enabled, r.codex_strip_encrypted_content,
+                 r.codex_strip_encrypted_content,
                         r.codex_full_request_logging_enabled,
                         r.codex_account_rpm_exempt,
                         r.codex_strict_session_rejection_enabled,
@@ -697,7 +693,6 @@ impl PostgresControlRepository {
                     page_keys.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     page_keys.kiro_policy_fallback_model AS kiro_policy_fallback_model,
                     page_keys.codex_fast_mode AS codex_fast_mode, \
-                 page_keys.codex_turn_state_enabled AS codex_turn_state_enabled, \
                  page_keys.codex_strip_encrypted_content AS codex_strip_encrypted_content
                  FROM page_keys
                  LEFT JOIN key_candidate_summary summary
@@ -779,8 +774,7 @@ impl PostgresControlRepository {
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_turn_state_enabled AS \
-                 codex_turn_state_enabled, r.codex_strip_encrypted_content AS \
+                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
                  codex_strip_encrypted_content
                  FROM llm_keys k
                  JOIN llm_key_route_config r ON r.key_id = k.key_id
@@ -875,14 +869,13 @@ impl PostgresControlRepository {
                     kiro_policy_fallback_enabled,
                     kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
                  cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode, \
-                 codex_turn_state_enabled, codex_strip_encrypted_content, reasoning_mode, \
-                 kiro_context_compaction_enabled
+                 codex_strip_encrypted_content, reasoning_mode, kiro_context_compaction_enabled
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
                     COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
-                 $36, $37, $38, $39, $40
+                 $36, $37, $38, $39
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -936,7 +929,6 @@ impl PostgresControlRepository {
                     reasoning_effort = EXCLUDED.reasoning_effort,
                     reasoning_mode = EXCLUDED.reasoning_mode,
                     codex_fast_mode = EXCLUDED.codex_fast_mode,
-                    codex_turn_state_enabled = EXCLUDED.codex_turn_state_enabled,
                     codex_strip_encrypted_content = EXCLUDED.codex_strip_encrypted_content,
                     kiro_context_compaction_enabled = EXCLUDED.kiro_context_compaction_enabled",
                 &[
@@ -976,7 +968,6 @@ impl PostgresControlRepository {
                     &i32::from(route.cursor_cache_hit_rate_bps),
                     &route.reasoning_effort.as_str(),
                     &route.codex_fast_mode.as_str(),
-                    &route.codex_turn_state_enabled,
                     &route.codex_strip_encrypted_content,
                     &route.reasoning_mode.as_str(),
                     &route.kiro_context_compaction_enabled,
@@ -1174,8 +1165,7 @@ impl AdminKeyStore for PostgresControlRepository {
                     r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
                     r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
                     r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_turn_state_enabled AS \
-             codex_turn_state_enabled, r.codex_strip_encrypted_content AS \
+                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
              codex_strip_encrypted_content
                  FROM llm_keys k
              LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
@@ -1267,7 +1257,6 @@ impl AdminKeyStore for PostgresControlRepository {
             codex_fast_enabled: false,
             codex_fast_mode: core_store::CodexFastMode::ForceOff,
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: key.codex_turn_state_enabled,
             codex_strip_encrypted_content: key.codex_strip_encrypted_content,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -1418,9 +1407,6 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.codex_strip_encrypted_content {
             bundle.route.codex_strip_encrypted_content = value;
-        }
-        if let Some(value) = patch.codex_turn_state_enabled {
-            bundle.route.codex_turn_state_enabled = value;
         }
         if let Some(value) = patch.codex_responses_lite_enabled {
             bundle.route.codex_responses_lite_enabled = value;

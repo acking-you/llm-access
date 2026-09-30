@@ -967,7 +967,7 @@ mod tests {
     fn public_usage_event_includes_stream_disconnect_state() {
         let mut admin = sample_admin_usage_event();
         admin.routing_diagnostics_json =
-            Some(r#"{"codex_turn_state":{"ticket":{"value":"admin-only-ticket"}}}"#.into());
+            Some(r#"{"upstream_diagnostics":{"private_detail":"admin-only-detail"}}"#.into());
 
         let public = PublicLlmGatewayUsageEventView::from(&admin);
 
@@ -977,7 +977,7 @@ mod tests {
         assert_eq!(public.downstream_disconnect_reason.as_deref(), Some("client_disconnect"));
         assert!(!serde_json::to_string(&public)
             .expect("public JSON")
-            .contains("admin-only-ticket"));
+            .contains("admin-only-detail"));
     }
 
     #[test]

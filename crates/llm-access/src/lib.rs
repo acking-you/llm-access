@@ -325,20 +325,15 @@ pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
-    let (app, simulator, _, _, _) = router_with_global_limiter(runtime, limiter);
+    let (app, simulator, _) = router_with_global_limiter(runtime, limiter);
     (app, simulator)
 }
 
 fn router_with_global_limiter(
     runtime: runtime::LlmAccessRuntime,
     limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
-) -> (
-    Router,
-    Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>,
-    provider::CodexSessionPersistence,
-    Arc<dyn refresh_scheduler::RefreshTaskProvider>,
-    Arc<provider::codex_turn_state::TurnStateRuntime>,
-) {
+) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, provider::CodexSessionPersistence)
+{
     let oauth_router = runtime
         .oauth_repository
         .clone()
@@ -378,9 +373,6 @@ fn router_with_global_limiter(
     );
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
     let session_persistence = provider_state.session_persistence();
-    let turn_state_runtime = provider_state.turn_state();
-    let turn_state_collector =
-        provider::codex_turn_state::refresh_provider(&provider_state, runtime.admin_proxy_store());
     let state = HttpState {
         provider_state,
         codex_image_gateway,
@@ -420,7 +412,6 @@ fn router_with_global_limiter(
         .route("/readyz", get(readyz))
         .route("/admin/llm-gateway/dispatch-cache", get(admin::get_admin_dispatch_cache))
         .route("/version", get(version))
-        .route("/admin/llm-gateway/turn-state", get(admin::get_codex_turn_state))
         .route(
             "/admin/llm-gateway/fallback-services",
             get(admin::list_fallback_services).post(admin::save_fallback_service),
@@ -892,7 +883,7 @@ fn router_with_global_limiter(
         .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
-    (app, kiro_cache_simulator, session_persistence, turn_state_collector, turn_state_runtime)
+    (app, kiro_cache_simulator, session_persistence)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -983,25 +974,13 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         admin_config_store.clone(),
     )
     .await?;
-    let (app, kiro_cache_simulator, session_persistence, turn_state_collector, turn_state_runtime) =
+    let (app, kiro_cache_simulator, session_persistence) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
-    let ticket_directory = std::env::var_os("LLM_ACCESS_CODEX_TURN_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            config
-                .storage
-                .usage_journal_dir
-                .with_file_name("codex-turn-state")
-        });
-    let ticket_persistence = turn_state_runtime
-        .start_persistence(ticket_directory, &service_runtime)
-        .await?;
     if background_enabled {
         refresh_scheduler::spawn_refresh_scheduler(
             vec![
                 codex_status::refresh_provider(&service_runtime),
                 kiro_status::refresh_provider(&service_runtime),
-                turn_state_collector,
             ],
             refresh_scheduler::RefreshSchedulerConfig::from_env(),
         );
@@ -1034,13 +1013,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         Ok(Ok(())) => {},
         Ok(Err(error)) => tracing::warn!(%error, "final Codex session snapshot failed"),
         Err(_) => tracing::warn!("final Codex session snapshot timed out"),
-    }
-    match tokio::time::timeout(std::time::Duration::from_secs(5), ticket_persistence.shutdown())
-        .await
-    {
-        Ok(Ok(())) => {},
-        Ok(Err(error)) => tracing::error!(%error, "final turn-state snapshot failed"),
-        Err(_) => tracing::error!("final turn-state snapshot timed out"),
     }
     shutdown_runtime.shutdown_usage_events().await;
     result
@@ -1334,7 +1306,7 @@ mod tests {
         for _ in 0..240 {
             limiter.admit().await.expect("fill admission budget");
         }
-        let (app, _, _, _, _) = super::router_with_global_limiter(runtime, limiter);
+        let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
         for path in
             ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
         {
@@ -2061,29 +2033,6 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup state root");
     }
 
-    #[tokio::test]
-    async fn router_serves_account_turn_state_defaults_without_ticket_secrets() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/llm-gateway/turn-state")
-                    .header(header::HOST, "localhost")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
-        assert_eq!(value["config"]["collection_enabled"], false);
-        assert_eq!(value["config"]["refresh_mode"], "standby");
-        assert_eq!(value["sessions"], serde_json::json!([]));
-        assert!(value.get("tokens").is_none());
-    }
 
     #[tokio::test]
     async fn router_serves_admin_runtime_config_for_local_request() {

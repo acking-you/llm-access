@@ -27,7 +27,6 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
     ] {
         repo.create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
-            codex_turn_state_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
@@ -103,7 +102,6 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         quota_billable_limit: 1000,
         billable_tokens_used: 37,
         codex_responses_lite_enabled: false,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,

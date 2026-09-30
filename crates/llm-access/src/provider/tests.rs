@@ -51,7 +51,6 @@ const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 mod codex_alignment;
-mod codex_turn_state;
 mod fallback_graph;
 mod key_fallback;
 mod kiro_hosted_search;
@@ -512,7 +511,6 @@ impl ControlStore for TestStore {
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_full_request_logging_enabled: false,
             codex_account_rpm_exempt: false,
@@ -658,7 +656,6 @@ async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
-            codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
@@ -1187,7 +1184,6 @@ pub(super) struct RecordingControlStore {
     // Exercise cancellation after the store has accepted a usage write.
     usage_write_started: Option<Arc<Notify>>,
     usage_write_gate: Option<Arc<tokio::sync::Semaphore>>,
-    codex_turn_state_enabled: AtomicBool,
     codex_strip_encrypted_content: AtomicBool,
     session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
     fail_session_restore: AtomicBool,
@@ -1256,7 +1252,6 @@ impl ControlStore for RecordingControlStore {
             reasoning_effort: Default::default(),
             reasoning_mode: self.reasoning_mode,
             codex_responses_lite_enabled: true,
-            codex_turn_state_enabled: self.codex_turn_state_enabled.load(Ordering::SeqCst),
             codex_strip_encrypted_content: self
                 .codex_strip_encrypted_content
                 .load(Ordering::SeqCst),
@@ -1574,8 +1569,6 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
-        codex_turn_state_feedback: None,
-        codex_turn_state_metrics: None,
     }
 }
 
@@ -1782,7 +1775,6 @@ async fn codex_packing_preserves_preferred_account_selection() {
             routes: &routes,
             failed: &HashSet::new(),
             preferred: Some(preferred),
-            ticket_priorities: None,
             session_counts: None,
             selection: CodexRouteSelectionContext {
                 endpoint: "/v1/responses",
@@ -1855,7 +1847,6 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
             routes: &routes,
             failed: &failed,
             preferred: Some("capacity-b"),
-            ticket_priorities: None,
             session_counts: None,
             selection: CodexRouteSelectionContext {
                 endpoint: "/v1/responses",
@@ -1887,7 +1878,6 @@ async fn codex_capacity_continuations_use_the_response_owner_after_account_switc
         routes: &routes,
         failed: &HashSet::new(),
         preferred: None,
-        ticket_priorities: None,
         session_counts: None,
         selection: CodexRouteSelectionContext {
             endpoint: "/v1/responses",
@@ -2688,7 +2678,6 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -18206,6 +18195,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
         1
     );
 
+    wait_for_usage_event_count(&store, 2).await;
     let usage_events = store.usage_events.lock().expect("usage events");
     let fallback_usage = usage_events
         .iter()
@@ -18216,8 +18206,17 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
     assert_eq!(fallback_usage.input_uncached_tokens, 3);
     assert_eq!(fallback_usage.output_tokens, 2);
     assert!(!fallback_usage.usage_missing);
-    assert!(fallback_usage.client_request_body_json.is_some());
-    assert!(fallback_usage.upstream_request_body_json.is_some());
+    assert!(fallback_usage.full_request_json.is_some());
+    assert!(fallback_usage.client_request_body_json.is_none());
+    assert!(fallback_usage.upstream_request_body_json.is_none());
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        fallback_usage
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["codex_request_chain"]["attempt_count"], 1);
 }
 
 #[tokio::test]
@@ -20323,7 +20322,6 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -20378,8 +20376,6 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
-        codex_turn_state_feedback: None,
-        codex_turn_state_metrics: None,
     };
 
     let route = static_kiro_route();
@@ -20432,7 +20428,6 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -20487,8 +20482,6 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
-        codex_turn_state_feedback: None,
-        codex_turn_state_metrics: None,
     };
 
     let route = static_kiro_route();
@@ -20549,7 +20542,6 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
         codex_responses_lite_enabled: true,
-        codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
         codex_full_request_logging_enabled: false,
         codex_account_rpm_exempt: false,
@@ -20605,8 +20597,6 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
-        codex_turn_state_feedback: None,
-        codex_turn_state_metrics: None,
     };
 
     super::record_kiro_usage(super::KiroUsageRecord {
@@ -20682,8 +20672,6 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         activity_key_id: None,
         structured_review_context: None,
         session_lease: None,
-        codex_turn_state_feedback: None,
-        codex_turn_state_metrics: None,
     };
 
     meta.observe_stream_write(12, Some("message_start"));

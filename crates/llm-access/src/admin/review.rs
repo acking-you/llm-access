@@ -127,7 +127,6 @@ pub(crate) async fn approve_and_issue_llm_gateway_token_request(
         let secret = generate_secret();
         Some(NewAdminKey {
             kiro_context_compaction_enabled: false,
-            codex_turn_state_enabled: false,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
@@ -393,7 +392,6 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
             }),
             Some(NewAdminKey {
                 kiro_context_compaction_enabled: false,
-                codex_turn_state_enabled: false,
                 codex_strip_encrypted_content: false,
                 codex_fallback: Default::default(),
                 cursor_cache_hit_rate_bps: 0,

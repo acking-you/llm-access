@@ -22,7 +22,6 @@ mod codex_session_affinity;
 mod codex_session_rejection;
 mod codex_sse;
 mod codex_stream_error;
-pub(crate) mod codex_turn_state;
 mod codex_upstream_error;
 mod codex_websocket;
 mod codex_websocket_interrupt;
@@ -183,7 +182,6 @@ const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
 
 #[derive(Clone)]
 struct CodexDispatchRuntimeConfig {
-    turn_state_config: llm_access_core::store::AdminRuntimeConfig,
     client_version: String,
     account_attempt_limit: usize,
     upstream_error_cooldown: Duration,
@@ -253,8 +251,6 @@ struct ProviderUsageMetadata {
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
-    codex_turn_state_feedback: Option<Arc<codex_turn_state::ResponseFeedback>>,
-    codex_turn_state_metrics: Option<Arc<codex_turn_state::RequestMetrics>>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,7 +320,6 @@ pub struct ProviderState {
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
     gc_wheel: Arc<llm_access_support::gc::GcWheel>,
-    codex_turn_state: Arc<codex_turn_state::TurnStateRuntime>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
@@ -352,7 +347,6 @@ pub struct ProviderDispatchDeps {
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
-    codex_turn_state: Arc<codex_turn_state::TurnStateRuntime>,
     codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
     codex_session_affinity: Arc<CodexSessionAffinity>,
@@ -640,7 +634,7 @@ struct KiroWebsearchDispatch {
     request_input_tokens: i32,
     account_attempt_limit: usize,
     usage_meta: ProviderUsageMetadata,
-    key_permit: LimitPermit,
+    key_permit: Arc<LimitPermit>,
 }
 
 struct WebsearchResponseInput {
@@ -655,7 +649,7 @@ struct WebsearchResponseInput {
     control_store: Arc<dyn ControlStore>,
     usage_meta: ProviderUsageMetadata,
     capture_request_details: bool,
-    _key_permit: LimitPermit,
+    _key_permit: Arc<LimitPermit>,
     _account_permit: KiroRequestLease,
 }
 

@@ -104,7 +104,7 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     graph: string(graph.node_id) ? { stageId: string(graph.stage_id), nodeId: string(graph.node_id), name: string(graph.node_name),
       requestedModel: string(graph.requested_model), upstreamModel: string(graph.upstream_model), weight: number(graph.effective_weight), attempt: number(graph.node_attempt) } : null,
     billingScope: string(diagnostics.billing_scope),
-    label: `${string(trace.trigger) === "kiro_primary_error" ? "Kiro 主链路回退" : string(trace.trigger) === "codex_primary_error" ? "Codex 主链路回退" : string(trace.trigger) === "turn_state_unavailable" ? "缺票模型链" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
+    label: `${string(trace.trigger) === "kiro_primary_error" ? "Kiro 主链路回退" : string(trace.trigger) === "codex_primary_error" ? "Codex 主链路回退" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
     targetModel,
     targetProvider: string(fallback.target_provider) || (role === "provider" ? string(row.provider_type) : ""),
     trigger: string(trace.trigger) || "moderation",

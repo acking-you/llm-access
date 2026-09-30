@@ -48,12 +48,6 @@ pub struct AdminRuntimeConfig {
     /// serialization-redacted.
     #[serde(default)]
     pub fallback_services: Vec<super::FallbackService>,
-    /// Global background ticket collection and injection policy.
-    #[serde(default)]
-    pub codex_turn_state: super::CodexTurnStateConfig,
-    /// Reusable groups referencing existing node-scoped proxy slots.
-    #[serde(default)]
-    pub proxy_groups: Vec<super::ProxyGroup>,
     /// Auth cache TTL in seconds.
     pub auth_cache_ttl_seconds: u64,
     /// Maximum admitted inference requests across all data planes per rolling
@@ -255,8 +249,6 @@ impl Default for AdminRuntimeConfig {
     fn default() -> Self {
         Self {
             fallback_services: Vec::new(),
-            codex_turn_state: Default::default(),
-            proxy_groups: Vec::new(),
             auth_cache_ttl_seconds: DEFAULT_AUTH_CACHE_TTL_SECONDS,
             global_request_rpm_limit: default_global_request_rpm_limit(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
@@ -352,10 +344,6 @@ impl Default for AdminRuntimeConfig {
 pub struct UpdateAdminRuntimeConfig {
     /// Replace service catalog. An empty credential retains that service's key.
     pub fallback_services: Option<Vec<super::FallbackService>>,
-    /// Replace the global turn-state policy.
-    pub codex_turn_state: Option<super::CodexTurnStateConfig>,
-    /// Replace the reusable proxy groups.
-    pub proxy_groups: Option<Vec<super::ProxyGroup>>,
     /// Auth cache TTL in seconds.
     #[serde(default)]
     pub auth_cache_ttl_seconds: Option<u64>,

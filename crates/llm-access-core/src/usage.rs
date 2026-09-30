@@ -88,7 +88,7 @@ pub struct ModerationFallbackTrace {
     /// Kiro.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_chain: Option<UsageRequestChain>,
-    /// moderation, key_route, key_route_review, turn_state_unavailable, or
+    /// moderation, key_route, key_route_review, or
     /// codex_primary_error or kiro_primary_error.
     #[serde(default = "default_fallback_trigger")]
     pub trigger: String,

@@ -504,6 +504,7 @@ async fn dispatch_anthropic_upstream_routes(
         );
     }
 
+    let mut automatic = replay.automatic.clone();
     let context = DirectAnthropicDispatchContext {
         key: &key,
         source_session_id: &source_session_id,
@@ -519,7 +520,7 @@ async fn dispatch_anthropic_upstream_routes(
         request_headers: &replay.headers,
         request_body: &replay.body,
         deps: &deps,
-        automatic: replay.automatic.as_ref(),
+        automatic: None,
     };
     let preference_model =
         if authoritative_target { effective_model.as_str() } else { original_model.as_str() };
@@ -572,7 +573,22 @@ async fn dispatch_anthropic_upstream_routes(
         if attempt_count >= attempt_limit {
             break;
         }
+        if let Some(automatic) = &mut automatic {
+            if attempt_count > 0 {
+                automatic.advance_primary();
+            }
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &serde_json::json!({"codex_request_chain":automatic.chain,
+                    "codex_pool_retry":{"next_layer_available":automatic.next_layer_available}})
+                .to_string(),
+            );
+        }
         attempt_count = attempt_count.saturating_add(1);
+        let context = DirectAnthropicDispatchContext {
+            automatic: automatic.as_ref(),
+            ..context
+        };
         let response = match dispatch_one_route(
             &context,
             &route,
@@ -598,6 +614,21 @@ async fn dispatch_anthropic_upstream_routes(
                 continue;
             },
         };
+        if automatic
+            .as_ref()
+            .is_some_and(|request| request.next_layer_available)
+            && super::codex_dispatch::retry::immediate_fallback_status(response.status().as_u16())
+        {
+            note_direct_channel_failure(
+                &deps,
+                &route,
+                response.status(),
+                response.headers(),
+                &usage_meta,
+            )
+            .await;
+            return AnthropicUpstreamDispatchOutcome::Handled(response);
+        }
         let is_preferred_route = preferred_channel
             .map(|channel| route.channel_name == channel)
             .unwrap_or(false);
@@ -628,6 +659,12 @@ async fn dispatch_anthropic_upstream_routes(
     }
 
     if fallback_to_kiro {
+        if let Some(automatic) = &mut automatic {
+            if attempt_count > 0 {
+                automatic.advance_primary();
+            }
+        }
+        replay.automatic = automatic;
         replay.thinking_guard_diagnostics = thinking_guard_diagnostics;
         kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing)
     } else {

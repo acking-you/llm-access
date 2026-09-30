@@ -181,7 +181,6 @@ pub(in crate::provider) async fn dispatch(
     };
     meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
     meta.last_message_content = prepared.last_message_content.clone();
-    super::super::codex_turn_state::capture_request_classification(&mut meta, &prepared, &headers);
     let original_model = prepared
         .client_visible_model
         .clone()

@@ -1,7 +1,7 @@
-# Codex fallback routing graph
+# Codex and Kiro fallback routing graphs
 
 The React operations console owns per-key graph editing. The API entry connects
-to the first configured stage. The native Codex account pool can be first, between
+to the first configured stage. The key's native account pool can be first, between
 external stages, last, disabled, or omitted. A graph consists of a linked sequence of stages; each stage
 contains horizontally competing provider/service nodes. Drawing position does not
 determine execution order: the entry stage and explicit next-stage links do.
@@ -9,22 +9,23 @@ determine execution order: the entry stage and explicit next-stage links do.
 ## API entry and native account pool
 
 `start_from_graph: true` makes `entry` the real API request entry. A missing or
-false flag preserves the old implicit Codex-first route. Opening an old graph in
+false flag preserves the old implicit native-first route. Opening an old graph in
 the editor creates an explicit native-first draft; nothing changes server-side
 until the operator applies the draft and saves the Key. JSON persistence needs no
 new column. Deploy the matching API before serving the updated console; older
 APIs reject the new field rather than silently ignoring entry changes.
 
-A `provider_type: "codex"` node occupies its own stage. There may be at most one,
+A native node (`provider_type: "codex"` or `"kiro"`, matching the key) occupies
+its own stage. There may be at most one,
 in addition to up to 16 external stages / 64 external nodes. Its fixed `*` rule
 uses the original request model, and its account selection, retries, concurrency,
-RPM, cooldowns, session affinity and Turn State settings come from the existing
+RPM, cooldowns and session affinity settings come from the existing
 Key/account configuration. Node aliases, service credentials, inner managed
 routes and extra node retry policies are rejected for the native pool. This keeps
 account retry ownership unambiguous and prevents cycling back into the pool.
 
 When another layer follows the native pool, an upstream HTTP 429, 502, or 503
-advances directly to that layer after the first failed Codex account. The same
+advances directly to that layer after the first failed native account. The same
 rule covers transport failures surfaced as 502 and equivalent SSE errors, while
 retaining account cooldowns and Usage diagnostics. Other failures retain their
 existing pool policy. If the native pool is the last layer, account retries are
@@ -35,10 +36,18 @@ failures.
 Explicit graphs perform body validation, Key concurrency/pacing and synchronous
 moderation before their first provider call, even if the native pool is absent.
 One Key permit spans all attempts and the response body. Native attempts still
-perform their own account/ticket/global admission. A failed policy lookup or
+perform their own account admission and provider-specific limits. A failed policy lookup or
 review is terminal. Typed internal review calls retain their nonrecursive scope.
 Usage keeps one request chain and one full source payload across external/native
 boundaries; native attempts retain actual account billing and identity.
+
+Kiro keeps its native route eligibility, request validation, moderation and
+Thinking Guard boundary before entering an explicit graph. Configuring an eligible
+model chain activates fallback without a separate enable switch. Its account and
+node retries follow the same layer policy as Codex, including account retry for
+eligible 504 failures. A classified account/service 403 follows the node's retry
+and fallback status lists; content-policy denials remain terminal. Existing
+provider-specific billing rules are unchanged.
 
 Graph routing applies to the existing supported POST inference, compact and
 Guardian endpoints. Model discovery and independently deployed image/other
@@ -269,9 +278,7 @@ checks passed, including invalid status draft preservation, model discovery,
 weight/alias edits, node moves, cycle rejection, draft reopening and Key submission.
 Frontend typecheck/build and 42 routing/Usage tests passed. The 95 affected backend
 tests passed serially, as did the manual benchmark and all-targets Clippy for
-`llm-access` with `-D warnings`. An existing turn-state persistence test failed in
-parallel but passed serially; its fixture reads a process-wide upstream URL that
-other tests modify. That unrelated implementation is unchanged.
+`llm-access` with `-D warnings`.
 
 The storage/cache/restart/redaction roundtrip also passed against a fresh isolated
 schema-only Neon branch (123 seconds). The temporary branch was deleted after use.

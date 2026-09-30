@@ -49,10 +49,10 @@ export function CodexFallbackEditor({
           {graph ? "打开编排画布" : "转换并编辑路由图"}
         </button>
       </div>
-      {provider === "kiro" && <label className="console-checkbox"><input type="checkbox" checked={value.enabled === true} onChange={event => onChange({ ...value, enabled: event.target.checked })} />启用 Kiro 故障 Fallback<small>当前上游失败后按下方链路切换模型；无法在当前节点重试的错误也进入下一层。本地请求校验失败、内容安全拒绝和客户端断开终止请求。</small></label>}
+      <p className="fb-muted">配置可用服务后自动启用回退；请求校验、审核、额度和并发限制仍在入口执行。</p>
       <div className="fb-summary-chain">
         <span>
-          {provider === "kiro" ? "Kiro 主账号池" : graph?.start_from_graph ? "Codex API 入口" : "Codex 主账号池"}
+          {`${provider === "kiro" ? "Kiro" : "Codex"} ${graph?.start_from_graph ? "API 入口" : "主账号池"}`}
         </span>
         <ArrowDown size={15} />
         {graph

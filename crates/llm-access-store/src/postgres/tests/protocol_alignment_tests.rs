@@ -3,6 +3,96 @@ use llm_access_core::store::CodexFileOwner;
 use super::{super::PostgresControlRepository, *};
 
 #[tokio::test]
+async fn retired_ticket_columns_are_removed_without_changing_runtime_or_key_policy() {
+    use llm_access_core::store::{AdminKeyPatch, KeyReasoningMode};
+
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_test_key_bundle(&url).await.expect("test key");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    let mut config = repo.get_admin_runtime_config().await.expect("runtime");
+    config.global_request_rpm_limit = 123;
+    repo.update_admin_runtime_config(config)
+        .await
+        .expect("save runtime");
+    repo.patch_admin_key("key-1", AdminKeyPatch {
+        codex_strip_encrypted_content: Some(true),
+        reasoning_mode: Some(KeyReasoningMode::Force),
+        ..Default::default()
+    })
+    .await
+    .expect("save key policy");
+    drop(repo);
+
+    // Recreate the retired columns as they existed before migration 116,
+    // including enabled state and populated collection settings.
+    let client = SqlxClient::connect(&url).await.expect("client");
+    client
+        .batch_execute(
+            "ALTER TABLE llm_runtime_config
+                 ADD COLUMN codex_turn_state_json TEXT NOT NULL DEFAULT '{}',
+                 ADD COLUMN proxy_groups_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE llm_key_route_config
+                 ADD COLUMN codex_turn_state_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+             UPDATE llm_runtime_config SET
+                 codex_turn_state_json = '{\"collection_enabled\":true}',
+                 proxy_groups_json = '[{\"id\":\"retired-collector\"}]';
+             DELETE FROM llm_access_schema_migrations WHERE version = 116;",
+        )
+        .await
+        .expect("pre-removal schema");
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("upgrade old schema");
+    let remaining = client
+        .query_one(
+            "SELECT count(*) FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name IN ('llm_runtime_config', 'llm_key_route_config')
+               AND column_name IN
+                   ('codex_turn_state_json', 'proxy_groups_json', 'codex_turn_state_enabled')",
+            &[],
+        )
+        .await
+        .expect("inspect schema");
+    assert_eq!(remaining.get::<_, i64>(0), 0);
+    assert_eq!(
+        restarted
+            .get_admin_runtime_config()
+            .await
+            .expect("runtime after upgrade")
+            .global_request_rpm_limit,
+        123
+    );
+    let key = restarted
+        .authenticate_bearer_secret("secret")
+        .await
+        .expect("authenticate")
+        .expect("key");
+    assert!(key.codex_strip_encrypted_content);
+    assert_eq!(key.reasoning_mode, KeyReasoningMode::Force);
+    assert!(!key.kiro_context_compaction_enabled);
+    restarted
+        .patch_admin_key("key-1", AdminKeyPatch {
+            codex_strip_encrypted_content: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect("write key after upgrade");
+    assert!(
+        !restarted
+            .get_admin_key("key-1")
+            .await
+            .expect("read key")
+            .expect("key")
+            .codex_strip_encrypted_content
+    );
+}
+
+#[tokio::test]
 async fn codex_file_owner_persists_across_connections_and_is_key_scoped() {
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
     let _guard = test_db_guard().await;

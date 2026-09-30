@@ -44,7 +44,6 @@ pub(crate) async fn get_llm_gateway_config(
                 config.kiro_auth_refresh_max_concurrency,
                 config.kiro_auth_refresh_per_proxy_max_concurrency,
             );
-            state.provider_state.turn_state().configure(&config);
             runtime_config_response(config)
         },
         Err(_) => internal_error("Failed to load llm gateway config").into_response(),
@@ -68,24 +67,6 @@ pub(crate) async fn post_llm_gateway_config(
         Ok(config) => config,
         Err(response) => return response.into_response(),
     };
-    if !config.proxy_groups.is_empty() {
-        let proxies = match state.admin_proxy_store.list_admin_proxy_configs().await {
-            Ok(proxies) => proxies,
-            Err(_) => {
-                return internal_error("Failed to validate turn-state proxy references")
-                    .into_response()
-            },
-        };
-        if config
-            .proxy_groups
-            .iter()
-            .flat_map(|group| &group.proxy_config_ids)
-            .any(|id| !proxies.iter().any(|proxy| &proxy.id == id))
-        {
-            return bad_request("turn-state proxy groups must reference existing proxy slots")
-                .into_response();
-        }
-    }
     match state
         .admin_config_store
         .update_admin_runtime_config(config)
@@ -96,7 +77,6 @@ pub(crate) async fn post_llm_gateway_config(
                 config.kiro_auth_refresh_max_concurrency,
                 config.kiro_auth_refresh_per_proxy_max_concurrency,
             );
-            state.provider_state.turn_state().configure(&config);
             runtime_config_response(config)
         },
         Err(_) => internal_error("Failed to update llm gateway config").into_response(),
@@ -114,11 +94,6 @@ pub(crate) fn apply_runtime_config_update(
         },
         None => current.fallback_services,
     };
-    let codex_turn_state = request.codex_turn_state.unwrap_or(current.codex_turn_state);
-    let proxy_groups = request.proxy_groups.unwrap_or(current.proxy_groups);
-    codex_turn_state
-        .validate(&proxy_groups)
-        .map_err(|message| bad_request(&message))?;
     let auth_cache_ttl_seconds = request
         .auth_cache_ttl_seconds
         .unwrap_or(current.auth_cache_ttl_seconds);
@@ -664,8 +639,6 @@ pub(crate) fn apply_runtime_config_update(
 
     Ok(AdminRuntimeConfig {
         fallback_services,
-        codex_turn_state,
-        proxy_groups,
         global_request_rpm_limit,
         auth_cache_ttl_seconds,
         max_request_body_bytes,
@@ -825,26 +798,6 @@ pub(crate) fn normalize_usage_query_base_url(value: &str) -> Result<String, Admi
     }
 }
 
-/// Runtime ticket metadata only; opaque state and proxy credentials never leave
-/// memory.
-pub(crate) async fn get_codex_turn_state(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = ensure_admin_access(&headers) {
-        return response.into_response();
-    }
-    let config = match state.admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => config,
-        Err(_) => return internal_error("Failed to load turn-state config").into_response(),
-    };
-    match state.admin_proxy_store.list_admin_proxy_configs().await {
-        Ok(proxies) => state.provider_state.turn_state().update_proxies(proxies),
-        Err(_) => return internal_error("Failed to load collection proxies").into_response(),
-    }
-    ([(header::CACHE_CONTROL, "no-store")], Json(state.provider_state.turn_state().status(&config)))
-        .into_response()
-}
 
 #[cfg(test)]
 mod runtime_response_tests {

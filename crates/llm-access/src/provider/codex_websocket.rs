@@ -127,7 +127,6 @@ impl UpstreamConnectFailure {
 }
 
 struct PendingWebsocketUsage {
-    turn_state: super::codex_turn_state::Injection,
     prepared: PreparedGatewayRequest,
     meta: ProviderUsageMetadata,
 }
@@ -164,19 +163,14 @@ pub async fn codex_websocket_entry(
             return (error.status, error.message).into_response();
         }
     }
-    let ticket_fallback = match state.admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => {
-            super::request_fallback::configured(&config, &key)
-                || (key.codex_turn_state_enabled
-                    && config.codex_turn_state.state_fallback
-                        == llm_access_core::store::TurnStateFallback::ModelChain)
-        },
+    let configured_fallback = match state.admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => super::request_fallback::configured(&config, &key),
         Err(_) => {
             return (StatusCode::SERVICE_UNAVAILABLE, "Codex runtime configuration is unavailable")
                 .into_response()
         },
     };
-    if key.moderation_fallback_enabled || key.codex_fallback.enabled || ticket_fallback {
+    if key.moderation_fallback_enabled || key.codex_fallback.enabled || configured_fallback {
         // Grok fallback is an HTTP Responses transport, not a continuation of
         // an OpenAI-owned WebSocket. Codex treats HTTP 426 at handshake as an
         // immediate, sticky switch to HTTP, resending full client history.
@@ -798,7 +792,6 @@ async fn relay_websocket(
     let guardian_role = resolve_websocket_guardian_role(&endpoint, &usage_headers)
         .ok()
         .flatten();
-    let mut connection_proxy = route.proxy.clone();
     let mut response_in_flight = false;
     let mut active_response_id = None::<String>;
     let mut pending_usage = None::<PendingWebsocketUsage>;
@@ -1028,30 +1021,6 @@ async fn relay_websocket(
                     )
                     .is_some();
                     let mut route_changed = false;
-                    let ticket_priorities = if key.codex_turn_state_enabled {
-                        match review_deps
-                            .admin_config_store
-                            .get_admin_runtime_config()
-                            .await
-                        {
-                            Ok(config) => Some(
-                                review_deps
-                                    .codex_turn_state
-                                    .routing_priorities(&usage_headers, &config),
-                            ),
-                            Err(_) => {
-                                let _ = downstream
-                                    .send(local_error_message(
-                                        "Turn-state routing configuration is unavailable",
-                                        "gateway_error",
-                                    ))
-                                    .await;
-                                continue;
-                            },
-                        }
-                    } else {
-                        None
-                    };
                     if preferred_account
                         .as_deref()
                         .is_some_and(|account_name| account_name != route.account_name)
@@ -1061,17 +1030,6 @@ async fn relay_websocket(
                         || current_route_overloaded
                         || defer_session_admission
                         || !failed_accounts.is_empty()
-                        || ticket_priorities.as_ref().is_some_and(|priorities| {
-                            let current = priorities.get(&route.account_name).copied().unwrap_or(2);
-                            route_candidates.iter().any(|candidate| {
-                                !failed_accounts.contains(&candidate.account_name)
-                                    && priorities
-                                        .get(&candidate.account_name)
-                                        .copied()
-                                        .unwrap_or(2)
-                                        < current
-                            })
-                        })
                     {
                         drop(_account_permit.take());
                         let limit_ids_by_account = HashMap::new();
@@ -1087,7 +1045,6 @@ async fn relay_websocket(
                                     routes: route_candidates,
                                     failed: &failed_accounts,
                                     preferred: preferred_account.as_deref(),
-                                    ticket_priorities: ticket_priorities.as_ref(),
                                     session_counts: None,
                                     selection: CodexRouteSelectionContext {
                                         endpoint: &endpoint,
@@ -1442,52 +1399,7 @@ async fn relay_websocket(
                             continue;
                         },
                     };
-                    let injection_auth = auth
-                        .as_ref()
-                        .expect("admitted account authentication")
-                        .access_token
-                        .clone();
-                    let mut injection = match select_websocket_turn_state(
-                        &review_deps,
-                        &key,
-                        &route,
-                        auth.as_ref().expect("admitted account authentication"),
-                        &prepared,
-                        &usage_headers,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(injection) => injection,
-                        Err(reason) => {
-                            capture_turn_state_failure(&mut meta, reason);
-                            super::codex_turn_state::capture_request_classification(
-                                &mut meta,
-                                &prepared,
-                                &usage_headers,
-                            );
-                            let _ = record_codex_usage(
-                                control_store.as_ref(),
-                                &key,
-                                &prepared,
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                &route,
-                                missing_codex_usage(),
-                                &meta,
-                            )
-                            .await;
-                            let _ = downstream
-                                .send(local_error_message(reason, "turn_state_unavailable"))
-                                .await;
-                            return;
-                        },
-                    };
-                    let mut handshake_route = route.clone();
-                    if let Some(proxy) = &injection.egress {
-                        handshake_route.proxy = proxy.clone();
-                    }
-                    connection_proxy = handshake_route.proxy.clone();
-                    let mut connected = if route_changed || handshake_route.proxy != route.proxy {
+                    let mut connected = if route_changed {
                         drop(preconnected_upstream.take());
                         // The handshake itself exposes these IDs. Keep its root
                         // in the ledger even if the upgrade or first frame fails.
@@ -1498,7 +1410,7 @@ async fn relay_websocket(
                         match connect_upstream_with_auth_recovery(
                             &upstream_url,
                             &usage_headers,
-                            &handshake_route,
+                            &route,
                             route_store.as_ref(),
                             &client_version,
                             true,
@@ -1540,7 +1452,6 @@ async fn relay_websocket(
                                     retry_meta = Some(meta);
                                     continue;
                                 }
-                                injection.capture_connect_failure(&mut meta);
                                 tracing::warn!(
                                     account = %route.account_name,
                                     status = failure.status.map(|status| status.as_u16()),
@@ -1570,50 +1481,8 @@ async fn relay_websocket(
                             .take()
                             .expect("responses websocket should retain its preconnected upstream")
                     };
-                    if auth
-                        .as_ref()
-                        .expect("admitted account authentication")
-                        .access_token
-                        != injection_auth
-                    {
-                        injection = match select_websocket_turn_state(
-                            &review_deps,
-                            &key,
-                            &route,
-                            auth.as_ref().expect("admitted account authentication"),
-                            &prepared,
-                            &usage_headers,
-                            Some(&connection_proxy),
-                        )
-                        .await
-                        {
-                            Ok(injection) => injection,
-                            Err(reason) => {
-                                capture_turn_state_failure(&mut meta, reason);
-                                super::codex_turn_state::capture_request_classification(
-                                    &mut meta,
-                                    &prepared,
-                                    &usage_headers,
-                                );
-                                let _ = record_codex_usage(
-                                    control_store.as_ref(),
-                                    &key,
-                                    &prepared,
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    &route,
-                                    missing_codex_usage(),
-                                    &meta,
-                                )
-                                .await;
-                                let _ = downstream
-                                    .send(local_error_message(reason, "turn_state_unavailable"))
-                                    .await;
-                                return;
-                            },
-                        };
-                    }
-                    injection.capture(&review_deps.codex_turn_state, &mut meta);
-                    let upstream_text = websocket_turn_state_text(&prepared, &injection);
+                    let upstream_text = String::from_utf8(prepared.request_body.to_vec())
+                        .expect("validated websocket body");
                     if let Some(lease) = &meta.session_lease {
                         lease.mark_sent(Instant::now());
                     }
@@ -1644,9 +1513,6 @@ async fn relay_websocket(
                         .await
                         .is_err()
                     {
-                        if let Some(metrics) = &meta.codex_turn_state_metrics {
-                            metrics.failure();
-                        }
                         if prepare_websocket_account_retry(
                             route_candidates,
                             &route,
@@ -1688,7 +1554,6 @@ async fn relay_websocket(
                     websocket_session_lease = meta.session_lease.clone();
                     response_in_flight = true;
                     pending_usage = Some(PendingWebsocketUsage {
-                        turn_state: injection,
                         prepared,
                         meta,
                     });
@@ -1727,19 +1592,16 @@ async fn relay_websocket(
     let (mut downstream_tx, mut downstream_rx) = downstream.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
 
-    let mut downstream_closed = false;
     loop {
         tokio::select! {
             downstream_message = downstream_rx.next() => {
                 let Some(downstream_message) = downstream_message else {
-                    downstream_closed = true;
                     let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                     break;
                 };
                 let message = match downstream_message {
                     Ok(message) => message,
                     Err(_) => {
-                        downstream_closed = true;
                         let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                         break;
                     },
@@ -1990,56 +1852,7 @@ async fn relay_websocket(
                                     continue;
                                 },
                             };
-                            let mut injection = match select_websocket_turn_state(&review_deps, &key, &route,
-                                auth.as_ref().expect("admitted account authentication"), &prepared, &usage_headers, None).await {
-                                Ok(injection) => injection,
-                                Err(reason) => {
-                                    capture_turn_state_failure(&mut meta, reason);
-                                    super::codex_turn_state::capture_request_classification(&mut meta, &prepared, &usage_headers);
-                                    let _ = record_codex_usage(control_store.as_ref(), &key, &prepared, StatusCode::SERVICE_UNAVAILABLE, &route, missing_codex_usage(), &meta).await;
-                                    let _ = send_local_error(&mut downstream_tx, reason, "turn_state_unavailable").await;
-                                    continue;
-                                }
-                            };
-                            // Each turn uses its freshly selected egress. A ticket promotion or
-                            // binding toggle may require a new upstream connection between turns.
-                            let desired_proxy = injection.egress.clone().unwrap_or_else(|| route.proxy.clone());
-                            if desired_proxy != connection_proxy {
-                                let mut handshake_route = route.clone();
-                                handshake_route.proxy = desired_proxy.clone();
-                                match connect_upstream_with_auth_recovery(&upstream_url, &usage_headers, &handshake_route,
-                                    route_store.as_ref(), &client_version, true, Some(&prepared),
-                                    auth.as_ref().expect("admitted account authentication").clone()).await {
-                                    Ok((connected, refreshed)) => {
-                                        let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
-                                        (upstream_tx, upstream_rx) = connected.socket.split();
-                                        connection_proxy = desired_proxy;
-                                        auth = Some(refreshed);
-                                        injection = match select_websocket_turn_state(&review_deps, &key, &route,
-                                            auth.as_ref().expect("refreshed authentication"), &prepared, &usage_headers, Some(&connection_proxy)).await {
-                                            Ok(injection) => injection,
-                                            Err(reason) => {
-                                                capture_turn_state_failure(&mut meta, reason);
-                                                super::codex_turn_state::capture_request_classification(&mut meta, &prepared, &usage_headers);
-                                                let _ = record_codex_usage(control_store.as_ref(), &key, &prepared, StatusCode::SERVICE_UNAVAILABLE, &route, missing_codex_usage(), &meta).await;
-                                                let _ = send_local_error(&mut downstream_tx, reason, "turn_state_unavailable").await;
-                                                continue;
-                                            }
-                                        };
-                                    }
-                                    Err(failure) => {
-                                        injection.capture_connect_failure(&mut meta);
-                                        meta.capture_error_class("websocket_upstream_handshake");
-                                        meta.error_message = Some(failure.message.clone());
-                                        let _ = record_codex_usage(control_store.as_ref(), &key, &prepared,
-                                            failure.status.unwrap_or(StatusCode::BAD_GATEWAY), &route, missing_codex_usage(), &meta).await;
-                                        let _ = downstream_tx.send(local_upstream_connect_error_message(&failure)).await;
-                                        continue;
-                                    }
-                                }
-                            }
-                            injection.capture(&review_deps.codex_turn_state, &mut meta);
-                            let upstream_text = websocket_turn_state_text(&prepared, &injection);
+                            let upstream_text = String::from_utf8(prepared.request_body.to_vec()).expect("validated websocket body");
                             if let Some(lease) = &meta.session_lease { lease.mark_sent(Instant::now()); }
                             meta.upstream_request = llm_access_core::usage::UsageUpstreamRequest::from_http_request("GET", &reqwest::Url::parse(&upstream_url).expect("validated websocket URL"), &codex_websocket_upstream_headers(&usage_headers, auth.as_ref().expect("admitted account authentication"), &client_version, true, Some(&prepared)));
                             super::codex_capacity_routing::capture_account_capacity(&mut meta, &route, &rpm_limiter, key.codex_account_rpm_exempt);
@@ -2061,7 +1874,7 @@ async fn relay_websocket(
                                 codex_session_affinity.remember(&id, &route.account_name, &affinity_config);
                             }
                             response_in_flight = true;
-                            pending_usage = Some(PendingWebsocketUsage { turn_state: injection, prepared, meta });
+                            pending_usage = Some(PendingWebsocketUsage { prepared, meta });
                         } else if upstream_tx.send(UpstreamMessage::Text(text.as_str().into())).await.is_err() {
                             break;
                         }
@@ -2082,7 +1895,6 @@ async fn relay_websocket(
                         }
                     },
                     DownstreamMessage::Close(_) => {
-                        downstream_closed = true;
                         let _ = upstream_tx.send(UpstreamMessage::Close(None)).await;
                         break;
                     },
@@ -2109,15 +1921,7 @@ async fn relay_websocket(
                                 }
                             }
                         }
-                        if let (Some(pending), Some(observed)) = (pending_usage.as_mut(), super::codex_turn_state::websocket_state_headers(text.as_str())) {
-                            review_deps.codex_turn_state.observe(&pending.turn_state, &observed, 200, &mut pending.meta);
-                        }
                         let terminal = responses_protocol.then(|| terminal_response_event(text.as_str())).flatten();
-                        if let Some(pending) = &pending_usage {
-                            if terminal.is_some() || pending.meta.codex_turn_state_metrics.as_ref().is_some_and(|metrics| metrics.needs_first_output()) {
-                                super::codex_turn_state::observe_completion(&pending.meta, text.as_str());
-                            }
-                        }
                         if let Some(lease) = pending_usage.as_ref().and_then(|pending| pending.meta.session_lease.as_ref()) {
                             if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) { lease.remember_response(&value); }
                         }
@@ -2171,7 +1975,6 @@ async fn relay_websocket(
                             active_response_id = None;
                         }
                         if downstream_tx.send(DownstreamMessage::Text(outbound_text.into())).await.is_err() {
-                            downstream_closed = true;
                             break;
                         }
                         if let Some((event_type, mut pending)) = terminal.and_then(|event_type| pending_usage.take().map(|pending| (event_type, pending))) {
@@ -2221,19 +2024,16 @@ async fn relay_websocket(
                     },
                     UpstreamMessage::Binary(payload) => {
                         if downstream_tx.send(DownstreamMessage::Binary(payload.as_ref().to_vec().into())).await.is_err() {
-                            downstream_closed = true;
                             break;
                         }
                     },
                     UpstreamMessage::Ping(payload) => {
                         if downstream_tx.send(DownstreamMessage::Ping(payload.as_ref().to_vec().into())).await.is_err() {
-                            downstream_closed = true;
                             break;
                         }
                     },
                     UpstreamMessage::Pong(payload) => {
                         if downstream_tx.send(DownstreamMessage::Pong(payload.as_ref().to_vec().into())).await.is_err() {
-                            downstream_closed = true;
                             break;
                         }
                     },
@@ -2247,11 +2047,6 @@ async fn relay_websocket(
         }
     }
     if let Some(mut pending) = pending_usage {
-        if downstream_closed {
-            if let Some(metrics) = &pending.meta.codex_turn_state_metrics {
-                metrics.cancel();
-            }
-        }
         pending.meta.capture_error_class("websocket_disconnect");
         pending.meta.error_message =
             Some("Codex websocket disconnected before terminal response".to_string());
@@ -2620,50 +2415,6 @@ fn adjust_websocket_usage_text(text: &str, terminal: bool, amount: u64) -> Optio
     serde_json::to_string(&value).ok()
 }
 
-async fn select_websocket_turn_state(
-    deps: &ProviderDispatchDeps,
-    key: &AuthenticatedKey,
-    route: &ProviderCodexRoute,
-    auth: &CodexAuthSnapshot,
-    prepared: &PreparedGatewayRequest,
-    headers: &HeaderMap,
-    bound_proxy: Option<&Option<llm_access_core::store::ProviderProxyConfig>>,
-) -> Result<super::codex_turn_state::Injection, &'static str> {
-    let config = deps
-        .admin_config_store
-        .get_admin_runtime_config()
-        .await
-        .map_err(|_| "turn_state_config_unavailable")?;
-    let mut injection = deps
-        .codex_turn_state
-        .select(key, route, auth, prepared, headers, &config)?;
-    injection.mark_websocket();
-    if injection.requires_model_fallback() {
-        return Err("turn_state_http_required");
-    }
-    if let Some(proxy) = bound_proxy {
-        injection.bind_websocket_egress(proxy)?;
-    }
-    Ok(injection)
-}
-
-fn websocket_turn_state_text(
-    prepared: &PreparedGatewayRequest,
-    injection: &super::codex_turn_state::Injection,
-) -> String {
-    let mut body: Value =
-        serde_json::from_slice(&prepared.request_body).expect("validated websocket body");
-    injection.apply_body(&mut body, true);
-    body.to_string()
-}
-
-fn capture_turn_state_failure(meta: &mut ProviderUsageMetadata, reason: &str) {
-    meta.capture_error_class("turn_state_unavailable");
-    merge_routing_diagnostics_json(
-        meta,
-        &json!({"codex_turn_state": {"injected": false, "outcome": reason}}).to_string(),
-    );
-}
 
 fn validate_client_frame(
     text: &str,

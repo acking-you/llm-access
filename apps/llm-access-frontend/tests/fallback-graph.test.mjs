@@ -11,7 +11,20 @@ import {
   parseStatusCodes,
   explicitGraph,
   connectStages,
+  providerName,
 } from "../src/console/fallback-graph.ts";
+
+test("Kiro native pools share explicit graph conversion and rewiring", () => {
+  const draft = explicitGraph(graph(), "kiro");
+  const native = orderedStages(draft)[0];
+  assert.equal(native.nodes[0].provider_type, "kiro");
+  assert.equal(providerName(native.nodes[0]), "Kiro 账号池");
+  assert.deepEqual(graphErrors(draft), []);
+  const moved = connectStages(draft, "last", native.id);
+  assert.deepEqual(graphErrors(moved), []);
+  assert.equal(orderedStages(moved).at(-1).id, native.id);
+  assert.equal(orderedStages(moved)[0].id, "first");
+});
 
 function node(id, model, weight, alias = null) {
   return {

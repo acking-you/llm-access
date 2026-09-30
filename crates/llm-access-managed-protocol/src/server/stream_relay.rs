@@ -507,6 +507,14 @@ mod tests {
     }
 
     #[test]
+    fn kiro_stream_timeout_preserves_account_retry_status() {
+        let mut attempt = Attempt::default();
+        let (_, failure) = attempt.push(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"stream_token_idle_timeout\",\"message\":\"idle\",\"retry_target\":\"different_account\"}}\n\n");
+        assert_eq!(failure, Some((504, "idle".into())));
+        assert!(!attempt.completed());
+    }
+
+    #[test]
     fn detects_failure_after_text_in_same_chunk_and_at_every_byte_boundary() {
         let bytes = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"overloaded_error\",\"message\":\"overloaded\"}}}\n\n";
         for split in 0..=bytes.len() {

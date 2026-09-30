@@ -99,7 +99,7 @@ impl PostgresControlRepository {
                     moderation_fallback_model,
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
-                    codex_turn_state_json, proxy_groups_json, fallback_services_json
+                    fallback_services_json
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -186,8 +186,6 @@ impl PostgresControlRepository {
         let fallback_targets_json =
             serde_json::to_string(&record.moderation_fallback_additional_targets)
                 .context("encode moderation fallback targets")?;
-        let turn_state_json = serde_json::to_string(&record.codex_turn_state)?;
-        let proxy_groups_json = serde_json::to_string(&record.proxy_groups)?;
         let fallback_services_json = serde_json::to_string(
             &record
                 .fallback_services
@@ -261,7 +259,7 @@ impl PostgresControlRepository {
                     moderation_fallback_model,
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
-                    codex_turn_state_json, proxy_groups_json, fallback_services_json
+                    fallback_services_json
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -270,7 +268,7 @@ impl PostgresControlRepository {
                     $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
                     $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
                     $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76,
-                    $77, $78, $79, $80, $81, $82, $83, $84
+                    $77, $78, $79, $80, $81, $82
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -409,10 +407,8 @@ impl PostgresControlRepository {
                     global_request_rpm_limit = EXCLUDED.global_request_rpm_limit,
                     moderation_fallback_additional_targets_json = \
                  EXCLUDED.moderation_fallback_additional_targets_json,
-                    codex_turn_state_json = EXCLUDED.codex_turn_state_json,
-                    proxy_groups_json = EXCLUDED.proxy_groups_json,
                     fallback_services_json = EXCLUDED.fallback_services_json
-                WHERE NOT $85::boolean",
+                WHERE NOT $83::boolean",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -495,8 +491,6 @@ impl PostgresControlRepository {
                     &record.moderation_fallback_model,
                     &record.global_request_rpm_limit,
                     &fallback_targets_json,
-                    &turn_state_json,
-                    &proxy_groups_json,
                     &fallback_services_json,
                     &insert_only,
                 ],
@@ -521,109 +515,6 @@ impl PostgresControlRepository {
 }
 #[async_trait]
 impl AdminConfigStore for PostgresControlRepository {
-    async fn bootstrap_codex_turn_state_proxy_group(
-        &self,
-        available_proxy_ids: &[String],
-    ) -> anyhow::Result<bool> {
-        if available_proxy_ids.is_empty() {
-            return Ok(false);
-        }
-        let existing = self.load_runtime_config_record().await?;
-        let mut record = existing.clone().unwrap_or_default();
-        if !record.codex_turn_state.collection_enabled
-            || record.codex_turn_state.proxy_group_id.is_some()
-            || !record.proxy_groups.is_empty()
-        {
-            return Ok(false);
-        }
-        // Include configured accounts regardless of temporary account health:
-        // their bound proxy slots can still serve other accounts' probes.
-        // Direct accounts never contribute their otherwise stale fixed ID.
-        let available = serde_json::to_string(available_proxy_ids)?;
-        let rows = self
-            .client
-            .query(
-                "SELECT DISTINCT proxy_id FROM (
-                SELECT CASE COALESCE(NULLIF(BTRIM(a.settings_json ->> 'proxy_mode'), ''), \
-                 'inherit')
-                    WHEN 'fixed' THEN NULLIF(BTRIM(a.settings_json ->> 'proxy_config_id'), '')
-                    WHEN 'none' THEN NULL
-                    WHEN 'direct' THEN NULL
-                    ELSE b.proxy_config_id
-                END AS proxy_id
-                FROM llm_codex_accounts a
-                LEFT JOIN llm_proxy_bindings b ON b.provider_type = 'codex'
-             ) bindings
-             WHERE proxy_id IN (SELECT jsonb_array_elements_text($1::jsonb))
-               AND EXISTS (
-                 SELECT 1 FROM llm_keys k
-                 LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
-                 WHERE k.provider_type = 'codex' AND k.status = 'active'
-                   AND COALESCE(r.codex_turn_state_enabled, FALSE)
-               )
-             ORDER BY proxy_id",
-                &[&available],
-            )
-            .await
-            .context("load Codex account proxies for default turn-state group")?;
-        let ids: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
-        if ids.is_empty() {
-            return Ok(false);
-        }
-        let group = core_store::ProxyGroup {
-            id: "codex-turn-state-default".into(),
-            name: "Codex 账号默认采集组".into(),
-            enabled: true,
-            proxy_config_ids: ids,
-            proxy_weights: Default::default(),
-        };
-        core_store::validate_proxy_groups(std::slice::from_ref(&group))
-            .map_err(anyhow::Error::msg)?;
-        record.codex_turn_state.proxy_group_id = Some(group.id.clone());
-        record.proxy_groups = vec![group];
-        record.updated_at_ms = chrono::Utc::now().timestamp_millis();
-        if existing.is_none() && self.write_runtime_config_record(&record, true).await? {
-            return Ok(true);
-        }
-        let groups = serde_json::to_string(&record.proxy_groups)?;
-        // Compare against current DB state, not a cached config snapshot, and
-        // only update the two bootstrap fields. Concurrent collectors converge;
-        // an operator's chosen group and unrelated settings are never overwritten.
-        let changed = self
-            .client
-            .execute(
-                "UPDATE llm_runtime_config
-             SET proxy_groups_json = $1,
-                 codex_turn_state_json = jsonb_set(codex_turn_state_json::jsonb, \
-                 '{proxy_group_id}', $2::jsonb)::text,
-                 updated_at_ms = $3
-             WHERE id = 'default' AND proxy_groups_json::jsonb = '[]'::jsonb
-               AND codex_turn_state_json::jsonb ->> 'proxy_group_id' IS NULL
-               AND COALESCE((codex_turn_state_json::jsonb ->> 'collection_enabled')::boolean, \
-                 FALSE)
-               AND EXISTS (
-                 SELECT 1 FROM llm_keys k
-                 LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
-                 WHERE k.provider_type = 'codex' AND k.status = 'active'
-                   AND COALESCE(r.codex_turn_state_enabled, FALSE)
-               )",
-                &[
-                    &groups,
-                    &serde_json::to_string(&record.codex_turn_state.proxy_group_id)?,
-                    &record.updated_at_ms,
-                ],
-            )
-            .await
-            .context("bootstrap default turn-state proxy group")?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        if let Some(saved) = self.load_runtime_config_record().await? {
-            self.publish_runtime_config_record(&saved).await;
-        }
-        Ok(true)
-    }
-
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
         let record = self
             .load_runtime_config_record_cached()
