@@ -6,6 +6,7 @@ export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) 
   const evidence = codexUsageEvidence(diagnostics);
   const rejection = codexPoolRejection(diagnostics);
   const persistence = isObject(diagnostics.codex_session_persistence) ? diagnostics.codex_session_persistence : {};
+  const identityCache = isObject(persistence.identity_cache) ? persistence.identity_cache : {};
   if (!evidence.events.length && !Object.keys(persistence).length && !rejection) return null;
   return <section className="console-account-section">
     <div className="console-section-head"><h3>账号排队、流预检与重试</h3><Pill tone={evidence.stopReason ? "warning" : "info"}>{evidence.stopReason ? codexReasonLabels[evidence.stopReason] ?? evidence.stopReason : "请求过程"}</Pill></div>
@@ -42,6 +43,11 @@ export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) 
       { label: "最近成功快照", value: persistence.last_saved_at_ms ? formatTime(persistence.last_saved_at_ms) : "本实例尚未写入快照" },
       { label: "快照绑定数", value: text(persistence.saved_bindings) },
       { label: "持久化状态", value: persistence.last_error ? codexReasonLabels[text(persistence.last_error)] ?? text(persistence.last_error) : "正常" },
-    ]} /><p className="muted small">这是请求开始时的状态。每 30 秒保存身份、响应归属与排空进度，异常退出可能丢失最近一次快照后的变化。</p></details> : null}
+    ]} />{Object.keys(identityCache).length ? <KeyValueGrid items={[
+      { label: "UUID v7 映射", value: `${text(identityCache.entries)} / ${text(identityCache.max_entries)}` },
+      { label: "会话映射空闲 TTL", value: `${text(identityCache.session_ttl_seconds)} 秒` },
+      { label: "内容派生空闲 TTL", value: `${text(identityCache.derived_ttl_seconds)} 秒` },
+      { label: "单请求引用上限", value: text(identityCache.max_request_references) },
+    ]} /> : null}<p className="muted small">这是请求开始时的状态。每 30 秒保存 UUID 映射、身份绑定、响应归属与排空进度，异常退出可能丢失最近一次快照后的变化。</p></details> : null}
   </section>;
 }

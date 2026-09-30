@@ -4,8 +4,10 @@ use http::HeaderMap;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use uuid::Uuid;
 
+use super::CodexIdentityScope;
 use crate::{
     error::{internal_error, CodexGatewayResult},
     types::{GatewayResponseAdapter, PreparedGatewayRequest},
@@ -42,8 +44,9 @@ pub fn apply_cpa_request_identity(
     prepared: &mut PreparedGatewayRequest,
     caller_id: &str,
     headers: &HeaderMap,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
-    apply_cpa_request_identity_inner(prepared, caller_id, headers, None)
+    apply_cpa_request_identity_inner(prepared, caller_id, headers, None, ids)
 }
 
 /// Add CPA's connection-scoped execution identity to one upstream Codex
@@ -53,8 +56,9 @@ pub fn apply_cpa_execution_request_identity(
     caller_id: &str,
     headers: &HeaderMap,
     execution_session_id: &str,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
-    apply_cpa_request_identity_inner(prepared, caller_id, headers, Some(execution_session_id))
+    apply_cpa_request_identity_inner(prepared, caller_id, headers, Some(execution_session_id), ids)
 }
 
 fn apply_cpa_request_identity_inner(
@@ -62,6 +66,7 @@ fn apply_cpa_request_identity_inner(
     caller_id: &str,
     headers: &HeaderMap,
     execution_session_id: Option<&str>,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
     let mut upstream = serde_json::from_slice::<Value>(&prepared.request_body)
         .map_err(|err| internal_error("failed to decode adapted CPA request", err))?;
@@ -89,7 +94,8 @@ fn apply_cpa_request_identity_inner(
         .map(str::trim)
         .filter(|value| is_explicit_id(value))
     {
-        let cache_key = provider_session_uuid("execution-session", execution_session_id);
+        let cache_key =
+            ids.resolve(&["execution-session", caller_id, execution_session_id], false)?;
         apply_cache_key(
             prepared,
             root,
@@ -103,15 +109,15 @@ fn apply_cpa_request_identity_inner(
     }
 
     let Some(original_body) = prepared.client_request_body.as_deref() else {
-        return apply_openai_chat_fallback(prepared, upstream, caller_id);
+        return apply_openai_chat_fallback(prepared, upstream, caller_id, ids);
     };
     let original = serde_json::from_slice::<Value>(original_body)
         .map_err(|err| internal_error("failed to decode original CPA request", err))?;
     let Some(original) = original.as_object() else {
-        return apply_openai_chat_fallback(prepared, upstream, caller_id);
+        return apply_openai_chat_fallback(prepared, upstream, caller_id, ids);
     };
     if has_explicit_request_identity(headers, original) {
-        return apply_openai_chat_fallback(prepared, upstream, caller_id);
+        return apply_openai_chat_fallback(prepared, upstream, caller_id, ids);
     }
     let format = match prepared.response_adapter {
         GatewayResponseAdapter::ChatCompletions => "openai",
@@ -128,7 +134,7 @@ fn apply_cpa_request_identity_inner(
         },
     };
     if user.is_empty() {
-        return apply_openai_chat_fallback(prepared, upstream, caller_id);
+        return apply_openai_chat_fallback(prepared, upstream, caller_id, ids);
     }
     let caller_id = caller_id.trim();
     let caller_scope = if caller_id.is_empty() {
@@ -153,7 +159,7 @@ fn apply_cpa_request_identity_inner(
             .map_err(|err| internal_error("failed to encode CPA cache identity", err))?,
     );
     let derived_id = format!("{IDENTITY_PREFIX}{:x}", hasher.finalize());
-    let cache_key = provider_session_uuid("derived-session", &derived_id);
+    let cache_key = ids.resolve(&["derived-session", &derived_id], true)?;
     apply_cache_key(
         prepared,
         root,
@@ -170,6 +176,7 @@ fn apply_openai_chat_fallback(
     prepared: &mut PreparedGatewayRequest,
     mut upstream: Value,
     caller_id: &str,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
     if prepared.response_adapter != GatewayResponseAdapter::ChatCompletions {
         return Ok(());
@@ -181,8 +188,7 @@ fn apply_openai_chat_fallback(
     let Some(root) = upstream.as_object_mut() else {
         return Ok(());
     };
-    let identity = format!("cli-proxy-api:codex:prompt-cache:{caller_id}");
-    let cache_key = Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes()).to_string();
+    let cache_key = ids.resolve(&["caller-cache", caller_id], true)?;
     root.insert("prompt_cache_key".to_string(), Value::String(cache_key.clone()));
     prepared.request_body = serde_json::to_vec(&upstream)
         .map_err(|err| internal_error("failed to encode CPA upstream request", err))?
@@ -205,11 +211,6 @@ fn apply_cache_key(
         prepared.resolved_session_id = Some(cache_key);
         prepared.resolved_session_source = Some(source);
     }
-}
-
-fn provider_session_uuid(kind: &str, identity_value: &str) -> String {
-    let identity = format!("cli-proxy-api\0codex\0{kind}\0{}", identity_value.trim());
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, identity.as_bytes()).to_string()
 }
 
 fn has_explicit_request_identity(headers: &HeaderMap, body: &Map<String, Value>) -> bool {
@@ -523,9 +524,15 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::request::prepare_gateway_request_from_bytes_for_client_version;
+    use crate::request::{
+        prepare_gateway_request_from_bytes_for_client_version, CodexIdentityCache,
+    };
 
-    fn prepared_chat(body: Value, caller: &str) -> PreparedGatewayRequest {
+    fn prepared_chat(
+        cache: &CodexIdentityCache,
+        body: Value,
+        caller: &str,
+    ) -> PreparedGatewayRequest {
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/chat/completions",
@@ -537,7 +544,7 @@ mod tests {
             "0.146.0",
         )
         .expect("chat request should normalize");
-        apply_cpa_request_identity(&mut prepared, caller, &headers)
+        apply_cpa_request_identity(&mut prepared, caller, &headers, &mut cache.scope())
             .expect("CPA cache identity should apply");
         prepared
     }
@@ -553,7 +560,9 @@ mod tests {
 
     #[test]
     fn caller_scoped_root_is_stable_upstream_session() {
+        let cache = CodexIdentityCache::default();
         let first = prepared_chat(
+            &cache,
             json!({
                 "model":"gpt-5.5",
                 "messages":[
@@ -564,6 +573,7 @@ mod tests {
             "secret-a",
         );
         let grown = prepared_chat(
+            &cache,
             json!({
                 "model":"gpt-5.5",
                 "messages":[
@@ -576,6 +586,7 @@ mod tests {
             "secret-a",
         );
         let other_caller = prepared_chat(
+            &cache,
             json!({
                 "model":"gpt-5.5",
                 "messages":[
@@ -600,6 +611,7 @@ mod tests {
 
     #[test]
     fn body_session_id_suppresses_derivation_and_uses_openai_chat_fallback() {
+        let cache = CodexIdentityCache::default();
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/chat/completions",
@@ -619,15 +631,12 @@ mod tests {
         )
         .expect("chat request should normalize");
 
-        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers, &mut cache.scope())
             .expect("CPA chat fallback should apply");
 
         let cache_key = prompt_cache_key(&prepared);
-        let expected =
-            Uuid::new_v5(&Uuid::NAMESPACE_OID, b"cli-proxy-api:codex:prompt-cache:secret-a")
-                .to_string();
-        assert_eq!(cache_key, expected);
-        assert_eq!(prepared.upstream_session_id.as_deref(), Some(expected.as_str()));
+        assert_eq!(Uuid::parse_str(&cache_key).expect("UUID").get_version_num(), 7);
+        assert_eq!(prepared.upstream_session_id.as_deref(), Some(cache_key.as_str()));
         assert!(prepared.resolved_session_id.is_none());
         assert!(prepared.resolved_session_source.is_none());
         let upstream =
@@ -637,6 +646,7 @@ mod tests {
 
     #[test]
     fn explicit_identity_prevents_derived_cache_identity() {
+        let cache = CodexIdentityCache::default();
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/chat/completions",
@@ -655,7 +665,7 @@ mod tests {
             "0.146.0",
         )
         .expect("chat request should normalize");
-        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers, &mut cache.scope())
             .expect("explicit identity should pass");
 
         assert_eq!(prompt_cache_key(&prepared), "client-cache");
@@ -668,6 +678,7 @@ mod tests {
 
     #[test]
     fn native_responses_uses_cpa_response_root() {
+        let cache = CodexIdentityCache::default();
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/responses",
@@ -688,7 +699,7 @@ mod tests {
             "0.146.0",
         )
         .expect("responses request should normalize");
-        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers, &mut cache.scope())
             .expect("CPA session identity should apply");
 
         let cache_key = prompt_cache_key(&prepared);
@@ -701,6 +712,7 @@ mod tests {
 
     #[test]
     fn responses_body_identity_suppresses_derived_prompt_cache_key() {
+        let cache = CodexIdentityCache::default();
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/responses",
@@ -727,7 +739,7 @@ mod tests {
             .to_string(),
         ));
 
-        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers, &mut cache.scope())
             .expect("explicit conversation should suppress derivation");
 
         let upstream =
@@ -738,6 +750,7 @@ mod tests {
 
     #[test]
     fn thread_header_keeps_affinity_but_does_not_suppress_cpa_cache_identity() {
+        let cache = CodexIdentityCache::default();
         let mut headers = HeaderMap::new();
         headers.insert("thread-id", "thread-a".parse().expect("header"));
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
@@ -757,7 +770,7 @@ mod tests {
         )
         .expect("responses request should normalize");
 
-        apply_cpa_request_identity(&mut prepared, "secret-a", &headers)
+        apply_cpa_request_identity(&mut prepared, "secret-a", &headers, &mut cache.scope())
             .expect("thread header must not suppress derivation");
 
         let cache_key = prompt_cache_key(&prepared);
@@ -771,6 +784,7 @@ mod tests {
 
     #[test]
     fn execution_session_uses_cpa_provider_scoped_uuid() {
+        let cache = CodexIdentityCache::default();
         let headers = HeaderMap::new();
         let mut prepared = prepare_gateway_request_from_bytes_for_client_version(
             "/v1/responses",
@@ -789,10 +803,19 @@ mod tests {
         )
         .expect("responses request should normalize");
 
-        apply_cpa_execution_request_identity(&mut prepared, "secret-a", &headers, "connection-a")
-            .expect("execution identity should apply");
+        apply_cpa_execution_request_identity(
+            &mut prepared,
+            "secret-a",
+            &headers,
+            "connection-a",
+            &mut cache.scope(),
+        )
+        .expect("execution identity should apply");
 
-        let expected = provider_session_uuid("execution-session", "connection-a");
+        let expected = cache
+            .scope()
+            .resolve(&["execution-session", "secret-a", "connection-a"], false)
+            .expect("UUID");
         assert_eq!(prompt_cache_key(&prepared), expected);
         assert_eq!(prepared.resolved_session_id.as_deref(), Some(expected.as_str()));
         assert_eq!(

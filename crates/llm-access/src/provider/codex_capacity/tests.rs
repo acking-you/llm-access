@@ -65,15 +65,29 @@ fn reviews_preserve_parent_identity_without_consuming_or_refreshing_ordinary_cap
     assert!(!lease.assignment.synthetic_subagent);
     assert_eq!(
         lease.assignment.session_id,
-        account_node_id(&route.rpm_identity, &review.owner, "root")
+        sessions
+            .identities
+            .scope()
+            .account_node(&route.rpm_identity, &review.owner, "root")
+            .expect("mapped identity")
     );
     assert_eq!(
         lease.assignment.thread_id,
-        account_node_id(&route.rpm_identity, &review.owner, "reviewer")
+        sessions
+            .identities
+            .scope()
+            .account_node(&route.rpm_identity, &review.owner, "reviewer")
+            .expect("mapped identity")
     );
     assert_eq!(
         lease.assignment.parent_thread_id,
-        Some(account_node_id(&route.rpm_identity, &review.owner, "parent"))
+        Some(
+            sessions
+                .identities
+                .scope()
+                .account_node(&route.rpm_identity, &review.owner, "parent")
+                .expect("mapped identity")
+        )
     );
     let after = sessions.snapshot(&route.rpm_identity, route.session_capacity, later);
     assert_eq!(after.next_root_expiry_ms, before.next_root_expiry_ms);

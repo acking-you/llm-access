@@ -21,8 +21,7 @@ mod account_session_identity;
 #[cfg(test)]
 mod alignment_tests;
 pub use account_session_identity::{
-    apply_account_session_identity, codex_account_node_id, restore_account_session_identity,
-    CodexAccountSessionIdentity,
+    apply_account_session_identity, restore_account_session_identity, CodexAccountSessionIdentity,
 };
 mod chat_completions;
 pub use chat_completions::adapt_openai_chat_completions_request;
@@ -33,6 +32,10 @@ mod environment_context;
 mod fields;
 mod headers;
 mod identity;
+mod identity_cache;
+pub use identity_cache::{
+    CodexIdentityCache, CodexIdentityCacheConfig, CodexIdentityCacheSnapshot, CodexIdentityScope,
+};
 mod installation_identity;
 mod last_message;
 pub use encrypted_history::strip_encrypted_history;

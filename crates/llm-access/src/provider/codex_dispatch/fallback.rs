@@ -112,6 +112,31 @@ pub(in crate::provider) async fn dispatch(
             .await
         },
     };
+    deps.codex_session_capacity.identities.configure(
+        super::super::codex_session_affinity::CodexAffinityRuntimeConfig::from_admin_config(
+            &config,
+        )
+        .identity_config(),
+    );
+    if let Err(response) = super::super::codex_capacity_routing::restore_session_identities(
+        &deps.codex_session_capacity,
+        deps.control_store.as_ref(),
+        &mut meta,
+        &endpoint,
+    )
+    .await
+    {
+        record_codex_preflight_failure(CodexPreflightFailureRecord {
+            control_store: deps.control_store.as_ref(),
+            key: &key,
+            endpoint: &endpoint,
+            model: None,
+            status: response.status(),
+            meta: &mut meta,
+        })
+        .await;
+        return response;
+    }
     let max_body = usize::try_from(config.max_request_body_bytes).unwrap_or(usize::MAX);
     let started = Instant::now();
     let body = match to_bytes(request.into_body(), max_body).await {
@@ -139,6 +164,7 @@ pub(in crate::provider) async fn dispatch(
         let headers = headers.clone();
         let body = body.clone();
         let version = config.codex_client_version.clone();
+        let identities = Arc::clone(&deps.codex_session_capacity.identities);
         super::cpu::run(move || {
             let mut prepared = prepare_gateway_request_from_bytes_with_policy(
                 &endpoint,
@@ -157,7 +183,12 @@ pub(in crate::provider) async fn dispatch(
             )?;
             // Preserve the ordinary Codex entry's caller-scoped protocol identity.
             // Generic HTTP clients need not send Codex session headers.
-            apply_cpa_request_identity(&mut prepared, &caller_credential, &headers)?;
+            apply_cpa_request_identity(
+                &mut prepared,
+                &caller_credential,
+                &headers,
+                &mut identities.scope(),
+            )?;
             Ok(prepared)
         })
         .await

@@ -5,7 +5,7 @@
 //! original client IDs ──┬─> affinity / moderation (original namespace)
 //!                       └─> admission(account, gateway key, root, thread)
 //!                                      │
-//!                       account-scoped UUIDv5 assignment
+//!                       account-scoped cached UUIDv7 assignment
 //!                         ├─ normal: own root + own thread
 //!                         └─ packed: host root + independent child thread
 //!                                      │
@@ -23,11 +23,13 @@ use std::collections::BTreeMap;
 
 use http::{HeaderMap, HeaderValue};
 use serde_json::{Map, Value};
+#[cfg(test)]
 use uuid::Uuid;
 
 use super::{
     encode_codex_turn_metadata_header,
     raw_object::{RawFragment, RawObject},
+    CodexIdentityScope,
 };
 use crate::{
     error::{bad_request, internal_error, CodexGatewayResult},
@@ -47,14 +49,25 @@ pub struct CodexAccountSessionIdentity {
     pub synthetic_subagent: bool,
 }
 
-/// Stable per-account node namespace, shared by all references to a node.
-pub fn codex_account_node_id(account: &str, owner: &str, node: &str) -> String {
-    account_scoped_id("llm-access:codex:node:v1", account, owner, node)
-}
-
-fn account_scoped_id(namespace: &str, account: &str, owner: &str, value: &str) -> String {
-    let name = serde_json::to_string(&[namespace, account, owner, value]).expect("string tuple");
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()).to_string()
+impl CodexAccountSessionIdentity {
+    /// Allocate a coherent family using a shared, bounded UUIDv7 resolver.
+    pub fn allocate(
+        ids: &mut CodexIdentityScope<'_>,
+        account: &str,
+        owner: &str,
+        root: &str,
+        thread: &str,
+        parent: Option<&str>,
+    ) -> CodexGatewayResult<Self> {
+        Ok(Self {
+            session_id: ids.account_node(account, owner, root)?,
+            thread_id: ids.account_node(account, owner, thread)?,
+            parent_thread_id: parent
+                .map(|parent| ids.account_node(account, owner, parent))
+                .transpose()?,
+            synthetic_subagent: false,
+        })
+    }
 }
 
 // References to a thread or turn use the same namespace as the referenced
@@ -74,10 +87,11 @@ fn map_node_reference(
     account: &str,
     owner: &str,
     restore: &mut BTreeMap<String, String>,
-) -> String {
-    let mapped = codex_account_node_id(account, owner, original);
+    ids: &mut CodexIdentityScope<'_>,
+) -> CodexGatewayResult<String> {
+    let mapped = ids.account_node(account, owner, original)?;
     restore.insert(format!("{field}:{mapped}"), original.to_string());
-    mapped
+    Ok(mapped)
 }
 
 fn map_input_turn_references(
@@ -85,6 +99,7 @@ fn map_input_turn_references(
     account: &str,
     owner: &str,
     restore: &mut BTreeMap<String, String>,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
     let Some(input) = root
         .original("input")
@@ -117,8 +132,9 @@ fn map_input_turn_references(
             continue;
         };
         if let Some(original) = turn_id.as_str().filter(|id| !id.is_empty()) {
-            *turn_id =
-                Value::String(map_node_reference("turn_id", original, account, owner, restore));
+            *turn_id = Value::String(map_node_reference(
+                "turn_id", original, account, owner, restore, ids,
+            )?);
             item.set("internal_chat_message_metadata_passthrough", &metadata)
                 .map_err(|error| internal_error("encode Responses input metadata", error))?;
             mapped_input.push(RawFragment::Object(item));
@@ -141,6 +157,7 @@ pub fn apply_account_session_identity(
     assignment: &CodexAccountSessionIdentity,
     account: &str,
     owner: &str,
+    ids: &mut CodexIdentityScope<'_>,
 ) -> CodexGatewayResult<()> {
     let compact = prepared.upstream_path.split('?').next() == Some("/v1/responses/compact");
     let mut root = RawObject::parse(&prepared.request_body)
@@ -189,7 +206,7 @@ pub fn apply_account_session_identity(
     // turning the cache key into an extra root-session reservation.
     let cache_key = match original_cache_key.as_deref() {
         Some(original) if Some(original) != original_session => {
-            account_scoped_id("llm-access:codex:cache:v1", account, owner, original)
+            ids.resolve(&["account-cache", account, owner, original], false)?
         },
         _ => assignment.session_id.clone(),
     };
@@ -300,7 +317,8 @@ pub fn apply_account_session_identity(
                 account,
                 owner,
                 &mut prepared.account_identity_restore_map,
-            );
+                ids,
+            )?;
             turn.insert(field.into(), Value::String(mapped.clone()));
             if metadata.contains_key(field) {
                 metadata.insert(field.into(), Value::String(mapped));
@@ -321,8 +339,8 @@ pub fn apply_account_session_identity(
         let mapped = original
             .rsplit_once(':')
             .filter(|(_, generation)| generation.parse::<u64>().is_ok())
-            .map(|(_, generation)| format!("{}:{generation}", assignment.thread_id))
-            .unwrap_or_else(|| codex_account_node_id(account, owner, &original));
+            .map(|(_, generation)| Ok(format!("{}:{generation}", assignment.thread_id)))
+            .unwrap_or_else(|| ids.account_node(account, owner, &original))?;
         for field in ["window_id", "x-codex-window-id"] {
             prepared
                 .account_identity_restore_map
@@ -363,6 +381,7 @@ pub fn apply_account_session_identity(
         account,
         owner,
         &mut prepared.account_identity_restore_map,
+        ids,
     )?;
     if compact {
         // Compact accepts prompt_cache_key and input references, but its body
@@ -467,6 +486,13 @@ mod tests {
 
     #[test]
     fn projection_preserves_context_and_aligns_all_identity_surfaces() {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
         let original = json!({"model":"gpt-5.5", "input":[{"role":"user","content":"independent context"}], "previous_response_id":"resp-own", "prompt_cache_key":"cache-original", "client_metadata": {"session_id":"client-root", "thread_id":"client-thread", "turn_id":"turn-original", "x-codex-window-id":"client-thread:7", "x-codex-turn-metadata": json!({"installation_id":"account-installation", "session_id":"client-root", "thread_id":"client-thread", "turn_id":"turn-original", "window_id":"client-thread:7", "window_number":7, "sandbox":"external"}).to_string()}});
         let mut request = prepared(original.clone());
         let assignment = CodexAccountSessionIdentity {
@@ -475,8 +501,15 @@ mod tests {
             parent_thread_id: Some(codex_account_node_id("a", "key", "host")),
             synthetic_subagent: true,
         };
-        apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("capacity test fixture");
+        apply_account_session_identity(
+            &mut request,
+            &HeaderMap::new(),
+            &assignment,
+            "a",
+            "key",
+            &mut cache.scope(),
+        )
+        .expect("capacity test fixture");
         let body: Value =
             serde_json::from_slice(&request.request_body).expect("capacity test fixture");
         let metadata = &body["client_metadata"];
@@ -518,6 +551,13 @@ mod tests {
 
     #[test]
     fn generated_turn_uses_account_installation_and_compact_commits_supported_fields() {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
         let mut request = prepared(
             json!({"input":[], "client_metadata":{"x-codex-installation-id":"account-installation"}}),
         );
@@ -527,8 +567,15 @@ mod tests {
             parent_thread_id: None,
             synthetic_subagent: false,
         };
-        apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("capacity test fixture");
+        apply_account_session_identity(
+            &mut request,
+            &HeaderMap::new(),
+            &assignment,
+            "a",
+            "key",
+            &mut cache.scope(),
+        )
+        .expect("capacity test fixture");
         let body: Value =
             serde_json::from_slice(&request.request_body).expect("capacity test fixture");
         let turn: Value = serde_json::from_str(
@@ -543,8 +590,15 @@ mod tests {
             "prompt_cache_key":"client-root",
         }));
         compact.upstream_path = "/v1/responses/compact".into();
-        apply_account_session_identity(&mut compact, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("capacity test fixture");
+        apply_account_session_identity(
+            &mut compact,
+            &HeaderMap::new(),
+            &assignment,
+            "a",
+            "key",
+            &mut cache.scope(),
+        )
+        .expect("capacity test fixture");
         let body: Value = serde_json::from_slice(&compact.request_body).expect("compact body JSON");
         assert_eq!(body["prompt_cache_key"], assignment.session_id);
         assert_eq!(body["instructions"], "compact");
@@ -564,6 +618,13 @@ mod tests {
 
     #[test]
     fn packed_child_projection_keeps_root_prompt_cache_and_parent_identity() {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
         let mut request = prepared(json!({
             "input": [],
             "prompt_cache_key": "client-root",
@@ -575,8 +636,15 @@ mod tests {
             parent_thread_id: Some(codex_account_node_id("a", "key", "root")),
             synthetic_subagent: true,
         };
-        apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("packed_child identity projection");
+        apply_account_session_identity(
+            &mut request,
+            &HeaderMap::new(),
+            &assignment,
+            "a",
+            "key",
+            &mut cache.scope(),
+        )
+        .expect("packed_child identity projection");
         let body: Value = serde_json::from_slice(&request.request_body).expect("body JSON");
         assert_eq!(body["prompt_cache_key"], assignment.session_id);
         assert_eq!(body["client_metadata"]["session_id"], assignment.session_id);
@@ -590,18 +658,32 @@ mod tests {
 
     #[test]
     fn account_namespaces_are_stable_and_separate() {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
         let node = codex_account_node_id("account-a", "key", "root");
         assert_eq!(node, codex_account_node_id("account-a", "key", "root"));
         assert_ne!(node, codex_account_node_id("account-b", "key", "root"));
         assert_ne!(node, codex_account_node_id("account-a", "other-key", "root"));
-        assert!(Uuid::parse_str(&node).is_ok());
+        assert_eq!(Uuid::parse_str(&node).expect("UUID").get_version_num(), 7);
     }
 
     #[test]
     fn custom_cache_partitions_are_stable_across_threads_but_isolated_by_account_and_key() {
-        let project = |account: &str, owner: &str, thread: &str, cache: &str| {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
+        let project = |account: &str, owner: &str, thread: &str, cache_key: &str| {
             let mut request = prepared(json!({
-                "input": [], "prompt_cache_key": cache,
+                "input": [], "prompt_cache_key": cache_key,
                 "client_metadata": {"session_id":"client-root", "thread_id":thread},
             }));
             let assignment = CodexAccountSessionIdentity {
@@ -616,18 +698,19 @@ mod tests {
                 &assignment,
                 account,
                 owner,
+                &mut cache.scope(),
             )
             .expect("account identity projection");
             let body: Value =
                 serde_json::from_slice(&request.request_body).expect("mapped body JSON");
-            let cache_key = body["prompt_cache_key"]
+            let upstream_cache_key = body["prompt_cache_key"]
                 .as_str()
                 .expect("cache key string")
                 .to_string();
             let mut echo = body;
             restore_account_session_identity(&mut echo, &request.account_identity_restore_map);
-            assert_eq!(echo["prompt_cache_key"], cache);
-            (cache_key, assignment.session_id)
+            assert_eq!(echo["prompt_cache_key"], cache_key);
+            (upstream_cache_key, assignment.session_id)
         };
         let (cache, session) = project("a", "key", "classifier-1", "guardian-v2:parent");
         assert_ne!(cache, session);
@@ -642,6 +725,13 @@ mod tests {
 
     #[test]
     fn typed_turn_references_round_trip_without_rewriting_content_or_response_ids() {
+        let cache = crate::request::CodexIdentityCache::default();
+        let codex_account_node_id = |account: &str, owner: &str, node: &str| {
+            cache
+                .scope()
+                .account_node(account, owner, node)
+                .expect("mapped identity")
+        };
         let original = json!({
             "input": [
                 {"type":"message", "id":"msg_keep", "role":"user", "content":"current-turn",
@@ -669,8 +759,15 @@ mod tests {
             parent_thread_id: Some(codex_account_node_id("a", "key", "parent-thread")),
             synthetic_subagent: false,
         };
-        apply_account_session_identity(&mut request, &HeaderMap::new(), &assignment, "a", "key")
-            .expect("account identity projection");
+        apply_account_session_identity(
+            &mut request,
+            &HeaderMap::new(),
+            &assignment,
+            "a",
+            "key",
+            &mut cache.scope(),
+        )
+        .expect("account identity projection");
         let mut body: Value =
             serde_json::from_slice(&request.request_body).expect("mapped body JSON");
         let turn: Value = serde_json::from_str(

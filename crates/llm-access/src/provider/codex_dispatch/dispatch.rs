@@ -368,12 +368,41 @@ pub async fn dispatch_codex_proxy(
             .to_string(),
         );
     }
+    codex_session_capacity
+        .identities
+        .configure(runtime_config.affinity.identity_config());
+    if let Err(response) = super::super::codex_capacity_routing::restore_session_identities(
+        &codex_session_capacity,
+        control_store.as_ref(),
+        &mut usage_meta,
+        &gateway_path,
+    )
+    .await
+    {
+        record_codex_preflight_failure(CodexPreflightFailureRecord {
+            control_store: control_store.as_ref(),
+            key: &key,
+            endpoint: &gateway_path,
+            model: prepared.model.clone(),
+            status: response.status(),
+            meta: &mut usage_meta,
+        })
+        .await;
+        return response;
+    }
     let identity_model = prepared.model.clone();
     let identity = {
         let credential = cpa_caller_credential;
         let headers = request_headers.clone();
+        let identities = Arc::clone(&codex_session_capacity.identities);
         super::cpu::run(move || {
-            apply_cpa_request_identity(&mut prepared, &credential, &headers).map(|()| prepared)
+            apply_cpa_request_identity(
+                &mut prepared,
+                &credential,
+                &headers,
+                &mut identities.scope(),
+            )
+            .map(|()| prepared)
         })
         .await
         .and_then(std::convert::identity)

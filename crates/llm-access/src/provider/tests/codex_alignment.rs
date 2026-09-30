@@ -46,6 +46,22 @@ fn assert_identity_on_wire(headers: &HeaderMap, body: &Value, client_thread: &st
     assert_ne!(turn["context_window_id"], "55555555-5555-4555-8555-555555555555");
     assert_eq!(turn["guardian_classifier_source_thread_id"], turn["parent_thread_id"]);
     assert!(turn["workspaces"].get("/tmp/项目🚀").is_some());
+    for field in [
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "context_window_id",
+        "parent_thread_id",
+        "guardian_classifier_source_thread_id",
+    ] {
+        assert_eq!(
+            uuid::Uuid::parse_str(turn[field].as_str().expect("identity string"))
+                .expect("UUID")
+                .get_version_num(),
+            7,
+            "{field}"
+        );
+    }
     if let Some(metadata) = body.get("client_metadata") {
         let body_turn: Value = serde_json::from_str(
             metadata["x-codex-turn-metadata"]
@@ -202,6 +218,27 @@ async fn http_and_compact_send_consistent_account_identity_and_restore_echoes() 
                 .expect("read gateway response");
             outcomes.push((path, status, bytes, cache));
         }
+        let mut oversized = identity_wire_body("root-session", "client-thread");
+        oversized["input"] = Value::Array((0..4096).map(|index| json!({
+            "type":"message", "role":"user", "content":"hello",
+            "internal_chat_message_metadata_passthrough":{"turn_id":format!("history-turn-{index}")}
+        })).collect());
+        let rejected = super::super::provider_entry(
+            state,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/responses")
+                .header(header::AUTHORIZATION, "Bearer codex-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(
+            rejected.status(),
+            StatusCode::BAD_REQUEST,
+            "oversized identity sets never reach upstream"
+        );
     }
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     server.abort();
@@ -604,7 +641,7 @@ async fn retryable_errors_switch_accounts_and_project_from_original_identity() {
             .await
             .expect("response");
         if status == 503 {
-            let later = super::super::provider_entry(state, make_request()).await;
+            let later = super::super::provider_entry(state.clone(), make_request()).await;
             assert_eq!(later.status(), StatusCode::OK);
             let _ = to_bytes(later.into_body(), usize::MAX)
                 .await
@@ -631,11 +668,12 @@ async fn retryable_errors_switch_accounts_and_project_from_original_identity() {
                 let account = if index == 0 { "retry-a" } else { "retry-b" };
                 assert_eq!(
                     body["client_metadata"]["turn_id"],
-                    llm_access_codex::request::codex_account_node_id(
-                        account,
-                        "key-usage",
-                        "client-turn"
-                    )
+                    state
+                        .codex_session_capacity
+                        .identities
+                        .scope()
+                        .account_node(account, "key-usage", "client-turn")
+                        .expect("mapped identity")
                 );
             }
             assert_ne!(requests[0].0["session-id"], requests[1].0["session-id"]);
@@ -825,4 +863,74 @@ fn fallback_response_reasoning_round_trips_through_codex_replay_without_changing
     assert!(input
         .iter()
         .any(|item| item["content"][0]["text"] == "answer"));
+}
+
+#[tokio::test]
+async fn generic_client_uuid_and_prompt_cache_survive_restart_with_or_without_capacity() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let upstream = spawn_codex_test_upstream(captured.clone(), post(fake_codex_responses)).await;
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
+    for max_roots in [0, 1] {
+        let store = Arc::new(RecordingControlStore::default());
+        let mut route = codex_route_for_account("cache-restart", "token");
+        route.session_capacity.max_root_sessions = max_roots;
+        let routes = Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![route],
+            kiro_route: static_kiro_route(),
+        });
+        let initial = super::super::ProviderState::new(store.clone(), routes.clone());
+        for resumed in [false, true] {
+            let state = if resumed {
+                super::super::ProviderState::new(store.clone(), routes.clone())
+            } else {
+                initial.clone()
+            };
+            let mut messages = vec![json!({"role":"user","content":"stable first prompt"})];
+            if resumed {
+                messages.extend([
+                    json!({"role":"assistant","content":"previous answer"}),
+                    json!({"role":"user","content":"follow up"}),
+                ]);
+            }
+            let response = super::super::provider_entry(
+                state.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::AUTHORIZATION, "Bearer codex-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({"model":"gpt-5.5", "messages":messages,"stream":false}).to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            state
+                .session_persistence()
+                .flush()
+                .await
+                .expect("save identity cache and bindings");
+        }
+    }
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    let requests = captured.requests.lock().expect("wire capture");
+    assert_eq!(requests.len(), 4);
+    for pair in requests.as_chunks::<2>().0 {
+        assert_eq!(pair[0].session_id, pair[1].session_id);
+        assert_eq!(pair[0].x_client_request_id, pair[1].x_client_request_id);
+        assert_eq!(pair[0].body["prompt_cache_key"], pair[1].body["prompt_cache_key"]);
+        assert_eq!(
+            uuid::Uuid::parse_str(pair[0].session_id.as_deref().expect("session header"))
+                .expect("UUID")
+                .get_version_num(),
+            7
+        );
+    }
 }

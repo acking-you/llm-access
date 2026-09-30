@@ -9107,7 +9107,7 @@ async fn codex_dispatch_gives_prompt_cache_key_cpa_upstream_session_precedence()
 
     let state = super::ProviderState::new(Arc::new(TestStore), static_codex_route_store());
     let response = super::provider_entry(
-        state,
+        state.clone(),
         Request::builder()
             .method("POST")
             .uri("/v1/responses")
@@ -9138,7 +9138,12 @@ async fn codex_dispatch_gives_prompt_cache_key_cpa_upstream_session_precedence()
     assert_eq!(
         requests[0].session_id.as_deref(),
         Some(
-            llm_access_codex::request::codex_account_node_id("codex-a", "key-2", "legacy-session")
+            state
+                .codex_session_capacity
+                .identities
+                .scope()
+                .account_node("codex-a", "key-2", "legacy-session")
+                .expect("mapped identity")
                 .as_str()
         )
     );
@@ -9175,7 +9180,7 @@ async fn codex_dispatch_forwards_only_explicit_thread_metadata_headers() {
 
     let state = super::ProviderState::new(Arc::new(TestStore), static_codex_route_store());
     let response = super::provider_entry(
-            state,
+            state.clone(),
             Request::builder()
                 .method("POST")
                 .uri("/v1/responses")
@@ -9205,18 +9210,24 @@ async fn codex_dispatch_forwards_only_explicit_thread_metadata_headers() {
     assert_eq!(
         requests[0].session_id.as_deref(),
         Some(
-            llm_access_codex::request::codex_account_node_id(
-                "codex-a",
-                "key-2",
-                "session-from-metadata"
-            )
-            .as_str()
+            state
+                .codex_session_capacity
+                .identities
+                .scope()
+                .account_node("codex-a", "key-2", "session-from-metadata")
+                .expect("mapped identity")
+                .as_str()
         )
     );
     assert_eq!(
         requests[0].x_client_request_id.as_deref(),
         Some(
-            llm_access_codex::request::codex_account_node_id("codex-a", "key-2", "thread-anchor")
+            state
+                .codex_session_capacity
+                .identities
+                .scope()
+                .account_node("codex-a", "key-2", "thread-anchor")
+                .expect("mapped identity")
                 .as_str()
         )
     );
@@ -9329,7 +9340,12 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
         assert_eq!(
             request.session_id.as_deref(),
             Some(
-                llm_access_codex::request::codex_account_node_id("codex-a", "key-2", thread)
+                state
+                    .codex_session_capacity
+                    .identities
+                    .scope()
+                    .account_node("codex-a", "key-2", thread)
+                    .expect("mapped identity")
                     .as_str()
             )
         );
@@ -11112,7 +11128,7 @@ async fn codex_dispatch_cyber_policy_records_and_blocks_derived_cpa_session() {
         .cooldown_for_account("codex-a")
         .is_none());
     wait_for_moderation_record_count(&store, 1).await;
-    let second = super::provider_entry(state, request()).await;
+    let second = super::provider_entry(state.clone(), request()).await;
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
@@ -11149,11 +11165,12 @@ async fn codex_dispatch_cyber_policy_records_and_blocks_derived_cpa_session() {
         .clone()
         .expect("CPA upstream session header");
     assert_eq!(
-        llm_access_codex::request::codex_account_node_id(
-            "codex-a",
-            "key-usage",
-            &record.session_id
-        ),
+        state
+            .codex_session_capacity
+            .identities
+            .scope()
+            .account_node("codex-a", "key-usage", &record.session_id)
+            .expect("mapped identity"),
         upstream_session
     );
 }
@@ -11362,7 +11379,7 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         .is_empty());
 
     let dynamic_response = super::provider_entry(
-        state,
+        state.clone(),
         Request::builder()
             .method("POST")
             .uri("/v1/responses")
@@ -11412,23 +11429,25 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
     assert_eq!(
         review_requests[0].session_id.as_deref(),
         Some(
-            llm_access_codex::request::codex_account_node_id(
-                "codex-a",
-                "review-key",
-                "benign-cyber-session"
-            )
-            .as_str()
+            state
+                .codex_session_capacity
+                .identities
+                .scope()
+                .account_node("codex-a", "review-key", "benign-cyber-session")
+                .expect("mapped identity")
+                .as_str()
         )
     );
     assert_eq!(
         review_requests[1].session_id.as_deref(),
         Some(
-            llm_access_codex::request::codex_account_node_id(
-                "codex-a",
-                "review-key",
-                "dynamic-cyber-session"
-            )
-            .as_str()
+            state
+                .codex_session_capacity
+                .identities
+                .scope()
+                .account_node("codex-a", "review-key", "dynamic-cyber-session")
+                .expect("mapped identity")
+                .as_str()
         )
     );
     assert_ne!(review_requests[0].session_id, review_requests[1].session_id);
@@ -11437,7 +11456,7 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
             .x_client_request_id
             .as_deref()
             .and_then(|thread_id| uuid::Uuid::parse_str(thread_id).ok())
-            .is_some_and(|thread_id| thread_id.get_version_num() == 5)
+            .is_some_and(|thread_id| thread_id.get_version_num() == 7)
     }));
     assert!(review_requests.iter().all(|request| {
         request.body["client_metadata"]["session_id"]
@@ -11780,7 +11799,7 @@ async fn codex_dispatch_context_window_error_does_not_cool_or_block_session() {
     };
 
     let first = super::provider_entry(state.clone(), request()).await;
-    let second = super::provider_entry(state, request()).await;
+    let second = super::provider_entry(state.clone(), request()).await;
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
@@ -11843,7 +11862,7 @@ async fn codex_dispatch_derived_cyber_session_is_blocked_without_cooling_account
     };
 
     let first = super::provider_entry(state.clone(), request()).await;
-    let second = super::provider_entry(state, request()).await;
+    let second = super::provider_entry(state.clone(), request()).await;
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
@@ -14107,7 +14126,7 @@ async fn codex_dispatch_reuses_successful_affinity_after_transient_failover() {
             "generic upstream failures must not cool {account_name}"
         );
     }
-    let second = super::provider_entry(state, request()).await;
+    let second = super::provider_entry(state.clone(), request()).await;
 
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
@@ -16066,7 +16085,7 @@ async fn kiro_non_stream_refusal_records_review_and_bans_session() {
     };
 
     let first = super::provider_entry(state.clone(), request()).await;
-    let second = super::provider_entry(state, request()).await;
+    let second = super::provider_entry(state.clone(), request()).await;
     wait_for_moderation_record_count(&store, 1).await;
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 

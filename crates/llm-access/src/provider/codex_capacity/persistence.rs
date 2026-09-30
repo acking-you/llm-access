@@ -1,7 +1,8 @@
 //! Versioned snapshots, serialized without holding a mutex across database I/O.
 //! The first request awaits restore; a failed restore is retried, never
 //! ignored.
-use llm_access_core::store::{CodexSessionSnapshot, ControlStore};
+use llm_access_codex::request::CodexIdentityCacheSnapshot;
+use llm_access_core::store::{CodexSessionSnapshot, CodexSessionSnapshotKind, ControlStore};
 
 use super::*;
 
@@ -20,6 +21,113 @@ mod tests {
         super::tests::{input, route},
         *,
     };
+
+    #[test]
+    fn restart_preserves_derived_sessions_cache_partitions_and_reference_ids() {
+        let sessions = CodexSessionCapacity::default();
+        let keys: &[(&[&str], bool)] = &[
+            (&["derived-session", "caller-root-hash"], true),
+            (&["account-cache", "account-a", "key-a", "guardian:parent"], false),
+            (&["account-node", "account-a", "key-a", "turn-a"], false),
+        ];
+        let ids: Vec<_> = keys
+            .iter()
+            .map(|(key, derived)| {
+                sessions
+                    .identities
+                    .scope()
+                    .resolve(key, *derived)
+                    .expect("UUID")
+            })
+            .collect();
+        let now = Instant::now();
+        let wall = 2_000_000_000_000;
+        let snapshot = sessions
+            .snapshots(now, wall)
+            .expect("snapshot without capacity bindings");
+        let restored = CodexSessionCapacity::default();
+        assert_eq!(
+            restored
+                .restore_snapshots(snapshot, now, wall)
+                .expect("restore"),
+            0
+        );
+        for ((key, derived), original) in keys.iter().zip(ids) {
+            assert_eq!(
+                restored
+                    .identities
+                    .scope()
+                    .resolve(key, *derived)
+                    .expect("UUID"),
+                original
+            );
+        }
+    }
+
+    #[test]
+    fn sent_legacy_family_survives_restart_and_cache_eviction_while_new_children_use_v7() {
+        let sessions = Arc::new(CodexSessionCapacity::default());
+        let route = route();
+        let now = Instant::now();
+        let lease = sessions
+            .reserve(&route, &input("root"), now)
+            .expect("admit")
+            .expect("root");
+        lease.mark_sent(now);
+        drop(lease);
+        let wall = 2_000_000_000_000;
+        let mut snapshots = sessions.snapshots(now, wall).expect("snapshot");
+        // Simulate a pre-migration account snapshot: it had no identity-cache row.
+        snapshots.retain(|snapshot| snapshot.kind == CodexSessionSnapshotKind::Account);
+        let old = "123e4567-e89b-52d3-a456-426614174000";
+        snapshots[0].state["bindings"][0]["assignment"]["session_id"] = old.into();
+        snapshots[0].state["bindings"][0]["assignment"]["thread_id"] = old.into();
+        snapshots[0].state["roots"][0]["id"] = old.into();
+        snapshots[0].state["roots"][0]["thread_id"] = old.into();
+        let restored = Arc::new(CodexSessionCapacity::default());
+        restored
+            .identities
+            .configure(llm_access_codex::request::CodexIdentityCacheConfig {
+                max_entries: 0,
+                ..Default::default()
+            });
+        restored
+            .restore_snapshots(snapshots, now, wall)
+            .expect("old snapshot");
+        let root = restored
+            .reserve(&route, &input("root"), now)
+            .expect("admit")
+            .expect("reuse root");
+        assert_eq!(root.assignment.session_id, old);
+        assert_eq!(root.assignment.thread_id, old);
+        let child = SessionInput {
+            root: "root".into(),
+            parent: Some("root".into()),
+            ..input("child")
+        };
+        let lease = restored
+            .reserve(&route, &child, now)
+            .expect("admit")
+            .expect("child");
+        assert_eq!(lease.assignment.session_id, old);
+        assert_eq!(lease.assignment.parent_thread_id.as_deref(), Some(old));
+        assert_eq!(
+            uuid::Uuid::parse_str(&lease.assignment.thread_id)
+                .expect("UUID")
+                .get_version_num(),
+            7
+        );
+        assert_eq!(restored.identities.diagnostics()["entries"], 0);
+        let mut ids = restored.identities.scope();
+        restored
+            .seed_bound_identity_nodes(&mut ids, &route.rpm_identity, &input("fork"), Some("root"))
+            .expect("seed fork source");
+        assert_eq!(
+            ids.account_node(&route.rpm_identity, "key-a", "root")
+                .expect("fork source UUID"),
+            old
+        );
+    }
 
     #[test]
     fn restart_preserves_wire_ids_response_owners_and_rotation_progress() {
@@ -97,6 +205,7 @@ mod tests {
             1
         );
         snapshot.push(CodexSessionSnapshot {
+            kind: Default::default(),
             account_identity: "bad".into(),
             state: serde_json::json!({"version":99}),
             updated_at_ms: wall,
@@ -172,7 +281,10 @@ impl CodexSessionCapacity {
     }
 
     pub fn persistence_status(&self) -> serde_json::Value {
-        serde_json::to_value(self.persistence.lock().clone()).expect("session persistence status")
+        let mut status = serde_json::to_value(self.persistence.lock().clone())
+            .expect("session persistence status");
+        status["identity_cache"] = self.identities.diagnostics();
+        status
     }
 
     fn restore_snapshots(
@@ -183,11 +295,27 @@ impl CodexSessionCapacity {
     ) -> anyhow::Result<usize> {
         let mut restored = HashMap::new();
         let mut count = 0;
+        let mut identities: Option<CodexIdentityCacheSnapshot> = None;
         for snapshot in snapshots {
+            if snapshot.kind == CodexSessionSnapshotKind::IdentityCache {
+                anyhow::ensure!(
+                    snapshot.account_identity.is_empty() && identities.is_none(),
+                    "invalid Codex identity snapshot row"
+                );
+                identities = Some(serde_json::from_value(snapshot.state)?);
+                continue;
+            }
             let data: PersistedAccount = serde_json::from_value(snapshot.state)?;
             anyhow::ensure!(data.version == 1, "unsupported Codex session snapshot version");
             let mut account = AccountSessions::default();
             for binding in data.bindings {
+                for id in [&binding.assignment.session_id, &binding.assignment.thread_id]
+                    .into_iter()
+                    .chain(binding.assignment.parent_thread_id.as_ref())
+                {
+                    uuid::Uuid::parse_str(id)
+                        .map_err(|_| anyhow::anyhow!("invalid admitted Codex UUID"))?;
+                }
                 account.bindings.insert(binding.key, Binding {
                     assignment: binding.assignment,
                     last_seen: Some(instant(binding.last_seen_ms, now, wall)?),
@@ -223,6 +351,9 @@ impl CodexSessionCapacity {
             account.prune(now);
             count += account.bindings.len();
             restored.insert(snapshot.account_identity, account);
+        }
+        if let Some(identities) = identities {
+            self.identities.restore(identities, now, wall)?;
         }
         // No partial restore is published. HTTP and WS both await this barrier.
         *self.accounts.lock() = restored;
@@ -285,6 +416,7 @@ impl CodexSessionCapacity {
                 })
                 .collect();
             snapshots.push(CodexSessionSnapshot {
+                kind: Default::default(),
                 account_identity: identity.clone(),
                 updated_at_ms: wall,
                 state: serde_json::to_value(PersistedAccount {
@@ -302,6 +434,13 @@ impl CodexSessionCapacity {
                 })?,
             });
         }
+        drop(accounts);
+        snapshots.push(CodexSessionSnapshot {
+            kind: CodexSessionSnapshotKind::IdentityCache,
+            account_identity: String::new(),
+            updated_at_ms: wall,
+            state: serde_json::to_value(self.identities.snapshot(now, wall))?,
+        });
         Ok(snapshots)
     }
 

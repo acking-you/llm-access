@@ -37,6 +37,13 @@ impl Default for CodexAffinityRuntimeConfig {
 }
 
 impl CodexAffinityRuntimeConfig {
+    pub(crate) fn identity_config(&self) -> llm_access_codex::request::CodexIdentityCacheConfig {
+        llm_access_codex::request::CodexIdentityCacheConfig {
+            max_entries: self.max_entries,
+            session_ttl: self.session_ttl,
+            derived_ttl: self.fallback_ttl,
+        }
+    }
     pub(crate) fn from_admin_config(config: &AdminRuntimeConfig) -> Self {
         Self {
             session_enabled: config.codex_session_affinity_enabled,

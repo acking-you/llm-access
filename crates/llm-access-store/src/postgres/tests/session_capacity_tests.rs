@@ -226,7 +226,7 @@ async fn codex_session_capacity_round_trips_through_patch_inventory_and_dispatch
 
 #[tokio::test]
 async fn codex_session_snapshots_replace_atomically_and_survive_reconnect() {
-    use llm_access_core::store::{CodexSessionSnapshot, ControlStore};
+    use llm_access_core::store::{CodexSessionSnapshot, CodexSessionSnapshotKind, ControlStore};
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         return;
     };
@@ -236,6 +236,7 @@ async fn codex_session_snapshots_replace_atomically_and_survive_reconnect() {
         .await
         .expect("repository");
     let snapshot = CodexSessionSnapshot {
+        kind: Default::default(),
         account_identity: "account-a".into(),
         state: serde_json::json!({"version":1,"bindings":[{"thread":"a"}],"last_rotation_started_ms":42}),
         updated_at_ms: 123,
@@ -259,6 +260,38 @@ async fn codex_session_snapshots_replace_atomically_and_survive_reconnect() {
             .await
             .expect("old snapshot survives failed transaction"),
         vec![snapshot]
+    );
+    let identity_cache = CodexSessionSnapshot {
+        kind: CodexSessionSnapshotKind::IdentityCache,
+        account_identity: String::new(),
+        state: serde_json::json!({"version":1,"rows":[]}),
+        updated_at_ms: 124,
+    };
+    // Empty upstream account names cannot collide with the typed cache namespace.
+    let empty_account = CodexSessionSnapshot {
+        kind: CodexSessionSnapshotKind::Account,
+        ..identity_cache.clone()
+    };
+    repo.save_codex_session_snapshots(&[identity_cache.clone(), empty_account.clone()])
+        .await
+        .expect("typed snapshots");
+    let loaded = other
+        .load_codex_session_snapshots()
+        .await
+        .expect("load typed snapshots");
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.contains(&identity_cache) && loaded.contains(&empty_account));
+    let invalid = CodexSessionSnapshot {
+        account_identity: "invalid-cache-account".into(),
+        ..identity_cache
+    };
+    assert!(repo.save_codex_session_snapshots(&[invalid]).await.is_err());
+    assert_eq!(
+        other
+            .load_codex_session_snapshots()
+            .await
+            .expect("atomic rollback"),
+        loaded
     );
     repo.save_codex_session_snapshots(&[])
         .await

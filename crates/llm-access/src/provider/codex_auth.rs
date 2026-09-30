@@ -931,8 +931,13 @@ mod tests {
                 "0.146.0",
             )
             .expect("responses request should normalize");
-        llm_access_codex::request::apply_cpa_request_identity(&mut prepared, "caller-a", &headers)
-            .expect("CPA identity");
+        llm_access_codex::request::apply_cpa_request_identity(
+            &mut prepared,
+            "caller-a",
+            &headers,
+            &mut llm_access_codex::request::CodexIdentityCache::default().scope(),
+        )
+        .expect("CPA identity");
         let session_id = prepared
             .upstream_session_id
             .as_deref()

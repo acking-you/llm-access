@@ -11,7 +11,7 @@
 <p><strong>核心关系：客户端拥有逻辑会话，网关决定承载账号，上游看到按账号与网关 Key 隔离后的身份。</strong> 普通子代理共享根 session 和默认缓存 key，各自保留独立 thread；容量挂载会改变根归属，但不合并输入历史。</p>
 <ul>
 <li>身份映射基线：<code>llm-access d02ec8608212fd03a2fc20f24e4938ccc0eee967</code>。2026-09-16 更新准入队列、流前置事件缓冲和一级会话打包，对照本地 <code>prism-codex 177b497</code>。</li>
-<li>上游对照：<code>openai/codex 5c013177d85b72d61dc35e0634511c6d55af5cc5</code>。这里涉及的生成规则与本地 Codex <code>818f1cca8c</code> 相同。</li>
+<li>UUID 生成规则对照：本地 Codex CLI <code>17a9df60e4</code>（2026-09-29）。2026-09-30 将网关新会话映射迁移为有界 UUIDv7 缓存。</li>
 <li>本文描述当前源码；部署版本以 <code>/version</code> 和发布清单为准。默认值是源码默认值，账号可有运维覆盖。</li>
 <li>本文讨论 <code>/v1/responses</code>、其 WebSocket、compact 和 Guardian 路径；Chat Completions / Messages 只在兼容身份派生部分涉及。鉴权、内容审核和用量计费仍独立执行。</li>
 <li><a href="codex-identity-routing.html">离线阅读版</a>：完整正文与预渲染流程图，可直接在浏览器打开，无需登录或联网。</li>
@@ -194,12 +194,12 @@
 <tr>
 <td>2</td>
 <td>WebSocket 有执行会话且缺缓存 key</td>
-<td>根据连接级执行 ID 派生 UUIDv5；重连会生成新的执行 ID</td>
+<td>按调用者和连接级执行 ID 查找 UUIDv7；重连会生成新的执行 ID</td>
 </tr>
 <tr>
 <td>3</td>
 <td>HTTP 兼容派生允许且能取出首轮用户内容</td>
-<td>对调用者作用域、格式、指令摘要和首轮内容生成 SHA-256，再转换成 UUIDv5</td>
+<td>对调用者作用域、格式、指令摘要和首轮内容生成 SHA-256，查找有界缓存中的 UUIDv7</td>
 </tr>
 <tr>
 <td>4</td>
@@ -217,17 +217,13 @@
 <p>长度前缀防止简单拼接歧义，Key 作用域防止两个用户恰好传相同 session 时相互串用。黏性是账号选择偏好，不是权限，也不是把所有子线程的拒绝状态合并成一份。</p>
 <p><a id="identity-projection"></a></p>
 <h2 id="4">4. 账号命名空间与缓存映射</h2>
-<h3 id="41-uuidv5">4.1 确定性 UUIDv5</h3>
-<p>节点与缓存使用不同的域分隔字符串，参数按 JSON 数组编码，避免字符串拼接歧义：</p>
-<pre><code class="language-text">N(A, K, x) = UUIDv5(OID, UTF8(JSON([
-  &quot;llm-access:codex:node:v1&quot;, A, K, x
-])))
-
-C(A, K, q) = UUIDv5(OID, UTF8(JSON([
-  &quot;llm-access:codex:cache:v1&quot;, A, K, q
-])))
-</code></pre>
-<p>固定输入得到固定 UUID；改变账号身份、Key ID 或原始节点，就得到另一映射。UUIDv5 在这里提供稳定命名，不是加密或身份认证。installation 不参与上述公式，而是另行固定为选中账号的 installation。</p>
+<h3 id="41-uuidv7">4.1 有界 UUIDv7 映射</h3>
+<p>节点与缓存使用不同的域分隔字符串，对每段参数做长度前缀编码后计算 SHA-256。指纹仅作查找键；首次访问分配 UUIDv7，后续在保留期内复用：</p>
+<pre><code class="language-text">N(A, K, x) = alias_cache.resolve([&quot;account-node&quot;, A, K, x])
+C(A, K, q) = alias_cache.resolve([&quot;account-cache&quot;, A, K, q])
+cache miss -&gt; UUID::now_v7()</code></pre>
+<p>同一账号、Key 和原始节点在缓存命中或准入绑定仍有效时保持稳定。共享 UUID 缓存复用 <code>codex_session_affinity_max_entries</code>（默认 20,000，硬上限 65,536），按 LRU 淘汰；显式身份使用 <code>codex_session_affinity_ttl_seconds</code>（默认 6 小时），内容派生使用 <code>codex_fallback_affinity_ttl_seconds</code>（默认 30 分钟），均为滑动空闲 TTL，硬上限 7 天。容量或相应 TTL 为 0 时关闭跨请求保留；账号亲和性开关只影响选路偏好。单请求最多保留 4,096 个不同引用，超限返回 400，避免全局淘汰导致单次投影中的同一引用变号。</p>
+<p>对照本地 Codex CLI <code>17a9df60e4</code>（2026-09-29）：session/thread、turn 和 context-window 新 ID 使用 v7；installation 保持账号固定的 v4；Responses Lite 的工具/指令前缀内容 ID 保留 CLI 使用的 v5。<code>window_id</code> 仍是 <code>&lt;thread_id&gt;:&lt;window_number&gt;</code>。可定位的已发送会话沿用旧身份至绑定失效，新增会话分配 v7。首次升级时，旧版仅靠内容派生且未提供显式 ID 的会话没有 UUID 缓存快照，会获得新身份。</p>
 <h3 id="42">4.2 正常分配与挂载分配</h3>
 <table>
 <thead>
@@ -476,7 +472,7 @@ roots_used = active_roots 的去重数量
 <td>清空；<code>CpaExecution</code> 不属于该短 TTL 类别</td>
 </tr>
 <tr>
-<td>普通 binding / 响应归属</td>
+<td>UUIDv7 身份映射</td><td>默认 20,000 条、硬上限 65,536；会话 TTL 6 小时、内容派生 30 分钟</td><td>从类型化快照恢复，停机时间计入 TTL</td></tr><tr><td>普通 binding / 响应归属</td>
 <td>binding 闲置 24 小时；响应记录按观察时间保留 24 小时，活跃 lease 保留 binding</td>
 <td>从持久化快照恢复最终 wire 身份及响应归属</td>
 </tr>
@@ -497,7 +493,7 @@ roots_used = active_roots 的去重数量
 </tr>
 </tbody>
 </table>
-<p><strong>确定性映射不等于持久化绑定。</strong> 普通身份可重新算出同一个 <code>N(A,K,R)</code>，但原请求选择了哪个账号、曾挂在哪个宿主、某个响应属于哪个线程，都需要保存最终绑定。迁移 97 新增 <code>llm_codex_session_snapshots</code>；每 30 秒原子保存快照，正常退出尝试最终刷新。首个相关请求等待恢复完成，失败返回 <code>session_restore_failed</code>，后续请求可重试恢复。异常退出可能丢失最近快照后的变化；不从 Usage 猜测旧绑定。</p>
+<p><strong>UUIDv7 映射和已准入绑定一起持久化。</strong> 迁移 97 新增 <code>llm_codex_session_snapshots</code>，迁移 117 用类型区分账号绑定和共享身份缓存；每 30 秒在同一事务中保存快照，正常退出尝试最终刷新。缓存仅保存固定大小的指纹、UUID 和时间戳；恢复遵守当前容量和 TTL，停机时间计入空闲时间。首个 HTTP、fallback 或 WebSocket 请求在生成身份前等待恢复，失败返回 session_restore_failed（500），后续请求可重试。异常退出可能丢失最近快照后的变化；缓存淘汰或到期会重新分配，但已发送 binding 中的最终身份仍优先使用。</p>
 <p>这些状态不协调多个独立 API 进程。多实例会分别计算占用、黏性和响应归属，不能把单进程的容量限额解释成集群全局限额。控制面共享数据库也不会自动共享这些运行态账本。</p>
 <p><a id="operations"></a></p>
 <h2 id="10">10. 诊断方法与设计取舍</h2>
@@ -603,8 +599,8 @@ roots_used = active_roots 的去重数量
 </thead>
 <tbody>
 <tr>
-<td>按 A/K 确定性映射</td>
-<td>同作用域稳定，不同账号/Key 隔离</td>
+<td>按 A/K 有界 UUIDv7 映射</td>
+<td>保留期内同作用域稳定，不同账号/Key 隔离</td>
 <td>切账号会改变上游 ID 和缓存分组；不能直接沿用其他账号响应</td>
 </tr>
 <tr>

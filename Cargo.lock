@@ -4931,6 +4931,7 @@ dependencies = [
  "http",
  "llm-access-core",
  "llm-access-support",
+ "lru",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

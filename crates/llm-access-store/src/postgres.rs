@@ -940,13 +940,18 @@ impl ControlStore for PostgresControlRepository {
         let client = self.connect_fresh_client().await?;
         Ok(client
             .query(
-                "SELECT account_identity, state_json, updated_at_ms FROM \
+                "SELECT kind, account_identity, state_json, updated_at_ms FROM \
                  llm_codex_session_snapshots",
                 &[],
             )
             .await?
             .into_iter()
             .map(|row| core_store::CodexSessionSnapshot {
+                kind: if row.get::<_, &str>("kind") == "identity_cache" {
+                    core_store::CodexSessionSnapshotKind::IdentityCache
+                } else {
+                    core_store::CodexSessionSnapshotKind::Account
+                },
                 account_identity: row.get("account_identity"),
                 state: row.get("state_json"),
                 updated_at_ms: row.get("updated_at_ms"),
@@ -966,9 +971,10 @@ impl ControlStore for PostgresControlRepository {
             .await?;
         let payload = serde_json::to_value(snapshots)?;
         tx.execute(
-            "INSERT INTO llm_codex_session_snapshots (account_identity, state_json, updated_at_ms)
-            SELECT account_identity, state, updated_at_ms FROM jsonb_to_recordset($1::jsonb)
-            AS rows(account_identity TEXT, state JSONB, updated_at_ms BIGINT)",
+            "INSERT INTO llm_codex_session_snapshots (kind, account_identity, state_json, \
+             updated_at_ms)
+            SELECT kind, account_identity, state, updated_at_ms FROM jsonb_to_recordset($1::jsonb)
+            AS rows(kind TEXT, account_identity TEXT, state JSONB, updated_at_ms BIGINT)",
             &[&payload],
         )
         .await?;

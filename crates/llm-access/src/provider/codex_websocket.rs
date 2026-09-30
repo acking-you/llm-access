@@ -203,6 +203,24 @@ pub async fn codex_websocket_entry(
             Ok(config) => config,
             Err(response) => return response,
         };
+    state
+        .codex_session_capacity
+        .identities
+        .configure(runtime_config.affinity.identity_config());
+    if let Err(error) = state
+        .codex_session_capacity
+        .restore(state.control_store.as_ref())
+        .await
+    {
+        tracing::error!(%error, "failed to restore Codex websocket identities");
+        return super::errors::codex_surface_error_response_with_code(
+            &client_path,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Codex session identities could not be restored",
+            Some("session_restore_failed"),
+        );
+    }
+
     let responses_protocol = is_responses_inference_path(&upstream_path);
     // Responses identity lives in the first frame. Waiting for it keeps the
     // upstream handshake and body aligned even when root capacity is disabled.
@@ -796,7 +814,7 @@ async fn relay_websocket(
     let mut active_response_id = None::<String>;
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
-    let websocket_execution_session_id = uuid::Uuid::new_v4().to_string();
+    let websocket_execution_session_id = uuid::Uuid::now_v7().to_string();
     let defer_session_admission = upstream.is_none();
     let mut preconnected_upstream = upstream;
     // Capacity-enabled Responses connection:
@@ -966,6 +984,7 @@ async fn relay_websocket(
                         &cpa_caller_credential,
                         &usage_headers,
                         &websocket_execution_session_id,
+                        &mut review_deps.codex_session_capacity.identities.scope(),
                     ) {
                         tracing::error!(error = %error, "failed to derive Codex websocket CPA session");
                         let _ = downstream
@@ -3180,6 +3199,7 @@ mod tests {
             "caller-a",
             &headers,
             execution_session_id,
+            &mut llm_access_codex::request::CodexIdentityCache::default().scope(),
         )
         .expect("CPA websocket identity");
         let session_id = first_prepared

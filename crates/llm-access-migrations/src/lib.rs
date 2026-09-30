@@ -606,6 +606,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "remove_codex_turn_state",
         sql: include_str!("../migrations/postgres/0116_remove_codex_turn_state.sql"),
     },
+    SqlMigration {
+        version: 117,
+        name: "codex_identity_cache",
+        sql: include_str!("../migrations/postgres/0117_codex_identity_cache.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

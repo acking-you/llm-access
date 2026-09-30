@@ -82,9 +82,8 @@ impl SessionInput {
     }
 }
 
-pub(super) use llm_access_codex::request::{
-    codex_account_node_id as account_node_id, CodexAccountSessionIdentity as SessionAssignment,
-};
+pub(super) use llm_access_codex::request::CodexAccountSessionIdentity as SessionAssignment;
+use llm_access_codex::request::CodexIdentityCache;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct CapacityRejection {
@@ -359,6 +358,7 @@ impl AccountSessions {
 
     fn plan(
         &self,
+        ids: &CodexIdentityCache,
         identity: &str,
         policy: CodexSessionCapacityConfig,
         input: &SessionInput,
@@ -382,22 +382,33 @@ impl AccountSessions {
         let normal = existing
             .map(|binding| binding.assignment.clone())
             .unwrap_or_else(|| {
+                let mut ids = ids.scope();
+                for node in std::iter::once(input.root.as_str()).chain(input.parent.as_deref()) {
+                    if let Some(binding) = self.bindings.get(&input.binding_key(node)) {
+                        ids.seed_node(identity, &input.owner, node, &binding.assignment.thread_id)
+                            .expect("admitted identity; at most three references");
+                    }
+                }
                 let family = input
                     .parent
                     .as_ref()
                     .and_then(|parent| self.bindings.get(&input.binding_key(parent)))
                     .or_else(|| self.bindings.get(&input.binding_key(&input.root)));
-                SessionAssignment {
-                    session_id: family
-                        .map(|binding| binding.assignment.session_id.clone())
-                        .unwrap_or_else(|| account_node_id(identity, &input.owner, &input.root)),
-                    thread_id: account_node_id(identity, &input.owner, &input.thread),
-                    parent_thread_id: input
-                        .parent
-                        .as_ref()
-                        .map(|parent| account_node_id(identity, &input.owner, parent)),
-                    synthetic_subagent: false,
+                let mut assignment = SessionAssignment::allocate(
+                    &mut ids,
+                    identity,
+                    &input.owner,
+                    &input.root,
+                    &input.thread,
+                    input.parent.as_deref(),
+                )
+                .expect("at most three identity references");
+                if let Some(family) = family {
+                    assignment
+                        .session_id
+                        .clone_from(&family.assignment.session_id);
                 }
+                assignment
             });
         if input.class == SessionClass::InternalReview {
             if existing.is_none()
@@ -516,6 +527,7 @@ pub(super) struct RuntimeAccount {
 
 #[derive(Debug)]
 pub(super) struct CodexSessionCapacity {
+    pub identities: Arc<CodexIdentityCache>,
     accounts: Mutex<HashMap<String, AccountSessions>>,
     registry: Mutex<HashMap<String, RuntimeAccount>>,
     // Hash opaque tokens to bound memory and keep credentials out of diagnostics.
@@ -530,6 +542,7 @@ pub(super) struct CodexSessionCapacity {
 impl Default for CodexSessionCapacity {
     fn default() -> Self {
         Self {
+            identities: Arc::new(CodexIdentityCache::default()),
             accounts: Mutex::default(),
             registry: Mutex::default(),
             turn_state_owners: Mutex::new(lru::LruCache::new(
@@ -545,6 +558,30 @@ impl Default for CodexSessionCapacity {
 }
 
 impl CodexSessionCapacity {
+    /// Seed known client nodes without extending their durable retention.
+    pub fn seed_bound_identity_nodes(
+        &self,
+        ids: &mut llm_access_codex::request::CodexIdentityScope<'_>,
+        account: &str,
+        input: &SessionInput,
+        forked_from: Option<&str>,
+    ) -> llm_access_codex::error::CodexGatewayResult<()> {
+        let accounts = self.accounts.lock();
+        if let Some(account_state) = accounts.get(account) {
+            for node in
+                [Some(input.root.as_str()), Some(input.thread.as_str()), input.parent.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .chain(forked_from)
+            {
+                if let Some(binding) = account_state.bindings.get(&input.binding_key(node)) {
+                    ids.seed_node(account, &input.owner, node, &binding.assignment.thread_id)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sticky routing belongs to the account that first accepted a token.
     /// Remember ownership across requests: Codex retains its first token for
     /// the whole turn, so checking only the immediate failover is insufficient.
@@ -657,7 +694,7 @@ impl CodexSessionCapacity {
             return Ok(());
         }
         account
-            .plan(&route.rpm_identity, route.session_capacity, input, now)
+            .plan(&self.identities, &route.rpm_identity, route.session_capacity, input, now)
             .map(|_| ())
     }
 
@@ -686,8 +723,13 @@ impl CodexSessionCapacity {
         } else {
             None
         };
-        let (assignment, decision) =
-            account.plan(&route.rpm_identity, route.session_capacity, input, now)?;
+        let (assignment, decision) = account.plan(
+            &self.identities,
+            &route.rpm_identity,
+            route.session_capacity,
+            input,
+            now,
+        )?;
         if input.class == SessionClass::InternalReview
             && !account.bindings.contains_key(&key)
             && account.review_bindings().count() >= MAX_REVIEW_BINDINGS

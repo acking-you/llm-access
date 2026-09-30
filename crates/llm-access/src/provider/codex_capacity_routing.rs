@@ -167,40 +167,7 @@ pub(super) async fn select_capacity_route(
     let routes = routes.as_slice();
     meta.session_lease = None;
     if input.is_some() {
-        if let Err(error) = sessions.restore(store).await {
-            tracing::warn!(%error, "Codex session restore failed");
-            merge_routing_diagnostics_json(
-                meta,
-                &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
-            );
-            let code = "session_restore_failed";
-            let message = "Codex session identities could not be restored";
-            meta.capture_error_class(code);
-            super::usage_meta::capture_error_message(meta, message);
-            append_routing_diagnostic_event(
-                meta,
-                "codex_session_events",
-                json!({"decision":"reject","phase":"session_restore","reason":code}),
-            );
-            let mut response = codex_surface_error_response_with_code(
-                selection.endpoint,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                message,
-                Some(code),
-            );
-            response
-                .extensions_mut()
-                .insert(super::codex_admission::AdmissionRejection {
-                    code,
-                    message: message.into(),
-                    retry_after_ms: 1000,
-                });
-            return Err(response);
-        }
-        merge_routing_diagnostics_json(
-            meta,
-            &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
-        );
+        restore_session_identities(sessions, store, meta, selection.endpoint).await?;
     }
     let Some(input) = input.filter(|input| {
         input.class == SessionClass::InternalReview
@@ -396,6 +363,50 @@ pub(super) fn reserve_account_rpm(
     }
 }
 
+/// Restore before allocating any UUID, including generic/fallback requests.
+pub(super) async fn restore_session_identities(
+    sessions: &CodexSessionCapacity,
+    store: &dyn llm_access_core::store::ControlStore,
+    meta: &mut ProviderUsageMetadata,
+    endpoint: &str,
+) -> Result<(), Response> {
+    if let Err(error) = sessions.restore(store).await {
+        tracing::warn!(%error, "Codex session restore failed");
+        merge_routing_diagnostics_json(
+            meta,
+            &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
+        );
+        let code = "session_restore_failed";
+        let message = "Codex session identities could not be restored";
+        meta.capture_error_class(code);
+        super::usage_meta::capture_error_message(meta, message);
+        append_routing_diagnostic_event(
+            meta,
+            "codex_session_events",
+            json!({"decision":"reject","phase":"session_restore","reason":code}),
+        );
+        let mut response = codex_surface_error_response_with_code(
+            endpoint,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            message,
+            Some(code),
+        );
+        response
+            .extensions_mut()
+            .insert(super::codex_admission::AdmissionRejection {
+                code,
+                message: message.into(),
+                retry_after_ms: 1000,
+            });
+        return Err(response);
+    }
+    merge_routing_diagnostics_json(
+        meta,
+        &json!({"codex_session_persistence": sessions.persistence_status()}).to_string(),
+    );
+    Ok(())
+}
+
 /// Project each attempt from its original client request. Session admission may
 /// supply a mounted identity; disabling capacity must not disable account
 /// isolation. Only typed identity fields are retained in the usage summary.
@@ -408,31 +419,54 @@ pub(super) fn project_account_identity(
     meta: &mut ProviderUsageMetadata,
     sessions: &CodexSessionCapacity,
 ) -> llm_access_codex::error::CodexGatewayResult<()> {
-    use llm_access_codex::request::{codex_account_node_id, CodexAccountSessionIdentity};
+    use llm_access_codex::request::CodexAccountSessionIdentity;
+    let mut ids = sessions.identities.scope();
+    if let Some(input) = input {
+        sessions.seed_bound_identity_nodes(
+            &mut ids,
+            &route.rpm_identity,
+            input,
+            prepared.forked_from_thread_id.as_deref(),
+        )?;
+    }
     let assignment = meta
         .session_lease
         .as_ref()
         .map(|lease| lease.assignment.clone())
+        .map(Ok)
         .or_else(|| {
-            input.map(|input| CodexAccountSessionIdentity {
-                session_id: codex_account_node_id(&route.rpm_identity, owner, &input.root),
-                thread_id: codex_account_node_id(&route.rpm_identity, owner, &input.thread),
-                parent_thread_id: input
-                    .parent
-                    .as_ref()
-                    .map(|parent| codex_account_node_id(&route.rpm_identity, owner, parent)),
-                synthetic_subagent: false,
+            input.map(|input| {
+                CodexAccountSessionIdentity::allocate(
+                    &mut ids,
+                    &route.rpm_identity,
+                    owner,
+                    &input.root,
+                    &input.thread,
+                    input.parent.as_deref(),
+                )
             })
-        });
+        })
+        .transpose()?;
     let Some(assignment) = assignment else {
         return Ok(());
     };
+    if let Some(input) = input {
+        // Sent bindings outlive LRU eviction and are authoritative after restore.
+        if !assignment.synthetic_subagent && input.parent.is_none() {
+            ids.seed_node(&route.rpm_identity, owner, &input.root, &assignment.session_id)?;
+        }
+        ids.seed_node(&route.rpm_identity, owner, &input.thread, &assignment.thread_id)?;
+        if let (Some(parent), Some(mapped)) = (&input.parent, &assignment.parent_thread_id) {
+            ids.seed_node(&route.rpm_identity, owner, parent, mapped)?;
+        }
+    }
     llm_access_codex::request::apply_account_session_identity(
         prepared,
         headers,
         &assignment,
         &route.rpm_identity,
         owner,
+        &mut ids,
     )?;
     let previous = meta
         .routing_diagnostics_json
