@@ -1497,9 +1497,11 @@ fn request_attempts(event: &llm_access_core::usage::UsageEvent) -> Vec<serde_jso
     }
     if matches!(event.status_code, 401 | 402 | 429 | 503) {
         assert!(event.full_request_json.is_none());
-    } else {
+    } else if event.status_code >= 400 && event.status_code != 403 {
         assert!(event.full_request_json.is_some());
     }
+    // Successful capture is governed by key logging/review policy; a chain
+    // must not force full logging on. Covered with both policies in usage tests.
     assert!(event.client_request_body_json.is_none());
     assert!(event.upstream_request_body_json.is_none());
     attempts

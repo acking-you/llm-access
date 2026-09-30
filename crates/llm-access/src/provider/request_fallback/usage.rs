@@ -122,11 +122,82 @@ impl Drop for Completion {
 impl ChainStore {
     fn complete_usage(&mut self) -> anyhow::Result<UsageEvent> {
         let events = std::mem::take(self.events.get_mut());
-        let attempts: Vec<_> = events.values().cloned().collect();
-        let mut event = attempts
-            .last()
-            .cloned()
-            .unwrap_or_else(|| self.base.clone());
+        // Move captures rather than cloning the entire chain and its final response.
+        let (indices, mut attempts): (Vec<_>, Vec<_>) = events.into_iter().unzip();
+        let mut accounting = UsageRollupBatch::from_usage_events(
+            self.root.chain_id.clone(),
+            None,
+            self.base.created_at_ms,
+            &attempts,
+        )?;
+        let attempt_details: Vec<_> = indices
+            .iter()
+            .zip(&attempts)
+            .map(|(index, attempt)| {
+                let mut detail = attempt
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                if let Some(object) = detail.as_object_mut() {
+                    object.remove("codex_request_chain");
+                }
+                // The root contains the cumulative history; repeating it in every
+                // attempt makes diagnostic size quadratic in chain length.
+                if let Some(chain) = detail
+                    .get_mut("moderation_fallback_chain")
+                    .and_then(Value::as_object_mut)
+                {
+                    chain.remove("previous_attempts");
+                }
+                json!({
+                    "attempt": index,
+                    "id": attempt.event_id,
+                    "account_name": attempt.account_name,
+                    "provider_type": attempt.provider_type,
+                    "model": attempt.model,
+                    "mapped_model": attempt.mapped_model,
+                    "status_code": attempt.status_code,
+                    "error_class": attempt.error_class,
+                    "error_message": attempt.error_message,
+                    "latency_ms": attempt.timing.latency_ms,
+                    "stream_completed_cleanly": attempt.stream.stream_completed_cleanly,
+                    "downstream_disconnect": attempt.stream.downstream_disconnect,
+                    "input_uncached_tokens": attempt.input_uncached_tokens,
+                    "input_cached_tokens": attempt.input_cached_tokens,
+                    "output_tokens": attempt.output_tokens,
+                    "billable_tokens": attempt.billable_tokens,
+                    "usage_missing": attempt.usage_missing,
+                    "credit_usage": attempt.credit_usage,
+                    "credit_usage_missing": attempt.credit_usage_missing,
+                    "quota_failover_count": attempt.quota_failover_count,
+                    "retry": attempt.retry,
+                    "upstream_request": attempt.upstream_request,
+                    "routing_diagnostics_json": detail,
+                })
+            })
+            .collect();
+        let mut totals = [0i64; 4];
+        let mut credits = None;
+        for attempt in &attempts {
+            for (total, value) in totals.iter_mut().zip([
+                attempt.input_uncached_tokens,
+                attempt.input_cached_tokens,
+                attempt.output_tokens,
+                attempt.billable_tokens,
+            ]) {
+                *total = total.saturating_add(value);
+            }
+            if let Some(value) = attempt
+                .credit_usage
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+            {
+                credits = Some(credits.unwrap_or(0.0) + value);
+            }
+        }
+        let mut event = attempts.pop().unwrap_or_else(|| self.base.clone());
         let original_outcome = event.status_code;
         let outcome = self.outcome.get_mut();
         event.event_id.clone_from(&self.root.request_usage_event_id);
@@ -135,7 +206,11 @@ impl ChainStore {
         event
             .request_headers_json
             .clone_from(&self.base.request_headers_json);
-        event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
+        // Successful attempts already resolved full-logging/review policy.
+        // Only a terminal failure may need to restore a missing request capture.
+        if outcome.status >= 400 {
+            event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
+        }
         event.status_code = i64::from(outcome.status);
         event.timing.latency_ms = Some(
             outcome
@@ -169,31 +244,12 @@ impl ChainStore {
         } else if original_outcome < 400 || event.error_message.is_none() {
             event.error_message = Some(format!("Request failed with HTTP {}", outcome.status));
         }
-        event.input_uncached_tokens = 0;
-        event.input_cached_tokens = 0;
-        event.output_tokens = 0;
-        event.billable_tokens = 0;
-        let mut credits = None;
-        for attempt in &attempts {
-            event.input_uncached_tokens = event
-                .input_uncached_tokens
-                .saturating_add(attempt.input_uncached_tokens);
-            event.input_cached_tokens = event
-                .input_cached_tokens
-                .saturating_add(attempt.input_cached_tokens);
-            event.output_tokens = event.output_tokens.saturating_add(attempt.output_tokens);
-            event.billable_tokens = event
-                .billable_tokens
-                .saturating_add(attempt.billable_tokens);
-            if let Some(value) = attempt
-                .credit_usage
-                .as_deref()
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-            {
-                credits = Some(credits.unwrap_or(0.0) + value);
-            }
-        }
+        [
+            event.input_uncached_tokens,
+            event.input_cached_tokens,
+            event.output_tokens,
+            event.billable_tokens,
+        ] = totals;
         event.credit_usage = credits.map(|v| v.to_string());
         let mut diagnostics = event
             .routing_diagnostics_json
@@ -201,12 +257,6 @@ impl ChainStore {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        let mut accounting = UsageRollupBatch::from_usage_events(
-            self.root.chain_id.clone(),
-            None,
-            self.base.created_at_ms,
-            &attempts,
-        )?;
         let key = accounting
             .deltas
             .pop()
@@ -222,38 +272,8 @@ impl ChainStore {
             "request_usage_event_id": self.root.request_usage_event_id,
             "record_kind": "request",
             "complete": true,
-            "attempt_count": attempts.len(),
-            "attempts": events.iter().map(|(index, attempt)| {
-                let mut detail = attempt.routing_diagnostics_json.as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .unwrap_or_else(|| json!({}));
-                if let Some(object) = detail.as_object_mut() { object.remove("codex_request_chain"); }
-                json!({
-                    "attempt": index,
-                    "id": attempt.event_id,
-                    "account_name": attempt.account_name,
-                    "provider_type": attempt.provider_type,
-                    "model": attempt.model,
-                    "mapped_model": attempt.mapped_model,
-                    "status_code": attempt.status_code,
-                    "error_class": attempt.error_class,
-                    "error_message": attempt.error_message,
-                    "latency_ms": attempt.timing.latency_ms,
-                    "stream_completed_cleanly": attempt.stream.stream_completed_cleanly,
-                    "downstream_disconnect": attempt.stream.downstream_disconnect,
-                    "input_uncached_tokens": attempt.input_uncached_tokens,
-                    "input_cached_tokens": attempt.input_cached_tokens,
-                    "output_tokens": attempt.output_tokens,
-                    "billable_tokens": attempt.billable_tokens,
-                    "usage_missing": attempt.usage_missing,
-                    "credit_usage": attempt.credit_usage,
-                    "credit_usage_missing": attempt.credit_usage_missing,
-                    "quota_failover_count": attempt.quota_failover_count,
-                    "retry": attempt.retry,
-                    "upstream_request": attempt.upstream_request,
-                    "routing_diagnostics_json": detail,
-                })
-            }).collect::<Vec<_>>(),
+            "attempt_count": attempt_details.len(),
+            "attempts": attempt_details,
         });
         event.routing_diagnostics_json = Some(diagnostics.to_string());
         crate::usage_retention::apply_request_body_retention(&mut event);

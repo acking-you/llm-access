@@ -290,3 +290,78 @@ async fn cancellation_before_response_is_recorded_once() {
     assert_eq!(event.event_id, context.id);
     assert_eq!(event.status_code, 499);
 }
+
+#[tokio::test]
+async fn large_fallback_payload_is_retained_once_only_when_requested() {
+    for logging in [false, true] {
+        let (store, context, mut collector) = fixture();
+        let original = Bytes::from(format!(r#"{{"input":"{}"}}"#, "x".repeat(1_000_000)));
+        Arc::get_mut(&mut collector)
+            .expect("sole collector")
+            .original = original.clone();
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        for index in 0..2 {
+            let mut chain = collector.root.clone();
+            chain.attempt = index;
+            let capture = index == 0 || logging;
+            collector
+                .apply_usage_rollup_owned(UsageEvent {
+                    status_code: if index == 0 { 413 } else { 200 },
+                    input_uncached_tokens: 7,
+                    billable_tokens: 7,
+                    full_request_json: capture.then(|| UsageBody::from_bytes(original.clone())),
+                    client_request_body_json: capture
+                        .then(|| UsageBody::from_bytes(original.clone())),
+                    upstream_request_body_json: capture
+                        .then(|| UsageBody::from_bytes(original.clone())),
+                    response_body: (index == 1 && logging).then(|| "final response".into()),
+                    routing_diagnostics_json: Some(
+                        json!({
+                            "codex_request_chain":chain,
+                            "moderation_fallback_chain":{"previous_attempts":[{"status_code":413}]}
+                        })
+                        .to_string(),
+                    ),
+                    ..collector.base.clone()
+                })
+                .await
+                .expect("attempt");
+        }
+        assert!(store.events.lock().is_empty(), "attempts must not enter the queue");
+        drop(completion.respond(Json(json!({"ok":true})).into_response()));
+        drop(collector);
+        let event = recorded(&store).await;
+        assert_eq!(event.full_request_json.is_some(), logging);
+        assert!(event.client_request_body_json.is_none());
+        assert!(event.upstream_request_body_json.is_none());
+        assert_eq!(event.response_body.as_deref(), logging.then_some("final response"));
+        assert_eq!(event.billable_tokens, 14);
+        let encoded = serde_json::to_vec(&event).expect("queue payload");
+        assert!(encoded.len() < if logging { 1_020_000 } else { 20_000 });
+        let diagnostics: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("diagnostic JSON");
+        assert_eq!(
+            diagnostics["moderation_fallback_chain"]["previous_attempts"]
+                .as_array()
+                .expect("previous attempts")
+                .len(),
+            1
+        );
+        let attempts = diagnostics["codex_request_chain"]["attempts"]
+            .as_array()
+            .expect("attempts");
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts
+            .iter()
+            .all(|attempt| attempt["routing_diagnostics_json"]["moderation_fallback_chain"]
+                ["previous_attempts"]
+                .is_null()));
+    }
+}

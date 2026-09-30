@@ -3232,6 +3232,11 @@ async fn call_kiro_generate_for_route_inner(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
+        // The request chain classifies 403 before choosing another model.
+        // Do not spend time refreshing/retrying this denied node first.
+        if model_fallback && status == StatusCode::FORBIDDEN {
+            return Err(failure);
+        }
         let auth_retry_used = force_refresh
             || !features.auth_expiry_retry_enabled
             || usage_meta

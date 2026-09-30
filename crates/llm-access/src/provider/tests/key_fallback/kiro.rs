@@ -267,6 +267,8 @@ async fn kiro_disabled_fallback_keeps_the_native_error() {
 async fn kiro_node_terminal_errors_advance_to_the_next_model() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for (status, message) in [
+        (403, "invalid_api_key"),
+        (403, "quota_exceeded"),
         (400, "unsupported model parameter"),
         (404, "model unavailable"),
         (413, "Prompt is too long: input exceeds context window"),
@@ -336,10 +338,11 @@ async fn kiro_admission_and_client_cancellation_do_not_enter_fallback() {
 #[tokio::test]
 async fn kiro_downstream_node_errors_advance_but_policy_denials_stop() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for status in [400, 404, 413, 422] {
+    for status in [400, 403, 404, 413, 422] {
         let (status, body, calls, _, events) =
             exercise_with_targets(Fault::Http(502, "unavailable"), true, false, TargetFixture {
                 first_status: status,
+                first_error: (status == 403).then(|| "invalid_api_key".into()),
                 second_status: 200,
                 ..Default::default()
             })

@@ -1130,7 +1130,7 @@ async fn codex_key_and_global_limits_enter_chain_and_all_chain_errors_surface_la
                     .iter()
                     .filter(|event| event.full_request_json.is_some())
                     .count(),
-                usize::from(last_status == 200)
+                0, // Full request logging is disabled, including recovered requests.
             );
             server.abort();
         }

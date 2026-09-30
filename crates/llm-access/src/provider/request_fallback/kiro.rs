@@ -39,6 +39,20 @@ pub(in crate::provider) fn allows_failure(status: u16, message: &str) -> bool {
     match status {
         400..=599 if status != 403 && status != 499 => true,
         403 => [
+            "authentication_error",
+            "invalid_api_key",
+            "invalid_token",
+            "token_expired",
+            "token_revoked",
+            "quota_exceeded",
+            "quota_exhausted",
+            "insufficient_quota",
+            "insufficient_balance",
+            "usage_limit_reached",
+            "usage_limit_exceeded",
+            "credit_balance_exhausted",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
             "expired token",
             "token expired",
             "expiredtoken",
@@ -158,6 +172,11 @@ mod tests {
         }
         assert!(allows_failure(403, "AccessDeniedException: account is suspended"));
         assert!(!allows_failure(403, "permission_error: content policy blocked this conversation"));
+        for reason in ["invalid_api_key", "quota_exceeded", "token_revoked", "insufficient_balance"]
+        {
+            assert!(allows_failure(403, reason));
+            assert!(!allows_failure(403, &format!("{reason}: content policy refusal")));
+        }
         assert!(!allows_failure(403, "Forbidden"));
         assert!(!allows_failure(503, "moderation review unavailable"));
         assert!(allows_failure(502, "tcp connect error: Connection refused (os error 111)"));

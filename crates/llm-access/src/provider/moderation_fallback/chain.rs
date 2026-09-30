@@ -269,6 +269,14 @@ impl Chain {
             }
             return;
         }
+        // Once a Kiro 403 is classified as an account/service failure, move
+        // directly to the next model instead of retrying the denied node.
+        if self.input.provider_type == ProviderType::Kiro
+            && self.input.key.codex_fallback.enabled
+            && status == 403
+        {
+            return;
+        }
         if let Some(node) = &self.targets[self.active_index].node {
             let policy = &node.policy;
             if policy.retry_statuses.contains(&status) && self.node_attempt < policy.retries {
@@ -598,6 +606,29 @@ mod tests {
         assert!(chain.input.key.codex_fallback.graph.is_none());
         assert!(!chain.continue_after_stream_failure);
         assert!(chain.graph_enabled);
+    }
+
+    #[test]
+    fn kiro_account_403_skips_node_retries_but_policy_denial_stops() {
+        for (message, terminal) in
+            [("invalid_api_key", false), ("content policy refusal", true), ("Forbidden", true)]
+        {
+            let mut input = catalog_input();
+            input.provider_type = ProviderType::Kiro;
+            input.key.codex_fallback.enabled = true;
+            let mut chain = Chain::new(input);
+            chain.next_index = 1;
+            chain.trace = Some(new_moderation_fallback_trace(&chain.input));
+            let policy = &mut chain.targets[0].node.as_mut().expect("node").policy;
+            policy.retries = 3;
+            policy.retry_statuses = vec![403];
+            policy.fallback_statuses = vec![502];
+            chain.failed(403, message.into(), None);
+            assert!(chain.retry_at.is_none());
+            assert!(!chain.next_managed_route);
+            assert_eq!(chain.terminated, terminal);
+            assert_eq!(chain.has_next(), !terminal);
+        }
     }
 
     #[test]

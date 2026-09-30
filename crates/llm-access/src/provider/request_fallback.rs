@@ -952,8 +952,13 @@ impl ControlStore for ChainStore {
         }
         observed.insert(event.event_id.clone(), diagnostics.clone());
         // The original body is owned once by this collector, never per attempt.
+        let capture_request = event.full_request_json.is_some()
+            || event.client_request_body_json.is_some()
+            || event.upstream_request_body_json.is_some();
         event.client_request_body_json = None;
-        event.full_request_json = None;
+        // Preserve the provider's logging/audit decision, sharing the root Bytes.
+        event.full_request_json = capture_request
+            .then(|| llm_access_core::usage::UsageBody::from_bytes(self.original.clone()));
         event.upstream_request_body_json = None;
         crate::usage_retention::apply_request_body_retention(&mut event);
         event.request_headers_json = "{}".into();
@@ -969,6 +974,7 @@ impl ControlStore for ChainStore {
             for (_, earlier) in events.range_mut(..last) {
                 earlier.response_body = None;
                 earlier.error_body = None;
+                earlier.full_request_json = None;
             }
         }
         drop(events);
