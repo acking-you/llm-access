@@ -697,7 +697,7 @@ function kiroRuntimePresentation(row: JsonObject): KiroRuntimePresentation | nul
       runtime.retried_error_count,
       errors.filter((error) => error.retried).length,
     ),
-    requestSucceeded: status >= 200 && status < 300,
+    requestSucceeded: status >= 200 && status < 300 && row.stream_completed_cleanly !== false && row.downstream_disconnect !== true,
     terminalMetadataObserved: boolValue(runtime.terminal_metadata_observed),
   };
 }
@@ -824,7 +824,7 @@ function streamPresentation(row: JsonObject): StreamPresentation {
   let outcome = "状态未知";
   let outcomeTone: Tone = "warning";
   if (row.downstream_disconnect === true) {
-    outcome = "用户中途断开";
+    outcome = "下游连接中断";
     outcomeTone = "danger";
   } else if (row.stream_completed_cleanly === true) {
     outcome = "正常结束";
@@ -981,7 +981,8 @@ function rowBadges(row: JsonObject): UsageBadge[] {
   if (turnState.is_compact === true) badges.push({ label: "Compact", tone: "info" });
   if (turnState.outcome) badges.push({ label: `Turn state · ${turnStateOutcome(turnState.outcome)}`, tone: turnState.injected ? "success" : turnState.enabled === false ? "neutral" : "warning" });
   const status = numberValue(row.status_code);
-  badges.push({ label: `HTTP ${status || "—"}`, tone: status >= 200 && status < 300 ? "success" : "danger" });
+  const incomplete = row.stream_completed_cleanly === false || row.downstream_disconnect === true;
+  badges.push({ label: `HTTP ${status || "—"}${incomplete && status >= 200 && status < 300 ? " · 流未完成" : ""}`, tone: incomplete ? "warning" : status >= 200 && status < 300 ? "success" : "danger" });
   const errorClass = text(row.error_class, "");
   if (errorClass) badges.push({ label: errorClass, tone: "danger" });
   if (boolValue(row.session_blocked)) badges.push({ label: "会话永久封禁", tone: "danger" });
@@ -1599,7 +1600,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "模型配置", value: model.profile || "—" },
           { label: "Endpoint", value: text(detail.endpoint) },
           { label: "客户端", value: `${text(detail.client_ip)} · ${text(detail.ip_region)}` },
-          { label: "状态", value: status ? `HTTP ${status}` : "—", tone: status >= 200 && status < 300 ? "success" : "danger" },
+          { label: "状态", value: status ? `HTTP ${status}${detail.stream_completed_cleanly === false ? " · 流未完成" : ""}` : "—", tone: detail.stream_completed_cleanly === false || detail.downstream_disconnect === true ? "warning" : status >= 200 && status < 300 ? "success" : "danger" },
           { label: "请求 Body", value: formatBytes(detail.request_body_bytes) },
           { label: "流式字节", value: formatBytes(detail.bytes_streamed) },
           { label: "Final event", value: text(detail.final_event_type) },
@@ -2013,7 +2014,7 @@ export function UsagePage() {
         <Panel title="请求日志" flush className="console-usage-list-panel">
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
-            <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">用户中途断开</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
+            <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">下游连接中断</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
             <span>Token</span><Pill tone="info">Usage 预减只改下游报告，I/C/O 保留真实值</Pill>
           </div>
           <div className="console-table-wrap console-usage-table-wrap">

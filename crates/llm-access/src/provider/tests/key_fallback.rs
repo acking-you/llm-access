@@ -1,3 +1,5 @@
+mod kiro;
+
 use llm_access_core::{
     store::{CodexFallbackConfig, ModerationFallbackTarget},
     usage::MODERATION_FALLBACK_TRIGGER_HEADER,
@@ -9,6 +11,7 @@ use super::*;
 struct TargetFixture {
     calls: Arc<Mutex<Vec<(HeaderMap, serde_json::Value)>>>,
     first_status: u16,
+    first_error: Option<String>,
     second_status: u16,
     malformed_review: bool,
     first_stream_error: u16,
@@ -29,7 +32,7 @@ async fn target(
     if status >= 400 {
         return (
             StatusCode::from_u16(status).expect("valid key fallback fixture"),
-            Json(json!({"error":{"message":"fixture pool exhausted"}})),
+            Json(json!({"error":{"message":if model == "grok-4.7" { fixture.first_error.as_deref().unwrap_or("fixture pool exhausted") } else { "fixture pool exhausted" }}})),
         )
             .into_response();
     }

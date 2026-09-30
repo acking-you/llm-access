@@ -527,6 +527,10 @@ pub async fn dispatch_kiro_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
+    let automatic = request
+        .extensions()
+        .get::<super::request_fallback::AutomaticRequest>()
+        .cloned();
     if matches!(request.uri().path(), "/v1/models" | "/api/kiro-gateway/v1/models") {
         if request.method() == Method::GET {
             return match super::kiro_capabilities::public_models(&key, &deps).await {
@@ -554,6 +558,11 @@ pub async fn dispatch_kiro_proxy(
                 (fallback.request, fallback.kiro_snapshot_timing)
             },
         };
+    if let Some(automatic) = &automatic {
+        automatic
+            .stopped
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     let guard_deps = deps.clone();
     let ProviderDispatchDeps {
         route_store,
@@ -606,6 +615,16 @@ pub async fn dispatch_kiro_proxy(
     )
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
+    if let Some(automatic) = &automatic {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
+                "codex_request_chain":automatic.chain,
+                "kiro_key_route":{"mode":"native_pool", "fallback_enabled":true},
+            })
+            .to_string(),
+        );
+    }
     let mut thinking_guard_diagnostics = request
         .extensions()
         .get::<super::KiroThinkingGuardDiagnostics>()
@@ -635,6 +654,11 @@ pub async fn dispatch_kiro_proxy(
             "api_error",
             "route is not configured",
         );
+    }
+    if automatic.is_some() {
+        merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
+            "kiro_key_route":{"mode":"native_pool", "fallback_enabled":true, "capture_success_details":routes[0].full_request_logging_enabled},
+        }).to_string());
     }
     let rpm_started = Instant::now();
     normalize_kiro_rpm_limits(&mut routes);
@@ -1167,6 +1191,12 @@ pub async fn dispatch_kiro_proxy(
                     .body(Body::from(body.clone()))
                     .expect("replayable Kiro request should build");
                 *replay.headers_mut() = request_headers.clone();
+                if let Some(automatic) = &automatic {
+                    replay.extensions_mut().insert(automatic.clone());
+                }
+                if let Some(diagnostics) = &thinking_guard_diagnostics {
+                    replay.extensions_mut().insert(diagnostics.clone());
+                }
                 if let Some(response) = dispatch_anthropic_upstream_after_unsupported_kiro_model(
                     key.clone(),
                     replay,
@@ -1244,12 +1274,23 @@ pub async fn dispatch_kiro_proxy(
     let upstream_model_id = kiro_model_registry
         .upstream_model_id(&effective_model)
         .unwrap_or_else(|| effective_model.clone());
-    let key_permit = match try_acquire_key_permit(
-        &request_limiter,
-        &key,
-        routes[0].request_max_concurrency,
-        routes[0].request_min_start_interval_ms,
-    ) {
+    let permit_result = if let Some(automatic) = &automatic {
+        automatic.acquire_kiro_permit(
+            &request_limiter,
+            &key,
+            routes[0].request_max_concurrency,
+            routes[0].request_min_start_interval_ms,
+        )
+    } else {
+        try_acquire_key_permit(
+            &request_limiter,
+            &key,
+            routes[0].request_max_concurrency,
+            routes[0].request_min_start_interval_ms,
+        )
+        .map(Arc::new)
+    };
+    let key_permit = match permit_result {
         Ok(permit) => permit,
         Err(rejection) => return kiro_key_limit_response(&rejection),
     };
@@ -1274,6 +1315,9 @@ pub async fn dispatch_kiro_proxy(
         if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
         }
+    }
+    if let Some(automatic) = &automatic {
+        automatic.admit_kiro(key_permit.clone());
     }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
@@ -1708,7 +1752,14 @@ pub async fn dispatch_kiro_proxy(
                     &kiro_request_scheduler,
                 )
                 .await;
-                if should_failover && attempted_identities.len() < account_attempt_limit {
+                let next_model_ready = automatic
+                    .as_ref()
+                    .is_some_and(|request| request.next_layer_available)
+                    && matches!(failure.status.as_u16(), 502..=504);
+                if should_failover
+                    && !next_model_ready
+                    && attempted_identities.len() < account_attempt_limit
+                {
                     usage_meta.mark_failover();
                     continue;
                 }
@@ -2941,6 +2992,13 @@ fn classify_kiro_upstream_failure(
             .unwrap_or(KiroUpstreamFailureAction::Fatal);
     }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        let lower = body.to_ascii_lowercase();
+        if ["account is disabled", "account disabled", "account is suspended", "account suspended"]
+            .iter()
+            .any(|reason| lower.contains(reason))
+        {
+            return KiroUpstreamFailureAction::Fatal;
+        }
         let reason = serde_json::from_str::<serde_json::Value>(body)
             .ok()
             .and_then(|body| {
@@ -3068,6 +3126,11 @@ async fn call_kiro_generate_for_route_inner(
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let features = resolve_kiro_runtime_features(route, route_store).await;
+    let model_fallback = usage_meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .is_some_and(|value| value["kiro_key_route"]["fallback_enabled"] == true);
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
     let mut force_refresh = false;
@@ -3111,13 +3174,20 @@ async fn call_kiro_generate_for_route_inner(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
-                    let will_retry = attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    let will_retry = !model_fallback
+                        && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                         && usage_meta.kiro_same_account_retry_available();
                     record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
                         attempt + 1,
-                        if will_retry { "same_account" } else { "route_failure" },
+                        if will_retry {
+                            "same_account"
+                        } else if model_fallback {
+                            "model_chain"
+                        } else {
+                            "route_failure"
+                        },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -3137,7 +3207,8 @@ async fn call_kiro_generate_for_route_inner(
                     format!("kiro upstream transport failure: {err}"),
                     KiroRouteFailureKind::RetryNext,
                 ));
-                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                if !model_fallback
+                    && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
                         if headers_timeout {
@@ -3226,7 +3297,8 @@ async fn call_kiro_generate_for_route_inner(
                         .with_kind(KiroRouteFailureKind::RetryNext)
                         .with_retry_after(retry_after),
                 );
-                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                if !model_fallback
+                    && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && record_same_account_retry_and_sleep(
                         usage_meta,
                         SameAccountRetryReason::RetryableStatus,

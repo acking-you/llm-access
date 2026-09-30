@@ -112,6 +112,10 @@ async fn consume(
         Some(matches!(stop, Stop::Early | Stop::BeforeTerminal)),
         "{stop:?} {endpoint}"
     );
+    if kiro && matches!(stop, Stop::Early | Stop::BeforeTerminal) {
+        assert_eq!(event.status_code, 499);
+        assert_eq!(event.error_class.as_deref(), Some("downstream_disconnected"));
+    }
     if stop == Stop::AfterError {
         // The outer error envelope appends the usage ID after the provider's
         // byte counter. Successful streams are relayed without this rewrite.

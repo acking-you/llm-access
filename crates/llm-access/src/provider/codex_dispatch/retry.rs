@@ -18,12 +18,12 @@ use super::super::{
 
 const CODEX_HTTP_MAX_RETRIES: u64 = 4;
 
-pub(super) fn immediate_fallback_status(status: u16) -> bool {
+pub(in crate::provider) fn immediate_fallback_status(status: u16) -> bool {
     matches!(status, 429 | 502 | 503)
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct PrimaryRetryPolicy {
+pub(in crate::provider) struct PrimaryRetryPolicy {
     pub attempt_limit: usize,
     pub next_layer_available: bool,
 }

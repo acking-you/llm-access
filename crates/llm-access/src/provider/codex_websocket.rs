@@ -166,7 +166,7 @@ pub async fn codex_websocket_entry(
     }
     let ticket_fallback = match state.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => {
-            super::codex_dispatch::automatic::configured(&config, &key)
+            super::request_fallback::configured(&config, &key)
                 || (key.codex_turn_state_enabled
                     && config.codex_turn_state.state_fallback
                         == llm_access_core::store::TurnStateFallback::ModelChain)

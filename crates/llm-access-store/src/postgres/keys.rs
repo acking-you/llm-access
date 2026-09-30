@@ -1394,10 +1394,16 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.codex_fallback {
             anyhow::ensure!(
-                bundle.key.provider_type == core_store::PROVIDER_CODEX,
-                "codex_fallback is only supported for Codex keys"
+                matches!(bundle.key.provider_type.as_str(), "codex" | "kiro"),
+                "codex_fallback is only supported for Codex and Kiro keys"
             );
-            bundle.route.codex_fallback = value.normalize().map_err(anyhow::Error::msg)?;
+            bundle.route.codex_fallback =
+                if bundle.key.provider_type == core_store::PROVIDER_KIRO {
+                    value.normalize_for_kiro()
+                } else {
+                    value.normalize()
+                }
+                .map_err(anyhow::Error::msg)?;
         }
         if let Some(value) = patch.moderation_fallback_enabled {
             bundle.route.moderation_fallback_enabled = value;

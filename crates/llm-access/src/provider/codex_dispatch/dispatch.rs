@@ -96,7 +96,7 @@ pub async fn dispatch_codex_proxy(
         .cloned();
     let automatic = request
         .extensions()
-        .get::<super::automatic::AutomaticRequest>()
+        .get::<super::super::request_fallback::AutomaticRequest>()
         .cloned();
     let automatic_fallback = automatic.is_some();
     let review_deps = deps.clone();
@@ -141,7 +141,7 @@ pub async fn dispatch_codex_proxy(
     }
     if let Some(automatic) = request
         .extensions()
-        .get::<super::automatic::AutomaticRequest>()
+        .get::<super::super::request_fallback::AutomaticRequest>()
     {
         merge_routing_diagnostics_json(
             &mut usage_meta,

@@ -7,7 +7,7 @@
 //! endpoint and rewrites input_tokens from context-usage feedback before
 //! flushing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 use uuid::Uuid;
@@ -372,10 +372,9 @@ pub struct StreamContext {
     strip_thinking_leading_newline: bool,
     assistant_inline_thinking_extracted: bool,
     open_thinking_content: String,
-    completed_thinking_content: Option<String>,
-    completed_thinking_signature: Option<String>,
-    completed_upstream_thinking_signature: Option<String>,
-    completed_redacted_content: Option<String>,
+    content_blocks: BTreeMap<i32, serde_json::Value>,
+    upstream_reasoning_blocks: Vec<ReasoningContent>,
+    completed_thinking_blocks: usize,
     upstream_token_usage: Option<TokenUsage>,
     upstream_stop_details: Option<StopDetails>,
     upstream_stop_reason_observed: bool,
@@ -428,10 +427,9 @@ impl StreamContext {
             strip_thinking_leading_newline: false,
             assistant_inline_thinking_extracted: false,
             open_thinking_content: String::new(),
-            completed_thinking_content: None,
-            completed_thinking_signature: None,
-            completed_upstream_thinking_signature: None,
-            completed_redacted_content: None,
+            content_blocks: BTreeMap::new(),
+            upstream_reasoning_blocks: Vec::new(),
+            completed_thinking_blocks: 0,
             upstream_token_usage: None,
             upstream_stop_details: None,
             upstream_stop_reason_observed: false,
@@ -599,63 +597,26 @@ impl StreamContext {
         if !tool_uses.is_empty() {
             assistant = assistant.with_tool_uses(tool_uses);
         }
-        if let Some(redacted_content) = self.completed_redacted_content.clone() {
-            assistant = assistant.with_reasoning_content(ReasoningContent::RedactedContent {
-                redacted_content,
-            });
-        } else if let (Some(text), Some(signature)) = (
-            self.completed_thinking_content.clone(),
-            self.completed_upstream_thinking_signature.clone(),
-        ) {
-            assistant = assistant.with_reasoning_content(ReasoningContent::ReasoningText {
-                reasoning_text: ReasoningText {
-                    text,
-                    signature,
-                },
-            });
+        // Kiro history has one signed reasoning field. Multiple independently
+        // signed blocks cannot be merged or paired with another block's signature.
+        // The Anthropic response retains every block in content_blocks.
+        if self.completed_thinking_blocks == 1 {
+            if let Some(reasoning) = self.upstream_reasoning_blocks.first() {
+                assistant = assistant.with_reasoning_content(reasoning.clone());
+            }
         }
         assistant
     }
 
     pub fn final_content_blocks(&self) -> Vec<serde_json::Value> {
-        let assistant_content = self.final_assistant_text();
-        if let Some(data) = self.completed_redacted_content.as_ref() {
-            let mut blocks = vec![json!({
-                "type": "redacted_thinking",
-                "data": data,
-            })];
-            if !assistant_content.is_empty() {
-                blocks.push(json!({"type": "text", "text": assistant_content}));
-            }
-            return blocks;
+        if !self.content_blocks.is_empty() {
+            return self.content_blocks.values().cloned().collect();
         }
-        if self.thinking_enabled {
-            if let Some(thinking) = self.completed_thinking_content.as_ref() {
-                let signature = self
-                    .completed_thinking_signature
-                    .clone()
-                    .unwrap_or_else(|| {
-                        self.thinking_signature(
-                            thinking,
-                            self.completed_upstream_thinking_signature.as_deref(),
-                        )
-                    });
-                let mut blocks = vec![json!({
-                    "type": "thinking",
-                    "thinking": thinking,
-                    "signature": signature,
-                })];
-                if !assistant_content.is_empty() {
-                    blocks.push(json!({
-                        "type": "text",
-                        "text": assistant_content,
-                    }));
-                }
-                return blocks;
-            }
-        }
-
-        build_inline_thinking_content_blocks(&assistant_content, &self.model, self.thinking_enabled)
+        build_inline_thinking_content_blocks(
+            &self.final_assistant_text(),
+            &self.model,
+            self.thinking_enabled,
+        )
     }
 
     pub fn create_message_start_event(&self) -> serde_json::Value {
@@ -864,6 +825,11 @@ impl StreamContext {
         let mut events = Vec::new();
 
         if let Some(data) = redacted_content.filter(|value| !value.is_empty()) {
+            if let Some(index) = self.text_block_index.take() {
+                if let Some(stop) = self.state_manager.handle_content_block_stop(index) {
+                    events.push(stop);
+                }
+            }
             if self.in_thinking_block {
                 self.in_thinking_block = false;
                 self.thinking_extracted = true;
@@ -882,13 +848,24 @@ impl StreamContext {
             if let Some(stop) = self.state_manager.handle_content_block_stop(index) {
                 events.push(stop);
             }
-            self.completed_redacted_content = Some(data.to_string());
+            self.content_blocks
+                .insert(index, json!({"type":"redacted_thinking","data":data}));
+            self.upstream_reasoning_blocks
+                .push(ReasoningContent::RedactedContent {
+                    redacted_content: data.to_string(),
+                });
+            self.completed_thinking_blocks += 1;
             self.thinking_extracted = true;
             return events;
         }
 
         let text = text.filter(|value| !value.is_empty());
-        if text.is_some() && !self.in_thinking_block && !self.thinking_extracted {
+        if text.is_some() && !self.in_thinking_block {
+            if let Some(index) = self.text_block_index.take() {
+                if let Some(stop) = self.state_manager.handle_content_block_stop(index) {
+                    events.push(stop);
+                }
+            }
             let index = self.state_manager.next_block_index();
             self.thinking_block_index = Some(index);
             self.in_thinking_block = true;
@@ -1034,6 +1011,11 @@ impl StreamContext {
             index,
             json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
         ) {
+            let block = self.content_blocks.entry(index)
+                .or_insert_with(|| json!({"type":"text", "text":""}));
+            if let serde_json::Value::String(content) = &mut block["text"] {
+                content.push_str(text);
+            }
             events.push(event);
         }
         events
@@ -1046,11 +1028,14 @@ impl StreamContext {
         let Some(index) = self.thinking_block_index else {
             return Vec::new();
         };
-        self.open_thinking_content.push_str(thinking);
-        vec![SseEvent::new(
-            "content_block_delta",
+        let event = self.state_manager.handle_content_block_delta(
+            index,
             json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":thinking}}),
-        )]
+        );
+        if event.is_some() {
+            self.open_thinking_content.push_str(thinking);
+        }
+        event.into_iter().collect()
     }
 
     fn finalize_open_thinking_block(&mut self) -> Vec<SseEvent> {
@@ -1062,15 +1047,24 @@ impl StreamContext {
         signature_override: Option<&str>,
     ) -> Vec<SseEvent> {
         let mut events = Vec::new();
-        let Some(index) = self.thinking_block_index else {
+        let Some(index) = self.thinking_block_index.take() else {
             return events;
         };
 
         let thinking = std::mem::take(&mut self.open_thinking_content);
         let signature = self.thinking_signature(&thinking, signature_override);
-        self.completed_thinking_content = Some(thinking);
-        self.completed_thinking_signature = Some(signature.clone());
-        self.completed_upstream_thinking_signature = signature_override.map(str::to_string);
+        self.content_blocks
+            .insert(index, json!({"type":"thinking", "thinking":thinking, "signature":signature}));
+        self.completed_thinking_blocks += 1;
+        if let Some(signature) = signature_override {
+            self.upstream_reasoning_blocks
+                .push(ReasoningContent::ReasoningText {
+                    reasoning_text: ReasoningText {
+                        text: thinking,
+                        signature: signature.to_string(),
+                    },
+                });
+        }
         if let Some(event) = self.state_manager.handle_content_block_delta(
             index,
             json!({
@@ -1303,7 +1297,7 @@ impl StreamContext {
         }
 
         if self.thinking_enabled
-            && self.thinking_block_index.is_some()
+            && self.completed_thinking_blocks > 0
             && !self.state_manager.has_non_thinking_blocks()
         {
             self.state_manager.set_stop_reason("max_tokens");
@@ -1544,6 +1538,106 @@ mod tests {
         let blocks = context.final_content_blocks();
         assert_eq!(blocks[0]["thinking"], thinking);
         assert_eq!(blocks[0]["signature"], "upstream-signature");
+    }
+
+    #[test]
+    fn signed_reasoning_segments_use_new_blocks_and_preserve_all_content() {
+        let mut context = context(true);
+        let mut events = context.generate_initial_events();
+        events.extend(context.process_reasoning_content(Some("first"), Some("sig-first"), None));
+        events.extend(context.process_reasoning_content(Some("second"), None, None));
+        events.extend(context.process_assistant_response("interlude"));
+        events.extend(context.process_reasoning_content(Some("third"), Some("sig-third"), None));
+        events.extend(context.process_assistant_response("answer"));
+        events.extend(context.generate_final_events());
+        assert_block_lifecycle(&events);
+        let blocks = context.final_content_blocks();
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0]["thinking"], "first");
+        assert_eq!(blocks[0]["signature"], "sig-first");
+        assert_eq!(blocks[1]["thinking"], "second");
+        assert_eq!(blocks[2]["text"], "interlude");
+        assert_eq!(blocks[3]["thinking"], "third");
+        assert_eq!(blocks[3]["signature"], "sig-third");
+        assert_eq!(blocks[4]["text"], "answer");
+        assert!(context
+            .final_assistant_message()
+            .reasoning_content
+            .is_none());
+        assert_eq!(context.final_assistant_message().content, "interludeanswer");
+    }
+
+    #[test]
+    fn duplicate_signature_does_not_replace_completed_reasoning() {
+        let mut context = context(true);
+        context.generate_initial_events();
+        context.process_reasoning_content(Some("original"), Some("original-signature"), None);
+        assert!(context
+            .process_reasoning_content(None, Some("late-signature"), None)
+            .is_empty());
+        let blocks = context.final_content_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["thinking"], "original");
+        assert_eq!(blocks[0]["signature"], "original-signature");
+        assert!(context
+            .final_assistant_message()
+            .reasoning_content
+            .is_some());
+        let events = context.generate_final_events();
+        assert!(events
+            .iter()
+            .any(|e| e.data["delta"]["stop_reason"] == "max_tokens"));
+    }
+
+    #[test]
+    fn redacted_then_visible_reasoning_retains_both_blocks() {
+        let mut context = context(true);
+        let mut events = context.generate_initial_events();
+        events.extend(context.process_reasoning_content(None, None, Some("sealed")));
+        events.extend(context.process_reasoning_content(Some("visible"), Some("signature"), None));
+        events.extend(context.process_assistant_response("answer"));
+        events.extend(context.generate_final_events());
+        assert_block_lifecycle(&events);
+        assert_eq!(context.final_content_blocks()[0]["data"], "sealed");
+        assert_eq!(context.final_content_blocks()[1]["thinking"], "visible");
+    }
+
+    #[test]
+    fn text_redacted_and_text_preserve_wire_and_snapshot_order() {
+        let mut context = context(true);
+        let mut events = context.generate_initial_events();
+        events.extend(context.process_assistant_response("before"));
+        events.extend(context.process_reasoning_content(None, None, Some("sealed")));
+        events.extend(context.process_assistant_response("after"));
+        events.extend(context.generate_final_events());
+        assert_block_lifecycle(&events);
+        let blocks = context.final_content_blocks();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["text"], "before");
+        assert_eq!(blocks[1]["data"], "sealed");
+        assert_eq!(blocks[2]["text"], "after");
+    }
+
+    fn assert_block_lifecycle(events: &[super::SseEvent]) {
+        let mut started = std::collections::BTreeSet::new();
+        let mut open = std::collections::BTreeSet::new();
+        for event in events {
+            let index = event.data["index"].as_i64().unwrap_or(-1);
+            match event.event.as_str() {
+                "content_block_start" => {
+                    assert!(started.insert(index), "block index reused: {index}");
+                    assert!(open.insert(index));
+                },
+                "content_block_delta" => {
+                    assert!(open.contains(&index), "delta targets closed block: {index}")
+                },
+                "content_block_stop" => {
+                    assert!(open.remove(&index), "stop targets closed block: {index}")
+                },
+                "message_stop" => assert!(open.is_empty()),
+                _ => {},
+            }
+        }
     }
 
     #[test]

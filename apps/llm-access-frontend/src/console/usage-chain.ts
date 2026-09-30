@@ -67,9 +67,9 @@ export function requestChainRole(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
   const chain = object(diagnostics.codex_request_chain);
   if (!chain.chain_id) return "";
-  if (["codex_key_fallback_provider", "moderation_fallback_provider"].includes(String(diagnostics.special_request_type))) return "独立模型链 · Provider 内部调用";
+  if (["codex_key_fallback_provider", "kiro_key_fallback_provider", "moderation_fallback_provider"].includes(String(diagnostics.special_request_type))) return "独立模型链 · Provider 内部调用";
   const fallback = object(diagnostics.moderation_fallback_chain);
-  return typeof fallback.attempt === "number" ? `独立模型链 · 第 ${fallback.attempt} 个目标` : "Codex 主链尝试";
+  return typeof fallback.attempt === "number" ? `独立模型链 · 第 ${fallback.attempt} 个目标` : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 主链尝试" : "Codex 主链尝试";
 }
 
 /** Missing IDs can be unexecuted or not yet synchronized, never proof of failure. */
@@ -79,7 +79,7 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
     const status = Number(complete.status_code);
     const eventId = typeof complete.id === "string" ? complete.id : undefined;
     const count = requestChainAttempts(complete)!.length;
-    if (status === 499 || complete.downstream_disconnect === true) return { label: "请求已中断", description: "客户端在请求完成前断开连接；已执行的尝试保留在下方。", tone: "warning", eventId };
+    if (status === 499 || complete.downstream_disconnect === true) return { label: "请求已中断", description: "下游连接在请求完成前中断；可能是客户端取消、协议拒绝或传输故障，已执行的尝试保留在下方。", tone: "warning", eventId };
     if (status >= 200 && status < 300 && !complete.error_message && complete.stream_completed_cleanly !== false) return { label: count > 1 ? "整条请求成功 · Fallback 已完成" : "整条请求成功", description: `最终模型：${complete.mapped_model || complete.model || "未记录"} · HTTP ${status}。共 ${count} 次尝试，仅计为一次请求。`, tone: "success", eventId };
     return { label: "整条请求失败", description: `最终 HTTP ${status}。下方保留各次尝试及失败原因。`, tone: "danger", eventId };
   }

@@ -97,6 +97,7 @@ struct ReplayableRequest {
     headers: HeaderMap,
     body: Bytes,
     thinking_guard_diagnostics: Option<super::KiroThinkingGuardDiagnostics>,
+    automatic: Option<super::request_fallback::AutomaticRequest>,
 }
 
 impl ReplayableRequest {
@@ -108,6 +109,9 @@ impl ReplayableRequest {
             .body(Body::from(self.body.clone()))
             .expect("replayable provider request should build");
         *request.headers_mut() = self.headers.clone();
+        if let Some(automatic) = self.automatic.clone() {
+            request.extensions_mut().insert(automatic);
+        }
         if let Some(diagnostics) = self.thinking_guard_diagnostics.clone() {
             request.extensions_mut().insert(diagnostics);
         }
@@ -130,6 +134,7 @@ struct DirectAnthropicDispatchContext<'a> {
     request_headers: &'a HeaderMap,
     request_body: &'a Bytes,
     deps: &'a ProviderDispatchDeps,
+    automatic: Option<&'a super::request_fallback::AutomaticRequest>,
 }
 
 #[derive(Clone)]
@@ -255,7 +260,14 @@ async fn dispatch_model_channel_preference_before_kiro(
         version: parts.version,
         headers: parts.headers,
         body,
-        thinking_guard_diagnostics: None,
+        thinking_guard_diagnostics: parts
+            .extensions
+            .get::<super::KiroThinkingGuardDiagnostics>()
+            .cloned(),
+        automatic: parts
+            .extensions
+            .get::<super::request_fallback::AutomaticRequest>()
+            .cloned(),
     };
     let Some(model) = peek_request_model(&replay.body) else {
         return kiro_pool_fallback(replay.rebuild(), &kiro_snapshot_timing);
@@ -369,6 +381,10 @@ async fn dispatch_anthropic_upstream_routes(
     fallback_to_kiro: bool,
     kiro_snapshot_timing: KiroRouteResolveTiming,
 ) -> AnthropicUpstreamDispatchOutcome {
+    let automatic = request
+        .extensions()
+        .get::<super::request_fallback::AutomaticRequest>()
+        .cloned();
     let thinking_guard_diagnostics = request
         .extensions()
         .get::<super::KiroThinkingGuardDiagnostics>()
@@ -395,6 +411,7 @@ async fn dispatch_anthropic_upstream_routes(
         headers,
         body,
         thinking_guard_diagnostics,
+        automatic,
     };
     let mut usage_meta = ProviderUsageMetadata::from_request_parts(
         &replay.method,
@@ -502,6 +519,7 @@ async fn dispatch_anthropic_upstream_routes(
         request_headers: &replay.headers,
         request_body: &replay.body,
         deps: &deps,
+        automatic: replay.automatic.as_ref(),
     };
     let preference_model =
         if authoritative_target { effective_model.as_str() } else { original_model.as_str() };
@@ -987,12 +1005,23 @@ async fn dispatch_one_route(
     usage_meta: &mut ProviderUsageMetadata,
     thinking_guard_diagnostics: &mut Option<super::KiroThinkingGuardDiagnostics>,
 ) -> Result<axum::response::Response, RpmLimitRejection> {
-    let key_permit = match try_acquire_key_permit(
-        &context.deps.request_limiter,
-        context.key,
-        route.request_max_concurrency,
-        route.request_min_start_interval_ms,
-    ) {
+    let permit_result = if let Some(automatic) = context.automatic {
+        automatic.acquire_kiro_permit(
+            &context.deps.request_limiter,
+            context.key,
+            route.request_max_concurrency,
+            route.request_min_start_interval_ms,
+        )
+    } else {
+        try_acquire_key_permit(
+            &context.deps.request_limiter,
+            context.key,
+            route.request_max_concurrency,
+            route.request_min_start_interval_ms,
+        )
+        .map(Arc::new)
+    };
+    let key_permit = match permit_result {
         Ok(permit) => permit,
         Err(rejection) => return Ok(kiro_key_limit_response(&rejection)),
     };
@@ -1027,6 +1056,9 @@ async fn dispatch_one_route(
         }
     }
 
+    if let Some(automatic) = context.automatic {
+        automatic.admit_kiro(key_permit.clone());
+    }
     let upstream_url = match build_messages_url(&route.base_url) {
         Ok(url) => url,
         Err(err) => {
@@ -1172,7 +1204,7 @@ async fn dispatch_one_route(
             route.clone(),
             usage_meta.clone(),
             upstream_body,
-            vec![key_permit, channel_permit],
+            vec![key_permit, Arc::new(channel_permit)],
         ));
     }
 
@@ -1267,7 +1299,7 @@ fn build_streaming_downstream_response(
     route: ProviderAnthropicUpstreamRoute,
     mut usage_meta: ProviderUsageMetadata,
     upstream_body: Bytes,
-    permits: Vec<LimitPermit>,
+    permits: Vec<Arc<LimitPermit>>,
 ) -> axum::response::Response {
     let mut body_stream = response.bytes_stream();
     let body = stream! {

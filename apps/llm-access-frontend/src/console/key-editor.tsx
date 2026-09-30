@@ -179,6 +179,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
       codex_image_standalone_generation_enabled: draft.codexImageStandaloneGenerationEnabled,
       codex_image_direct_generation_enabled: draft.codexImageDirectGenerationEnabled,
     } : provider === "kiro" ? {
+      codex_fallback: draft.codexFallback,
       preferred_pool_strategy: draft.preferredPoolStrategy,
       kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
       kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
@@ -479,7 +480,7 @@ export function KeyEditor(props: KeyEditorProps) {
         </div>
       </section>
 
-      {props.provider === "codex" ? <CodexFallbackEditor value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}
+      {props.provider === "codex" || props.provider === "kiro" ? <CodexFallbackEditor provider={props.provider} value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}
 
       <section className="console-key-section">
         <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>配置当前 Key 的其他功能与诊断选项。</p></div></div>

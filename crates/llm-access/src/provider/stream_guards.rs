@@ -452,8 +452,29 @@ impl Drop for KiroStreamRecordGuard {
         }
         match self.state {
             StreamRecordState::Completed => {},
-            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
-            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
+            StreamRecordState::Pending => {
+                self.usage_meta.mark_downstream_disconnect();
+                if self.status.is_success() {
+                    self.status = StatusCode::from_u16(499).expect("valid disconnect status");
+                    self.usage_meta
+                        .capture_error_class("downstream_disconnected");
+                    capture_error_message(
+                        &mut self.usage_meta,
+                        "Downstream disconnected before the response stream completed",
+                    );
+                }
+            },
+            StreamRecordState::InternalFailure => {
+                self.usage_meta.mark_stream_internal_incomplete();
+                if self.status.is_success() {
+                    self.status = StatusCode::BAD_GATEWAY;
+                    self.usage_meta.capture_error_class("stream_incomplete");
+                    capture_error_message(
+                        &mut self.usage_meta,
+                        "Response stream ended before completion",
+                    );
+                }
+            },
         }
         self.commit_record(self.current_usage_summary());
     }

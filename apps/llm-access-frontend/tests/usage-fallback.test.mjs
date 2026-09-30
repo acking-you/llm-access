@@ -169,3 +169,16 @@ test("Codex fallback exposes its observation-only billing scope and target usage
   assert.equal(result.targetModel, "grok-4.6");
   assert.equal(result.sourceEventId, trace.source_usage_event_id);
 });
+
+test("Kiro infrastructure fallback has source and provider roles without a moderation label", () => {
+  const kiroTrace = { ...trace, source_provider: "kiro", trigger: "kiro_primary_error", review_id: "" };
+  const result = moderationFallback({ ...source, routing_diagnostics_json: { special_request_type: "kiro_key_fallback", moderation_fallback: { target_model: "gemini", trace: kiroTrace } } });
+  assert.equal(result.role, "source");
+  assert.equal(result.trigger, "kiro_primary_error");
+  assert.equal(result.reviewId, "");
+  assert.match(result.label, /Kiro 主链路回退/);
+  const inner = moderationFallback({ ...provider, routing_diagnostics_json: { special_request_type: "kiro_key_fallback_provider", moderation_fallback: kiroTrace } });
+  assert.equal(inner.role, "provider");
+  assert.equal(inner.sourceProvider, "kiro");
+  assert.match(inner.label, /Kiro 主链路回退/);
+});

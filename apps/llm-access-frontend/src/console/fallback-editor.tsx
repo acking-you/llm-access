@@ -46,16 +46,18 @@ const json = (value: unknown) => value as JsonObject;
 
 export default function GraphEditor({
   initial,
+  provider = "codex",
   legacy,
   onClose,
   onApply,
 }: {
   initial: RouteGraph;
+  provider?: "codex" | "kiro";
   legacy: boolean;
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
 }) {
-  const [graph, setGraph] = useState(() => explicitGraph(initial));
+  const [graph, setGraph] = useState(() => provider === "kiro" ? { ...initial, start_from_graph: false } : explicitGraph(initial));
   const [selected, setSelected] = useState(
     initial.stages[0]?.nodes[0]?.id ?? "",
   );
@@ -418,7 +420,7 @@ export default function GraphEditor({
             <Plus size={15} />
             添加 fallback 层
           </button>
-          {!graph.stages.some((stage) =>
+          {provider !== "kiro" && !graph.stages.some((stage) =>
             stage.nodes.some((node) => node.provider_type === "codex"),
           ) && (
             <button
@@ -471,6 +473,7 @@ export default function GraphEditor({
         )}
         <div className="fb-body">
           <FallbackCanvas
+            entryLabel={provider === "kiro" ? "Kiro 故障入口" : "Codex API"}
             graph={graph}
             model={model}
             selected={selected}

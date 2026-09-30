@@ -33,12 +33,12 @@ use crate::moderation::{
 };
 
 #[derive(Clone)]
-pub(super) struct GraphAdmitted {
+pub(in crate::provider) struct GraphAdmitted {
     pub permit: Arc<LimitPermit>,
     pub diagnostics: Value,
 }
 
-pub(super) async fn check(
+pub(in crate::provider) async fn check(
     key: &AuthenticatedKey,
     parts: &Parts,
     body: &Bytes,

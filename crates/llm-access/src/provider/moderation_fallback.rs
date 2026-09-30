@@ -218,6 +218,7 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
         trigger: match diagnostics["codex_key_route"]["trigger"].as_str() {
             Some("turn_state_unavailable") => "turn_state_unavailable",
             Some("codex_primary_error") => "codex_primary_error",
+            Some("kiro_primary_error") => "kiro_primary_error",
             _ if input.key.codex_fallback.enabled
                 && input.usage_meta.structured_review_context.is_some() =>
             {
@@ -655,6 +656,11 @@ async fn dispatch_fallback_attempt(
             status,
             &trace.source_usage_event_id,
         );
+        response.extensions_mut().insert(
+            llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails {
+                message: String::from_utf8_lossy(&response_body).into_owned(),
+            },
+        );
         if let Some(retry_after) = response_headers.get(header::RETRY_AFTER) {
             response
                 .headers_mut()
@@ -1073,7 +1079,7 @@ fn merge_fallback_diagnostics(
     merge_routing_diagnostics_json(
         meta,
         &json!({
-            "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else { "codex_key_fallback" },
+            "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else if trace.source_provider == "kiro" { "kiro_key_fallback" } else { "codex_key_fallback" },
             "billing_scope": if trace.source_provider == "codex" { "fallback_observation" } else { "source_key_fallback" },
             "moderation_fallback": {
                 "attempted": true,
@@ -1337,7 +1343,15 @@ fn fallback_error_response(
         // legacy user-facing phrase (for example, 402 -> "Quota exceeded.").
         // Fallback errors need the stable correlation id in the public body,
         // so build the already-sanitized envelope directly here.
-        ProtocolFamily::Anthropic => anthropic_json_error(status, "api_error", &message),
+        ProtocolFamily::Anthropic => anthropic_json_error(
+            status,
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "invalid_request_error"
+            } else {
+                "api_error"
+            },
+            &message,
+        ),
     };
     if let Ok(value) = header::HeaderValue::from_str(usage_id) {
         response.headers_mut().insert("x-llm-usage-id", value);
@@ -1348,7 +1362,11 @@ fn fallback_error_response(
 fn fallback_public_error(status: StatusCode, usage_id: &str) -> String {
     format!(
         "{} (usage id: {usage_id})",
-        llm_access_managed_protocol::anthropic::error::public_upstream_error_message(status),
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            "Prompt is too long: request exceeds the selected model context window or size limit."
+        } else {
+            llm_access_managed_protocol::anthropic::error::public_upstream_error_message(status)
+        },
     )
 }
 

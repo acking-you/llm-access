@@ -186,6 +186,8 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         routing_diagnostics["special_request_type"] = serde_json::Value::String(
             if trace.trigger == "moderation" {
                 "moderation_fallback_provider"
+            } else if trace.source_provider == "kiro" {
+                "kiro_key_fallback_provider"
             } else {
                 "codex_key_fallback_provider"
             }

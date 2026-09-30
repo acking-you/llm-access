@@ -24,7 +24,9 @@ const json = (value: unknown) => value as JsonObject;
 export function CodexFallbackEditor({
   value,
   onChange,
+  provider = "codex",
 }: {
+  provider?: "codex" | "kiro";
   value: JsonObject;
   onChange: (value: JsonObject) => void;
 }) {
@@ -47,9 +49,10 @@ export function CodexFallbackEditor({
           {graph ? "打开编排画布" : "转换并编辑路由图"}
         </button>
       </div>
+      {provider === "kiro" && <label className="console-checkbox"><input type="checkbox" checked={value.enabled === true} onChange={event => onChange({ ...value, enabled: event.target.checked })} />启用 Kiro 故障 Fallback<small>当前上游失败后按下方链路切换模型；无法在当前节点重试的错误也进入下一层。本地请求校验失败、内容安全拒绝和客户端断开终止请求。</small></label>}
       <div className="fb-summary-chain">
         <span>
-          {graph?.start_from_graph ? "Codex API 入口" : "Codex 主账号池"}
+          {provider === "kiro" ? "Kiro 主账号池" : graph?.start_from_graph ? "Codex API 入口" : "Codex 主账号池"}
         </span>
         <ArrowDown size={15} />
         {graph
@@ -80,6 +83,7 @@ export function CodexFallbackEditor({
             }
           >
             <GraphEditor
+              provider={provider}
               initial={initial}
               legacy={!graph}
               onClose={() => setOpen(false)}

@@ -2280,3 +2280,26 @@ fn codex_turn_state_creation_requires_explicit_opt_in() {
         assert_eq!(request.codex_turn_state_enabled, enabled);
     }
 }
+
+#[test]
+fn normalize_kiro_key_patch_preserves_fallback_and_validates_deadline() {
+    let config = llm_access_core::store::CodexFallbackConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
+        codex_fallback: Some(config.clone()),
+        ..empty_key_patch_request()
+    })
+    .expect("valid Kiro fallback");
+    assert_eq!(patch.codex_fallback, Some(config.clone()));
+    let invalid = llm_access_core::store::CodexFallbackConfig {
+        first_output_timeout_seconds: Some(0),
+        ..config
+    };
+    assert!(normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
+        codex_fallback: Some(invalid),
+        ..empty_key_patch_request()
+    })
+    .is_err());
+}

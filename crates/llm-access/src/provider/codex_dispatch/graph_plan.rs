@@ -7,18 +7,18 @@ use llm_access_core::store::{AuthenticatedKey, FallbackGraph};
 use serde_json::{json, Value};
 
 #[derive(Clone)]
-pub(super) enum Segment {
+pub(in crate::provider) enum Segment {
     Native(Option<Value>),
     External(Option<FallbackGraph>),
 }
 
 impl Segment {
-    pub(super) fn is_native(&self) -> bool {
+    pub(in crate::provider) fn is_native(&self) -> bool {
         matches!(self, Self::Native(_))
     }
 }
 
-pub(super) fn plan(key: &AuthenticatedKey) -> Result<VecDeque<Segment>, &'static str> {
+pub(in crate::provider) fn plan(key: &AuthenticatedKey) -> Result<VecDeque<Segment>, &'static str> {
     let Some(graph) = key
         .codex_fallback
         .graph

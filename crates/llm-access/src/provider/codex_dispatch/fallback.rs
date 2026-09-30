@@ -27,11 +27,11 @@ use super::{
     },
     dispatch::prepare_codex_moderation_fallback,
 };
-pub(super) async fn dispatch(
+pub(in crate::provider) async fn dispatch(
     mut key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
-    automatic: super::automatic::AutomaticRequest,
+    automatic: super::super::request_fallback::AutomaticRequest,
 ) -> Response {
     key.codex_fallback.enabled = true;
     let graph_admitted = request

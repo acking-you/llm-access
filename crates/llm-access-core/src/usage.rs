@@ -84,11 +84,12 @@ pub const REQUEST_CHAIN_HEADER: &str = "x-llm-access-request-chain";
 /// Stable parent/child identity shared by both sides of one fallback request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModerationFallbackTrace {
-    /// Full request ownership and source-attempt links, when routed by Codex.
+    /// Full request ownership and source-attempt links, when routed by Codex or
+    /// Kiro.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_chain: Option<UsageRequestChain>,
     /// moderation, key_route, key_route_review, turn_state_unavailable, or
-    /// codex_primary_error.
+    /// codex_primary_error or kiro_primary_error.
     #[serde(default = "default_fallback_trigger")]
     pub trigger: String,
     /// Logical fallback invocation id.

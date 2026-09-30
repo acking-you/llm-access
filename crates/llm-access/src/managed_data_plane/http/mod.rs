@@ -444,14 +444,17 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
             Some("key_route_review") => "key_route_review",
             Some("turn_state_unavailable") => "turn_state_unavailable",
             Some("codex_primary_error") => "codex_primary_error",
+            Some("kiro_primary_error") => "kiro_primary_error",
             _ => return None,
         };
-    let review_id =
-        if !matches!(trigger, "key_route" | "turn_state_unavailable" | "codex_primary_error") {
-            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
-        } else {
-            bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
-        };
+    let review_id = if !matches!(
+        trigger,
+        "key_route" | "turn_state_unavailable" | "codex_primary_error" | "kiro_primary_error"
+    ) {
+        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
+    } else {
+        bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
+    };
     let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
     let source_provider =
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
@@ -1074,6 +1077,7 @@ mod tests {
             "key_route_review",
             "turn_state_unavailable",
             "codex_primary_error",
+            "kiro_primary_error",
         ] {
             headers.insert(
                 llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER,

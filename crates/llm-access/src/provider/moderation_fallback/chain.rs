@@ -259,6 +259,16 @@ impl Chain {
             "node_attempt": self.node_attempt + 1,
             "managed_route_id": managed_route.map(|route| &route.id),
         }));
+        if self.input.provider_type == ProviderType::Kiro
+            && self.input.key.codex_fallback.enabled
+            && !super::super::request_fallback::kiro::allows_failure(status, &message)
+        {
+            self.terminated = true;
+            if let Some(stopped) = &self.input.config.stopped {
+                stopped.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return;
+        }
         if let Some(node) = &self.targets[self.active_index].node {
             let policy = &node.policy;
             if policy.retry_statuses.contains(&status) && self.node_attempt < policy.retries {
@@ -380,6 +390,12 @@ fn response_retry_after(response: &Response) -> Option<Duration> {
 
 async fn rejection(response: Response) -> (u16, String) {
     let status = response.status().as_u16();
+    if let Some(details) = response
+        .extensions()
+        .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>(
+    ) {
+        return (status, details.message.clone());
+    }
     let body = tokio::time::timeout(
         FALLBACK_BODY_IDLE_TIMEOUT,
         axum::body::to_bytes(response.into_body(), MAX_FALLBACK_RESPONSE_BYTES),

@@ -79,3 +79,12 @@ test("complete request exposes embedded attempts without fetching nonexistent Us
   assert.deepEqual(calls, ["root"]);
   assert.equal(requestChainOutcome(fromProvider).eventId, "root");
 });
+
+
+test("Kiro request chains identify the native pool and incomplete outcomes", () => {
+  const row = { ...attempt(0, 502), provider_type: "kiro" };
+  assert.equal(requestChainRole(row), "Kiro 主链尝试");
+  assert.equal(requestChainRole({ ...row, provider_type: undefined, routing_diagnostics_json: { ...row.routing_diagnostics_json, kiro_key_route: { mode: "native_pool" } } }), "Kiro 主链尝试");
+  const incomplete = { ...row, status_code: 200, stream_completed_cleanly: false, routing_diagnostics_json: { codex_request_chain: { chain_id: "c", record_kind: "request", attempts: [row] } } };
+  assert.equal(requestChainOutcome([incomplete]).tone, "danger");
+});

@@ -333,3 +333,79 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
         );
     }
 }
+
+#[tokio::test]
+async fn kiro_fallback_round_trips_admin_hot_auth_and_restart() {
+    use llm_access_core::store::{AdminKeyPatch, CodexFallbackConfig};
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    seed_test_key_bundle(&url).await.expect("fixture");
+    SqlxClient::connect(&url)
+        .await
+        .expect("test database")
+        .batch_execute(
+            "UPDATE llm_keys SET provider_type = 'kiro', protocol_family = 'anthropic' WHERE \
+             key_id = 'key-1'",
+        )
+        .await
+        .expect("Kiro fixture");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    repo.attach_local_dispatch(crate::local_dispatch_cache::LocalDispatchCache::empty());
+    let updated_at = repo
+        .get_admin_key("key-1")
+        .await
+        .expect("read")
+        .expect("key")
+        .updated_at;
+    assert!(
+        !repo
+            .authenticate_bearer_secret("secret")
+            .await
+            .expect("auth")
+            .expect("key")
+            .codex_fallback
+            .enabled
+    );
+    for enabled in [true, false] {
+        let expected = CodexFallbackConfig {
+            enabled,
+            first_output_timeout_seconds: Some(7),
+            ..Default::default()
+        };
+        let saved = repo
+            .patch_admin_key("key-1", AdminKeyPatch {
+                codex_fallback: Some(expected.clone()),
+                updated_at_ms: updated_at + if enabled { 1 } else { 2 },
+                ..Default::default()
+            })
+            .await
+            .expect("patch")
+            .expect("key");
+        assert_eq!(saved.codex_fallback, expected);
+        let restarted = PostgresControlRepository::connect(&url, None)
+            .await
+            .expect("restart");
+        for current in [&repo, &restarted] {
+            let auth = current
+                .authenticate_bearer_secret("secret")
+                .await
+                .expect("auth")
+                .expect("key");
+            assert_eq!(auth.provider_type, "kiro");
+            assert_eq!(auth.codex_fallback, expected);
+            let listed = current
+                .list_admin_keys_page(Some("kiro"), AdminPageRequest {
+                    limit: 10,
+                    offset: 0,
+                })
+                .await
+                .expect("inventory");
+            assert_eq!(listed.keys[0].codex_fallback, expected);
+        }
+    }
+}

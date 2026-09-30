@@ -13,6 +13,7 @@ import { useWireDrag } from "./fallback-wire-drag";
 import { useFallbackConnections } from "./fallback-connections";
 
 interface CanvasProps {
+  entryLabel?: string;
   graph: RouteGraph;
   model: string;
   selected: string;
@@ -27,6 +28,7 @@ interface CanvasProps {
 }
 
 export function FallbackCanvas({
+  entryLabel = "Codex API",
   graph,
   model,
   selected,
@@ -95,12 +97,12 @@ export function FallbackCanvas({
         </svg>
         <div className="fb-primary">
           <span className="fb-node-kicker">API REQUEST · 请求入口</span>
-          <strong>Codex API</strong>
+          <strong>{entryLabel}</strong>
           <small>从连接的节点开始，可优先选择任意服务</small>
           <button
             type="button"
             data-port={`${API_ENTRY}:out`}
-            aria-label="连接 Codex 入口"
+            aria-label={`连接 ${entryLabel}`}
             className={`fb-port out ${connectFrom === API_ENTRY ? "active" : ""}`}
             {...wire.handlers(API_ENTRY)}
             onClick={() => {

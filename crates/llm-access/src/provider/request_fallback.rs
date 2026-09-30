@@ -1,4 +1,4 @@
-//! One owner for Codex primary failure, model fallback and request-log
+//! Shared owner for native-provider failures, model fallback and request-log
 //! identity.
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -23,10 +23,10 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{
-    super::{errors::summarize_error_bytes, ProviderDispatchDeps},
-    graph_plan::Segment,
+    codex_dispatch::graph_plan::Segment, errors::summarize_error_bytes, ProviderDispatchDeps,
 };
 
+pub(super) mod kiro;
 mod usage;
 
 #[derive(Clone)]
@@ -39,9 +39,33 @@ pub(crate) struct AutomaticRequest {
     pub progress: Arc<Mutex<usize>>,
     pub stopped: Arc<AtomicBool>,
     pub next_layer_available: bool,
+    pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
 }
 
 impl AutomaticRequest {
+    pub fn acquire_kiro_permit(
+        &self,
+        limiter: &Arc<super::RequestLimiter>,
+        key: &AuthenticatedKey,
+        concurrency: Option<u64>,
+        interval: Option<u64>,
+    ) -> Result<Arc<super::LimitPermit>, super::LimitRejection> {
+        let mut permit = self.kiro_permit.lock();
+        if let Some(held) = permit.as_ref() {
+            return Ok(held.clone());
+        }
+        let acquired =
+            Arc::new(super::limiter::try_acquire_key_permit(limiter, key, concurrency, interval)?);
+        *permit = Some(acquired.clone());
+        Ok(acquired)
+    }
+
+    pub fn admit_kiro(&self, permit: Arc<super::LimitPermit>) {
+        *self.kiro_permit.lock() = Some(permit);
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn reserve_primary_successor(&self) {
         let index = self.chain.attempt + 1;
         let id = format!("llm-usage-{}-primary-{index}", self.chain.chain_id);
@@ -95,11 +119,14 @@ pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) ->
     })
 }
 
-fn supported(request: &Request<Body>) -> bool {
+fn supported(key: &AuthenticatedKey, request: &Request<Body>) -> bool {
+    if key.provider_type == "kiro" {
+        return request.method() == axum::http::Method::POST
+            && super::kiro_protocol::normalized_kiro_messages_path(request.uri().path()).is_some();
+    }
     request.method() == axum::http::Method::POST
         && matches!(
-            super::super::codex_auth::normalized_codex_gateway_path(request.uri().path())
-                .as_deref(),
+            super::codex_auth::normalized_codex_gateway_path(request.uri().path()).as_deref(),
             Some(
                 "/v1/responses"
                     | "/v1/responses/compact"
@@ -114,25 +141,96 @@ fn supported(request: &Request<Body>) -> bool {
 pub async fn dispatch_codex_proxy(
     key: AuthenticatedKey,
     request: Request<Body>,
+    deps: ProviderDispatchDeps,
+) -> Response {
+    dispatch_proxy(key, request, deps).await
+}
+
+pub async fn dispatch_kiro_proxy(
+    key: AuthenticatedKey,
+    request: Request<Body>,
+    deps: ProviderDispatchDeps,
+) -> Response {
+    if !key.codex_fallback.enabled || !supported(&key, &request) {
+        return Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await;
+    }
+    dispatch_proxy(key, request, deps).await
+}
+
+fn provider_type(key: &AuthenticatedKey) -> ProviderType {
+    if key.provider_type == "kiro" {
+        ProviderType::Kiro
+    } else {
+        ProviderType::Codex
+    }
+}
+
+fn endpoint(key: &AuthenticatedKey, path: &str) -> String {
+    if key.provider_type == "kiro" {
+        super::kiro_protocol::normalized_kiro_messages_path(path)
+            .unwrap_or(path)
+            .to_string()
+    } else {
+        super::codex_auth::normalized_codex_gateway_path(path).unwrap_or_else(|| path.into())
+    }
+}
+
+fn request_error(key: &AuthenticatedKey, status: StatusCode, message: &str) -> Response {
+    if key.provider_type == "kiro" {
+        return super::errors::anthropic_json_error(
+            status,
+            if status.is_client_error() { "invalid_request_error" } else { "api_error" },
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                "Prompt is too long: request exceeds the gateway size limit. Reduce the \
+                 conversation to fit the context window."
+            } else {
+                message
+            },
+        );
+    }
+    (status, message.to_owned()).into_response()
+}
+
+async fn native_dispatch(
+    key: AuthenticatedKey,
+    request: Request<Body>,
+    deps: ProviderDispatchDeps,
+) -> Response {
+    if key.provider_type == "kiro" {
+        Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await
+    } else {
+        Box::pin(super::codex_dispatch::dispatch::dispatch_codex_proxy(key, request, deps)).await
+    }
+}
+
+async fn dispatch_proxy(
+    key: AuthenticatedKey,
+    request: Request<Body>,
     mut deps: ProviderDispatchDeps,
 ) -> Response {
     let config = match deps.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
         Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "Codex runtime configuration is unavailable")
-                .into_response()
+            return request_error(
+                &key,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Runtime configuration is unavailable",
+            )
         },
     };
+    if key.provider_type == "kiro" && !configured(&config, &key) {
+        return native_dispatch(key, request, deps).await;
+    }
     // Installations without a configured model service retain their native
     // route. Enabling ticket injection still requires its configured fallback.
-    if !supported(&request)
+    if !supported(&key, &request)
         || (!configured(&config, &key)
             && !(key.codex_turn_state_enabled
                 && config.codex_turn_state.state_fallback
                     == llm_access_core::store::TurnStateFallback::ModelChain)
             && !key.codex_fallback.enabled)
     {
-        return super::dispatch::dispatch_codex_proxy(key, request, deps).await;
+        return native_dispatch(key, request, deps).await;
     }
     if request
         .headers()
@@ -141,19 +239,28 @@ pub async fn dispatch_codex_proxy(
         .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > config.max_request_body_bytes)
     {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "request body is too large").into_response();
+        return request_error(&key, StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
+    }
+    if key.provider_type == "kiro" {
+        if let Err(message) = key.codex_fallback.clone().normalize_for_kiro() {
+            return super::kiro_error::kiro_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
+            );
+        }
     }
     let explicit = key
         .codex_fallback
         .graph
         .as_ref()
         .is_some_and(|graph| graph.start_from_graph);
-    let mut segments = match super::graph_plan::plan(&key) {
+    let mut segments = match super::codex_dispatch::graph_plan::plan(&key) {
         Ok(plan) => plan,
-        Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
+        Err(message) => return request_error(&key, StatusCode::BAD_REQUEST, message),
     };
     let Some(segment) = segments.pop_front() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph").into_response();
+        return request_error(&key, StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph");
     };
     let (mut parts, body) = request.into_parts();
     let body =
@@ -162,11 +269,38 @@ pub async fn dispatch_codex_proxy(
         {
             Ok(body) => body,
             Err(_) => {
-                return (StatusCode::BAD_REQUEST, "request body is too large").into_response()
+                return request_error(
+                    &key,
+                    if key.provider_type == "kiro" {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    },
+                    "request body is too large",
+                )
             },
         };
+    if key.provider_type == "kiro" {
+        let model = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value["model"].as_str().map(str::to_owned));
+        if key.codex_fallback.graph.as_ref().is_some_and(|graph| {
+            !graph
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.nodes)
+                .any(|node| {
+                    node.matching_model(model.as_deref().unwrap_or_default())
+                        .is_some()
+                })
+        }) {
+            return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
+        }
+    }
     if explicit {
-        match super::graph_admission::check(&key, &parts, &body, &config, &deps).await {
+        match super::codex_dispatch::graph_admission::check(&key, &parts, &body, &config, &deps)
+            .await
+        {
             Ok(admitted) => {
                 parts.extensions.insert(admitted);
             },
@@ -180,7 +314,7 @@ pub async fn dispatch_codex_proxy(
     ))
         .map(|index| format!("llm-usage-{id}-{index}"))
         .collect();
-    if let Some(root) = super::super::request_usage::current_id() {
+    if let Some(root) = super::request_usage::current_id() {
         ids[0] = root;
     }
     let chain = UsageRequestChain {
@@ -193,8 +327,7 @@ pub async fn dispatch_codex_proxy(
     };
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
-    let endpoint = super::super::codex_auth::normalized_codex_gateway_path(parts.uri.path())
-        .unwrap_or_else(|| parts.uri.path().into());
+    let endpoint = endpoint(&key, parts.uri.path());
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -211,14 +344,12 @@ pub async fn dispatch_codex_proxy(
         base: UsageEvent {
             event_id: chain.request_usage_event_id.clone(),
             created_at_ms: chrono::Utc::now().timestamp_millis(),
-            provider_type: ProviderType::Codex,
+            provider_type: provider_type(&key),
             key_id: key.key_id.clone(),
             key_name: key.key_name.clone(),
             request_method: parts.method.to_string(),
             request_url: parts.uri.to_string(),
-            protocol_family: super::super::codex_auth::codex_protocol_family_for_endpoint(
-                &endpoint,
-            ),
+            protocol_family: super::codex_auth::codex_protocol_family_for_endpoint(&endpoint),
             endpoint,
             request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
             request_headers_json: llm_access_codex::request::serialize_headers_json(&parts.headers),
@@ -232,13 +363,20 @@ pub async fn dispatch_codex_proxy(
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
         chain,
-        trigger: "codex_primary_error",
+        trigger: if key.provider_type == "kiro" {
+            "kiro_primary_error"
+        } else {
+            "codex_primary_error"
+        },
         diagnostics: json!({}),
         pool: Arc::default(),
         planned_ids,
         progress,
-        stopped: Arc::default(),
+        // Kiro admission must finish before an infrastructure failure can route
+        // to another provider. Local validation/review failures remain terminal.
+        stopped: Arc::new(AtomicBool::new(key.provider_type == "kiro")),
         next_layer_available: !segments.is_empty(),
+        kiro_permit: Arc::default(),
     };
     if explicit {
         automatic.trigger = "graph_entry";
@@ -286,21 +424,44 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
     let (parts, body) = response.into_parts();
     let error = match to_bytes(body, 64 * 1024).await {
         Ok(bytes) => {
-            let error = super::super::codex_upstream_error::classify_codex_upstream_failure(
+            if pending.key.provider_type == "kiro"
+                && (pending
+                    .automatic
+                    .stopped
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || !kiro::allows_failure(status.as_u16(), parts.extensions
+                        .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+                        .map(|details| details.message.as_str())
+                        .unwrap_or(&String::from_utf8_lossy(&bytes))))
+            {
+                return Response::from_parts(parts, Body::from(bytes));
+            }
+            let error = super::codex_upstream_error::classify_codex_upstream_failure(
                 status,
                 &parts.headers,
                 bytes.clone(),
             );
-            if pending.segment.is_native()
-                && matches!(error.class,
-                super::super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt |
-                super::super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable)
+            if pending.key.provider_type != "kiro"
+                && pending.segment.is_native()
+                && matches!(
+                    error.class,
+                    super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
+                        | super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
+                )
             {
                 return Response::from_parts(parts, Body::from(bytes));
             }
             summarize_error_bytes(&bytes)
         },
-        Err(_) => "Codex primary request failed".into(),
+        Err(_) => {
+            if pending.key.provider_type == "kiro" {
+                return Response::from_parts(
+                    parts,
+                    Body::from("Upstream error body could not be read"),
+                );
+            }
+            "Codex primary request failed".into()
+        },
     };
     pending.dispatch(status, error).await
 }
@@ -327,16 +488,21 @@ async fn dispatch_segment(
                 });
             }
             parts.extensions.insert(automatic.clone());
-            super::dispatch::dispatch_codex_proxy(
-                key,
-                Request::from_parts(parts, Body::from(body.clone())),
-                deps.clone(),
-            )
-            .await
+            native_dispatch(key, Request::from_parts(parts, Body::from(body.clone())), deps.clone())
+                .await
         },
         Segment::External(graph) => {
             key.codex_fallback.graph = graph.clone();
-            super::fallback::dispatch(
+            if key.provider_type == "kiro" {
+                return kiro::dispatch(
+                    key,
+                    Request::from_parts(parts, Body::from(body.clone())),
+                    deps.clone(),
+                    automatic.clone(),
+                )
+                .await;
+            }
+            super::codex_dispatch::fallback::dispatch(
                 key,
                 Request::from_parts(parts, Body::from(body.clone())),
                 deps.clone(),
@@ -399,9 +565,7 @@ impl PendingFallback {
             let current_id =
                 automatic.chain.attempt_usage_event_ids[automatic.chain.attempt].clone();
             if !journal.observed.lock().contains_key(&current_id) {
-                let endpoint =
-                    super::super::codex_auth::normalized_codex_gateway_path(parts.uri.path())
-                        .unwrap_or_else(|| parts.uri.path().into());
+                let endpoint = endpoint(&key, parts.uri.path());
                 let mut rejected_diagnostics = automatic.diagnostics.clone();
                 rejected_diagnostics["codex_request_chain"] = json!(automatic.chain);
                 rejected_diagnostics["codex_chain_synthetic"] = json!(true);
@@ -410,9 +574,10 @@ impl PendingFallback {
                         event_id: current_id.clone(),
                         routing_diagnostics_json: Some(rejected_diagnostics.to_string()),
                         created_at_ms: chrono::Utc::now().timestamp_millis(),
-                        provider_type: ProviderType::Codex,
-                        protocol_family:
-                            super::super::codex_auth::codex_protocol_family_for_endpoint(&endpoint),
+                        provider_type: provider_type(&key),
+                        protocol_family: super::codex_auth::codex_protocol_family_for_endpoint(
+                            &endpoint,
+                        ),
                         model: serde_json::from_slice::<Value>(&body)
                             .ok()
                             .and_then(|value| value["model"].as_str().map(str::to_owned)),
@@ -443,7 +608,7 @@ impl PendingFallback {
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
                 diagnostics.remove("codex_chain_synthetic");
             }
-            if segment.is_native() {
+            if segment.is_native() && key.provider_type != "kiro" {
                 if automatic.diagnostics["codex_primary_error_class"] == "turn_state_unavailable" {
                     automatic.trigger = "turn_state_unavailable";
                     automatic.diagnostics["codex_turn_state"]["outcome"] = json!("model_fallback");
@@ -470,7 +635,11 @@ impl PendingFallback {
                 }
             }
             let failure_key = if segment.is_native() {
-                "codex_primary_failure"
+                if key.provider_type == "kiro" {
+                    "kiro_primary_failure"
+                } else {
+                    "codex_primary_failure"
+                }
             } else {
                 "graph_previous_failure"
             };
@@ -483,14 +652,14 @@ impl PendingFallback {
                         Some("invalid_prompt" | "flex_unavailable")
                     ))
             {
-                return super::super::errors::codex_surface_error_response(
+                return super::errors::codex_surface_error_response(
                     parts.uri.path(),
                     status,
                     &error,
                 );
             }
             let Some(next) = segments.pop_front() else {
-                return super::super::errors::codex_surface_error_response(
+                return super::errors::codex_surface_error_response(
                     parts.uri.path(),
                     status,
                     &error,
@@ -545,7 +714,7 @@ impl PendingFallback {
 }
 
 fn stream_account_retryable(status: u16, message: &str) -> bool {
-    use super::super::{
+    use super::{
         codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
         codex_upstream_error::classify_codex_upstream_failure,
     };
@@ -561,11 +730,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     let (parts, body) = response.into_parts();
     let body = async_stream::stream! {
         let mut body = body;
-        let mut continuation = super::super::fallback_stream::Continuation::default();
+        let mut continuation = super::fallback_stream::Continuation::default();
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
         let (status, message) = loop {
             let mut chunks = body.into_data_stream();
-            let mut attempt = super::super::fallback_stream::Attempt::default();
+            let mut attempt = super::fallback_stream::Attempt::default();
             let failure = loop {
                 let item = tokio::select! {
                     item = chunks.next() => item,
@@ -573,7 +742,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 };
                 let Some(item) = item else {
                     if attempt.completed() { return; }
-                    break (502, "Codex stream ended before completion".into());
+                    break (502, "Upstream stream ended before completion".into());
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
                 let (events, failure) = attempt.push(&chunk);
@@ -582,14 +751,21 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
-            if pending.segment.is_native() {
+            if pending.key.provider_type == "kiro" && !kiro::allows_failure(failure.0, &failure.1) {
+                pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(event) = attempt.take_failure_event() {
-                    let classified = super::super::codex_upstream_error::classify_codex_sse_event_failure(
+                    for chunk in continuation.forward(event) { yield Ok(chunk); }
+                    return;
+                }
+            }
+            if pending.segment.is_native() && pending.key.provider_type != "kiro" {
+                if let Some(event) = attempt.take_failure_event() {
+                    let classified = super::codex_upstream_error::classify_codex_sse_event_failure(
                         StatusCode::OK, &Default::default(), event.event.as_deref(), &event.data,
                     );
                     if classified.is_some_and(|error| matches!(error.class,
-                        super::super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
-                        | super::super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
+                        super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
+                        | super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
                     )) {
                         pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                         for chunk in continuation.forward(event) { yield Ok(chunk); }
@@ -601,9 +777,9 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
-            let retry_primary = pending.segment.is_native() && continue_stream
+            let retry_primary = pending.key.provider_type != "kiro" && pending.segment.is_native() && continue_stream
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
-                && !(pending.automatic.next_layer_available && super::retry::immediate_fallback_status(failure.0))
+                && !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0))
                 && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining();
             if retry_primary {
@@ -617,7 +793,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             }
             if !retry_primary { break failure; }
             for chunk in continuation.next_attempt() { yield Ok(chunk); }
-            let next = super::dispatch::dispatch_codex_proxy(
+            let next = native_dispatch(
                 pending.key.clone(),
                 Request::from_parts(pending.parts.clone(), Body::from(pending.body.clone())),
                 pending.deps.clone(),
@@ -739,15 +915,23 @@ impl ControlStore for ChainStore {
             if let Some((status, message)) = self.relay_failure.lock().get(&event.event_id) {
                 diagnostics["codex_stream_retry"] = json!({
                     "status_code":status,
-                    "account_retryable":stream_account_retryable(*status, message),
-                    "scope":if diagnostics["codex_pool_retry"]["next_layer_available"] == true
-                        && super::retry::immediate_fallback_status(*status) { "next_layer" }
+                    "account_retryable":self.base.provider_type != ProviderType::Kiro && stream_account_retryable(*status, message),
+                    "scope":if self.base.provider_type == ProviderType::Kiro
+                        || (diagnostics["codex_pool_retry"]["next_layer_available"] == true
+                            && super::codex_dispatch::retry::immediate_fallback_status(*status)) { "next_layer" }
                         else if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
                 });
                 if event.status_code < 400 || event.status_code == 499 {
                     event.status_code = i64::from(*status);
                     event.error_message = Some(message.clone());
-                    event.error_class = Some("codex_stream_failure".into());
+                    event.error_class = Some(
+                        if self.base.provider_type == ProviderType::Kiro {
+                            "kiro_stream_failure"
+                        } else {
+                            "codex_stream_failure"
+                        }
+                        .into(),
+                    );
                     event.stream.downstream_disconnect = Some(false);
                     event.stream.stream_completed_cleanly = Some(false);
                 }

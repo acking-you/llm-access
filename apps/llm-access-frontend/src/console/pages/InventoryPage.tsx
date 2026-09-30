@@ -239,7 +239,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, codex_fallback: defaultCodexFallback() } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -525,7 +525,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       reasoning_effort: row.reasoning_effort ?? "medium",
       reasoning_mode: row.reasoning_mode ?? "default",
       ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
-      ...(kind === "codex-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
+      ...(kind === "codex-keys" || kind === "kiro-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),
       codex_turn_state_enabled: row.codex_turn_state_enabled ?? false,
       codex_strip_encrypted_content: row.codex_strip_encrypted_content ?? false,

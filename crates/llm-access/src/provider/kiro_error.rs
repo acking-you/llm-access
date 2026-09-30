@@ -137,6 +137,11 @@ impl KiroRouteFailure {
         let mut response =
             kiro_json_error(self.status, kiro_error_type_for_status(self.status), &message);
         self.apply_retry_after(&mut response);
+        response.extensions_mut().insert(
+            llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails {
+                message: self.body_text(),
+            },
+        );
         response
     }
 

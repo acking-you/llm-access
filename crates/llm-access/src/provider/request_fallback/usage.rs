@@ -30,7 +30,7 @@ pub(super) struct Completion {
 
 impl Completion {
     pub fn new(store: Arc<ChainStore>) -> Self {
-        super::super::super::request_usage::claim_recording();
+        super::super::request_usage::claim_recording();
         Self {
             store,
         }
@@ -232,6 +232,7 @@ impl ChainStore {
                     "attempt": index,
                     "id": attempt.event_id,
                     "account_name": attempt.account_name,
+                    "provider_type": attempt.provider_type,
                     "model": attempt.model,
                     "mapped_model": attempt.mapped_model,
                     "status_code": attempt.status_code,

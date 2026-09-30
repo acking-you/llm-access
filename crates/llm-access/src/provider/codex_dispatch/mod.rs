@@ -12,18 +12,16 @@
 //!                         -> classify recoverable error -> cooldown/failover
 //! ```
 
-pub(super) mod automatic;
 mod cpu;
 mod diagnostics;
-mod dispatch;
-mod fallback;
-mod graph_admission;
-mod graph_plan;
+pub(super) mod dispatch;
+pub(super) mod fallback;
+pub(super) mod graph_admission;
+pub(super) mod graph_plan;
 mod response;
-mod retry;
+pub(super) mod retry;
 mod stream;
 
-pub use automatic::dispatch_codex_proxy;
 use diagnostics::*;
 pub(super) use diagnostics::{
     capture_codex_local_rpm_rejection, codex_status_for_error_class,
@@ -37,3 +35,5 @@ pub(super) use retry::{
     CodexRequestSendError,
 };
 use stream::{record_codex_stream_preflight_failure, stream_codex_upstream_response};
+
+pub use super::request_fallback::dispatch_codex_proxy;

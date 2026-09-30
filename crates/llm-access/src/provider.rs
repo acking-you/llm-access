@@ -50,6 +50,7 @@ mod kiro_timeout;
 mod kiro_usage;
 mod limiter;
 mod moderation_fallback;
+mod request_fallback;
 mod route_selection;
 mod state;
 mod stream_guards;
@@ -586,7 +587,7 @@ struct KiroResponseContext {
     usage_meta: ProviderUsageMetadata,
     affinity_update: Option<KiroResponseAffinityUpdate>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
-    _key_permit: LimitPermit,
+    _key_permit: Arc<LimitPermit>,
     _account_permit: KiroRequestLease,
 }
 

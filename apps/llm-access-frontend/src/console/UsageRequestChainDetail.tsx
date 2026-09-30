@@ -52,7 +52,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         return <li key={text(row.id)} className="console-fallback-route-step">
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
-            <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.codex_key_route).mode === "model_chain" ? "模型链尝试" : "Codex 账号池")} · {text(row.mapped_model, text(row.model))} · 本次 HTTP {text(row.status_code)}</strong>
+            <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.codex_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "Codex 账号池")} · {text(row.mapped_model, text(row.model))} · 本次 HTTP {text(row.status_code)}</strong>
             <p>{text(row.error_message, "")}</p>
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
             {providerId ? <button onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}

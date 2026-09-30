@@ -65,12 +65,16 @@ pub(crate) async fn create_admin_kiro_key(
     {
         return response.into_response();
     }
+    let fallback = match request.codex_fallback.normalize_for_kiro() {
+        Ok(config) => config,
+        Err(message) => return bad_request(message).into_response(),
+    };
     let secret = generate_secret();
     let key = NewAdminKey {
         kiro_context_compaction_enabled: request.kiro_context_compaction_enabled,
         codex_turn_state_enabled: false,
         codex_strip_encrypted_content: false,
-        codex_fallback: Default::default(),
+        codex_fallback: fallback,
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: request.reasoning_effort,
         reasoning_mode: request.reasoning_mode,
@@ -1355,7 +1359,10 @@ pub(crate) fn validate_model_channel_preferences_against_channels(
 pub(crate) fn normalize_kiro_key_patch(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
-    request.codex_fallback = None;
+    request.codex_fallback = request
+        .codex_fallback
+        .map(|config| config.normalize_for_kiro().map_err(bad_request))
+        .transpose()?;
     request.public_visible = None;
     request.request_max_concurrency = None;
     request.request_min_start_interval_ms = None;
