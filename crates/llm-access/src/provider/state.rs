@@ -304,6 +304,24 @@ impl ForcedProxyRouteStore {
 }
 #[async_trait]
 impl ProviderRouteStore for ForcedProxyRouteStore {
+    async fn save_codex_file_owner(
+        &self,
+        key_id: &str,
+        file_id: &str,
+        owner: &llm_access_core::store::CodexFileOwner,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .save_codex_file_owner(key_id, file_id, owner)
+            .await
+    }
+
+    async fn get_codex_file_owner(
+        &self,
+        key_id: &str,
+        file_id: &str,
+    ) -> anyhow::Result<Option<llm_access_core::store::CodexFileOwner>> {
+        self.inner.get_codex_file_owner(key_id, file_id).await
+    }
     async fn resolve_codex_route(
         &self,
         key: &AuthenticatedKey,

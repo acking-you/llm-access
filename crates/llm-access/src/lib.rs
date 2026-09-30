@@ -1758,8 +1758,8 @@ mod tests {
         assert!(model["model_messages"].is_object());
         assert!(model.get("base_instructions").is_none());
         assert_eq!(model["supports_parallel_tool_calls"], true);
-        assert_eq!(model["shell_type"], "unified_exec");
-        for slug in ["gpt-6-sol", "gpt-6-luna"] {
+        assert_eq!(model["shell_type"], "shell_command");
+        for slug in ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"] {
             assert!(models.iter().any(|model| model["slug"] == slug), "model={slug}");
         }
     }
@@ -2105,7 +2105,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 60);
         assert_eq!(value["max_request_body_bytes"], 8 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.155.1");
+        assert_eq!(value["codex_client_version"], "0.159.1");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
     }

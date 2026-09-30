@@ -107,6 +107,18 @@ pub fn apply_codex_model_transport_profile(
         return Ok(false);
     };
     normalize_reasoning_for_profile(root, profile)?;
+    if let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input {
+            if item.get("type").and_then(Value::as_str) == Some("configuration_update")
+                && item.pointer("/reasoning/effort").is_some()
+            {
+                normalize_reasoning_for_profile(
+                    item.as_object_mut().expect("configuration object"),
+                    profile,
+                )?;
+            }
+        }
+    }
     normalize_image_details(
         root,
         profile.use_responses_lite && responses_lite_enabled,
@@ -217,9 +229,17 @@ fn normalize_reasoning_for_profile(
         );
     }
     if let Some(raw_effort) = reasoning.get("effort") {
-        let raw_effort = raw_effort
-            .as_str()
-            .ok_or_else(|| bad_request("responses reasoning.effort must be a string"))?;
+        // Codex serializes custom unsigned budgets as JSON integers. They are
+        // not named catalog levels and must retain their numeric wire type.
+        if raw_effort.as_u64().is_some() {
+            if !profile.supports_reasoning_summary_parameter {
+                reasoning.remove("summary");
+            }
+            return Ok(());
+        }
+        let raw_effort = raw_effort.as_str().ok_or_else(|| {
+            bad_request("responses reasoning.effort must be a string or unsigned integer")
+        })?;
         let normalized = normalize_reasoning_effort(raw_effort)
             .ok_or_else(|| bad_request("responses reasoning.effort must not be empty"))?;
         let wire_effort = if normalized == "max"

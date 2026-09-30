@@ -596,6 +596,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_context_compaction",
         sql: include_str!("../migrations/postgres/0114_kiro_context_compaction.sql"),
     },
+    SqlMigration {
+        version: 115,
+        name: "codex_protocol_0159",
+        sql: include_str!("../migrations/postgres/0115_codex_protocol_0159.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

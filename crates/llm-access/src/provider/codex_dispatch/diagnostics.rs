@@ -80,12 +80,15 @@ pub(in crate::provider) fn codex_status_for_error_class(
         | CodexUpstreamErrorClass::MisalignmentPolicyViolation
         | CodexUpstreamErrorClass::PolicyViolation
         | CodexUpstreamErrorClass::InvalidRequest
+        | CodexUpstreamErrorClass::InvalidPrompt
         | CodexUpstreamErrorClass::RemoteContentTimeout => StatusCode::BAD_REQUEST,
         CodexUpstreamErrorClass::UsageNotIncluded => StatusCode::PAYMENT_REQUIRED,
         CodexUpstreamErrorClass::QuotaExceeded | CodexUpstreamErrorClass::Retryable => {
             StatusCode::TOO_MANY_REQUESTS
         },
-        CodexUpstreamErrorClass::ServerOverloaded => StatusCode::SERVICE_UNAVAILABLE,
+        CodexUpstreamErrorClass::ServerOverloaded | CodexUpstreamErrorClass::FlexUnavailable => {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
         CodexUpstreamErrorClass::Stream | CodexUpstreamErrorClass::UnexpectedStatus => {
             if default_status.is_success() {
                 StatusCode::BAD_GATEWAY
@@ -121,6 +124,9 @@ pub(super) fn capture_codex_error_classification(
     }
     if let Some(used_percent) = error.primary_used_percent {
         upstream_error.insert("primary_used_percent".to_string(), json!(used_percent));
+    }
+    if let Some(minutes) = error.limit_window_minutes {
+        upstream_error.insert("limit_window_minutes".to_string(), json!(minutes));
     }
     if let Some(reset_at) = error.primary_reset_at {
         upstream_error.insert("primary_reset_at".to_string(), json!(reset_at));
@@ -792,6 +798,9 @@ pub(super) fn effective_codex_disposition_cooldown(
     disposition_cooldown: Duration,
     configured_upstream_error_cooldown: Duration,
 ) -> Duration {
+    if let Some(retry_after) = error.retry_after {
+        return retry_after;
+    }
     if error.class == CodexUpstreamErrorClass::ServerOverloaded {
         configured_upstream_error_cooldown
     } else {

@@ -434,6 +434,51 @@ pub async fn dispatch_codex_proxy(
             &prepared,
         );
     }
+    let request_file_ids =
+        match llm_access_codex::files::input_file_ids_from_bytes(&prepared.request_body) {
+            Ok(ids) => ids,
+            Err(error) => {
+                return codex_surface_error_response(&gateway_path, error.status, &error.message)
+            },
+        };
+    let mut file_ids = request_file_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if let Some(id) = gateway_path
+        .strip_prefix("/v1/files/")
+        .and_then(|path| path.strip_suffix("/uploaded"))
+    {
+        file_ids.push(id);
+    }
+    if !file_ids.is_empty() {
+        if let Some(automatic) = &automatic {
+            // Account-bound uploads cannot be replayed on another provider.
+            automatic.stopped.store(true, Ordering::Release);
+        }
+    }
+    let file_owner = match llm_access_codex::files::resolve_file_owner(
+        route_store.as_ref(),
+        &key.key_id,
+        &file_ids,
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(error) => {
+            return codex_surface_error_response(&gateway_path, error.status, &error.message)
+        },
+    };
+    if let Some(owner) = &file_owner {
+        routes.retain(|route| route.account_name == owner.account_name);
+        if routes.is_empty() {
+            return codex_surface_error_response(
+                &gateway_path,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "file upload account is unavailable for this key",
+            );
+        }
+    }
     let codex_affinity_id = if let Some(context) = structured_review_context.as_ref() {
         // Account affinity and strict rejection are reviewer-thread state.
         // Keeping that local state off the root session mirrors Guardian's
@@ -524,6 +569,7 @@ pub async fn dispatch_codex_proxy(
         ) {
             if moderation_gate.review_confirmed(&review_id)
                 && key.moderation_fallback_enabled
+                && file_owner.is_none()
                 && !automatic_fallback
                 && !moderation_fallback_hop
             {
@@ -634,6 +680,7 @@ pub async fn dispatch_codex_proxy(
                     tracing::info!(review_id, diagnostics = %diagnostics, "Codex content review blocked request");
                 }
                 if key.moderation_fallback_enabled
+                    && file_owner.is_none()
                     && !automatic_fallback
                     && source.allows_fallback()
                     && !moderation_fallback_hop
@@ -1021,6 +1068,17 @@ pub async fn dispatch_codex_proxy(
                 continue;
             },
         };
+        if file_owner
+            .as_ref()
+            .is_some_and(|owner| !owner.matches_route(&route))
+        {
+            return codex_surface_error_response(
+                &gateway_path,
+                StatusCode::BAD_REQUEST,
+                "file upload account identity has changed",
+            );
+        }
+        let mut effective_file_owner;
         let mut auth = match codex_refresh::ensure_context_for_route(
             &route,
             route_store.as_ref(),
@@ -1028,11 +1086,24 @@ pub async fn dispatch_codex_proxy(
         )
         .await
         {
-            Ok(ctx) => CodexAuthSnapshot {
-                access_token: ctx.access_token,
-                account_id: ctx.account_id,
-                installation_id: route.installation_id.clone(),
-                is_fedramp_account: ctx.is_fedramp_account,
+            Ok(ctx) => {
+                effective_file_owner = ctx.file_owner(&route.account_name);
+                if file_owner
+                    .as_ref()
+                    .is_some_and(|owner| *owner != effective_file_owner)
+                {
+                    return codex_surface_error_response(
+                        &gateway_path,
+                        StatusCode::BAD_REQUEST,
+                        "file upload account identity has changed",
+                    );
+                }
+                CodexAuthSnapshot {
+                    access_token: ctx.access_token,
+                    account_id: ctx.account_id,
+                    installation_id: route.installation_id.clone(),
+                    is_fedramp_account: ctx.is_fedramp_account,
+                }
             },
             Err(_) => {
                 record_account_preflight_failure(
@@ -1228,6 +1299,17 @@ pub async fn dispatch_codex_proxy(
             match codex_refresh::ensure_context_for_route(&route, route_store.as_ref(), true).await
             {
                 Ok(ctx) => {
+                    effective_file_owner = ctx.file_owner(&route.account_name);
+                    if file_owner
+                        .as_ref()
+                        .is_some_and(|owner| *owner != effective_file_owner)
+                    {
+                        return codex_surface_error_response(
+                            &gateway_path,
+                            StatusCode::BAD_REQUEST,
+                            "file upload account identity has changed during refresh",
+                        );
+                    }
                     auth = CodexAuthSnapshot {
                         access_token: ctx.access_token,
                         account_id: ctx.account_id,
@@ -1435,6 +1517,25 @@ pub async fn dispatch_codex_proxy(
                 .await,
             )
             .await;
+        }
+        if response.status().is_success() && gateway_path == "/v1/files" {
+            match super::super::codex_files::record_upload(
+                response,
+                route_store.as_ref(),
+                &key.key_id,
+                &effective_file_owner,
+            )
+            .await
+            {
+                Ok(buffered) => response = buffered,
+                Err(error) => {
+                    return codex_surface_error_response(
+                        &gateway_path,
+                        error.status,
+                        &error.message,
+                    )
+                },
+            }
         }
         if response.status().is_success() {
             let allow_same_account_overload_retry =
@@ -2671,18 +2772,18 @@ fn record_retry_decision(
     candidate: bool,
 ) -> bool {
     let limit = policy.attempt_limit;
-    let reason = if policy.advances_layer(error.status) {
-        "next_layer"
-    } else if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. })
-    {
-        "non_retryable"
-    } else if attempt >= limit {
-        "attempt_limit"
-    } else if !candidate {
-        "candidate_exhausted"
-    } else {
-        "retryable"
-    };
+    let reason =
+        if matches!(codex_error_disposition(error), CodexErrorDisposition::ReturnToClient { .. }) {
+            "non_retryable"
+        } else if policy.advances_layer(error.status) {
+            "next_layer"
+        } else if attempt >= limit {
+            "attempt_limit"
+        } else if !candidate {
+            "candidate_exhausted"
+        } else {
+            "retryable"
+        };
     super::super::codex_observability::event(
         meta,
         serde_json::json!({"decision":if reason == "next_layer" {"fallback_layer"} else if reason == "retryable" {"retry_account"} else {"retry_stopped"},
@@ -2898,6 +2999,7 @@ mod quota_cooldown_tests {
             machine_code: Some("server_is_overloaded".to_string()),
             limit_id: None,
             limit_name: None,
+            limit_window_minutes: None,
             primary_used_percent: None,
             primary_reset_at: None,
             secondary_used_percent: None,

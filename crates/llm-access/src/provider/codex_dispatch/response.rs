@@ -134,6 +134,7 @@ pub(super) async fn adapt_codex_upstream_response(
                         machine_code: None,
                         limit_id: None,
                         limit_name: None,
+                        limit_window_minutes: None,
                         primary_used_percent: None,
                         primary_reset_at: None,
                         secondary_used_percent: None,

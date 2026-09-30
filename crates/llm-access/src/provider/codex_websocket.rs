@@ -490,6 +490,10 @@ async fn connect_upstream(
     let target = url::Url::parse(url).map_err(|err| {
         UpstreamConnectFailure::transport(format!("parse websocket target: {err}"))
     })?;
+    let cookies = llm_access_support::chatgpt_cookies::shared_chatgpt_cookies(proxy);
+    if let Some(value) = cookies.websocket_cookies(&target) {
+        request.headers_mut().insert(header::COOKIE, value);
+    }
     let host = target
         .host_str()
         .ok_or_else(|| UpstreamConnectFailure::transport("websocket target has no host"))?;
@@ -524,11 +528,15 @@ async fn connect_upstream(
     .await
     .map_err(|_| UpstreamConnectFailure::transport("websocket handshake timed out"))?;
     match result {
-        Ok((socket, response)) => Ok(ConnectedUpstream {
-            socket,
-            response_headers: response.headers().clone(),
-        }),
+        Ok((socket, response)) => {
+            cookies.capture_websocket_headers(&target, response.headers());
+            Ok(ConnectedUpstream {
+                socket,
+                response_headers: response.headers().clone(),
+            })
+        },
         Err(WebSocketError::Http(response)) => {
+            cookies.capture_websocket_headers(&target, response.headers());
             let (parts, body) = (*response).into_parts();
             Err(UpstreamConnectFailure {
                 status: Some(parts.status),
@@ -608,6 +616,12 @@ async fn connect_upstream_with_auth_recovery(
         Ok(context) => context,
         Err(_) => return Err(first_failure),
     };
+    if responses_protocol
+        && refreshed.file_owner(&route.account_name)
+            != llm_access_core::store::CodexFileOwner::from_route(route)
+    {
+        return Err(first_failure);
+    }
     auth = CodexAuthSnapshot {
         access_token: refreshed.access_token,
         account_id: refreshed.account_id,
@@ -786,6 +800,7 @@ async fn relay_websocket(
         .flatten();
     let mut connection_proxy = route.proxy.clone();
     let mut response_in_flight = false;
+    let mut active_response_id = None::<String>;
     let mut pending_usage = None::<PendingWebsocketUsage>;
     let mut websocket_session_id = None::<String>;
     let websocket_execution_session_id = uuid::Uuid::new_v4().to_string();
@@ -861,6 +876,42 @@ async fn relay_websocket(
                             }
                             continue;
                         },
+                    };
+                    let file_ids = llm_access_codex::files::input_file_ids(&value);
+                    let file_owner = match llm_access_codex::files::resolve_file_owner(
+                        route_store.as_ref(),
+                        &key.key_id,
+                        &file_ids,
+                    )
+                    .await
+                    {
+                        Ok(owner) => owner,
+                        Err(error) => {
+                            let _ = downstream
+                                .send(local_error_message(&error.message, "invalid_file_reference"))
+                                .await;
+                            continue;
+                        },
+                    };
+                    let file_routes;
+                    let route_candidates = if let Some(owner) = &file_owner {
+                        file_routes = route_candidates
+                            .iter()
+                            .filter(|candidate| candidate.account_name == owner.account_name)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        if file_routes.is_empty() {
+                            let _ = downstream
+                                .send(local_error_message(
+                                    "file upload account is unavailable for this key",
+                                    "file_account_unavailable",
+                                ))
+                                .await;
+                            continue;
+                        }
+                        &file_routes
+                    } else {
+                        &route_candidates
                     };
                     let body = Bytes::copy_from_slice(text.as_bytes());
                     let mut meta = match retry_meta.take() {
@@ -1004,6 +1055,9 @@ async fn relay_websocket(
                     if preferred_account
                         .as_deref()
                         .is_some_and(|account_name| account_name != route.account_name)
+                        || file_owner
+                            .as_ref()
+                            .is_some_and(|owner| owner.account_name != route.account_name)
                         || current_route_overloaded
                         || defer_session_admission
                         || !failed_accounts.is_empty()
@@ -1030,7 +1084,7 @@ async fn relay_websocket(
                                     rpm_exempt: key.codex_account_rpm_exempt,
                                     sessions: &review_deps.codex_session_capacity,
                                     cooldowns: &codex_account_cooldowns,
-                                    routes: &route_candidates,
+                                    routes: route_candidates,
                                     failed: &failed_accounts,
                                     preferred: preferred_account.as_deref(),
                                     ticket_priorities: ticket_priorities.as_ref(),
@@ -1142,7 +1196,7 @@ async fn relay_websocket(
                             Ok(route) => route,
                             Err(_) => {
                                 if prepare_websocket_account_retry(
-                                    &route_candidates,
+                                    route_candidates,
                                     &selected_route,
                                     &mut failed_accounts,
                                     account_attempt_limit,
@@ -1183,15 +1237,31 @@ async fn relay_websocket(
                             )
                             .await
                             {
-                                Ok(context) => CodexAuthSnapshot {
-                                    access_token: context.access_token,
-                                    account_id: context.account_id,
-                                    installation_id: route.installation_id.clone(),
-                                    is_fedramp_account: context.is_fedramp_account,
+                                Ok(context) => {
+                                    if context.file_owner(&route.account_name)
+                                        != llm_access_core::store::CodexFileOwner::from_route(
+                                            &route,
+                                        )
+                                    {
+                                        let _ = downstream
+                                            .send(local_error_message(
+                                                "Codex account identity changed; retry on a new \
+                                                 connection",
+                                                "account_identity_changed",
+                                            ))
+                                            .await;
+                                        continue;
+                                    }
+                                    CodexAuthSnapshot {
+                                        access_token: context.access_token,
+                                        account_id: context.account_id,
+                                        installation_id: route.installation_id.clone(),
+                                        is_fedramp_account: context.is_fedramp_account,
+                                    }
                                 },
                                 Err(_) => {
                                     if prepare_websocket_account_retry(
-                                        &route_candidates,
+                                        route_candidates,
                                         &route,
                                         &mut failed_accounts,
                                         account_attempt_limit,
@@ -1229,6 +1299,18 @@ async fn relay_websocket(
                         route_changed = selected_route_changed
                             || defer_session_admission
                             || !failed_accounts.is_empty();
+                    }
+                    if file_owner
+                        .as_ref()
+                        .is_some_and(|owner| !owner.matches_route(&route))
+                    {
+                        let _ = downstream
+                            .send(local_error_message(
+                                "file upload account identity has changed",
+                                "invalid_file_reference",
+                            ))
+                            .await;
+                        continue;
                     }
                     if let Err(error) = force_account_installation_id(
                         &mut prepared,
@@ -1319,7 +1401,7 @@ async fn relay_websocket(
                         Ok(reservation) => reservation,
                         Err(rejection) => {
                             if prepare_websocket_account_retry(
-                                &route_candidates,
+                                route_candidates,
                                 &route,
                                 &mut failed_accounts,
                                 usize::MAX,
@@ -1444,7 +1526,7 @@ async fn relay_websocket(
                                 });
                                 if retryable
                                     && prepare_websocket_account_retry(
-                                        &route_candidates,
+                                        route_candidates,
                                         &route,
                                         &mut failed_accounts,
                                         account_attempt_limit,
@@ -1566,7 +1648,7 @@ async fn relay_websocket(
                             metrics.failure();
                         }
                         if prepare_websocket_account_retry(
-                            &route_candidates,
+                            route_candidates,
                             &route,
                             &mut failed_accounts,
                             account_attempt_limit,
@@ -1672,6 +1754,25 @@ async fn relay_websocket(
                                 break;
                             }
                         }
+                        if responses_protocol {
+                            match super::codex_websocket_interrupt::validate_interrupt(
+                                text.as_str(), active_response_id.as_deref(),
+                            ) {
+                                Ok(true) => {
+                                    if upstream_tx.send(UpstreamMessage::Text(text.as_str().into())).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                },
+                                Err(message) => {
+                                    if send_local_error(&mut downstream_tx, &message, "invalid_websocket_request").await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                },
+                                Ok(false) => {},
+                            }
+                        }
                         if let Err(rejection) = review_deps.global_request_limiter.admit().await {
                             let _ = downstream_tx.send(DownstreamMessage::Text(rejection.websocket_event().to_string().into())).await;
                             break;
@@ -1699,6 +1800,18 @@ async fn relay_websocket(
                                     break;
                                 }
                                 continue;
+                            }
+                            let file_ids = llm_access_codex::files::input_file_ids(&value);
+                            match llm_access_codex::files::resolve_file_owner(route_store.as_ref(), &key.key_id, &file_ids).await {
+                                Ok(Some(owner)) if !owner.matches_route(&route) => {
+                                    if send_local_error(&mut downstream_tx, "file belongs to a different upstream account; start a new connection", "invalid_file_reference").await.is_err() { break; }
+                                    continue;
+                                }
+                                Err(error) => {
+                                    if send_local_error(&mut downstream_tx, &error.message, "invalid_file_reference").await.is_err() { break; }
+                                    continue;
+                                }
+                                _ => {}
                             }
                             let body = Bytes::copy_from_slice(text.as_bytes());
                             let mut meta = ProviderUsageMetadata::from_request_parts(
@@ -1989,6 +2102,13 @@ async fn relay_websocket(
                 };
                 match message {
                     UpstreamMessage::Text(text) => {
+                        if responses_protocol && response_in_flight {
+                            if let Ok(value) = serde_json::from_str::<Value>(text.as_str()) {
+                                if value.get("type").and_then(Value::as_str) == Some("response.created") {
+                                    active_response_id = value.pointer("/response/id").and_then(Value::as_str).map(str::to_string);
+                                }
+                            }
+                        }
                         if let (Some(pending), Some(observed)) = (pending_usage.as_mut(), super::codex_turn_state::websocket_state_headers(text.as_str())) {
                             review_deps.codex_turn_state.observe(&pending.turn_state, &observed, 200, &mut pending.meta);
                         }
@@ -2048,6 +2168,7 @@ async fn relay_websocket(
                         }).unwrap_or(outbound_text);
                         if terminal.is_some() {
                             response_in_flight = false;
+                            active_response_id = None;
                         }
                         if downstream_tx.send(DownstreamMessage::Text(outbound_text.into())).await.is_err() {
                             downstream_closed = true;

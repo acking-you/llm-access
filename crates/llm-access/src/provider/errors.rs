@@ -117,7 +117,11 @@ pub fn retry_after_header_duration(headers: &HeaderMap) -> Option<Duration> {
             return Some(Duration::from_secs(seconds));
         }
         let retry_at = httpdate::parse_http_date(value).ok()?;
-        return retry_at.duration_since(std::time::SystemTime::now()).ok();
+        return Some(
+            retry_at
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
+        );
     }
     headers
         .get(AWS_RETRY_AFTER_MILLISECONDS_HEADER)

@@ -1063,12 +1063,20 @@ async fn explicit_fallback_rejects_upstream_bound_history_before_any_provider() 
             FallbackServiceProtocol::Responses,
         )])
         .await;
-    let response = super::super::provider_entry(state, Request::builder().method("POST").uri("/v1/responses")
+    let response = super::super::provider_entry(state.clone(), Request::builder().method("POST").uri("/v1/responses")
         .header(header::AUTHORIZATION,"Bearer codex-secret").header(header::CONTENT_TYPE,"application/json")
         .body(Body::from(json!({"model":"gpt-5.5","input":"hello","previous_response_id":"upstream-private"}).to_string())).expect("request")).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(fixture.calls.lock().expect("calls").is_empty());
     assert_eq!(store.usage_events.lock().expect("events").len(), 1);
+    let response = super::super::provider_entry(state, Request::builder().method("POST").uri("/v1/responses")
+        .header(header::AUTHORIZATION,"Bearer codex-secret").header(header::CONTENT_TYPE,"application/json")
+        .body(Body::from(json!({"model":"gpt-5.5","input":[{"role":"user","content":[{"type":"input_image","file_id":"file-owned"}]}]}).to_string())).expect("request")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 8192).await.expect("error");
+    assert!(String::from_utf8_lossy(&body).contains("file_id"));
+    assert!(fixture.calls.lock().expect("calls").is_empty());
+    assert_eq!(store.usage_events.lock().expect("events").len(), 2);
     server.abort();
 }
 

@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use axum::http::StatusCode;
+use reqwest::ResponseBuilderExt;
 use serde_json::json;
 
 use super::super::{
@@ -99,11 +100,50 @@ where
             return Ok(response);
         }
 
-        // Drain the previous body before opening the next attempt so reqwest
-        // can reuse the connection. Retry-After is intentionally ignored to
-        // stay aligned with codex-rs's fixed overload retry policy.
-        let _ = response.bytes().await;
-        let delay = record_codex_overload_retry(context.meta, attempt, "codex_http_5xx");
+        // Capture advice when the headers arrive. Time spent draining the body
+        // counts toward the server's deadline, including expired/zero advice.
+        let deadline = super::super::errors::retry_after_header_duration(response.headers())
+            .and_then(|delay| tokio::time::Instant::now().checked_add(delay));
+        let mut buffered = axum::http::Response::builder()
+            .status(response.status())
+            .version(response.version())
+            .url(response.url().clone());
+        *buffered.headers_mut().expect("valid buffered response") = response.headers().clone();
+        let headers = response.headers().clone();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| CodexRequestSendError::Transport)?;
+        let classified = super::super::codex_upstream_error::classify_codex_upstream_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &headers,
+            body.clone(),
+        );
+        if matches!(
+            super::super::codex_error_disposition::codex_error_disposition(&classified),
+            super::super::codex_error_disposition::CodexErrorDisposition::ReturnToClient { .. }
+        ) {
+            return Ok(reqwest::Response::from(
+                buffered.body(body).expect("valid buffered response"),
+            ));
+        }
+        let delay = if let Some(deadline) = deadline {
+            let delay = deadline.saturating_duration_since(tokio::time::Instant::now());
+            context
+                .meta
+                .record_same_account_retry(SameAccountRetryReason::CodexServerOverloaded, delay);
+            append_routing_diagnostic_event(
+                context.meta,
+                "codex_retry_events",
+                json!({
+                    "reason":"codex_server_overloaded", "status":503,"attempt":attempt,
+                    "delay_ms":delay.as_millis() as u64,"policy":"retry_after"
+                }),
+            );
+            delay
+        } else {
+            record_codex_overload_retry(context.meta, attempt, "codex_http_5xx")
+        };
         tokio::time::sleep(delay).await;
         let reservation = super::super::codex_capacity_routing::reserve_account_rpm(
             context.rpm_limiter,

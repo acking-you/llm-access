@@ -21,6 +21,8 @@ pub(crate) enum CodexUpstreamErrorClass {
     MisalignmentPolicyViolation,
     PolicyViolation,
     InvalidRequest,
+    InvalidPrompt,
+    FlexUnavailable,
     RemoteContentTimeout,
     ServerOverloaded,
     Retryable,
@@ -38,6 +40,8 @@ impl CodexUpstreamErrorClass {
             Self::MisalignmentPolicyViolation => "misalignment_policy_violation",
             Self::PolicyViolation => "policy_violation",
             Self::InvalidRequest => "invalid_request",
+            Self::InvalidPrompt => "invalid_prompt",
+            Self::FlexUnavailable => "flex_unavailable",
             Self::RemoteContentTimeout => "remote_content_timeout",
             Self::ServerOverloaded => "server_overloaded",
             Self::Retryable => "retryable",
@@ -51,6 +55,8 @@ impl CodexUpstreamErrorClass {
             Self::ServerOverloaded => Some("server_is_overloaded"),
             Self::CyberPolicy => Some("cyber_policy"),
             Self::MisalignmentPolicyViolation => Some("misalignment_policy_violation"),
+            Self::InvalidPrompt => Some("invalid_prompt"),
+            Self::FlexUnavailable => Some("flex_unavailable"),
             _ => None,
         }
     }
@@ -65,6 +71,7 @@ pub(crate) struct CodexClassifiedUpstreamError {
     pub machine_code: Option<String>,
     pub limit_id: Option<String>,
     pub limit_name: Option<String>,
+    pub limit_window_minutes: Option<u16>,
     pub primary_used_percent: Option<f64>,
     pub primary_reset_at: Option<i64>,
     pub secondary_used_percent: Option<f64>,
@@ -140,6 +147,15 @@ pub(crate) fn classify_codex_upstream_failure(
         machine_code,
         limit_id,
         limit_name,
+        limit_window_minutes: value
+            .as_ref()
+            .and_then(|value| {
+                value
+                    .pointer("/error/limit_window_minutes")
+                    .or_else(|| value.pointer("/response/error/limit_window_minutes"))
+            })
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok()),
         primary_used_percent,
         primary_reset_at,
         secondary_used_percent,
@@ -205,11 +221,17 @@ pub(crate) fn classify_codex_sse_event_failure(
         return None;
     }
     let bytes = Bytes::from(value.to_string());
-    Some(classify_codex_upstream_failure(status, headers, bytes))
+    let mut error = classify_codex_upstream_failure(status, headers, bytes);
+    // A successful stream's handshake advice is not a delay for an error
+    // emitted later inside that stream. Preserve its quota metadata separately.
+    if status.is_success() {
+        error.retry_after = None;
+    }
+    Some(error)
 }
 
 fn incomplete_is_normal_terminal(reason: &str) -> bool {
-    matches!(reason, "max_output_tokens" | "max_tokens" | "length")
+    matches!(reason, "max_output_tokens" | "max_tokens" | "length" | "interrupted")
 }
 
 fn response_incomplete_reason(value: &Value) -> Option<&str> {
@@ -246,6 +268,7 @@ fn incomplete_response_error(
         machine_code: Some(reason.to_string()),
         limit_id: None,
         limit_name: None,
+        limit_window_minutes: None,
         primary_used_percent: None,
         primary_reset_at: None,
         secondary_used_percent: None,
@@ -259,6 +282,12 @@ fn classify_codex_error_value(
     value: &Value,
     message: &str,
 ) -> CodexUpstreamErrorClass {
+    if any_error_code_matches(value, |code| code == "invalid_prompt") {
+        return CodexUpstreamErrorClass::InvalidPrompt;
+    }
+    if any_error_code_matches(value, |code| code == "flex_unavailable") {
+        return CodexUpstreamErrorClass::FlexUnavailable;
+    }
     if any_error_code_matches(value, codex_code_is_context_window)
         || message_indicates_context_window(message)
     {
@@ -445,8 +474,7 @@ fn codex_code_is_policy_violation(code: &str) -> bool {
     let code = normalized_code(code);
     matches!(
         code.as_str(),
-        "invalid_prompt"
-            | "bio_policy"
+        "bio_policy"
             | "policy_violation"
             | "content_policy_violation"
             | "content_filter"

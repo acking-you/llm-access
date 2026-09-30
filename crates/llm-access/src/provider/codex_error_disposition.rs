@@ -53,6 +53,8 @@ pub(crate) fn codex_error_disposition(
         CodexUpstreamErrorClass::ContextWindowExceeded
         | CodexUpstreamErrorClass::MisalignmentPolicyViolation
         | CodexUpstreamErrorClass::InvalidRequest
+        | CodexUpstreamErrorClass::InvalidPrompt
+        | CodexUpstreamErrorClass::FlexUnavailable
         | CodexUpstreamErrorClass::UsageNotIncluded => CodexErrorDisposition::ReturnToClient {
             strict_session_block: false,
         },
@@ -62,9 +64,11 @@ pub(crate) fn codex_error_disposition(
         CodexUpstreamErrorClass::ServerOverloaded => CodexErrorDisposition::FailoverWithCooldown {
             cooldown: CODEX_SERVER_OVERLOADED_COOLDOWN_DEFAULT,
         },
-        CodexUpstreamErrorClass::Retryable if error.limit_id.is_some() => {
+        CodexUpstreamErrorClass::Retryable
+            if error.limit_id.is_some() || error.retry_after.is_some() =>
+        {
             CodexErrorDisposition::FailoverWithCooldown {
-                cooldown: CODEX_QUOTA_EXHAUSTION_COOLDOWN,
+                cooldown: error.retry_after.unwrap_or(CODEX_QUOTA_EXHAUSTION_COOLDOWN),
             }
         },
         CodexUpstreamErrorClass::Retryable

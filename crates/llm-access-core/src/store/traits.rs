@@ -246,6 +246,26 @@ pub trait AdminModelCatalogStore: Send + Sync {
 /// Provider route/account resolution used by data-plane dispatch.
 #[async_trait]
 pub trait ProviderRouteStore: Send + Sync {
+    /// Persist file ownership before exposing an upstream upload URL to the
+    /// caller.
+    async fn save_codex_file_owner(
+        &self,
+        _key_id: &str,
+        _file_id: &str,
+        _owner: &super::CodexFileOwner,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("file ownership store is unavailable")
+    }
+
+    /// Look up a file within the authenticated key's namespace.
+    async fn get_codex_file_owner(
+        &self,
+        _key_id: &str,
+        _file_id: &str,
+    ) -> anyhow::Result<Option<super::CodexFileOwner>> {
+        anyhow::bail!("file ownership store is unavailable")
+    }
+
     /// Resolve the Codex account to use for an authenticated key.
     async fn resolve_codex_route(
         &self,

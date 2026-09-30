@@ -87,7 +87,7 @@ fn displaced_prefix_keeps_all_leading_instructions_and_original_tool_inventory()
 
 #[test]
 fn standard_conversion_removes_only_the_reserved_lite_prefix() {
-    for (model, enabled) in [("gpt-5.6-sol", false), ("gpt-5.4", true)] {
+    for (model, enabled) in [("gpt-5.6-sol", false), ("gpt-5.5", true)] {
         for with_base in [false, true] {
             let mut body = request(with_base);
             body["model"] = json!(model);

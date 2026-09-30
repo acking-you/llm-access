@@ -22,8 +22,7 @@ pub fn apply_provider_proxy(
         }
         builder = builder.proxy(configured);
     }
-    Ok(builder
-        .cookie_provider(std::sync::Arc::new(crate::chatgpt_cookies::ChatGptCookies::default())))
+    Ok(builder.cookie_provider(crate::chatgpt_cookies::shared_chatgpt_cookies(proxy)))
 }
 
 #[cfg(test)]

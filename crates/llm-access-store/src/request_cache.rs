@@ -619,10 +619,10 @@ impl RequestCache {
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
-    // v13: migration 0112 disables the background turn-state collector.
+    // v14: migration 0115 advances the Codex wire/client version.
     // Older independently deployed services can still mirror pre-migration
     // runtime records; never reuse those entries after the migration.
-    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v13";
+    const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v14";
     // v7: request snapshots must include the migrated reasoning mode.
     const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v7";
 
@@ -1422,7 +1422,7 @@ mod tests {
             "llma:test:usage:catalog:v3:filter-options:start:-:end:-:key:-:provider:-:filters:-"
                 .to_string()
         );
-        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v13".to_string());
+        assert_eq!(cache.runtime_config_key(), "llma:test:runtime:config:v14".to_string());
         assert_eq!(cache.codex_status_key(), "llma:test:status:codex".to_string());
     }
 

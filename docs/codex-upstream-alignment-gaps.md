@@ -1,10 +1,8 @@
 # Codex 上游协议对齐差距
 
-对照基准:本地 `~/rust_pro/codex` 检出 `49e95cc73f`(2026-09-22,#47332
-「Add GPT-6 Sol and Luna to the model catalog」)。上一轮基准是 `78245b47af`,
-本轮增量 183 个 commit,见第 9 条。本仓 Codex 线协议基准是
-`DEFAULT_CODEX_CLIENT_VERSION = "0.155.1"`(`crates/llm-access-core/src/store/mod.rs`),
-等于当前最新稳定版 `rust-v0.155.1`。
+当前对照基准：`openai/codex` 的 `17a9df60e420b58e3edc55efb1bb052e39492bbc`
+（2026-09-29），网关客户端版本 `0.159.1`。本轮覆盖 `49e95cc73f..17a9df60e4`
+的 410 个提交，完成项见第 11 条。第 1–10 条保留此前对齐背景；历史版本号不代表当前运行值。
 
 本文只记录影响 **API 调用线协议** 的差异,不含上游沙箱、TUI、插件等与网关无关的改动。
 每项标注上游落地版本,便于判断是否已经影响线上。
@@ -146,39 +144,15 @@ origin 并带该头,WS 连接缓存 key 也把它算入,路由请求拒绝 HTTP 
 `request/turn_metadata.rs` 的 header 投影(只剔 `tool_namespaces_info`)与上游
 `compatibility_headers()` 同构。此项无需改动。
 
-## 7. `supports_reasoning_effort_updates` 能力位(已接入,行为待上游启用)
+## 7. 持久化 reasoning 配置（已对齐）
 
-上游 #46530(`rust-v0.156.0-alpha.7`)新增该模型能力位
-(`protocol/src/openai_models.rs:487`),决定模型是否接受 `configuration_update` 形式的
-reasoning effort 变更;不支持的模型必须使用请求级 effort 并忽略历史里保存的 update 项。
+当前上游目录为 `gpt-6-astra`、`gpt-6.1-sol` 开启
+`supports_reasoning_effort_updates`。网关保留 `configuration_update` 输入项，
+与请求级 reasoning 使用同一份模型校验，支持无符号整数预算及命名 effort。
 
-注意上游 `models-manager/models.json` 里该字段 **全部缺省**(= false),所以目前实际行为
-仍是「都走请求级参数」。本仓 `codex_models.json` 与 `CodexModelTransportProfile`
-没有这个字段,`configuration_update` 项目前原样透传(`astra_tests.rs:80` 有覆盖)。
-短期无行为差异,等上游给某个模型打开该位时才会分歧。
-
-### 已完成的改造与一个重要发现
-
-`CodexModelTransportProfile` 现在解析该字段,`supports_reasoning_effort_updates`
-进入受信模型画像。
-
-发现:因为**没有任何**上游模型打开该位,`client.rs:878-882` 的实际效果是 Codex 目前
-**总是**把 `configuration_update` 从请求副本里过滤掉(持久化历史保留不变)。而我们是原样
-转发的,这意味着客户端在历史里塞一条 `configuration_update` 就可能盖过运营方在 Key 上
-设置的 `KeyReasoningEffort`。
-
-我一度按上游实现了过滤,但它破坏了三个既有用例(`astra_tests.rs` 两个、
-`alignment_tests.rs` 一个),这些用例明确断言**保留** durable configuration。这是本网关
-有意支持的持久化 effort 能力,不是漂移,所以已还原,未擅自删除该功能。
-
-当前状态:字段已接入但不改变行为,并加了一个 canary 测试
-(`no_bundled_model_yet_accepts_durable_reasoning_effort_updates`)断言所有内置画像该位为
-false。一旦上游给某个模型打开它,该测试会主动失败,届时需要你决定:继续为该模型转发
-durable effort 项,还是改为服从请求级 effort。
-
-**需要你决策的点**:`configuration_update` 能否覆盖 Key 级 `KeyReasoningEffort`?
-如果运营策略应当优先,那么无论上游能力位如何,我们都该在应用 Key effort 时过滤掉客户端
-传入的 durable 覆盖项。这是策略问题而非对齐问题,我没有替你改。
+Key 策略适用于持久化配置：`force` 同时覆盖请求级 effort 与输入中的配置更新，
+防止历史项覆盖运营方强制设置；`default` 和 `passthrough` 保留客户端显式设置。
+未新增运营配置，也不删除历史输入项。
 
 ## 8. 已确认对齐的部分
 
@@ -206,7 +180,7 @@ durable effort 项,还是改为服从请求级 effort。
 
 | 上游改动 | 线协议影响 | 本仓处理 |
 |---|---|---|
-| #47332 新增 `gpt-6-sol` / `gpt-6-luna` | 两者都是 Lite(`code_mode_only`、272K/872K 上下文),`minimal_client_version` 0.155.0;`shell_type` 为 `shell_command`,关闭 plugin/app 使用说明;Luna 无 `ultra` 档 | 已同步内置目录;运行时由注册表自动发现(第 10 条) |
+| #47332 新增 `gpt-6-sol` / `gpt-6-luna` | 两者都是 Lite(`code_mode_only`、272K/872K 上下文),`minimal_client_version` 0.155.0;`shell_type` 为 `shell_command`,关闭 plugin/app 使用说明;Luna 无 `ultra` 档 | 已同步内置目录;运行时由运维显式同步注册表(第 10 条) |
 | #47130 `gpt-5.6-sol` 去掉 `ultrafast` 档;#47085 描述与优先级调整;#47118 Code Mode 工具消息可由目录覆盖 | 仅目录数据 | 随目录同步,网关原样透传目录字段 |
 | #47327 图片生成失败时保留 request ID | 客户端在失败响应上也读 `x-codex-imagegen-request-id` | 已对齐:`llm-access-codex-image` 在成功与失败响应上都转发该头 |
 | #47162 Guardian v2 classifier 应用 workspace routing | classifier 请求也带 `x-openai-account-routing-override` | 无需改动:第 2 条的 `codex_account_routing_override()` 已覆盖 HTTP 与 WS 全部 `/responses` 请求 |
@@ -266,13 +240,47 @@ Kiro 用同样的设计:`GET/POST /admin/kiro-gateway/model-catalog[/sync]` 调�
 价格不随目录自动出现:新模型的默认价格仍需 migration(本轮 `0110` 为 Sol / Luna 补齐),
 或由运营在控制台价格页配置;价格页「检查缺价模型」会列出目录里未定价的 Codex 模型。
 
-## 处理顺序
+## 11. `0.159.1` 协议对齐（2026-09-30）
 
-1. ~~**Guardian**(第 1 条)~~——已完成,见该节「已完成的改造」。
-2. ~~**workspace routing 头**(第 2 条)~~——已完成,带值域校验。
-3. ~~`flex` 与 `ForceOn` 的交互语义(第 3 条)~~——已确认 `ForceOn` 覆盖为有意行为并补测。
-4. ~~`supports_reasoning_effort_updates` 字段占位(第 7 条)~~——字段已接入 + canary 测试;
-   `configuration_update` 与 Key effort 的优先级待决策,见该节。
-5. ~~`DEFAULT_CODEX_CLIENT_VERSION` 抬到 0.155~~——已为 0.155.1(最新稳定版)。再往上抬
-   仍需配 migration,并与相应协议改造一起做。
-6. ~~模型目录手工对齐~~——改为控制台一键从上游同步并持久化,见第 10 条。
+| 范围 | 最终行为 | 验证入口 |
+|---|---|---|
+| 模型与版本 | 更新到上述源码快照；包含 GPT-6.1 Sol，继续排除专用 Daybreak 条目；migration 0115 更新已知旧默认版本，保留运营方其它版本值 | `models.rs`、`numeric_reasoning.rs` |
+| 数值 reasoning | HTTP Responses、Chat Completions、WebSocket 保留 JSON u64；拒绝负数、浮点数、布尔值；Key force 仍优先 | `numeric_reasoning.rs` |
+| WS 中断 | 接受当前连接活动 response 的 `response.interrupt`；不新增 RPM/生成计费；`interrupted` 为正常终止，保留用量，允许继续生成 | `provider/tests/protocol_alignment.rs` |
+| 错误语义 | `invalid_prompt` 单独分类，不封禁会话或提交策略违规复核；`flex_unavailable` 保留 503，不自动重试或进入模型后备链 | `tests/key_fallback.rs`、`protocol_alignment.rs` |
+| Retry-After | HTTP 503 同账号重试从收到响应头时计算剩余等待，接受秒数与 HTTP-date；有效但已过期的建议是零等待；SSE 错误不继承成功握手的等待头 | `protocol_alignment.rs` |
+| 限额元数据 | `limit_window_minutes` 按上游 u16 边界解析并进入诊断；原始错误体保留 | `protocol_alignment.rs` |
+| Cookies | 相同解析后代理配置的 HTTP/WS 共用基础设施 Cookie；仅允许 ChatGPT HTTPS/WSS 与已知 Cookie 名，代理凭据参与隔离 | `chatgpt_cookies.rs` |
+| 文件与图片编辑 | `images[].file_id` 与 inline image 二选一；上传创建、完成、Responses 与图片编辑绑定同一 key、账号及上游身份；共享 Postgres 存储支持服务重启和独立图片服务 | `protocol_alignment.rs`、`protocol_alignment_tests.rs` |
+| 文件端点 | ChatGPT 上传创建/完成走 `/backend-api/files`；图片编辑仍走 `/backend-api/codex/images/edits`；自定义 `/v1` 上游保持其标准文件路径 | `numeric_reasoning.rs` |
+| GPT-6.1 Sol 计费 | migration 0115 添加标准价格，保留运营覆盖；计费桶覆盖 fast、flex 和超过 272K 的长上下文倍率 | `store/usage.rs`、`protocol_alignment_tests.rs` |
+
+GPT-6.1 Sol 的价格依据 [官方模型页](https://developers.openai.com/api/docs/models/gpt-6.1-sol)：
+每百万 tokens 输入 $2、缓存读取 $0.10、缓存写入 $2.50、输出 $10。
+
+迁移和上线边界：
+
+- 先运行数据库迁移，再更新 API 和独立图片服务；文件所有权是两者共享的新表。
+- 新上传会在返回上传 URL 前保存所有权。旧上传没有可靠的账号归属记录，需要通过同一
+  gateway key 重新上传；不能根据客户端提供的 `file_id` 猜测或跨账号试探。
+- 文件所有者必须仍在 key 授权路由中。账号被禁用、移出路由或更换身份时明确拒绝，
+  不把文件引用转给其它账号。不同账号的文件不能混合在同一次请求中。
+- 文件引用覆盖消息内容和结构化工具输出；引用请求停止跨服务后备，显式跨服务图在入口
+  拒绝这类请求。OAuth 刷新后的实际账号身份也必须与所有者一致。
+- 持久化目录仍以显式上游同步结果为准。发布后使用模型目录同步接口刷新账号实际能力，
+  并检查新版本、目录来源及 GPT-6.1 Sol 的账号可用性；代码升级不代替线上目录同步。
+- API、图片服务、usage worker 仍独立发布；本轮分别涉及协议处理、图片文件引用和计费桶，
+  上线时三者都应更新到匹配版本。本次源码修改没有执行生产部署或模型目录写入。
+
+上游 app-server/TUI、沙箱、MCP OAuth 与本地审批 UI 不属于本网关线协议。
+Guardian、Reserve、Responses Lite 前缀及通用工具/事件透传继续使用既有实现。
+
+本轮验证：
+
+- 独立本地 Postgres 下 `cargo test --workspace --locked --jobs 8`：3,420 项通过，
+  3 项已有的可选测试保持 ignored（两项 Valkey 集成、一项手动分配基准）。
+- 临时 schema-only Neon 分支：文件所有权跨连接持久化、key 隔离、冲突拒绝、级联清理、
+  新模型价格、旧默认版本迁移与自定义版本保留，两项集成测试通过。
+- `cargo clippy --workspace --all-targets --locked --jobs 8 -- -D warnings`、逐文件
+  rustfmt、`git diff --check`。本地审查覆盖账号身份、跨服务转发、流式错误和迁移边界。
+- HTTP/WS 和图片端到端验证使用本地模拟上游；尚未通过生产账号验证真实上游调用。

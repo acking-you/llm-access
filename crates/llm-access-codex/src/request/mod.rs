@@ -230,7 +230,7 @@ mod tests {
         let prepared = prepared_responses_request(
             "/v1/responses",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "previous_response_id": "resp_1"
             }),
         );
@@ -322,7 +322,7 @@ mod tests {
         let prepared = prepared_responses_request(
             "/v1/responses",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "previous_response_id": "resp_1"
             }),
         );
@@ -930,7 +930,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{
-                "model":"gpt-5.4",
+                "model":"gpt-5.5",
                 "messages":[
                     {"role":"developer","content":"Use the repository instructions."},
                     {"role":"system","content":null},
@@ -1030,7 +1030,7 @@ mod tests {
             &axum::http::HeaderMap::new(),
             Bytes::from(
                 json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [{"role": "user", "content": ""}],
                     "max_tokens": 128
                 })
@@ -1054,7 +1054,7 @@ mod tests {
             &axum::http::HeaderMap::new(),
             Bytes::from(
                 json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [{"role": "user", "content": "classify"}],
                     "response_format": {
                         "type": "json_schema",
@@ -1090,7 +1090,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
@@ -1171,7 +1171,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "messages": [{"role": "user", "content": "look up the row"}],
                 "tools": [{
                     "type": "function",
@@ -1469,7 +1469,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{
-                "model":"gpt-5.4",
+                "model":"gpt-5.5",
                 "messages":[
                     {"role":"user","content":"look up row 1"},
                     {
@@ -1509,7 +1509,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "messages": [
                     {
                         "role": "assistant",
@@ -2918,7 +2918,7 @@ mod tests {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "input": [
                     {
                         "type": "additional_tools",
@@ -3274,7 +3274,7 @@ mod tests {
             "gpt-5.6-terra",
             "gpt-5.6-luna",
             "gpt-5.5",
-            "gpt-5.4",
+            "gpt-6.1-sol",
             "gpt-6-astra",
             "codex-auto-review",
         ];

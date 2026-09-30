@@ -221,6 +221,32 @@ impl CodexImageGateway {
             Ok(candidates) => candidates,
             Err(err) => return (err.status, err.message).into_response(),
         };
+        let file_ids = ctx
+            .image_request
+            .images
+            .iter()
+            .filter_map(crate::request::CodexImageSource::file_id)
+            .collect::<Vec<_>>();
+        let file_owner = match llm_access_codex::files::resolve_file_owner(
+            self.route_store.as_ref(),
+            &ctx.key.key_id,
+            &file_ids,
+        )
+        .await
+        {
+            Ok(owner) => owner,
+            Err(error) => return (error.status, error.message).into_response(),
+        };
+        if let Some(owner) = &file_owner {
+            candidates.retain(|route| route.account_name == owner.account_name);
+            if candidates.is_empty() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "file upload account is unavailable for this key",
+                )
+                    .into_response();
+            }
+        }
         normalize_codex_image_rpm_limits(&mut candidates);
         let account_attempt_limit = match self.admin_config_store.get_admin_runtime_config().await {
             Ok(config) => usize::try_from(config.account_failure_retry_limit)
@@ -304,6 +330,13 @@ impl CodexImageGateway {
                 last_error_class = Some("auth_missing".to_string());
                 continue;
             };
+            if file_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.matches_route(&route))
+            {
+                return (StatusCode::BAD_REQUEST, "file upload account identity has changed")
+                    .into_response();
+            }
             let auth = match parse_codex_image_auth(&route.auth_json) {
                 Ok(auth) => auth,
                 Err(error_class) => {
@@ -773,7 +806,7 @@ impl CodexImageGateway {
         let input_images = image_request
             .images
             .iter()
-            .map(String::as_str)
+            .map(|source| source.image_url().unwrap_or("file_id"))
             .collect::<Vec<_>>();
         let event = build_image_log_event(ImageLogInput {
             gateway_mode: self.mode.as_log_str(),
@@ -1163,11 +1196,17 @@ fn parse_codex_image_auth(auth_json: &str) -> Result<CodexImageAuth, &'static st
     let Some(access_token) = access_token else {
         return Err("auth_missing");
     };
-    let account_id = json_string_any(&value, &["account_id", "accountId"]).or_else(|| {
-        value
-            .get("account")
-            .and_then(|account| json_string_any(account, &["id", "account_id", "accountId"]))
-    });
+    let account_id = json_string_any(&value, &["account_id", "accountId"])
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| json_string_any(tokens, &["account_id", "accountId"]))
+        })
+        .or_else(|| {
+            value
+                .get("account")
+                .and_then(|account| json_string_any(account, &["id", "account_id", "accountId"]))
+        });
     let fedramp = value
         .get("is_fedramp_account")
         .or_else(|| value.get("isFedrampAccount"))

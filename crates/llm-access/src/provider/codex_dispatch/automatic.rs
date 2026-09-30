@@ -283,8 +283,23 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
         return response;
     }
     let status = response.status();
-    let error = match to_bytes(response.into_body(), 64 * 1024).await {
-        Ok(bytes) => summarize_error_bytes(&bytes),
+    let (parts, body) = response.into_parts();
+    let error = match to_bytes(body, 64 * 1024).await {
+        Ok(bytes) => {
+            let error = super::super::codex_upstream_error::classify_codex_upstream_failure(
+                status,
+                &parts.headers,
+                bytes.clone(),
+            );
+            if pending.segment.is_native()
+                && matches!(error.class,
+                super::super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt |
+                super::super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable)
+            {
+                return Response::from_parts(parts, Body::from(bytes));
+            }
+            summarize_error_bytes(&bytes)
+        },
         Err(_) => "Codex primary request failed".into(),
     };
     pending.dispatch(status, error).await
@@ -462,6 +477,11 @@ impl PendingFallback {
             automatic.diagnostics[failure_key] = json!({"status_code":status.as_u16(), "message":error, "usage_event_id":current_id});
             if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 || status.as_u16() == 499
+                || (segment.is_native()
+                    && matches!(
+                        automatic.diagnostics["codex_primary_error_class"].as_str(),
+                        Some("invalid_prompt" | "flex_unavailable")
+                    ))
             {
                 return super::super::errors::codex_surface_error_response(
                     parts.uri.path(),
@@ -562,11 +582,27 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
+            if pending.segment.is_native() {
+                if let Some(event) = attempt.take_failure_event() {
+                    let classified = super::super::codex_upstream_error::classify_codex_sse_event_failure(
+                        StatusCode::OK, &Default::default(), event.event.as_deref(), &event.data,
+                    );
+                    if classified.is_some_and(|error| matches!(error.class,
+                        super::super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
+                        | super::super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
+                    )) {
+                        pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
+                        for chunk in continuation.forward(event) { yield Ok(chunk); }
+                        return;
+                    }
+                }
+            }
             let current_id = pending.current_id().to_owned();
             pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
+                && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 && !(pending.automatic.next_layer_available && super::retry::immediate_fallback_status(failure.0))
                 && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining();

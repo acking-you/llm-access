@@ -32,7 +32,7 @@ fn astra_catalog_requires_0153_and_exposes_pinned_lite_capabilities() {
         .iter()
         .find(|model| model["slug"] == "gpt-6-astra")
         .expect("valid protocol fixture");
-    assert_eq!(astra["supports_experimental_context"], true);
+    assert_eq!(astra["supports_experimental_context"], false);
     let public: Value = serde_json::from_slice(
         &models::default_openai_models_response_json(1).expect("valid Astra protocol fixture"),
     )

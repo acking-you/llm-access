@@ -55,6 +55,13 @@ pub fn codex_upstream_base_url_from_env() -> String {
 /// Join a normalized Codex upstream base with a public OpenAI-compatible path.
 pub fn compute_codex_upstream_url(base: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
+    // File reservations live beside /codex on ChatGPT's backend. Generic
+    // OpenAI-compatible bases keep their normal /v1/files endpoint.
+    if base.ends_with("/backend-api/codex")
+        && (path.split('?').next() == Some("/v1/files") || path.starts_with("/v1/files/"))
+    {
+        return format!("{}{}", base.trim_end_matches("/codex"), path.trim_start_matches("/v1"));
+    }
     if base.contains("/backend-api/codex") && path.starts_with("/v1/") {
         format!("{}{}", base, path.trim_start_matches("/v1"))
     } else if base.ends_with("/v1") && path.starts_with("/v1") {

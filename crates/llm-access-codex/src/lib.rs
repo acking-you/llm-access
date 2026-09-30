@@ -3,6 +3,7 @@
 pub mod anthropic_messages;
 pub mod conversation_normalizer;
 pub mod error;
+pub mod files;
 pub mod instructions;
 pub mod models;
 pub mod request;

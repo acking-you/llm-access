@@ -201,7 +201,7 @@ fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
     // The same rules are published for each model under
     // https://developers.openai.com/api/docs/models/<model-id>
     if event.provider_type != crate::provider::ProviderType::Codex
-        || !matches!(model, "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna")
+        || !matches!(model, "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-sol" | "gpt-6-luna")
     {
         return standard_pricing_tier();
     }
@@ -1272,7 +1272,7 @@ mod tests {
 
     #[test]
     fn gpt6_sol_and_luna_use_the_published_tier_and_long_context_buckets() {
-        for model in ["gpt-6-sol", "gpt-6-luna"] {
+        for model in ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"] {
             let mut event = test_usage_event(model, 1, None, false);
             event.provider_type = ProviderType::Codex;
             event.mapped_model = Some(model.to_string());

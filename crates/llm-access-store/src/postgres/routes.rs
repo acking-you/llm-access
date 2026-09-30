@@ -165,6 +165,43 @@ impl PostgresControlRepository {
 }
 #[async_trait]
 impl ProviderRouteStore for PostgresControlRepository {
+    async fn save_codex_file_owner(
+        &self,
+        key_id: &str,
+        file_id: &str,
+        owner: &core_store::CodexFileOwner,
+    ) -> anyhow::Result<()> {
+        let json = serde_json::to_string(owner)?;
+        let affected = self
+            .client
+            .execute(
+                "INSERT INTO llm_codex_file_owners (key_id, file_id, owner_json) VALUES ($1, $2, \
+                 $3::text::jsonb)
+             ON CONFLICT (key_id, file_id) DO UPDATE SET owner_json = EXCLUDED.owner_json
+             WHERE llm_codex_file_owners.owner_json = EXCLUDED.owner_json",
+                &[&key_id, &file_id, &json],
+            )
+            .await?;
+        anyhow::ensure!(affected == 1, "upstream file ownership conflict");
+        Ok(())
+    }
+
+    async fn get_codex_file_owner(
+        &self,
+        key_id: &str,
+        file_id: &str,
+    ) -> anyhow::Result<Option<core_store::CodexFileOwner>> {
+        self.client
+            .query_opt(
+                "SELECT owner_json::text FROM llm_codex_file_owners WHERE key_id = $1 AND file_id \
+                 = $2",
+                &[&key_id, &file_id],
+            )
+            .await?
+            .map(|row| serde_json::from_str(&row.get::<_, String>(0)).map_err(Into::into))
+            .transpose()
+    }
+
     async fn resolve_codex_route(
         &self,
         key: &AuthenticatedKey,

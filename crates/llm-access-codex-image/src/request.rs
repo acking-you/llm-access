@@ -42,9 +42,36 @@ pub struct CodexImageRequest {
     /// Optional background parameter.
     pub background: Option<String>,
     /// Edit input image sources.
-    pub images: Vec<String>,
+    pub images: Vec<CodexImageSource>,
     /// Sanitized original JSON object forwarded to upstream.
     pub raw: Value,
+}
+
+/// Inline image bytes or an account-bound upstream file reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexImageSource {
+    /// Supported image data URL.
+    Inline(String),
+    /// File uploaded using the same gateway key.
+    File(String),
+}
+
+impl CodexImageSource {
+    /// File reference used to select the uploading account.
+    pub fn file_id(&self) -> Option<&str> {
+        match self {
+            Self::File(id) => Some(id),
+            Self::Inline(_) => None,
+        }
+    }
+
+    /// Inline input available to the redacted image logger.
+    pub fn image_url(&self) -> Option<&str> {
+        match self {
+            Self::Inline(url) => Some(url),
+            Self::File(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +223,7 @@ fn optional_enum_string(
 fn parse_edit_images(
     endpoint: CodexImageEndpoint,
     object: &Map<String, Value>,
-) -> Result<Vec<String>, CodexImageRequestError> {
+) -> Result<Vec<CodexImageSource>, CodexImageRequestError> {
     if endpoint == CodexImageEndpoint::Generations {
         return Ok(Vec::new());
     }
@@ -216,13 +243,26 @@ fn parse_edit_images(
         .map(|value| {
             let image = value.as_object().ok_or_else(|| {
                 CodexImageRequestError::bad_request(
-                    "each images entry must be an object containing only image_url",
+                    "each images entry must contain image_url or file_id",
                 )
             })?;
-            if image.len() != 1 || !image.contains_key("image_url") {
+            if image.len() != 1
+                || (!image.contains_key("image_url") && !image.contains_key("file_id"))
+            {
                 return Err(CodexImageRequestError::bad_request(
-                    "each images entry must contain only image_url",
+                    "each images entry must contain exactly one of image_url or file_id",
                 ));
+            }
+            if let Some(file_id) = image.get("file_id") {
+                let id = file_id
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty() && id.len() <= 512)
+                    .ok_or_else(|| {
+                        CodexImageRequestError::bad_request(
+                            "images[].file_id must be a nonempty string",
+                        )
+                    })?;
+                return Ok(CodexImageSource::File(id.to_owned()));
             }
             let source = image
                 .get("image_url")
@@ -231,7 +271,7 @@ fn parse_edit_images(
                     CodexImageRequestError::bad_request("images[].image_url must be a string")
                 })?;
             validate_image_source(source)?;
-            Ok(source.to_string())
+            Ok(CodexImageSource::Inline(source.to_string()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(parsed)

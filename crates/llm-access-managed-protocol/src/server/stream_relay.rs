@@ -23,6 +23,7 @@ pub struct Attempt {
     completed: bool,
     received_bytes: usize,
     policy: ErrorPolicy,
+    failure_event: Option<SseEvent>,
 }
 
 impl Default for Attempt {
@@ -35,6 +36,7 @@ impl Default for Attempt {
             completed: false,
             received_bytes: 0,
             policy: ErrorPolicy::default(),
+            failure_event: None,
         }
     }
 }
@@ -49,6 +51,12 @@ impl Attempt {
 
     pub fn completed(&self) -> bool {
         self.completed && self.decoder.finish().is_ok()
+    }
+
+    /// Preserve structured protocol failures for provider-specific retry
+    /// policy.
+    pub fn take_failure_event(&mut self) -> Option<SseEvent> {
+        self.failure_event.take()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> (Vec<SseEvent>, Option<Failure>) {
@@ -70,6 +78,7 @@ impl Attempt {
             if let SsePreludeDecision::Failure(status, message) =
                 classify_sse_attempt(&event, self.policy, false)
             {
+                self.failure_event = Some(event);
                 return (output, Some((status, message)));
             }
             let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
@@ -77,10 +86,16 @@ impl Attempt {
                 .as_str()
                 .or(event.event.as_deref())
                 .unwrap_or("");
-            if kind == "response.incomplete" {
+            let interrupted = kind == "response.incomplete"
+                && value
+                    .pointer("/response/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    == Some("interrupted");
+            if kind == "response.incomplete" && !interrupted {
                 return (output, Some((502, "Upstream response was incomplete".into())));
             }
-            self.completed |= matches!(kind, "response.completed" | "message_stop")
+            self.completed |= interrupted
+                || matches!(kind, "response.completed" | "message_stop")
                 || event.data.trim() == "[DONE]";
             if !self.committed {
                 self.prelude_bytes += event.data.len();
@@ -90,10 +105,11 @@ impl Attempt {
                         Some((502, "Upstream pre-output buffer limit exceeded".into())),
                     );
                 }
-                self.committed = matches!(
-                    classify_sse_attempt(&event, self.policy, false),
-                    SsePreludeDecision::Commit
-                );
+                self.committed = interrupted
+                    || matches!(
+                        classify_sse_attempt(&event, self.policy, false),
+                        SsePreludeDecision::Commit
+                    );
                 self.prelude.push(event);
                 if self.committed {
                     output.append(&mut self.prelude);

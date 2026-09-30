@@ -1462,3 +1462,85 @@ async fn disabled_turn_state_calls_codex_without_tickets_or_model_chain() {
     upstream_task.abort();
     server.abort();
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize upstream environment")]
+async fn protocol_terminal_errors_do_not_enter_the_model_fallback_chain() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("environment");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    for (code, status) in [("invalid_prompt", 400), ("flex_unavailable", 503)] {
+        for (stream, partial) in [(false, false), (true, false), (true, true)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let upstream = Router::new().route(
+                "/v1/responses",
+                post(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let error = json!({"code":code,"message":"server overloaded"});
+                        if stream {
+                            let prefix = if partial {
+                                format!("data: {}\n\ndata: {}\n\n",
+                                    json!({"type":"response.created","response":{"id":"resp_terminal","status":"in_progress"}}),
+                                    json!({"type":"response.output_text.delta","response_id":"resp_terminal","output_index":0,"content_index":0,"delta":"partial output"}))
+                            } else { String::new() };
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                format!(
+                                    "{prefix}data: {}\n\n",
+                                    json!({"type":"response.failed","response":{"error":error}})
+                                ),
+                            )
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::from_u16(status).expect("status"),
+                                Json(json!({"error":error})),
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            std::env::set_var(
+                "CODEX_UPSTREAM_BASE_URL",
+                format!("http://{}", listener.local_addr().expect("address")),
+            );
+            let upstream_task =
+                tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+            let fixture = TargetFixture {
+                first_status: 200,
+                ..Default::default()
+            };
+            let fallback_calls = fixture.calls.clone();
+            let (mut state, store, server) = setup(fixture).await;
+            state.route_store = Arc::new(StaticMultiCodexRouteStore {
+                codex_routes: vec![
+                    codex_route_for_account("terminal", "token"),
+                    codex_route_for_account("unused", "token-b"),
+                ],
+                kiro_route: static_kiro_route(),
+            });
+            let (actual, body) = invoke(state, "/v1/responses", stream, "hello").await;
+            assert_eq!(actual.as_u16(), if partial { 200 } else { status }, "{code}: {body}");
+            assert!(body.contains(code), "{body}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(fallback_calls.lock().expect("calls").is_empty());
+            wait_for_usage_event_count(store.as_ref(), 1).await;
+            assert!(store
+                .moderation_records
+                .lock()
+                .expect("moderation")
+                .is_empty());
+            upstream_task.abort();
+            server.abort();
+        }
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+}

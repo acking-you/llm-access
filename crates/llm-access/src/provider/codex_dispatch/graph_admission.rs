@@ -124,6 +124,17 @@ async fn check_inner(
             .flat_map(|stage| &stage.nodes)
             .any(|node| node.enabled && node.provider_type != "codex")
     }) {
+        if !llm_access_codex::files::input_file_ids_from_bytes(&prepared.request_body)
+            .map_err(|error| (error.status, error.message))?
+            .is_empty()
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Routing across services cannot use account-bound file_id references; use a \
+                 native Codex route."
+                    .into(),
+            ));
+        }
         let client_body = prepared
             .client_request_body
             .as_ref()

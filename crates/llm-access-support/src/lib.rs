@@ -1,6 +1,6 @@
 //! Runtime and notification support owned by the private LLM service.
 
-mod chatgpt_cookies;
+pub mod chatgpt_cookies;
 pub mod email;
 pub mod gc;
 pub mod provider_auth;

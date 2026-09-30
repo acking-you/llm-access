@@ -50,6 +50,21 @@ impl KeyReasoningMode {
         if self.should_apply(body) {
             effort.apply(body, messages);
         }
+        if self == Self::Force && !messages {
+            if let Some(input) = body
+                .get_mut("input")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for item in input {
+                    if item.get("type").and_then(serde_json::Value::as_str)
+                        == Some("configuration_update")
+                        && item.pointer("/reasoning/effort").is_some()
+                    {
+                        item["reasoning"]["effort"] = serde_json::json!(effort.as_str());
+                    }
+                }
+            }
+        }
     }
 
     /// Stable API and database representation.

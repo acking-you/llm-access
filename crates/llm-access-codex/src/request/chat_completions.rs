@@ -560,14 +560,26 @@ pub fn adapt_openai_chat_completions_request(
 
     let reasoning_effort = obj
         .get("reasoning_effort")
-        .and_then(Value::as_str)
-        .and_then(normalize_reasoning_effort)
+        .filter(|value| !value.is_null())
         .or_else(|| {
             obj.get("reasoning")
                 .and_then(|reasoning| reasoning.get("effort"))
-                .and_then(Value::as_str)
-                .and_then(normalize_reasoning_effort)
-        });
+        })
+        .filter(|value| !value.is_null())
+        .map(|effort| {
+            if effort.as_u64().is_some() {
+                Ok(effort.clone())
+            } else {
+                effort
+                    .as_str()
+                    .and_then(normalize_reasoning_effort)
+                    .map(Value::String)
+                    .ok_or_else(|| {
+                        bad_request("reasoning effort must be a string or unsigned integer")
+                    })
+            }
+        })
+        .transpose()?;
     if let Some(reasoning_effort) = reasoning_effort {
         out.insert(
             "reasoning".to_string(),

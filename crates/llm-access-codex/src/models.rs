@@ -20,7 +20,7 @@ use crate::{types::GatewayModelDescriptor, GPT53_CODEX_MODEL_ID, GPT53_CODEX_SPA
 const GATEWAY_MODELS_OWNER: &str = "static-flow";
 const DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT: u64 = 95;
 // Seed synced from openai/codex main at
-// 49e95cc73f4eb2999b1d14f863c009168df6122b, excluding unpublished daybreak
+// 17a9df60e420b58e3edc55efb1bb052e39492bbc, excluding unpublished daybreak
 // models. Operator-synced upstream catalogs overlay it at runtime.
 const BUNDLED_CODEX_MODELS_JSON: &str = include_str!("../codex_models.json");
 // Reserve settings are account-specific, so it never gets a shared profile.
@@ -1008,11 +1008,7 @@ mod tests {
             .iter()
             .all(|item| item["supports_parallel_tool_calls"] == true));
         for model in models {
-            let expected_shell = match model["slug"].as_str() {
-                Some("gpt-6-sol" | "gpt-6-luna") => "shell_command",
-                _ => "unified_exec",
-            };
-            assert_eq!(model["shell_type"], expected_shell, "model={}", model["slug"]);
+            assert_eq!(model["shell_type"], "shell_command", "model={}", model["slug"]);
         }
     }
 
@@ -1022,7 +1018,7 @@ mod tests {
             .expect("default model catalog should build");
         let slugs = slugs(&value);
 
-        assert_eq!(slugs[..3], ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]);
+        assert_eq!(slugs[..4], ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"]);
         assert!(slugs.contains(&"gpt-5.5".to_string()));
         assert!(!slugs.contains(&"gpt-5.2".to_string()));
         assert!(!slugs.contains(&"gpt-5.4-mini".to_string()));
@@ -1038,7 +1034,13 @@ mod tests {
         {
             let enables_usage_instructions = !matches!(
                 model["slug"].as_str(),
-                Some("codex-auto-review" | "gpt-6-astra" | "gpt-6-sol" | "gpt-6-luna")
+                Some(
+                    "codex-auto-review"
+                        | "gpt-6-astra"
+                        | "gpt-6.1-sol"
+                        | "gpt-6-sol"
+                        | "gpt-6-luna"
+                )
             );
             assert_eq!(model["include_plugin_usage_instructions"], enables_usage_instructions);
             assert_eq!(model["include_apps_usage_instructions"], enables_usage_instructions);
@@ -1340,18 +1342,13 @@ mod tests {
     }
 
     #[test]
-    fn no_bundled_model_yet_accepts_durable_reasoning_effort_updates() {
-        // Codex gates `configuration_update` reasoning items on this capability
-        // and no upstream model advertises it yet, so every bundled profile must
-        // read false. When a model does turn it on, this test fails on purpose:
-        // the gateway then has to decide whether to keep forwarding durable
-        // effort items for that model or defer to the request-level effort.
+    fn bundled_models_advertise_durable_reasoning_updates_only_when_supported() {
         let snapshot = bundled_registry().snapshot();
-        assert!(!snapshot.entries.is_empty());
         for (slug, entry) in &snapshot.entries {
-            assert!(
-                !entry.profile.supports_reasoning_effort_updates,
-                "{slug} now advertises durable reasoning-effort updates"
+            assert_eq!(
+                entry.profile.supports_reasoning_effort_updates,
+                matches!(slug.as_str(), "gpt-6-astra" | "gpt-6.1-sol"),
+                "{slug}"
             );
         }
     }

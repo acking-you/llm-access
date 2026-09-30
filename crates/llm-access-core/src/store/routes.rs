@@ -136,6 +136,47 @@ pub struct ProviderProxyConfig {
     pub proxy_password: Option<String>,
 }
 
+/// Persistent upstream identity owning a file uploaded through one gateway key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexFileOwner {
+    /// Gateway account that performed the upload.
+    pub account_name: String,
+    /// Upstream workspace/account id, when present.
+    pub account_id: Option<String>,
+    /// Upstream user identity, independent of token rotation.
+    pub principal_id: Option<String>,
+}
+
+impl CodexFileOwner {
+    /// Capture the identity from hydrated account credentials, never from
+    /// client headers.
+    pub fn from_route(route: &ProviderCodexRoute) -> Self {
+        let auth: Value = serde_json::from_str(&route.auth_json).unwrap_or(Value::Null);
+        let account_id = json_string_any(&auth, &["account_id", "accountId"])
+            .or_else(|| {
+                auth.get("tokens")
+                    .and_then(|tokens| json_string_any(tokens, &["account_id", "accountId"]))
+            })
+            .or_else(|| {
+                auth.get("account").and_then(|account| {
+                    json_string_any(account, &["id", "account_id", "accountId"])
+                })
+            });
+        Self {
+            account_name: route.account_name.clone(),
+            account_id,
+            principal_id: codex_auth_principal_id(&route.auth_json),
+        }
+    }
+
+    /// A local account rename or replacement cannot transfer access to an old
+    /// file.
+    pub fn matches_route(&self, route: &ProviderCodexRoute) -> bool {
+        (self.account_id.is_some() || self.principal_id.is_some())
+            && *self == Self::from_route(route)
+    }
+}
+
 /// Resolved Codex account selected for one provider request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCodexRoute {

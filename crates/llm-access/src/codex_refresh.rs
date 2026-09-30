@@ -18,6 +18,17 @@ pub(crate) struct CodexCallContext {
     pub access_token: String,
     pub account_id: Option<String>,
     pub is_fedramp_account: bool,
+    principal_id: Option<String>,
+}
+
+impl CodexCallContext {
+    pub(crate) fn file_owner(&self, account_name: &str) -> llm_access_core::store::CodexFileOwner {
+        llm_access_core::store::CodexFileOwner {
+            account_name: account_name.to_owned(),
+            account_id: self.account_id.clone(),
+            principal_id: self.principal_id.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +37,7 @@ struct CodexAuthParts {
     refresh_token: Option<String>,
     id_token: Option<String>,
     account_id: Option<String>,
+    principal_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -314,6 +326,7 @@ impl CodexAuthParts {
         CodexCallContext {
             access_token: self.access_token,
             account_id: self.account_id,
+            principal_id: self.principal_id,
             is_fedramp_account: self
                 .id_token
                 .as_deref()
@@ -341,16 +354,23 @@ fn parse_auth_parts(auth_json: &str) -> anyhow::Result<CodexAuthParts> {
             .get("tokens")
             .and_then(|tokens| optional_string(tokens, &["id_token", "idToken"]))
     });
-    let account_id = optional_string(&value, &["account_id", "accountId"]).or_else(|| {
-        value
-            .get("tokens")
-            .and_then(|tokens| optional_string(tokens, &["account_id", "accountId"]))
-    });
+    let account_id = optional_string(&value, &["account_id", "accountId"])
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| optional_string(tokens, &["account_id", "accountId"]))
+        })
+        .or_else(|| {
+            value
+                .get("account")
+                .and_then(|account| optional_string(account, &["id", "account_id", "accountId"]))
+        });
     Ok(CodexAuthParts {
         access_token,
         refresh_token,
         id_token,
         account_id,
+        principal_id: llm_access_core::store::codex_auth_principal_id(auth_json),
     })
 }
 
@@ -373,16 +393,23 @@ fn parse_auth_parts_allow_missing_access(auth_json: &str) -> anyhow::Result<Code
             .get("tokens")
             .and_then(|tokens| optional_string(tokens, &["id_token", "idToken"]))
     });
-    let account_id = optional_string(&value, &["account_id", "accountId"]).or_else(|| {
-        value
-            .get("tokens")
-            .and_then(|tokens| optional_string(tokens, &["account_id", "accountId"]))
-    });
+    let account_id = optional_string(&value, &["account_id", "accountId"])
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| optional_string(tokens, &["account_id", "accountId"]))
+        })
+        .or_else(|| {
+            value
+                .get("account")
+                .and_then(|account| optional_string(account, &["id", "account_id", "accountId"]))
+        });
     Ok(CodexAuthParts {
         access_token,
         refresh_token,
         id_token,
         account_id,
+        principal_id: llm_access_core::store::codex_auth_principal_id(auth_json),
     })
 }
 
@@ -630,10 +657,43 @@ mod tests {
             .expect("refresh context should use latest stored auth");
 
         assert_eq!(context.access_token, latest_access_token);
+        assert_eq!(
+            context.file_owner(&stale_route.account_name),
+            llm_access_core::store::CodexFileOwner::from_route(
+                store
+                    .latest_codex_route
+                    .lock()
+                    .expect("route")
+                    .as_ref()
+                    .expect("latest")
+            )
+        );
         assert!(
             store.codex_updates.lock().expect("updates").is_empty(),
             "latest usable auth should not be rewritten"
         );
+    }
+
+    #[tokio::test]
+    async fn refreshed_file_owner_tracks_replaced_identity_instead_of_stale_route() {
+        let stale_route = codex_route_with_auth(auth_json(expired_token(), None));
+        let latest_route = codex_route_with_auth(
+            json!({
+                "access_token": future_token(),
+                "tokens": {"account_id": "replacement-workspace"}
+            })
+            .to_string(),
+        );
+        let store = TestRouteStore {
+            latest_codex_route: Arc::new(Mutex::new(Some(latest_route.clone()))),
+            codex_updates: Arc::new(Mutex::new(Vec::new())),
+        };
+        let context = ensure_context_for_route(&stale_route, &store, false)
+            .await
+            .expect("fresh context");
+        let owner = context.file_owner(&stale_route.account_name);
+        assert!(owner.matches_route(&latest_route));
+        assert!(!owner.matches_route(&stale_route));
     }
 
     #[tokio::test]

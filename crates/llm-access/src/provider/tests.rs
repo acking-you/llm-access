@@ -56,6 +56,7 @@ mod fallback_graph;
 mod key_fallback;
 mod kiro_hosted_search;
 mod kiro_media_alignment;
+mod protocol_alignment;
 mod review_rate_limit;
 mod stream_completion;
 
@@ -2381,7 +2382,7 @@ async fn assert_codex_upstream_limit_cooldown_is_scoped_to_limit(
         super::provider_entry(state.clone(), codex_limit_test_request("gpt-5.5", "session-b"))
             .await;
     let different_model =
-        super::provider_entry(state, codex_limit_test_request("gpt-5.4", "session-c")).await;
+        super::provider_entry(state, codex_limit_test_request("gpt-6.1-sol", "session-c")).await;
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
 
     assert_eq!(first.status(), StatusCode::OK);
@@ -4053,7 +4054,7 @@ fn codex_upstream_error_classifier_matches_codex_api_error_codes() {
         (
             StatusCode::BAD_REQUEST,
             r#"{"error":{"code":"invalid_prompt","message":"Invalid prompt."}}"#,
-            CodexUpstreamErrorClass::PolicyViolation,
+            CodexUpstreamErrorClass::InvalidPrompt,
         ),
         (
             StatusCode::FORBIDDEN,
@@ -4264,9 +4265,9 @@ fn codex_upstream_error_classifier_matches_codex_api_error_codes() {
         &HeaderMap::new(),
         captured_json_bytes(r#"{"error":{"code":"invalid_prompt","message":"Invalid prompt."}}"#),
     );
-    assert_eq!(invalid_prompt.class, CodexUpstreamErrorClass::PolicyViolation);
+    assert_eq!(invalid_prompt.class, CodexUpstreamErrorClass::InvalidPrompt);
     assert_eq!(codex_error_disposition(&invalid_prompt), CodexErrorDisposition::ReturnToClient {
-        strict_session_block: true
+        strict_session_block: false
     });
     let misalignment_policy = classify_codex_sse_event_failure(
         StatusCode::OK,
@@ -4427,7 +4428,7 @@ fn codex_upstream_error_classifier_keeps_non_rate_limit_behavior() {
         captured_json_bytes(r#"{"error":{"code":"invalid_prompt","message":"Invalid prompt."}}"#),
     );
 
-    assert_eq!(error.class, CodexUpstreamErrorClass::PolicyViolation);
+    assert_eq!(error.class, CodexUpstreamErrorClass::InvalidPrompt);
     assert_eq!(error.message, "Invalid prompt.");
     assert_eq!(error.retry_after, Some(Duration::from_secs(9)));
     assert_eq!(error.limit_id, None);
@@ -9258,7 +9259,7 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
                 r#"{"session_id":"root-session","thread_id":"parent-thread"}"#,
             )
             .body(Body::from(
-                r#"{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect the repository"}]}],"stream":false}"#,
+                r#"{"model":"gpt-5.5","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect the repository"}]}],"stream":false}"#,
             ))
             .expect("parent request"),
     )
@@ -9272,7 +9273,7 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
         let mut metadata = json!({"session_id":thread, "thread_id":thread});
         metadata[if metadata_in_body { "parent_thread_id" } else { "forked_from_thread_id" }] =
             json!(parent);
-        let mut body = json!({"model":"gpt-5.4", "input":"continue the task", "stream":false, "prompt_cache_key":format!("cache-{thread}")});
+        let mut body = json!({"model":"gpt-5.5", "input":"continue the task", "stream":false, "prompt_cache_key":format!("cache-{thread}")});
         let mut request = Request::builder()
             .method("POST")
             .uri("/v1/responses")
@@ -9360,7 +9361,7 @@ async fn codex_dispatch_uses_cpa_cache_key_as_upstream_session() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [
                         {"role": "user", "content": "summarize"},
                         {"role": "assistant", "content": "summary"},
@@ -9425,7 +9426,7 @@ async fn codex_dispatch_keeps_cpa_cache_identity_without_upstream_conversation_h
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [{"role": "user", "content": "summarize"}],
                     "stream": false
                 }"#,
@@ -9442,7 +9443,7 @@ async fn codex_dispatch_keeps_cpa_cache_identity_without_upstream_conversation_h
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [
                         {"role": "user", "content": "summarize"},
                         {"role": "assistant", "content": "hello back"},
@@ -9463,7 +9464,7 @@ async fn codex_dispatch_keeps_cpa_cache_identity_without_upstream_conversation_h
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "messages": [
                         {"role": "user", "content": "summarize"},
                         {"role": "assistant", "content": "different answer"},
@@ -9539,7 +9540,7 @@ async fn codex_dispatch_keeps_native_history_on_one_cpa_upstream_session() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::to_vec(&json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "input": history.clone(),
                     "stream": false
                 }))
@@ -9572,7 +9573,7 @@ async fn codex_dispatch_keeps_native_history_on_one_cpa_upstream_session() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::to_vec(&json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "input": history.clone(),
                     "stream": false
                 }))
@@ -9605,7 +9606,7 @@ async fn codex_dispatch_keeps_native_history_on_one_cpa_upstream_session() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::to_vec(&json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "input": history.clone(),
                     "stream": false
                 }))
@@ -9675,7 +9676,7 @@ async fn codex_dispatch_stream_without_completed_emits_terminal_failure() {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::to_vec(&json!({
-                    "model": "gpt-5.4",
+                    "model": "gpt-5.5",
                     "input": [first_input.clone()],
                     "stream": true
                 }))
@@ -12575,7 +12576,7 @@ async fn codex_dispatch_rejects_deterministic_invalid_requests_before_upstream_r
         (
             "/v1/chat/completions",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "messages": [{"role": "user", "content": ""}],
                 "max_tokens": 128
             }),
@@ -12602,7 +12603,7 @@ async fn codex_dispatch_rejects_deterministic_invalid_requests_before_upstream_r
         (
             "/v1/chat/completions",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "messages": [{"role": "user", "content": "classify"}],
                 "response_format": {
                     "type": "json_schema",
@@ -12627,7 +12628,7 @@ async fn codex_dispatch_rejects_deterministic_invalid_requests_before_upstream_r
         (
             "/v1/responses",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "previous_response_id": "resp_not_stored"
             }),
             "previous_response_id",
@@ -12659,7 +12660,7 @@ async fn codex_dispatch_rejects_deterministic_invalid_requests_before_upstream_r
         (
             "/v1/responses",
             json!({
-                "model": "gpt-5.4",
+                "model": "gpt-5.5",
                 "input": [{
                     "type": "message",
                     "role": "user",
