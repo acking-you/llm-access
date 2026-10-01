@@ -1,5 +1,4 @@
-//! Explicit provider capability decisions; never silently drop generation
-//! controls.
+//! Explicit provider capability decisions and budget-to-effort adaptation.
 use serde_json::Value;
 
 use super::request::{GrokReasoning, normalized_reasoning_effort};
@@ -68,15 +67,24 @@ pub fn reasoning(req: &MessagesRequest, model: &str) -> anyhow::Result<Option<Gr
             Some("enabled" | "adaptive") => {},
             _ => anyhow::bail!("thinking.type must be enabled, adaptive or disabled"),
         }
-        if thinking.get("budget_tokens").is_some_and(|v| !v.is_null()) {
-            anyhow::ensure!(
-                thinking["budget_tokens"].as_u64().is_some_and(|v| v > 0),
-                "thinking.budget_tokens must be positive"
-            );
-            return Err(unsupported(
-                "a fixed thinking.budget_tokens limit; use an effort-capable node",
-            ));
-        }
+        let budget_effort = thinking
+            .get("budget_tokens")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                let budget = value
+                    .as_u64()
+                    .filter(|budget| *budget > 0)
+                    .ok_or_else(|| anyhow::anyhow!("thinking.budget_tokens must be positive"))?;
+                // Use the gateway's existing Claude effort/budget tiers in
+                // reverse. This carries reasoning intent, not a token cap.
+                Ok::<_, anyhow::Error>(match budget {
+                    1..=1024 => "low",
+                    1025..=8192 => "medium",
+                    8193..=24576 => "high",
+                    _ => "xhigh",
+                })
+            })
+            .transpose()?;
         if let Some(value) = thinking.get("effort").filter(|v| !v.is_null()) {
             let selected = value
                 .as_str()
@@ -90,6 +98,8 @@ pub fn reasoning(req: &MessagesRequest, model: &str) -> anyhow::Result<Option<Gr
             }
             effort = Some(selected);
         }
+        // An explicit client or operator effort takes precedence over a budget.
+        effort = effort.or(budget_effort);
         let display = thinking.get("display").filter(|v| !v.is_null());
         anyhow::ensure!(display.is_none_or(Value::is_string), "thinking.display must be a string");
         match display.and_then(Value::as_str) {
@@ -226,16 +236,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(serde_json::to_value(reason).unwrap(), json!({"summary":"concise"}));
-        for extra in [
-            json!({"thinking":{"type":"disabled"}}),
-            json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
-        ] {
-            assert!(
-                reasoning(&request(extra), "grok-4.7")
-                    .unwrap_err()
-                    .is::<UnsupportedFeature>()
-            );
-        }
+        assert!(
+            reasoning(&request(json!({"thinking":{"type":"disabled"}})), "grok-4.7")
+                .unwrap_err()
+                .is::<UnsupportedFeature>()
+        );
         for extra in [json!({"top_k":8}), json!({"stop_sequences":["END"]})] {
             assert!(
                 controls(&request(extra))
@@ -248,6 +253,60 @@ mod tests {
             json!({"thinking":{"type":"adaptive","effort":"low"},"output_config":{"effort":"high"}}),
         ] {
             assert!(reasoning(&request(extra), "grok-4.7").is_err());
+        }
+    }
+    #[test]
+    fn fixed_budgets_map_to_effort_without_claiming_a_token_cap() {
+        for (budget, expected) in [
+            (1, "low"),
+            (1024, "low"),
+            (1025, "medium"),
+            (8192, "medium"),
+            (8193, "high"),
+            (24576, "high"),
+            (24577, "xhigh"),
+            (u64::MAX, "xhigh"),
+        ] {
+            let req = request(
+                json!({"thinking":{"type":"enabled","budget_tokens":budget,"display":"omitted"}}),
+            );
+            let wire = serde_json::to_value(
+                super::super::request::translate_request(&req, "grok-4.7".into()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(wire["reasoning"], json!({"effort":expected,"summary":null}));
+            assert!(wire.get("thinking").is_none());
+            assert!(!wire.to_string().contains("budget_tokens"));
+        }
+        for explicit in [
+            json!({"thinking":{"type":"enabled","budget_tokens":32768,"effort":"low"}}),
+            json!({"thinking":{"type":"enabled","budget_tokens":32768},"output_config":{"effort":"low"}}),
+        ] {
+            assert_eq!(
+                reasoning(&request(explicit), "grok-4.7")
+                    .unwrap()
+                    .unwrap()
+                    .effort
+                    .as_deref(),
+                Some("low")
+            );
+        }
+        let req = request(json!({"thinking":{"type":"enabled","budget_tokens":32768}}));
+        assert_eq!(
+            reasoning(&req, "grok-4.5")
+                .unwrap()
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+        for invalid in [json!(0), json!(-1), json!(1.5), json!("8192"), json!(true)] {
+            let error = reasoning(
+                &request(json!({"thinking":{"type":"enabled","budget_tokens":invalid}})),
+                "grok-4.7",
+            )
+            .unwrap_err();
+            assert!(!error.is::<UnsupportedFeature>());
         }
     }
     #[test]

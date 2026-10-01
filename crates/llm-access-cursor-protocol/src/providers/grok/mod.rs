@@ -364,12 +364,27 @@ impl Provider for GrokProvider {
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &resolved);
             if let Some(reasoning) = &translated.reasoning {
-                let requested = body
+                let explicit = body
                     .extra
                     .get("output_config")
                     .and_then(|config| config.get("effort"))
+                    .filter(|value| !value.is_null())
+                    .or_else(|| {
+                        body.extra
+                            .get("thinking")
+                            .and_then(|thinking| thinking.get("effort"))
+                    })
                     .cloned()
                     .unwrap_or_default();
+                let requested = match body
+                    .extra
+                    .get("thinking")
+                    .and_then(|thinking| thinking.get("budget_tokens"))
+                    .filter(|value| !value.is_null())
+                {
+                    Some(budget) => serde_json::json!({"budget_tokens":budget,"effort":explicit}),
+                    None => explicit,
+                };
                 if requested != serde_json::json!(reasoning.effort) {
                     monitor.reasoning_effort_adapted(
                         &ctx.req_id,

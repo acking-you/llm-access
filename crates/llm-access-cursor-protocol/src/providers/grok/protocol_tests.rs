@@ -14,7 +14,11 @@ use llm_access_core::store::ManagedAccountProvider;
 use serde_json::{Value, json};
 
 use super::{GrokProvider, protocol};
-use crate::{anthropic::schema::MessagesRequest, provider::*};
+use crate::{
+    anthropic::schema::MessagesRequest,
+    monitor::{EndpointKind, MonitorHandle},
+    provider::*,
+};
 
 struct Pool;
 
@@ -166,14 +170,19 @@ async fn messages_and_responses_send_cli_compatible_requests_over_http() {
     let (provider, task) = serve(app).await;
     for stream in [false, true] {
         let messages: MessagesRequest = serde_json::from_value(json!({
-            "model":"grok-4.7","max_tokens":40,"stream":stream,"temperature":0.3,"top_p":0.9,
+            "model":"grok-4.7","max_tokens":16384,"stream":stream,"temperature":0.3,"top_p":0.9,
+            "thinking":{"type":"enabled","budget_tokens":8192},
             "output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{}}}},
             "tools":[{"name":"view","input_schema":{"type":"object"},"eager_input_streaming":true}],
             "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
             "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"view","input":{}}]},
                 {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"screenshot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},{"type":"text","text":"ccp:input_image:literal text"}]}]
         })).unwrap();
-        let response = provider.handle_messages(messages, context()).await;
+        let (monitor, mut completed) = MonitorHandle::with_completion_channel();
+        let mut ctx = context();
+        monitor.request_started(&ctx.req_id, ctx.session_id.clone(), EndpointKind::Messages);
+        ctx.monitor = Some(monitor.clone());
+        let response = provider.handle_messages(messages, ctx).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-models-etag"], "catalog-1");
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -184,6 +193,11 @@ async fn messages_and_responses_send_cli_compatible_requests_over_http() {
             assert_eq!(body["content"][0]["text"], "ok");
             assert_eq!(body["usage"]["input_tokens"], 8);
         }
+        monitor.request_completed("gateway-request", 200, None, None);
+        assert_eq!(
+            completed.try_recv().unwrap().responses_adaptation.unwrap()["reasoning_effort"],
+            json!({"requested":{"budget_tokens":8192,"effort":null},"effective":"medium"})
+        );
     }
     for stream in [false, true] {
         let mut headers = HeaderMap::new();
@@ -217,6 +231,8 @@ async fn messages_and_responses_send_cli_compatible_requests_over_http() {
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(body["reasoning"]["summary"], "concise");
         if index < 2 {
+            assert_eq!(body["reasoning"]["effort"], "medium");
+            assert!(body.get("thinking").is_none());
             assert_eq!(body["temperature"], 0.3);
             assert_eq!(body["top_p"], 0.9);
             assert_eq!(body["parallel_tool_calls"], false);
@@ -464,7 +480,7 @@ async fn unsupported_generation_controls_fail_before_any_account_or_upstream_cal
         base_url: "http://127.0.0.1:1/v1".into(),
         client_version: "1.0.45".into(),
     };
-    let messages = serde_json::from_value(json!({"model":"grok-4.7","messages":[{"role":"user","content":"hello"}],"max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":512}})).unwrap();
+    let messages = serde_json::from_value(json!({"model":"grok-4.7","messages":[{"role":"user","content":"hello"}],"max_tokens":1024,"thinking":{"type":"disabled"}})).unwrap();
     let response = provider.handle_messages(messages, context()).await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(response.headers()["x-should-retry"], "false");

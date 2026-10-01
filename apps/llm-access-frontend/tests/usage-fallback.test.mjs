@@ -182,3 +182,14 @@ test("Kiro infrastructure fallback has source and provider roles without a moder
   assert.equal(inner.sourceProvider, "kiro");
   assert.match(inner.label, /Kiro 主链路回退/);
 });
+
+test("provider links open the canonical original Usage instead of an embedded attempt", () => {
+  for (const nested of [false, true]) {
+    const linked = { ...trace, source_usage_event_id: "embedded-attempt", request_chain: { request_usage_event_id: "original-request" } };
+    const row = { ...provider, routing_diagnostics_json: { special_request_type: nested ? "codex_key_fallback" : "codex_key_fallback_provider", moderation_fallback: nested ? { trace: linked } : linked } };
+    const result = moderationFallback(row);
+    assert.equal(result.sourceEventId, "original-request");
+    assert.ok(fallbackRouteEventIds(result, provider.id).includes("original-request"));
+    assert.ok(!fallbackRouteEventIds(result, provider.id).includes("embedded-attempt"));
+  }
+});

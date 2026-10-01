@@ -13,6 +13,26 @@ export function usagePermalink(origin: string, id: string): string {
   return `${origin}/console/usage?${new URLSearchParams({ usage_id: id })}`;
 }
 
+/** Prefer the persisted request owner over an attempt ID, which may only exist
+ * inside the consolidated record. Older provider records carry a flat trace. */
+export function originalUsageId(row: JsonObject): string {
+  const diagnostics = usageDiagnostics(row);
+  const fallback = object(diagnostics.moderation_fallback);
+  const trace = fallback.trace ? object(fallback.trace) : fallback;
+  const candidates = [object(diagnostics.codex_request_chain).request_usage_event_id,
+    object(trace.request_chain).request_usage_event_id, trace.source_usage_event_id];
+  return candidates.find((id): id is string => typeof id === "string" && id.trim().length > 0) ?? "";
+}
+
+export function usageRequestedModel(row: JsonObject): string {
+  const diagnostics = usageDiagnostics(row);
+  // A consolidated record stores the original model in row.model, while its
+  // remaining diagnostics can describe the final provider's aliased request.
+  const candidates = object(diagnostics.codex_request_chain).record_kind === "request"
+    ? [row.model, diagnostics.requested_model] : [diagnostics.requested_model, row.model];
+  return candidates.find((model): model is string => typeof model === "string" && model.length > 0) ?? "";
+}
+
 export function requestChainAttempts(row: JsonObject): JsonObject[] | null {
   const chain = object(usageDiagnostics(row).codex_request_chain);
   return chain.record_kind === "request" && Array.isArray(chain.attempts) ? chain.attempts.map(object) : null;

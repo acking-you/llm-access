@@ -234,7 +234,7 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         gate.reload().await.expect("valid replay fixture");
         state.set_moderation_gate(gate);
         let mut body = if kiro {
-            json!({"model":"claude-sonnet-4-6","max_tokens":1024,"stream":false,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"read file"}],"tools":[{"name":"view","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]})
+            json!({"model":"claude-sonnet-4-6","max_tokens":16384,"stream":false,"thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"read file"}],"tools":[{"name":"view","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]})
         } else {
             json!({"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"read file"}],"tools":[{"type":"function","name":"view","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]})
         };
@@ -274,6 +274,8 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         assert!(events
             .iter()
             .all(|event| event.status_code == 200 && event.output_tokens == 5));
+        assert!(events.iter().all(|event| event.model.as_deref()
+            == Some(if kiro { "claude-sonnet-4-6" } else { "gpt-5.5" })));
         let upstream = observed
             .lock()
             .expect("valid replay fixture")
@@ -285,6 +287,8 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         assert_eq!(upstream["input"][3]["call_id"], "call_native");
         assert_eq!(upstream["input"][3]["output"], "file text");
         if kiro {
+            assert_eq!(upstream["reasoning"]["effort"], "medium");
+            assert!(upstream.get("thinking").is_none());
             let native = native_seen
                 .lock()
                 .expect("valid replay fixture")

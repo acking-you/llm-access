@@ -21,7 +21,7 @@ import { gatewayApi } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
-import { requestChainRole, usagePermalink } from "../usage-chain";
+import { originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
 import { UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
@@ -648,7 +648,7 @@ function normalizedReviewAction(outcome: string, action: string, upstreamAllowed
 function modelPresentation(row: JsonObject): ModelPresentation {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const storedModel = text(row.model, "");
-  const requested = text(diagnostics.requested_model, storedModel);
+  const requested = usageRequestedModel(row);
   const effective = text(
     diagnostics.effective_model,
     text(row.mapped_model, requested !== storedModel ? storedModel : ""),
@@ -1502,8 +1502,11 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
   const webSearch = asObject(asObject(diagnostics.responses_adaptation).web_search);
+  const reasoningAdaptation = asObject(asObject(diagnostics.responses_adaptation).reasoning_effort);
+  const originalBudget = asObject(reasoningAdaptation.requested).budget_tokens;
   const runtime = kiroRuntimePresentation(detail);
   const fallback = moderationFallback(detail);
+  const originalId = originalUsageId(detail);
   return (
     <div className="console-usage-detail">
       <header className="console-usage-detail-head">
@@ -1519,6 +1522,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <div className="console-usage-detail-links">
         <span>Usage ID</span><CopyValue value={detail.id} label="Usage ID" />
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
+        {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
       {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.codex_request_chain ? asObject(diagnostics.codex_request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
@@ -1549,6 +1553,15 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </DetailSection>
 
       {review ? <ReviewDetail review={review} /> : null}
+
+      {typeof originalBudget === "number" ? <DetailSection title="Grok 思考预算转换">
+        <KeyValueGrid items={[
+          { label: "原始 thinking.budget_tokens", value: String(originalBudget) },
+          { label: "显式 effort", value: text(asObject(reasoningAdaptation.requested).effort, "未指定") },
+          { label: "实际 reasoning.effort", value: text(reasoningAdaptation.effective) },
+        ]} />
+        <p>Grok 使用思考强度控制推理；固定预算已转换为 effort，显式 effort 优先。该转换不保证原始 token 上限。</p>
+      </DetailSection> : null}
 
       {webSearch.requested === "cached" && webSearch.effective === "live" ? (
         <DetailSection title="Grok 搜索模式转换">
@@ -1963,6 +1976,7 @@ export function UsagePage() {
                   const badges = rowBadges(row);
                   const fallback = moderationFallback(row);
                   const model = modelPresentation(row);
+                  const originalId = originalUsageId(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
                   const errorSummary = bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
@@ -1974,7 +1988,7 @@ export function UsagePage() {
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
                       <td data-label="Key / 账号"><strong title={text(row.key_id)}>{text(row.key_name)}</strong><span title={text(row.account_name)}>{text(row.account_name)}</span></td>
-                      <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${fallback?.role === "source" && fallback.targetProvider ? `${fallback.targetProvider} · ` : ""}${model.effective} · ` : ""}{text(row.endpoint)}</span></td>
+                      <td data-label="模型"><strong className="mono" title={model.requested}>{model.requested || "—"}</strong><span title={model.mapped ? model.effective : undefined}>{model.mapped ? `→ ${fallback?.role === "source" && fallback.targetProvider ? `${fallback.targetProvider} · ` : ""}${model.effective} · ` : ""}{text(row.endpoint)}</span>{originalId && originalId !== row.id ? <button type="button" onKeyDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); void openDetail({ id: originalId }, true); }}>查看原始 Usage</button> : originalId ? <span>原始请求</span> : null}</td>
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{fallback?.reviewId ? <span className="mono usage-fallback-review" title={fallback.reviewId || "未记录 Review ID"}>Review · {fallback.reviewId ? `${fallback.reviewId.slice(0, 12)}${fallback.reviewId.length > 12 ? "…" : ""}` : "未记录"}</span> : null}{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>

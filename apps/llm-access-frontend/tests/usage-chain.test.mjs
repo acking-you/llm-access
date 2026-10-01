@@ -88,3 +88,18 @@ test("Kiro request chains identify the native pool and incomplete outcomes", () 
   const incomplete = { ...row, status_code: 200, stream_completed_cleanly: false, routing_diagnostics_json: { codex_request_chain: { chain_id: "c", record_kind: "request", attempts: [row] } } };
   assert.equal(requestChainOutcome([incomplete]).tone, "danger");
 });
+
+test("original Usage links prefer the persisted owner across flat and nested provider traces", async () => {
+  const { originalUsageId, usageRequestedModel } = await import("../src/console/usage-chain.ts");
+  const chain = { chain_id: "c", request_usage_event_id: "original", record_kind: "request", attempts: [] };
+  for (const fallback of [{ source_usage_event_id: "attempt", request_chain: chain }, { trace: { source_usage_event_id: "attempt", request_chain: chain } }]) {
+    assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { moderation_fallback: fallback } }), "original");
+  }
+  assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { codex_request_chain: chain, moderation_fallback: { source_usage_event_id: "not-persisted" } } }), "original");
+  assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { moderation_fallback: { source_usage_event_id: "legacy-source" } } }), "legacy-source");
+  const root = { id: "original", model: "claude-user-alias", mapped_model: "grok-4.7", routing_diagnostics_json: { codex_request_chain: chain, requested_model: "grok-4.7" } };
+  assert.equal(originalUsageId(root), root.id);
+  assert.equal(usageRequestedModel(root), "claude-user-alias");
+  assert.equal(usageRequestedModel({ model: "claude-effective", routing_diagnostics_json: { requested_model: "claude-user-alias" } }), "claude-user-alias");
+  for (const value of [undefined, "{", "[]", null]) assert.equal(originalUsageId({ routing_diagnostics_json: value }), "");
+});

@@ -60,7 +60,8 @@ export function fallbackRouteStep(row: JsonObject, fallback: ModerationFallback,
   }
   const previous = fallback.previousAttempts.find((attempt) => attempt.sourceEventId === id || attempt.providerEventId === id);
   const role = id === fallback.sourceEventId || fallback.previousAttempts.some((attempt) => attempt.sourceEventId === id) ? "source" : "provider";
-  const requestedModel = string(parsedDiagnostics.requested_model) || string(row.model) || (previous?.model ?? "");
+  const requestedModel = (object(parsedDiagnostics.codex_request_chain).record_kind === "request" ? string(row.model) : "")
+    || string(parsedDiagnostics.requested_model) || string(row.model) || (previous?.model ?? "");
   const effectiveModel = string(parsedDiagnostics.effective_model) || string(row.mapped_model) || requestedModel;
   const statusCode = number(row.status_code);
   const error = string(row.error_message) || string(row.error_class);
@@ -109,7 +110,9 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     targetProvider: string(fallback.target_provider) || (role === "provider" ? string(row.provider_type) : ""),
     trigger: string(trace.trigger) || "moderation",
     reviewId: string(fallback.review_id) || string(trace.review_id),
-    sourceEventId: string(trace.source_usage_event_id) || (role === "source" ? string(row.id) : ""),
+    sourceEventId: string(object(diagnostics.codex_request_chain).request_usage_event_id)
+      || string(object(trace.request_chain).request_usage_event_id)
+      || string(trace.source_usage_event_id) || (role === "source" ? string(row.id) : ""),
     providerEventId: string(trace.cursor_usage_event_id) || (role === "provider" ? string(row.id) : ""),
     invocationId: string(trace.invocation_id),
     sourceKeyId: string(trace.source_key_id),
