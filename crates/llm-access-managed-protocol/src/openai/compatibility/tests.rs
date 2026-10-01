@@ -448,3 +448,31 @@ async fn complete_custom_arguments_are_assembled_from_deltas_without_regeneratio
     assert_eq!(events[0]["type"], "response.output_text.delta");
     assert_eq!(events.last().unwrap()["response"]["output"][0]["input"], "text(1);");
 }
+#[test]
+fn native_hosted_custom_history_is_preserved_without_reclassifying_client_tools() {
+    let native = json!({"type":"custom_tool_call","id":"xs-1","call_id":"call-1","name":"x_keyword_search","input":"{\"query\":\"rust\"}","status":"completed"});
+    let mut request = json!({"tools":[{"type":"x_search"}],"input":[native]});
+    ResponsesCompatibility::prepare_with_native_tools(
+        &mut request,
+        OpaqueContextPolicy::Reject,
+        &[],
+        &["x_"],
+    )
+    .unwrap();
+    assert_eq!(request["input"][0], native);
+    let mut client =
+        json!({"tools":[{"type":"custom","name":"x_keyword_search"}],"input":[native]});
+    ResponsesCompatibility::prepare_with_native_tools(
+        &mut client,
+        OpaqueContextPolicy::Reject,
+        &[],
+        &["x_"],
+    )
+    .unwrap();
+    assert_eq!(client["input"][0]["type"], "function_call");
+    assert_eq!(client["input"][0]["call_id"], "call-1");
+    assert_eq!(client["input"][0]["name"], client["tools"][0]["name"]);
+    let mut other_provider = json!({"tools":[{"type":"x_search"}],"input":[native]});
+    ResponsesCompatibility::prepare(&mut other_provider, OpaqueContextPolicy::Reject).unwrap();
+    assert_eq!(other_provider["input"][0]["type"], "function_call");
+}

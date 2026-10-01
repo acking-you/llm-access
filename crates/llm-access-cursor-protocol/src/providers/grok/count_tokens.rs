@@ -1,4 +1,6 @@
-use super::translate::request::{GrokContentPart, GrokInputItem, GrokResponsesRequest};
+use super::translate::request::{
+    GrokContentPart, GrokInputItem, GrokResponsesRequest, GrokToolOutput,
+};
 
 const MESSAGE_OVERHEAD_TOKENS: u64 = 4;
 const TOOL_OVERHEAD_TOKENS: u64 = 4;
@@ -37,19 +39,19 @@ pub fn count_tokens(request: &GrokResponsesRequest) -> u64 {
 
 fn count_input_item(item: &GrokInputItem) -> u64 {
     match item {
+        GrokInputItem::Reasoning {
+            fields,
+        } => fields
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .map(approx_token_count)
+            .sum(),
         GrokInputItem::Message {
             content, ..
-        } => content
-            .iter()
-            .map(|part| match part {
-                GrokContentPart::InputText {
-                    text,
-                }
-                | GrokContentPart::OutputText {
-                    text,
-                } => approx_token_count(text),
-            })
-            .sum(),
+        } => content.iter().map(count_content_part).sum(),
         GrokInputItem::FunctionCall {
             name,
             arguments,
@@ -57,7 +59,24 @@ fn count_input_item(item: &GrokInputItem) -> u64 {
         } => approx_token_count(name) + approx_token_count(arguments),
         GrokInputItem::FunctionCallOutput {
             output, ..
-        } => approx_token_count(output),
+        } => match output {
+            GrokToolOutput::Text(text) => approx_token_count(text),
+            GrokToolOutput::Content(parts) => parts.iter().map(count_content_part).sum(),
+        },
+    }
+}
+
+fn count_content_part(part: &GrokContentPart) -> u64 {
+    match part {
+        GrokContentPart::InputText {
+            text,
+        }
+        | GrokContentPart::OutputText {
+            text,
+        } => approx_token_count(text),
+        GrokContentPart::InputImage {
+            image_url, ..
+        } => approx_token_count(image_url),
     }
 }
 

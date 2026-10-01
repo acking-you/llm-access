@@ -1,6 +1,9 @@
 pub mod auth;
 pub mod client;
 pub mod count_tokens;
+mod protocol;
+#[cfg(test)]
+mod protocol_tests;
 pub mod translate;
 
 use std::{
@@ -56,6 +59,7 @@ impl GrokProvider {
         body: &[u8],
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
+        streaming: bool,
     ) -> Result<client::GrokResponse, client::GrokError> {
         let Some(managed) = ctx.managed_context.as_ref() else {
             return Err(client::GrokError::authentication(
@@ -98,7 +102,7 @@ impl GrokProvider {
             }
 
             match self
-                .post_selected(selection, body, extra_headers, ctx)
+                .post_selected(selection, body, extra_headers, ctx, streaming)
                 .await
             {
                 Ok(response) => return Ok(response),
@@ -120,6 +124,7 @@ impl GrokProvider {
         body: &[u8],
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
+        streaming: bool,
     ) -> Result<client::GrokResponse, client::GrokError> {
         let managed = ctx
             .managed_context
@@ -146,7 +151,8 @@ impl GrokProvider {
             credential.proxy.as_ref(),
         )
         .map_err(|_| client::GrokError::unavailable("Grok transport is unavailable"))?
-        .with_headers_timeout(managed.request_metadata.upstream_headers_timeout);
+        .with_headers_timeout(managed.request_metadata.upstream_headers_timeout)
+        .with_streaming(streaming);
         if let Some(monitor) = ctx.monitor.as_ref() {
             match client.usage_request(extra_headers) {
                 Ok(upstream_request) => {
@@ -172,7 +178,10 @@ impl GrokProvider {
             },
             Err(error) => error,
         };
-        if error.status != StatusCode::UNAUTHORIZED || refreshed {
+        if error.status != StatusCode::UNAUTHORIZED
+            || refreshed
+            || error.should_retry == Some(false)
+        {
             return Err(error);
         }
 
@@ -213,7 +222,9 @@ impl GrokProvider {
         }
         let mut extra_headers = grok_passthrough_request_headers(inbound_headers);
         let mut upstream_body = Cow::Borrowed(body);
+        let mut streaming = false;
         if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) {
+            streaming = value["stream"] == true;
             for (name, value) in translate::request::grok_compaction_headers_from_value(
                 value.get("context_management"),
             ) {
@@ -225,17 +236,8 @@ impl GrokProvider {
                 }
             }
             let normalized = (|| -> anyhow::Result<bool> {
-                let mut changed = crate::openai::request::normalize_request(&mut value)?;
-                if value
-                    .get("prompt_cache_key")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|key| key.trim().is_empty())
-                {
-                    if let Some(session) = &ctx.session_id {
-                        value["prompt_cache_key"] = serde_json::json!(session);
-                        changed = true;
-                    }
-                }
+                let mut changed = protocol::normalize_responses(&mut value)?;
+                changed |= crate::openai::request::normalize_request(&mut value)?;
                 let cached_searches = value["tools"]
                     .as_array()
                     .into_iter()
@@ -268,6 +270,7 @@ impl GrokProvider {
                     value["model"] = serde_json::json!(&model);
                     changed = true;
                 }
+                changed |= protocol::request_context(&mut value, &model, &ctx, &mut extra_headers);
                 Ok(changed)
             })();
             match normalized {
@@ -283,7 +286,7 @@ impl GrokProvider {
             }
         }
         let upstream = match self
-            .post_managed(&upstream_body, &extra_headers, &ctx)
+            .post_managed(&upstream_body, &extra_headers, &ctx, streaming)
             .await
         {
             Ok(response) => response,
@@ -305,6 +308,14 @@ impl Default for GrokProvider {
 
 #[async_trait]
 impl Provider for GrokProvider {
+    fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
+        &[translate::reasoning::PREFIX]
+    }
+    fn native_custom_tool_prefixes(&self) -> &'static [&'static str] {
+        // Grok Build replays its server-owned x_keyword_search/x_semantic_search
+        // items as CustomToolCall; they are not client function invocations.
+        &["x_"]
+    }
     fn error_policy(&self) -> llm_access_managed_protocol::error_policy::ErrorPolicy {
         llm_access_managed_protocol::error_policy::ErrorPolicy(
             crate::retry::classify_proxy_error_status,
@@ -340,7 +351,7 @@ impl Provider for GrokProvider {
         if let Err(error) = assert_allowed_model(&resolved) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
-        let mut translated = match translate_request(&body, resolved.clone()) {
+        let translated = match translate_request(&body, resolved.clone()) {
             Ok(value) => value,
             Err(error) => {
                 return json_error(
@@ -368,22 +379,25 @@ impl Provider for GrokProvider {
                 }
             }
         }
-        if translated.prompt_cache_key.is_none() {
-            translated.prompt_cache_key = ctx.session_id.clone();
-        }
-        let compaction_headers = translate::request::grok_compaction_headers(&body);
-        let translated = match serde_json::to_vec(&translated) {
-            Ok(translated) => translated,
+        let mut extra_headers = translate::request::grok_compaction_headers(&body);
+        let mut value = match serde_json::to_value(&translated) {
+            Ok(value) => value,
             Err(error) => return map_translation_error(error.into()),
         };
+        if let Err(error) = protocol::normalize_responses(&mut value) {
+            return map_translation_error(error);
+        }
+        protocol::request_context(&mut value, &resolved, &ctx, &mut extra_headers);
+        let translated = serde_json::to_vec(&value).expect("JSON value");
         let upstream = match self
-            .post_managed(&translated, &compaction_headers, &ctx)
+            .post_managed(&translated, &extra_headers, &ctx, true)
             .await
         {
             Ok(response) => response,
             Err(error) => return map_error(error),
         };
-        if body.stream {
+        let response_headers = upstream.headers().clone();
+        let mut response = if body.stream {
             stream_response(
                 upstream,
                 format!("msg_{}", uuid::Uuid::new_v4().simple()),
@@ -424,7 +438,13 @@ impl Provider for GrokProvider {
                 },
                 Err(error) => map_translation_error(error),
             }
+        };
+        for name in PASSTHROUGH_RESPONSE_HEADERS {
+            if let Some(value) = response_headers.get(*name) {
+                response.headers_mut().insert(*name, value.clone());
+            }
         }
+        response
     }
 
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
@@ -464,6 +484,8 @@ const PASSTHROUGH_REQUEST_HEADERS: &[&str] = &[
     "x-grok-agent-id",
     "x-grok-turn-idx",
     "x-grok-doom-loop-check",
+    "x-grok-exact-repetition-check",
+    "x-grok-transient-retry",
     "x-compaction-at",
     "x-compactions-remaining",
     "x-grok-model-override",
@@ -472,6 +494,7 @@ const PASSTHROUGH_REQUEST_HEADERS: &[&str] = &[
 const PASSTHROUGH_RESPONSE_HEADERS: &[&str] = &[
     "x-grok-context-window",
     "x-grok-max-completion-tokens",
+    "x-models-etag",
     "x-should-retry",
     "retry-after",
     "x-request-id",
@@ -511,7 +534,14 @@ fn passthrough_header_value_ok(name: &str, value: &str) -> bool {
     }
     match name {
         "x-compactions-remaining" => {
-            value.len() <= 8 && value.chars().all(|ch| ch.is_ascii_digit())
+            value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u8>().is_ok()
+        },
+        "x-grok-turn-idx"
+        | "x-grok-transient-retry"
+        | "x-compaction-at"
+        | "x-grok-doom-loop-check"
+        | "x-grok-exact-repetition-check" => {
+            value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u64>().is_ok()
         },
         "x-grok-model-override" => {
             value.len() <= 128
@@ -584,44 +614,95 @@ fn passthrough_response(
             builder = builder.header(*name, value);
         }
     }
-    let stream = upstream.bytes_stream().scan(
-        (monitor, req_id, OpenAiResponsesUsageTracker::default()),
-        move |(monitor, req_id, usage_tracker), item| {
-            let output = match item {
-                Ok(chunk) => {
-                    let (input_tokens, cache_read_tokens, output_tokens) =
-                        usage_tracker.push(&chunk);
-                    if let Some(monitor) = monitor.as_ref() {
-                        if let Some(details) = usage_tracker.provider_usage_details() {
-                            monitor.provider_usage_details_updated(req_id.as_str(), details);
+    // Inspect framing without rewriting valid upstream bytes. A clean TCP EOF
+    // is not a successful Responses completion unless a terminal event arrived.
+    let source = upstream
+        .bytes_stream()
+        .map(Some)
+        .chain(futures_util::stream::once(async { None }));
+    let stream = source.scan(
+        (
+            monitor,
+            req_id,
+            OpenAiResponsesUsageTracker::default(),
+            SseDecoder::default(),
+            false,
+            false,
+        ),
+        move |(monitor, req_id, usage_tracker, decoder, terminal, failed), item| {
+            if *failed {
+                return std::future::ready(None);
+            }
+            let failure = match item {
+                Some(Ok(chunk)) => if is_sse && !*terminal {
+                    let parsed = decoder.push(&chunk).and_then(|events| {
+                        for event in events {
+                            let value: serde_json::Value = serde_json::from_str(&event.data)?;
+                            if matches!(
+                                value["type"].as_str(),
+                                Some(
+                                    "response.completed"
+                                        | "response.incomplete"
+                                        | "response.failed"
+                                        | "error"
+                                )
+                            ) {
+                                *terminal = true;
+                                break;
+                            }
                         }
-                        monitor.stream_progress_with_cache(
-                            req_id.as_str(),
-                            chunk.len() as u64,
-                            1,
-                            input_tokens,
-                            cache_read_tokens,
-                            None,
-                            output_tokens,
-                        );
-                    }
-                    Ok::<Bytes, std::io::Error>(chunk)
-                },
-                Err(error) => {
-                    let message = error.to_string();
-                    if let Some(monitor) = monitor.as_ref() {
-                        monitor.provider_attempt_failed(
-                            req_id.as_str(),
-                            Some(StatusCode::BAD_GATEWAY.as_u16()),
-                            &message,
-                        );
-                    }
-                    if is_sse {
-                        Ok(grok_passthrough_failed_sse(&model))
+                        Ok(())
+                    });
+                    if parsed.is_err() {
+                        Some("Grok upstream SSE framing is invalid".to_string())
                     } else {
-                        Err(std::io::Error::other(message))
+                        None
                     }
-                },
+                } else {
+                    None
+                }
+                .map_or_else(
+                    || {
+                        let (input_tokens, cache_read_tokens, output_tokens) =
+                            usage_tracker.push(&chunk);
+                        if let Some(monitor) = monitor.as_ref() {
+                            if let Some(details) = usage_tracker.provider_usage_details() {
+                                monitor.provider_usage_details_updated(req_id.as_str(), details);
+                            }
+                            monitor.stream_progress_with_cache(
+                                req_id.as_str(),
+                                chunk.len() as u64,
+                                1,
+                                input_tokens,
+                                cache_read_tokens,
+                                None,
+                                output_tokens,
+                            );
+                        }
+                        Ok(chunk)
+                    },
+                    Err,
+                ),
+                Some(Err(_)) if *terminal => return std::future::ready(None),
+                Some(Err(error)) => Err(error.to_string()),
+                None if is_sse && !*terminal => Err("Grok stream ended without completion".into()),
+                None => return std::future::ready(None),
+            };
+            let output = failure.map_err(|message| {
+                *failed = true;
+                if let Some(monitor) = monitor.as_ref() {
+                    monitor.provider_attempt_failed(
+                        req_id.as_str(),
+                        Some(StatusCode::BAD_GATEWAY.as_u16()),
+                        &message,
+                    );
+                }
+                std::io::Error::other(message)
+            });
+            let output = if is_sse {
+                output.or_else(|_| Ok(grok_passthrough_failed_sse(&model)))
+            } else {
+                output
             };
             std::future::ready(Some(output))
         },
@@ -883,6 +964,7 @@ fn pool_error(error: ManagedAccountPoolError) -> client::GrokError {
     client::GrokError {
         status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
         retry_after: error.retry_after_secs.map(|seconds| seconds.to_string()),
+        should_retry: None,
         message: error.message,
     }
 }
@@ -891,6 +973,9 @@ fn pool_error(error: ManagedAccountPoolError) -> client::GrokError {
 /// Invalid requests, context overflow, billing blocks, and global capacity
 /// sheds stay terminal; no transport error is retried on the same account.
 fn grok_error_uses_account_failover(error: &client::GrokError) -> bool {
+    if error.should_retry == Some(false) {
+        return false;
+    }
     if error.status == StatusCode::UNAUTHORIZED {
         return true;
     }
@@ -905,12 +990,30 @@ fn grok_error_uses_account_failover(error: &client::GrokError) -> bool {
 }
 
 fn map_error(error: client::GrokError) -> Response {
+    let mut response = map_error_body(&error);
+    if let Some(retry_after) = &error.retry_after
+        && let Ok(value) = http::HeaderValue::from_str(retry_after)
+    {
+        response
+            .headers_mut()
+            .insert(http::header::RETRY_AFTER, value);
+    }
+    if let Some(retry) = error.should_retry {
+        response.headers_mut().insert(
+            "x-should-retry",
+            http::HeaderValue::from_static(if retry { "true" } else { "false" }),
+        );
+    }
+    response
+}
+
+fn map_error_body(error: &client::GrokError) -> Response {
     if error.status == StatusCode::PAYLOAD_TOO_LARGE || is_context_window_overflow(&error.message) {
         return json_error_with_upstream_details(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request_too_large",
             super::public_upstream_error_message(StatusCode::PAYLOAD_TOO_LARGE, &error.message),
-            error.message,
+            error.message.as_str(),
         );
     }
     let status = mapped_upstream_status(error.status);
@@ -920,14 +1023,7 @@ fn map_error(error: client::GrokError) -> Response {
     };
     match status {
         StatusCode::UNAUTHORIZED => make(status, "authentication_error"),
-        StatusCode::TOO_MANY_REQUESTS => {
-            let response = make(status, "rate_limit_error");
-            if let Some(retry_after) = error.retry_after {
-                ([(http::header::RETRY_AFTER, retry_after)], response).into_response()
-            } else {
-                response
-            }
-        },
+        StatusCode::TOO_MANY_REQUESTS => make(status, "rate_limit_error"),
         StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN => make(status, "permission_error"),
         StatusCode::BAD_REQUEST => make(status, "invalid_request_error"),
         status if status.is_client_error() => make(status, "api_error"),
@@ -935,7 +1031,7 @@ fn map_error(error: client::GrokError) -> Response {
             StatusCode::BAD_GATEWAY,
             "api_error",
             super::public_upstream_error_message(StatusCode::BAD_GATEWAY, &error.message),
-            error.message,
+            error.message.as_str(),
         ),
     }
 }
@@ -1118,6 +1214,7 @@ mod tests {
         let response = map_error(client::GrokError {
             status: StatusCode::BAD_REQUEST,
             retry_after: None,
+            should_retry: None,
             message: "prompt is too long for the context window".into(),
         });
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1136,6 +1233,7 @@ mod tests {
         let response = map_error(client::GrokError {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             retry_after: None,
+            should_retry: None,
             message: "payload too large".into(),
         });
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -1156,6 +1254,7 @@ mod tests {
                 grok_error_uses_account_failover(&client::GrokError {
                     status,
                     retry_after: None,
+                    should_retry: None,
                     message: message.into(),
                 }),
                 "{status} {message}"
@@ -1172,6 +1271,7 @@ mod tests {
                 !grok_error_uses_account_failover(&client::GrokError {
                     status,
                     retry_after: None,
+                    should_retry: None,
                     message: message.into(),
                 }),
                 "{status} {message}"

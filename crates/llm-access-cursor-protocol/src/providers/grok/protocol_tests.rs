@@ -1,0 +1,400 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::post,
+};
+use http_body_util::BodyExt;
+use llm_access_core::store::ManagedAccountProvider;
+use serde_json::{Value, json};
+
+use super::{GrokProvider, protocol};
+use crate::{anthropic::schema::MessagesRequest, provider::*};
+
+struct Pool;
+
+#[async_trait::async_trait]
+impl ManagedAccountPool for Pool {
+    fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
+        if upstream != ManagedAccountProvider::Grok {
+            return vec![];
+        }
+        ["a", "b"]
+            .into_iter()
+            .map(|name| ManagedCredential {
+                upstream,
+                account_name: name.into(),
+                access_token: "fixture-token".into(),
+                selected_team_id: None,
+                refresh_token: None,
+                api_key: None,
+                grok_bot_inference_renewal_credential: None,
+                expires_at_ms: None,
+                issuer: None,
+                client_id: None,
+                proxy: None,
+            })
+            .collect()
+    }
+    fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
+        Some(vec!["grok-4.7".into()].into())
+    }
+    fn try_acquire(
+        &self,
+        _: &str,
+    ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
+        Ok(Arc::new(()))
+    }
+    async fn refresh(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
+        panic!("unexpected credential refresh")
+    }
+}
+
+fn context() -> RequestContext {
+    RequestContext {
+        req_id: "gateway-request".into(),
+        client_request_id: Some("client-request".into()),
+        stainless_helper: None,
+        session_id: Some("session-one".into()),
+        provider: "grok".into(),
+        monitor: None,
+        claude_code: Default::default(),
+        hold_http_until_live_open: false,
+        managed_context: Some(
+            ManagedRequestContext::new(
+                ManagedRouteMetadata {
+                    key_id: "key".into(),
+                    key_name: "fixture".into(),
+                    account_group_id_at_event: None,
+                    route_strategy_at_event: "auto".into(),
+                    moderation_enabled: false,
+                },
+                Default::default(),
+                Arc::new(Pool),
+                Arc::new(()),
+            )
+            .with_model("grok-4.7", None),
+        ),
+    }
+}
+
+async fn serve(app: Router) -> (GrokProvider, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = GrokProvider {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        client_version: crate::config::grok_client_version(),
+    };
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (provider, task)
+}
+
+#[test]
+fn native_request_defaults_preserve_replay_and_explicit_controls() {
+    let reasoning = json!({"type":"reasoning","id":"reasoning-1","status":"completed","summary":[],"content":[{"text":"plan"}],"encrypted_content":"opaque-native"});
+    let mut request = json!({"input":[reasoning,{"type":"web_search_call","id":"search-1"}], "temperature":0.2,"include":["web_search_call.action.sources"],"reasoning":{"effort":"high","summary":"detailed"},"store":true});
+    assert!(protocol::normalize_responses(&mut request).unwrap());
+    assert_eq!(request["store"], true);
+    assert_eq!(request["reasoning"]["summary"], "detailed");
+    assert_eq!(
+        request["include"],
+        json!(["web_search_call.action.sources", "reasoning.encrypted_content"])
+    );
+    assert!(request["input"][0].get("status").is_none());
+    assert_eq!(request["input"][0]["content"][0], json!({"type":"reasoning_text","text":"plan"}));
+    assert_eq!(request["input"][0]["encrypted_content"], "opaque-native");
+    assert_eq!(request["input"][1]["id"], "search-1");
+    assert!(!protocol::normalize_responses(&mut request).unwrap());
+    for invalid in
+        [json!([]), json!({"include":{}}), json!({"include":[1]}), json!({"reasoning":false})]
+    {
+        assert!(protocol::normalize_responses(&mut invalid.clone()).is_err());
+    }
+}
+
+#[test]
+fn conversation_cache_and_model_headers_follow_the_selected_route() {
+    let ctx = context();
+    let mut headers = vec![
+        ("x-grok-conv-id".into(), "conversation-one".into()),
+        ("x-grok-model-override".into(), "unrouted-model".into()),
+    ];
+    let mut body = json!({});
+    assert!(protocol::request_context(&mut body, "grok-4.7", &ctx, &mut headers));
+    assert_eq!(body["prompt_cache_key"], "conversation-one");
+    assert!(headers.contains(&("x-grok-model-override".into(), "grok-4.7".into())));
+    assert!(headers.contains(&("x-grok-req-id".into(), "client-request".into())));
+    body["prompt_cache_key"] = json!("explicit-key");
+    assert!(!protocol::request_context(&mut body, "grok-4.7", &ctx, &mut headers));
+    assert_eq!(body["prompt_cache_key"], "explicit-key");
+    assert_eq!(
+        headers
+            .iter()
+            .filter(|(name, _)| name == "x-grok-model-override")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn messages_and_responses_send_cli_compatible_requests_over_http() {
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let app = Router::new().route("/v1/responses", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().await.push((headers, body.clone()));
+            let response = json!({"id":"resp-1","status":"completed","output":[],"usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":4},"output_tokens":2}});
+            let mut out = if body["stream"] == true {
+                let data = format!("\u{feff}data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", json!({"type":"response.output_text.delta","delta":"ok"}), json!({"type":"response.completed","response":response}));
+                ([("content-type", "text/event-stream")], data).into_response()
+            } else { Json(response).into_response() };
+            out.headers_mut().insert("x-models-etag", "catalog-1".parse().unwrap());
+            out
+        }
+    }));
+    let (provider, task) = serve(app).await;
+    for stream in [false, true] {
+        let messages: MessagesRequest = serde_json::from_value(json!({
+            "model":"grok-4.7","max_tokens":40,"stream":stream,"temperature":0.3,"top_p":0.9,
+            "output_config":{"format":{"type":"json_schema","schema":{"type":"object","properties":{}}}},
+            "tools":[{"name":"view","input_schema":{"type":"object"},"eager_input_streaming":true}],
+            "tool_choice":{"type":"auto","disable_parallel_tool_use":true},
+            "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"view","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"screenshot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},{"type":"text","text":"ccp:input_image:literal text"}]}]
+        })).unwrap();
+        let response = provider.handle_messages(messages, context()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-models-etag"], "catalog-1");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if stream {
+            assert!(String::from_utf8_lossy(&bytes).contains("message_stop"));
+        } else {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["content"][0]["text"], "ok");
+            assert_eq!(body["usage"]["input_tokens"], 8);
+        }
+    }
+    for stream in [false, true] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-grok-model-override", "wrong-model".parse().unwrap());
+        headers.insert("x-grok-conv-id", "native-conversation".parse().unwrap());
+        let response = provider.handle_responses(json!({"model":"grok-4.7","stream":stream,"input":[{"role":"user","content":"hello"}]}), "grok-4.7".into(), context(), headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-models-etag"], "catalog-1");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if stream {
+            assert!(String::from_utf8_lossy(&bytes).contains("[DONE]"));
+        } else {
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["id"], "resp-1");
+        }
+    }
+    let records = seen.lock().await;
+    assert_eq!(records.len(), 4);
+    for (index, (headers, body)) in records.iter().enumerate() {
+        assert_eq!(headers["authorization"], "Bearer fixture-token");
+        assert_eq!(
+            headers["accept"],
+            if index == 2 { "application/json" } else { "text/event-stream" }
+        );
+        assert_eq!(headers["x-grok-model-override"], "grok-4.7");
+        assert_eq!(headers["x-grok-req-id"], "client-request");
+        assert_eq!(
+            body["prompt_cache_key"],
+            if index < 2 { "session-one" } else { "native-conversation" }
+        );
+        assert_eq!(body["store"], false);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(body["reasoning"]["summary"], "concise");
+        if index < 2 {
+            assert_eq!(body["temperature"], 0.3);
+            assert_eq!(body["top_p"], 0.9);
+            assert_eq!(body["parallel_tool_calls"], false);
+            assert_eq!(body["stream_tool_calls"], true);
+            assert_eq!(body["text"]["format"]["name"], "structured_output");
+            assert_eq!(
+                body["input"][1]["output"][1],
+                json!({"type":"input_image","image_url":"data:image/png;base64,YWJj","detail":"auto"})
+            );
+            assert_eq!(
+                body["input"][2]["content"][0],
+                json!({"type":"input_text","text":"ccp:input_image:literal text"})
+            );
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn retry_veto_prevents_account_rotation_and_preserves_retry_headers() {
+    for status in
+        [StatusCode::UNAUTHORIZED, StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE]
+    {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        status,
+                        [("x-should-retry", "FALSE"), ("retry-after", "17")],
+                        Json(json!({"error":{"message":"request rejected"}})),
+                    )
+                }
+            }),
+        );
+        let (provider, task) = serve(app).await;
+        let response = provider
+            .handle_responses(
+                json!({"input":[],"model":"grok-4.7"}),
+                "grok-4.7".into(),
+                context(),
+                HeaderMap::new(),
+            )
+            .await;
+        assert!(!response.status().is_success());
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert_eq!(response.headers()["retry-after"], "17");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        task.abort();
+    }
+}
+
+#[test]
+fn native_reasoning_survives_messages_streaming_and_tool_round_trip() {
+    use super::translate::{
+        accumulate::accumulate_response, reasoning, request::translate_request,
+        stream::LiveStreamTranslator,
+    };
+    let native = json!({"type":"reasoning","id":"rs-1","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"plan"}],"encrypted_content":"opaque-native"});
+    let events = [
+        json!({"type":"response.reasoning_text.delta","delta":"plan"}),
+        json!({"type":"response.reasoning_text.done","text":"plan"}),
+        json!({"type":"response.output_item.done","item":native}),
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc-1","call_id":"call-1","name":"view","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc-1","delta":"{\"path\":"}),
+        json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"call-1","arguments":"{\"path\":\"file\"}"}}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":3}}}),
+    ];
+    let wire = format!(
+        "\u{feff}{}data: [DONE]\n\n",
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+    );
+    let response = accumulate_response(wire.as_bytes(), "msg", "grok-4.7").unwrap();
+    assert_eq!(response["content"][0]["thinking"], "plan");
+    assert_eq!(response["content"][1]["input"], json!({"path":"file"}));
+    let signature = response["content"][0]["signature"].as_str().unwrap();
+    assert_eq!(reasoning::decode(signature).unwrap().unwrap(), native);
+    let request: MessagesRequest = serde_json::from_value(json!({"messages":[
+        {"role":"assistant","content":response["content"]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"call-1","content":"done"}]}
+    ]}))
+    .unwrap();
+    let mut replay =
+        serde_json::to_value(translate_request(&request, "grok-4.7".into()).unwrap()).unwrap();
+    protocol::normalize_responses(&mut replay).unwrap();
+    let mut expected = native.clone();
+    expected.as_object_mut().unwrap().remove("status");
+    assert_eq!(replay["input"][0], expected);
+    assert_eq!(replay["input"][1]["call_id"], "call-1");
+    let mut responses_replay =
+        json!({"input":[{"type":"reasoning","encrypted_content":signature,"summary":[]}]});
+    protocol::normalize_responses(&mut responses_replay).unwrap();
+    assert_eq!(responses_replay["input"][0], expected);
+    let mut live = LiveStreamTranslator::new("msg".into(), "grok-4.7".into());
+    let mut rendered = Vec::new();
+    for byte in wire.bytes() {
+        rendered.extend(live.push(&[byte]).unwrap());
+    }
+    live.finish().unwrap();
+    let rendered = String::from_utf8(rendered).unwrap();
+    assert!(rendered.contains("signature_delta"));
+    assert!(rendered.contains(signature));
+    assert_eq!(rendered.matches("event: message_stop").count(), 1);
+    assert!(reasoning::decode("grok_reasoning_v1:bad base64").is_err());
+    assert!(reasoning::encode(&json!({"content":"x".repeat(512*1024)})).is_err());
+}
+
+#[test]
+fn sse_flat_errors_and_done_without_completion_are_not_successes() {
+    use super::translate::{accumulate::accumulate_response, reducer::upstream_error_details};
+    let details = upstream_error_details(
+        &json!({"type":"error","code":"rate_limit_exceeded","message":"slow down"}),
+    );
+    assert_eq!(details.code, "rate_limit_exceeded");
+    assert_eq!(details.message, "slow down");
+    assert!(accumulate_response(b"data: [DONE]\n\n", "msg", "grok-4.7").is_err());
+}
+
+#[tokio::test]
+async fn native_sse_eof_requires_a_terminal_response() {
+    for payload in [
+        "data: [DONE]\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+    ] {
+        let upstream = http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(payload)
+            .unwrap();
+        let response =
+            super::passthrough_response(upstream.into(), None, "request".into(), "grok-4.7".into());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes);
+        assert_eq!(body.matches("response.failed").count(), 1);
+        assert!(!body.contains("response.completed"));
+    }
+}
+
+#[tokio::test]
+async fn native_sse_completion_is_final_even_with_an_incomplete_trailer() {
+    let completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"\
+                     status\":\"completed\"}}\n\n";
+    for trailer in ["data: [DO", "data: invalid-json\n\n"] {
+        for fragmented in [false, true] {
+            let chunks = if fragmented {
+                vec![completed.to_owned(), trailer.to_owned()]
+            } else {
+                vec![format!("{completed}{trailer}")]
+            };
+            let stream =
+                futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+            let upstream = http::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(reqwest::Body::wrap_stream(stream))
+                .unwrap();
+            let response = super::passthrough_response(
+                upstream.into(),
+                None,
+                "request".into(),
+                "grok-4.7".into(),
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.as_ref(), format!("{completed}{trailer}").as_bytes());
+        }
+    }
+}
+
+#[test]
+fn tool_final_arguments_are_bounded_and_must_extend_the_existing_prefix() {
+    use super::translate::reducer::Reducer;
+    for arguments in ["{\"different\":1}".to_owned(), "x".repeat(1024 * 1024 + 1)] {
+        let mut reducer = Reducer::default();
+        reducer.push(json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call","id":"fc","name":"view","arguments":"{\"path\":"}})).unwrap();
+        assert!(reducer.push(json!({"type":"response.function_call_arguments.done","item_id":"fc","arguments":arguments})).is_err());
+    }
+}

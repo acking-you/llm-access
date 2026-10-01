@@ -396,6 +396,9 @@ async fn dispatch_inner(
     }
     let mut response = state.call(provider).await;
     while !response.status().is_success() {
+        if retry_vetoed(&response) {
+            break;
+        }
         let (rebuilt, status, message) = inspect_error(response).await;
         let Some(next) = state.switch(status, &message) else {
             response = rebuilt;
@@ -481,6 +484,14 @@ async fn inspect_error(response: Response) -> (Response, u16, String) {
             "upstream error body could not be read".into(),
         ),
     }
+}
+
+fn retry_vetoed(response: &Response) -> bool {
+    response
+        .headers()
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
 }
 
 /// Whether a speculative SSE event can still be discarded for a provider
@@ -754,8 +765,9 @@ async fn pump(
                         body = response.into_body();
                         break;
                     }
+                    let vetoed = retry_vetoed(&response);
                     let (_, status, message) = inspect_error(response).await;
-                    if let Some(retry) = state.switch(status, &message) {
+                    if !vetoed && let Some(retry) = state.switch(status, &message) {
                         next = retry;
                         continue;
                     }

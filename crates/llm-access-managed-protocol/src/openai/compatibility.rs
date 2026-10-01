@@ -66,6 +66,15 @@ impl ResponsesCompatibility {
         opaque_policy: OpaqueContextPolicy,
         native_reasoning_prefixes: &[&str],
     ) -> Result<Self> {
+        Self::prepare_with_native_tools(body, opaque_policy, native_reasoning_prefixes, &[])
+    }
+
+    pub fn prepare_with_native_tools(
+        body: &mut Value,
+        opaque_policy: OpaqueContextPolicy,
+        native_reasoning_prefixes: &[&str],
+        native_custom_tool_prefixes: &[&str],
+    ) -> Result<Self> {
         super::request::normalize_request(body)?;
         let mut adapter = Self {
             client_tools: body.get("tools").cloned(),
@@ -103,7 +112,12 @@ impl ResponsesCompatibility {
         }
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
             for item in input {
-                adapter.lower_item(item, opaque_policy, native_reasoning_prefixes)?;
+                adapter.lower_item(
+                    item,
+                    opaque_policy,
+                    native_reasoning_prefixes,
+                    native_custom_tool_prefixes,
+                )?;
             }
         }
         if let Some(choice) = body.get_mut("tool_choice") {
@@ -162,6 +176,7 @@ impl ResponsesCompatibility {
         item: &mut Value,
         policy: OpaqueContextPolicy,
         native_reasoning_prefixes: &[&str],
+        native_custom_tool_prefixes: &[&str],
     ) -> Result<()> {
         if compaction::restore_input(item)? {
             return Ok(());
@@ -208,6 +223,20 @@ impl ResponsesCompatibility {
                 }
             },
             "function_call" | "custom_tool_call" => {
+                let native_custom =
+                    item["type"] == "custom_tool_call"
+                        && item.get("namespace").is_none_or(Value::is_null)
+                        && item["name"].as_str().is_some_and(|name| {
+                            native_custom_tool_prefixes
+                                .iter()
+                                .any(|prefix| name.starts_with(prefix))
+                                && !self.tools.bindings.values().any(|binding| {
+                                    binding.namespace.is_none() && binding.name == name
+                                })
+                        });
+                if native_custom {
+                    return Ok(());
+                }
                 if item
                     .get("encrypted_function_args")
                     .and_then(Value::as_array)

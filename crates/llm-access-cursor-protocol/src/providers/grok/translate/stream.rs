@@ -1,4 +1,45 @@
-pub use llm_access_support::sse::SseDecoder;
+use llm_access_support::sse::SseEvent as UpstreamSseEvent;
+
+/// Grok's eventsource framing accepts a leading UTF-8 BOM and a [DONE]
+/// sentinel. Neither replaces the required Responses terminal event.
+pub struct SseDecoder {
+    inner: llm_access_support::sse::SseDecoder,
+    done: bool,
+}
+
+impl Default for SseDecoder {
+    fn default() -> Self {
+        Self::new(MAX_SSE_FRAME_BYTES)
+    }
+}
+
+impl SseDecoder {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            inner: llm_access_support::sse::SseDecoder::new(limit),
+            done: false,
+        }
+    }
+
+    pub fn push(&mut self, input: &[u8]) -> anyhow::Result<Vec<UpstreamSseEvent>> {
+        if self.done {
+            return Ok(Vec::new());
+        }
+        let mut events = self.inner.push(input)?;
+        if let Some(end) = events.iter().position(|event| event.data == "[DONE]") {
+            self.done = true;
+            events.truncate(end);
+        }
+        Ok(events)
+    }
+
+    pub fn finish(&self) -> anyhow::Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.inner.finish()
+    }
+}
 
 use super::reducer::{Reducer, ReducerEvent};
 #[cfg(test)]
@@ -168,6 +209,11 @@ fn render(out: &mut Vec<u8>, event: ReducerEvent) {
             out,
             "content_block_delta",
             serde_json::json!({"type":"content_block_delta","index":i,"delta":{"type":"thinking_delta","thinking":t}}),
+        ),
+        ReducerEvent::ThinkingSignature(i, signature) => emit(
+            out,
+            "content_block_delta",
+            serde_json::json!({"type":"content_block_delta","index":i,"delta":{"type":"signature_delta","signature":signature}}),
         ),
         ReducerEvent::ThinkingStop(i)
         | ReducerEvent::TextStop(i)

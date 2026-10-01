@@ -36,6 +36,7 @@ pub struct GrokClient {
     url: String,
     client_version: String,
     headers_timeout: Option<Duration>,
+    streaming: bool,
 }
 
 pub struct GrokResponse {
@@ -44,6 +45,7 @@ pub struct GrokResponse {
 pub struct GrokError {
     pub status: StatusCode,
     pub retry_after: Option<String>,
+    pub should_retry: Option<bool>,
     pub message: String,
 }
 
@@ -52,6 +54,7 @@ impl GrokError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             retry_after: None,
+            should_retry: None,
             message: message.into(),
         }
     }
@@ -60,12 +63,17 @@ impl GrokError {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             retry_after: None,
+            should_retry: None,
             message: message.into(),
         }
     }
 }
 
 impl GrokResponse {
+    pub fn headers(&self) -> &http::HeaderMap {
+        self.response.headers()
+    }
+
     pub fn into_response(self) -> reqwest::Response {
         self.response
     }
@@ -77,6 +85,7 @@ impl GrokResponse {
             chunk.map_err(|_| GrokError {
                 status: StatusCode::BAD_GATEWAY,
                 retry_after: None,
+                should_retry: None,
                 message: "Grok upstream stream failed".into(),
             })
         })
@@ -91,6 +100,7 @@ impl GrokResponse {
                 return Err(GrokError {
                     status: StatusCode::BAD_GATEWAY,
                     retry_after: None,
+                    should_retry: None,
                     message: "Grok upstream response exceeds the size limit".into(),
                 });
             }
@@ -124,11 +134,17 @@ impl GrokClient {
             url,
             client_version,
             headers_timeout: None,
+            streaming: true,
         }
     }
 
     pub(crate) fn with_headers_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.headers_timeout = timeout;
+        self
+    }
+
+    pub(crate) fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
         self
     }
 
@@ -174,6 +190,7 @@ impl GrokClient {
                 .map_err(|_| GrokError {
                     status: StatusCode::GATEWAY_TIMEOUT,
                     retry_after: None,
+                    should_retry: None,
                     message: "Grok upstream HTTP headers timed out".into(),
                 })?
         } else {
@@ -184,6 +201,7 @@ impl GrokClient {
             // duplicate a Run. Only a failed connection is safe to replay.
             status: if error.is_connect() { StatusCode::BAD_GATEWAY } else { StatusCode::CONFLICT },
             retry_after: None,
+            should_retry: None,
             message: if error.is_connect() {
                 "Grok upstream connect failed"
             } else {
@@ -198,6 +216,19 @@ impl GrokClient {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let should_retry = response
+                .headers()
+                .get("x-should-retry")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    if value.eq_ignore_ascii_case("true") {
+                        Some(true)
+                    } else if value.eq_ignore_ascii_case("false") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
             let (body, _) = read_rejected_body(response, 64 * 1024).await;
             let fallback = if status == StatusCode::UNAUTHORIZED {
                 "Grok upstream rejected the managed credential"
@@ -207,6 +238,7 @@ impl GrokClient {
             return Err(GrokError {
                 status,
                 retry_after,
+                should_retry,
                 message: extract_upstream_error_message(&body, fallback),
             });
         }
@@ -220,7 +252,10 @@ impl GrokClient {
     ) -> reqwest::RequestBuilder {
         let mut request =
             cli_request_headers(self.client.post(&self.url), access, &self.client_version)
-                .header("accept", "text/event-stream")
+                .header(
+                    "accept",
+                    if self.streaming { "text/event-stream" } else { "application/json" },
+                )
                 .header("content-type", "application/json")
                 .header("x-authenticateresponse", "authenticate-response");
         for (name, value) in extra_headers {

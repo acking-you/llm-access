@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use serde::{Serialize, ser::SerializeMap};
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::anthropic::schema::{Message, MessagesRequest};
@@ -25,6 +25,16 @@ pub struct GrokResponsesRequest {
     pub max_tool_calls: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<GrokReasoning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -37,56 +47,39 @@ pub struct GrokReasoning {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum GrokInputItem {
+    #[serde(rename = "reasoning")]
+    Reasoning {
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    },
     #[serde(rename = "message")]
     Message { role: String, content: Vec<GrokContentPart> },
     #[serde(rename = "function_call")]
     FunctionCall { call_id: String, name: String, arguments: String },
     #[serde(rename = "function_call_output")]
-    FunctionCallOutput { call_id: String, output: String },
+    FunctionCallOutput { call_id: String, output: GrokToolOutput },
 }
 
-const INPUT_IMAGE_SENTINEL: &str = "ccp:input_image:";
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum GrokToolOutput {
+    Text(String),
+    Content(Vec<GrokContentPart>),
+}
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum GrokContentPart {
     InputText { text: String },
     OutputText { text: String },
+    InputImage { image_url: String, detail: &'static str },
 }
 
 impl GrokContentPart {
     fn input_image(image_url: String) -> Self {
-        Self::InputText {
-            text: format!("{INPUT_IMAGE_SENTINEL}{image_url}"),
-        }
-    }
-}
-
-impl Serialize for GrokContentPart {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::InputText {
-                text,
-            } => {
-                if let Some(url) = text.strip_prefix(INPUT_IMAGE_SENTINEL) {
-                    let mut map = serializer.serialize_map(Some(2))?;
-                    map.serialize_entry("type", "input_image")?;
-                    map.serialize_entry("image_url", url)?;
-                    map.end()
-                } else {
-                    let mut map = serializer.serialize_map(Some(2))?;
-                    map.serialize_entry("type", "input_text")?;
-                    map.serialize_entry("text", text)?;
-                    map.end()
-                }
-            },
-            Self::OutputText {
-                text,
-            } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("type", "output_text")?;
-                map.serialize_entry("text", text)?;
-                map.end()
-            },
+        Self::InputImage {
+            image_url,
+            detail: "auto",
         }
     }
 }
@@ -220,7 +213,59 @@ pub fn translate_request(
         max_output_tokens: req.max_tokens,
         max_tool_calls,
         reasoning,
+        temperature: sampling_number(req.extra.get("temperature"), "temperature", 2.0)?,
+        top_p: sampling_number(req.extra.get("top_p"), "top_p", 1.0)?,
+        text: structured_output(req.extra.get("output_config"))?,
+        parallel_tool_calls: req
+            .extra
+            .get("tool_choice")
+            .and_then(|choice| choice.get("disable_parallel_tool_use"))
+            .map(|value| {
+                value
+                    .as_bool()
+                    .map(|disabled| !disabled)
+                    .ok_or_else(|| anyhow::anyhow!("disable_parallel_tool_use must be boolean"))
+            })
+            .transpose()?,
+        stream_tool_calls: req
+            .extra
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["eager_input_streaming"] == true)
+            })
+            .then_some(true),
     })
+}
+
+fn sampling_number(value: Option<&Value>, name: &str, max: f64) -> anyhow::Result<Option<f64>> {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|number| (0.0..=max).contains(number))
+                .ok_or_else(|| anyhow::anyhow!("{name} must be a number between 0 and {max}"))
+        })
+        .transpose()
+}
+
+fn structured_output(config: Option<&Value>) -> anyhow::Result<Option<Value>> {
+    let Some(format) = config
+        .and_then(|config| config.get("format"))
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(None);
+    };
+    if format["type"] != "json_schema" || !format["schema"].is_object() {
+        anyhow::bail!("Grok output_config.format requires a json_schema object");
+    }
+    Ok(Some(serde_json::json!({"format": {
+        "type": "json_schema", "name": "structured_output", "strict": true,
+        "schema": format["schema"]
+    }})))
 }
 
 /// Translate Anthropic's context-management edits into the headers consumed
@@ -627,11 +672,17 @@ fn parse_tool_choice(
         .get("type")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("tool_choice type is invalid"))?;
+    if obj
+        .keys()
+        .any(|key| !["type", "name", "disable_parallel_tool_use"].contains(&key.as_str()))
+    {
+        anyhow::bail!("unsupported tool_choice field");
+    }
     match kind {
-        "auto" if obj.len() == 1 => Ok(Some(GrokToolChoice::Auto("auto".into()))),
-        "any" if obj.len() == 1 => Ok(Some(GrokToolChoice::Required("required".into()))),
-        "none" if obj.len() == 1 => Ok(Some(GrokToolChoice::None("none".into()))),
-        "tool" if obj.len() == 2 => {
+        "auto" if !obj.contains_key("name") => Ok(Some(GrokToolChoice::Auto("auto".into()))),
+        "any" if !obj.contains_key("name") => Ok(Some(GrokToolChoice::Required("required".into()))),
+        "none" if !obj.contains_key("name") => Ok(Some(GrokToolChoice::None("none".into()))),
+        "tool" => {
             let name = obj
                 .get("name")
                 .and_then(Value::as_str)
@@ -680,6 +731,19 @@ fn parse_message(
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("content block type is invalid"))?;
         match (message.role.as_str(), typ) {
+            ("assistant", "thinking") => {
+                if let Some(signature) = object.get("signature").and_then(Value::as_str)
+                    && let Some(item) = super::reasoning::decode(signature)?
+                {
+                    flush_message(&message.role, &mut content, out);
+                    let mut fields = item.as_object().expect("reasoning object").clone();
+                    fields.remove("type");
+                    fields.remove("status");
+                    out.push(GrokInputItem::Reasoning {
+                        fields,
+                    });
+                }
+            },
             (_, "thinking") | (_, "redacted_thinking") => {},
             (_, "image") => {
                 let image_url = image_url_from_block(object)?;
@@ -829,48 +893,10 @@ fn parse_message(
                 if !calls.remove(id) {
                     anyhow::bail!("tool result references an unknown or resolved tool call");
                 }
-                let value = object
-                    .get("content")
-                    .ok_or_else(|| anyhow::anyhow!("tool result content is required"))?;
-                let output = match value {
-                    Value::String(text) => text.clone(),
-                    Value::Array(parts) => {
-                        let mut texts = Vec::new();
-                        for part in parts {
-                            let part = part.as_object().ok_or_else(|| {
-                                anyhow::anyhow!("tool result child must be an object")
-                            })?;
-                            if part.get("type").and_then(Value::as_str) == Some("tool_reference") {
-                                if part.keys().any(|key| {
-                                    !["type", "tool_name", "cache_control"].contains(&key.as_str())
-                                }) || part
-                                    .get("tool_name")
-                                    .and_then(Value::as_str)
-                                    .is_none_or(str::is_empty)
-                                    || !valid_cache_control(part.get("cache_control"))
-                                {
-                                    anyhow::bail!("unsupported tool_reference child");
-                                }
-                                continue;
-                            }
-                            if part.get("type").and_then(Value::as_str) != Some("text")
-                                || part.keys().any(|key| {
-                                    !["type", "text", "cache_control"].contains(&key.as_str())
-                                })
-                                || !valid_cache_control(part.get("cache_control"))
-                            {
-                                anyhow::bail!("tool result supports text children only");
-                            }
-                            texts.push(
-                                part.get("text").and_then(Value::as_str).ok_or_else(|| {
-                                    anyhow::anyhow!("tool result text is invalid")
-                                })?,
-                            );
-                        }
-                        texts.join("")
-                    },
-                    _ => anyhow::bail!("tool result supports text only"),
-                };
+                if !valid_cache_control(object.get("cache_control")) {
+                    anyhow::bail!("unsupported tool_result cache_control");
+                }
+                let output = parse_tool_output(object.get("content"))?;
                 out.push(GrokInputItem::FunctionCallOutput {
                     call_id: id.into(),
                     output,
@@ -881,6 +907,77 @@ fn parse_message(
     }
     flush_message(&message.role, &mut content, out);
     Ok(())
+}
+
+fn parse_tool_output(value: Option<&Value>) -> anyhow::Result<GrokToolOutput> {
+    let Some(value) = value else {
+        return Ok(GrokToolOutput::Text(String::new()));
+    };
+    if let Some(text) = value.as_str() {
+        return Ok(GrokToolOutput::Text(text.to_owned()));
+    }
+    let parts = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("tool result must be text or content blocks"))?;
+    let mut content = Vec::new();
+    let mut has_images = false;
+    for part in parts {
+        let object = part
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("tool result child must be an object"))?;
+        if !valid_cache_control(object.get("cache_control")) {
+            anyhow::bail!("unsupported tool result child cache_control");
+        }
+        match part["type"].as_str() {
+            Some("text") => {
+                if object
+                    .keys()
+                    .any(|key| !["type", "text", "cache_control"].contains(&key.as_str()))
+                {
+                    anyhow::bail!("unsupported tool result text field");
+                }
+                content.push(GrokContentPart::InputText {
+                    text: part["text"]
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("tool result text is invalid"))?
+                        .to_owned(),
+                });
+            },
+            Some("image") => {
+                content.push(GrokContentPart::input_image(image_url_from_block(object)?));
+                has_images = true;
+            },
+            Some("tool_reference") => {
+                if object
+                    .keys()
+                    .any(|key| !["type", "tool_name", "cache_control"].contains(&key.as_str()))
+                    || part["tool_name"].as_str().is_none_or(str::is_empty)
+                {
+                    anyhow::bail!("unsupported tool_reference child");
+                }
+            },
+            _ => anyhow::bail!("unsupported tool result content type"),
+        }
+    }
+    if has_images {
+        Ok(GrokToolOutput::Content(content))
+    } else {
+        Ok(GrokToolOutput::Text(
+            content
+                .into_iter()
+                .filter_map(|part| {
+                    if let GrokContentPart::InputText {
+                        text,
+                    } = part
+                    {
+                        Some(text)
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        ))
+    }
 }
 
 fn valid_cache_control(value: Option<&Value>) -> bool {

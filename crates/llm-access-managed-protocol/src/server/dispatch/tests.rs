@@ -385,6 +385,41 @@ async fn http_rejections_switch_both_directions_and_preserve_payload_trace_and_l
 }
 
 #[tokio::test]
+async fn upstream_retry_veto_survives_shared_account_and_transport_dispatch() {
+    for responses in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, leases) = both();
+        let (monitor, _) = MonitorHandle::with_completion_channel();
+        let mut rejected = json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "deterministic rejection",
+        );
+        rejected
+            .headers_mut()
+            .insert("x-should-retry", "FALSE".parse().unwrap());
+        let primary = Stub::provider("grok", rejected, &calls);
+        let fallback =
+            Stub::provider("cursor", Response::new(Body::from("should not run")), &calls);
+        let response = dispatch(
+            primary,
+            same_model(fallback),
+            "grok-4.6".into(),
+            context(managed, "grok", monitor),
+            request(responses),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["x-should-retry"], "FALSE");
+        let _ = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(leases.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
 async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once() {
     for responses in [false, true] {
         let calls = Arc::new(Mutex::new(Vec::new()));

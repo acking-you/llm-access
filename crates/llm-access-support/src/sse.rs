@@ -20,6 +20,8 @@ pub struct SseDecoder {
     line_start: usize,
     skip_lf: bool,
     max_frame_bytes: usize,
+    at_stream_start: bool,
+    bom_prefix_len: usize,
 }
 
 impl Default for SseDecoder {
@@ -36,6 +38,8 @@ impl SseDecoder {
             line_start: 0,
             skip_lf: false,
             max_frame_bytes,
+            at_stream_start: true,
+            bom_prefix_len: 0,
         }
     }
 
@@ -43,6 +47,22 @@ impl SseDecoder {
     pub fn push(&mut self, input: &[u8]) -> anyhow::Result<Vec<SseEvent>> {
         let mut events = Vec::new();
         for &byte in input {
+            // EventSource ignores exactly one leading UTF-8 BOM. Keep at most
+            // its three bytes across chunks; a later BOM is ordinary content.
+            const BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+            if self.at_stream_start {
+                if byte == BOM[self.bom_prefix_len] {
+                    self.bom_prefix_len += 1;
+                    if self.bom_prefix_len == BOM.len() {
+                        self.at_stream_start = false;
+                    }
+                    continue;
+                }
+                self.at_stream_start = false;
+                for &pending in &BOM[..self.bom_prefix_len] {
+                    self.push_byte(pending)?;
+                }
+            }
             if self.skip_lf {
                 self.skip_lf = false;
                 if byte == b'\n' {
@@ -63,6 +83,9 @@ impl SseDecoder {
 
     /// Require the stream to end at an SSE frame boundary.
     pub fn finish(&self) -> anyhow::Result<()> {
+        if self.at_stream_start && self.bom_prefix_len != 0 {
+            anyhow::bail!("SSE stream ended with an incomplete UTF-8 BOM");
+        }
         if self.frame.is_empty() {
             Ok(())
         } else {
@@ -72,6 +95,9 @@ impl SseDecoder {
 
     /// Decode a final unterminated frame for bounded/buffered payloads.
     pub fn finish_event(&mut self) -> anyhow::Result<Option<SseEvent>> {
+        if self.at_stream_start && self.bom_prefix_len != 0 {
+            anyhow::bail!("SSE stream ended with an incomplete UTF-8 BOM");
+        }
         if self.frame.is_empty() {
             return Ok(None);
         }
@@ -183,6 +209,22 @@ pub fn encode_json_sse(event: &str, data: &serde_json::Value) -> Bytes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn leading_utf8_bom_survives_every_chunk_boundary() {
+        let wire = "\u{feff}data: {\"text\":\"\u{feff}inside\"}\r\n\r\n".as_bytes();
+        for split in 0..=wire.len() {
+            let mut decoder = super::SseDecoder::default();
+            let mut events = decoder.push(&wire[..split]).expect("valid first chunk");
+            events.extend(decoder.push(&wire[split..]).expect("valid second chunk"));
+            decoder.finish().expect("complete SSE frame");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].data, "{\"text\":\"\u{feff}inside\"}");
+        }
+        let mut decoder = super::SseDecoder::default();
+        decoder.push(&[0xef, 0xbb]).expect("pending BOM");
+        assert!(decoder.finish().is_err());
+        assert!(decoder.finish_event().is_err());
+    }
     use std::time::Duration;
 
     use super::{SseDecoder, SseEvent, encode_sse_fields};

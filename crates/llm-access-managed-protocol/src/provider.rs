@@ -37,6 +37,11 @@ pub trait Provider: Send + Sync {
     fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Provider-owned custom-tool events that must remain native history items.
+    /// Explicitly declared client tools always retain their client contract.
+    fn native_custom_tool_prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
     async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
     async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
     async fn handle_responses(

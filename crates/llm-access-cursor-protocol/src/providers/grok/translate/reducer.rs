@@ -31,7 +31,8 @@ impl std::error::Error for UpstreamStreamError {}
 pub fn upstream_error_details(value: &Value) -> UpstreamStreamError {
     let error = value
         .pointer("/response/error")
-        .or_else(|| value.pointer("/error"));
+        .or_else(|| value.pointer("/error"))
+        .or(Some(value));
     let code = error
         .and_then(|error| {
             error
@@ -43,7 +44,11 @@ pub fn upstream_error_details(value: &Value) -> UpstreamStreamError {
         .unwrap_or("server_error")
         .to_owned();
     let message = error
-        .and_then(|error| error.get("message").and_then(Value::as_str))
+        .and_then(|error| {
+            error
+                .as_str()
+                .or_else(|| error.get("message").and_then(Value::as_str))
+        })
         .filter(|message| !message.trim().is_empty())
         .unwrap_or("Upstream error")
         .to_owned();
@@ -57,6 +62,7 @@ pub fn upstream_error_details(value: &Value) -> UpstreamStreamError {
 pub enum ReducerEvent {
     ThinkingStart(usize),
     ThinkingDelta(usize, String),
+    ThinkingSignature(usize, String),
     ThinkingStop(usize),
     TextStart(usize),
     TextDelta(usize, String),
@@ -289,10 +295,17 @@ impl Reducer {
                     if let Some(item_id) = item.get("id").and_then(Value::as_str) {
                         self.item_calls.insert(item_id.into(), id.into());
                     }
-                    self.tool_args.insert(id.into(), String::new());
+                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    if arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
+                        anyhow::bail!("function arguments exceed the size limit");
+                    }
+                    self.tool_args.insert(id.into(), arguments.to_owned());
                     self.completed_arguments.insert(id.into(), false);
                     self.saw_tool = true;
                     out.push(ReducerEvent::ToolStart(index, id.into(), name.into()));
+                    if !arguments.is_empty() {
+                        out.push(ReducerEvent::ToolDelta(index, arguments.into()));
+                    }
                     Ok(out)
                 } else {
                     Ok(vec![])
@@ -339,33 +352,18 @@ impl Reducer {
                             .and_then(|item_id| self.item_calls.get(item_id).map(String::as_str))
                     })
                     .ok_or_else(|| anyhow::anyhow!("function completion lacks call id"))?;
-                let args = value.get("arguments").and_then(Value::as_str);
-                let accumulated = self
-                    .tool_args
-                    .get(id)
-                    .ok_or_else(|| anyhow::anyhow!("function completion is out of order"))?;
-                let index = self
-                    .calls
-                    .get(id)
-                    .map(|(index, _)| *index)
-                    .ok_or_else(|| anyhow::anyhow!("function completion is out of order"))?;
-                let output = match args {
-                    Some(args) if accumulated.is_empty() && !args.is_empty() => {
-                        self.tool_args.get_mut(id).unwrap().push_str(args);
-                        vec![ReducerEvent::ToolDelta(index, args.into())]
-                    },
-                    Some(args) if args != accumulated => {
-                        anyhow::bail!("function completion arguments disagree with deltas")
-                    },
-                    _ => vec![],
-                };
-                self.completed_arguments.insert(id.into(), true);
+                let id = id.to_owned();
+                let output = self.reconcile_function_arguments(
+                    &id,
+                    value.get("arguments").and_then(Value::as_str),
+                )?;
+                self.completed_arguments.insert(id, true);
                 Ok(output)
             },
             "response.output_text.done" => self.close_kind("text"),
-            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
-                self.close_kind("thinking")
-            },
+            // The native item (including encrypted replay content) arrives
+            // at output_item.done; keep this block open for its signature.
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => Ok(vec![]),
             "response.content_part.done" => Ok(vec![]),
             "response.output_item.done" => {
                 let item = value
@@ -373,6 +371,31 @@ impl Reducer {
                     .and_then(Value::as_object)
                     .ok_or_else(|| anyhow::anyhow!("completed output item is invalid"))?;
                 match item.get("type").and_then(Value::as_str) {
+                    Some("reasoning") => {
+                        let mut out = Vec::new();
+                        if item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| !id.is_empty())
+                        {
+                            let index = if let Some((kind, index)) = &self.active
+                                && kind == "thinking"
+                            {
+                                *index
+                            } else {
+                                out.extend(self.close_active()?);
+                                let index = self.next_index;
+                                self.next_index += 1;
+                                self.active = Some(("thinking".into(), index));
+                                out.push(ReducerEvent::ThinkingStart(index));
+                                index
+                            };
+                            let signature = super::reasoning::encode(&Value::Object(item.clone()))?;
+                            out.push(ReducerEvent::ThinkingSignature(index, signature));
+                        }
+                        out.extend(self.close_kind("thinking")?);
+                        Ok(out)
+                    },
                     Some("compaction") => self.close_kind("compaction"),
                     Some("web_search_call") => {
                         let id = item
@@ -407,15 +430,21 @@ impl Reducer {
                         let id = item.get("call_id").and_then(Value::as_str).ok_or_else(|| {
                             anyhow::anyhow!("completed function call lacks call id")
                         })?;
+                        let mut out = self.reconcile_function_arguments(
+                            id,
+                            item.get("arguments").and_then(Value::as_str),
+                        )?;
                         let (index, _) = self
                             .calls
                             .remove(id)
                             .ok_or_else(|| anyhow::anyhow!("completed function call is unknown"))?;
                         let args = self.tool_args.remove(id).unwrap_or_default();
                         self.completed_arguments.remove(id);
+                        self.item_calls.retain(|_, call_id| call_id != id);
                         serde_json::from_str::<Value>(&args)
                             .map_err(|_| anyhow::anyhow!("function arguments are incomplete"))?;
-                        Ok(vec![ReducerEvent::ToolStop(index)])
+                        out.push(ReducerEvent::ToolStop(index));
+                        Ok(out)
                     },
                     _ => Ok(vec![]),
                 }
@@ -475,6 +504,39 @@ impl Reducer {
             "error" | "response.failed" => Err(anyhow::Error::new(upstream_error_details(&value))),
             _ => Ok(vec![]),
         }
+    }
+
+    fn reconcile_function_arguments(
+        &mut self,
+        id: &str,
+        complete: Option<&str>,
+    ) -> anyhow::Result<Vec<ReducerEvent>> {
+        let accumulated = self
+            .tool_args
+            .get_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("function completion is out of order"))?;
+        let Some(complete) = complete else {
+            return Ok(vec![]);
+        };
+        if complete.len() > MAX_TOOL_ARGUMENT_BYTES {
+            anyhow::bail!("function arguments exceed the size limit");
+        }
+        let suffix = complete
+            .strip_prefix(accumulated.as_str())
+            .ok_or_else(|| anyhow::anyhow!("function completion arguments disagree with deltas"))?;
+        let output = if suffix.is_empty() {
+            vec![]
+        } else {
+            let index = self
+                .calls
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("function completion is out of order"))?
+                .0;
+            vec![ReducerEvent::ToolDelta(index, suffix.to_owned())]
+        };
+        accumulated.clear();
+        accumulated.push_str(complete);
+        Ok(output)
     }
 
     fn register_hosted_search(&mut self, id: &str, kind: HostedSearchKind) -> anyhow::Result<()> {

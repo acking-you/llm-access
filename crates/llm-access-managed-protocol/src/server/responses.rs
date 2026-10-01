@@ -170,10 +170,11 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
         crate::openai::compatibility::OpaqueContextPolicy::Reject
     };
     let compatibility =
-        match crate::openai::compatibility::ResponsesCompatibility::prepare_with_native_reasoning(
+        match crate::openai::compatibility::ResponsesCompatibility::prepare_with_native_tools(
             &mut normalized,
             opaque_policy,
             provider.native_reasoning_prefixes(),
+            provider.native_custom_tool_prefixes(),
         ) {
             Ok(adapter) => adapter,
             Err(error) => {
