@@ -73,6 +73,30 @@ fn normalize_message(
                     continue;
                 };
 
+                if message.role == "assistant" && block_type == "thinking" {
+                    if let Some(plain) = llm_access_support::provider_replay::foreign_thinking(
+                        item,
+                        llm_access_support::provider_replay::Source::Kiro,
+                    )
+                    .map_err(|error| super::invalid_request(error.to_string()))?
+                    {
+                        if plain["text"].as_str().is_some_and(|text| !text.is_empty()) {
+                            retained_items.push(plain);
+                        }
+                        push_normalization_event(
+                            events,
+                            message_index,
+                            &message.role,
+                            Some(block_index),
+                            Some(block_type),
+                            "rewrite_content_block",
+                            "foreign_provider_reasoning_preserved_as_text",
+                        );
+                        normalized_any = true;
+                        continue;
+                    }
+                }
+
                 if message.role == "user" && block_type == "document" {
                     retained_items.push(normalize_user_document_block(
                         obj,

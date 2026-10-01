@@ -278,7 +278,13 @@ impl Chain {
         }
     }
 
-    fn failed(&mut self, status: u16, message: String, retry_after: Option<Duration>) {
+    fn failed(
+        &mut self,
+        status: u16,
+        message: String,
+        retry_after: Option<Duration>,
+        retry_vetoed: bool,
+    ) {
         let resolved = &self.targets[self.active_index];
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
@@ -288,6 +294,7 @@ impl Chain {
             "provider_type": target.provider_type,
             "model": target.model,
             "status_code": status,
+            "retry_vetoed": retry_vetoed,
             "error": message.chars().take(2048).collect::<String>(),
             "source_usage_event_id": trace.source_usage_event_id,
             "provider_usage_event_id": trace.cursor_usage_event_id,
@@ -315,7 +322,10 @@ impl Chain {
         }
         if let Some(node) = &self.targets[self.active_index].node {
             let policy = &node.policy;
-            if policy.retry_statuses.contains(&status) && self.node_attempt < policy.retries {
+            if !retry_vetoed
+                && policy.retry_statuses.contains(&status)
+                && self.node_attempt < policy.retries
+            {
                 let multiplier =
                     if policy.exponential_backoff { 1u64 << self.node_attempt } else { 1 };
                 let delay = Duration::from_millis(
@@ -374,6 +384,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
             return response;
         }
         let retry_after = response_retry_after(&response);
+        let retry_vetoed = response_retry_vetoed(&response);
         let (status, message) = rejection(response).await;
         // A client disconnect is terminal. Do not spend another fallback
         // target on a request whose downstream has already gone away.
@@ -391,7 +402,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
                     .source_usage_event_id,
             );
         }
-        chain.failed(status, message, retry_after);
+        chain.failed(status, message, retry_after, retry_vetoed);
         if !chain.has_next() {
             let protocol =
                 resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
@@ -413,6 +424,14 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
             return response;
         }
     }
+}
+
+fn response_retry_vetoed(response: &Response) -> bool {
+    response
+        .headers()
+        .get("x-should-retry")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
 }
 
 fn response_retry_after(response: &Response) -> Option<Duration> {
@@ -499,6 +518,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
         let mut response = response;
         let mut continuation = super::super::fallback_stream::Continuation::default();
         'attempt: loop {
+            let retry_vetoed = response_retry_vetoed(&response);
             let mut chunks = response.into_body().into_data_stream();
             let mut attempt = super::super::fallback_stream::Attempt::default();
             let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
@@ -527,7 +547,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             drop(chunks);
             let (status, message) = failure;
             if status == 499 || client_disconnect(&message) { return; }
-            chain.failed(status, message, None);
+            chain.failed(status, message, None, retry_vetoed);
             if !chain.continue_after_stream_failure {
                 if let Some(stopped) = &chain.input.config.stopped {
                     stopped.store(true, std::sync::atomic::Ordering::Release);
@@ -551,10 +571,11 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                     continue 'attempt;
                 }
                 let retry_after = response_retry_after(&response);
+                let retry_vetoed = response_retry_vetoed(&response);
                 let (status, message) = rejection(response).await;
                 let status = if (200..300).contains(&status) { 502 } else { status };
                 if status == 499 || client_disconnect(&message) { return; }
-                chain.failed(status, message, retry_after);
+                chain.failed(status, message, retry_after, retry_vetoed);
                 if !chain.has_next() {
                     yield Ok(terminal_error(&chain, status));
                     return;
@@ -660,7 +681,7 @@ mod tests {
             policy.retries = 3;
             policy.retry_statuses = vec![403];
             policy.fallback_statuses = vec![502];
-            chain.failed(403, message.into(), None);
+            chain.failed(403, message.into(), None, false);
             assert_eq!(chain.retry_at.is_some(), !terminal);
             assert!(!chain.next_managed_route);
             assert_eq!(chain.terminated, terminal);
@@ -668,10 +689,27 @@ mod tests {
             if !terminal {
                 chain.retry_at = None;
                 chain.node_attempt = 3;
-                chain.failed(403, message.into(), None);
+                chain.failed(403, message.into(), None, false);
                 assert!(chain.terminated, "fallback_statuses excludes 403");
                 assert!(!chain.has_next());
             }
+        }
+    }
+
+    #[test]
+    fn upstream_veto_skips_node_retries_but_retains_next_node_policy() {
+        for veto in [false, true] {
+            let mut chain = Chain::new(catalog_input());
+            chain.next_index = 1;
+            chain.trace = Some(new_moderation_fallback_trace(&chain.input));
+            let policy = &mut chain.targets[0].node.as_mut().expect("node").policy;
+            policy.retries = 3;
+            policy.retry_statuses = vec![503];
+            policy.fallback_statuses = vec![503];
+            chain.failed(503, "rejected".into(), None, veto);
+            assert_eq!(chain.retry_at.is_some(), !veto);
+            assert!(chain.has_next());
+            assert_eq!(chain.failures[0]["retry_vetoed"], veto);
         }
     }
 

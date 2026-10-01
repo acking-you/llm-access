@@ -384,7 +384,10 @@ async fn native_sse_completion_is_final_even_with_an_incomplete_trailer() {
                 "grok-4.7".into(),
             );
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(bytes.as_ref(), format!("{completed}{trailer}").as_bytes());
+            let output = String::from_utf8_lossy(&bytes);
+            assert_eq!(output.matches("response.completed").count(), 1);
+            assert!(!output.contains("response.failed"));
+            assert!(!output.contains("invalid-json"));
         }
     }
 }
@@ -397,4 +400,72 @@ fn tool_final_arguments_are_bounded_and_must_extend_the_existing_prefix() {
         reducer.push(json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call","id":"fc","name":"view","arguments":"{\"path\":"}})).unwrap();
         assert!(reducer.push(json!({"type":"response.function_call_arguments.done","item_id":"fc","arguments":arguments})).is_err());
     }
+}
+
+#[tokio::test]
+async fn native_json_and_sse_tag_then_replay_original_grok_state() {
+    use llm_access_managed_protocol::openai::compatibility::{
+        OpaqueContextPolicy, ResponsesCompatibility,
+    };
+    let item = json!({"type":"reasoning","id":"rs_fixture","encrypted_content":"native-cipher","summary":[{"type":"summary_text","text":"plan"}]});
+    for sse in [false, true] {
+        let response = json!({"id":"resp_fixture","status":"completed","output":[item.clone()]});
+        let payload = if sse {
+            format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"type":"response.output_item.done","item":item}),
+                json!({"type":"response.completed","response":response})
+            )
+        } else {
+            response.to_string()
+        };
+        let upstream = http::Response::builder()
+            .header("content-type", if sse { "text/event-stream" } else { "application/json" })
+            .body(payload)
+            .unwrap();
+        let response =
+            super::passthrough_response(upstream.into(), None, "r".into(), "grok-4.7".into());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let tagged = if sse {
+            let events = llm_access_support::sse::SseDecoder::new(1024 * 1024)
+                .push(&bytes)
+                .unwrap();
+            let first: Value = serde_json::from_str(&events[0].data).unwrap();
+            let last: Value = serde_json::from_str(&events[1].data).unwrap();
+            assert_eq!(first["item"], last["response"]["output"][0]);
+            first["item"].clone()
+        } else {
+            serde_json::from_slice::<Value>(&bytes).unwrap()["output"][0].clone()
+        };
+        assert!(
+            tagged["encrypted_content"]
+                .as_str()
+                .unwrap()
+                .starts_with("grok_reasoning_v1:")
+        );
+        let mut request = json!({"model":"grok-4.7","input":[tagged]});
+        ResponsesCompatibility::prepare_with_native_reasoning(
+            &mut request,
+            OpaqueContextPolicy::PlaintextOnly,
+            &["grok_reasoning_v1:"],
+        )
+        .unwrap();
+        protocol::normalize_responses(&mut request).unwrap();
+        assert_eq!(request["input"][0], item);
+    }
+    let mut request = json!({"store":false,"include":["reasoning.encrypted_content"],"reasoning":{"summary":"concise"},"input":[{"type":"compaction","encrypted_content":"llm_access_compaction_v1:\"summary\""}]});
+    assert!(protocol::normalize_responses(&mut request).unwrap());
+    assert_eq!(request["input"][0]["role"], "user");
+}
+
+#[tokio::test]
+async fn unsupported_generation_controls_fail_before_any_account_or_upstream_call() {
+    let provider = GrokProvider {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        client_version: "1.0.45".into(),
+    };
+    let messages = serde_json::from_value(json!({"model":"grok-4.7","messages":[{"role":"user","content":"hello"}],"max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":512}})).unwrap();
+    let response = provider.handle_messages(messages, context()).await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(response.headers()["x-should-retry"], "false");
 }

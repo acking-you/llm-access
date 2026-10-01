@@ -20,9 +20,9 @@ reset RPC are separate protocols.
 | Sampling and structured output | `temperature`, `top_p`, `text.format` JSON schema | Messages controls are translated and validated; schema is strict and named `structured_output`, as in the CLI. Native Responses fields remain native. |
 | Tool controls | Function choice, parallel calls, optional `stream_tool_calls` | Translate `disable_parallel_tool_use` and `eager_input_streaming`; retain existing function/schema and hosted-search conversion rules. |
 | Hosted search history | `web_search_call` and server-owned `custom_tool_call` X-search items remain native input | Shared compatibility lowering preserves Grok-owned `x_*` calls. Explicit client tools with matching names still follow the client-tool mapping. |
-| SSE framing | Eventsource framing, optional UTF-8 BOM, `[DONE]`, required Responses terminal event | BOM works across byte boundaries; `[DONE]` alone is not success. Premature native EOF emits one failure, and valid native bytes remain unchanged. |
+| SSE framing | Eventsource framing, optional UTF-8 BOM, `[DONE]`, required Responses terminal event | BOM works across byte boundaries; `[DONE]` alone is not success. Premature native EOF emits one failure, and terminal completion stops relay; JSON/SSE payloads are re-encoded to carry provider provenance. |
 | Function arguments | Delta and final argument snapshots | Reconcile a final snapshot with its emitted prefix, emit only the missing suffix, reject disagreement, and bound both delta and final payloads. |
-| Failures and retries | Nested/flat error events; `Retry-After`; `x-should-retry: false` veto | Preserve error details and retry headers. A veto stops credential refresh, account rotation, and shared account/transport retries. HTTP status normalization remains the gateway's public contract. |
+| Failures and retries | Nested/flat error events; `Retry-After`; `x-should-retry: false` veto | Preserve error details and retry headers. A veto stops credential refresh, account rotation, shared account/transport retries, and outer same-node retries. The configured next-node policy remains authoritative. HTTP status normalization remains the gateway's public contract. |
 | Model metadata | Context window, completion limit and models ETag response headers | Retained by the Grok adapter. The shared streaming dispatcher may strip attempt-specific headers when it can still switch providers before committing output. |
 | Usage | Billable usage and `context_details` are separate | Preserve actual input, cached input, output and provider cost details. Never substitute the CLI UI's post-compaction context estimate for billable tokens. |
 
@@ -66,3 +66,65 @@ streaming/buffered paths. They also cover thinking replay through a tool turn,
 byte-fragmented BOM/SSE, model-header consistency, final function arguments,
 native X-search history versus explicitly declared client tools, premature EOF,
 retry vetoes at both adapter and shared-dispatch boundaries, and resource limits.
+
+
+## Cross-provider fallback and replay
+
+Both native Responses output (JSON, output-item events and completion snapshots)
+and Messages thinking signatures carry `grok_reasoning_v1:` plus base64 of the
+original bounded item. This is a source/format marker, not encryption or an
+authorization credential. The original Grok ciphertext remains opaque.
+
+On a later Grok turn the adapter restores the original id, content and ciphertext.
+The authenticated internal fallback's plaintext conversion now recognizes Grok
+state and retains it until the Grok boundary. A turn returning to native Codex
+(HTTP or WebSocket) or Kiro instead retains readable assistant context and removes
+the foreign opaque state. Ciphertext with no readable summary cannot reconstruct
+missing history. Only protocol reasoning fields are inspected; application data
+inside tool arguments/results does not acquire special meaning from a prefix.
+No persistent replay map or session cache is introduced.
+
+Every Codex-to-external-provider dispatch checks for upstream-owned
+`previous_response_id`, `conversation`, stored prompt ids, item references and
+file ids, including automatic error fallback. These require complete inline
+history or the owning native route; the gateway does not invent missing state.
+
+Managed `/v1/responses/compact` uses the existing portable summary operation,
+under the same authentication, moderation, key admission and usage path. It
+returns a `response.compaction` with `llm_access_compaction_v1:` only after a
+complete, nonempty summary. The checkpoint is explicitly a plaintext summary,
+restored as user-level continuation context on both managed and native Codex
+requests. Failed/incomplete summaries never become checkpoints.
+
+Messages adaptations added for this boundary:
+
+- Adaptive/enabled thinking uses the requested effort or the model default;
+  conflicting effort controls are invalid. `thinking.display: omitted` maps to
+  explicit null summary. Fixed token budgets and disabled thinking have no exact
+  supported Grok equivalent here and fail explicitly.
+- Inline UTF-8 text/base64 documents preserve text and title/context metadata.
+  Binary documents, remote document sources and citation-coordinate requests
+  require a provider that supports them. There is no implicit network fetch.
+- Explicit custom function declarations accept `strict`, `input_examples`,
+  direct `allowed_callers` and `defer_loading`. Deferred functions become
+  available when a client ToolSearch result references them; missing declarations
+  are rejected, and the reference names remain in tool-result history. Native
+  server tool discovery and non-direct execution are not emulated.
+- Nonempty stop sequences, `top_k`, server containers and MCP-server execution
+  are explicit unsupported capabilities, not silently discarded parameters.
+  Unsupported capabilities return 422 with `x-should-retry: false`; malformed
+  requests return 400 with that same retry veto. Further fallback follows node
+  policy; these failures do not consume an upstream account attempt.
+
+Limits: replay items 512 KiB decoded, SSE frames 1 MiB, buffered native responses
+8 MiB, inline text documents and portable summaries 4 MiB decoded. Encoded input
+sizes are checked before decoding. Existing node/review deadlines and account
+permits still apply.
+
+`provider/tests/key_fallback/grok.rs` exercises the outer Codex and Kiro gateways,
+authenticated managed context, shared protocol conversion, the actual Grok
+adapter and local HTTP upstream. It covers two-turn reasoning/tool replay,
+foreign-state removal from native Kiro requests, portable compaction and one
+source Usage record per turn. Focused boundary regressions additionally cover
+native Codex HTTP/WebSocket replay, JSON/SSE provenance, malformed/oversized
+markers, capability errors, source-owned history rejection and retry vetoes.

@@ -552,7 +552,10 @@ async fn prepare_request(
     request: Request,
 ) -> Result<(Request, ManagedRequestContext), ManagedGatewayError> {
     let path = request.uri().path().to_string();
-    if !matches!(path.as_str(), "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses") {
+    if !matches!(
+        path.as_str(),
+        "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/responses/compact"
+    ) {
         return Ok((request, context));
     }
     let headers = request.headers().clone();
@@ -575,7 +578,7 @@ async fn prepare_request(
         .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body"))?;
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
-        (path == "/v1/responses")
+        (path.starts_with("/v1/responses"))
             .then(|| responses_session_id_from_body(&value))
             .flatten()
     });

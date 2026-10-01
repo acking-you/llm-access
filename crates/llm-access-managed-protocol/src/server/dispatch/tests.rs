@@ -708,12 +708,12 @@ async fn http_fallback_preserves_only_selected_providers_native_reasoning() {
             .unwrap();
         let calls = calls.lock().unwrap();
         let input = &calls[0].body["input"];
-        assert_eq!(input[1].get("encrypted_content").is_some(), !prefixes.is_empty());
+        assert_eq!(input.as_array().unwrap().len(), if prefixes.is_empty() { 2 } else { 3 });
         if !prefixes.is_empty() {
             assert_eq!(input[1]["encrypted_content"], "fixture_native:signed-call");
         }
-        assert!(input[2].get("encrypted_content").is_none());
-        assert_eq!(input[3]["type"], "message");
+        assert!(!input.to_string().contains("foreign-encrypted-context"));
+        assert_eq!(input.as_array().unwrap().last().unwrap()["type"], "message");
         assert_eq!(
             completion.responses_adaptation.unwrap()["omitted_encrypted_parts"],
             if prefixes.is_empty() { 3 } else { 2 }
@@ -1642,5 +1642,55 @@ async fn authorized_model_changing_third_hop_preserves_history_and_records_final
                 .iter()
                 .all(|call| call.review.as_deref() == Some("review-id"))
         );
+    }
+}
+
+#[tokio::test]
+async fn compact_route_finishes_usage_after_checkpoint_validation() {
+    for status in ["completed", "incomplete"] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (managed, _) = both();
+        let mut registry = TestRegistry::new();
+        registry.register_test_provider(Stub::provider("grok", axum::Json(json!({
+            "id":"resp_compact","object":"response","status":status,"model":"grok-4.6",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pending task"}]}],
+            "usage":{"input_tokens":10,"output_tokens":2}
+        })).into_response(), &calls));
+        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
+        let app = crate::server::app_with_monitor(Arc::new(registry), Some(monitor))
+            .layer(axum::Extension(managed));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::Client::new().post(format!("http://{address}/v1/responses/compact"))
+            .json(&json!({"model":"grok-4.6","input":"history","tools":[{"type":"function","name":"view","parameters":{"type":"object"}}]}))
+            .send().await.unwrap();
+        assert_eq!(
+            response.status(),
+            if status == "completed" { StatusCode::OK } else { StatusCode::BAD_GATEWAY }
+        );
+        let body: Value = response.json().await.unwrap();
+        if status == "completed" {
+            assert_eq!(body["object"], "response.compaction");
+            assert!(
+                body["output"][0]["encrypted_content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("llm_access_compaction_v1:")
+            );
+        } else {
+            assert!(body.get("output").is_none());
+        }
+        let completed = tokio::time::timeout(Duration::from_secs(2), completions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            completed.status,
+            if status == "completed" { RequestStatus::Completed } else { RequestStatus::Failed }
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0].body["tools"], json!([]));
+        task.abort();
     }
 }

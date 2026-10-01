@@ -51,6 +51,7 @@ pub fn app_with_monitor(
         .route("/v1/messages", post(handler_messages))
         .route("/v1/messages/count_tokens", post(handler_count_tokens))
         .route("/v1/responses", post(handler_responses))
+        .route("/v1/responses/compact", post(responses::handler_compact))
         .fallback(fallback_handler)
         .with_state(state)
 }

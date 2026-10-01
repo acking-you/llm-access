@@ -39,8 +39,9 @@ pub struct GrokResponsesRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GrokReasoning {
-    pub effort: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    // Explicit null disables summaries, matching Grok Build ReasoningSummary::None.
     pub summary: Option<String>,
 }
 
@@ -104,6 +105,8 @@ pub struct GrokTool {
     pub from_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
 }
 
 impl GrokTool {
@@ -118,6 +121,7 @@ impl GrokTool {
             excluded_x_handles: None,
             from_date: None,
             to_date: None,
+            strict: None,
         }
     }
 
@@ -132,6 +136,7 @@ impl GrokTool {
             excluded_x_handles: None,
             from_date: None,
             to_date: None,
+            strict: None,
         }
     }
 }
@@ -150,8 +155,10 @@ pub fn translate_request(
     model: String,
 ) -> anyhow::Result<GrokResponsesRequest> {
     reject_unknown_top_level(req)?;
+    super::capabilities::controls(req)?;
     let instructions = parse_system(req.extra.get("system"))?;
-    let mut tools = parse_tools(req.extra.get("tools"))?;
+    let loaded = super::capabilities::loaded_tools(req)?;
+    let mut tools = parse_tools(req.extra.get("tools"), &loaded)?;
     let mut tool_choice = parse_tool_choice(req.extra.get("tool_choice"), tools.as_ref())?;
     if tools.as_ref().is_none_or(Vec::is_empty)
         && matches!(tool_choice, Some(GrokToolChoice::Auto(_) | GrokToolChoice::None(_)))
@@ -191,11 +198,7 @@ pub fn translate_request(
     for message in &req.messages {
         parse_message(message, &mut input, &mut call_ids)?;
     }
-    let reasoning =
-        crate::providers::translate_shared::read_effort(req)?.map(|effort| GrokReasoning {
-            effort: normalized_reasoning_effort(&model, effort).to_string(),
-            summary: Some("concise".into()),
-        });
+    let reasoning = super::capabilities::reasoning(req, &model)?;
     Ok(GrokResponsesRequest {
         prompt_cache_key: req
             .extra
@@ -539,7 +542,10 @@ fn parse_system(value: Option<&Value>) -> anyhow::Result<Option<String>> {
     }
 }
 
-fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
+fn parse_tools(
+    value: Option<&Value>,
+    loaded: &HashSet<String>,
+) -> anyhow::Result<Option<Vec<GrokTool>>> {
     let Some(value) = value else { return Ok(None) };
     let tools = value
         .as_array()
@@ -614,14 +620,52 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
             continue;
         }
         for key in obj.keys() {
-            if !["name", "description", "input_schema", "cache_control", "eager_input_streaming"]
-                .contains(&key.as_str())
+            if ![
+                "name",
+                "description",
+                "input_schema",
+                "cache_control",
+                "eager_input_streaming",
+                "type",
+                "defer_loading",
+                "input_examples",
+                "allowed_callers",
+                "strict",
+            ]
+            .contains(&key.as_str())
             {
                 anyhow::bail!("unsupported tool field: {key}");
             }
         }
         if !valid_cache_control(obj.get("cache_control")) {
             anyhow::bail!("unsupported tool cache_control");
+        }
+        if let Some(kind) = obj.get("type").filter(|v| !v.is_null()) {
+            if kind != "custom" {
+                return Err(super::capabilities::unsupported(format!(
+                    "Messages server tool {kind}"
+                )));
+            }
+        }
+        if let Some(deferred) = obj.get("defer_loading").filter(|v| !v.is_null()) {
+            anyhow::ensure!(deferred.is_boolean(), "defer_loading must be boolean");
+        }
+        if let Some(callers) = obj.get("allowed_callers").filter(|v| !v.is_null()) {
+            anyhow::ensure!(
+                callers
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string)),
+                "allowed_callers must contain caller names"
+            );
+            if callers != &serde_json::json!(["direct"]) {
+                return Err(super::capabilities::unsupported("non-direct tool execution"));
+            }
+        }
+        if obj
+            .get("strict")
+            .is_some_and(|v| !v.is_null() && !v.is_boolean())
+        {
+            anyhow::bail!("tool strict must be boolean");
         }
         if obj
             .get("eager_input_streaming")
@@ -643,13 +687,29 @@ fn parse_tools(value: Option<&Value>) -> anyhow::Result<Option<Vec<GrokTool>>> {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("tool input_schema must be an object"))?;
         normalize_function_schema(&mut parameters)?;
-        out.push(GrokTool::function(
-            name,
-            obj.get("description")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            parameters,
-        ));
+        let mut description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if let Some(examples) = obj.get("input_examples").filter(|v| !v.is_null()) {
+            anyhow::ensure!(
+                examples
+                    .as_array()
+                    .is_some_and(|v| v.iter().all(Value::is_object)),
+                "input_examples must be an array of objects"
+            );
+            description.push_str("\nInput examples: ");
+            description.push_str(&serde_json::to_string(examples)?);
+        }
+        let mut tool =
+            GrokTool::function(name, (!description.is_empty()).then_some(description), parameters);
+        tool.strict = obj.get("strict").and_then(Value::as_bool);
+        // ToolSearch remains a client function. Load only declarations named by
+        // actual tool_reference results; ordinary tool JSON cannot activate tools.
+        if obj.get("defer_loading") != Some(&Value::Bool(true)) || loaded.contains(name) {
+            out.push(tool);
+        }
     }
     Ok(Some(out))
 }
@@ -742,9 +802,31 @@ fn parse_message(
                     out.push(GrokInputItem::Reasoning {
                         fields,
                     });
+                } else if let Some(text) = object
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    // Foreign signatures cannot be decrypted by Grok. Retain the
+                    // readable assistant history without forwarding its signature.
+                    content.push(GrokContentPart::OutputText {
+                        text: text.to_owned(),
+                    });
                 }
             },
             (_, "thinking") | (_, "redacted_thinking") => {},
+            (_, "document") => {
+                let text = super::capabilities::document_text(&block)?;
+                content.push(if message.role == "assistant" {
+                    GrokContentPart::OutputText {
+                        text,
+                    }
+                } else {
+                    GrokContentPart::InputText {
+                        text,
+                    }
+                });
+            },
             (_, "image") => {
                 let image_url = image_url_from_block(object)?;
                 content.push(GrokContentPart::input_image(image_url));
@@ -943,6 +1025,11 @@ fn parse_tool_output(value: Option<&Value>) -> anyhow::Result<GrokToolOutput> {
                         .to_owned(),
                 });
             },
+            Some("document") => {
+                content.push(GrokContentPart::InputText {
+                    text: super::capabilities::document_text(part)?,
+                });
+            },
             Some("image") => {
                 content.push(GrokContentPart::input_image(image_url_from_block(object)?));
                 has_images = true;
@@ -955,6 +1042,12 @@ fn parse_tool_output(value: Option<&Value>) -> anyhow::Result<GrokToolOutput> {
                 {
                     anyhow::bail!("unsupported tool_reference child");
                 }
+                content.push(GrokContentPart::InputText {
+                    text: format!(
+                        "Available tool: {}\n",
+                        part["tool_name"].as_str().expect("validated name")
+                    ),
+                });
             },
             _ => anyhow::bail!("unsupported tool result content type"),
         }
@@ -1530,18 +1623,20 @@ mod tests {
     }
 
     #[test]
-    fn grok_translation_drops_tool_reference_children_in_tool_results() {
-        let request = request_with_blocks(serde_json::json!([
+    fn grok_translation_retains_tool_reference_names_in_tool_results() {
+        let mut request = request_with_blocks(serde_json::json!([
             {"type":"tool_result","tool_use_id":"call_1","content":[
                 {"type":"text","text":"ok"},
                 {"type":"tool_reference","tool_name":"lookup"}
             ]}
         ]));
+        request.extra.insert("tools".into(), serde_json::json!([{"name":"lookup","input_schema":{"type":"object"},"defer_loading":true}]));
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.5".into()).unwrap()).unwrap();
         let rendered = translated.to_string();
         assert!(!rendered.contains("tool_reference"));
         assert!(rendered.contains("ok"));
+        assert!(rendered.contains("Available tool: lookup"));
     }
 
     #[test]

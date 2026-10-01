@@ -124,40 +124,9 @@ async fn check_inner(
             .flat_map(|stage| &stage.nodes)
             .any(|node| node.enabled && node.provider_type != "codex")
     }) {
-        if !llm_access_codex::files::input_file_ids_from_bytes(&prepared.request_body)
-            .map_err(|error| (error.status, error.message))?
-            .is_empty()
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Routing across services cannot use account-bound file_id references; use a \
-                 native Codex route."
-                    .into(),
-            ));
-        }
-        let client_body = prepared
-            .client_request_body
-            .as_ref()
-            .unwrap_or(body)
-            .clone();
-        let has_previous = super::cpu::run(move || {
-            serde_json::from_slice::<Value>(&client_body).map(|client| {
-                client
-                    .get("previous_response_id")
-                    .is_some_and(|id| !id.is_null())
-            })
-        })
-        .await
-        .map_err(|error| (error.status, error.message))?
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid graph request JSON".into()))?;
-        if has_previous {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Routing across services requires complete input history; previous_response_id \
-                 belongs to a single upstream."
-                    .into(),
-            ));
-        }
+        let client_body = prepared.client_request_body.as_ref().unwrap_or(body);
+        super::super::moderation_fallback::validate_portable_history(client_body)
+            .map_err(|message| (StatusCode::BAD_REQUEST, message.to_owned()))?;
     }
     let mut diagnostics = json!({"graph_admission":{"validated":true,"moderation":"checked"}});
     // Typed internal review requests retain their existing non-recursive boundary.

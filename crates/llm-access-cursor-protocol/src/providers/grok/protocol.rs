@@ -12,7 +12,23 @@ pub(super) fn normalize_responses(body: &mut Value) -> anyhow::Result<bool> {
     let object = body
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("Grok request must be an object"))?;
-    let mut changed = false;
+    // Compatibility keeps native envelopes until this selected-provider boundary.
+    let tagged = object
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item["encrypted_content"].as_str().is_some_and(|value| {
+                    llm_access_support::provider_replay::is_tagged(value)
+                        || value.starts_with(llm_access_support::provider_replay::COMPACTION_PREFIX)
+                })
+            })
+        });
+    llm_access_support::provider_replay::adapt_responses(
+        object,
+        llm_access_support::provider_replay::Source::Grok,
+    )?;
+    let mut changed = tagged;
     if object.get("store").is_none_or(Value::is_null) {
         object.insert("store".into(), json!(false));
         changed = true;

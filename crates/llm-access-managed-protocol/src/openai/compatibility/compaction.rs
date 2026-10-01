@@ -5,7 +5,7 @@
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 
-const PREFIX: &str = "llm_access_compaction_v1:";
+const PREFIX: &str = llm_access_support::provider_replay::COMPACTION_PREFIX;
 const MAX_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 const INSTRUCTIONS: &str =
     "Create a concise, factual continuation summary of the preceding conversation for another \
@@ -50,23 +50,11 @@ pub(super) fn prepare(body: &mut Value) -> Result<bool> {
 }
 
 pub(super) fn restore_input(item: &mut Value) -> Result<bool> {
-    if item["type"] != "compaction" {
-        return Ok(false);
+    if let Some(plain) = llm_access_support::provider_replay::portable_compaction(item)? {
+        *item = plain;
+        return Ok(true);
     }
-    let Some(payload) = item["encrypted_content"]
-        .as_str()
-        .and_then(|text| text.strip_prefix(PREFIX))
-    else {
-        return Ok(false);
-    };
-    ensure!(payload.len() <= MAX_SUMMARY_BYTES * 6, "compaction checkpoint exceeds size limit");
-    let summary: String = serde_json::from_str(payload)?;
-    ensure!(
-        !summary.trim().is_empty() && summary.len() <= MAX_SUMMARY_BYTES,
-        "invalid compaction checkpoint summary"
-    );
-    *item = json!({"type":"message", "role":"user", "content":[{"type":"input_text", "text":format!("Continuation summary of the earlier conversation:\n{summary}")}]});
-    Ok(true)
+    Ok(false)
 }
 
 pub(super) fn restore_json(response: &mut Value) -> Result<()> {

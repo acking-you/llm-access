@@ -707,3 +707,54 @@ fn replay_item_id_limit_applies_to_every_position_and_item_variant() {
         }
     }
 }
+
+#[test]
+fn grok_replay_and_portable_compaction_are_normalized_before_native_validation() {
+    use llm_access_support::provider_replay::{self, Source};
+    let native = json!({"type":"reasoning","id":"rs_grok","encrypted_content":"cipher","summary":[{"type":"summary_text","text":"earlier plan"}]});
+    let signature = provider_replay::encode(Source::Grok, &native).expect("valid replay fixture");
+    let mut item = native;
+    item["encrypted_content"] = json!(signature);
+    let body = json!({"model":"gpt-5.5","input":[item,
+        {"type":"compaction","id":"cmp_summary","encrypted_content":"llm_access_compaction_v1:\"pending task\""},
+        {"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"view","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_tool","output":"ok"}
+    ]});
+    for websocket in [false, true] {
+        let wire = if websocket {
+            let mut ws = body.clone();
+            ws["type"] = json!("response.create");
+            prepare_responses_websocket_request(&mut ws, CodexRequestPolicy::new("0.153.4"))
+                .expect("valid replay fixture");
+            ws
+        } else {
+            let prepared = prepare_gateway_request_from_bytes(
+                "/v1/responses",
+                "",
+                Method::POST,
+                &HeaderMap::new(),
+                body.to_string().into(),
+                1_000_000,
+            )
+            .expect("valid replay fixture");
+            // The fallback owner still needs the original Grok envelope.
+            assert!(String::from_utf8_lossy(
+                prepared
+                    .client_request_body
+                    .as_deref()
+                    .expect("valid replay fixture")
+            )
+            .contains("grok_reasoning_v1:"));
+            serde_json::from_slice(&prepared.request_body).expect("valid replay fixture")
+        };
+        let serialized = wire.to_string();
+        assert!(!serialized.contains("grok_reasoning_v1:"));
+        assert!(!serialized.contains("cipher"));
+        assert!(serialized.contains("earlier plan"));
+        assert!(serialized.contains("pending task"));
+        let input = wire["input"].as_array().expect("valid replay fixture");
+        assert!(input
+            .iter()
+            .any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_tool"));
+    }
+}

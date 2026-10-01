@@ -1,3 +1,5 @@
+#[cfg(feature = "cursor-providers")]
+mod grok;
 mod kiro;
 
 use llm_access_core::{
@@ -1132,5 +1134,45 @@ async fn protocol_terminal_errors_do_not_enter_the_model_fallback_chain() {
     match previous {
         Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
         None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+}
+
+#[tokio::test]
+async fn automatic_fallback_rejects_upstream_bound_history_before_target_http() {
+    for extra in [
+        json!({"previous_response_id":"resp_remote"}),
+        json!({"conversation":"conv_remote"}),
+        json!({"prompt":{"id":"pmpt_remote"}}),
+        json!({"input":[{"type":"item_reference","id":"msg_remote"}]}),
+        json!({"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_remote"}]}]}),
+    ] {
+        let fixture = TargetFixture::default();
+        let calls = fixture.calls.clone();
+        let (state, store, task) = setup(fixture).await;
+        let (parts, _) = request("/v1/responses", false, "hello").into_parts();
+        let mut body = json!({"model":"gpt-5.5","input":[{"role":"user","content":"hello"}]});
+        body.as_object_mut()
+            .expect("valid replay fixture")
+            .extend(extra.as_object().expect("valid replay fixture").clone());
+        let response = super::super::provider_entry(
+            state,
+            Request::from_parts(parts, Body::from(body.to_string())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{extra}");
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("valid replay fixture");
+        assert!(calls.lock().expect("valid replay fixture").is_empty());
+        wait_for_usage_event_count(&store, 1).await;
+        assert_eq!(
+            store
+                .usage_events
+                .lock()
+                .expect("valid replay fixture")
+                .len(),
+            1
+        );
+        task.abort();
     }
 }

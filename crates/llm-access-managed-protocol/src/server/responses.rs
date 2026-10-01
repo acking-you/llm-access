@@ -37,10 +37,95 @@ pub(super) async fn handler_responses(
     State(state): State<Arc<AppState>>,
     req: Request<Body>,
 ) -> Response {
-    dispatch_responses(state, req).await
+    dispatch_responses(state, req, false).await
 }
 
-async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Response {
+/// Providers without OpenAI-owned checkpoints compact through the existing
+/// portable-summary operation. Only successful, complete summaries become
+/// replayable checkpoints; tools and ordinary generation controls are disabled.
+pub(super) async fn handler_compact(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let prepared = if let Some(prepared) = parts
+        .extensions
+        .remove::<crate::provider::PreparedJsonRequest>()
+    {
+        prepared
+    } else {
+        let mut request = Request::new(body);
+        *request.headers_mut() = parts.headers.clone();
+        match read_json_request(request).await {
+            Ok(prepared) => prepared,
+            Err(response) => return *response,
+        }
+    };
+    let mut value = prepared.value;
+    if let Err(message) = llm_access_support::provider_replay::validate_portable_history(&value) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", message);
+    }
+    let Some(root) = value.as_object_mut() else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "compact request must be an object",
+        );
+    };
+    if let Some(Value::String(text)) = root.get("input") {
+        let text = text.clone();
+        root.insert("input".into(), json!([{"role":"user","content":text}]));
+    }
+    let Some(input) = root.get_mut("input").and_then(Value::as_array_mut) else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "compact input must be text or an array",
+        );
+    };
+    input.push(json!({"type":"compaction_trigger"}));
+    root.insert("stream".into(), json!(false));
+    root.insert("store".into(), json!(false));
+    parts
+        .extensions
+        .insert(crate::provider::PreparedJsonRequest {
+            bytes: bytes::Bytes::from(serde_json::to_vec(&value).expect("JSON value")),
+            value,
+        });
+    dispatch_responses(state, Request::from_parts(parts, Body::empty()), true).await
+}
+
+async fn compact_response(response: Response) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let result = async {
+        let bytes = axum::body::to_bytes(body, 8 * 1024 * 1024).await?;
+        let mut value: Value = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(value["status"] == "completed", "compaction did not complete");
+        value["object"] = json!("response.compaction");
+        value
+            .as_object_mut()
+            .expect("completed response")
+            .remove("status");
+        Ok::<_, anyhow::Error>(serde_json::to_vec(&value)?)
+    }
+    .await;
+    match result {
+        Ok(bytes) => {
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+            Response::from_parts(parts, Body::from(bytes))
+        },
+        Err(error) => json_error(
+            StatusCode::BAD_GATEWAY,
+            "api_error",
+            format!("portable compaction failed: {error}"),
+        ),
+    }
+}
+
+async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>, compact: bool) -> Response {
     let started_at = Instant::now();
     let log = create_logger("server");
     let req_id = Uuid::new_v4().to_string();
@@ -237,6 +322,9 @@ async fn dispatch_responses(state: Arc<AppState>, req: Request<Body>) -> Respons
     let response = compatibility
         .restore_response_with_recovery(response, state.monitor.clone(), req_id.clone(), recovery)
         .await;
+    // Final compaction validation is part of this request's outcome, so finish
+    // Usage only after it has produced a valid checkpoint or a failure.
+    let response = if compact { compact_response(response).await } else { response };
     finish_provider_response(
         &log,
         FailedResponseLogContext {

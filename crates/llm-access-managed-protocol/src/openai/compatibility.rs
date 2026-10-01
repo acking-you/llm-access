@@ -111,14 +111,53 @@ impl ResponsesCompatibility {
             body["tools"] = Value::Array(declarations);
         }
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
-            for item in input {
+            let mut lowered = Vec::with_capacity(input.len());
+            for mut item in std::mem::take(input) {
+                if matches!(
+                    item["type"].as_str(),
+                    Some("reasoning" | "compaction" | "context_compaction")
+                ) {
+                    if let Some(data) = item["encrypted_content"].as_str() {
+                        if let Some((source, native)) =
+                            llm_access_support::provider_replay::decode(data)?
+                        {
+                            if native_reasoning_prefixes.contains(&source.prefix()) {
+                                // The selected adapter owns this complete envelope,
+                                // including provider-specific checkpoint item types.
+                                lowered.push(item);
+                                continue;
+                            }
+                            adapter.omitted_encrypted_parts += 1;
+                            let Some(plain) =
+                                llm_access_support::provider_replay::plaintext(&native)
+                            else {
+                                continue;
+                            };
+                            item = plain;
+                        } else if matches!(opaque_policy, OpaqueContextPolicy::PlaintextOnly)
+                            && item["type"] == "reasoning"
+                            && !native_reasoning_prefixes
+                                .iter()
+                                .any(|prefix| data.starts_with(prefix))
+                        {
+                            adapter.omitted_encrypted_parts += 1;
+                            let Some(plain) = llm_access_support::provider_replay::plaintext(&item)
+                            else {
+                                continue;
+                            };
+                            item = plain;
+                        }
+                    }
+                }
                 adapter.lower_item(
-                    item,
+                    &mut item,
                     opaque_policy,
                     native_reasoning_prefixes,
                     native_custom_tool_prefixes,
                 )?;
+                lowered.push(item);
             }
+            *input = lowered;
         }
         if let Some(choice) = body.get_mut("tool_choice") {
             adapter.tools.lower_choice(choice)?;

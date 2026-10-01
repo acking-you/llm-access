@@ -4,6 +4,7 @@ pub mod count_tokens;
 mod protocol;
 #[cfg(test)]
 mod protocol_tests;
+mod response;
 pub mod translate;
 
 use std::{
@@ -48,9 +49,14 @@ static GROK_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 impl GrokProvider {
     pub fn new() -> Self {
+        Self::with_endpoint(crate::config::grok_base_url(), crate::config::grok_client_version())
+    }
+
+    /// Explicit transport configuration for an embedded managed data plane.
+    pub fn with_endpoint(base_url: String, client_version: String) -> Self {
         Self {
-            base_url: crate::config::grok_base_url(),
-            client_version: crate::config::grok_client_version(),
+            base_url,
+            client_version,
         }
     }
 
@@ -353,13 +359,7 @@ impl Provider for GrokProvider {
         }
         let translated = match translate_request(&body, resolved.clone()) {
             Ok(value) => value,
-            Err(error) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
-            },
+            Err(error) => return request_translation_error(error),
         };
         if let Some(monitor) = &ctx.monitor {
             monitor.model_resolved(&ctx.req_id, &resolved);
@@ -370,7 +370,7 @@ impl Provider for GrokProvider {
                     .and_then(|config| config.get("effort"))
                     .cloned()
                     .unwrap_or_default();
-                if requested != reasoning.effort {
+                if requested != serde_json::json!(reasoning.effort) {
                     monitor.reasoning_effort_adapted(
                         &ctx.req_id,
                         requested,
@@ -455,13 +455,7 @@ impl Provider for GrokProvider {
         }
         let translated = match translate_request(&body, resolved) {
             Ok(value) => value,
-            Err(error) => {
-                return json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
-            },
+            Err(error) => return request_translation_error(error),
         };
         let tokens = count_tokens::count_tokens(&translated);
         if let Some(monitor) = ctx.monitor.as_ref() {
@@ -592,133 +586,7 @@ fn passthrough_response(
     req_id: String,
     model: String,
 ) -> Response {
-    let is_sse = upstream
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
-        });
-    let mut builder = Response::builder().status(upstream.status());
-    if let Some(content_type) = upstream.headers().get(http::header::CONTENT_TYPE) {
-        builder = builder.header(http::header::CONTENT_TYPE, content_type);
-    }
-    if is_sse {
-        builder = builder.header(http::header::CACHE_CONTROL, "no-cache");
-    }
-    for name in PASSTHROUGH_RESPONSE_HEADERS {
-        if let Some(value) = upstream.headers().get(*name) {
-            builder = builder.header(*name, value);
-        }
-    }
-    // Inspect framing without rewriting valid upstream bytes. A clean TCP EOF
-    // is not a successful Responses completion unless a terminal event arrived.
-    let source = upstream
-        .bytes_stream()
-        .map(Some)
-        .chain(futures_util::stream::once(async { None }));
-    let stream = source.scan(
-        (
-            monitor,
-            req_id,
-            OpenAiResponsesUsageTracker::default(),
-            SseDecoder::default(),
-            false,
-            false,
-        ),
-        move |(monitor, req_id, usage_tracker, decoder, terminal, failed), item| {
-            if *failed {
-                return std::future::ready(None);
-            }
-            let failure = match item {
-                Some(Ok(chunk)) => if is_sse && !*terminal {
-                    let parsed = decoder.push(&chunk).and_then(|events| {
-                        for event in events {
-                            let value: serde_json::Value = serde_json::from_str(&event.data)?;
-                            if matches!(
-                                value["type"].as_str(),
-                                Some(
-                                    "response.completed"
-                                        | "response.incomplete"
-                                        | "response.failed"
-                                        | "error"
-                                )
-                            ) {
-                                *terminal = true;
-                                break;
-                            }
-                        }
-                        Ok(())
-                    });
-                    if parsed.is_err() {
-                        Some("Grok upstream SSE framing is invalid".to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-                .map_or_else(
-                    || {
-                        let (input_tokens, cache_read_tokens, output_tokens) =
-                            usage_tracker.push(&chunk);
-                        if let Some(monitor) = monitor.as_ref() {
-                            if let Some(details) = usage_tracker.provider_usage_details() {
-                                monitor.provider_usage_details_updated(req_id.as_str(), details);
-                            }
-                            monitor.stream_progress_with_cache(
-                                req_id.as_str(),
-                                chunk.len() as u64,
-                                1,
-                                input_tokens,
-                                cache_read_tokens,
-                                None,
-                                output_tokens,
-                            );
-                        }
-                        Ok(chunk)
-                    },
-                    Err,
-                ),
-                Some(Err(_)) if *terminal => return std::future::ready(None),
-                Some(Err(error)) => Err(error.to_string()),
-                None if is_sse && !*terminal => Err("Grok stream ended without completion".into()),
-                None => return std::future::ready(None),
-            };
-            let output = failure.map_err(|message| {
-                *failed = true;
-                if let Some(monitor) = monitor.as_ref() {
-                    monitor.provider_attempt_failed(
-                        req_id.as_str(),
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
-                        &message,
-                    );
-                }
-                std::io::Error::other(message)
-            });
-            let output = if is_sse {
-                output.or_else(|_| Ok(grok_passthrough_failed_sse(&model)))
-            } else {
-                output
-            };
-            std::future::ready(Some(output))
-        },
-    );
-    builder.body(Body::from_stream(stream)).unwrap_or_else(|_| {
-        (
-            [
-                (http::header::CONTENT_TYPE, "text/event-stream"),
-                (http::header::CACHE_CONTROL, "no-cache"),
-            ],
-            Body::from_stream(futures_util::stream::once(async {
-                Ok::<Bytes, Infallible>(grok_passthrough_failed_sse("grok"))
-            })),
-        )
-            .into_response()
-    })
+    response::forward(upstream, monitor, req_id, model)
 }
 
 fn stream_response(
@@ -937,6 +805,21 @@ pub fn mapped_upstream_status(status: StatusCode) -> StatusCode {
     if status.is_client_error() { status } else { StatusCode::BAD_GATEWAY }
 }
 
+fn request_translation_error(error: anyhow::Error) -> Response {
+    let unsupported = error.is::<translate::capabilities::UnsupportedFeature>();
+    let mut response = json_error(
+        if unsupported { StatusCode::UNPROCESSABLE_ENTITY } else { StatusCode::BAD_REQUEST },
+        "invalid_request_error",
+        error.to_string(),
+    );
+    // A deterministic request/capability failure is never repaired by retrying
+    // this account or node. The outer graph may choose another model.
+    response
+        .headers_mut()
+        .insert("x-should-retry", http::HeaderValue::from_static("false"));
+    response
+}
+
 fn map_translation_error(error: anyhow::Error) -> Response {
     if let Some(details) = error.downcast_ref::<translate::reducer::UpstreamStreamError>() {
         return map_upstream_failure(&details.code, &details.message);
@@ -1045,13 +928,14 @@ mod tests {
     };
 
     use http_body_util::BodyExt;
+    use serde_json::Value;
     use tokio::sync::mpsc;
 
     use super::*;
     use crate::monitor::{EndpointKind, MonitorHandle};
 
     #[tokio::test]
-    async fn raw_responses_preserve_json_and_sse_content_types_and_bytes() {
+    async fn raw_responses_preserve_json_and_sse_content_types_and_payloads() {
         for (content_type, payload) in [
             (
                 "application/json",
@@ -1073,7 +957,20 @@ mod tests {
             assert_eq!(response.headers()[http::header::CONTENT_TYPE], content_type);
             assert_eq!(response.headers()["x-request-id"], "request_1");
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
-            assert_eq!(bytes.as_ref(), payload.as_bytes());
+            if content_type.starts_with("text/event-stream") {
+                let mut decoder = llm_access_support::sse::SseDecoder::new(4096);
+                let actual = decoder.push(&bytes).unwrap();
+                let expected = decoder.push(payload.as_bytes()).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&actual[0].data).unwrap(),
+                    serde_json::from_str::<Value>(&expected[0].data).unwrap()
+                );
+            } else {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap(),
+                    serde_json::from_str::<Value>(payload).unwrap()
+                );
+            }
         }
     }
 

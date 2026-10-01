@@ -221,7 +221,8 @@ fn permitted_fallback_removes_only_known_opaque_history_fields() {
     let adapter =
         ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::PlaintextOnly).unwrap();
     assert_eq!(adapter.diagnostics()["omitted_encrypted_parts"], 3);
-    assert_eq!(body["input"][0]["summary"][0]["text"], "readable");
+    assert_eq!(body["input"][0]["role"], "assistant");
+    assert_eq!(body["input"][0]["content"][0]["text"], "readable");
     assert_eq!(body["input"][3]["output"], "encrypted_content is a literal tool result");
     assert!(!body.to_string().contains("opaque-"));
 }

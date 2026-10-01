@@ -237,8 +237,31 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
     }
 }
 
-pub(super) async fn dispatch_moderation_fallback(input: ModerationFallbackInput) -> Response {
-    chain::dispatch(input).await
+pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackInput) -> Response {
+    if input.provider_type == ProviderType::Codex {
+        if let Err(message) = validate_portable_history(&input.body) {
+            let trace = new_moderation_fallback_trace(&input);
+            let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
+            return Box::pin(fallback_preflight_failure(
+                &mut input,
+                protocol,
+                StatusCode::BAD_REQUEST,
+                message,
+                "nonportable_history",
+                &trace,
+            ))
+            .await;
+        }
+    }
+    // A review can itself dispatch a fallback. Keep the large chain future
+    // off the caller's stack instead of nesting it through Kiro/Codex review.
+    Box::pin(chain::dispatch(input)).await
+}
+
+pub(super) fn validate_portable_history(body: &[u8]) -> Result<(), &'static str> {
+    let value: Value =
+        serde_json::from_slice(body).map_err(|_| "Invalid cross-provider request JSON")?;
+    llm_access_support::provider_replay::validate_portable_history(&value)
 }
 
 fn invalid_completed_response(body: &[u8]) -> bool {
@@ -356,7 +379,7 @@ async fn dispatch_fallback_attempt(
                     "fallback_node_protocol",
                     &trace,
                 )
-                .await
+                .await;
             },
         }
     } else {
@@ -574,7 +597,7 @@ async fn dispatch_fallback_attempt(
                     "moderation_fallback_body",
                     &trace,
                 )
-                .await
+                .await;
             },
         }
     } else {
@@ -665,10 +688,10 @@ async fn dispatch_fallback_attempt(
                 message: String::from_utf8_lossy(&response_body).into_owned(),
             },
         );
-        if let Some(retry_after) = response_headers.get(header::RETRY_AFTER) {
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, retry_after.clone());
+        for name in ["retry-after", "x-should-retry"] {
+            if let Some(value) = response_headers.get(name) {
+                response.headers_mut().insert(name, value.clone());
+            }
         }
         return response;
     }
@@ -1293,7 +1316,7 @@ fn completed_json_from_sse(bytes: &[u8], protocol: ProtocolFamily) -> Result<Byt
                 match value["type"].as_str() {
                     Some("response.completed") => response = value.get("response").cloned(),
                     Some("response.failed" | "error") => {
-                        return Err("Fallback stream failed before completion".into())
+                        return Err("Fallback stream failed before completion".into());
                     },
                     _ => {},
                 }

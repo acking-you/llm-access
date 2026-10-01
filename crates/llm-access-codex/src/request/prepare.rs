@@ -373,6 +373,9 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
     } else {
         None
     };
+    if let Some(root) = json_value.as_mut().and_then(Value::as_object_mut) {
+        normalize_provider_replay(root)?;
+    }
     if guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing) {
         if let Some(root) = json_value.as_mut().and_then(Value::as_object_mut) {
             root.remove("service_tier");
@@ -641,6 +644,9 @@ pub fn prepare_responses_websocket_request_for_role(
     guardian_role: Option<CodexGuardianRole>,
 ) -> CodexGatewayResult<bool> {
     let guardian = guardian_role.is_some();
+    if let Some(root) = value.as_object_mut() {
+        normalize_provider_replay(root)?;
+    }
     validate_responses_websocket_request(value, policy.client_version)?;
     if let Some(effort) = policy.reasoning_effort {
         policy.reasoning_mode.apply(effort, value, false);
@@ -789,4 +795,34 @@ fn decode_gateway_request_body(
         return Err(bad_request("Decoded request body is too large"));
     }
     Ok(Bytes::from(decoded))
+}
+
+/// Provider tags belong to the gateway, never to the native Codex upstream.
+fn normalize_provider_replay(root: &mut serde_json::Map<String, Value>) -> CodexGatewayResult<()> {
+    use llm_access_support::provider_replay::{self, Source};
+    provider_replay::adapt_responses(root, Source::Codex)
+        .map_err(|error| bad_request(&error.to_string()))?;
+    for message in root
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if message["role"] != "assistant" {
+            continue;
+        }
+        for block in message
+            .get_mut("content")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(plain) = provider_replay::foreign_thinking(block, Source::Codex)
+                .map_err(|error| bad_request(&error.to_string()))?
+            {
+                *block = plain;
+            }
+        }
+    }
+    Ok(())
 }
