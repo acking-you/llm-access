@@ -446,13 +446,11 @@ async fn get_grok(
     user_id: Option<&str>,
     email: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let mut request = client
-        .get(url)
-        .bearer_auth(access_token)
-        .header("X-XAI-Token-Auth", "xai-grok-cli")
-        .header("x-grok-client-version", client_version)
-        .header("x-grok-client-mode", "interactive")
-        .header("x-grok-client-identifier", "grok-shell");
+    let mut request = crate::providers::grok::client::cli_request_headers(
+        client.get(url),
+        access_token,
+        client_version,
+    );
     if let Some(user_id) = user_id {
         request = request.header("x-userid", user_id);
     }
@@ -872,6 +870,16 @@ mod tests {
                         assert_eq!(uri.query(), Some("format=credits"));
                         (billing_status, Json(billing))
                     }
+                }))
+                .layer(axum::middleware::from_fn(|request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let headers = request.headers();
+                    assert_eq!(headers["authorization"], "Bearer fixture-token");
+                    assert_eq!(headers["x-xai-token-auth"], "xai-grok-cli");
+                    assert_eq!(headers["x-grok-client-version"], "fixture-version");
+                    assert_eq!(headers["x-grok-client-identifier"], "grok-shell");
+                    assert_eq!(headers["x-grok-client-mode"], "interactive");
+                    assert!(headers["user-agent"].to_str().unwrap().starts_with("grok-shell/fixture-version ("));
+                    next.run(request).await
                 }))
             ).await.unwrap();
         });

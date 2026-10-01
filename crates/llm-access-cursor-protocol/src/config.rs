@@ -6,7 +6,8 @@
 //! file or account-routing state.
 
 const DEFAULT_GROK_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
-const DEFAULT_GROK_CLIENT_VERSION: &str = "0.2.93";
+// xai-org/grok-build 2bdd1d6a: crates/codegen/xai-grok-version/Cargo.toml.
+const DEFAULT_GROK_CLIENT_VERSION: &str = "1.0.45";
 const DEFAULT_CURSOR_BASE_URL: &str = "https://agentn.api5.cursor.sh";
 const DEFAULT_CURSOR_AUTH_BASE_URL: &str = "https://api2.cursor.sh";
 const DEFAULT_CURSOR_CLIENT_VERSION: &str = "cli-2026.08.25-3e8eec8";

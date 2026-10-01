@@ -7,6 +7,30 @@ use llm_access_core::{store::ProviderProxyConfig, usage::UsageUpstreamRequest};
 const DEFAULT_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
 const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Shared CLI identity for inference and account metadata. Keep the User-Agent
+/// version tied to the same configured version used by the proxy's version
+/// gate.
+pub(crate) fn cli_request_headers(
+    request: reqwest::RequestBuilder,
+    access_token: &str,
+    client_version: &str,
+) -> reqwest::RequestBuilder {
+    let arch = match std::env::consts::ARCH {
+        "arm64" => "aarch64",
+        arch => arch,
+    };
+    request
+        .bearer_auth(access_token)
+        .header("x-xai-token-auth", "xai-grok-cli")
+        .header("x-grok-client-identifier", "grok-shell")
+        .header("x-grok-client-version", client_version)
+        .header("x-grok-client-mode", "interactive")
+        .header(
+            "user-agent",
+            format!("grok-shell/{client_version} ({}; {arch})", std::env::consts::OS),
+        )
+}
+
 pub struct GrokClient {
     client: Arc<reqwest::Client>,
     url: String,
@@ -194,15 +218,11 @@ impl GrokClient {
         access: &str,
         extra_headers: &[(String, String)],
     ) -> reqwest::RequestBuilder {
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {access}"))
-            .header("x-xai-token-auth", "xai-grok-cli")
-            .header("x-grok-client-identifier", "grok-shell")
-            .header("x-grok-client-version", &self.client_version);
+        let mut request =
+            cli_request_headers(self.client.post(&self.url), access, &self.client_version)
+                .header("accept", "text/event-stream")
+                .header("content-type", "application/json")
+                .header("x-authenticateresponse", "authenticate-response");
         for (name, value) in extra_headers {
             if super::is_passthrough_request_header(name) {
                 request = request.header(name.as_str(), value.as_str());
@@ -415,6 +435,85 @@ mod tests {
 
     use super::{GrokClient, responses_url};
 
+    #[tokio::test]
+    async fn cli_version_gate_and_identity_match_the_actual_inference_request() {
+        use axum::{Json, Router, http::HeaderMap, response::IntoResponse, routing::post};
+
+        let app = Router::new().route(
+            "/v1/responses",
+            post(|headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                let version = headers["x-grok-client-version"].to_str().unwrap();
+                let parts: Vec<u32> = version
+                    .split('.')
+                    .map(|part| part.parse().unwrap())
+                    .collect();
+                if parts.as_slice() < [1, 0, 13].as_slice() {
+                    return (
+                        http::StatusCode::UPGRADE_REQUIRED,
+                        Json(serde_json::json!({"error": format!(
+                            "Your Grok CLI version ({version}) is outdated. Please update to version 1.0.13 or later via `grok update` or the installation documentation."
+                        )})),
+                    )
+                        .into_response();
+                }
+                assert_eq!(headers["authorization"], "Bearer fixture-token");
+                assert_eq!(headers["x-xai-token-auth"], "xai-grok-cli");
+                assert_eq!(headers["x-grok-client-identifier"], "grok-shell");
+                assert_eq!(headers["x-grok-client-mode"], "interactive");
+                assert_eq!(headers["x-authenticateresponse"], "authenticate-response");
+                assert_eq!(headers["x-grok-session-id"], "fixture-session");
+                assert_eq!(body["prompt_cache_key"], "fixture-session");
+                assert_eq!(body["store"], false);
+                Json(serde_json::json!({
+                    "version": version,
+                    "user_agent": headers["user-agent"].to_str().unwrap(),
+                }))
+                .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = Arc::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let obsolete = GrokClient::with_shared(url.clone(), "0.2.93".into(), http.clone());
+        let error = obsolete
+            .post_bytes_with_headers("fixture-token", b"{}", &[])
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status, http::StatusCode::UPGRADE_REQUIRED);
+        assert!(error.message.contains("version (0.2.93) is outdated"));
+
+        // Caller headers cannot downgrade the managed client identity or replace auth.
+        let extra = [
+            ("x-grok-client-version".into(), "0.2.93".into()),
+            ("user-agent".into(), "obsolete-client".into()),
+            ("authorization".into(), "Bearer caller-token".into()),
+            ("x-grok-client-mode".into(), "caller-mode".into()),
+            ("x-grok-session-id".into(), "fixture-session".into()),
+        ];
+        for version in [crate::config::grok_client_version(), "1.2.3".into()] {
+            let client = GrokClient::with_shared(url.clone(), version.clone(), http.clone());
+            let response = client
+                .post_bytes_with_headers(
+                    "fixture-token",
+                    br#"{"model":"grok-4.7","input":[],"store":false,"prompt_cache_key":"fixture-session"}"#,
+                    &extra,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            let body: serde_json::Value = response.into_response().json().await.unwrap();
+            assert_eq!(body["version"], version);
+            assert!(
+                body["user_agent"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("grok-shell/{version} ("))
+            );
+        }
+        server.abort();
+    }
+
     #[test]
     fn oauth_validation_string_error_is_not_hidden() {
         assert_eq!(
@@ -463,5 +562,13 @@ mod tests {
         assert_eq!(headers["authorization"][0], "<redacted>");
         assert_eq!(headers["content-type"][0], "application/json");
         assert_eq!(headers["x-grok-client-version"][0], "1.2.3");
+        assert_eq!(headers["x-grok-client-mode"][0], "interactive");
+        assert_eq!(headers["x-authenticateresponse"][0], "authenticate-response");
+        assert!(
+            headers["user-agent"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("grok-shell/1.2.3 (")
+        );
     }
 }
