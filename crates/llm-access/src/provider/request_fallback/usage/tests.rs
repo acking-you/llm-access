@@ -98,6 +98,49 @@ async fn recorded(store: &Store) -> UsageEvent {
 }
 
 #[tokio::test]
+async fn first_output_timing_is_observed_at_the_final_relay_and_ignores_heartbeats() {
+    let (store, context, collector) = fixture();
+    let completion = CURRENT
+        .scope(context, async { Completion::new(collector.clone()) })
+        .await;
+    let frames = [
+        ": keepalive\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"\
+         thinking\":\"working\"}}\n\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"\
+         }}\n\n",
+    ];
+    let response = completion.respond(
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(futures_util::stream::iter(
+                frames.map(|frame| Ok::<_, std::io::Error>(Bytes::from_static(frame.as_bytes()))),
+            )),
+        )
+            .into_response(),
+    );
+    let mut stream = response.into_body().into_data_stream();
+    for _ in 0..2 {
+        stream.next().await.expect("frame").expect("bytes");
+        assert!(collector.outcome.lock().first_output_ms.is_none());
+    }
+    stream.next().await.expect("thinking").expect("bytes");
+    let first = collector
+        .outcome
+        .lock()
+        .first_output_ms
+        .expect("output time");
+    stream.next().await.expect("error").expect("bytes");
+    drop(stream);
+    drop(collector);
+    let event = recorded(&store).await;
+    assert_eq!(event.timing.first_sse_write_ms, Some(first));
+    assert_eq!(event.status_code, 503);
+    assert_eq!(event.stream.stream_completed_cleanly, Some(false));
+}
+
+#[tokio::test]
 async fn retryable_failures_drop_payloads_before_collection_and_final_record() {
     for status in [429, 503] {
         let (_store, _context, mut collector) = fixture();

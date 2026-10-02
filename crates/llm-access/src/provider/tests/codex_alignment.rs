@@ -790,14 +790,13 @@ async fn rpm_exempt_key_bypasses_full_window_without_counting_and_preserves_pack
 
 #[test]
 fn fallback_response_reasoning_round_trips_through_codex_replay_without_changing_bound_id() {
-    use llm_access_managed_protocol::server::stream_relay::Continuation;
+    use llm_access_managed_protocol::server::stream_relay::{encode_event, Attempt};
     use llm_access_support::sse::{SseDecoder, SseEvent};
 
     let native_id = "rs_0d1b4c32bc813fdf016aaf962bd25887d1b114425913b72988";
     let native = json!({"type":"reasoning","id":native_id,"summary":[],"encrypted_content":"ciphertext-bound-to-native-id"});
-    let mut relay = Continuation::default();
-    relay.next_attempt();
-    let chunks = relay.forward(SseEvent {
+    let mut relay = Attempt::default();
+    let frame = encode_event(SseEvent {
         event: Some("response.completed".into()),
         data: json!({"type":"response.completed","response":{"id":"resp_native","output":[
             native,
@@ -805,9 +804,11 @@ fn fallback_response_reasoning_round_trips_through_codex_replay_without_changing
             {"type":"function_call","id":"fc_lookup","call_id":"call_lookup","name":"lookup","arguments":"{}"}
         ]}}).to_string(),
     });
+    let (forwarded, failure) = relay.push(&frame);
+    assert!(failure.is_none());
+    let chunks = forwarded.into_iter().map(encode_event);
     let mut decoder = SseDecoder::new(1024 * 1024);
     let events: Vec<_> = chunks
-        .into_iter()
         .flat_map(|chunk| decoder.push(&chunk).expect("SSE"))
         .collect();
     assert!(decoder.finish().is_ok());
@@ -822,7 +823,7 @@ fn fallback_response_reasoning_round_trips_through_codex_replay_without_changing
         .find(|item| item["type"] == "function_call")
         .expect("tool")["call_id"]
         .clone();
-    assert_eq!(call_id, "call_lookup-fallback-1");
+    assert_eq!(call_id, "call_lookup");
     history.push(json!({"type":"function_call_output","call_id":call_id,"output":"result"}));
     let mut old_corrupted = native.clone();
     old_corrupted["id"] = json!(format!("{native_id}-fallback-1"));

@@ -1,4 +1,4 @@
-//! Ordered model failover, including failures after streaming text begins.
+//! Ordered model failover before any thinking, text, or tool output is sent.
 //! Attempts share invocation identity. The outer Codex recorder consolidates
 //! source observations while managed providers retain their actual cost
 //! records.
@@ -516,7 +516,6 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
     let headers = response.headers().clone();
     let body = stream! {
         let mut response = response;
-        let mut continuation = super::super::fallback_stream::Continuation::default();
         'attempt: loop {
             let retry_vetoed = response_retry_vetoed(&response);
             let mut chunks = response.into_body().into_data_stream();
@@ -540,7 +539,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 };
                 let (events, failure) = attempt.push(&chunk);
                 for event in events {
-                    for chunk in continuation.forward(event) { yield Ok(chunk); }
+                    yield Ok(super::super::fallback_stream::encode_event(event));
                 }
                 if let Some(failure) = failure { break failure; }
             };
@@ -548,15 +547,12 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             let (status, message) = failure;
             if status == 499 || client_disconnect(&message) { return; }
             chain.failed(status, message, None, retry_vetoed);
-            if !chain.continue_after_stream_failure {
+            if attempt.committed() || !chain.continue_after_stream_failure {
                 if let Some(stopped) = &chain.input.config.stopped {
                     stopped.store(true, std::sync::atomic::Ordering::Release);
                 }
                 yield Ok(terminal_error(&chain, status));
                 return;
-            }
-            if chain.has_next() {
-                for chunk in continuation.next_attempt() { yield Ok(chunk); }
             }
             while chain.has_next() {
                 let mut next = Box::pin(chain.next());
@@ -1284,7 +1280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_reasoning_never_commits_an_unusable_response() {
+    async fn large_reasoning_streams_without_a_prelude_limit_or_fallback() {
         let (_, _, body, seen, _) = exercise_route(
             vec![Reply::LargeThinking, Reply::Success, Reply::Success],
             true,
@@ -1293,9 +1289,11 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!(seen.len(), 2);
-        assert!(!body.contains("attempt-0"));
-        assert!(body.contains("response.completed"));
+        assert_eq!(seen.len(), 1);
+        assert!(body.contains("attempt-0"));
+        assert!(body.contains("response.reasoning_summary_text.delta"));
+        assert!(!body.contains("response.completed"));
+        assert!(body.contains("event: error"), "unterminated reasoning is a failure");
     }
 
     #[tokio::test]
@@ -1523,21 +1521,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_failure_continues_until_a_model_completes() {
+    async fn late_failure_terminates_the_committed_model() {
         for responses in [false, true] {
             let (_, _, body, seen, events) =
                 exercise(vec![Reply::LateError, Reply::Success, Reply::Success], responses, true)
                     .await;
-            assert_eq!(seen.len(), 2);
-            assert_eq!(events.len(), 2);
+            assert_eq!(seen.len(), 1);
+            assert_eq!(events.len(), 1);
             assert!(body.contains("final answer"));
-            assert!(!body.contains("quota exhausted"));
+            assert!(body.contains("event: error"));
+            assert!(!body.contains("response.completed") && !body.contains("message_stop"));
             assert_eq!(events[0].status_code, 502);
         }
     }
 
     #[tokio::test]
-    async fn independent_chain_retries_after_text_and_discards_partial_tools() {
+    async fn independent_chain_never_retries_after_text_or_tools() {
         for responses in [false, true] {
             for first in [Reply::LateKvError, Reply::ToolError, Reply::LargeTextError] {
                 let (_, _, body, seen, events) = exercise_route(
@@ -1548,8 +1547,8 @@ mod tests {
                     true,
                 )
                 .await;
-                assert_eq!(seen.len(), 2, "late upstream failures must advance the chain");
-                assert_eq!(events.len(), 2);
+                assert_eq!(seen.len(), 1, "output commits the selected node");
+                assert_eq!(events.len(), 1);
                 assert!(body.contains("final answer"));
                 let diagnostics: Value = serde_json::from_str(
                     events[0]

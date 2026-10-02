@@ -12,6 +12,7 @@ struct Fixture {
     calls: Arc<Mutex<Vec<RecordedRequest>>>,
     failures: Arc<HashSet<String>>,
     stream_failures: Arc<HashSet<String>>,
+    pre_output_failure: bool,
     slow_headers: Arc<HashSet<String>>,
     stalled_bodies: Arc<HashSet<String>>,
     retry_after: Option<u64>,
@@ -127,7 +128,11 @@ async fn upstream(
     if fixture.stream_failures.contains(&channel) {
         stream = format!(
             "data: {}\n\ndata: {}\n\n",
-            json!({"type":"response.output_text.delta","delta":"partial","output_index":0,"content_index":0}),
+            if fixture.pre_output_failure {
+                json!({"type":"response.created","response":{"id":"discarded","output":[]}})
+            } else {
+                json!({"type":"response.output_text.delta","delta":"partial","output_index":0,"content_index":0})
+            },
             json!({"type":"error","error":{"type":"overloaded_error","message":"fixture stream failure"}})
         );
     } else if chat {
@@ -506,8 +511,9 @@ async fn unmatched_models_never_call_custom_services_and_stream_policy_controls_
     assert_eq!(invoke(state, "/v1/responses", false).await.0, StatusCode::SERVICE_UNAVAILABLE);
     assert!(fixture.calls.lock().expect("valid test fixture").is_empty());
     server.abort();
-    for allow in [false, true] {
+    for (allow, pre_output) in [(false, false), (true, false), (false, true), (true, true)] {
         let fixture = Fixture {
+            pre_output_failure: pre_output,
             stream_failures: Arc::new(HashSet::from(["a".into()])),
             ..Default::default()
         };
@@ -520,7 +526,7 @@ async fn unmatched_models_never_call_custom_services_and_stream_policy_controls_
         let (_, body) = invoke(state, "/v1/responses", true).await;
         assert_eq!(
             fixture.calls.lock().expect("valid test fixture").len(),
-            if allow { 2 } else { 1 },
+            if allow && pre_output { 2 } else { 1 },
             "{body}"
         );
         server.abort();
@@ -834,6 +840,7 @@ async fn explicit_fallback_entry_uses_custom_without_native_and_records_one_root
 async fn explicit_fallback_crosses_native_boundary_and_honors_terminal_policy() {
     for (stream, stop) in [(false, false), (true, false), (false, true), (true, true)] {
         let fixture = Fixture {
+            pre_output_failure: true,
             failures: Arc::new(if stream { HashSet::new() } else { HashSet::from(["a".into()]) }),
             stream_failures: Arc::new(if stream {
                 HashSet::from(["a".into()])

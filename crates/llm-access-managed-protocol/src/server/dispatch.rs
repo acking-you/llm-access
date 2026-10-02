@@ -1,8 +1,8 @@
 //! Same-model, key-authorized transport failover shared by both HTTP protocols.
 //!
 //! Each transport is visited once. An HTTP rejection or an explicit pre-output
-//! SSE rejection can move to the other adapter. Lifecycle/thinking frames are
-//! speculative until text/tools commit; discard that prelude on a switch.
+//! SSE rejection can move to the other adapter. Only empty lifecycle frames
+//! remain speculative; thinking, text, or tools permanently commit the node.
 //! Heartbeat comments keep the downstream alive without leaking response ids.
 
 use std::{sync::Arc, time::Duration};
@@ -502,7 +502,8 @@ pub enum SsePreludeDecision {
     Failure(u16, String),
 }
 
-/// Classify an event before any response text or tool call has been forwarded.
+/// Classify an event before any thinking, response text, or tool call is
+/// forwarded.
 pub fn classify_sse_prelude(
     event: &SseEvent,
     policy: crate::error_policy::ErrorPolicy,
@@ -510,8 +511,8 @@ pub fn classify_sse_prelude(
     classify_sse_attempt(event, policy, false)
 }
 
-/// Buffer text for an independent model chain until a terminal event or a
-/// tool call commits the attempt. Callers must bound the speculative bytes.
+/// Classify failures and the first output that prevents replay. Callers must
+/// bound empty lifecycle frames; reasoning and tools are never speculative.
 pub fn classify_sse_attempt(
     event: &SseEvent,
     policy: crate::error_policy::ErrorPolicy,
@@ -557,12 +558,14 @@ pub fn classify_sse_attempt(
         };
         return SsePreludeDecision::Failure(policy.classify(status, message), message.to_string());
     }
-    // Chat Completions can carry an initial role/reasoning-only delta before
-    // the first text or function call, including when adapted from Responses.
+    // An empty role delta is speculative; reasoning is already visible output.
     if let Some(choices) = value.get("choices").and_then(Value::as_array) {
         return if choices.iter().all(|choice| {
             let delta = &choice["delta"];
             delta.is_object()
+                && ["reasoning_content", "reasoning", "reasoning_details"]
+                    .iter()
+                    .all(|field| empty_content(&delta[field]))
                 && choice.get("finish_reason").is_none_or(Value::is_null)
                 && (buffer_text
                     || delta
@@ -580,7 +583,7 @@ pub fn classify_sse_attempt(
     }
     let prelude = match kind {
         // Reached only while deciding a speculative prelude: any earlier
-        // text/tool block has already committed the attempt permanently.
+        // thinking/text/tool output has already committed the attempt permanently.
         "ping" | "content_block_stop" => true,
         "message_start" => value
             .pointer("/message/content")
@@ -592,16 +595,21 @@ pub fn classify_sse_attempt(
             .is_none_or(Vec::is_empty),
         "content_block_start" => {
             let block = &value["content_block"];
-            block["type"] == "thinking"
+            (block["type"] == "thinking" && empty_content(&block["thinking"]))
                 || (block["type"] == "text" && (buffer_text || block["text"].as_str() == Some("")))
         },
         "content_block_delta" => {
-            matches!(value["delta"]["type"].as_str(), Some("thinking_delta" | "signature_delta"))
+            (value["delta"]["type"] == "thinking_delta"
+                && empty_content(&value["delta"]["thinking"]))
+                || (value["delta"]["type"] == "signature_delta"
+                    && empty_content(&value["delta"]["signature"]))
                 || (value["delta"]["type"] == "text_delta"
                     && (buffer_text || value["delta"]["text"].as_str().is_none_or(str::is_empty)))
         },
         "response.output_item.added" => {
-            value["item"]["type"] == "reasoning"
+            (value["item"]["type"] == "reasoning"
+                && empty_content(&value["item"]["summary"])
+                && empty_content(&value["item"]["encrypted_content"]))
                 || (value["item"]["type"] == "message"
                     && (value["item"]["content"]
                         .as_array()
@@ -609,7 +617,9 @@ pub fn classify_sse_attempt(
                         || (buffer_text && text_only_content(&value["item"]["content"]))))
         },
         "response.output_item.done" => {
-            value["item"]["type"] == "reasoning"
+            (value["item"]["type"] == "reasoning"
+                && empty_content(&value["item"]["summary"])
+                && empty_content(&value["item"]["encrypted_content"]))
                 || (buffer_text
                     && value["item"]["type"] == "message"
                     && text_only_content(&value["item"]["content"]))
@@ -626,9 +636,20 @@ pub fn classify_sse_attempt(
             buffer_text || value["text"].as_str().is_none_or(str::is_empty)
         },
         "response.content_part.done" => buffer_text && value["part"]["type"] == "output_text",
-        _ => kind.starts_with("response.reasoning"),
+        _ if kind.starts_with("response.reasoning") => {
+            empty_content(&value["delta"])
+                && empty_content(&value["text"])
+                && empty_content(&value["part"]["text"])
+        },
+        _ => false,
     };
     if prelude { SsePreludeDecision::Prelude } else { SsePreludeDecision::Commit }
+}
+
+fn empty_content(value: &Value) -> bool {
+    value.is_null()
+        || value.as_str().is_some_and(str::is_empty)
+        || value.as_array().is_some_and(Vec::is_empty)
 }
 
 fn text_only_content(content: &Value) -> bool {

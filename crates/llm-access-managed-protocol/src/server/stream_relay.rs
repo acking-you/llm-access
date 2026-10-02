@@ -1,10 +1,9 @@
-//! Observe the entire SSE attempt and keep one downstream lifecycle while
-//! replacing failed providers. Already delivered text cannot be retracted.
-use std::collections::{BTreeMap, BTreeSet};
+//! Bound empty SSE preludes and forward output without retaining or rewriting
+//! it. Once output is forwarded, callers must never replace the selected node.
 
 use axum::body::Bytes;
 use llm_access_support::sse::{SseDecoder, SseEvent, encode_sse};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     error_policy::ErrorPolicy,
@@ -13,6 +12,7 @@ use crate::{
 
 type Failure = (u16, String);
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
+const MAX_PRELUDE_EVENTS: usize = 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct Attempt {
@@ -49,6 +49,12 @@ impl Attempt {
         }
     }
 
+    /// Output has been returned to the caller; replacing this node is
+    /// forbidden.
+    pub fn committed(&self) -> bool {
+        self.committed
+    }
+
     pub fn completed(&self) -> bool {
         self.completed && self.decoder.finish().is_ok()
     }
@@ -73,14 +79,19 @@ impl Attempt {
         };
         let mut output = Vec::new();
         for event in events {
-            // Never let an intermediate error reach the client, even if text
-            // and the error arrived together in one TCP chunk.
-            if let SsePreludeDecision::Failure(status, message) =
-                classify_sse_attempt(&event, self.policy, false)
-            {
-                self.failure_event = Some(event);
-                return (output, Some((status, message)));
+            if event.data.trim().is_empty() {
+                continue;
             }
+            // Let callers retry a pre-output failure or forward a terminal
+            // failure once output has been committed, including in this chunk.
+            let commits = match classify_sse_attempt(&event, self.policy, false) {
+                SsePreludeDecision::Failure(status, message) => {
+                    self.failure_event = Some(event);
+                    return (output, Some((status, message)));
+                },
+                SsePreludeDecision::Commit => true,
+                SsePreludeDecision::Prelude => false,
+            };
             let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
             let kind = value["type"]
                 .as_str()
@@ -92,28 +103,29 @@ impl Attempt {
                     .and_then(Value::as_str)
                     == Some("interrupted");
             if kind == "response.incomplete" && !interrupted {
+                self.failure_event = Some(event);
                 return (output, Some((502, "Upstream response was incomplete".into())));
             }
             self.completed |= interrupted
                 || matches!(kind, "response.completed" | "message_stop")
                 || event.data.trim() == "[DONE]";
-            if !self.committed {
-                self.prelude_bytes += event.data.len();
-                if self.prelude_bytes > MAX_PRELUDE_BYTES {
+            if !self.committed && (commits || interrupted) {
+                self.committed = true;
+                output = std::mem::take(&mut self.prelude);
+                output.push(event);
+                self.prelude_bytes = 0;
+            } else if !self.committed {
+                self.prelude_bytes +=
+                    event.data.len() + event.event.as_ref().map_or(0, String::len);
+                if self.prelude_bytes > MAX_PRELUDE_BYTES
+                    || self.prelude.len() >= MAX_PRELUDE_EVENTS
+                {
                     return (
                         output,
                         Some((502, "Upstream pre-output buffer limit exceeded".into())),
                     );
                 }
-                self.committed = interrupted
-                    || matches!(
-                        classify_sse_attempt(&event, self.policy, false),
-                        SsePreludeDecision::Commit
-                    );
                 self.prelude.push(event);
-                if self.committed {
-                    output.append(&mut self.prelude);
-                }
             } else {
                 output.push(event);
             }
@@ -122,496 +134,126 @@ impl Attempt {
     }
 }
 
-#[derive(Default)]
-pub struct Continuation {
-    response_id: Option<String>,
-    started: bool,
-    sequence: u64,
-    attempt: u64,
-    partial_messages: BTreeMap<u64, Value>,
-    indices: BTreeMap<u64, u64>,
-    // Reasoning/checkpoint ciphertext authenticates the upstream item ID. Pin
-    // it from output_item.added, before ciphertext may arrive in the done frame.
-    bound_item_ids: BTreeSet<String>,
-    next_offset: u64,
-    tool_offset: u64,
-    next_tool_offset: u64,
-    open_blocks: BTreeSet<u64>,
-    pending_tools: BTreeMap<u64, Vec<SseEvent>>,
-    pending_tail: Vec<SseEvent>,
-    // Completed output from previous attempts remains present in the final
-    // Responses snapshot, consistent with the events already sent.
-    output: BTreeMap<u64, Value>,
-    prior_output: Vec<Value>,
-}
-
-impl Continuation {
-    pub fn next_attempt(&mut self) -> Vec<Bytes> {
-        let mut chunks: Vec<Bytes> = std::mem::take(&mut self.open_blocks)
-            .into_iter()
-            .map(|index| {
-                encode_sse(
-                    Some("content_block_stop"),
-                    &json!({"type":"content_block_stop","index":index}).to_string(),
-                )
-            })
-            .collect();
-        for (index, mut item) in std::mem::take(&mut self.partial_messages) {
-            item["status"] = json!("incomplete");
-            let event = SseEvent { event: Some("response.output_item.done".into()), data: json!({"type":"response.output_item.done", "output_index":index, "item":item, "sequence_number":0}).to_string() };
-            chunks.push(self.encode(event));
-            self.output.insert(index, item);
-        }
-        self.attempt += 1;
-        self.pending_tools.clear();
-        self.pending_tail.clear();
-        self.prior_output
-            .extend(std::mem::take(&mut self.output).into_values());
-        self.indices.clear();
-        self.bound_item_ids.clear();
-        self.tool_offset = self.next_tool_offset;
-        chunks
-    }
-
-    pub fn forward(&mut self, event: SseEvent) -> Vec<Bytes> {
-        let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
-        let kind = value["type"]
-            .as_str()
-            .or(event.event.as_deref())
-            .unwrap_or("");
-        let terminal =
-            matches!(kind, "response.completed" | "message_stop") || event.data.trim() == "[DONE]";
-        if terminal {
-            let mut chunks = Vec::new();
-            for events in std::mem::take(&mut self.pending_tools).into_values() {
-                for event in events {
-                    chunks.extend(self.render(event));
-                }
-            }
-            for event in std::mem::take(&mut self.pending_tail) {
-                chunks.extend(self.render(event));
-            }
-            chunks.extend(self.render(event));
-            return chunks;
-        }
-        // Tools may already be executed by the client as soon as their done
-        // frame arrives. Keep all tool frames until this attempt succeeds, so
-        // a failed attempt cannot execute a tool and then replay it on fallback.
-        let index = if kind.starts_with("content_block_") {
-            value["index"].as_u64()
-        } else {
-            value["output_index"].as_u64()
-        };
-        if let Some(index) = index {
-            let is_tool = (kind == "content_block_start"
-                && value["content_block"]["type"] == "tool_use")
-                || (kind == "response.output_item.added"
-                    && value["item"]["type"] == "function_call");
-            if is_tool {
-                self.pending_tools.entry(index).or_default();
-            }
-            if let Some(events) = self.pending_tools.get_mut(&index) {
-                events.push(event);
-                return Vec::new();
-            }
-        }
-        if kind == "message_delta" && !self.pending_tools.is_empty() {
-            self.pending_tail.push(event);
-            return Vec::new();
-        }
-        if value["object"] == "chat.completion.chunk" {
-            let tools = value["choices"]
-                .as_array()
-                .is_some_and(|choices| choices.iter().any(|c| c["delta"]["tool_calls"].is_array()));
-            let finish = !self.pending_tail.is_empty()
-                && value["choices"].as_array().is_some_and(|choices| {
-                    choices
-                        .iter()
-                        .any(|c| c["finish_reason"].as_str().is_some())
-                });
-            if tools || finish {
-                self.pending_tail.push(event);
-                return Vec::new();
-            }
-        }
-        self.render(event)
-    }
-
-    fn render(&mut self, mut event: SseEvent) -> Vec<Bytes> {
-        let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else {
-            return vec![encode_sse(event.event.as_deref(), &event.data)];
-        };
-        let kind = value["type"]
-            .as_str()
-            .or(event.event.as_deref())
-            .unwrap_or("")
-            .to_string();
-        if matches!(kind.as_str(), "response.created" | "message_start") {
-            if self.started {
-                return Vec::new();
-            }
-            self.started = true;
-        }
-        if kind == "response.in_progress" && self.attempt > 0 {
-            return Vec::new();
-        }
-        for pointer in ["/response/id", "/message/id", "/response_id"] {
-            if let Some(id) = value.pointer_mut(pointer) {
-                if let Some(original) = &self.response_id {
-                    *id = json!(original);
-                } else if let Some(id) = id.as_str() {
-                    self.response_id = Some(id.into());
-                }
-            }
-        }
-        if self.attempt > 0 {
-            if replay_bound_item(&value["item"])
-                && let Some(id) = value["item"]["id"].as_str()
-            {
-                self.bound_item_ids.insert(id.to_owned());
-            }
-            if kind.starts_with("response.reasoning_")
-                && let Some(id) = value["item_id"].as_str()
-            {
-                self.bound_item_ids.insert(id.to_owned());
-            }
-            for pointer in ["/item_id", "/item/id", "/item/call_id"] {
-                if let Some(id) = value.pointer_mut(pointer) {
-                    if let Some(original) = id.as_str() {
-                        if pointer != "/item/call_id" && self.bound_item_ids.contains(original) {
-                            continue;
-                        }
-                        *id = json!(format!("{original}-fallback-{}", self.attempt));
-                    }
-                }
-            }
-            if let Some(output) = value
-                .pointer_mut("/response/output")
-                .and_then(Value::as_array_mut)
-            {
-                for item in output {
-                    let bound = replay_bound_item(item);
-                    for field in ["id", "call_id"] {
-                        if field == "id" && bound {
-                            continue;
-                        }
-                        if let Some(id) = item.get_mut(field) {
-                            if let Some(original) = id.as_str() {
-                                *id = json!(format!("{original}-fallback-{}", self.attempt));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if value["object"] == "chat.completion.chunk" {
-            if let Some(original) = &self.response_id {
-                value["id"] = json!(original);
-            } else {
-                self.response_id = value["id"].as_str().map(str::to_owned);
-            }
-            if let Some(choices) = value["choices"].as_array_mut() {
-                for choice in choices {
-                    if self.attempt > 0 {
-                        if let Some(delta) = choice["delta"].as_object_mut() {
-                            delta.remove("role");
-                        }
-                    }
-                    if let Some(calls) = choice["delta"]["tool_calls"].as_array_mut() {
-                        for call in calls {
-                            let index = call["index"].as_u64().unwrap_or(0) + self.tool_offset;
-                            call["index"] = json!(index);
-                            self.next_tool_offset = self.next_tool_offset.max(index + 1);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(index) = value["output_index"].as_u64() {
-            let index = self.index(index);
-            value["output_index"] = json!(index);
-            if kind == "response.output_item.added" && value["item"]["type"] == "message" {
-                self.partial_messages.insert(index, value["item"].clone());
-            }
-            if let Some(item) = self.partial_messages.get_mut(&index) {
-                if kind == "response.content_part.added" {
-                    if let Some(content) = item["content"].as_array_mut() {
-                        content.push(value["part"].clone());
-                    }
-                }
-                if kind == "response.output_text.delta" {
-                    if let Some(Value::String(current)) = item.pointer_mut(&format!(
-                        "/content/{}/text",
-                        value["content_index"].as_u64().unwrap_or(0)
-                    )) {
-                        current.push_str(value["delta"].as_str().unwrap_or(""));
-                    }
-                }
-            }
-            if kind == "response.output_item.done" {
-                self.partial_messages.remove(&index);
-                self.output.insert(index, value["item"].clone());
-            }
-        }
-        if let Some(index) = value["index"]
-            .as_u64()
-            .filter(|_| kind.starts_with("content_block_"))
-        {
-            let index = self.index(index);
-            value["index"] = json!(index);
-            if kind == "content_block_start" {
-                self.open_blocks.insert(index);
-            }
-            if kind == "content_block_stop" {
-                self.open_blocks.remove(&index);
-            }
-        }
-        if kind == "response.completed" {
-            if let Some(output) = value["response"]["output"].as_array_mut() {
-                let ordered: BTreeMap<_, _> = std::mem::take(output)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, item)| (self.index(index as u64), item))
-                    .collect();
-                let mut combined = self.prior_output.clone();
-                combined.extend(ordered.into_values());
-                *output = combined;
-            }
-        }
-        event.data = value.to_string();
-        vec![self.encode(event)]
-    }
-
-    fn index(&mut self, original: u64) -> u64 {
-        *self.indices.entry(original).or_insert_with(|| {
-            let index = self.next_offset;
-            self.next_offset += 1;
-            index
-        })
-    }
-
-    fn encode(&mut self, mut event: SseEvent) -> Bytes {
-        if let Ok(mut value) = serde_json::from_str::<Value>(&event.data) {
-            if value.get("sequence_number").is_some() {
-                value["sequence_number"] = json!(self.sequence);
-                self.sequence += 1;
-                event.data = value.to_string();
-            }
-        }
-        encode_sse(event.event.as_deref(), &event.data)
-    }
-}
-
-fn replay_bound_item(item: &Value) -> bool {
-    matches!(item["type"].as_str(), Some("reasoning" | "compaction" | "context_compaction"))
-        || item["encrypted_content"]
-            .as_str()
-            .is_some_and(|content| !content.is_empty())
+/// Preserve upstream IDs, signatures, indices and payloads verbatim.
+pub fn encode_event(event: SseEvent) -> Bytes {
+    encode_sse(event.event.as_deref(), &event.data)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    fn event(kind: &str, value: Value) -> SseEvent {
-        SseEvent {
-            event: Some(kind.into()),
-            data: value.to_string(),
-        }
-    }
+    use serde_json::json;
 
-    fn decode(chunks: Vec<Bytes>) -> Vec<SseEvent> {
-        let mut decoder = SseDecoder::new(1024 * 1024);
-        let events = chunks
-            .into_iter()
-            .flat_map(|chunk| decoder.push(&chunk).expect("valid relayed SSE"))
-            .collect();
-        assert!(decoder.finish().is_ok());
-        events
+    use super::*;
+
+    fn frame(value: Value) -> Bytes {
+        encode_sse(value["type"].as_str(), &value.to_string())
     }
 
     #[test]
-    fn encrypted_item_ids_survive_nested_fallbacks_and_late_ciphertext() {
-        for kind in ["reasoning", "compaction", "context_compaction"] {
-            let mut inner = Continuation::default();
-            let mut outer = Continuation::default();
-            inner.next_attempt();
-            inner.next_attempt();
-            outer.next_attempt();
-            let id = if kind == "reasoning" { "rs_native" } else { "cmp_native" };
-            let added = json!({"id":id,"type":kind,"summary":[]});
-            let mut done = added.clone();
-            done["encrypted_content"] = json!("ciphertext-authenticating-the-native-id");
-            let frames = [
-                json!({"type":"response.output_item.added","output_index":0,"item":added}),
-                json!({"type":"response.reasoning_summary_text.delta","output_index":0,"item_id":id,"delta":"summary"}),
-                json!({"type":"response.output_item.done","output_index":0,"item":done}),
-                json!({"type":"response.completed","response":{"output":[done]}}),
-            ];
-            for frame in frames {
-                let kind = frame["type"].as_str().expect("event type").to_owned();
-                let inner_frames = decode(inner.forward(event(&kind, frame)));
-                let forwarded: Vec<_> = inner_frames
-                    .into_iter()
-                    .flat_map(|frame| decode(outer.forward(frame)))
-                    .collect();
-                assert_eq!(forwarded.len(), 1);
-                let frame: Value = serde_json::from_str(&forwarded[0].data).expect("JSON");
-                for pointer in ["/item/id", "/item_id", "/response/output/0/id"] {
-                    if let Some(value) = frame.pointer(pointer) {
-                        assert_eq!(value, id);
-                    }
-                }
-                for pointer in ["/item/encrypted_content", "/response/output/0/encrypted_content"] {
-                    if let Some(value) = frame.pointer(pointer) {
-                        assert_eq!(value, &done["encrypted_content"]);
-                    }
-                }
+    fn thinking_text_and_tools_commit_at_every_network_boundary() {
+        for output in [
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"working"}}),
+            json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_native","delta":"working"}),
+            json!({"choices":[{"delta":{"reasoning_content":"working"}}]}),
+            json!({"type":"response.output_text.delta","delta":"answer"}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"native-tool","name":"write","input":{}}}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"fc_native","call_id":"call_native","name":"write","arguments":""}}),
+        ] {
+            let bytes = frame(output.clone());
+            for split in 0..=bytes.len() {
+                let mut attempt = Attempt::default();
+                let (mut events, failure) = attempt.push(&bytes[..split]);
+                assert!(failure.is_none());
+                let (rest, failure) = attempt.push(&bytes[split..]);
+                events.extend(rest);
+                assert!(failure.is_none());
+                assert!(attempt.committed());
+                assert_eq!(events.len(), 1);
+                assert_eq!(serde_json::from_str::<Value>(&events[0].data).expect("JSON"), output);
+                assert!(attempt.prelude.is_empty());
+                assert_eq!(attempt.prelude.capacity(), 0);
             }
         }
     }
 
     #[test]
-    fn final_snapshot_keeps_bound_ids_while_tools_keep_their_attempt_namespace() {
-        let mut relay = Continuation::default();
-        relay.next_attempt();
-        let reasoning = json!({"type":"reasoning","id":"rs_native","summary":[],"encrypted_content":"native-ciphertext"});
-        let tool = json!({"type":"function_call","id":"fc_tool","call_id":"call_tool","name":"lookup","arguments":"{}"});
-        for kind in ["response.output_item.added", "response.output_item.done"] {
-            assert!(
-                relay
-                    .forward(event(kind, json!({"type":kind,"output_index":1,"item":tool})))
-                    .is_empty()
-            );
-        }
-        let frames = decode(relay.forward(event(
-            "response.completed",
-            json!({
-                "type":"response.completed","response":{"output":[reasoning,tool]}
-            }),
-        )));
-        assert_eq!(frames.len(), 3);
-        for frame in &frames[..2] {
-            let frame: Value = serde_json::from_str(&frame.data).expect("JSON");
-            assert_eq!(frame["item"]["id"], "fc_tool-fallback-1");
-            assert_eq!(frame["item"]["call_id"], "call_tool-fallback-1");
-        }
-        let frame: Value = serde_json::from_str(&frames[2].data).expect("JSON");
-        let output = frame["response"]["output"].as_array().expect("output");
-        assert!(output.contains(&reasoning));
-        let tool = output
-            .iter()
-            .find(|item| item["type"] == "function_call")
-            .expect("tool");
-        assert_eq!(tool["id"], "fc_tool-fallback-1");
-        assert_eq!(tool["call_id"], "call_tool-fallback-1");
-    }
-
-    #[test]
-    fn kiro_stream_timeout_preserves_account_retry_status() {
+    fn thinking_does_not_accumulate_until_completion() {
         let mut attempt = Attempt::default();
-        let (_, failure) = attempt.push(b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"code\":\"stream_token_idle_timeout\",\"message\":\"idle\",\"retry_target\":\"different_account\"}}\n\n");
-        assert_eq!(failure, Some((504, "idle".into())));
+        let bytes = frame(
+            json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"x".repeat(4096)}}),
+        );
+        // More than the former 1 MiB speculative limit, with no terminal event.
+        for _ in 0..512 {
+            let (events, failure) = attempt.push(&bytes);
+            assert!(failure.is_none());
+            assert_eq!(events.len(), 1);
+            assert!(attempt.prelude.is_empty());
+            assert_eq!(attempt.prelude.capacity(), 0);
+        }
         assert!(!attempt.completed());
     }
 
     #[test]
-    fn detects_failure_after_text_in_same_chunk_and_at_every_byte_boundary() {
-        let bytes = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\nevent: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"overloaded_error\",\"message\":\"overloaded\"}}}\n\n";
+    fn lifecycle_only_failures_remain_retryable_and_bounded() {
+        let start =
+            frame(json!({"type":"message_start","message":{"id":"discarded","content":[]}}));
+        let mut attempt = Attempt::default();
+        assert!(attempt.push(&start).0.is_empty());
+        let (events, failure) = attempt.push(&frame(
+            json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}}),
+        ));
+        assert!(events.is_empty());
+        assert_eq!(failure, Some((503, "busy".into())));
+        assert!(!attempt.committed());
+        let mut attempt = Attempt::default();
+        for _ in 0..MAX_PRELUDE_EVENTS {
+            assert!(attempt.push(&start).1.is_none());
+        }
+        assert!(attempt.push(&start).1.is_some());
+        assert!(!attempt.committed());
+        let mut attempt = Attempt::default();
+        let oversized_name = encode_sse(
+            Some(&"x".repeat(MAX_PRELUDE_BYTES)),
+            r#"{"type":"message_start","message":{"content":[]}}"#,
+        );
+        assert!(attempt.push(&oversized_name).1.is_some());
+        assert!(!attempt.committed());
+    }
+
+    #[test]
+    fn failure_after_output_preserves_the_original_event_in_the_same_chunk() {
+        let failure = json!({"type":"response.failed","response":{"id":"native","error":{"code":"overloaded_error","message":"busy","extra":"preserved"}}});
+        let mut bytes =
+            frame(json!({"type":"response.reasoning_summary_text.delta","delta":"working"}))
+                .to_vec();
+        bytes.extend_from_slice(&frame(failure.clone()));
         for split in 0..=bytes.len() {
             let mut attempt = Attempt::default();
-            let (mut seen, first_error) = attempt.push(&bytes[..split]);
-            let (rest, second_error) = attempt.push(&bytes[split..]);
-            seen.extend(rest);
-            assert_eq!(first_error.or(second_error).expect("failure").0, 503);
-            assert_eq!(seen.len(), 1);
+            let (mut events, first_error) = attempt.push(&bytes[..split]);
+            let (rest, last_error) = attempt.push(&bytes[split..]);
+            events.extend(rest);
+            assert_eq!(events.len(), 1);
+            assert_eq!(first_error.or(last_error), Some((503, "busy".into())));
+            assert!(attempt.committed());
             assert!(!attempt.completed());
+            let event = attempt.take_failure_event().expect("failure");
+            assert_eq!(serde_json::from_str::<Value>(&event.data).expect("JSON"), failure);
         }
     }
 
     #[test]
-    fn continuation_keeps_response_identity_and_partial_text_and_discards_partial_tool() {
-        let mut relay = Continuation::default();
-        for (kind, value) in [
-            (
-                "response.created",
-                json!({"type":"response.created", "response":{"id":"original","output":[]}}),
-            ),
-            (
-                "response.output_item.added",
-                json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg","type":"message","content":[]}}),
-            ),
-            (
-                "response.content_part.added",
-                json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
-            ),
-            (
-                "response.output_text.delta",
-                json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial"}),
-            ),
+    fn encrypted_items_and_tool_ids_are_forwarded_without_rewriting() {
+        let mut attempt = Attempt::default();
+        for item in [
+            json!({"type":"reasoning","id":"rs_native","summary":[],"encrypted_content":"ciphertext-bound-to-id"}),
+            json!({"type":"function_call","id":"fc_native","call_id":"call_native","name":"write","arguments":"{}"}),
         ] {
-            relay.forward(event(kind, value));
+            let bytes =
+                frame(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+            let (events, failure) = attempt.push(&bytes);
+            assert!(failure.is_none());
+            assert_eq!(events.len(), 1);
+            assert_eq!(encode_event(events.into_iter().next().expect("event")), bytes);
         }
-        assert!(relay.forward(event("response.output_item.added", json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"tool","name":"delete","arguments":""}}))).is_empty());
-        let closed = relay.next_attempt();
-        assert_eq!(closed.len(), 1);
-        assert!(String::from_utf8_lossy(&closed[0]).contains("partial"));
-        assert!(
-            relay
-                .forward(event(
-                    "response.created",
-                    json!({"type":"response.created","response":{"id":"replacement","output":[]}})
-                ))
-                .is_empty()
-        );
-        let chunk = relay.forward(event("response.output_text.delta", json!({"type":"response.output_text.delta","response_id":"replacement","output_index":0,"delta":"answer"})));
-        let wire = String::from_utf8_lossy(&chunk[0]);
-        assert!(wire.contains("\"output_index\":1"));
-        assert!(wire.contains("\"response_id\":\"original\""));
-        let chunk = relay.forward(event("response.completed", json!({"type":"response.completed","response":{"id":"replacement","output":[{"id":"msg","type":"message","content":[]}]}})));
-        let wire = String::from_utf8_lossy(&chunk[0]);
-        assert!(wire.contains("partial"));
-        assert!(wire.contains("msg-fallback-1"));
-        assert!(!wire.contains("delete"));
-    }
-    #[test]
-    fn completed_tools_wait_for_success_and_anthropic_tail_follows_tool_blocks() {
-        let mut relay = Continuation::default();
-        for (kind, value) in [
-            (
-                "content_block_start",
-                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"write","input":{}}}),
-            ),
-            (
-                "content_block_delta",
-                json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
-            ),
-            ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-            ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}})),
-        ] {
-            assert!(relay.forward(event(kind, value)).is_empty());
-        }
-        let wire: Vec<_> = relay
-            .forward(event("message_stop", json!({"type":"message_stop"})))
-            .into_iter()
-            .map(|b| String::from_utf8(b.to_vec()).expect("utf8"))
-            .collect();
-        assert_eq!(wire.len(), 5);
-        assert!(wire[0].contains("content_block_start"));
-        assert!(wire[2].contains("content_block_stop"));
-        assert!(wire[3].contains("message_delta"));
-        assert!(wire[4].contains("message_stop"));
-
-        let mut relay = Continuation::default();
-        assert!(relay.forward(event("response.output_item.added", json!({"type":"response.output_item.added","output_index":0,"item":{"id":"tool","type":"function_call","call_id":"call","name":"write","arguments":"{}"}}))).is_empty());
-        assert!(relay.forward(event("response.output_item.done", json!({"type":"response.output_item.done","output_index":0,"item":{"id":"tool","type":"function_call","call_id":"call","name":"write","arguments":"{}"}}))).is_empty());
-        assert!(
-            relay.next_attempt().is_empty(),
-            "even a completed tool from a failed attempt must not execute"
-        );
-        let wire = relay.forward(event(
-            "response.completed",
-            json!({"type":"response.completed","response":{"output":[]}}),
-        ));
-        assert!(!String::from_utf8_lossy(&wire[0]).contains("write"));
     }
 }

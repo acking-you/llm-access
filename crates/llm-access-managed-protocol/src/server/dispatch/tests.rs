@@ -514,8 +514,10 @@ async fn pre_output_sse_failure_discards_old_lifecycle_and_completes_only_once()
 }
 
 #[tokio::test]
-async fn committed_text_or_tools_never_replay_even_when_error_shares_chunk() {
+async fn committed_thinking_text_or_tools_never_replay_even_when_error_shares_chunk() {
     for commit in [
+        json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"working"}}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"working"}),
         json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"partial answer"}}),
         json!({"type":"content_block_start","content_block":{"type":"tool_use","id":"call-1","name":"Write"}}),
         json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"call-1","name":"Write"}}),
@@ -582,10 +584,10 @@ fn parameter_policy_context_and_ambiguous_errors_are_not_replayable() {
 }
 
 #[test]
-fn reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
+fn empty_reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
     for value in [
         json!({"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}),
-        json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"working"}}),
+        json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":""}}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[]}}),
     ] {
@@ -611,7 +613,7 @@ fn reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
 fn chat_prelude_commits_text_tools_and_completed_messages() {
     for (choice, speculative) in [
         (json!({"delta":{"role":"assistant","content":""}}), true),
-        (json!({"delta":{"reasoning_content":"working"}}), true),
+        (json!({"delta":{"reasoning_content":"working"}}), false),
         (json!({"delta":{"content":"answer"}}), false),
         (json!({"delta":{"tool_calls":[{"id":"call"}]}}), false),
         (json!({"delta":{},"finish_reason":"stop"}), false),
@@ -1273,7 +1275,7 @@ async fn trusted_request_errors_skip_accounts_and_advance_transport_for_http_and
 }
 
 #[tokio::test]
-async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
+async fn antigravity_exhausts_accounts_only_before_visible_output() {
     for responses in [false, true] {
         for late in [false, true] {
             let (managed, leases) = exhaustion_context();
@@ -1298,7 +1300,7 @@ async fn antigravity_exhausts_all_accounts_even_after_visible_output() {
                 .await
                 .expect("response body");
             assert!(String::from_utf8_lossy(&body).contains("account quota exhausted"));
-            assert_eq!(calls.lock().expect("calls").len(), 4);
+            assert_eq!(calls.lock().expect("calls").len(), if late { 1 } else { 4 });
             assert_eq!(leases.load(Ordering::SeqCst), 0);
         }
     }
@@ -1334,7 +1336,7 @@ async fn ordinary_requests_also_exhaust_the_account_pool() {
 }
 
 #[tokio::test]
-async fn independent_chain_exhausts_accounts_after_visible_text() {
+async fn independent_chain_does_not_retry_after_visible_text() {
     for responses in [false, true] {
         let (mut managed, leases) = exhaustion_context();
         managed
@@ -1363,77 +1365,57 @@ async fn independent_chain_exhausts_accounts_after_visible_text() {
             .await
             .expect("body");
         let body = String::from_utf8_lossy(&body);
-        assert_eq!(calls.lock().expect("calls").len(), 4);
+        assert_eq!(calls.lock().expect("calls").len(), 1);
         assert!(body.contains("committed"), "first text must be forwarded immediately: {body}");
         assert!(body.contains("account quota exhausted"));
         assert_eq!(leases.load(Ordering::SeqCst), 0);
     }
 }
 
-// Exercise the dispatcher and downstream monitor together, including body
-// failures that used to bypass the finite account plan after visible text.
+// Body errors and EOF must not replay already visible reasoning; a terminal
+// frame must release the lease without waiting for the HTTP connection to end.
 #[tokio::test]
-async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() {
+async fn thinking_is_live_and_account_leases_end_on_failure_completion_or_disconnect() {
+    use futures_util::StreamExt;
     for responses in [false, true] {
-        for succeed in [false, true] {
+        for ending in ["error", "eof", "success", "disconnect"] {
             let (managed, leases) = exhaustion_context();
             let calls = Arc::new(Mutex::new(Vec::new()));
-            let lifecycle = || {
-                event(if responses {
-                    json!({"type":"response.created","response":{"id":"first-id","output":[]}})
-                } else {
-                    json!({"type":"message_start","message":{"id":"first-id","content":[]}})
-                })
-            };
-            let text = |value: &str| {
-                event(if responses {
-                    json!({"type":"response.output_text.delta","delta":value})
-                } else {
-                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":value}})
-                })
-            };
-            let sse = |body| {
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(body)
-                    .unwrap()
-            };
-            let stream_error = sse(Body::from_stream(futures_util::stream::iter([
-                Ok(lifecycle()),
-                Ok(text("partial-1")),
-                Err(std::io::Error::other("broken upstream")),
-            ])));
-            let early_eof = sse(Body::from([lifecycle(), text("partial-2")].concat()));
-            let last = if succeed {
-                let terminal = event(if responses {
-                    json!({"type":"response.completed","response":{"id":"last-id","output":[]}})
-                } else {
-                    json!({"type":"message_stop"})
-                });
-                sse(Body::from_stream(futures_util::StreamExt::chain(
-                    futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(
-                        [lifecycle(), text("FINAL_OK"), terminal].concat(),
-                    ))]),
-                    futures_util::stream::pending(),
-                )))
+            let thinking = event(if responses {
+                json!({"type":"response.reasoning_summary_text.delta","delta":"live thinking"})
             } else {
-                prelude_rejection(responses, true)
-            };
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"live thinking"}})
+            });
+            let (send, receive) = tokio::sync::oneshot::channel::<()>();
+            let first = futures_util::stream::iter([Ok(thinking)]);
+            let tail = futures_util::stream::once(async move {
+                let _ = receive.await;
+                match ending {
+                    "error" => Err(std::io::Error::other("broken upstream")),
+                    "success" => Ok(event(if responses {
+                        json!({"type":"response.completed","response":{"id":"original","output":[]}})
+                    } else {
+                        json!({"type":"message_stop"})
+                    })),
+                    _ => Ok(Bytes::new()),
+                }
+            });
+            let body = Body::from_stream(first.chain(tail).chain(
+                if matches!(ending, "success" | "disconnect") {
+                    futures_util::stream::pending().boxed()
+                } else {
+                    futures_util::stream::empty().boxed()
+                },
+            ));
             let provider = Arc::new(ExhaustionProvider {
                 name: "antigravity",
                 upstream: ManagedAccountProvider::Antigravity,
                 calls: calls.clone(),
                 replies: Mutex::new(
-                    [
-                        stream_error,
-                        early_eof,
-                        json_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "overloaded_error",
-                            "account unavailable",
-                        ),
-                        last,
-                    ]
+                    [Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(body)
+                        .unwrap()]
                     .into(),
                 ),
             });
@@ -1450,52 +1432,50 @@ async fn antigravity_mixed_failures_reach_last_account_and_keep_one_lifecycle() 
                 reply,
                 RequestMonitorGuard::new(Some(monitor), "request".into()),
             );
-            let bytes = tokio::time::timeout(
-                Duration::from_secs(2),
-                axum::body::to_bytes(reply.into_body(), usize::MAX),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-            let output = String::from_utf8(bytes.to_vec()).unwrap();
-            assert!(output.contains("partial-1") && output.contains("partial-2"), "{output}");
-            let start = if responses { "event: response.created" } else { "event: message_start" };
-            assert_eq!(output.matches(start).count(), 1, "one downstream lifecycle: {output}");
-            assert_eq!(output.matches("event: error").count(), usize::from(!succeed), "{output}");
-            assert_eq!(output.contains("FINAL_OK"), succeed);
-            let completion = completions.try_recv().unwrap();
-            assert_eq!(
-                completion.status,
-                if succeed { RequestStatus::Completed } else { RequestStatus::Failed }
-            );
-            assert_eq!(
-                completion
-                    .transport_attempts
-                    .iter()
-                    .filter(|item| item["retry_scope"] == "account")
-                    .count(),
-                3
-            );
-            let exhaustion = completion
-                .transport_attempts
-                .iter()
-                .find(|item| item["reason"] == "account_model_pool_exhausted");
-            assert_eq!(exhaustion.is_some(), !succeed);
-            if let Some(exhaustion) = exhaustion {
-                assert_eq!(exhaustion["selected_pairs"], 4);
-                assert_eq!(exhaustion["selected_accounts"].as_array().unwrap().len(), 4);
+            let mut stream = reply.into_body().into_data_stream();
+            let first = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("live thinking"));
+            if ending == "disconnect" {
+                drop(stream);
+                drop(send);
+            } else {
+                send.send(()).unwrap();
+                let mut output = String::new();
+                while let Some(chunk) = tokio::time::timeout(Duration::from_secs(1), stream.next())
+                    .await
+                    .unwrap()
+                {
+                    output.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                }
+                assert_eq!(output.contains("event: error"), ending != "success", "{output}");
+                drop(stream);
             }
-            assert!(completions.try_recv().is_err(), "one usage completion for the pool");
-            let selected = calls.lock().unwrap();
-            assert_eq!(selected.len(), 4);
-            assert_eq!(
-                selected
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-                4
-            );
-            assert_eq!(leases.load(Ordering::SeqCst), 0);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while leases.load(Ordering::SeqCst) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("release account lease immediately");
+            assert_eq!(calls.lock().unwrap().len(), 1);
+            let completion = tokio::time::timeout(Duration::from_secs(1), completions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if ending != "disconnect" {
+                assert_eq!(
+                    completion.status,
+                    if ending == "success" {
+                        RequestStatus::Completed
+                    } else {
+                        RequestStatus::Failed
+                    }
+                );
+            }
         }
     }
 }

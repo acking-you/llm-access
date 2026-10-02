@@ -10,6 +10,7 @@ enum Fault {
     Http(u16, &'static str),
     HeadersTimeout,
     StreamTimeout,
+    ThinkingTimeout,
     PartialText,
     PartialTool,
 }
@@ -33,11 +34,15 @@ async fn fixture_response(fault: Fault) -> Response {
             tokio::time::sleep(Duration::from_secs(1)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
         },
-        Fault::StreamTimeout | Fault::PartialText | Fault::PartialTool => {
-            let mut frames = vec![kiro_event_frame(
-                "reasoningContentEvent",
-                &json!({"text":"reasoning", "signature":"signed-first"}),
-            )];
+        Fault::StreamTimeout | Fault::ThinkingTimeout | Fault::PartialText | Fault::PartialTool => {
+            let mut frames = if matches!(fault, Fault::StreamTimeout) {
+                vec![]
+            } else {
+                vec![kiro_event_frame(
+                    "reasoningContentEvent",
+                    &json!({"text":"reasoning", "signature":"signed-first"}),
+                )]
+            };
             if matches!(fault, Fault::PartialText) {
                 frames.push(kiro_event_frame(
                     "reasoningContentEvent",
@@ -54,7 +59,7 @@ async fn fixture_response(fault: Fault) -> Response {
             let bytes = Bytes::from(kiro_eventstream_body(frames));
             let stream = async_stream::stream! {
                 yield Ok::<Bytes, std::io::Error>(bytes);
-                if matches!(fault, Fault::StreamTimeout) {
+                if matches!(fault, Fault::StreamTimeout | Fault::ThinkingTimeout) {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 yield Ok(Bytes::from(kiro_eventstream_body(vec![kiro_model_temporarily_unavailable_frame()])));
@@ -183,7 +188,13 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         );
         assert_eq!(
             primary_count,
-            if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) { 3 } else { 1 },
+            if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) {
+                3
+            } else if matches!(fault, Fault::StreamTimeout) {
+                2
+            } else {
+                1
+            },
             "retryable transport/server errors recover on the same account before fallback: \
              {fault:?}"
         );
@@ -203,12 +214,18 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
 }
 
 #[tokio::test]
-async fn kiro_partial_output_fallback_does_not_replay_failed_tools_or_break_block_lifecycle() {
+async fn kiro_output_commits_the_node_and_preserves_terminal_failure() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for fault in [Fault::PartialText, Fault::PartialTool] {
-        let (_, body, calls, _, events) = exercise(fault, true, true).await;
-        assert_eq!(calls.len(), 2, "{body}");
-        assert!(!body.contains("must-not-execute"), "failed tool attempt must stay buffered");
+    for fault in [Fault::ThinkingTimeout, Fault::PartialText, Fault::PartialTool] {
+        let (_, body, calls, count, events) = exercise(fault, true, true).await;
+        assert!(calls.is_empty(), "{body}");
+        assert_eq!(count, 1);
+        assert!(body.contains("thinking_delta"), "{body}");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(!body.contains("event: message_stop"), "{body}");
+        if matches!(fault, Fault::PartialTool) {
+            assert!(body.contains("must-not-execute"), "tool frames are streamed directly");
+        }
         let mut open = std::collections::BTreeSet::new();
         let mut used = std::collections::BTreeSet::new();
         for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
@@ -227,8 +244,9 @@ async fn kiro_partial_output_fallback_does_not_replay_failed_tools_or_break_bloc
                 _ => {},
             }
         }
-        assert_eq!(events[0].status_code, 200);
-        assert_eq!(request_attempts(&events[0]).len(), 3);
+        assert!(events[0].status_code >= 400);
+        assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
+        assert_eq!(request_attempts(&events[0]).len(), 1);
     }
 }
 
@@ -296,7 +314,7 @@ async fn kiro_node_terminal_errors_advance_to_the_next_model() {
 async fn kiro_admission_and_client_cancellation_do_not_enter_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let app = Router::new()
-        .route("/generateAssistantResponse", post(|| fixture_response(Fault::StreamTimeout)));
+        .route("/generateAssistantResponse", post(|| fixture_response(Fault::ThinkingTimeout)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -715,7 +733,7 @@ async fn kiro_direct_channel_failure_then_native_has_distinct_usage_and_one_perm
 }
 
 #[tokio::test]
-async fn kiro_stream_timeout_changes_native_account_before_model_fallback() {
+async fn kiro_stream_timeout_after_text_does_not_change_account_or_model() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let captured = Arc::new(CapturedKiroUpstream::default());
     std::env::set_var(
@@ -746,21 +764,15 @@ async fn kiro_stream_timeout_changes_native_account_before_model_fallback() {
     let bytes = to_bytes(response.into_body(), 1024 * 1024)
         .await
         .expect("body");
-    assert!(!String::from_utf8_lossy(&bytes).contains("event: error"));
+    assert!(String::from_utf8_lossy(&bytes).contains("event: error"));
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage");
     let attempts = request_attempts(&events[0]);
-    assert_eq!(
-        attempts.len(),
-        2,
-        "attempts={attempts:?}; native_calls={}; body={}",
-        captured.requests.lock().expect("calls").len(),
-        String::from_utf8_lossy(&bytes)
-    );
+    assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0]["status_code"], 504);
-    assert_eq!(attempts[1]["status_code"], 200);
-    assert_ne!(attempts[0]["account_name"], attempts[1]["account_name"]);
-    assert_eq!(captured.requests.lock().expect("native calls").len(), 2);
+    assert_eq!(events[0].status_code, 504);
+    assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
+    assert_eq!(captured.requests.lock().expect("native calls").len(), 1);
     assert!(calls.lock().expect("fallback calls").is_empty());
     server.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
@@ -938,7 +950,7 @@ async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
 }
 
 #[tokio::test]
-async fn kiro_stream_redispatch_does_not_reset_native_retry_budget() {
+async fn kiro_preoutput_timeouts_do_not_reset_native_retry_budget() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let (native, managed, usage) = exercise_native_pool(
         vec![Fault::Http(503, "temporary"), Fault::Http(503, "temporary"), Fault::StreamTimeout],
@@ -949,10 +961,11 @@ async fn kiro_stream_redispatch_does_not_reset_native_retry_budget() {
     assert_eq!(native, ["Bearer token-0", "Bearer token-0", "Bearer token-0", "Bearer token-1"]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
-    assert_eq!(attempts.len(), 3, "two native observations and one fallback: {attempts:?}");
+    assert_eq!(attempts.len(), 2, "one native pool observation and one fallback: {attempts:?}");
     assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
     assert_eq!(attempts[0]["status_code"], 504);
-    assert_eq!(attempts[1]["status_code"], 504);
+    assert_eq!(attempts[0]["quota_failover_count"], 1);
+    assert_eq!(attempts[1]["status_code"], 200);
 }
 
 

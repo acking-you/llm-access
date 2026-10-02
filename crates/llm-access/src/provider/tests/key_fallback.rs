@@ -814,7 +814,7 @@ async fn codex_key_and_global_limits_enter_chain_and_all_chain_errors_surface_la
 }
 
 #[tokio::test]
-async fn codex_stream_failure_after_live_text_continues_through_failed_fallback() {
+async fn codex_stream_failure_after_live_output_never_retries_or_falls_back() {
     use futures_util::StreamExt;
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
@@ -890,35 +890,41 @@ async fn codex_stream_failure_after_live_text_continues_through_failed_fallback(
             release.notify_one();
             while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), stream.next())
                 .await
-                .expect("fallback completes")
+                .expect("terminal error completes")
             {
                 wire.push_str(&String::from_utf8_lossy(&chunk.expect("stream body")));
             }
             assert_eq!(
                 primary_calls.load(Ordering::SeqCst),
                 primary_attempts,
-                "429/502/503 must advance directly to the next layer"
+                "output commits the primary account even for retryable errors"
             );
-            assert_eq!(calls.lock().expect("calls").len(), 2, "{endpoint}: {code}: {wire}");
-            assert!(wire.contains("hello"), "{wire}");
-            assert!(!wire.contains("event: error"), "{wire}");
-            assert!(!wire.contains("mid-stream failure"), "{wire}");
+            assert!(calls.lock().expect("calls").is_empty(), "{endpoint}: {code}: {wire}");
+            assert!(!wire.contains("hello"), "{wire}");
+            assert!(wire.contains("mid-stream failure"), "{wire}");
+            assert!(
+                !wire.contains("response.completed") && !wire.contains("message_stop"),
+                "{wire}"
+            );
             drop(stream);
             wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("events");
             assert_eq!(events.len(), 1);
             let attempts = request_attempts(&events[0]);
-            assert_eq!(attempts.len(), primary_attempts + 2);
+            assert_eq!(attempts.len(), primary_attempts);
             assert_eq!(
                 attempts
                     .iter()
                     .filter(|event| event["status_code"].as_i64().expect("status") >= 400)
                     .count(),
-                primary_attempts + 1
+                primary_attempts
             );
-            assert_eq!(events[0].status_code, 200);
-            assert_eq!(events[0].stream.stream_completed_cleanly, Some(true));
-            assert!(events[0].error_message.is_none());
+            assert!(events[0].status_code >= 400);
+            assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
+            assert!(events[0]
+                .error_message
+                .as_deref()
+                .is_some_and(|s| s.contains("mid-stream failure")));
             drop(events);
             match previous {
                 Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),

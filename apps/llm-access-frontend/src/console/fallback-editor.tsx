@@ -457,7 +457,7 @@ export default function GraphEditor({
                 }))
               }
             />
-            流式失败后继续切换
+            首次输出前，流式失败继续切换
           </label>
         </div>
         {error && (

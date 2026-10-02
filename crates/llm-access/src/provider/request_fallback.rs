@@ -792,7 +792,6 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     let (parts, body) = response.into_parts();
     let body = async_stream::stream! {
         let mut body = body;
-        let mut continuation = super::fallback_stream::Continuation::default();
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
         let (status, message) = loop {
             let mut chunks = body.into_data_stream();
@@ -808,15 +807,30 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
                 let (events, failure) = attempt.push(&chunk);
-                for event in events { for chunk in continuation.forward(event) { yield Ok(chunk); } }
+                for event in events { yield Ok(super::fallback_stream::encode_event(event)); }
                 if let Some(failure) = failure { break failure; }
                 if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
+            if attempt.committed() {
+                // Do not wait for asynchronous Usage finalization before returning
+                // the failure, and release the upstream/lease before yielding it.
+                pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
+                pending.journal.relay_failure.lock().insert(pending.current_id().to_owned(), failure.clone());
+                drop(chunks);
+                let frame = attempt.take_failure_event().map(super::fallback_stream::encode_event)
+                    .unwrap_or_else(|| {
+                        let value = json!({"type":"error","error":{"type":"api_error","message":failure.1}});
+                        llm_access_support::sse::encode_sse(Some("error"), &value.to_string())
+                    });
+                drop(pending);
+                yield Ok(frame);
+                return;
+            }
             if pending.key.provider_type == "kiro" && !kiro::allows_failure(failure.0, &failure.1) {
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(event) = attempt.take_failure_event() {
-                    for chunk in continuation.forward(event) { yield Ok(chunk); }
+                    yield Ok(super::fallback_stream::encode_event(event));
                     return;
                 }
             }
@@ -830,7 +844,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                         | super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
                     )) {
                         pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
-                        for chunk in continuation.forward(event) { yield Ok(chunk); }
+                        yield Ok(super::fallback_stream::encode_event(event));
                         return;
                     }
                 }
@@ -855,7 +869,6 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 let _ = tokio::time::timeout(Duration::from_secs(5), pending.journal.observed_notify.notified()).await;
             }
             if !retry_primary { break failure; }
-            for chunk in continuation.next_attempt() { yield Ok(chunk); }
             let next = native_dispatch(
                 pending.key.clone(),
                 Request::from_parts(pending.parts.clone(), Body::from(pending.body.clone())),
@@ -877,7 +890,6 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap_or_default();
             break (status, summarize_error_bytes(&bytes));
         };
-        for chunk in continuation.next_attempt() { yield Ok(chunk); }
         let mut next = Box::pin(pending.dispatch(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), message));
         let response = loop {
             tokio::select! {
@@ -897,13 +909,10 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             return;
         }
         let mut chunks = response.into_body().into_data_stream();
-        let mut decoder = llm_access_support::sse::SseDecoder::new(16 * 1024 * 1024);
         while let Some(chunk) = chunks.next().await {
             match chunk {
-                Ok(chunk) => match decoder.push(&chunk) {
-                    Ok(events) => for event in events { for chunk in continuation.forward(event) { yield Ok(chunk); } },
-                    Err(error) => { yield Err(io::Error::other(error.to_string())); return; }
-                },
+                // The fallback chain already enforces the same output boundary.
+                Ok(chunk) => yield Ok(chunk),
                 Err(error) => { yield Err(io::Error::other(error.to_string())); return; }
             }
         }

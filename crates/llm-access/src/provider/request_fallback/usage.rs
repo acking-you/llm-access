@@ -11,6 +11,7 @@ pub(super) struct Outcome {
     error: Option<String>,
     streaming: bool,
     finished_at: Option<Instant>,
+    first_output_ms: Option<i64>,
 }
 
 impl Default for Outcome {
@@ -20,6 +21,7 @@ impl Default for Outcome {
             error: Some("Client disconnected before the request completed".into()),
             streaming: false,
             finished_at: None,
+            first_output_ms: None,
         }
     }
 }
@@ -61,14 +63,21 @@ impl Completion {
             let mut decoder = llm_access_support::sse::SseDecoder::new(16 * 1024 * 1024);
             let mut completed = false;
             let mut failure = None;
+            let mut output_observed = false;
             while let Some(chunk) = chunks.next().await {
                 match chunk {
                     Ok(chunk) => {
                         match decoder.push(&chunk) {
                             Ok(events) => for event in events {
                                 use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
-                                if let SsePreludeDecision::Failure(status, message) = classify_sse_attempt(&event, Default::default(), false) {
-                                    failure = Some((status, message));
+                                match classify_sse_attempt(&event, Default::default(), false) {
+                                    SsePreludeDecision::Failure(status, message) => failure = Some((status, message)),
+                                    SsePreludeDecision::Commit if !output_observed => {
+                                        output_observed = true;
+                                        self.store.outcome.lock().first_output_ms = Some(
+                                            self.store.started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+                                    },
+                                    _ => {},
                                 }
                                 let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                                 let kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("");
@@ -221,6 +230,8 @@ impl ChainStore {
                 .min(i64::MAX as u128) as i64,
         );
         if outcome.streaming {
+            // Measure at the client-facing relay, not inside a buffered attempt.
+            event.timing.first_sse_write_ms = outcome.first_output_ms;
             event.timing.stream_finish_ms = event.timing.latency_ms;
             event.stream.stream_completed_cleanly = Some(outcome.status < 400);
             event.stream.downstream_disconnect = Some(outcome.status == 499);

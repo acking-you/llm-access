@@ -108,9 +108,11 @@ Compaction requires a node whose protocol actually supports the compact endpoint
   managed nodes inherit the Key policy unless overridden.
 - Exhaust a stage before following its next link. Reject cycles, dangling links,
   duplicate IDs, unreachable stages, and contradictory policies before saving.
-- Keep the current streaming continuation behavior as the default; offer a
-  chain-level stop-on-stream-failure policy. Tool submission retains its existing
-  terminal-success boundary.
+- Retry streaming failures only before any thinking, text, or tool output is
+  forwarded. `continue_after_stream_failure` controls this pre-output retry only.
+  The first output commits the node: later failures terminate that stream and
+  never start another account, transport, or graph node. Heartbeats and empty
+  lifecycle frames do not commit the node.
 
 ## Managed routes inside a node
 
@@ -216,8 +218,12 @@ Model discovery reads the service's model listing, without enabling any models.
 Unsupported discovery endpoints can be configured with manually entered model IDs.
 The graph supports HTTP Responses, Messages and Chat Completions; compact requests
 require a Responses service. WebSocket clients retain the existing HTTP fallback
-requirement. Streaming continuation retains earlier text and may repeat content;
-tool calls remain held until a successful terminal event.
+requirement. Thinking and tool frames are forwarded as they arrive, preserving
+upstream IDs, indices and signatures. Only the empty prelude is buffered (at most
+1 MiB / 1,024 events in the shared relay), then released on the first output.
+The relay retains no response snapshots or tool queues for cross-node stitching.
+Client cancellation drops the stream and releases account leases; a failure after
+output stays a failed Usage record, with no synthetic successful completion.
 
 ## Implementation and acceptance plan
 

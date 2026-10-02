@@ -1,16 +1,15 @@
-//! Exhaust a trusted fallback or Antigravity account plan after partial output.
-//! Uses the same bounded parser and response continuation as the API fallback.
+//! Retry trusted fallback/Antigravity accounts only before downstream output.
+//! Uses the same bounded parser and commit boundary as the API fallback.
 use futures_util::StreamExt;
 
 use super::*;
-use crate::server::stream_relay::{Attempt, Continuation};
+use crate::server::stream_relay::{Attempt, encode_event};
 
 pub(super) async fn pump(
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
     mut body: Body,
     mut state: Dispatch,
 ) {
-    let mut continuation = Continuation::default();
     let mut heartbeat =
         tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
     loop {
@@ -49,10 +48,8 @@ pub(super) async fn pump(
                 {
                     monitor.first_visible_output(&state.context.req_id);
                 }
-                for chunk in continuation.forward(event) {
-                    if tx.send(Ok(chunk)).await.is_err() {
-                        return;
-                    }
+                if tx.send(Ok(encode_event(event))).await.is_err() {
+                    return;
                 }
             }
             if let Some(failure) = failure {
@@ -67,15 +64,22 @@ pub(super) async fn pump(
         };
         // Release the failed response before selecting another account lease.
         drop(chunks);
+        if attempt.committed() {
+            if let Some(monitor) = &state.context.monitor {
+                monitor.provider_attempt_failed(&state.context.req_id, Some(status), &message);
+            }
+            state.commit();
+            let frame = attempt
+                .take_failure_event()
+                .map(encode_event)
+                .unwrap_or_else(|| state.request.error_event(status, &message));
+            let _ = tx.send(Ok(frame)).await;
+            return;
+        }
         let Some(mut next) = state.switch(status, &message) else {
             fail(tx, &state, status, &message).await;
             return;
         };
-        for chunk in continuation.next_attempt() {
-            if tx.send(Ok(chunk)).await.is_err() {
-                return;
-            }
-        }
         loop {
             let response = {
                 let call = state.call(next);

@@ -381,7 +381,9 @@ pub struct FallbackGraph {
     /// Stage definitions; explicit links determine execution order.
     pub stages: Vec<FallbackStage>,
     #[serde(default = "default_continue_stream")]
-    /// Whether a failed stream may continue on another attempt.
+    /// Whether a failed stream may retry before any thinking, text, or tool
+    /// output. Once output is sent, failure is always terminal regardless
+    /// of this flag.
     pub continue_after_stream_failure: bool,
 }
 
