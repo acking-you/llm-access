@@ -610,6 +610,36 @@ fn empty_reasoning_lifecycle_stays_speculative_and_specific_error_codes_win() {
 }
 
 #[test]
+fn kiro_runtime_error_codes_preserve_gateway_status_without_relaxing_unknown_errors() {
+    for code in [
+        "model_temporarily_unavailable",
+        "upstream_model_stream_error",
+        "upstream_model_timeout",
+        "upstream_model_not_ready",
+        "upstream_quota_exceeded",
+        "upstream_throttled",
+        "upstream_service_unavailable",
+        "upstream_internal_error",
+        "stream_token_idle_timeout",
+        "unknown_future_error",
+    ] {
+        let expected = match code {
+            "stream_token_idle_timeout" => 504,
+            "unknown_future_error" => 409,
+            _ => 502,
+        };
+        let event = SseEvent {
+            event: Some("error".into()),
+            data: json!({"type":"error","error":{"type":"api_error","code":code,"message":"upstream failed"}}).to_string(),
+        };
+        assert!(
+            matches!(classify(&event), SsePreludeDecision::Failure(status, _) if status == expected),
+            "{code}"
+        );
+    }
+}
+
+#[test]
 fn chat_prelude_commits_text_tools_and_completed_messages() {
     for (choice, speculative) in [
         (json!({"delta":{"role":"assistant","content":""}}), true),

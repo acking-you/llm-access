@@ -862,6 +862,9 @@ pub async fn stream_kiro_upstream_response(
             record_committed: false,
         };
         let mut initial_events_sent = false;
+        // Native recovery happens below the outer fallback relay. It must obey
+        // the same output boundary or it can duplicate already forwarded text.
+        let mut output_committed = false;
         let mut upstream_response = Some(response);
         let mut retry_request_body = upstream_request_body.to_vec();
         let mut retry_budget = KiroStreamRetryBudget::default();
@@ -1249,6 +1252,13 @@ pub async fn stream_kiro_upstream_response(
                         return;
                     }
                     for sse_event in translated {
+                        if !output_committed {
+                            use llm_access_managed_protocol::server::{classify_sse_json, SsePreludeDecision};
+                            output_committed = matches!(
+                                classify_sse_json(&sse_event.data, Some(&sse_event.event), Default::default(), false),
+                                SsePreludeDecision::Commit,
+                            );
+                        }
                         guard.usage_meta.observe_kiro_sse_content(&sse_event);
                         let bytes = Bytes::from(sse_event.to_sse_string());
                         guard.observe_chunk(&bytes, Some(sse_event.event.as_str()));
@@ -1263,6 +1273,7 @@ pub async fn stream_kiro_upstream_response(
             let attempt_number = attempt + 1 - model_attempt_base;
             let stream_retry_input = StreamErrorRetryInput {
                 feature_enabled: stream_error_retry_enabled
+                    && !output_committed
                     && guard.usage_meta.kiro_same_account_retry_available(),
                 retryable_error: false,
                 attempt_number,
@@ -1467,12 +1478,14 @@ pub async fn stream_kiro_upstream_response(
                     && guard.stream_ctx.upstream_tool_use_count() == 0
                     && (attempt_content_chars > 0 || !attempt_reasoning_seen);
                 retry_reason = if empty_response
+                    && !output_committed
                     && empty_response_retry_enabled
                     && attempt_number < 3
                     && guard.usage_meta.kiro_same_account_retry_available()
                 {
                     Some(SameAccountRetryReason::EmptyStream)
                 } else if truncated_response
+                    && !output_committed
                     && retry_budget.try_truncated_response_retry(
                         truncated_response_retry_enabled
                             && guard.usage_meta.kiro_same_account_retry_available(),

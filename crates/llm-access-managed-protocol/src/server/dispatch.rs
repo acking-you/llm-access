@@ -524,10 +524,20 @@ pub fn classify_sse_attempt(
     let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
         return SsePreludeDecision::Commit;
     };
+    classify_sse_json(&value, event.event.as_deref(), policy, buffer_text)
+}
+
+/// Classify an already decoded/generated payload without serializing it again.
+pub fn classify_sse_json(
+    value: &Value,
+    event: Option<&str>,
+    policy: crate::error_policy::ErrorPolicy,
+    buffer_text: bool,
+) -> SsePreludeDecision {
     let kind = value
         .get("type")
         .and_then(Value::as_str)
-        .or(event.event.as_deref())
+        .or(event)
         .unwrap_or("");
     if matches!(kind, "error" | "response.failed")
         || value.get("error").is_some_and(|error| !error.is_null())
@@ -535,7 +545,7 @@ pub fn classify_sse_attempt(
         let error = value
             .pointer("/response/error")
             .or_else(|| value.get("error"))
-            .unwrap_or(&value);
+            .unwrap_or(value);
         let message = error
             .get("message")
             .and_then(Value::as_str)
@@ -554,6 +564,17 @@ pub fn classify_sse_attempt(
             "overloaded_error" => 503,
             "stream_token_idle_timeout" => 504,
             "api_error" | "server_error" => 502,
+            // Kiro's translated Runtime failures carry api_error plus a
+            // more specific code. Keep their gateway status instead of
+            // turning a known upstream failure into an unknown 409.
+            "model_temporarily_unavailable"
+            | "upstream_model_stream_error"
+            | "upstream_model_timeout"
+            | "upstream_model_not_ready"
+            | "upstream_quota_exceeded"
+            | "upstream_throttled"
+            | "upstream_service_unavailable"
+            | "upstream_internal_error" => 502,
             _ => 409, // Unknown failure semantics must not create a new Run.
         };
         return SsePreludeDecision::Failure(policy.classify(status, message), message.to_string());

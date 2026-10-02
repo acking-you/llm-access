@@ -13,6 +13,9 @@ enum Fault {
     ThinkingTimeout,
     PartialText,
     PartialTool,
+    TextTruncated,
+    TextServiceError,
+    TextTransportError,
 }
 
 async fn fixture_response(fault: Fault) -> Response {
@@ -33,6 +36,27 @@ async fn fixture_response(fault: Fault) -> Response {
         Fault::HeadersTimeout => {
             tokio::time::sleep(Duration::from_secs(1)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
+        },
+        Fault::TextTruncated | Fault::TextServiceError | Fault::TextTransportError => {
+            let stream = async_stream::stream! {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
+                    "assistantResponseEvent", &json!({"content":"already visible "}),
+                )));
+                // Let the first output pass the native preflight before the fault.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                match fault {
+                    Fault::TextServiceError => yield Ok(Bytes::from(kiro_event_frame(
+                        "serviceUnavailableError", &json!({"message":"temporarily unavailable"}),
+                    ))),
+                    Fault::TextTransportError => yield Err(std::io::Error::other("connection lost")),
+                    _ => {},
+                }
+            };
+            (
+                [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
         },
         Fault::StreamTimeout | Fault::ThinkingTimeout | Fault::PartialText | Fault::PartialTool => {
             let mut frames = if matches!(fault, Fault::StreamTimeout) {
@@ -210,6 +234,24 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         assert!(attempts[0]["status_code"].as_u64().expect("status") >= 400);
         assert_eq!(attempts[1]["status_code"], 503);
         assert_eq!(attempts[2]["status_code"], 200);
+    }
+}
+
+#[tokio::test]
+async fn kiro_native_recovery_never_replays_after_visible_text() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for fault in [Fault::TextTruncated, Fault::TextServiceError, Fault::TextTransportError] {
+        let (_, body, calls, count, events) = exercise(fault, true, true).await;
+        assert_eq!(count, 1, "native replay after output: {fault:?}: {body}");
+        assert!(calls.is_empty(), "model fallback after output: {body}");
+        assert_eq!(body.matches("already visible ").count(), 1, "{body}");
+        assert!(body.contains("event: error"), "{body}");
+        assert!(!body.contains("event: message_stop"), "{body}");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status_code, 502, "{fault:?}");
+        assert_eq!(events[0].retry.same_account_retry_count, 0);
+        assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
+        assert_eq!(request_attempts(&events[0]).len(), 1);
     }
 }
 
