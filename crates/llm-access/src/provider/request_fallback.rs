@@ -41,6 +41,7 @@ pub(crate) struct AutomaticRequest {
     pub next_layer_available: bool,
     pub kiro_level_retries: Arc<super::kiro_dispatch::KiroLevelRetries>,
     pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
+    pub kiro_thinking_guard: Arc<Mutex<Option<super::KiroThinkingGuardDiagnostics>>>,
 }
 
 impl AutomaticRequest {
@@ -262,9 +263,10 @@ async fn dispatch_proxy(
             )
         },
     };
-    // Installations without a configured model service retain their native
-    // route.
-    if !supported(&key, &request) || (!configured(&config, &key) && !key.codex_fallback.enabled) {
+    let model_fallback_configured = configured(&config, &key) || key.codex_fallback.enabled;
+    // Kiro account rotation also needs this owner when no model fallback is
+    // configured: a metadata-only stream can still fail before first output.
+    if !supported(&key, &request) || (key.provider_type != "kiro" && !model_fallback_configured) {
         return native_dispatch(key, request, deps).await;
     }
     if request
@@ -276,7 +278,7 @@ async fn dispatch_proxy(
     {
         return request_error(&key, StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
     }
-    if key.provider_type == "kiro" {
+    if key.provider_type == "kiro" && model_fallback_configured {
         if let Err(message) = key.codex_fallback.clone().normalize_for_kiro() {
             return super::kiro_error::kiro_json_error(
                 StatusCode::BAD_REQUEST,
@@ -302,9 +304,13 @@ async fn dispatch_proxy(
         .graph
         .as_ref()
         .is_some_and(|graph| graph.start_from_graph);
-    let mut segments = match super::codex_dispatch::graph_plan::plan(&key) {
-        Ok(plan) => plan,
-        Err(message) => return request_error(&key, StatusCode::BAD_REQUEST, message),
+    let mut segments = if model_fallback_configured {
+        match super::codex_dispatch::graph_plan::plan(&key) {
+            Ok(plan) => plan,
+            Err(message) => return request_error(&key, StatusCode::BAD_REQUEST, message),
+        }
+    } else {
+        VecDeque::from([Segment::Native(None)])
     };
     let Some(segment) = segments.pop_front() else {
         return request_error(&key, StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph");
@@ -328,19 +334,29 @@ async fn dispatch_proxy(
             },
         };
     if key.provider_type == "kiro" && !explicit {
-        let model = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|value| value["model"].as_str().map(str::to_owned));
+        // Inspect routing fields without allocating the entire conversation.
+        #[derive(Default, serde::Deserialize)]
+        struct RoutingFields {
+            model: Option<String>,
+            #[serde(default)]
+            stream: bool,
+        }
+        let routing = serde_json::from_slice::<RoutingFields>(&body).unwrap_or_default();
+        let model = routing.model.as_deref().unwrap_or_default();
         if key.codex_fallback.graph.as_ref().is_some_and(|graph| {
             !graph
                 .stages
                 .iter()
                 .flat_map(|stage| &stage.nodes)
-                .any(|node| {
-                    node.matching_model(model.as_deref().unwrap_or_default())
-                        .is_some()
-                })
+                .any(|node| node.matching_model(model).is_some())
         }) {
+            // Model eligibility controls the external chain, not retries in
+            // the native account pool.
+            segments.clear();
+        }
+        // Buffered native responses already rotate accounts inside dispatch.
+        // Only install the stream retry owner where that extra boundary exists.
+        if segments.is_empty() && !routing.stream {
             return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
         }
     }
@@ -431,6 +447,7 @@ async fn dispatch_proxy(
         )),
         next_layer_available: !segments.is_empty(),
         kiro_level_retries: Arc::default(),
+        kiro_thinking_guard: Arc::default(),
         kiro_permit: Arc::new(Mutex::new(
             parts
                 .extensions
@@ -480,7 +497,9 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
         }
         return response;
     }
-    if response.status().as_u16() == 499 {
+    if response.status().as_u16() == 499
+        || (pending.key.provider_type == "kiro" && pending.segments.is_empty())
+    {
         return response;
     }
     let status = response.status();
@@ -792,6 +811,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     let (parts, body) = response.into_parts();
     let body = async_stream::stream! {
         let mut body = body;
+        let mut prelude_keepalive_sent = false;
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
         let (status, message) = loop {
             let mut chunks = body.into_data_stream();
@@ -807,6 +827,14 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
                 let (events, failure) = attempt.push(&chunk);
+                if pending.key.provider_type == "kiro" && !prelude_keepalive_sent
+                    && events.is_empty() && failure.is_none() && !attempt.committed()
+                {
+                    // Keep native/hosted streams responsive while empty lifecycle
+                    // frames remain replaceable. This carries no message identity.
+                    prelude_keepalive_sent = true;
+                    yield Ok(Bytes::from_static(b": keep-alive\n\n"));
+                }
                 for event in events { yield Ok(super::fallback_stream::encode_event(event)); }
                 if let Some(failure) = failure { break failure; }
                 if attempt.completed() && pending.segment.is_native() { return; }
@@ -858,13 +886,27 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 && (pending.key.provider_type == "kiro" || !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0)))
                 && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining()
-                && (pending.key.provider_type != "kiro" || pending.automatic.kiro_level_retries.try_retry());
+                && (pending.key.provider_type != "kiro" || (
+                    pending.automatic.kiro_level_retries.account_retry_available(
+                        usize::try_from(pending.config.account_failure_retry_limit).unwrap_or(usize::MAX).max(1))
+                    && pending.automatic.kiro_level_retries.try_retry()));
             if retry_primary {
                 // The successor was reserved before upstream dispatch, so an
                 // asynchronously finalized source already links to this Usage.
                 pending.prepare_primary_retry();
             }
             drop(chunks);
+            if pending.key.provider_type == "kiro" && !retry_primary && (pending.segments.is_empty()
+                || pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire))
+            {
+                // No successor can run. Preserve the native error's code,
+                // retry hints and status (notably timeout 504) verbatim.
+                if let Some(event) = attempt.take_failure_event() {
+                    drop(pending);
+                    yield Ok(super::fallback_stream::encode_event(event));
+                    return;
+                }
+            }
             if !pending.journal.observed.lock().contains_key(&current_id) {
                 let _ = tokio::time::timeout(Duration::from_secs(5), pending.journal.observed_notify.notified()).await;
             }
@@ -890,6 +932,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap_or_default();
             break (status, summarize_error_bytes(&bytes));
         };
+        let kiro = pending.key.provider_type == "kiro";
         let mut next = Box::pin(pending.dispatch(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), message));
         let response = loop {
             tokio::select! {
@@ -904,7 +947,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let message = serde_json::from_slice::<Value>(&bytes).ok()
                 .and_then(|value| value.pointer("/error/message").and_then(Value::as_str).map(str::to_owned))
                 .unwrap_or_else(|| "Independent model chain failed".into());
-            let value = json!({"type":"error","status":status,"error":{"type":"api_error","message":message}});
+            let kind = if kiro {
+                if status == 503 { "overloaded_error" }
+                else { llm_access_managed_protocol::error_policy::anthropic_error_kind(status) }
+            } else { "api_error" };
+            let value = json!({"type":"error","status":status,"error":{"type":kind,"message":message}});
             yield Ok(llm_access_support::sse::encode_sse(Some("error"), &value.to_string()));
             return;
         }

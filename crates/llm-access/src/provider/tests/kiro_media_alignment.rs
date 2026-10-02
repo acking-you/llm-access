@@ -57,6 +57,7 @@ async fn rejects_invalid_documents_before_upstream_even_without_strict_validatio
                 let body = String::from_utf8(body.to_vec()).expect("UTF8");
                 assert!(body.contains("document"), "{body}");
                 assert!(!body.contains(data));
+                wait_for_usage_event_count(&store, 1).await;
                 let events = store.usage_events.lock().expect("usage");
                 assert_eq!(events.len(), 1);
                 assert_eq!(events[0].status_code, 400);
@@ -106,6 +107,8 @@ async fn custom_search_tools_survive_single_and_mixed_tool_generation() {
                 tools[0]["toolSpecification"]["inputSchema"]["json"]["required"],
                 json!(["query"])
             );
+            drop(requests);
+            wait_for_usage_event_count(&store, 1).await;
             assert_eq!(store.usage_events.lock().expect("usage")[0].status_code, 200);
         }
     }
@@ -137,6 +140,7 @@ async fn unsupported_hosted_search_constraints_return_retryable_error_before_ups
                 .await
                 .expect("body");
             assert!(String::from_utf8_lossy(&body).contains("usage_id"));
+            wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("usage");
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].status_code, 503);
@@ -234,6 +238,8 @@ async fn mcp_dispatch_accepts_current_results_and_propagates_failures() {
                 requests[0].body["params"],
                 json!({"name":"web_search","arguments":{"query":"Kiro docs"}})
             );
+            drop(requests);
+            wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("usage");
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].status_code, i64::from(expected_status.as_u16()));

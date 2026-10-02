@@ -115,6 +115,7 @@ async fn assert_terminal_review_error(
             .is_empty(),
         "review capacity cannot create a content ban"
     );
+    wait_for_usage_event_count(store, 2).await;
     let events = store.usage_events.lock().expect("lock test state");
     assert_eq!(
         events.len(),
@@ -131,13 +132,27 @@ async fn assert_terminal_review_error(
         .expect("valid review rate-limit fixture");
     assert_eq!((review.status_code, source.status_code), (429, 429));
     assert!(!source.session_blocked);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(
-            source.response_body.as_deref().expect("recorded body")
-        )
-        .expect("json"),
-        super::without_usage_id(serde_json::from_slice(&body).expect("public body"))
-    );
+    if let Some(recorded) = source.response_body.as_deref() {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(recorded).expect("json"),
+            super::without_usage_id(serde_json::from_slice(&body).expect("public body"))
+        );
+    } else {
+        // The stream retry owner applies the 429 retention policy before
+        // consolidating Usage: retain the reason/diagnostics, not payloads.
+        let reason = source
+            .error_message
+            .as_deref()
+            .expect("review failure reason");
+        if diagnostic_key == "kiro_thinking_guard" {
+            assert!(reason.contains(error_code));
+        } else {
+            assert_eq!(source.error_class.as_deref(), Some("review_non_success_status"));
+            assert!(reason.contains("Codex review returned HTTP 429"));
+        }
+        assert!(source.full_request_json.is_none());
+        assert!(source.error_body.is_none());
+    }
     let diagnostics: serde_json::Value = serde_json::from_str(
         source
             .routing_diagnostics_json

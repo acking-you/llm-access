@@ -122,6 +122,7 @@ use crate::{
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
     used: AtomicU64,
+    accounts_attempted: AtomicU64,
 }
 
 impl KiroLevelRetries {
@@ -133,6 +134,20 @@ impl KiroLevelRetries {
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| (used < 3).then_some(used + 1))
             .is_ok()
+    }
+
+    pub fn account_retry_available(&self, limit: usize) -> bool {
+        self.accounts_attempted.load(Ordering::Relaxed) < limit as u64
+    }
+
+    fn record_account_attempt(&self) {
+        self.accounts_attempted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn ignore_local_rpm_attempt(&self) {
+        // Local RPM skips spend the shared retry budget, but do not count as
+        // upstream account failures. Dispatch is sequential, including MCP.
+        self.accounts_attempted.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_retry(&self) {
@@ -686,7 +701,7 @@ async fn dispatch_kiro_inner(
             &mut usage_meta,
             &serde_json::json!({
                 "codex_request_chain":automatic.chain,
-                "kiro_key_route":{"mode":"native_pool", "fallback_enabled":true},
+                "kiro_key_route":{"mode":"native_pool", "fallback_enabled":automatic.next_layer_available},
                 "codex_pool_retry":{"next_layer_available":automatic.next_layer_available},
             })
             .to_string(),
@@ -733,9 +748,9 @@ async fn dispatch_kiro_inner(
             "route is not configured",
         ));
     }
-    if automatic.is_some() {
+    if let Some(automatic) = &automatic {
         merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
-            "kiro_key_route":{"mode":"native_pool", "fallback_enabled":true, "capture_success_details":routes[0].full_request_logging_enabled},
+            "kiro_key_route":{"mode":"native_pool", "fallback_enabled":automatic.next_layer_available, "capture_success_details":routes[0].full_request_logging_enabled},
         }).to_string());
     }
     let rpm_started = Instant::now();
@@ -1431,7 +1446,6 @@ async fn dispatch_kiro_inner(
     }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
-    let mut attempted_identities = HashSet::new();
     let mut capability_failures = Vec::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
     let preferred_account_name = affinity_session_id
@@ -1485,7 +1499,7 @@ async fn dispatch_kiro_inner(
             },
         };
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
-        attempted_identities.insert(route.routing_identity.clone());
+        usage_meta.kiro_level_retries.record_account_attempt();
         if let Some(automatic) = &automatic {
             automatic
                 .pool
@@ -1504,7 +1518,9 @@ async fn dispatch_kiro_inner(
                     &mut failed_accounts,
                     &selected_routing_identity,
                 );
-                if attempted_identities.len() < account_attempt_limit
+                if usage_meta
+                    .kiro_level_retries
+                    .account_retry_available(account_attempt_limit)
                     && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
                     && usage_meta.kiro_level_retries.try_retry()
                 {
@@ -1547,7 +1563,9 @@ async fn dispatch_kiro_inner(
                         &mut failed_accounts,
                         &selected_routing_identity,
                     );
-                    if attempted_identities.len() < account_attempt_limit
+                    if usage_meta
+                        .kiro_level_retries
+                        .account_retry_available(account_attempt_limit)
                         && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
                         && usage_meta.kiro_level_retries.try_retry()
                     {
@@ -1586,7 +1604,9 @@ async fn dispatch_kiro_inner(
                 &mut failed_accounts,
                 &selected_routing_identity,
             );
-            if attempted_identities.len() < account_attempt_limit
+            if usage_meta
+                .kiro_level_retries
+                .account_retry_available(account_attempt_limit)
                 && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
                 && usage_meta.kiro_level_retries.try_retry()
             {
@@ -1866,7 +1886,7 @@ async fn dispatch_kiro_inner(
             Err(failure) => {
                 record_kiro_auth_refresh_failure_diagnostics(&mut usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
-                    attempted_identities.remove(&route.routing_identity);
+                    usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
                 }
                 if failure.status == StatusCode::TOO_MANY_REQUESTS
                     && matches!(failure.kind, KiroRouteFailureKind::RateLimited { .. })
@@ -1883,7 +1903,9 @@ async fn dispatch_kiro_inner(
                 )
                 .await;
                 if should_failover
-                    && attempted_identities.len() < account_attempt_limit
+                    && usage_meta
+                        .kiro_level_retries
+                        .account_retry_available(account_attempt_limit)
                     && usage_meta.kiro_level_retries.try_retry()
                 {
                     usage_meta.mark_failover();
@@ -2050,7 +2072,9 @@ async fn dispatch_kiro_inner(
                 )
                 .await;
                 let will_failover = should_failover
-                    && attempted_identities.len() < account_attempt_limit
+                    && usage_meta
+                        .kiro_level_retries
+                        .account_retry_available(account_attempt_limit)
                     && usage_meta.kiro_level_retries.try_retry();
                 if let Some(runtime_failure) = runtime_failure.as_ref() {
                     let runtime_attempt =
@@ -2282,7 +2306,6 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
 
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
-    let mut attempted_identities = HashSet::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
     let preferred_account_name = affinity_session_id
         .as_deref()
@@ -2335,7 +2358,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
             },
         };
         usage_meta.add_routing_wait(clamp_duration_ms(route_started.elapsed()));
-        attempted_identities.insert(route.routing_identity.clone());
+        usage_meta.kiro_level_retries.record_account_attempt();
         let selected_routing_identity = route.routing_identity.clone();
         let route = match hydrate_kiro_route_for_dispatch(route, route_store.as_ref()).await {
             Ok(route) => route,
@@ -2346,7 +2369,9 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                     &mut failed_accounts,
                     &selected_routing_identity,
                 );
-                if attempted_identities.len() < account_attempt_limit
+                if usage_meta
+                    .kiro_level_retries
+                    .account_retry_available(account_attempt_limit)
                     && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
                     && usage_meta.kiro_level_retries.try_retry()
                 {
@@ -2429,7 +2454,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                     &failure,
                 );
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
-                    attempted_identities.remove(&route.routing_identity);
+                    usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
                 }
                 if failure.status == StatusCode::TOO_MANY_REQUESTS
                     && matches!(failure.kind, KiroRouteFailureKind::RateLimited { .. })
@@ -2446,7 +2471,9 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 )
                 .await;
                 if should_failover
-                    && attempted_identities.len() < account_attempt_limit
+                    && usage_meta
+                        .kiro_level_retries
+                        .account_retry_available(account_attempt_limit)
                     && usage_meta.kiro_level_retries.try_retry()
                 {
                     usage_meta.adopt_retry_from_route(&route_usage_meta.retry);

@@ -88,7 +88,13 @@ async fn consume(
             .expect("write notification");
         tokio::select! {
             _ = started.notified() => {},
-            end = body.next() => panic!("write should be blocked: {end:?}"),
+            end = body.next() => {
+                // The consolidated stream owner may finish the client body
+                // while its single Usage write is still in progress.
+                assert!(kiro && end.is_none(), "write should be blocked: {end:?}");
+                tokio::time::timeout(Duration::from_secs(3), started.notified())
+                    .await.expect("consolidated write started");
+            },
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("write did not start"),
         }
     }

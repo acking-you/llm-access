@@ -16406,6 +16406,7 @@ async fn kiro_stream_policy_fallback_prepare_failure_returns_bad_gateway() {
         .lock()
         .expect("moderation records")
         .is_empty());
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 502);
@@ -16689,6 +16690,7 @@ async fn kiro_stream_refusal_returns_forbidden_and_bans_session() {
     assert_eq!(records[0].session_id, session_id);
     assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
     drop(records);
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 403);
@@ -16762,10 +16764,12 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
         2
     );
     drop(requests);
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
-    assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(events[0].model.as_deref(), Some("claude-opus-5"));
+    assert_eq!(request_attempts(&events[0])[0]["model"], "claude-opus-4-6");
     let diagnostics = events[0]
         .routing_diagnostics_json
         .as_deref()
@@ -16928,11 +16932,13 @@ async fn kiro_stream_policy_fallback_survives_exhausted_same_account_retry_budge
         4
     );
     drop(requests);
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
     assert!(!events[0].session_blocked);
-    assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(events[0].model.as_deref(), Some("claude-opus-5"));
+    assert_eq!(request_attempts(&events[0])[0]["model"], "claude-opus-4-6");
     assert!(events[0].retry.same_account_retry_count >= 3);
     assert!(events[0]
         .retry
@@ -18875,6 +18881,7 @@ async fn kiro_dispatch_preflights_content_length_without_upstream_or_billing() {
         .lock()
         .expect("captured requests")
         .is_empty());
+    wait_for_usage_event_count(&store, 5).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 5);
     for event in events.iter() {
@@ -18887,7 +18894,7 @@ async fn kiro_dispatch_preflights_content_length_without_upstream_or_billing() {
         assert_eq!(event.timing.upstream_headers_ms, None);
         assert_eq!(event.retry.same_account_retry_count, 0);
         assert_eq!(event.quota_failover_count, 0);
-        assert!(event.client_request_body_json.is_some());
+        assert!(event.client_request_body_json.is_some() || event.full_request_json.is_some());
         let diagnostics: serde_json::Value = serde_json::from_str(
             event
                 .routing_diagnostics_json
@@ -19020,6 +19027,7 @@ async fn kiro_dispatch_maps_stream_upstream_content_length_errors_to_json_prompt
         "Prompt is too long: 1000001 tokens > 1000000 tokens for the model context window.",
     )
     .await;
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 413);
@@ -19110,6 +19118,7 @@ async fn kiro_dispatch_maps_stream_content_length_exception_to_json_prompt_too_l
         "Prompt is too long: 1000001 tokens > 1000000 tokens for the model context window.",
     )
     .await;
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 413);
@@ -19155,6 +19164,7 @@ async fn kiro_dispatch_buffers_split_stream_content_length_exception_before_sse(
         "Prompt is too long: 1000001 tokens > 1000000 tokens for the model context window.",
     )
     .await;
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 413);
@@ -19399,6 +19409,7 @@ async fn kiro_dispatch_retries_modeled_stream_error_before_stream_completion() {
     assert!(body.contains("event: message_stop"));
     assert!(!body.contains("temporarily unavailable"));
     assert_eq!(captured.requests.lock().expect("requests").len(), 2);
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].retry.same_account_retry_count, 1);
@@ -19483,6 +19494,7 @@ async fn kiro_dispatch_fails_over_generic_temporary_model_exception() {
     ]);
     drop(requests);
 
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
@@ -19702,6 +19714,7 @@ async fn kiro_dispatch_surfaces_classified_retry_when_no_fallback_account_exists
     assert!(cooldown.remaining <= Duration::from_secs(30));
     assert!(cooldown.remaining >= Duration::from_secs(25));
 
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 502);
@@ -19829,6 +19842,7 @@ async fn kiro_dispatch_routes_replayed_request_away_from_partial_output_failure(
     ]);
     drop(requests);
 
+    wait_for_usage_event_count(&store, 2).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].status_code, 502);
@@ -19955,6 +19969,8 @@ async fn kiro_dispatch_fails_over_after_empty_stream_retries_exhausted() {
         "Bearer kiro-success-token".to_string(),
     ]);
 
+    drop(requests);
+    wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);

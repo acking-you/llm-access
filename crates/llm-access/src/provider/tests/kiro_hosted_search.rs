@@ -169,6 +169,8 @@ async fn hosted_search_runs_native_mcp_loop_and_aggregates_usage() {
         assert!(requests
             .iter()
             .all(|r| r.authorization.as_deref() == Some("Bearer kiro-upstream-token")));
+        drop(requests);
+        wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("usage");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id, id);
@@ -210,6 +212,7 @@ async fn hosted_search_keeps_client_tools_and_bounds_searches() {
         } else {
             assert!(body.to_string().contains("max_uses_exceeded"));
         }
+        wait_for_usage_event_count(&store, 1).await;
         assert_eq!(store.usage_events.lock().expect("usage").len(), 1);
         server.abort();
     }
@@ -240,6 +243,7 @@ async fn hosted_search_mcp_failure_is_recorded_once_without_fabricating_answer()
             assert!(!body.contains("event: message_stop"));
         }
         assert_eq!(fixture.turns.load(Ordering::SeqCst), 1);
+        wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("usage");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status_code, 502);
@@ -301,7 +305,7 @@ async fn hosted_search_stream_starts_before_the_first_model_turn_finishes() {
         .expect("stream start")
         .expect("frame")
         .expect("bytes");
-    assert!(String::from_utf8_lossy(&first).contains("message_start"));
+    assert!(String::from_utf8_lossy(&first).contains(": keep-alive"));
     drop(stream);
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage");
@@ -329,6 +333,7 @@ async fn hosted_search_auto_can_answer_without_executing_search() {
         assert!(!String::from_utf8_lossy(&bytes).contains("srvtoolu_"));
         assert_eq!(fixture.turns.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.searches.load(Ordering::SeqCst), 0);
+        wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("usage");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status_code, 200);

@@ -12,6 +12,7 @@ pub(super) struct Outcome {
     streaming: bool,
     finished_at: Option<Instant>,
     first_output_ms: Option<i64>,
+    bytes_streamed: i64,
 }
 
 impl Default for Outcome {
@@ -22,6 +23,7 @@ impl Default for Outcome {
             streaming: false,
             finished_at: None,
             first_output_ms: None,
+            bytes_streamed: 0,
         }
     }
 }
@@ -67,11 +69,25 @@ impl Completion {
             while let Some(chunk) = chunks.next().await {
                 match chunk {
                     Ok(chunk) => {
+                        {
+                            let mut outcome = self.store.outcome.lock();
+                            outcome.bytes_streamed = outcome.bytes_streamed.saturating_add(
+                                i64::try_from(chunk.len()).unwrap_or(i64::MAX));
+                        }
                         match decoder.push(&chunk) {
                             Ok(events) => for event in events {
                                 use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
+                                let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                                 match classify_sse_attempt(&event, Default::default(), false) {
-                                    SsePreludeDecision::Failure(status, message) => failure = Some((status, message)),
+                                    SsePreludeDecision::Failure(status, message) => {
+                                        // The Kiro relay embeds a terminal HTTP failure's
+                                        // status when that response arrives after SSE started.
+                                        let status = if self.store.base.provider_type == ProviderType::Kiro {
+                                            value["status"].as_u64().filter(|status| (400..=599).contains(status))
+                                                .map_or(status, |status| status as u16)
+                                        } else { status };
+                                        failure = Some((status, message));
+                                    },
                                     SsePreludeDecision::Commit if !output_observed => {
                                         output_observed = true;
                                         self.store.outcome.lock().first_output_ms = Some(
@@ -79,7 +95,6 @@ impl Completion {
                                     },
                                     _ => {},
                                 }
-                                let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                                 let kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("");
                                 completed |= matches!(kind, "response.completed" | "message_stop") || event.data.trim() == "[DONE]";
                                 if kind == "response.incomplete" {
@@ -235,6 +250,7 @@ impl ChainStore {
             event.timing.stream_finish_ms = event.timing.latency_ms;
             event.stream.stream_completed_cleanly = Some(outcome.status < 400);
             event.stream.downstream_disconnect = Some(outcome.status == 499);
+            event.stream.bytes_streamed = Some(outcome.bytes_streamed);
         }
         if let Some(error) = &outcome.error {
             event.error_message = Some(error.clone());
@@ -268,6 +284,19 @@ impl ChainStore {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        if outcome.streaming {
+            // A provider finalizer can be dropped by the relay after its
+            // terminal frame. The client-facing outcome owns this reason.
+            if outcome.status >= 400 {
+                diagnostics["downstream_disconnect_reason"] = json!(if outcome.status == 499 {
+                    "client_disconnect"
+                } else {
+                    "internal_stream_error"
+                });
+            } else if let Some(object) = diagnostics.as_object_mut() {
+                object.remove("downstream_disconnect_reason");
+            }
+        }
         let key = accounting
             .deltas
             .pop()

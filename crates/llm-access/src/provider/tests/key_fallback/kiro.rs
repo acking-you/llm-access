@@ -16,6 +16,9 @@ enum Fault {
     TextTruncated,
     TextServiceError,
     TextTransportError,
+    PreludeTimeout,
+    PreludeServiceError,
+    PreludeCapacityError,
 }
 
 async fn fixture_response(fault: Fault) -> Response {
@@ -36,6 +39,28 @@ async fn fixture_response(fault: Fault) -> Response {
         Fault::HeadersTimeout => {
             tokio::time::sleep(Duration::from_secs(1)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
+        },
+        Fault::PreludeTimeout | Fault::PreludeServiceError | Fault::PreludeCapacityError => {
+            let stream = async_stream::stream! {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
+                    "metadataEvent", &json!({}),
+                )));
+                // Pass preflight without committing any user-visible output.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                match fault {
+                    Fault::PreludeTimeout => tokio::time::sleep(Duration::from_secs(1)).await,
+                    Fault::PreludeServiceError => yield Ok(Bytes::from(kiro_event_frame(
+                        "serviceUnavailableError", &json!({"message":"temporarily unavailable"}),
+                    ))),
+                    Fault::PreludeCapacityError => yield Ok(Bytes::from(kiro_model_temporarily_unavailable_frame())),
+                    _ => unreachable!(),
+                }
+            };
+            (
+                [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
         },
         Fault::TextTruncated | Fault::TextServiceError | Fault::TextTransportError => {
             let stream = async_stream::stream! {
@@ -826,6 +851,22 @@ async fn exercise_native_pool(
     blocked_rpm: usize,
     request: Request<Body>,
 ) -> (Vec<String>, Vec<serde_json::Value>, llm_access_core::usage::UsageEvent) {
+    exercise_native_pool_with_config(faults, blocked_rpm, request, Default::default()).await
+}
+
+#[derive(Default)]
+struct NativePoolConfig {
+    fallback: Option<CodexFallbackConfig>,
+    account_limit: Option<u64>,
+    failure_status: Option<i64>,
+}
+
+async fn exercise_native_pool_with_config(
+    faults: Vec<Fault>,
+    blocked_rpm: usize,
+    request: Request<Body>,
+    config: NativePoolConfig,
+) -> (Vec<String>, Vec<serde_json::Value>, llm_access_core::usage::UsageEvent) {
     let native_calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let calls = native_calls.clone();
     let mcp = request.headers().contains_key("x-test-mcp");
@@ -867,6 +908,20 @@ async fn exercise_native_pool(
     };
     let managed_calls = fixture.calls.clone();
     let (mut state, store, fallback) = setup(fixture).await;
+    if let Some(config) = config.fallback {
+        *store.codex_fallback.lock().expect("fallback config") = config;
+    }
+    if let Some(limit) = config.account_limit {
+        let mut runtime = state
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await
+            .expect("runtime");
+        runtime.account_failure_retry_limit = limit;
+        state.admin_config_store = Arc::new(StaticAdminConfigStore {
+            config: runtime,
+        });
+    }
     let routes = (0..5)
         .map(|index| {
             let name = format!("native-{index}");
@@ -900,14 +955,30 @@ async fn exercise_native_pool(
             .await
             .expect("bounded stream")
             .expect("body");
-    assert!(
-        !String::from_utf8_lossy(&body).contains("event: error"),
+    assert_eq!(
+        String::from_utf8_lossy(&body).contains("event: error"),
+        config.failure_status.is_some(),
         "{}",
         String::from_utf8_lossy(&body)
     );
+    if String::from_utf8_lossy(&body).contains("event: message_start") {
+        assert_eq!(
+            String::from_utf8_lossy(&body)
+                .matches("event: message_start")
+                .count(),
+            1
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&body)
+                .matches("event: message_stop")
+                .count(),
+            1
+        );
+    }
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage").clone();
     assert_eq!(events.len(), 1, "one consolidated Usage for all retries and nodes");
+    assert_eq!(events[0].status_code, config.failure_status.unwrap_or(200));
     let native = native_calls.lock().expect("native calls").clone();
     let managed = managed_calls
         .lock()
@@ -919,6 +990,160 @@ async fn exercise_native_pool(
     fallback.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     (native, managed, events.into_iter().next().expect("usage"))
+}
+
+#[tokio::test]
+async fn kiro_preoutput_stream_failure_rotates_without_model_fallback_config() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for fault in [Fault::PreludeTimeout, Fault::PreludeCapacityError, Fault::PreludeServiceError] {
+        let mut faults = vec![fault];
+        if matches!(fault, Fault::PreludeServiceError) {
+            faults.extend([fault, fault]);
+        }
+        faults.push(Fault::Success);
+        let (native, managed, usage) =
+            exercise_native_pool_with_config(faults, 0, kiro_request(true), NativePoolConfig {
+                fallback: Some(CodexFallbackConfig {
+                    enabled: false,
+                    targets: vec![],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await;
+        let expected = if matches!(fault, Fault::PreludeServiceError) {
+            vec!["Bearer token-0", "Bearer token-0", "Bearer token-0", "Bearer token-1"]
+        } else {
+            vec!["Bearer token-0", "Bearer token-1"]
+        };
+        assert_eq!(native, expected, "{fault:?}");
+        assert!(managed.is_empty());
+        assert_eq!(usage.status_code, 200);
+        assert_eq!(usage.account_name.as_deref(), Some("native-1"));
+    }
+}
+
+#[tokio::test]
+async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for account_limit in [1, 2, 10] {
+        let (native, managed, usage) = exercise_native_pool_with_config(
+            vec![Fault::PreludeTimeout],
+            0,
+            kiro_request(true),
+            NativePoolConfig {
+                fallback: Some(CodexFallbackConfig {
+                    enabled: false,
+                    targets: vec![],
+                    ..Default::default()
+                }),
+                account_limit: Some(account_limit),
+                failure_status: Some(504),
+            },
+        )
+        .await;
+        let expected: Vec<_> = (0..account_limit.min(4))
+            .map(|index| format!("Bearer token-{index}"))
+            .collect();
+        assert_eq!(native, expected);
+        assert!(managed.is_empty());
+        assert_eq!(request_attempts(&usage).len(), expected.len());
+    }
+    // The next dispatch's HTTP retry loop must share the account limit too.
+    let (native, managed, usage) = exercise_native_pool_with_config(
+        vec![Fault::PreludeTimeout, Fault::Http(429, "rate limit exceeded")],
+        0,
+        kiro_request(true),
+        NativePoolConfig {
+            account_limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(native, ["Bearer token-0", "Bearer token-1"]);
+    assert_eq!(managed.len(), 1);
+    let attempts = request_attempts(&usage);
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[1]["status_code"], 429);
+
+    // With no external node, the second account's HTTP failure is emitted
+    // inside the open SSE stream without losing its original status.
+    for status in [429, 503, 504] {
+        let (native, managed, usage) = exercise_native_pool_with_config(
+            vec![Fault::PreludeTimeout, Fault::Http(status, "temporary upstream failure")],
+            0,
+            kiro_request(true),
+            NativePoolConfig {
+                fallback: Some(CodexFallbackConfig {
+                    targets: vec![],
+                    ..Default::default()
+                }),
+                account_limit: Some(2),
+                failure_status: Some(i64::from(status)),
+            },
+        )
+        .await;
+        assert_eq!(native[0], "Bearer token-0");
+        assert!(native[1..].iter().all(|auth| auth == "Bearer token-1"));
+        assert!(native.len() <= 4);
+        assert!(managed.is_empty());
+        assert_eq!(request_attempts(&usage).len(), 2);
+    }
+
+    // A local RPM rejection is not an upstream account failure.
+    let (native, managed, _) = exercise_native_pool_with_config(
+        vec![Fault::Success],
+        1,
+        kiro_request(true),
+        NativePoolConfig {
+            account_limit: Some(1),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(native, ["Bearer token-1"]);
+    assert!(managed.is_empty());
+}
+
+#[tokio::test]
+async fn kiro_preoutput_account_rotation_precedes_external_model_fallback() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (native, managed, usage) =
+        exercise_native_pool(vec![Fault::PreludeTimeout], 0, kiro_request(true)).await;
+    assert_eq!(native, ["Bearer token-0", "Bearer token-1", "Bearer token-2", "Bearer token-3"]);
+    assert_eq!(managed.len(), 1);
+    let attempts = request_attempts(&usage);
+    assert_eq!(attempts.len(), 5);
+    for attempt in &attempts[..4] {
+        assert_eq!(attempt["status_code"], 504);
+    }
+    assert_eq!(attempts[4]["status_code"], 200);
+}
+
+#[tokio::test]
+async fn kiro_unmatched_fallback_model_still_rotates_native_accounts() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let mut config = explicit_kiro_graph(false, false);
+    let graph = config.graph.as_mut().expect("graph");
+    graph.start_from_graph = false;
+    for stage in &mut graph.stages {
+        for node in &mut stage.nodes {
+            node.models[0].model = "claude-sonnet-4-6".into();
+        }
+    }
+    let (native, managed, _) = exercise_native_pool_with_config(
+        vec![Fault::PreludeTimeout, Fault::Success],
+        0,
+        kiro_request(true),
+        NativePoolConfig {
+            fallback: Some(config),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(native, ["Bearer token-0", "Bearer token-1"]);
+    assert!(managed.is_empty());
 }
 
 #[tokio::test]
