@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use llm_access_codex::request::{
-    prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
+    apply_cpa_request_identity, prepare_gateway_request_from_bytes_with_policy, CodexRequestPolicy,
 };
 use llm_access_core::store::{AdminRuntimeConfig, AuthenticatedKey};
 use serde_json::{json, Value};
@@ -18,13 +18,14 @@ use super::super::{
     codex_content_review::{
         apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
     },
+    codex_session_affinity::CodexAffinityRuntimeConfig,
     codex_sse::record_codex_preflight_failure,
     errors::codex_surface_error_response,
     limiter::{codex_key_limit_message, try_acquire_key_permit},
     structured_review::ReviewFailure,
     usage_meta::{capture_error_message, capture_response_body, merge_routing_diagnostics_json},
-    CodexPreflightFailureRecord, LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata,
-    StructuredReviewContext,
+    CodexCallerCredential, CodexPreflightFailureRecord, LimitPermit, ProviderDispatchDeps,
+    ProviderUsageMetadata, StructuredReviewContext,
 };
 use crate::moderation::{
     enforce_existing_moderation_ban, moderation_blocked_message,
@@ -185,6 +186,43 @@ async fn check_inner(
             .ok_or_else(|| {
                 (StatusCode::SERVICE_UNAVAILABLE, "Graph key policy is unavailable".into())
             })?;
+        // Graph admission runs before native dispatch. Resolve the same CPA
+        // identity here so headerless clients and prompt-cache sessions can
+        // enter review even when a custom service is the first/only node.
+        let identities = Arc::clone(&deps.codex_session_capacity.identities);
+        identities
+            .configure(CodexAffinityRuntimeConfig::from_admin_config(config).identity_config());
+        deps.codex_session_capacity
+            .restore(deps.control_store.as_ref())
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "Codex graph session restore failed");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Codex session identities could not be restored".into(),
+                )
+            })?;
+        let prepared = {
+            let credential = parts
+                .extensions
+                .get::<CodexCallerCredential>()
+                .map(|credential| credential.0.clone())
+                .unwrap_or_else(|| key.key_id.clone());
+            let headers = parts.headers.clone();
+            super::cpu::run(move || {
+                let mut prepared = prepared;
+                apply_cpa_request_identity(
+                    &mut prepared,
+                    &credential,
+                    &headers,
+                    &mut identities.scope(),
+                )?;
+                Ok(prepared)
+            })
+            .await
+            .and_then(std::convert::identity)
+            .map_err(|e| (e.status, e.message))?
+        };
         let session = prepared.resolved_session_id.as_deref();
         if let ModerationDecision::Block {
             review_id,
@@ -239,8 +277,7 @@ async fn check_inner(
             .await
             .map_err(|e| (e.status, e.message))?
         };
-        let parent = llm_access_codex::request::resolve_codex_thread_id(&parts.headers)
-            .or_else(|| session.map(str::to_owned));
+        let parent = prepared.affinity_thread_id.as_deref().or(session);
         match apply_codex_content_reviews(
             [ordinary, dynamic],
             &deps.moderation_gate,
@@ -248,14 +285,12 @@ async fn check_inner(
             CodexContentReviewInput {
                 client_body: body,
                 normalized_body: &prepared.request_body,
-                source_identity: session.zip(parent.as_deref()).map(
-                    |(session_id, parent_thread_id)| {
-                        super::super::structured_review::ReviewSourceIdentity {
-                            session_id,
-                            parent_thread_id,
-                        }
-                    },
-                ),
+                source_identity: session.zip(parent).map(|(session_id, parent_thread_id)| {
+                    super::super::structured_review::ReviewSourceIdentity {
+                        session_id,
+                        parent_thread_id,
+                    }
+                }),
                 excluded_codex_account_name: None,
             },
             deps,

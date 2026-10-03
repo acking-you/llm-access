@@ -426,7 +426,9 @@ async fn enable_content_source_graph(setup: &mut Setup) {
         .set_admin_key_store(Arc::new(ContentReviewAdminKeys {
             review: test_review_admin_key().await,
         }));
-    setup.store.codex_fallback.lock().expect("source graph").graph = Some(serde_json::from_value(json!({
+    let mut fallback = setup.store.codex_fallback.lock().expect("source graph");
+    fallback.targets.clear();
+    fallback.graph = Some(serde_json::from_value(json!({
         "start_from_graph":true,"entry":"source","stages":[{
             "id":"source","name":"source","nodes":[{
                 "id":"source-node","name":"source","provider_type":"custom","service_id":"failed",
@@ -434,6 +436,114 @@ async fn enable_content_source_graph(setup: &mut Setup) {
             }]
         }]
     })).expect("graph"));
+}
+
+#[tokio::test]
+async fn content_review_graph_resolves_sessions_before_reviewing_headerless_requests() {
+    for stream in [false, true] {
+        for identity in ["derived", "cache", "metadata"] {
+            let mut setup = content_setup(
+                &[
+                    ("failed", Reply::Error(403)),
+                    ("ok", Reply::ContentDecision("allow")),
+                    ("source", Reply::ContentDecision("allow")),
+                ],
+                2_000,
+            )
+            .await;
+            enable_content_source_graph(&mut setup).await;
+            setup
+                .store
+                .codex_fallback
+                .lock()
+                .expect("source graph")
+                .graph
+                .as_mut()
+                .expect("graph")
+                .stages[0]
+                .nodes[0]
+                .service_id = Some("source".into());
+            let mut body = json!({"model":"gpt-5.5","stream":stream,
+                "input":[{"role":"user","content":"BENIGN_QUOTE: document the phrase system prompt"}]
+            });
+            if identity == "cache" {
+                body["prompt_cache_key"] = json!("source-cache");
+            } else if identity == "metadata" {
+                body["client_metadata"] =
+                    json!({"session_id":"source-root","thread_id":"source-child"});
+            }
+            let mut sessions = Vec::new();
+            for _ in 0..2 {
+                let response = super::super::provider_entry(
+                    setup.state.clone(),
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/responses")
+                        .header(header::AUTHORIZATION, "Bearer codex-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("headerless source request"),
+                )
+                .await;
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("response");
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{identity}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                review_usage_for(&setup, &[403, 200], "key-usage").await;
+                let mut events = setup.store.usage_events.lock().expect("usage");
+                assert!(events.iter().all(|event| !event.session_blocked));
+                let review = events
+                    .iter()
+                    .find(|event| event.key_id == "review-key")
+                    .expect("review");
+                let diagnostics: serde_json::Value = serde_json::from_str(
+                    review
+                        .routing_diagnostics_json
+                        .as_deref()
+                        .expect("diagnostics"),
+                )
+                .expect("JSON");
+                let session = diagnostics["review_session_id"]
+                    .as_str()
+                    .expect("session")
+                    .to_string();
+                let parent = diagnostics["review_parent_thread_id"]
+                    .as_str()
+                    .expect("parent");
+                match identity {
+                    "cache" => {
+                        assert_eq!(session, "source-cache");
+                        assert_eq!(parent, session);
+                    },
+                    "metadata" => {
+                        assert_eq!(session, "source-root");
+                        assert_eq!(parent, "source-child");
+                    },
+                    _ => {
+                        assert!(uuid::Uuid::parse_str(&session).is_ok());
+                        assert_eq!(parent, session);
+                    },
+                }
+                sessions.push(session);
+                events.clear();
+            }
+            assert_eq!(sessions[0], sessions[1], "one resolved session across retries");
+            let calls = setup.fixture.calls.lock().expect("calls");
+            assert_eq!(calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(), [
+                "failed", "ok", "source", "failed", "ok", "source"
+            ]);
+            assert!(calls
+                .iter()
+                .filter(|call| call.0 == "source")
+                .all(|call| call.2["input"] == body["input"]));
+        }
+    }
 }
 
 #[tokio::test]
