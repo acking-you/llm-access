@@ -49,24 +49,27 @@ eligible 504 failures. A classified account/service 403 follows the node's retry
 and fallback status lists; content-policy denials remain terminal. Existing
 provider-specific billing rules are unchanged.
 
-Thinking Guard always sends `codex-auto-review` through the dedicated Codex
+Thinking Guard and Codex content review send `codex-auto-review` through the dedicated Codex
 review Key (`kiro_thinking_guard_codex_key_id`), using that Key's configured
 graph/chain. Its model rules must accept `codex-auto-review`; aliases remain
-local to each node. Enabling the source Kiro Key's inference fallback does not
-change the review Key or bypass Thinking Guard.
+local to each node. The source Key's inference fallback does not change the
+review Key, model eligibility, or review routing.
 
-Each Thinking Guard review node has a complete request budget of
+Each structured-review node has a complete request budget of
 `min(kiro_thinking_guard_timeout_ms, 10000)` milliseconds. The native account
 pool counts as one node. Admission, headers, the complete result body, account
 or managed-route retries, and retry backoff share this budget. Expiry cancels
 the attempt and advances to the next eligible node, even if the ordinary node
 policy retries or stops on 504. There is no whole-chain replay or shared timeout
-that cuts off later nodes' budgets. Ordinary inference and Codex content review
-retain their existing timeouts. A final HTTP failure is returned with its status
-(and Retry-After for 429), without sending the original request to Kiro or
-creating a content ban. Missing configuration or an invalid review decision
-retains the existing fail-closed preset response. Review attempts share one
-nested Usage record, separate from the source Kiro request's record.
+that cuts off later nodes' budgets. Ordinary inference retains its existing
+timeouts. A final HTTP failure is returned with its status (and Retry-After for
+429), without sending the original request to its inference provider or creating
+a content ban. Content-review transport failures never become keyword-based
+bans; a validated blocking decision still applies the existing content policy.
+Missing configuration or an invalid decision remains fail-closed: content review
+returns an error, while Thinking Guard retains its preset response. Review
+attempts share one nested Usage record under the dedicated review Key, separate
+from the source request's record, including synthetic pre-dispatch failures.
 
 Graph routing applies to the existing supported POST inference, compact and
 Guardian endpoints. Model discovery and independently deployed image/other

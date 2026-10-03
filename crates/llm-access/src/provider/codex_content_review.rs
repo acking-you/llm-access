@@ -196,7 +196,6 @@ pub(super) enum CodexContentGate {
 pub(super) enum ModerationBlockSource {
     ExistingBan,
     Reviewed,
-    ReviewerUnavailable,
 }
 
 impl ModerationBlockSource {
@@ -354,62 +353,16 @@ pub(super) async fn apply_codex_content_reviews(
             });
             if let Some(response) = &failure.terminal_response {
                 response.annotate_diagnostics(&mut diagnostics["codex_content_review"]);
-                return CodexContentGate::ReviewFailed {
-                    review_id: candidate.review_id.clone(),
-                    failure,
-                    diagnostics,
-                };
             }
-            // A matched keyword is the explicit local policy fallback when the
-            // semantic reviewer is unavailable. Keep the request fail-closed,
-            // but return the normal policy block instead of a transient 503.
-            let review_id = candidate.review_id.clone();
-            if allows_policy_fallback(failure.kind) {
-                let committed =
-                    match commit_reviewed_moderation_block(gate, *candidate, false).await {
-                        Ok(committed) => committed,
-                        Err(error) => {
-                            return CodexContentGate::ReviewFailed {
-                                review_id,
-                                failure: ReviewFailure {
-                                    kind: "review_persistence_failed",
-                                    message: error.to_string(),
-                                    should_record_synthetic_usage: false,
-                                    terminal_response: None,
-                                },
-                                diagnostics,
-                            };
-                        },
-                    };
-                if let Some(review_id) = committed {
-                    if let Some(review) = diagnostics
-                        .get_mut("codex_content_review")
-                        .and_then(Value::as_object_mut)
-                    {
-                        review.insert(
-                            "review_action".to_string(),
-                            Value::String("block".to_string()),
-                        );
-                        review.insert("review_fallback".to_string(), Value::Bool(true));
-                    }
-                    return CodexContentGate::Block {
-                        review_id,
-                        diagnostics: Some(diagnostics),
-                        source: ModerationBlockSource::ReviewerUnavailable,
-                    };
-                }
-            }
+            // Transport or reviewer failures keep this request fail-closed,
+            // but cannot become a semantic decision or persist a session ban.
             CodexContentGate::ReviewFailed {
-                review_id,
+                review_id: candidate.review_id.clone(),
                 failure,
                 diagnostics,
             }
         },
     }
-}
-
-fn allows_policy_fallback(kind: &str) -> bool {
-    matches!(kind, "review_non_success_status" | "review_response_read_failed" | "review_timeout")
 }
 
 struct ReviewEvidence {

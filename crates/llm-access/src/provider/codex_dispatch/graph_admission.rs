@@ -21,7 +21,8 @@ use super::super::{
     codex_sse::record_codex_preflight_failure,
     errors::codex_surface_error_response,
     limiter::{codex_key_limit_message, try_acquire_key_permit},
-    usage_meta::{capture_error_message, merge_routing_diagnostics_json},
+    structured_review::ReviewFailure,
+    usage_meta::{capture_error_message, capture_response_body, merge_routing_diagnostics_json},
     CodexPreflightFailureRecord, LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata,
     StructuredReviewContext,
 };
@@ -36,6 +37,22 @@ use crate::moderation::{
 pub(in crate::provider) struct GraphAdmitted {
     pub permit: Arc<LimitPermit>,
     pub diagnostics: Value,
+}
+
+struct AdmissionFailure {
+    status: StatusCode,
+    message: String,
+    review: Option<Box<ReviewFailure>>,
+}
+
+impl From<(StatusCode, String)> for AdmissionFailure {
+    fn from((status, message): (StatusCode, String)) -> Self {
+        Self {
+            status,
+            message,
+            review: None,
+        }
+    }
 }
 
 pub(in crate::provider) async fn check(
@@ -58,9 +75,29 @@ pub(in crate::provider) async fn check(
     let result = check_inner(key, parts, body, config, deps, &endpoint, &mut meta).await;
     match result {
         Ok(admitted) => Ok(admitted),
-        Err((status, message)) => {
-            capture_error_message(&mut meta, &message);
-            meta.capture_error_class("graph_admission_rejected");
+        Err(failure) => {
+            let AdmissionFailure {
+                status,
+                message,
+                review,
+            } = failure;
+            capture_error_message(
+                &mut meta,
+                review
+                    .as_ref()
+                    .map_or(message.as_str(), |failure| failure.message.as_str()),
+            );
+            meta.capture_error_class(
+                review
+                    .as_ref()
+                    .map_or("graph_admission_rejected", |failure| failure.kind),
+            );
+            if let Some(response) = review
+                .as_ref()
+                .and_then(|failure| failure.terminal_response.as_ref())
+            {
+                capture_response_body(&mut meta, &String::from_utf8_lossy(&response.body));
+            }
             meta.client_request_body_json = Some(body.clone());
             record_codex_preflight_failure(CodexPreflightFailureRecord {
                 control_store: deps.control_store.as_ref(),
@@ -73,7 +110,12 @@ pub(in crate::provider) async fn check(
                 meta: &mut meta,
             })
             .await;
-            Err(codex_surface_error_response(&endpoint, status, &message))
+            Err(review
+                .and_then(|failure| failure.terminal_response)
+                .map_or_else(
+                    || codex_surface_error_response(&endpoint, status, &message),
+                    |response| response.into_response(),
+                ))
         },
     }
 }
@@ -86,7 +128,7 @@ async fn check_inner(
     deps: &ProviderDispatchDeps,
     endpoint: &str,
     meta: &mut ProviderUsageMetadata,
-) -> Result<GraphAdmitted, (StatusCode, String)> {
+) -> Result<GraphAdmitted, AdmissionFailure> {
     let prepared = {
         let endpoint = endpoint.to_owned();
         let query = parts.uri.query().unwrap_or_default().to_owned();
@@ -154,7 +196,7 @@ async fn check_inner(
             body,
         ) {
             meta.mark_session_blocked();
-            return Err((StatusCode::FORBIDDEN, moderation_blocked_message(&review_id)));
+            return Err((StatusCode::FORBIDDEN, moderation_blocked_message(&review_id)).into());
         }
         let model = prepared
             .client_visible_model
@@ -233,7 +275,7 @@ async fn check_inner(
                 review_id, ..
             } => {
                 meta.mark_session_blocked();
-                return Err((StatusCode::FORBIDDEN, moderation_blocked_message(&review_id)));
+                return Err((StatusCode::FORBIDDEN, moderation_blocked_message(&review_id)).into());
             },
             CodexContentGate::ReviewFailed {
                 review_id,
@@ -241,10 +283,13 @@ async fn check_inner(
                 diagnostics: review,
             } => {
                 merge_routing_diagnostics_json(meta, &review.to_string());
-                return Err((
-                    failure.status(),
-                    format!("Content review is temporarily unavailable. Review id: {review_id}."),
-                ));
+                return Err(AdmissionFailure {
+                    status: failure.status(),
+                    message: format!(
+                        "Content review is temporarily unavailable. Review id: {review_id}."
+                    ),
+                    review: Some(Box::new(failure)),
+                });
             },
         }
     }

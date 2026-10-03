@@ -741,6 +741,11 @@ pub async fn dispatch_codex_proxy(
                 failure,
                 diagnostics,
             } => {
+                if let Some(automatic) = &automatic {
+                    // The reviewer already exhausted its own chain. Its error
+                    // must not start the source request's inference fallback.
+                    automatic.stopped.store(true, Ordering::Release);
+                }
                 return reject_codex_content_review_failure(
                     control_store.as_ref(),
                     &key,

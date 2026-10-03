@@ -54,7 +54,7 @@ use super::{
 
 const REVIEW_MODEL: &str = "codex-auto-review";
 const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_THINKING_GUARD_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MAX_REVIEW_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_KIRO_REVIEW_INPUT_BYTES: usize = 64 * 1024;
 
 // These mirror Codex Guardian's deliberately separate message/tool budgets:
@@ -66,7 +66,6 @@ const MAX_MESSAGE_ENTRY_TOKENS: usize = 2_000;
 const MAX_TOOL_ENTRY_TOKENS: usize = 1_000;
 const RECENT_NON_USER_ENTRY_LIMIT: usize = 40;
 const BYTES_PER_APPROX_TOKEN: usize = 4;
-const STRUCTURED_REVIEW_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[derive(Debug, Clone)]
 pub(super) struct ReviewSignals {
@@ -301,15 +300,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     deps: &ProviderDispatchDeps,
 ) -> Result<P::Decision, ReviewFailure> {
     let kind = policy.kind();
-    let thinking_guard = kind == StructuredReviewKind::KiroThinkingGuard;
-    let review_key = if !thinking_guard
-        && review.source_key.provider_type == PROVIDER_CODEX
-        && review.source_key.codex_fallback.enabled
-    {
-        review.source_key.clone()
-    } else {
-        resolve_review_key(config, deps).await?
-    };
+    let review_key = resolve_review_key(config, deps).await?;
     let developer_prompt = policy.developer_prompt();
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
@@ -380,6 +371,8 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         }
     });
     let request_body = body.to_string();
+    let node_timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms)
+        .min(MAX_REVIEW_NODE_TIMEOUT);
     let review_context = StructuredReviewContext {
         kind,
         review_id: review.review_id.to_string(),
@@ -392,18 +385,11 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         matched_categories: review.signals.categories,
         matched_context: review.signals.matched_context,
         excluded_codex_account_name: review.excluded_codex_account_name.map(ToString::to_string),
-        node_timeout: thinking_guard.then(|| {
-            std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms)
-                .min(MAX_THINKING_GUARD_NODE_TIMEOUT)
-        }),
+        node_timeout: Some(node_timeout),
         usage_recorded: Arc::new(AtomicBool::new(false)),
     };
-    let timeout = std::time::Duration::from_millis(config.kiro_thinking_guard_timeout_ms);
-    let deadline = tokio::time::Instant::now() + timeout;
     let dispatch = async {
-        let mut attempt = 0_u8;
-        loop {
-            let mut request = Request::builder()
+        let mut request = Request::builder()
                 .method(Method::POST)
                 .uri("/v1/responses")
                 .header(header::CONTENT_TYPE, "application/json")
@@ -416,88 +402,54 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 // request content rather than approving a proposed action.
                 .header(CODEX_GUARDIAN_HEADER, CodexGuardianRole::Classifier.wire_value())
                 .header("x-codex-turn-metadata", &turn_metadata)
-                .body(Body::from(request_body.clone()))
+                .body(Body::from(request_body))
                 .map_err(|err| ReviewFailure {
                     kind: "review_request_build_failed",
                     message: err.to_string(),
                     should_record_synthetic_usage: !review_context.usage_recorded(),
                     terminal_response: None,
                 })?;
-            request.extensions_mut().insert(review_context.clone());
+        request.extensions_mut().insert(review_context.clone());
 
-            // Internal review is a separate request. Its automatic Codex chain
-            // must not claim the public request's Usage ID or recording state.
-            // Keep body polling in this scope too: a streaming route can start
-            // another attempt while its response is consumed. Each review retry
-            // gets a fresh context and therefore a distinct Usage ID.
-            let usage_context = super::request_usage::RequestUsage::new(
-                request.method().clone(),
-                request.uri().clone(),
-            );
-            let response = super::request_usage::CURRENT
-                .scope(usage_context, async {
-                    // Boxing gives the recursive review/dispatch call graph a
-                    // finite size; the extension above prevents policy recursion.
-                    let response =
-                        Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone()))
-                            .await;
-                    let status = response.status();
-                    if status == StatusCode::TOO_MANY_REQUESTS
-                        || (thinking_guard && !status.is_success())
-                    {
-                        // The chain has already exhausted its eligible nodes.
-                        // Preserve the final error without replaying the chain.
-                        return Ok(StructuredReviewResponse::TerminalError(response));
-                    }
-                    let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await?;
-                    Ok::<_, axum::Error>(StructuredReviewResponse::Completed(status, bytes))
-                })
-                .await;
-            let (status, bytes) = match response {
-                Ok(response @ StructuredReviewResponse::TerminalError(_)) => return Ok(response),
-                Ok(StructuredReviewResponse::Completed(status, bytes)) => (status, bytes),
-                Err(_err) if !thinking_guard && attempt == 0 => {
-                    attempt = 1;
-                    tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
-                    continue;
-                },
-                Err(err) => {
-                    return Err(ReviewFailure::with_usage_state(
-                        "review_response_read_failed",
-                        err.to_string(),
-                        &review_context,
-                    ));
-                },
-            };
-            if !thinking_guard && attempt == 0 && is_transient_review_status(status) {
-                attempt = 1;
-                tokio::time::sleep(STRUCTURED_REVIEW_RETRY_DELAY).await;
-                continue;
-            }
-            break Ok::<_, ReviewFailure>(StructuredReviewResponse::Completed(status, bytes));
-        }
-    };
-    let response = if thinking_guard {
-        // Each node owns its complete request/body deadline. A global timeout
-        // here would prevent later nodes from receiving their own budget.
-        dispatch.await
-    } else {
-        tokio::time::timeout_at(deadline, dispatch)
-            .await
-            .map_err(|_| {
-                ReviewFailure::with_usage_state(
-                    "review_timeout",
-                    "Codex review request timed out",
-                    &review_context,
-                )
+        // Internal review is a separate request. Its automatic Codex chain
+        // must not claim the public request's Usage ID or recording state.
+        // Keep body polling in this scope too: a streaming route can start
+        // another attempt while its response is consumed. All review nodes
+        // share this nested context, separate from the source Usage record.
+        let usage_context = super::request_usage::RequestUsage::new(
+            request.method().clone(),
+            request.uri().clone(),
+        );
+        let response = super::request_usage::CURRENT
+            .scope(usage_context, async {
+                // Boxing gives the recursive review/dispatch call graph a
+                // finite size; the extension above prevents policy recursion.
+                let response =
+                    Box::pin(dispatch_codex_proxy(review_key.clone(), request, deps.clone())).await;
+                let status = response.status();
+                if !status.is_success() {
+                    // The chain has already exhausted its eligible nodes.
+                    // Preserve the final error without replaying the chain.
+                    return Ok(StructuredReviewResponse::TerminalError(response));
+                }
+                let bytes = to_bytes(response.into_body(), MAX_REVIEW_RESPONSE_BYTES).await?;
+                Ok::<_, axum::Error>(StructuredReviewResponse::Completed(status, bytes))
             })
-            .and_then(|result| result)
+            .await;
+        response.map_err(|err| {
+            ReviewFailure::with_usage_state(
+                "review_response_read_failed",
+                err.to_string(),
+                &review_context,
+            )
+        })
     };
+    // Each node owns its complete request/body deadline. A global timeout or
+    // whole-chain replay would consume later nodes' budgets or repeat failures.
+    let response = dispatch.await;
     let response = match response {
         Ok(StructuredReviewResponse::TerminalError(response)) => {
-            let error_deadline = review_context
-                .node_timeout
-                .map_or(deadline, |timeout| tokio::time::Instant::now() + timeout);
+            let error_deadline = tokio::time::Instant::now() + node_timeout;
             let response = ReviewErrorResponse::from_response(response, error_deadline).await;
             let mut failure = ReviewFailure::with_usage_state(
                 "review_non_success_status",
@@ -563,13 +515,6 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     // review for the same parent receives an ephemeral reviewer thread.
     drop(reviewer_session);
     result
-}
-
-fn is_transient_review_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
-    )
 }
 
 pub(super) fn review_model() -> &'static str {
@@ -1130,24 +1075,19 @@ pub(super) async fn record_synthetic_review_failure(
     failure: &ReviewFailure,
     deps: &ProviderDispatchDeps,
 ) {
-    let (key_id, key_name) = if source_key.codex_fallback.enabled {
-        (source_key.key_id.clone(), source_key.key_name.clone())
-    } else {
-        let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
-            return;
-        };
-        let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
-            return;
-        };
-        (key.id, key.name)
+    let Some(key_id) = config.kiro_thinking_guard_codex_key_id.as_deref() else {
+        return;
+    };
+    let Ok(Some(key)) = deps.admin_key_store.get_admin_key(key_id).await else {
+        return;
     };
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
         provider_type: ProviderType::Codex,
         protocol_family: ProtocolFamily::OpenAi,
-        key_id,
-        key_name,
+        key_id: key.id,
+        key_name: key.name,
         request_method: "POST".to_string(),
         request_url: "/v1/responses".to_string(),
         endpoint: "/v1/responses".to_string(),
@@ -1313,15 +1253,6 @@ mod tests {
         let parent = "019c8d86-8ff0-7b21-849d-0dc6c47e7e46";
         assert_eq!(guardian_prompt_cache_key(parent), format!("guardian:{parent}"));
         assert!(guardian_prompt_cache_key(&"x".repeat(256)).len() <= 64);
-    }
-
-    #[test]
-    fn structured_review_retries_only_transient_gateway_statuses() {
-        assert!(is_transient_review_status(StatusCode::BAD_GATEWAY));
-        assert!(is_transient_review_status(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(is_transient_review_status(StatusCode::GATEWAY_TIMEOUT));
-        assert!(!is_transient_review_status(StatusCode::BAD_REQUEST));
-        assert!(!is_transient_review_status(StatusCode::TOO_MANY_REQUESTS));
     }
 
     #[test]

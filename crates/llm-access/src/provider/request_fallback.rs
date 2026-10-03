@@ -477,12 +477,11 @@ async fn dispatch_proxy(
 }
 
 async fn resolve_initial_response(response: Response, pending: PendingFallback) -> Response {
-    if !pending.segment.is_native()
-        && (pending.segments.is_empty()
-            || pending
-                .automatic
-                .stopped
-                .load(std::sync::atomic::Ordering::Acquire))
+    if pending
+        .automatic
+        .stopped
+        .load(std::sync::atomic::Ordering::Acquire)
+        || (!pending.segment.is_native() && pending.segments.is_empty())
     {
         return response;
     }

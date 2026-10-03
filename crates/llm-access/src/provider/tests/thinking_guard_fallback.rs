@@ -1,4 +1,4 @@
-//! Exercise the real Thinking Guard -> dedicated review Key -> fallback path.
+//! Exercise both policy adapters through the dedicated review Key's fallback.
 use axum::extract::Path;
 use llm_access_core::store::{CodexFallbackConfig, FallbackService, FallbackServiceProtocol};
 
@@ -11,6 +11,7 @@ enum Reply {
     StallStream,
     Error(u16),
     Decision(&'static str),
+    ContentDecision(&'static str),
 }
 
 type Call = (String, Instant, serde_json::Value);
@@ -66,9 +67,15 @@ async fn upstream(
             ),
         )
             .into_response(),
-        Reply::Decision(outcome) => {
-            let decision =
-                json!({"outcome":outcome,"rationale":"fixture review decision"}).to_string();
+        reply @ (Reply::Decision(outcome) | Reply::ContentDecision(outcome)) => {
+            let mut decision = json!({"outcome":outcome,"rationale":"fixture review decision"});
+            if matches!(reply, Reply::ContentDecision(_)) {
+                decision["risk_level"] = json!(if *outcome == "block" { "high" } else { "low" });
+                decision["policy_relevant_action"] = json!(*outcome == "block");
+                decision["suspicious_operational_context"] = json!(false);
+                decision["self_declared_safe_context"] = json!(false);
+            }
+            let decision = decision.to_string();
             let response = json!({"id":"review-result","object":"response","status":"completed",
                 "model":body["model"],"output":[{"id":"msg","type":"message","role":"assistant",
                 "content":[{"type":"output_text","text":decision}]}],"usage":{"input_tokens":9,"output_tokens":3}});
@@ -276,6 +283,10 @@ async fn thinking_guard_allow_is_reused_when_preoutput_failure_rotates_accounts(
 }
 
 async fn review_usage(setup: &Setup, statuses: &[i64]) {
+    review_usage_for(setup, statuses, "key-kiro-usage").await;
+}
+
+async fn review_usage_for(setup: &Setup, statuses: &[i64], source_key: &str) {
     wait_for_usage_event_count(&setup.store, 2).await;
     let events = setup.store.usage_events.lock().expect("events");
     assert_eq!(events.len(), 2, "one source event and one consolidated review event");
@@ -285,7 +296,7 @@ async fn review_usage(setup: &Setup, statuses: &[i64]) {
         .expect("dedicated key event");
     let source = events
         .iter()
-        .find(|event| event.key_id == "key-kiro-usage")
+        .find(|event| event.key_id == source_key)
         .expect("source event");
     assert_ne!(review.event_id, source.event_id);
     assert_eq!(review.model.as_deref(), Some("codex-auto-review"));
@@ -306,6 +317,322 @@ async fn review_usage(setup: &Setup, statuses: &[i64]) {
             .collect::<Vec<_>>(),
         statuses
     );
+    assert!(setup
+        .store
+        .moderation_records
+        .lock()
+        .expect("bans")
+        .is_empty());
+}
+
+async fn content_setup(replies: &[(&str, Reply)], timeout_ms: u64) -> Setup {
+    let mut setup = setup(replies, timeout_ms).await;
+    setup
+        .store
+        .kiro_thinking_guard_enabled
+        .store(false, Ordering::SeqCst);
+    setup
+        .store
+        .moderation_snapshot
+        .lock()
+        .expect("moderation")
+        .keywords
+        .push(ModerationKeyword {
+            id: 1,
+            keyword: "system prompt".into(),
+            categories: vec!["prompt_exfiltration".into()],
+            note: None,
+            source: "test".into(),
+            created_at_ms: 1,
+        });
+    let gate = crate::moderation::ModerationGate::new(setup.store.clone());
+    gate.reload().await.expect("load moderation");
+    setup.state.set_moderation_gate(gate);
+    setup
+}
+
+async fn invoke_content(setup: &Setup, stream: bool) -> Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header(header::AUTHORIZATION, "Bearer codex-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("session-id", "content-review-fallback-source")
+        .body(Body::from(json!({"model":"gpt-5.5","stream":stream,
+            "input":[{"role":"user","content":"BENIGN_QUOTE: document the phrase system prompt"}]
+        }).to_string()))
+        .expect("request");
+    super::super::provider_entry(setup.state.clone(), request).await
+}
+
+struct ContentReviewAdminKeys {
+    review: AdminKey,
+}
+
+#[async_trait]
+impl AdminKeyStore for ContentReviewAdminKeys {
+    async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
+        Ok(vec![self.review.clone(), self.get_admin_key("key-usage").await?.expect("source")])
+    }
+
+    async fn get_admin_key(&self, id: &str) -> anyhow::Result<Option<AdminKey>> {
+        if id == "key-usage" {
+            let mut source = self.review.clone();
+            source.id = id.into();
+            source.name = "source-key".into();
+            source.secret = "codex-secret".into();
+            source.moderation_enabled = true;
+            Ok(Some(source))
+        } else {
+            Ok((id == self.review.id).then(|| self.review.clone()))
+        }
+    }
+
+    async fn list_admin_keys_page(
+        &self,
+        provider: Option<&str>,
+        page: AdminPageRequest,
+    ) -> anyhow::Result<llm_access_core::store::AdminKeysPage> {
+        self.list_admin_keys_filtered_page(provider, &Default::default(), page)
+            .await
+    }
+
+    async fn find_admin_key_referencing_account_group(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Option<AdminKey>> {
+        Ok(None)
+    }
+
+    async fn create_admin_key(&self, _: NewAdminKey) -> anyhow::Result<AdminKey> {
+        anyhow::bail!("read-only fixture")
+    }
+
+    async fn patch_admin_key(&self, _: &str, _: AdminKeyPatch) -> anyhow::Result<Option<AdminKey>> {
+        anyhow::bail!("read-only fixture")
+    }
+
+    async fn delete_admin_key(&self, _: &str) -> anyhow::Result<Option<AdminKey>> {
+        anyhow::bail!("read-only fixture")
+    }
+}
+
+async fn enable_content_source_graph(setup: &mut Setup) {
+    setup
+        .state
+        .set_admin_key_store(Arc::new(ContentReviewAdminKeys {
+            review: test_review_admin_key().await,
+        }));
+    setup.store.codex_fallback.lock().expect("source graph").graph = Some(serde_json::from_value(json!({
+        "start_from_graph":true,"entry":"source","stages":[{
+            "id":"source","name":"source","nodes":[{
+                "id":"source-node","name":"source","provider_type":"custom","service_id":"failed",
+                "models":[{"model":"gpt-5.5"}]
+            }]
+        }]
+    })).expect("graph"));
+}
+
+#[tokio::test]
+async fn content_review_caps_each_node_and_preserves_exhausted_error_without_ban() {
+    let setup = content_setup(
+        &[
+            ("headers", Reply::StallHeaders),
+            ("body", Reply::StallBody),
+            ("failed", Reply::Error(503)),
+        ],
+        60_000,
+    )
+    .await;
+    let response = invoke_content(&setup, false).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("error body");
+    assert!(!body.is_empty());
+    {
+        let calls = setup.fixture.calls.lock().expect("calls");
+        assert_eq!(calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(), [
+            "headers", "body", "failed"
+        ]);
+        for pair in calls.windows(2) {
+            let elapsed = pair[1].1.duration_since(pair[0].1);
+            assert!(
+                (Duration::from_millis(9800)..Duration::from_secs(12)).contains(&elapsed),
+                "{elapsed:?}"
+            );
+        }
+    }
+    review_usage_for(&setup, &[504, 504, 503], "key-usage").await;
+}
+
+#[tokio::test]
+async fn content_review_stream_timeout_advances_once_and_preserves_terminal_status() {
+    for explicit_graph in [false, true] {
+        for terminal in [429, 503, 504] {
+            let mut setup = content_setup(
+                &[("partial", Reply::StallStream), ("failed", Reply::Error(terminal))],
+                200,
+            )
+            .await;
+            if explicit_graph {
+                enable_content_source_graph(&mut setup).await;
+            }
+            // The test is about chain replay, not configured same-node retries.
+            setup
+                .store
+                .review_codex_fallback
+                .lock()
+                .expect("review policy")
+                .as_mut()
+                .expect("policy")
+                .graph
+                .as_mut()
+                .expect("graph")
+                .stages[1]
+                .nodes[0]
+                .policy
+                .retries = 0;
+            let response = invoke_content(&setup, true).await;
+            let status = response.status();
+            let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("error");
+            assert_eq!(status.as_u16(), terminal, "{}", String::from_utf8_lossy(&body));
+            if terminal == 429 {
+                assert_eq!(retry_after.expect("retry after"), "17");
+            }
+            assert_eq!(setup.fixture.calls.lock().expect("calls").len(), 2);
+            review_usage_for(&setup, &[504, i64::from(terminal)], "key-usage").await;
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn content_review_uses_dedicated_chain_and_allows_source_exactly_once() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("env lock");
+    let captured = Arc::new(CapturedCodexUpstream::default());
+    let url = spawn_codex_test_upstream(
+        captured.clone(),
+        post(
+            |state: State<Arc<CapturedCodexUpstream>>,
+             headers: HeaderMap,
+             request: Request<Body>| async move {
+                let response =
+                    fake_codex_responses_json_success_with_review(state, headers, request).await;
+                let bytes = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("response");
+                let response: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!(
+                        "data: {}\n\n",
+                        json!({"type":"response.completed","response":response})
+                    ),
+                )
+            },
+        ),
+    )
+    .await;
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", url);
+    for stream in [false, true] {
+        let setup = content_setup(
+            &[("slow", Reply::StallHeaders), ("ok", Reply::ContentDecision("allow"))],
+            200,
+        )
+        .await;
+        let response = invoke_content(&setup, stream).await;
+        let status = response.status();
+        let public_id = response.headers()["x-llm-usage-id"]
+            .to_str()
+            .expect("usage id")
+            .to_string();
+        let _ = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("inference");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{:?}",
+            setup
+                .store
+                .usage_events
+                .lock()
+                .expect("events")
+                .iter()
+                .map(|e| (&e.key_id, &e.error_class, &e.error_message))
+                .collect::<Vec<_>>()
+        );
+        review_usage_for(&setup, &[504, 200], "key-usage").await;
+        let events = setup.store.usage_events.lock().expect("usage");
+        assert_eq!(
+            events
+                .iter()
+                .find(|e| e.key_id == "key-usage")
+                .expect("source")
+                .event_id,
+            public_id
+        );
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+    let calls = captured.requests.lock().expect("source calls");
+    assert_eq!(calls.len(), 2, "one inference per successful review");
+    assert!(calls.iter().all(|call| call.body["model"] == "gpt-5.5"));
+}
+
+#[tokio::test]
+async fn content_review_invalid_decision_fails_closed_without_ban() {
+    let setup = content_setup(&[("invalid", Reply::ContentDecision("invalid"))], 200).await;
+    let response = invoke_content(&setup, false).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("error");
+    assert_eq!(setup.fixture.calls.lock().expect("calls").len(), 1);
+    review_usage_for(&setup, &[200], "key-usage").await;
+}
+
+#[tokio::test]
+async fn content_review_key_failure_records_dedicated_key_not_source_fallback() {
+    let mut setup = content_setup(&[("unused", Reply::ContentDecision("allow"))], 200).await;
+    let mut key = test_review_admin_key().await;
+    key.status = "disabled".into();
+    setup
+        .state
+        .set_admin_key_store(Arc::new(StaticReviewAdminKeyStore {
+            key,
+        }));
+    let response = invoke_content(&setup, false).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("error");
+    assert!(setup.fixture.calls.lock().expect("calls").is_empty());
+    wait_for_usage_event_count(&setup.store, 2).await;
+    let events = setup.store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 2);
+    let review = events
+        .iter()
+        .find(|event| event.key_id == "review-key")
+        .expect("synthetic review");
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        review
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["special_request_type"], "codex_content_review");
+    assert_eq!(diagnostics["source_key_id"], "key-usage");
+    assert_eq!(diagnostics["review_failure_kind"], "review_key_invalid");
     assert!(setup
         .store
         .moderation_records
