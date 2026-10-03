@@ -938,7 +938,7 @@ async fn codex_stream_failure_after_live_output_never_retries_or_falls_back() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize process-global Codex fixture URL")]
-async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failures() {
+async fn codex_pool_advances_on_forbidden_or_transient_errors_but_exhausts_unauthorized() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream lock");
@@ -980,7 +980,7 @@ async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failure
     {
         stream_failure.store(in_stream, Ordering::SeqCst);
         let request_error = matches!(code, 400 | 413 | 422);
-        let next_layer = request_error || matches!(code, 429 | 502 | 503);
+        let next_layer = request_error || matches!(code, 403 | 429 | 502 | 503);
         seen.lock().expect("calls").clear();
         primary_status.store(code, Ordering::SeqCst);
         let fixture = TargetFixture {
@@ -1026,7 +1026,7 @@ async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failure
                 .iter()
                 .any(|event| event["reason"] == "non_retryable"));
         }
-        if matches!(code, 429 | 502 | 503) {
+        if matches!(code, 403 | 429 | 502 | 503) {
             assert!(diag["codex_attempt_events"]
                 .as_array()
                 .expect("attempts")
@@ -1060,6 +1060,83 @@ async fn codex_pool_advances_on_transient_errors_but_exhausts_credential_failure
     upstream_task.abort();
 }
 
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize upstream environment")]
+async fn codex_forbidden_policy_body_falls_back_without_banning_same_session() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("environment");
+    let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
+    for code in ["permission_denied", "policy_violation", "cyber_policy"] {
+        let native_calls = Arc::new(AtomicUsize::new(0));
+        let seen = native_calls.clone();
+        let upstream = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":{
+                            "code":code,"message":"Forbidden by upstream policy"
+                        }})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        std::env::set_var(
+            "CODEX_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.expect("serve");
+        });
+        for terminal in [200, 403] {
+            for stream in [false, true] {
+                native_calls.store(0, Ordering::SeqCst);
+                let fixture = TargetFixture {
+                    first_status: terminal,
+                    second_status: terminal,
+                    ..Default::default()
+                };
+                let fallback_calls = fixture.calls.clone();
+                let (mut state, store, server) = setup(fixture).await;
+                let mut route = codex_route_for_account("primary", "token");
+                route.codex_strict_session_rejection_enabled = true;
+                state.route_store = Arc::new(StaticRouteStore {
+                    codex_route: route,
+                    kiro_route: static_kiro_route(),
+                });
+                for _ in 0..2 {
+                    let (status, body) =
+                        invoke(state.clone(), "/v1/responses", stream, "hello").await;
+                    assert_eq!(status.as_u16(), terminal, "{code}: {body}");
+                }
+                assert_eq!(native_calls.load(Ordering::SeqCst), 2, "both requests reach upstream");
+                assert_eq!(
+                    fallback_calls.lock().expect("calls").len(),
+                    if terminal == 200 { 2 } else { 4 }
+                );
+                wait_for_usage_event_count(&store, 2).await;
+                let events = store.usage_events.lock().expect("usage");
+                assert_eq!(events.len(), 2);
+                for event in events.iter() {
+                    assert!(!event.session_blocked);
+                    assert_eq!(request_attempts(event)[0]["status_code"], 403);
+                }
+                assert!(store.moderation_records.lock().expect("bans").is_empty());
+                server.abort();
+            }
+        }
+        upstream_task.abort();
+    }
+    match previous {
+        Some(value) => std::env::set_var("CODEX_UPSTREAM_BASE_URL", value),
+        None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
+    }
+}
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize upstream environment")]

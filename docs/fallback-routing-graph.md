@@ -33,6 +33,15 @@ unchanged. The graph's stop-on-stream-failure option still takes precedence afte
 streaming has begun; local account-selection misses do not count as upstream
 failures.
 
+For Codex inference and both dedicated structured-review chains, an upstream
+HTTP 403 is also a routing failure: advance to the next node even if the current
+node's retry or fallback status lists omit 403. A native Codex pool advances to
+the next layer immediately when one exists. A 403 never creates a persistent
+session ban or an in-memory strict-session rejection, even if its body contains
+a policy error code. Exhaustion preserves the 403 as an error; another request
+in the same session can retry. Local, validated moderation decisions retain their
+separate content-policy semantics.
+
 Explicit graphs perform body validation, Key concurrency/pacing and synchronous
 moderation before their first provider call, even if the native pool is absent.
 One Key permit spans all attempts and the response body. Native attempts still

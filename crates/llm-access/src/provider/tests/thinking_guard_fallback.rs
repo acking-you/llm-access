@@ -62,9 +62,11 @@ async fn upstream(
         Reply::Error(status) => (
             StatusCode::from_u16(*status).expect("status"),
             [(header::RETRY_AFTER, "17")],
-            Json(
-                json!({"error":{"type":"rate_limit_error","message":"review service unavailable"}}),
-            ),
+            Json(if *status == 403 {
+                json!({"error":{"code":"policy_violation","message":"Forbidden by upstream policy"}})
+            } else {
+                json!({"error":{"type":"rate_limit_error","message":"review service unavailable"}})
+            }),
         )
             .into_response(),
         reply @ (Reply::Decision(outcome) | Reply::ContentDecision(outcome)) => {
@@ -470,7 +472,7 @@ async fn content_review_caps_each_node_and_preserves_exhausted_error_without_ban
 #[tokio::test]
 async fn content_review_stream_timeout_advances_once_and_preserves_terminal_status() {
     for explicit_graph in [false, true] {
-        for terminal in [429, 503, 504] {
+        for terminal in [403, 429, 503, 504] {
             let mut setup = content_setup(
                 &[("partial", Reply::StallStream), ("failed", Reply::Error(terminal))],
                 200,
@@ -511,6 +513,57 @@ async fn content_review_stream_timeout_advances_once_and_preserves_terminal_stat
 }
 
 #[tokio::test]
+async fn content_review_forbidden_nodes_advance_and_same_session_can_retry() {
+    for explicit_graph in [false, true] {
+        for stream in [false, true] {
+            let mut setup = content_setup(
+                &[("forbidden", Reply::Error(403)), ("failed", Reply::Error(403))],
+                2_000,
+            )
+            .await;
+            if explicit_graph {
+                enable_content_source_graph(&mut setup).await;
+            }
+            // Even a configured retry and a fallback list excluding 403 must
+            // advance to the next review node exactly once.
+            setup
+                .store
+                .review_codex_fallback
+                .lock()
+                .expect("review graph")
+                .as_mut()
+                .expect("fallback")
+                .graph
+                .as_mut()
+                .expect("graph")
+                .stages[0]
+                .nodes[0]
+                .policy
+                .retry_statuses
+                .push(403);
+            for _ in 0..2 {
+                let response = invoke_content(&setup, stream).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("error");
+                review_usage_for(&setup, &[403, 403], "key-usage").await;
+                let mut events = setup.store.usage_events.lock().expect("usage");
+                assert!(events.iter().all(|event| !event.session_blocked));
+                events.clear();
+            }
+            let calls = setup.fixture.calls.lock().expect("calls");
+            assert_eq!(calls.iter().map(|call| call.0.as_str()).collect::<Vec<_>>(), [
+                "forbidden",
+                "failed",
+                "forbidden",
+                "failed"
+            ]);
+        }
+    }
+}
+
+#[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn content_review_uses_dedicated_chain_and_allows_source_exactly_once() {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("env lock");
@@ -540,12 +593,12 @@ async fn content_review_uses_dedicated_chain_and_allows_source_exactly_once() {
     .await;
     let previous = std::env::var("CODEX_UPSTREAM_BASE_URL").ok();
     std::env::set_var("CODEX_UPSTREAM_BASE_URL", url);
-    for stream in [false, true] {
-        let setup = content_setup(
-            &[("slow", Reply::StallHeaders), ("ok", Reply::ContentDecision("allow"))],
-            200,
-        )
-        .await;
+    for (first, first_status, stream) in [false, true]
+        .into_iter()
+        .flat_map(|stream| [(Reply::StallHeaders, 504, stream), (Reply::Error(403), 403, stream)])
+    {
+        let setup =
+            content_setup(&[("failed", first), ("ok", Reply::ContentDecision("allow"))], 200).await;
         let response = invoke_content(&setup, stream).await;
         let status = response.status();
         let public_id = response.headers()["x-llm-usage-id"]
@@ -568,7 +621,7 @@ async fn content_review_uses_dedicated_chain_and_allows_source_exactly_once() {
                 .map(|e| (&e.key_id, &e.error_class, &e.error_message))
                 .collect::<Vec<_>>()
         );
-        review_usage_for(&setup, &[504, 200], "key-usage").await;
+        review_usage_for(&setup, &[first_status, 200], "key-usage").await;
         let events = setup.store.usage_events.lock().expect("usage");
         assert_eq!(
             events
@@ -584,7 +637,7 @@ async fn content_review_uses_dedicated_chain_and_allows_source_exactly_once() {
         None => std::env::remove_var("CODEX_UPSTREAM_BASE_URL"),
     }
     let calls = captured.requests.lock().expect("source calls");
-    assert_eq!(calls.len(), 2, "one inference per successful review");
+    assert_eq!(calls.len(), 4, "one inference per successful review");
     assert!(calls.iter().all(|call| call.body["model"] == "gpt-5.5"));
 }
 

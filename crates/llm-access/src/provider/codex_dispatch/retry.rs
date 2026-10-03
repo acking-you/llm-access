@@ -19,7 +19,7 @@ use super::super::{
 const CODEX_HTTP_MAX_RETRIES: u64 = 4;
 
 pub(in crate::provider) fn immediate_fallback_status(status: u16) -> bool {
-    matches!(status, 429 | 502 | 503)
+    matches!(status, 403 | 429 | 502 | 503)
 }
 
 #[derive(Clone, Copy)]

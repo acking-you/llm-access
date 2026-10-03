@@ -320,6 +320,12 @@ impl Chain {
             }
             return;
         }
+        if self.input.provider_type == ProviderType::Codex && status == 403 {
+            // Both inference and the dedicated review Key must leave a
+            // forbidden upstream node, regardless of its retry/status lists.
+            self.next_managed_route = false;
+            return;
+        }
         if let Some(node) = &self.targets[self.active_index].node {
             let policy = &node.policy;
             if !retry_vetoed

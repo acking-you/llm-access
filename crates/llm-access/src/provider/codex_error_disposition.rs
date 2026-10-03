@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use axum::http::StatusCode;
+
 use super::{
     codex_upstream_error::{CodexClassifiedUpstreamError, CodexUpstreamErrorClass},
     CODEX_QUOTA_EXHAUSTION_COOLDOWN,
@@ -36,6 +38,12 @@ impl CodexErrorDisposition {
 pub(crate) fn codex_error_disposition(
     error: &CodexClassifiedUpstreamError,
 ) -> CodexErrorDisposition {
+    // A forbidden upstream call is a routing failure, even when its error
+    // envelope resembles a content-policy rejection. It cannot establish a
+    // permanent ban for the caller's session.
+    if error.status == StatusCode::FORBIDDEN {
+        return CodexErrorDisposition::Failover;
+    }
     // `response.incomplete` is a deterministic model-turn outcome, not an
     // unhealthy account signal. The classifier records its reason in
     // `machine_code`; other stream failures leave that field empty.

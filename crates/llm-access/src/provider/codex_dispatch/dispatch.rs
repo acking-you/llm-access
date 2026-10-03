@@ -892,7 +892,7 @@ pub async fn dispatch_codex_proxy(
             input.class = super::super::codex_capacity::SessionClass::InternalReview;
         }
     }
-    // A configured next layer takes 429/502/503 immediately. Other account
+    // A configured next layer takes 403/429/502/503 immediately. Other account
     // failures retain pool retries; local capacity/ticket misses are not starts.
     let account_attempt_limit =
         if automatic_fallback { routes.len().max(1) } else { runtime_config.account_attempt_limit };
@@ -906,7 +906,7 @@ pub async fn dispatch_codex_proxy(
         &mut usage_meta,
         &json!({"codex_pool_retry": {
             "next_layer_available": retry_policy.next_layer_available,
-            "immediate_fallback_statuses": [429, 502, 503],
+            "immediate_fallback_statuses": [403, 429, 502, 503],
         }})
         .to_string(),
     );
@@ -1489,7 +1489,21 @@ pub async fn dispatch_codex_proxy(
                 &bytes,
             )
             .await;
-            if attempt_count < account_attempt_limit
+            let next_layer = retry_policy.advances_layer(status);
+            if next_layer {
+                let error =
+                    classify_codex_upstream_failure(status, &upstream_headers, bytes.clone());
+                record_retry_decision(
+                    &mut usage_meta,
+                    &route.account_name,
+                    &error,
+                    attempt_count,
+                    retry_policy,
+                    has_codex_failover_candidate(&routes, &failed_accounts, &route.account_name),
+                );
+            }
+            if !next_layer
+                && attempt_count < account_attempt_limit
                 && routes.iter().any(|candidate| {
                     !failed_accounts.contains(&candidate.account_name)
                         && candidate.account_name != route.account_name
