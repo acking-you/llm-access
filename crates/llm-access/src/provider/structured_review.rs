@@ -301,11 +301,21 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
 ) -> Result<P::Decision, ReviewFailure> {
     let kind = policy.kind();
     let review_key = resolve_review_key(config, deps).await?;
-    let developer_prompt = policy.developer_prompt();
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
+    // Some fallback providers do not enforce the out-of-band output schema.
+    // Give every reviewer the same explicit wire contract in its instructions
+    // while retaining strict schema validation after generation.
+    let developer_prompt = format!(
+        "{}\n\nReturn exactly one JSON object matching the JSON Schema below. Use its exact \
+         property names and allowed values, include every required property, and do not add \
+         properties. Return only that object: no Markdown fences, explanation, or surrounding \
+         text.\nReview output JSON Schema:\n{}",
+        policy.developer_prompt(),
+        schema
+    );
     let policy_fingerprint =
-        review_policy_fingerprint(kind, developer_prompt, schema_name, &schema);
+        review_policy_fingerprint(kind, &developer_prompt, schema_name, &schema);
     let prompt_cache_key = guardian_prompt_cache_key(review.source_identity.parent_thread_id);
     let reviewer_session = deps.structured_review_sessions.acquire(
         kind,

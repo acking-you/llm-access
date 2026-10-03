@@ -40,6 +40,38 @@ async fn upstream(
         bytes.to_vec()
     };
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("review JSON");
+    if body
+        .pointer("/text/format/name")
+        .is_some_and(|name| name == "codex_content_review" || name == "kiro_thinking_guard_review")
+    {
+        // Exercise the real fallback HTTP boundary: a provider that ignores
+        // text.format still receives the exact required fields and values.
+        let instructions = body["input"]
+            .as_array()
+            .expect("review input")
+            .iter()
+            .filter(|item| item["role"] == "developer")
+            .flat_map(|item| {
+                item["content"].as_str().into_iter().chain(
+                    item["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part["text"].as_str()),
+                )
+            })
+            .find(|text| text.contains("Review output JSON Schema:\n"))
+            .expect("explicit review output contract reaches fallback provider");
+        let schema: serde_json::Value = serde_json::from_str(
+            instructions
+                .split_once("Review output JSON Schema:\n")
+                .expect("schema")
+                .1,
+        )
+        .expect("valid output schema in reviewer instructions");
+        assert_eq!(schema, body["text"]["format"]["schema"]);
+        assert!(instructions.contains("no Markdown fences"));
+    }
     fixture
         .calls
         .lock()
