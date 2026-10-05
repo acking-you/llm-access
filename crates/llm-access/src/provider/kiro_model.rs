@@ -27,6 +27,24 @@ use llm_access_kiro::{
 
 use super::{KiroCacheContext, KIRO_REQUEST_SESSION_ID_HEADERS};
 
+/// Keep the final native reasoning fields observable even when request-chain
+/// aggregation discards the upstream body. This contains no prompt content.
+pub(super) fn record_kiro_reasoning_fields(
+    payload: &MessagesRequest,
+    native_fields: Option<&serde_json::Value>,
+    meta: &mut super::ProviderUsageMetadata,
+) {
+    super::usage_meta::merge_routing_diagnostics_json(
+        meta,
+        &serde_json::json!({"kiro_reasoning": {
+            "thinking_type": payload.thinking.as_ref().map(|thinking| &thinking.thinking_type),
+            "policy_effort": payload.output_config.as_ref().and_then(|config| config.effort.as_deref()),
+            "native_fields": native_fields,
+        }})
+        .to_string(),
+    );
+}
+
 pub fn apply_kiro_model_mapping(
     model_name_map_json: &str,
     payload: &mut MessagesRequest,

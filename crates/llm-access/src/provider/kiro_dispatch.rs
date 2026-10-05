@@ -501,6 +501,11 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .map(|model| model.system_prompt_token_offset_policy())
         .unwrap_or_default();
 
+    super::kiro_model::record_kiro_reasoning_fields(
+        &payload,
+        additional_model_request_fields.as_ref(),
+        usage_meta,
+    );
     let request_body = serde_json::to_vec(&KiroRequest {
         conversation_state,
         profile_arn: route.profile_arn.clone(),
@@ -1886,6 +1891,11 @@ async fn dispatch_kiro_inner(
                 ));
             }
         }
+        super::kiro_model::record_kiro_reasoning_fields(
+            &payload,
+            additional_model_request_fields.as_ref(),
+            &mut usage_meta,
+        );
         let request_body = match serde_json::to_vec(&KiroRequest {
             conversation_state,
             profile_arn: route.profile_arn.clone(),

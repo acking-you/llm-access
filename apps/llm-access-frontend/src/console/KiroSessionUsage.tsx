@@ -19,7 +19,10 @@ const reasons: Record<string, string> = {
 export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const session = asObject(diagnostics.kiro_session);
   const routing = asObject(diagnostics.kiro_cache_routing);
-  if (!Object.keys(session).length && !Object.keys(routing).length) return null;
+  const reasoning = asObject(diagnostics.kiro_reasoning);
+  const nativeReasoning = asObject(reasoning.native_fields);
+  const nativeEffort = asObject(nativeReasoning.output_config).effort ?? asObject(nativeReasoning.reasoning).effort;
+  if (!Object.keys(session).length && !Object.keys(routing).length && !Object.keys(reasoning).length) return null;
   const attempts = asArray(routing.attempts).filter(isObject);
   const history = asObject(diagnostics.kiro_session_history);
   const lineage = asObject(diagnostics.kiro_session_lineage);
@@ -27,6 +30,9 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   return <section className="console-detail-section">
     <h3>Kiro 会话与缓存路由</h3>
     <KeyValueGrid items={[
+      { label: "思维模式", value: text(reasoning.thinking_type) },
+      { label: "策略应用后 effort", value: text(reasoning.policy_effort) },
+      { label: "上游原生 effort", value: text(nativeEffort, Object.keys(reasoning).length ? "未通过原生字段发送" : "未报告") },
       { label: "会话来源", value: sources[text(session.source, "")] ?? text(session.source) },
       { label: "标识字段", value: text(session.source_field) },
       { label: "父子会话", value: typeof session.is_branch === "boolean" ? session.is_branch ? "继承根会话账号" : "根会话" : "—" },
