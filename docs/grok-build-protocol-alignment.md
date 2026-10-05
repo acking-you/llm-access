@@ -100,8 +100,11 @@ Messages adaptations added for this boundary:
 
 - Adaptive/enabled thinking uses the requested effort or the model default;
   conflicting effort controls are invalid. `thinking.display: omitted` maps to
-  explicit null summary. Fixed token budgets and disabled thinking have no exact
-  supported Grok equivalent here and fail explicitly.
+  explicit null summary. `thinking.display: updates` also hides reasoning
+  summaries while preserving ordinary text and tool output: Grok has no
+  separate Anthropic progress-update block channel. Unknown display values
+  remain invalid. Fixed token budgets map to reasoning effort rather than a
+  token cap; disabled thinking has no supported Grok equivalent and fails explicitly.
 - Inline UTF-8 text/base64 documents preserve text and title/context metadata.
   Binary documents, remote document sources and citation-coordinate requests
   require a provider that supports them. There is no implicit network fetch.

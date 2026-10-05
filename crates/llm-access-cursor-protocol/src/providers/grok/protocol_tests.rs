@@ -151,6 +151,49 @@ fn conversation_cache_and_model_headers_follow_the_selected_route() {
 }
 
 #[tokio::test]
+async fn updates_display_hides_reasoning_without_blocking_messages() {
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let app = Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().await.push(body);
+            let data = format!("data: {}\n\ndata: {}\n\n",
+                json!({"type":"response.output_text.delta","delta":"ok"}),
+                json!({"type":"response.completed","response":{"id":"resp-updates","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}));
+            ([("content-type", "text/event-stream")], data)
+        }
+    }));
+    let (provider, task) = serve(app).await;
+    for stream in [false, true] {
+        let messages: MessagesRequest = serde_json::from_value(json!({
+            "model":"grok-4.7", "max_tokens":1024, "stream":stream,
+            "thinking":{"type":"adaptive","display":"updates"},
+            "output_config":{"effort":"high"},
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .unwrap();
+        let response = provider.handle_messages(messages, context()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if stream {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("message_stop") && text.contains("ok"));
+        } else {
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["content"][0], json!({"type":"text","text":"ok"}));
+        }
+    }
+    let records = seen.lock().await;
+    assert_eq!(records.len(), 2);
+    for body in records.iter() {
+        assert_eq!(body["reasoning"], json!({"effort":"high","summary":null}));
+        assert!(body.get("thinking").is_none());
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn messages_and_responses_send_cli_compatible_requests_over_http() {
     let seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let captured = seen.clone();

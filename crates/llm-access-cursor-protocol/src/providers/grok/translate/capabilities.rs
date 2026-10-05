@@ -103,9 +103,12 @@ pub fn reasoning(req: &MessagesRequest, model: &str) -> anyhow::Result<Option<Gr
         let display = thinking.get("display").filter(|v| !v.is_null());
         anyhow::ensure!(display.is_none_or(Value::is_string), "thinking.display must be a string");
         match display.and_then(Value::as_str) {
-            Some("omitted") => summary = None,
+            // Anthropic's updates mode hides reasoning and shows only separate
+            // progress blocks. Grok has no equivalent progress-block channel;
+            // suppress summaries while retaining ordinary text and tool output.
+            Some("omitted" | "updates") => summary = None,
             Some("summarized") | None => {},
-            _ => anyhow::bail!("thinking.display must be omitted or summarized"),
+            _ => anyhow::bail!("thinking.display must be omitted, summarized or updates"),
         }
     }
     if effort == Some("none") {
@@ -250,6 +253,7 @@ mod tests {
         }
         for extra in [
             json!({"thinking":{"type":"adaptive","display":false}}),
+            json!({"thinking":{"type":"adaptive","display":"unknown"}}),
             json!({"thinking":{"type":"adaptive","effort":"low"},"output_config":{"effort":"high"}}),
         ] {
             assert!(reasoning(&request(extra), "grok-4.7").is_err());

@@ -847,6 +847,13 @@ fn mapped_parts(
             "text"=>Some(json!({"text":block["text"].as_str().unwrap_or("")})),
             "thinking"=>{
                 if signature_metadata(block).is_some() { return None; }
+                // Gateway-tagged replay belongs to another provider. Preserve
+                // readable history without putting its envelope in Google's
+                // bytes-typed thoughtSignature. Native Gemini signatures and
+                // identically named fields in tool/user data remain untouched.
+                if !claude && block["signature"].as_str().is_some_and(llm_access_support::provider_replay::is_tagged) {
+                    return block["thinking"].as_str().filter(|text| !text.is_empty()).map(|text| json!({"text":text}));
+                }
                 // Imported Gemini/OpenAI reasoning cannot be authenticated by
                 // Claude. Keep its readable context as text, not a signed
                 // Anthropic thinking block.
@@ -1652,6 +1659,53 @@ mod tests {
             assert!(!id.is_empty() && id.len() <= 64);
             assert_eq!(results[index]["functionResponse"]["id"], id);
             assert!(calls[index].get("thoughtSignature").is_none());
+        }
+    }
+
+    #[test]
+    fn gemini_imports_foreign_thinking_without_altering_native_or_tool_signatures() {
+        use llm_access_support::provider_replay::{self, Source};
+
+        for source in [Source::Grok, Source::Codex, Source::Kiro] {
+            let signature = provider_replay::encode(
+                source,
+                &json!({
+                    "type":"reasoning", "id":"rs-foreign", "encrypted_content":"foreign-cipher"
+                }),
+            )
+            .unwrap();
+            for text in ["past context", ""] {
+                let body: MessagesRequest = serde_json::from_value(json!({
+                    "model":"gemini-3.8-flash-tiered", "messages":[
+                        {"role":"assistant", "content":[
+                            {"type":"thinking", "thinking":text, "signature":signature},
+                            {"type":"thinking", "thinking":"native context", "signature":"bmF0aXZl"},
+                            {"type":"tool_use", "id":"call-1", "name":"read", "input":{"signature":signature}}
+                        ]},
+                        {"role":"user", "content":[
+                            {"type":"tool_result", "tool_use_id":"call-1", "content":signature},
+                            {"type":"text", "text":signature}
+                        ]}
+                    ]
+                })).unwrap();
+                let upstream = messages_to_gemini(&body);
+                let mut expected = Vec::new();
+                if !text.is_empty() {
+                    expected.push(json!({"text":text}));
+                }
+                expected.extend([
+                    json!({"text":"native context", "thought":true, "thoughtSignature":"bmF0aXZl"}),
+                    json!({"functionCall":{"name":"read", "args":{"signature":signature}}, "thoughtSignature":IMPORTED_HISTORY_SIGNATURE}),
+                ]);
+                assert_eq!(upstream["contents"][0]["parts"], json!(expected));
+                assert_eq!(
+                    upstream["contents"][1]["parts"],
+                    json!([
+                        {"functionResponse":{"name":"read", "response":{"content":signature}}},
+                        {"text":signature}
+                    ])
+                );
+            }
         }
     }
 

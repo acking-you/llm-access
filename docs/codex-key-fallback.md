@@ -39,6 +39,8 @@ Antigravity 的 Gemini 路径将客户端工具的 JSON Schema 放入 `functionD
 
 Gemini 工具历史优先原样回传已保存的 `thoughtSignature`。从 Cursor/Grok 等其他模型切换而来的历史，或客户端没有回传签名时，若某个模型步骤的首个工具调用缺少签名，则使用 Google 官方支持的 `skip_thought_signature_validator` 导入标记，避免 `Function call is missing a thought_signature` 400。工具名称、参数、结果和普通对话历史保留；不会覆盖已有签名，也不会给同一步骤后续的并行调用添加签名。此兼容保留可见历史，但无法恢复原模型未提供的内部推理状态。Usage 内部事件的完整上游请求中可查看哪些步骤使用了导入标记。参见 [Google 工具历史迁移说明](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures#faqs)。
 
+历史 thinking 块若携带网关标记的 Grok、Codex 或 Kiro 推理签名，Gemini 仅接收其中可读的 thinking 文本；这些外来签名不会写入 Google 的 `thoughtSignature`。没有可读文本的外来 thinking 块被省略。原生 Gemini 签名、工具参数与结果以及普通文本中的同名字段或签名字串保持原样。
+
 Codex 专用 `/responses/compact`、Guardian、文件、实时及生图接口不在此模式支持范围内，明确拒绝并且不调用 Codex。需要原生压缩的客户端须使用本地压缩或关闭此选项。
 
 ## Usage 溯源
