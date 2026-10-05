@@ -1,7 +1,7 @@
 //! Google Cloud Code transport used by Antigravity accounts.
 use std::{
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -210,17 +210,41 @@ impl AntigravityProvider {
                             request.body().and_then(reqwest::Body::as_bytes),
                         );
                     }
+                    let started = Instant::now();
                     let response = client.execute(request).await;
+                    let mut diagnostics = json!({
+                        "reason":"upstream_http_attempt", "retry_scope":"endpoint",
+                        "account_name":credential.account_name, "model":model,
+                        "endpoint":internal_endpoint(base, path),
+                        "project_present":project.is_some(),
+                        "quota_project_header":attempt == 0 && project.is_some(),
+                        "headers_wait_ms":started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    });
+                    if let Ok(response) = &response {
+                        diagnostics["status_code"] = json!(response.status().as_u16());
+                        diagnostics["retry_after_seconds"] = json!(
+                            response
+                                .headers()
+                                .get("retry-after")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|v| v.parse::<u64>().ok())
+                        );
+                    }
                     if response.is_ok()
                         && let Some(monitor) = &ctx.monitor
                     {
                         monitor.upstream_headers_received(&ctx.req_id);
                     }
                     match response {
-                        Ok(r) if r.status().is_success() => return Ok(r),
+                        Ok(r) if r.status().is_success() => {
+                            record_upstream_attempt(ctx, diagnostics);
+                            return Ok(r);
+                        },
                         Ok(r) => {
                             let status = r.status();
                             let text = r.text().await.unwrap_or_default();
+                            diagnostics["upstream_error"] = safe_upstream_error(&text);
+                            record_upstream_attempt(ctx, diagnostics);
                             if status == StatusCode::FORBIDDEN && attempt == 0 && project.is_some()
                             {
                                 continue;
@@ -265,6 +289,9 @@ impl AntigravityProvider {
                             break;
                         },
                         Err(e) => {
+                            diagnostics["reason"] = json!("upstream_transport_error");
+                            diagnostics["timeout"] = json!(e.is_timeout());
+                            record_upstream_attempt(ctx, diagnostics);
                             last = Some((StatusCode::BAD_GATEWAY, e.to_string()));
                             break;
                         },
@@ -277,6 +304,35 @@ impl AntigravityProvider {
             "No eligible Antigravity account is available".into(),
         )))
     }
+}
+
+fn record_upstream_attempt(ctx: &RequestContext, diagnostics: Value) {
+    if let Some(monitor) = &ctx.monitor {
+        monitor.account_route_decision(&ctx.req_id, diagnostics);
+    }
+}
+
+fn safe_upstream_error(body: &str) -> Value {
+    let value: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let error = &value["error"];
+    // Keep machine-readable reasons for each endpoint without persisting
+    // validation URLs, account/project identifiers, or arbitrary error bodies.
+    let reasons: Vec<_> = error["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|detail| detail["@type"] == "type.googleapis.com/google.rpc.ErrorInfo")
+        .filter_map(|detail| detail["reason"].as_str())
+        .filter(|reason| {
+            reason.len() <= 128 && reason.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+        })
+        .take(8)
+        .collect();
+    json!({
+        "code":error["code"].as_u64(),
+        "status":error["status"].as_str().filter(|status| status.len() <= 64 && status.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')),
+        "reasons":reasons,
+    })
 }
 #[async_trait]
 impl Provider for AntigravityProvider {
@@ -301,7 +357,7 @@ impl Provider for AntigravityProvider {
         })
         .into_response()
     }
-    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
+    async fn handle_messages(&self, mut body: MessagesRequest, ctx: RequestContext) -> Response {
         let requested_model = body.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
         let model = normalize_model(&requested_model);
         if !is_supported_model(&model)
@@ -322,7 +378,19 @@ impl Provider for AntigravityProvider {
         if let Err(error) = search::validate(&body) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
+        let stripped_billing_lines = crate::client_metadata::normalize(&mut body);
         let request = messages_to_gemini(&body);
+        if let Some(monitor) = &ctx.monitor {
+            monitor.provider_request_adapted(&ctx.req_id, "antigravity", json!({
+                "stripped_client_billing_metadata_lines": stripped_billing_lines,
+                "system_parts": request["systemInstruction"]["parts"].as_array().map_or(0, Vec::len),
+                "contents": request["contents"].as_array().map_or(0, Vec::len),
+                "max_output_tokens": request["generationConfig"]["maxOutputTokens"].as_u64(),
+                "thinking_budget_tokens": request["generationConfig"]["thinkingConfig"]["thinkingBudget"].as_u64(),
+                "thinking_level": request["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str(),
+                "include_thoughts": request["generationConfig"]["thinkingConfig"]["includeThoughts"].as_bool(),
+            }));
+        }
         if let Some(managed) = ctx.managed_context.as_ref()
             && managed.request_metadata.key_reasoning_mode
                 == llm_access_core::store::KeyReasoningMode::Cap
@@ -1137,6 +1205,48 @@ fn internal_endpoint(base: &str, action: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_code_system_metadata_cleanup_preserves_the_request() {
+        for model in ["gemini-3.8-flash-tiered", "claude-sonnet-4-6"] {
+            for stream in [false, true] {
+                let mut body: MessagesRequest = serde_json::from_value(json!({
+                    "model":model,"stream":stream,"max_tokens":32000,
+                    "system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.153; cch=fixture;"}, {"type":"text","text":"Keep all instructions."}],
+                    "messages":[{"role":"user","content":"Use the original tools and history."}],
+                    "tools":[{"name":"inspect","input_schema":{"type":"object","properties":{}}}],
+                    "output_config":{"effort":"medium"}
+                })).unwrap();
+                let before = messages_to_gemini(&body);
+                assert_eq!(crate::client_metadata::normalize(&mut body), 1);
+                let after = messages_to_gemini(&body);
+                for field in ["contents", "tools", "generationConfig"] {
+                    assert_eq!(before[field], after[field]);
+                }
+                assert_eq!(
+                    after["systemInstruction"]["parts"],
+                    json!([{"text":"Keep all instructions."}])
+                );
+                assert_eq!(body.stream, stream);
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_attempt_reasons_exclude_sensitive_details() {
+        let raw = json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"private account/project data", "details":[
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/private-token"}},
+            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"arbitrary secret"}
+        ]}});
+        assert_eq!(
+            safe_upstream_error(&raw.to_string()),
+            json!({"code":403,"status":"PERMISSION_DENIED","reasons":["VALIDATION_REQUIRED"]})
+        );
+        assert_eq!(
+            safe_upstream_error("not JSON"),
+            json!({"code":null,"status":null,"reasons":[]})
+        );
+    }
 
     #[tokio::test]
     async fn upstream_error_hides_cloud_code_details_but_retains_usage_detail() {
