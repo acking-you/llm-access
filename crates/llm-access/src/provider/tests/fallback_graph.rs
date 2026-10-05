@@ -146,6 +146,21 @@ async fn setup(
     graph: serde_json::Value,
     protocols: &[(&str, FallbackServiceProtocol)],
 ) -> (super::super::ProviderState, Arc<RecordingControlStore>, tokio::task::JoinHandle<()>) {
+    setup_with_reasoning_mode(
+        fixture,
+        graph,
+        protocols,
+        llm_access_core::store::KeyReasoningMode::Default,
+    )
+    .await
+}
+
+async fn setup_with_reasoning_mode(
+    fixture: Fixture,
+    graph: serde_json::Value,
+    protocols: &[(&str, FallbackServiceProtocol)],
+    reasoning_mode: llm_access_core::store::KeyReasoningMode,
+) -> (super::super::ProviderState, Arc<RecordingControlStore>, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("valid test fixture");
@@ -161,7 +176,10 @@ async fn setup(
     });
     let graph: FallbackGraph = serde_json::from_value(graph).expect("valid test fixture");
     graph.validate().expect("valid test fixture");
-    let store = Arc::new(RecordingControlStore::default());
+    let store = Arc::new(RecordingControlStore {
+        reasoning_mode,
+        ..Default::default()
+    });
     {
         let mut policy = store.codex_fallback.lock().expect("valid test fixture");
         policy.enabled = true;
@@ -463,6 +481,74 @@ async fn custom_anthropic_reasoning_preserves_format_and_enables_converted_think
             assert_eq!(wire["thinking"]["display"], "omitted");
         }
         server.abort();
+    }
+}
+
+#[tokio::test]
+async fn custom_service_ceiling_survives_node_override_and_protocol_translation() {
+    use llm_access_core::store::KeyReasoningMode;
+    for protocol in [
+        FallbackServiceProtocol::Responses,
+        FallbackServiceProtocol::AnthropicMessages,
+        FallbackServiceProtocol::ChatCompletions,
+    ] {
+        for (settings, expected) in [
+            (json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}), "medium"),
+            (json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}), "low"),
+            (json!({"thinking":{"type":"enabled","budget_tokens":32000}}), "medium"),
+        ] {
+            let fixture = Fixture::default();
+            let mut target = node("a", Some("claude-sonnet-4-6"));
+            target["policy"] = json!({"reasoning_effort":"max"});
+            let graph =
+                json!({"entry":"one","stages":[{"id":"one","name":"first","nodes":[target]}]});
+            let (state, _, server) = setup_with_reasoning_mode(
+                fixture.clone(),
+                graph,
+                &[("a", protocol)],
+                KeyReasoningMode::Cap,
+            )
+            .await;
+            let mut body = json!({"model":"gpt-5.5","max_tokens":40000,"messages":[{"role":"user","content":"hello"}]});
+            body.as_object_mut()
+                .expect("valid test fixture")
+                .extend(settings.as_object().expect("valid test fixture").clone());
+            let response = super::super::provider_entry(
+                state,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/codex-gateway/v1/messages")
+                    .header(header::AUTHORIZATION, "Bearer codex-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("response");
+            let calls = fixture.calls.lock().expect("calls");
+            assert_eq!(calls.len(), 1);
+            let wire = &calls[0].2;
+            if protocol == FallbackServiceProtocol::AnthropicMessages
+                && settings.pointer("/thinking/budget_tokens").is_some()
+            {
+                assert_eq!(wire["thinking"]["budget_tokens"], 8192);
+            } else {
+                let path = match protocol {
+                    FallbackServiceProtocol::Responses => "/reasoning/effort",
+                    FallbackServiceProtocol::AnthropicMessages => "/output_config/effort",
+                    FallbackServiceProtocol::ChatCompletions => "/reasoning_effort",
+                };
+                assert_eq!(
+                    wire.pointer(path).and_then(serde_json::Value::as_str),
+                    Some(expected),
+                    "{protocol:?}: {wire}"
+                );
+            }
+            server.abort();
+        }
     }
 }
 

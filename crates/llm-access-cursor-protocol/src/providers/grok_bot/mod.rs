@@ -30,8 +30,11 @@ fn best_effort_reasoning(ctx: &RequestContext) -> bool {
     ctx.managed_context
         .as_ref()
         .filter(|managed| {
-            managed.request_metadata.key_reasoning_mode
-                != llm_access_core::store::KeyReasoningMode::Force
+            !matches!(
+                managed.request_metadata.key_reasoning_mode,
+                llm_access_core::store::KeyReasoningMode::Force
+                    | llm_access_core::store::KeyReasoningMode::Cap
+            )
         })
         .and_then(|managed| managed.requested_model())
         == Some(crate::registry::GROK_POOL_AUTO)

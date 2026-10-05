@@ -11,11 +11,16 @@ use serde_json::{json, Value};
 
 #[test]
 fn key_reasoning_modes_match_across_http_protocols_and_websocket() {
-    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
-    {
+    for mode in [
+        KeyReasoningMode::Default,
+        KeyReasoningMode::Passthrough,
+        KeyReasoningMode::Force,
+        KeyReasoningMode::Cap,
+    ] {
         for explicit in [false, true] {
             let expected = match (mode, explicit) {
-                (KeyReasoningMode::Force, _) | (KeyReasoningMode::Default, false) => "medium",
+                (KeyReasoningMode::Force, _)
+                | (KeyReasoningMode::Default | KeyReasoningMode::Cap, false) => "medium",
                 (_, true) => "low",
                 (KeyReasoningMode::Passthrough, false) => "high",
             };

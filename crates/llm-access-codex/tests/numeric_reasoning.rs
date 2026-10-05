@@ -10,8 +10,12 @@ use serde_json::{json, Value};
 
 #[test]
 fn custom_budgets_keep_their_wire_type_and_force_policy_still_wins() {
-    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
-    {
+    for mode in [
+        KeyReasoningMode::Default,
+        KeyReasoningMode::Passthrough,
+        KeyReasoningMode::Force,
+        KeyReasoningMode::Cap,
+    ] {
         for effort in [json!(0), json!(16384), json!(u64::MAX), json!(-1), json!(1.5), json!(true)]
         {
             for path in ["/v1/responses", "/v1/chat/completions", "websocket"] {
@@ -45,7 +49,12 @@ fn custom_budgets_keep_their_wire_type_and_force_policy_still_wins() {
                 if mode == KeyReasoningMode::Force {
                     assert_eq!(wire.expect("forced effort")["reasoning"]["effort"], "medium");
                 } else if effort.as_u64().is_some() {
-                    assert_eq!(wire.expect("numeric effort")["reasoning"]["effort"], effort);
+                    let expected = if mode == KeyReasoningMode::Cap {
+                        json!(effort.as_u64().expect("valid test fixture").min(8192))
+                    } else {
+                        effort.clone()
+                    };
+                    assert_eq!(wire.expect("numeric effort")["reasoning"]["effort"], expected);
                 } else {
                     assert!(wire.is_err(), "path={path}, effort={effort}");
                 }
@@ -56,8 +65,12 @@ fn custom_budgets_keep_their_wire_type_and_force_policy_still_wins() {
 
 #[test]
 fn durable_effort_updates_preserve_budgets_and_obey_force_policy() {
-    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
-    {
+    for mode in [
+        KeyReasoningMode::Default,
+        KeyReasoningMode::Passthrough,
+        KeyReasoningMode::Force,
+        KeyReasoningMode::Cap,
+    ] {
         let mut body = json!({"type":"response.create","model":"gpt-6.1-sol","input":[{"type":"configuration_update","reasoning":{"effort":16000}},{"role":"user","content":"hello"}]});
         prepare_responses_websocket_request(&mut body, CodexRequestPolicy {
             reasoning_mode: mode,
@@ -71,10 +84,11 @@ fn durable_effort_updates_preserve_budgets_and_obey_force_policy() {
             .iter()
             .find(|item| item["type"] == "configuration_update")
             .expect("configuration");
-        assert_eq!(
-            update["reasoning"]["effort"],
-            if mode == KeyReasoningMode::Force { json!("medium") } else { json!(16000) }
-        );
+        assert_eq!(update["reasoning"]["effort"], match mode {
+            KeyReasoningMode::Force => json!("medium"),
+            KeyReasoningMode::Cap => json!(8192),
+            _ => json!(16000),
+        });
     }
 }
 

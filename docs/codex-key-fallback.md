@@ -87,10 +87,15 @@ Cursor Key 和 Codex 源 Key 的创建/修改接口接受 `cursor_cache_hit_rate
 | `default` | 仅作默认值 | 客户端等级、固定预算和关闭思考优先；缺少设置时补充 Key 等级。Kiro 原生模型的显式思考别名也优先于 Key 默认值。 |
 | `passthrough` | 跟随客户端 | Key 不补充等级，保留客户端选择与原有模型默认行为。 |
 | `force` | 强制覆盖 | 替换客户端等级与预算，即使客户端关闭思考也采用 Key 等级。 |
+| `cap` | 限制上限 | 缺省使用 Key 等级；更高等级降至上限，保留更低等级、关闭思考和更小预算。 |
 
 `reasoning_effort` 取值 `low`、`medium`、`high`、`xhigh`、`max`，默认 `medium`。策略在协议转换与模型校验前执行，覆盖 Codex HTTP/WebSocket、Kiro 原生池与直连 Anthropic、Cursor/Grok Bot、Antigravity。具体等级转换和支持范围仍由上游协议决定；选择“跟随客户端”不等于关闭模型自身的默认思考。
 
-迁移 `0113_key_reasoning_mode.sql` 将现有 Kiro Key 设为 `default`，其余现有 Key 保留 `force`；新建 Key 默认 `default`，已选等级不变。需要先应用迁移，更新主 API 和独立 Cursor/Antigravity 数据面服务，再更新控制台。跨池 fallback 使用源 Key 策略，只有受信内部请求可以传递该策略；图中明确配置的节点等级继续强制生效。
+迁移 `0113_key_reasoning_mode.sql` 将现有 Kiro Key 设为 `default`，其余现有 Key 保留 `force`；新建 Key 默认 `default`，已选等级不变。需要先应用迁移，更新主 API 和独立 Cursor/Antigravity 数据面服务，再更新控制台。跨池 fallback 使用源 Key 策略，只有受信内部请求可以传递该策略；图中明确配置的节点等级继续强制生效；源 Key 使用 `cap` 时，节点只能进一步收紧上限，不能提高客户端较低的选择。
+
+编辑页的“限制为 medium 及以下”开关设置 `reasoning_mode=cap`、`reasoning_effort=medium`；关闭后恢复 `default` / `medium`。新建页可选择“限制上限”。客户端 `high` / `xhigh` / `max`、Kiro 模型思考别名、Responses 会话内配置更新均受限制。固定 token 预算采用网关已有预算档位作为上限：low 1024、medium 8192、high 24576、xhigh / max 32768；这些是网关预算规则，不代表不同供应商的命名等级完全等价。不支持上限等级的模型返回校验错误；自动 Grok 池不会使用无法保证 effort 的 Grok Bot。迁移 `0118_key_reasoning_cap.sql` 扩展数据库约束，不改变现有 Key 策略；使用前需更新迁移、相关数据面服务和控制台。
+
+上限策略只调整本次请求的协议控制字段，不改历史消息、思考签名、工具定义或工具参数。它限制推理消耗，实际缓存复用仍依赖稳定历史前缀、会话 ID 与账号亲和性，不能以缓存 token 估算代替实测命中率。
 
 `codex_fallback.first_output_timeout_seconds` 默认 10，允许 1–300 秒，`null` 关闭。存在后续 Antigravity 时，每次 Cursor/Grok 调用从发起请求开始等待首个非空上游响应体包；思考、正文和上游心跳都算首包，网关自行发送的 keepalive 不算。收到首包即解除这个期限，后续生成可以超过 10 秒；流式和非流式语义一致，非流式在内部流式收集后返回完整 JSON。首包超时会取消当前尝试、跳过余下 Cursor 目标并继续 Antigravity；Antigravity 不应用此期限。收到部分正文后发生上游错误，仍按同一模型链继续 fallback。旧配置缺少此字段时采用 10 秒。
 

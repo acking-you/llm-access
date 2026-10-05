@@ -323,6 +323,14 @@ impl Provider for AntigravityProvider {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
         let request = messages_to_gemini(&body);
+        if let Some(managed) = ctx.managed_context.as_ref()
+            && managed.request_metadata.key_reasoning_mode
+                == llm_access_core::store::KeyReasoningMode::Cap
+            && let Some(ceiling) = managed.request_metadata.key_reasoning_effort
+            && let Err(error) = validate_reasoning_ceiling(&request, ceiling)
+        {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error);
+        }
         // Claude drops a trailing assistant prefill below, so a prefill-only
         // history maps to no content at all. Reject it here instead of sending
         // an empty conversation upstream.
@@ -453,6 +461,31 @@ fn validate_request_schemas(request: &Value) -> anyhow::Result<()> {
         schema::validate_claude_schema(schema, "generationConfig/responseSchema")?;
     }
     Ok(())
+}
+
+// Validate the actual Cloud Code controls: some models map medium to high,
+// and an absent config or dynamic budget lets the provider choose the effort.
+fn validate_reasoning_ceiling(
+    request: &Value,
+    ceiling: llm_access_core::store::KeyReasoningEffort,
+) -> Result<(), &'static str> {
+    let config = &request["generationConfig"]["thinkingConfig"];
+    let allowed = if let Some(level) = config.get("thinkingLevel").and_then(Value::as_str) {
+        matches!(level, "none" | "minimal")
+            || llm_access_core::store::KeyReasoningEffort::parse(level)
+                .is_some_and(|level| level <= ceiling)
+    } else {
+        config
+            .get("thinkingBudget")
+            .and_then(Value::as_u64)
+            .is_some_and(|budget| budget <= ceiling.budget_ceiling())
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("This model or thinking configuration cannot honor the key reasoning ceiling; select \
+             a supported lower effort or an explicit bounded budget")
+    }
 }
 
 fn messages_to_gemini(body: &MessagesRequest) -> Value {
@@ -1146,6 +1179,31 @@ mod tests {
                 messages_to_gemini(&request)["generationConfig"]["thinkingConfig"]
                     ["thinkingBudget"],
                 if mode == KeyReasoningMode::Force { 8192 } else { 4096 }
+            );
+        }
+    }
+
+    #[test]
+    fn ceiling_rejects_upscaled_or_unbounded_cloud_code_thinking() {
+        use llm_access_core::store::KeyReasoningEffort;
+        for (model, controls, allowed) in [
+            ("gemini-3.8-flash", json!({"output_config":{"effort":"medium"}}), true),
+            ("gemini-3.1-pro", json!({"output_config":{"effort":"medium"}}), false),
+            ("gemini-3.1-pro", json!({"output_config":{"effort":"low"}}), true),
+            ("claude-sonnet-4-6", json!({"output_config":{"effort":"medium"}}), true),
+            ("gemini-3.8-flash", json!({"thinking":{"type":"enabled","budget_tokens":-1}}), false),
+            ("gemini-3.8-flash", json!({"thinking":{"type":"enabled","budget_tokens":1024}}), true),
+            ("gemini-3.8-flash", json!({"thinking":{"type":"disabled"}}), false),
+        ] {
+            let mut body = json!({"model":model,"max_tokens":16384,"messages":[{"role":"user","content":"hello"}]});
+            body.as_object_mut()
+                .expect("valid test fixture")
+                .extend(controls.as_object().expect("valid test fixture").clone());
+            let request = messages_to_gemini(&serde_json::from_value(body).expect("request"));
+            assert_eq!(
+                validate_reasoning_ceiling(&request, KeyReasoningEffort::Medium).is_ok(),
+                allowed,
+                "{model}: {request}"
             );
         }
     }

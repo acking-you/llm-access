@@ -17505,7 +17505,9 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
 
 #[tokio::test]
 async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffered_requests() {
-    use llm_access_core::store::KeyReasoningMode::{Default as KeyDefault, Force, Passthrough};
+    use llm_access_core::store::KeyReasoningMode::{
+        Cap, Default as KeyDefault, Force, Passthrough,
+    };
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -17518,6 +17520,11 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
     for stream in [false, true] {
         for (mode, fields, expected, budget) in [
             (KeyDefault, json!({}), Some("medium"), false),
+            (Cap, json!({}), Some("medium"), false),
+            (Cap, json!({"output_config":{"effort":"low"}}), Some("low"), false),
+            (Cap, json!({"output_config":{"effort":"max"}}), Some("medium"), false),
+            (Cap, json!({"thinking":{"type":"disabled"}}), None, false),
+            (Cap, json!({"thinking":{"type":"enabled","budget_tokens":32768}}), None, true),
             (
                 KeyDefault,
                 json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),

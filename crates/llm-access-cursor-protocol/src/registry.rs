@@ -265,8 +265,11 @@ impl Registry {
             .into_iter()
             .filter(|upstream| {
                 *upstream != ManagedAccountProvider::GrokBot
-                    || managed.request_metadata.key_reasoning_mode
-                        != llm_access_core::store::KeyReasoningMode::Force
+                    || !matches!(
+                        managed.request_metadata.key_reasoning_mode,
+                        llm_access_core::store::KeyReasoningMode::Force
+                            | llm_access_core::store::KeyReasoningMode::Cap
+                    )
             })
             .filter(|upstream| managed.has_advertised_model(*upstream))
             .collect();

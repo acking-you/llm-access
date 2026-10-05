@@ -611,6 +611,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_identity_cache",
         sql: include_str!("../migrations/postgres/0117_codex_identity_cache.sql"),
     },
+    SqlMigration {
+        version: 118,
+        name: "key_reasoning_cap",
+        sql: include_str!("../migrations/postgres/0118_key_reasoning_cap.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

@@ -98,6 +98,28 @@ pub(super) fn apply_kiro_key_reasoning(
     mode: KeyReasoningMode,
     effort: KeyReasoningEffort,
 ) -> Option<String> {
+    if mode == KeyReasoningMode::Cap {
+        apply_kiro_key_reasoning(payload, KeyReasoningMode::Default, effort);
+        if let Some(selected) = payload
+            .output_config
+            .as_mut()
+            .and_then(|config| config.effort.as_mut())
+        {
+            if KeyReasoningEffort::parse(selected).is_some_and(|selected| selected > effort) {
+                *selected = effort.as_str().to_string();
+            }
+        }
+        if let Some(thinking) = payload
+            .thinking
+            .as_mut()
+            .filter(|thinking| thinking.thinking_type == "enabled")
+        {
+            thinking.budget_tokens = thinking.budget_tokens.min(effort.budget_ceiling() as i32);
+        }
+        // This is an enforced ceiling, not a negotiable default: a model that
+        // cannot honor it must fail validation rather than select a higher level.
+        return None;
+    }
     let explicit_effort = payload
         .output_config
         .as_ref()
@@ -136,6 +158,10 @@ pub(super) fn resolve_kiro_request_thinking(
     mode: KeyReasoningMode,
     effort: KeyReasoningEffort,
 ) -> Option<String> {
+    if mode == KeyReasoningMode::Cap {
+        resolve_kiro_request_thinking(payload, KeyReasoningMode::Default, effort);
+        return apply_kiro_key_reasoning(payload, mode, effort);
+    }
     if mode == KeyReasoningMode::Force {
         return apply_kiro_key_reasoning(payload, mode, effort);
     }
@@ -363,6 +389,44 @@ mod thinking_override_tests {
             .expect("test fixture")
             .extend(fields.as_object().expect("test fixture").clone());
         serde_json::from_value(body).expect("request")
+    }
+
+    #[test]
+    fn ceiling_limits_aliases_without_raising_lower_client_settings() {
+        for (fields, expected_effort, expected_type, expected_budget) in [
+            (json!({"model":"claude-opus-5-max"}), Some("medium"), "adaptive", 0),
+            (json!({"model":"claude-opus-5-low"}), Some("low"), "adaptive", 0),
+            (
+                json!({"model":"claude-opus-5-max","output_config":{"effort":"low"}}),
+                Some("low"),
+                "adaptive",
+                0,
+            ),
+            (json!({"thinking":{"type":"disabled"}}), None, "disabled", 0),
+            (json!({"thinking":{"type":"enabled","budget_tokens":1024}}), None, "enabled", 1024),
+            (json!({"thinking":{"type":"enabled","budget_tokens":32000}}), None, "enabled", 8192),
+        ] {
+            let mut req = request(fields);
+            assert_eq!(
+                resolve_kiro_request_thinking(
+                    &mut req,
+                    KeyReasoningMode::Cap,
+                    KeyReasoningEffort::Medium
+                ),
+                None
+            );
+            assert_eq!(
+                req.output_config
+                    .as_ref()
+                    .and_then(|config| config.effort.as_deref()),
+                expected_effort
+            );
+            let thinking = req.thinking.as_ref().expect("valid test fixture");
+            assert_eq!(thinking.thinking_type, expected_type);
+            if expected_type == "enabled" {
+                assert_eq!(thinking.budget_tokens, expected_budget);
+            }
+        }
     }
 
     #[test]

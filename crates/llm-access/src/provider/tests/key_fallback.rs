@@ -202,8 +202,12 @@ async fn invoke(
 #[tokio::test]
 async fn source_reasoning_mode_survives_pool_fallback_and_ignores_public_override_headers() {
     use llm_access_core::store::KeyReasoningMode;
-    for mode in [KeyReasoningMode::Default, KeyReasoningMode::Passthrough, KeyReasoningMode::Force]
-    {
+    for mode in [
+        KeyReasoningMode::Default,
+        KeyReasoningMode::Passthrough,
+        KeyReasoningMode::Force,
+        KeyReasoningMode::Cap,
+    ] {
         let fixture = TargetFixture {
             first_status: 429,
             second_status: 200,

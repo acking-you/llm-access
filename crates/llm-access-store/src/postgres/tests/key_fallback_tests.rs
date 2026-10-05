@@ -33,10 +33,14 @@ async fn reasoning_mode_round_trips_through_lists_hot_auth_and_restart() {
         .await
         .expect("prime auth")
         .expect("key");
-    for (index, mode) in
-        [KeyReasoningMode::Force, KeyReasoningMode::Passthrough, KeyReasoningMode::Default]
-            .into_iter()
-            .enumerate()
+    for (index, mode) in [
+        KeyReasoningMode::Force,
+        KeyReasoningMode::Passthrough,
+        KeyReasoningMode::Default,
+        KeyReasoningMode::Cap,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let patched = repo
             .patch_admin_key("key-1", AdminKeyPatch {

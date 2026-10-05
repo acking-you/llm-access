@@ -33,16 +33,22 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
     let messages_downstream = endpoint.ends_with("/messages");
     let mut value: Value = serde_json::from_slice(body).map_err(|error| error.to_string())?;
     // Resolve policy before adapters add defaults or validate client effort.
-    let reasoning_override = node.policy.reasoning_effort.or_else(|| {
-        input
-            .key
-            .reasoning_mode
-            .should_apply(&value)
-            .then_some(input.key.reasoning_effort)
-    });
-    if let Some(effort) = reasoning_override {
-        effort.apply(&mut value, messages_downstream);
-    }
+    let capped = input.key.reasoning_mode == llm_access_core::store::KeyReasoningMode::Cap;
+    let effort = if capped {
+        node.policy
+            .reasoning_effort
+            .map_or(input.key.reasoning_effort, |effort| effort.min(input.key.reasoning_effort))
+    } else {
+        node.policy
+            .reasoning_effort
+            .unwrap_or(input.key.reasoning_effort)
+    };
+    let mode = if !capped && node.policy.reasoning_effort.is_some() {
+        llm_access_core::store::KeyReasoningMode::Force
+    } else {
+        input.key.reasoning_mode
+    };
+    mode.apply(effort, &mut value, messages_downstream);
     let mut restore_names = BTreeMap::new();
     let route = match protocol {
         FallbackServiceProtocol::Responses => {
@@ -104,6 +110,11 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
             "chat/completions"
         },
     };
+    // Translation may map a fixed budget to a higher named level. The key
+    // ceiling must also hold on the final protocol sent to the custom service.
+    if capped {
+        mode.apply(effort, &mut value, protocol == FallbackServiceProtocol::AnthropicMessages);
+    }
     Ok(Prepared {
         body: Bytes::from(serde_json::to_vec(&value).map_err(|error| error.to_string())?),
         url: endpoint_url(&input.config.base_url, route)?,
