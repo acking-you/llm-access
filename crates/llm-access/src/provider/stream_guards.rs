@@ -1665,16 +1665,15 @@ pub async fn stream_kiro_upstream_response(
                 real_input_tokens,
                 local_input_tokens: request_input_tokens,
             }),
-            guard.route.cache_estimation_enabled,
+            true,
             guard.cache_ctx.simulation_config,
             Instant::now(),
         );
         if let Some(affinity_update) = affinity_update {
-            affinity_update.affinity.remember(
-                &guard.key.key_id,
-                &affinity_update.session_id,
-                &guard.route.account_name,
-            );
+            super::kiro_session_affinity::identity::record_completed(
+                &affinity_update.affinity, &guard.key.key_id, &affinity_update.identity,
+                &guard.cache_ctx.projection, &assistant_message, &mut guard.usage_meta,
+            ).await;
         }
         for event in final_events {
             guard.usage_meta.observe_kiro_sse_content(&event);
@@ -2421,10 +2420,21 @@ pub(super) async fn non_stream_kiro_turn(
                 real_input_tokens,
                 local_input_tokens: ctx.request_input_tokens,
             }),
-            ctx.route.cache_estimation_enabled,
+            true,
             ctx.cache_ctx.simulation_config,
             Instant::now(),
         );
+    if let Some(affinity_update) = &ctx.affinity_update {
+        super::kiro_session_affinity::identity::record_completed(
+            &affinity_update.affinity,
+            &ctx.key.key_id,
+            &affinity_update.identity,
+            &ctx.cache_ctx.projection,
+            &assistant_message,
+            &mut usage_meta,
+        )
+        .await;
+    }
     if let Err(err) = record_kiro_usage(KiroUsageRecord {
         control_store: ctx.control_store.as_ref(),
         key: &ctx.key,
@@ -2443,13 +2453,6 @@ pub(super) async fn non_stream_kiro_turn(
             StatusCode::INTERNAL_SERVER_ERROR,
             "api_error",
             "failed to record usage",
-        );
-    }
-    if let Some(affinity_update) = &ctx.affinity_update {
-        affinity_update.affinity.remember(
-            &ctx.key.key_id,
-            &affinity_update.session_id,
-            &ctx.route.account_name,
         );
     }
     ctx.usage_meta = usage_meta;

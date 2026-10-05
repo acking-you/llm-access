@@ -1,3 +1,4 @@
+import { KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
 import { CodexAttemptUsage } from "../codex-attempts";
 import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
@@ -1530,6 +1531,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       <UsageAccountAttempts detail={detail} />
       <CodexAttemptUsage diagnostics={diagnostics} />
       <CodexSessionUsage diagnostics={diagnostics} />
+      <KiroSessionUsage diagnostics={diagnostics} />
       <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
         <KeyValueGrid items={[

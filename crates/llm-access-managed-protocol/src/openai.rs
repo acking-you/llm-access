@@ -95,6 +95,20 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
     if let Some(metadata) = body.get("metadata") {
         extra.insert("metadata".into(), metadata.clone());
     }
+    // Keep external conversation lineage through Responses -> Messages. These
+    // are identity hints, distinct from a shared prompt-cache key or user ID.
+    for name in [
+        "session_id",
+        "conversation_id",
+        "thread_id",
+        "conversation",
+        "root_conversation_id",
+        "parent_session_id",
+    ] {
+        if let Some(value) = body.get(name) {
+            extra.insert(name.into(), value.clone());
+        }
+    }
     // Responses clients may use Anthropic's server-side compaction extension.
     // Keep it in the flattened Messages request so providers can translate
     // the edit or isolate the dedicated xai-compact operation.

@@ -1,0 +1,55 @@
+import { CopyValue, KeyValueGrid } from "./components";
+import { asArray, asObject, compactNumber, formatDuration, isObject, text, type JsonObject } from "./model";
+
+const sources: Record<string, string> = {
+  request_header: "请求头", metadata: "请求 metadata", legacy_metadata: "旧版客户端 metadata",
+  exact_history: "完整历史匹配恢复", generated: "新建会话",
+};
+const decisions: Record<string, string> = {
+  affinity_reused: "复用会话账号", warm_prefix_selected: "选择已有缓存的账号", account_fallback: "切换账号",
+  new_binding: "建立账号绑定", no_available_account: "没有可用账号", session_queue_timeout: "会话排队超时", reservation_conflict: "绑定竞争",
+};
+const reasons: Record<string, string> = {
+  account_failed: "原账号请求失败", account_ineligible_for_model_or_group: "原账号不符合当前模型或账号组策略",
+  account_rpm_exceeds_wait_budget: "账号 RPM 恢复时间超过等待上限",
+  proxy_cooldown: "代理冷却中", account_cooldown_exceeds_wait_budget: "账号冷却超过等待上限",
+  affinity_busy_timeout: "原账号持续繁忙，等待已达上限",
+};
+
+export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
+  const session = asObject(diagnostics.kiro_session);
+  const routing = asObject(diagnostics.kiro_cache_routing);
+  if (!Object.keys(session).length && !Object.keys(routing).length) return null;
+  const attempts = asArray(routing.attempts).filter(isObject);
+  const history = asObject(diagnostics.kiro_session_history);
+  const lineage = asObject(diagnostics.kiro_session_lineage);
+  const persistenceError = text(routing.persistence_error, text(session.persistence_error, text(lineage.error, text(history.error, ""))));
+  return <section className="console-detail-section">
+    <h3>Kiro 会话与缓存路由</h3>
+    <KeyValueGrid items={[
+      { label: "会话来源", value: sources[text(session.source, "")] ?? text(session.source) },
+      { label: "标识字段", value: text(session.source_field) },
+      { label: "父子会话", value: typeof session.is_branch === "boolean" ? session.is_branch ? "继承根会话账号" : "根会话" : "—" },
+      { label: "路由策略", value: routing.policy === "cache_first" ? "优先复用缓存" : "—" },
+      { label: "当前决定", value: decisions[text(routing.decision, "")] ?? text(routing.decision) },
+      { label: "亲和命中", value: typeof routing.affinity_hit === "boolean" ? routing.affinity_hit ? "是" : "否" : "未报告" },
+      { label: "原绑定账号", value: text(routing.previous_account) },
+      { label: "选择账号", value: text(routing.selected_account) },
+      { label: "换号原因", value: reasons[text(routing.fallback_reason, "")] ?? text(routing.fallback_reason, "无") },
+      { label: "等待时间 / 上限", value: `${formatDuration(routing.wait_ms)} / ${formatDuration(routing.wait_budget_ms)}` },
+      { label: "本地前缀命中估算", value: typeof routing.estimated_cached_tokens === "number" ? compactNumber(routing.estimated_cached_tokens) : "未报告" },
+      { label: "绑定持久化", value: persistenceError ? `异常 · ${persistenceError}` : routing.persistent === true ? "共享存储" : routing.persistent === false ? "仅当前进程" : "未报告", tone: persistenceError ? "warning" : undefined },
+      { label: "历史恢复记录", value: history.recoverable === false && history.recorded === true ? "历史存在歧义，未绑定会话" : history.recorded === true ? "已保存" : history.recorded === false ? "保存失败" : "未报告" },
+    ]} />
+    <div className="console-usage-detail-links">
+      <span>会话指纹</span><CopyValue value={session.conversation_hash} label="会话指纹" />
+      <span>根会话指纹</span><CopyValue value={session.root_hash} label="根会话指纹" />
+    </div>
+    <p className="console-muted">会话指纹按 Key 隔离。前缀命中是按账号、模型计算的本地估算；实际缓存和积分以服务端返回的 Usage 为准。</p>
+    {attempts.length > 1 ? <ol>{attempts.map((attempt, index) => <li key={index}>
+      {decisions[text(attempt.decision, "")] ?? text(attempt.decision)} · {text(attempt.selected_account)}
+      {attempt.fallback_reason ? ` · ${reasons[text(attempt.fallback_reason, "")] ?? text(attempt.fallback_reason)}` : ""}
+      {` · 等待 ${formatDuration(attempt.wait_ms)}`}
+    </li>)}</ol> : null}
+  </section>;
+}

@@ -1,6 +1,7 @@
-//! Conversation/session-id resolution from request metadata, with UUID
-//! validation and generated fallbacks.
+//! IDE conversation identity: preserve opaque IDs up to 128 characters,
+//! deterministically encode other external IDs, and self-root new sessions.
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
@@ -21,31 +22,20 @@ pub fn preview_session_value(value: &str) -> String {
     preview
 }
 
-// Extracts a UUID session ID from the Anthropic `user_id` metadata field.
-// Supports either a JSON payload containing `session_id` or the legacy
-// `..._session_<uuid>...` string format.
-#[cfg(test)]
-fn extract_session_id(user_id: &str) -> Option<String> {
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(user_id) {
-        if let Some(session_id) = value.get("session_id").and_then(|value| value.as_str()) {
-            if is_valid_uuid(session_id) {
-                return Some(session_id.to_string());
-            }
-        }
-    }
-
-    let pos = user_id.find("session_")?;
-    let session_part = &user_id[pos + 8..];
-    if session_part.len() < 36 {
+/// The IDE accepts nonempty strings of at most 128 characters, including
+/// `sess_<uuid>`. Do not require UUIDs or change already valid opaque IDs.
+/// External identifiers outside that envelope get a deterministic, wire-safe
+/// representation; a malformed identifier must not create a new session per
+/// turn.
+pub fn normalize_session_id(value: &str) -> Option<String> {
+    if value.is_empty() {
         return None;
     }
-
-    let uuid = &session_part[..36];
-    is_valid_uuid(uuid).then(|| uuid.to_string())
-}
-
-pub fn is_valid_uuid(value: &str) -> bool {
-    value.len() == 36 && Uuid::try_parse(value).is_ok()
+    if value.encode_utf16().count() <= 128 && !value.chars().any(char::is_control) {
+        Some(value.to_owned())
+    } else {
+        Some(format!("sess_{:x}", Sha256::digest(value.as_bytes())))
+    }
 }
 
 fn generated_fallback(
@@ -53,7 +43,7 @@ fn generated_fallback(
     source_name: Option<&'static str>,
     source_value_preview: Option<String>,
 ) -> ResolvedConversationId {
-    let conversation_id = Uuid::new_v4().to_string();
+    let conversation_id = format!("sess_{}", Uuid::new_v4());
     ResolvedConversationId {
         root_conversation_id: conversation_id.clone(),
         conversation_id,
@@ -74,148 +64,203 @@ pub fn resolve_conversation_id_from_metadata(
     resolved
 }
 
-/// The IDE preserves valid persisted roots and self-roots new conversations.
+/// A fork retains its root. A parent ID is only used when no explicit root
+/// exists; the gateway can resolve that parent to an already known root.
 pub fn resolve_root_conversation_id(metadata: Option<&Metadata>, conversation_id: &str) -> String {
-    let root = metadata.and_then(|metadata| {
-        metadata.root_conversation_id.clone().or_else(|| {
-            serde_json::from_str::<serde_json::Value>(metadata.user_id.as_deref()?)
-                .ok()?
-                .get("root_conversation_id")?
-                .as_str()
-                .map(str::to_string)
-        })
-    });
-    root.as_deref()
-        .filter(|root| is_valid_uuid(root))
-        .and_then(|root| Uuid::try_parse(root).ok())
-        .map(|root| root.to_string())
-        .unwrap_or_else(|| conversation_id.to_string())
+    let Some(metadata) = metadata else {
+        return conversation_id.to_owned();
+    };
+    for root in [
+        metadata.kiro_root_conversation_id.as_deref(),
+        metadata.root_conversation_id.as_deref(),
+        metadata.parent_session_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(root) = normalize_session_id(root) {
+            return root;
+        }
+    }
+    if let Some(value) = metadata
+        .user_id
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
+    {
+        for name in ["kiro:root_conversation_id", "root_conversation_id", "parent_session_id"] {
+            if let Some(root) = value
+                .get(name)
+                .and_then(|value| value.as_str())
+                .and_then(normalize_session_id)
+            {
+                return root;
+            }
+        }
+    }
+    conversation_id.to_owned()
+}
+
+fn explicit_session(
+    value: &str,
+    source: SessionIdSource,
+    name: &'static str,
+) -> Option<ResolvedConversationId> {
+    let conversation_id = normalize_session_id(value)?;
+    Some(ResolvedConversationId {
+        root_conversation_id: conversation_id.clone(),
+        conversation_id,
+        session_tracking: SessionTracking {
+            source,
+            source_name: Some(name),
+            source_value_preview: Some(preview_session_value(value)),
+        },
+    })
 }
 
 fn resolve_metadata_session(metadata: Option<&Metadata>) -> ResolvedConversationId {
     let Some(metadata) = metadata else {
         return generated_fallback(SessionFallbackReason::MissingMetadata, None, None);
     };
-
-    if let Some(session_id) = metadata.session_id.as_deref() {
-        if is_valid_uuid(session_id) {
-            let conversation_id = Uuid::try_parse(session_id)
-                .expect("validated UUID")
-                .to_string();
-            return ResolvedConversationId {
-                root_conversation_id: conversation_id.clone(),
-                conversation_id,
-                session_tracking: SessionTracking {
-                    source: SessionIdSource::MetadataJson,
-                    source_name: Some("metadata.session_id"),
-                    source_value_preview: Some(preview_session_value(session_id)),
-                },
-            };
+    for (name, value) in [
+        ("metadata.kiro:conversation_id", metadata.kiro_conversation_id.as_deref()),
+        ("metadata.session_id", metadata.session_id.as_deref()),
+        ("metadata.conversation_id", metadata.conversation_id.as_deref()),
+    ] {
+        if let Some(session) =
+            value.and_then(|value| explicit_session(value, SessionIdSource::MetadataJson, name))
+        {
+            return session;
         }
-        return generated_fallback(
-            SessionFallbackReason::InvalidJsonSessionId,
-            Some("metadata.session_id"),
-            Some(preview_session_value(session_id)),
-        );
     }
-
     let Some(user_id) = metadata.user_id.as_deref() else {
         return generated_fallback(SessionFallbackReason::MissingUserId, None, None);
     };
-
-    let user_id_preview = Some(preview_session_value(user_id));
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(user_id) {
-        if let Some(session_id) = value.get("session_id").and_then(|value| value.as_str()) {
-            if is_valid_uuid(session_id) {
-                return ResolvedConversationId {
-                    conversation_id: session_id.to_string(),
-                    root_conversation_id: session_id.to_string(),
-                    session_tracking: SessionTracking {
-                        source: SessionIdSource::MetadataJson,
-                        source_name: None,
-                        source_value_preview: user_id_preview,
-                    },
-                };
+        for name in ["kiro:conversation_id", "session_id", "conversation_id"] {
+            if let Some(session) =
+                value
+                    .get(name)
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| {
+                        explicit_session(value, SessionIdSource::MetadataJson, "metadata.user_id")
+                    })
+            {
+                return session;
             }
-            return generated_fallback(
-                SessionFallbackReason::InvalidJsonSessionId,
-                None,
-                user_id_preview,
-            );
         }
-        return generated_fallback(
-            SessionFallbackReason::MissingJsonSessionId,
-            None,
-            user_id_preview,
-        );
+        return generated_fallback(SessionFallbackReason::MissingJsonSessionId, None, None);
     }
-
-    let Some(pos) = user_id.find("session_") else {
-        return generated_fallback(
-            SessionFallbackReason::MissingLegacySessionId,
-            None,
-            user_id_preview,
-        );
-    };
-    let session_part = &user_id[pos + 8..];
-    if session_part.len() < 36 {
-        return generated_fallback(
-            SessionFallbackReason::InvalidLegacySessionId,
-            None,
-            user_id_preview,
-        );
-    }
-
-    let uuid = &session_part[..36];
-    if is_valid_uuid(uuid) {
-        ResolvedConversationId {
-            conversation_id: uuid.to_string(),
-            root_conversation_id: uuid.to_string(),
-            session_tracking: SessionTracking {
-                source: SessionIdSource::MetadataLegacy,
-                source_name: None,
-                source_value_preview: user_id_preview,
-            },
+    // Claude Code's legacy identity includes a UUID after `session_`, with
+    // optional suffix data. Do not interpret an arbitrary user ID as a session.
+    if let Some((_, suffix)) = user_id.rsplit_once("session_") {
+        if let Some(uuid) = suffix
+            .get(..36)
+            .and_then(|value| Uuid::try_parse(value).ok())
+        {
+            return explicit_session(
+                &uuid.to_string(),
+                SessionIdSource::MetadataLegacy,
+                "metadata.user_id",
+            )
+            .expect("nonempty UUID");
         }
-    } else {
-        generated_fallback(SessionFallbackReason::InvalidLegacySessionId, None, user_id_preview)
+        if let Some(session) =
+            explicit_session(suffix, SessionIdSource::MetadataLegacy, "metadata.user_id")
+        {
+            return session;
+        }
     }
+    generated_fallback(SessionFallbackReason::MissingLegacySessionId, None, None)
 }
 
+#[cfg(test)]
+pub(super) fn is_valid_uuid(value: &str) -> bool {
+    Uuid::try_parse(value).is_ok()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn extract_session_id_handles_valid_and_invalid_values() {
+    fn ide_and_external_session_ids_are_stable_and_wire_safe() {
+        for input in [
+            "sess_11111111-1111-4111-8111-111111111111",
+            "ses_opaque-client",
+            "对话-1",
+            "abc def",
+            "00000000-0000-0000-0000-00000000000z",
+        ] {
+            assert_eq!(normalize_session_id(input).as_deref(), Some(input));
+        }
+        for input in ["x".repeat(129), "line\nbreak".to_string()] {
+            let id = normalize_session_id(&input).expect("nonempty session ID");
+            assert!(id.len() <= 128 && !id.chars().any(char::is_control));
+            assert_eq!(Some(id), normalize_session_id(&input));
+        }
+        assert_eq!(normalize_session_id(""), None);
+        assert_eq!(normalize_session_id("  ").as_deref(), Some("  "));
         assert_eq!(
-            extract_session_id("user_x_account__session_8bb5523b-ec7c-4540-a9ca-beb6d79f1552"),
-            Some("8bb5523b-ec7c-4540-a9ca-beb6d79f1552".to_string())
+            normalize_session_id(&"😀".repeat(64)).as_deref(),
+            Some("😀".repeat(64).as_str())
         );
-        assert_eq!(
-            extract_session_id(
-                r#"{"device_id":"dev","account_uuid":"acct","session_id":"a0662283-7fd3-4399-a7eb-52b9a717ae88"}"#
+        assert!(normalize_session_id(&"😀".repeat(65))
+            .expect("valid session fixture")
+            .starts_with("sess_"));
+    }
+
+    #[test]
+    fn ide_metadata_retains_leaf_and_root_with_explicit_precedence() {
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "kiro:conversation_id":"sess_child", "session_id":"other",
+            "kiro:root_conversation_id":"sess_root", "parent_session_id":"parent"
+        }))
+        .expect("valid session fixture");
+        let result = resolve_conversation_id_from_metadata(Some(&metadata));
+        assert_eq!(result.conversation_id, "sess_child");
+        assert_eq!(result.root_conversation_id, "sess_root");
+    }
+
+    #[test]
+    fn legacy_and_json_clients_keep_their_session_identity() {
+        for (user_id, expected) in [
+            (r#"{"session_id":"ses_opaque"}"#, "ses_opaque"),
+            (
+                "user_x_account__session_8bb5523b-ec7c-4540-a9ca-beb6d79f1552_suffix",
+                "8bb5523b-ec7c-4540-a9ca-beb6d79f1552",
             ),
-            Some("a0662283-7fd3-4399-a7eb-52b9a717ae88".to_string())
+        ] {
+            let metadata = Metadata {
+                user_id: Some(user_id.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve_conversation_id_from_metadata(Some(&metadata)).conversation_id,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn missing_session_is_new_and_self_rooted_not_derived_from_user_identity() {
+        let metadata = Metadata {
+            user_id: Some("same-user".into()),
+            ..Default::default()
+        };
+        let first = resolve_conversation_id_from_metadata(Some(&metadata));
+        let second = resolve_conversation_id_from_metadata(Some(&metadata));
+        assert_ne!(first.conversation_id, second.conversation_id);
+        assert_eq!(first.root_conversation_id, first.conversation_id);
+        assert_eq!(
+            Uuid::parse_str(
+                first
+                    .conversation_id
+                    .strip_prefix("sess_")
+                    .expect("IDE session prefix")
+            )
+            .expect("valid session fixture")
+            .get_version_num(),
+            4
         );
-        assert_eq!(extract_session_id(r#"{"session_id":"invalid-uuid"}"#), None);
-        assert_eq!(extract_session_id("user_without_session"), None);
-        assert_eq!(extract_session_id("user_x__session_invalid-uuid"), None);
-    }
-
-    #[test]
-    fn uuid_validation_rejects_uuid_shaped_invalid_values() {
-        assert!(!is_valid_uuid("00000000-0000-0000-0000-00000000000z"));
-        assert!(!is_valid_uuid("00000000000000000000000000000000"));
-    }
-
-    #[test]
-    fn generated_fallback_uses_ide_uuid_v4_and_self_root() {
-        let resolved = resolve_conversation_id_from_metadata(None);
-        let uuid = Uuid::parse_str(&resolved.conversation_id).expect("valid fallback UUID");
-
-        assert_eq!(uuid.get_version_num(), 4);
-        assert_eq!(resolved.root_conversation_id, resolved.conversation_id);
     }
 }

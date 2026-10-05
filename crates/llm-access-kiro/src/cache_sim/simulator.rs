@@ -129,7 +129,7 @@ impl KiroCacheSimulator {
         config: KiroCacheSimulationConfig,
         now: Instant,
     ) {
-        if record_prefix_tree && matches!(config.mode, KiroCacheSimulationMode::PrefixTree) {
+        if record_prefix_tree {
             let mut tree = self.prefix_tree.lock();
             tree.insert(
                 &projection.stable_prefix_pages,
@@ -184,7 +184,7 @@ impl KiroCacheSimulator {
         config: KiroCacheSimulationConfig,
         now: Instant,
     ) {
-        if record_prefix_tree && matches!(config.mode, KiroCacheSimulationMode::PrefixTree) {
+        if record_prefix_tree {
             let mut tree = self.prefix_tree.lock();
             tree.insert(
                 projection.stable_prefix_pages(),

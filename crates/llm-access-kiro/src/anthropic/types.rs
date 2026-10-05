@@ -178,14 +178,60 @@ impl OutputFormat {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Metadata {
     pub user_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conversation_id: Option<String>,
+    #[serde(
+        default,
+        rename = "kiro:conversation_id",
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kiro_conversation_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub root_conversation_id: Option<String>,
+    #[serde(
+        default,
+        rename = "kiro:root_conversation_id",
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub kiro_root_conversation_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_session_identifier",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_continuation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_task_type: Option<String>,
+}
+
+fn deserialize_session_identifier<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value)),
+        Some(serde_json::Value::Number(value)) => Ok(Some(value.to_string())),
+        _ => Err(serde::de::Error::custom("session identifier must be a string or number")),
+    }
 }
 
 /// Top-level Anthropic Messages API request body.

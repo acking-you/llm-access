@@ -40,8 +40,15 @@ pub(crate) struct AutomaticRequest {
     pub stopped: Arc<AtomicBool>,
     pub next_layer_available: bool,
     pub kiro_level_retries: Arc<super::kiro_dispatch::KiroLevelRetries>,
+    pub kiro_session: Arc<Mutex<Option<KiroRequestSession>>>,
     pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
     pub kiro_thinking_guard: Arc<Mutex<Option<super::KiroThinkingGuardDiagnostics>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct KiroRequestSession {
+    pub identity: llm_access_kiro::anthropic::converter::ResolvedConversationId,
+    pub diagnostics: Value,
 }
 
 impl AutomaticRequest {
@@ -447,6 +454,7 @@ async fn dispatch_proxy(
         )),
         next_layer_available: !segments.is_empty(),
         kiro_level_retries: Arc::default(),
+        kiro_session: Arc::default(),
         kiro_thinking_guard: Arc::default(),
         kiro_permit: Arc::new(Mutex::new(
             parts
@@ -457,6 +465,7 @@ async fn dispatch_proxy(
     };
     if let Some(admitted) = parts.extensions.get::<kiro::GraphAdmitted>() {
         automatic.diagnostics = admitted.diagnostics.clone();
+        *automatic.kiro_session.lock() = Some(admitted.session.clone());
     }
     if explicit {
         automatic.trigger = "graph_entry";

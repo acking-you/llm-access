@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
+import { KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, text, type JsonObject } from "./model";
 import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
@@ -57,6 +58,10 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
             <p>{text(row.error_message, "")}</p>
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
             {providerId && !complete ? <button onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
+            {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
+              <summary>此次会话与缓存路由</summary>
+              <KiroSessionUsage diagnostics={diagnostics} />
+            </details> : null}
           </div>
         </li>;
       })}

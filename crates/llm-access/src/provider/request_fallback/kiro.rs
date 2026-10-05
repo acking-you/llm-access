@@ -17,6 +17,7 @@ pub(in crate::provider) struct GraphEntry;
 
 #[derive(Clone)]
 pub(in crate::provider) struct GraphAdmitted {
+    pub session: KiroRequestSession,
     pub permit: Arc<super::super::LimitPermit>,
     pub diagnostics: Value,
 }

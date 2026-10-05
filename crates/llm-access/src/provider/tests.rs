@@ -20612,8 +20612,9 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
     let conversation_state =
         llm_access_kiro::wire::ConversationState::new("diag-conversation".to_string());
     let cache_simulator = llm_access_kiro::cache_sim::KiroCacheSimulator::default();
-    let cache_ctx = super::build_kiro_cache_context(&route, &conversation_state, &cache_simulator)
-        .expect("cache context");
+    let cache_ctx =
+        super::build_kiro_cache_context(&route, &conversation_state, &cache_simulator, None)
+            .expect("cache context");
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
         kiro_stream_progress: None,
@@ -21350,3 +21351,6 @@ async fn kiro_budget_compaction_reapplies_to_policy_fallback_and_records_both_at
     }
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
+
+#[path = "tests/kiro_cache_routing.rs"]
+mod kiro_cache_routing;

@@ -440,7 +440,12 @@ fn continue_request(
         }));
     state.current_message.user_input_message = next;
     let offset = ctx.cache_ctx.system_prompt_token_offset;
-    ctx.cache_ctx = build_kiro_cache_context(&ctx.route, state, &ctx.kiro_cache_simulator)?;
+    ctx.cache_ctx = build_kiro_cache_context(
+        &ctx.route,
+        state,
+        &ctx.kiro_cache_simulator,
+        request.system_prompt.as_deref(),
+    )?;
     ctx.cache_ctx.system_prompt_token_offset = offset;
     ctx.request_input_tokens = ctx
         .cache_ctx

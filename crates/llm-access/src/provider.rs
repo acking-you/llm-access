@@ -30,6 +30,7 @@ mod errors;
 mod hosted_tools;
 pub(crate) mod request_usage;
 use llm_access_managed_protocol::server::stream_relay as fallback_stream;
+mod kiro_cache_routing;
 mod kiro_capabilities;
 mod kiro_dispatch;
 mod kiro_error;
@@ -617,7 +618,7 @@ struct KiroPolicyFallbackRequest {
 
 struct KiroResponseAffinityUpdate {
     affinity: Arc<KiroSessionAffinity>,
-    session_id: String,
+    identity: kiro_session_affinity::HistoryIdentity,
 }
 
 struct KiroWebsearchDispatch {
@@ -632,7 +633,6 @@ struct KiroWebsearchDispatch {
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
     affinity_session_id: Option<String>,
-    requested_model: String,
     model_group_preferred_account_names: Option<HashSet<String>>,
     request_input_tokens: i32,
     account_attempt_limit: usize,
@@ -734,7 +734,12 @@ struct KiroStreamRecordGuard {
     record_committed: bool,
 }
 
-const KIRO_REQUEST_SESSION_ID_HEADERS: [&str; 8] = [
+const KIRO_REQUEST_SESSION_ID_HEADERS: [&str; 13] = [
+    "x-kiro-conversation-id",
+    "x-kiro-session-id",
+    "x-opencode-session-id",
+    "x-opencode-session",
+    "x-session-affinity",
     "x-claude-code-session-id",
     "x-codex-session-id",
     "x-openclaw-session-id",
@@ -928,11 +933,19 @@ mod tests;
 
 /// Session snapshot lifecycle retained by the HTTP serve loop.
 pub(crate) struct CodexSessionPersistence {
+    kiro: Arc<KiroSessionAffinity>,
     capacity: Arc<codex_capacity::CodexSessionCapacity>,
     store: Arc<dyn ControlStore>,
 }
 
 impl CodexSessionPersistence {
+    pub(crate) fn configure_kiro(
+        &self,
+        config: &llm_access_store::request_cache::RequestCacheConfig,
+    ) -> anyhow::Result<()> {
+        self.kiro.configure(config)
+    }
+
     pub(crate) fn start(&self) {
         self.capacity.spawn_persistence(Arc::clone(&self.store));
     }

@@ -995,6 +995,9 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         );
     }
 
+    if let Some(cache_config) = config::resolve_request_cache_config(&config.storage)? {
+        session_persistence.configure_kiro(&cache_config)?;
+    }
     session_persistence.start();
     let snapshot_handle =
         setup_kiro_cache_snapshot(&config.storage, admin_config_store, kiro_cache_simulator).await;

@@ -522,9 +522,11 @@ pub async fn select_kiro_route_with_account_permit(
         let mut shortest_upstream_wait: Option<Duration> = None;
         let mut saw_candidate = false;
         let proxy_cooldowns = scheduler.proxy_cooldown_snapshot();
-        if let Some(preferred_route) = (!model_preference_active)
-            .then_some(())
-            .and(preferred_account_name)
+        if let Some(preferred_route) = preferred_account_name
+            .filter(|name| {
+                !model_preference_active
+                    || model_preferred_account_names.is_some_and(|names| names.contains(*name))
+            })
             .and_then(|account_name| {
                 routes.iter().find(|route| {
                     route.account_name == account_name

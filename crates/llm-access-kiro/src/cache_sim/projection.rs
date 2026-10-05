@@ -162,7 +162,32 @@ pub struct RuntimePromptProjection {
 
 impl RuntimePromptProjection {
     pub fn from_conversation_state(state: &ConversationState) -> Self {
-        build_runtime_prompt_projection(state)
+        build_runtime_prompt_projection(state, None)
+    }
+
+    /// Include the actual top-level system prompt in prefix order. Hashing the
+    /// whole prompt as a namespace would lose reusable pages when only its tail
+    /// changes. Session anchors still describe completed conversation history.
+    pub fn from_request(state: &ConversationState, system_prompt: Option<&str>) -> Self {
+        build_runtime_prompt_projection(state, system_prompt)
+    }
+
+    /// A prefix warmed by another account/model is not evidence of a cache
+    /// hit. Namespace the trie root while preserving the global memory budget
+    /// and snapshot format. v2 excludes all pre-scoping snapshot entries.
+    pub fn with_cache_scope(mut self, account: &str, model: &str) -> Self {
+        let mut scope = Sha256::new();
+        for value in ["kiro-cache-v2", account, model] {
+            scope.update((value.len() as u64).to_be_bytes());
+            scope.update(value.as_bytes());
+        }
+        if let Some(page) = self.stable_prefix_pages.first_mut() {
+            let mut hasher = scope.clone();
+            hasher.update(page.key.to_be_bytes());
+            let digest = hasher.finalize();
+            page.key = u128::from_be_bytes(digest[..16].try_into().expect("128-bit hash"));
+        }
+        self
     }
 
     pub fn lookup_anchor_hash(&self) -> &str {
@@ -202,8 +227,18 @@ fn canonicalize_history(history: &[Message]) -> Vec<CanonicalInputUnit> {
     units
 }
 
-fn build_runtime_prompt_projection(state: &ConversationState) -> RuntimePromptProjection {
+fn build_runtime_prompt_projection(
+    state: &ConversationState,
+    system_prompt: Option<&str>,
+) -> RuntimePromptProjection {
     let mut builder = RuntimePromptProjectionBuilder::new();
+    if let Some(prompt) = system_prompt {
+        let prompt = normalize_text(prompt);
+        builder.add_stable_unit(CanonicalInputUnit {
+            key: String::new(),
+            token_atoms: tokenize_text_atoms(&prompt),
+        });
+    }
 
     for message in &state.history {
         match message {

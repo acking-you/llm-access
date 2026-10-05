@@ -436,19 +436,23 @@ fn kiro_cache_adjustment_routing_diagnostics(
 pub async fn record_kiro_preflight_failure(record: KiroPreflightFailureRecord<'_>) {
     record.meta.mark_stream_finish();
     let conversation_state = ConversationState::new(uuid::Uuid::new_v4().to_string());
-    let cache_ctx =
-        match build_kiro_cache_context(record.route, &conversation_state, record.cache_simulator) {
-            Ok(cache_ctx) => cache_ctx,
-            Err(err) => {
-                tracing::warn!(
-                    key_id = %record.key.key_id,
-                    account = %record.route.account_name,
-                    error = %err,
-                    "failed to build kiro cache context for preflight failure usage"
-                );
-                return;
-            },
-        };
+    let cache_ctx = match build_kiro_cache_context(
+        record.route,
+        &conversation_state,
+        record.cache_simulator,
+        None,
+    ) {
+        Ok(cache_ctx) => cache_ctx,
+        Err(err) => {
+            tracing::warn!(
+                key_id = %record.key.key_id,
+                account = %record.route.account_name,
+                error = %err,
+                "failed to build kiro cache context for preflight failure usage"
+            );
+            return;
+        },
+    };
     if let Err(err) = record_kiro_usage(KiroUsageRecord {
         control_store: record.control_store,
         key: record.key,

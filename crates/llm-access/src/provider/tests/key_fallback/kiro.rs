@@ -575,6 +575,10 @@ async fn kiro_graph_orders_external_native_external_and_preserves_billing() {
     assert_eq!(calls.lock().expect("calls").len(), 2);
     assert_eq!(attempts[2]["billable_tokens"], 36, "Kiro fallback pricing is unchanged");
     assert_eq!(attempts[2]["credit_usage_missing"], true);
+    assert_eq!(
+        attempts[1]["routing_diagnostics_json"]["kiro_session"]["source"], "generated",
+        "graph admission must preserve the caller's identity source"
+    );
     native.abort();
     server.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
@@ -869,10 +873,25 @@ async fn exercise_native_pool_with_config(
 ) -> (Vec<String>, Vec<serde_json::Value>, llm_access_core::usage::UsageEvent) {
     let native_calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let calls = native_calls.clone();
+    let native_sessions = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
+    let sessions = native_sessions.clone();
     let mcp = request.headers().contains_key("x-test-mcp");
     let app = Router::new().route(
         if mcp { "/mcp" } else { "/generateAssistantResponse" },
-        post(move |headers: HeaderMap| {
+        post(move |headers: HeaderMap, body: Bytes| {
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("Kiro wire JSON");
+            if let Some(state) = body.get("conversationState") {
+                sessions.lock().expect("sessions").insert((
+                    state["conversationId"]
+                        .as_str()
+                        .expect("leaf ID")
+                        .to_owned(),
+                    state["rootConversationId"]
+                        .as_str()
+                        .expect("root ID")
+                        .to_owned(),
+                ));
+            }
             let index = {
                 let mut calls = calls.lock().expect("native calls");
                 let index = calls.len();
@@ -979,6 +998,10 @@ async fn exercise_native_pool_with_config(
     let events = store.usage_events.lock().expect("usage").clone();
     assert_eq!(events.len(), 1, "one consolidated Usage for all retries and nodes");
     assert_eq!(events[0].status_code, config.failure_status.unwrap_or(200));
+    assert!(
+        native_sessions.lock().expect("sessions").len() <= 1,
+        "native retries and account rotation must preserve conversation and root IDs"
+    );
     let native = native_calls.lock().expect("native calls").clone();
     let managed = managed_calls
         .lock()

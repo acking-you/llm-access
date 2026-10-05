@@ -19,6 +19,41 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 
 Runtime credentials and production configuration are never committed.
 
+### Kiro session identity and cache routing
+
+Kiro preserves IDE conversation and root IDs, including `sess_<uuid>` and
+opaque IDs up to 128 UTF-16 code units. New conversations use `sess_<uuid>`;
+oversized or control-character IDs are deterministically encoded. Existing
+Messages, Chat and Responses conversion paths retain common session headers,
+metadata, conversation/thread IDs and parent/root lineage. A shared user ID or
+prompt-cache key is not treated as a conversation ID. Requests without an ID
+can recover a unique completed-history anchor; ambiguous histories start a
+new conversation. Native retries preserve the original leaf and root IDs.
+
+Account ownership is scoped by API key, root conversation and model, and is
+reserved before dispatch. Short contention on the owner is queued before
+account fallback; otherwise the longest known warm prefix precedes cold
+selection, within configured model/account-group preferences. MCP searches
+may reuse the owner but cannot overwrite it. Prefix evidence is scoped by
+account identity and actual model, includes the transmitted system prompt,
+and is a local estimate rather than proof of an upstream cache hit.
+
+When the existing request-cache Valkey configuration is present, ownership,
+lineage and completed-history anchors use shared storage with atomic ownership
+updates. Without it, state remains process-local. Defaults are 4,096 local
+records and a six-hour TTL, configurable through
+`LLM_ACCESS_KIRO_SESSION_AFFINITY_MAX_ENTRIES` and
+`LLM_ACCESS_KIRO_SESSION_AFFINITY_TTL_SECONDS`.
+`LLM_ACCESS_KIRO_AFFINITY_WAIT_MS` controls the affinity wait (default 30,000 ms,
+range 1–300,000); cold-pool admission has the same bounded wait separately.
+
+Usage retains key-scoped session fingerprints, source, branch status,
+ownership decisions, previous/selected accounts, waits, fallback causes,
+estimated warm-prefix tokens and persistence errors even with full request
+logging disabled. The console displays this evidence for individual attempts
+inside a consolidated fallback request. Actual provider cache counters and
+credits retain their existing separate Usage fields.
+
 The standalone [`llm-access-oauth`](crates/llm-access-oauth/README.md) binary
 provides remote Codex/Grok device authorization, Cursor remote link authorization,
 quota inspection, and atomic OAuth/account replacement with an embedded Web UI.

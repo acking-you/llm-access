@@ -60,6 +60,7 @@ use super::{
         randomized_same_account_retry_delay, same_account_retry_delay,
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
+    kiro_cache_routing::{CacheRouteInput, CacheRouter},
     kiro_capabilities::{resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features},
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
@@ -72,9 +73,8 @@ use super::{
     },
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
-        apply_kiro_model_mapping, build_kiro_cache_context, decode_kiro_events_from_bytes,
-        kiro_affinity_session_id, remember_kiro_session_affinity, resolve_kiro_request_session,
-        resolve_kiro_request_thinking,
+        apply_kiro_model_mapping, apply_kiro_session_envelope, build_kiro_cache_context,
+        decode_kiro_events_from_bytes, kiro_affinity_session_id, resolve_kiro_request_thinking,
     },
     kiro_protocol::{
         add_kiro_mcp_headers, add_kiro_upstream_headers, normalized_kiro_messages_path,
@@ -93,7 +93,7 @@ use super::{
         dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
         ModerationFallbackInput, ModerationFallbackResponseAdapter,
     },
-    route_selection::{hydrate_kiro_route_for_dispatch, select_kiro_route_with_account_permit},
+    route_selection::hydrate_kiro_route_for_dispatch,
     stream_guards::{non_stream_kiro_response, stream_kiro_upstream_response},
     structured_review::ReviewSourceIdentity,
     usage_meta::{
@@ -293,44 +293,6 @@ fn kiro_model_group_preferred_account_names_for_model(
         .map(|account_names| account_names.iter().cloned().collect())
 }
 
-fn log_kiro_model_group_preference_routing(
-    key: &AuthenticatedKey,
-    endpoint: &str,
-    requested_model: &str,
-    effective_model: &str,
-    model_preferred_account_names: Option<&HashSet<String>>,
-    preferred_account_name: Option<&str>,
-) {
-    let Some(model_preferred_account_names) = model_preferred_account_names else {
-        tracing::debug!(
-            key_id = %key.key_id,
-            key_name = %key.key_name,
-            endpoint = %endpoint,
-            requested_model = %requested_model,
-            effective_model = %effective_model,
-            "kiro model group routing preference not configured for request model"
-        );
-        return;
-    };
-    let mut preferred_account_names = model_preferred_account_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    preferred_account_names.sort_unstable();
-    tracing::info!(
-        key_id = %key.key_id,
-        key_name = %key.key_name,
-        endpoint = %endpoint,
-        requested_model = %requested_model,
-        effective_model = %effective_model,
-        preferred_account_count = preferred_account_names.len(),
-        preferred_account_names = ?preferred_account_names,
-        sticky_affinity_account = preferred_account_name.unwrap_or(""),
-        sticky_affinity_ignored = preferred_account_name.is_some(),
-        "kiro model group routing preference is active"
-    );
-}
-
 fn record_budget_compaction(meta: &mut ProviderUsageMetadata, report: serde_json::Value) {
     let mut attempts = meta
         .routing_diagnostics_json
@@ -523,8 +485,16 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     } else {
         None
     };
-    let mut cache_ctx = build_kiro_cache_context(route, &conversation_state, cache_simulator)
-        .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
+    let mut cache_ctx = build_kiro_cache_context(
+        route,
+        &conversation_state,
+        cache_simulator,
+        capabilities
+            .system_prompt_field_enabled
+            .then_some(conversion.system_prompt.as_deref())
+            .flatten(),
+    )
+    .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
     cache_ctx.system_prompt_token_offset = plan
         .model_registry
         .resolve(&plan.configured_model)
@@ -776,7 +746,7 @@ async fn dispatch_kiro_inner(
     let request_method = request.method().clone();
     let request_uri = request.uri().clone();
     let request_version = request.version();
-    let request_headers = request.headers().clone();
+    let mut request_headers = request.headers().clone();
     let moderation_fallback_hop = is_moderation_fallback_hop(&request_headers);
     let (parts, request_body) = request.into_parts();
     let graph_parts = graph_entry.then(|| parts.clone());
@@ -805,6 +775,7 @@ async fn dispatch_kiro_inner(
             ));
         },
     };
+    apply_kiro_session_envelope(&mut payload, &body);
     usage_meta.mark_pre_handler_done(clamp_duration_ms(parse_started.elapsed()));
     usage_meta.last_message_content = extract_last_message_from_kiro_messages(&payload);
     let requested_model = payload.model.clone();
@@ -873,8 +844,52 @@ async fn dispatch_kiro_inner(
     let model_group_preferred_account_names =
         kiro_model_group_preferred_account_names_for_model(&routes, preference_model);
     let route_mcp_web_search = websearch::should_route_mcp_web_search(&payload);
-    let resolved_session =
-        resolve_kiro_request_session(&request_headers, payload.metadata.as_ref());
+    let continued_session = automatic
+        .as_ref()
+        .and_then(|automatic| automatic.kiro_session.lock().clone());
+    let resolved_session = if let Some(continued) = continued_session {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({"kiro_session":continued.diagnostics}).to_string(),
+        );
+        continued.identity
+    } else {
+        let identity = super::kiro_session_affinity::identity::resolve(
+            &kiro_session_affinity,
+            &key.key_id,
+            &request_headers,
+            &payload,
+            request_profile.as_ref(),
+            &mut usage_meta,
+        )
+        .await;
+        if let Some(automatic) = &automatic {
+            let diagnostics = usage_meta
+                .routing_diagnostics_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|mut value| value.as_object_mut()?.remove("kiro_session"))
+                .unwrap_or_else(|| serde_json::json!({}));
+            *automatic.kiro_session.lock() = Some(super::request_fallback::KiroRequestSession {
+                identity: identity.clone(),
+                diagnostics,
+            });
+        }
+        identity
+    };
+    // Carry identity through internal stream retries and graph adapters. Body
+    // metadata also covers IDs that HTTP header values cannot represent.
+    if let Ok(value) = header::HeaderValue::from_str(&resolved_session.conversation_id) {
+        request_headers.insert("x-kiro-conversation-id", value);
+    }
+    if let Ok(value) = header::HeaderValue::from_str(&resolved_session.root_conversation_id) {
+        request_headers.insert("x-kiro-root-conversation-id", value);
+    }
+    {
+        let metadata = payload.metadata.get_or_insert_default();
+        metadata.kiro_conversation_id = Some(resolved_session.conversation_id.clone());
+        metadata.kiro_root_conversation_id = Some(resolved_session.root_conversation_id.clone());
+    }
     let moderation_session_id = resolved_session.conversation_id.clone();
     let affinity_session_id = kiro_affinity_session_id(&resolved_session).map(str::to_string);
     // Route-selected flow:
@@ -1130,12 +1145,30 @@ async fn dispatch_kiro_inner(
         parts
             .extensions
             .insert(super::request_fallback::kiro::GraphAdmitted {
+                session: super::request_fallback::KiroRequestSession {
+                    identity: resolved_session.clone(),
+                    diagnostics: diagnostics["kiro_session"].clone(),
+                },
                 permit,
                 diagnostics,
             });
+        parts.headers = request_headers.clone();
+        let mut graph_body: serde_json::Value =
+            serde_json::from_slice(&body).expect("validated request JSON");
+        let metadata = graph_body
+            .as_object_mut()
+            .expect("request object")
+            .entry("metadata")
+            .or_insert_with(|| serde_json::json!({}));
+        if !metadata.is_object() {
+            *metadata = serde_json::json!({});
+        }
+        metadata["kiro:conversation_id"] = serde_json::json!(resolved_session.conversation_id);
+        metadata["kiro:root_conversation_id"] =
+            serde_json::json!(resolved_session.root_conversation_id);
         return KiroDispatchOutcome::Admitted(Box::new(Request::from_parts(
             parts,
-            Body::from(body),
+            Body::from(graph_body.to_string()),
         )));
     }
     if !normalized.normalization_events.is_empty() {
@@ -1274,7 +1307,6 @@ async fn dispatch_kiro_inner(
                 kiro_session_affinity,
                 kiro_latency_ranker,
                 affinity_session_id,
-                requested_model,
                 model_group_preferred_account_names,
                 request_input_tokens,
                 account_attempt_limit,
@@ -1448,34 +1480,41 @@ async fn dispatch_kiro_inner(
     let mut failed_accounts = HashSet::new();
     let mut capability_failures = Vec::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
-    let preferred_account_name = affinity_session_id
-        .as_deref()
-        .and_then(|session_id| kiro_session_affinity.lookup(&key.key_id, session_id));
-    log_kiro_model_group_preference_routing(
-        &key,
-        public_path,
-        &requested_model,
-        &effective_model,
-        model_group_preferred_account_names.as_ref(),
-        preferred_account_name.as_deref(),
-    );
-    // New session (has a session id but no existing affinity): balance it onto
-    // the least-bound account. Skipped for single-account keys (nothing to
-    // spread). Computed once — affinity only mutates on success after the loop,
-    // so it is stable across failover retries.
-    let session_counts =
-        (routes.len() > 1 && affinity_session_id.is_some() && preferred_account_name.is_none())
-            .then(|| kiro_session_affinity.account_session_counts());
+    if kiro_session_affinity
+        .remember_root(
+            &key.key_id,
+            &resolved_session.conversation_id,
+            &resolved_session.root_conversation_id,
+        )
+        .await
+        .is_err()
+    {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({"kiro_session_lineage":{"error":"write_failed"}}).to_string(),
+        );
+    }
     loop {
         let route_started = Instant::now();
-        let (route, account_permit) = match select_kiro_route_with_account_permit(
-            &kiro_request_scheduler,
-            &routes,
-            &failed_accounts,
-            kiro_latency_ranker.as_ref(),
-            preferred_account_name.as_deref(),
-            model_group_preferred_account_names.as_ref(),
-            session_counts.as_ref(),
+        let (route, account_permit) = match (CacheRouter {
+            affinity: &kiro_session_affinity,
+            scheduler: &kiro_request_scheduler,
+            ranker: &kiro_latency_ranker,
+            simulator: Some(&kiro_cache_simulator),
+            rpm: Some(&rpm_limiter),
+        })
+        .select(
+            CacheRouteInput {
+                key_id: &key.key_id,
+                root: &resolved_session.root_conversation_id,
+                model: &effective_model,
+                routes: &routes,
+                failed: &failed_accounts,
+                groups: model_group_preferred_account_names.as_ref(),
+                conversion: Some(&conversion),
+                auxiliary: false,
+            },
+            &mut usage_meta,
         )
         .await
         {
@@ -1765,23 +1804,27 @@ async fn dispatch_kiro_inner(
                 &message,
             ));
         }
-        let cache_ctx =
-            match build_kiro_cache_context(&route, &conversation_state, &kiro_cache_simulator) {
-                Ok(mut context) => {
-                    context.system_prompt_token_offset = managed_model
-                        .as_ref()
-                        .map(|model| model.system_prompt_token_offset_policy())
-                        .unwrap_or_default();
-                    context
-                },
-                Err(err) => {
-                    return KiroDispatchOutcome::Response(kiro_json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "api_error",
-                        &format!("Kiro cache configuration is invalid: {err}"),
-                    ));
-                },
-            };
+        let cache_ctx = match build_kiro_cache_context(
+            &route,
+            &conversation_state,
+            &kiro_cache_simulator,
+            system_prompt,
+        ) {
+            Ok(mut context) => {
+                context.system_prompt_token_offset = managed_model
+                    .as_ref()
+                    .map(|model| model.system_prompt_token_offset_policy())
+                    .unwrap_or_default();
+                context
+            },
+            Err(err) => {
+                return KiroDispatchOutcome::Response(kiro_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    &format!("Kiro cache configuration is invalid: {err}"),
+                ));
+            },
+        };
 
         // Proactive auto-compaction gate (main path): recover the previous
         // turn's cached token counts (real + local) for this conversation prefix
@@ -2148,7 +2191,10 @@ async fn dispatch_kiro_inner(
                 .clone()
                 .map(|session_id| KiroResponseAffinityUpdate {
                     affinity: Arc::clone(&kiro_session_affinity),
-                    session_id,
+                    identity: super::kiro_session_affinity::HistoryIdentity {
+                        conversation_id: resolved_session.conversation_id.clone(),
+                        root_conversation_id: session_id,
+                    },
                 });
         let response_ctx = KiroResponseContext {
             key,
@@ -2285,7 +2331,6 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
         kiro_session_affinity,
         kiro_latency_ranker,
         affinity_session_id,
-        requested_model,
         model_group_preferred_account_names,
         request_input_tokens,
         account_attempt_limit,
@@ -2307,34 +2352,27 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
-    let preferred_account_name = affinity_session_id
-        .as_deref()
-        .and_then(|session_id| kiro_session_affinity.lookup(&key.key_id, session_id));
-    log_kiro_model_group_preference_routing(
-        &key,
-        "/mcp",
-        &requested_model,
-        payload.model.as_str(),
-        model_group_preferred_account_names.as_ref(),
-        preferred_account_name.as_deref(),
-    );
-    // New session (has a session id but no existing affinity): balance it onto
-    // the least-bound account. Skipped for single-account keys (nothing to
-    // spread). Computed once — affinity only mutates on success after the loop,
-    // so it is stable across failover retries.
-    let session_counts =
-        (routes.len() > 1 && affinity_session_id.is_some() && preferred_account_name.is_none())
-            .then(|| kiro_session_affinity.account_session_counts());
     loop {
         let route_started = Instant::now();
-        let (route, account_permit) = match select_kiro_route_with_account_permit(
-            &kiro_request_scheduler,
-            &routes,
-            &failed_accounts,
-            kiro_latency_ranker.as_ref(),
-            preferred_account_name.as_deref(),
-            model_group_preferred_account_names.as_ref(),
-            session_counts.as_ref(),
+        let (route, account_permit) = match (CacheRouter {
+            affinity: &kiro_session_affinity,
+            scheduler: &kiro_request_scheduler,
+            ranker: &kiro_latency_ranker,
+            simulator: None,
+            rpm: Some(&rpm_limiter),
+        })
+        .select(
+            CacheRouteInput {
+                key_id: &key.key_id,
+                root: affinity_session_id.as_deref().unwrap_or(""),
+                model: &payload.model,
+                routes: &routes,
+                failed: &failed_accounts,
+                groups: model_group_preferred_account_names.as_ref(),
+                conversion: None,
+                auxiliary: true,
+            },
+            &mut usage_meta,
         )
         .await
         {
@@ -2422,12 +2460,6 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 route_usage_meta.mark_upstream_headers();
                 route_usage_meta.mark_post_headers_body();
                 route_usage_meta.mark_stream_finish();
-                remember_kiro_session_affinity(
-                    kiro_session_affinity.as_ref(),
-                    &key.key_id,
-                    affinity_session_id.as_deref(),
-                    &route.account_name,
-                );
                 return build_kiro_websearch_response(WebsearchResponseInput {
                     key,
                     route,

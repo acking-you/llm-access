@@ -37,7 +37,8 @@ pub use model::{
 };
 pub use normalize::normalize_request;
 pub use session::{
-    preview_session_value, resolve_conversation_id_from_metadata, resolve_root_conversation_id,
+    normalize_session_id, preview_session_value, resolve_conversation_id_from_metadata,
+    resolve_root_conversation_id,
 };
 pub use thinking::{
     additional_model_request_fields, additional_model_request_fields_for_effort,
@@ -382,11 +383,17 @@ mod tests {
             SessionIdSource::GeneratedFallback(SessionFallbackReason::MissingMetadata)
         );
         assert!(result.session_tracking.source_value_preview.is_none());
-        assert!(is_valid_uuid(&result.conversation_state.conversation_id));
+        assert!(is_valid_uuid(
+            result
+                .conversation_state
+                .conversation_id
+                .strip_prefix("sess_")
+                .expect("IDE session prefix")
+        ));
     }
 
     #[test]
-    fn convert_request_marks_invalid_user_id_as_session_fallback() {
+    fn convert_request_preserves_opaque_session_id_from_user_metadata() {
         let mut req = base_request(vec![AnthropicMessage {
             role: "user".to_string(),
             content: serde_json::json!("Hello"),
@@ -397,15 +404,8 @@ mod tests {
         });
 
         let result = convert_request(&req).expect("conversion should succeed");
-        assert_eq!(
-            result.session_tracking.source,
-            SessionIdSource::GeneratedFallback(SessionFallbackReason::InvalidJsonSessionId)
-        );
-        assert_eq!(
-            result.session_tracking.source_value_preview.as_deref(),
-            Some(r#"{"session_id":"invalid-uuid"}"#)
-        );
-        assert!(is_valid_uuid(&result.conversation_state.conversation_id));
+        assert_eq!(result.session_tracking.source, SessionIdSource::MetadataJson);
+        assert_eq!(result.conversation_state.conversation_id, "invalid-uuid");
     }
 
     #[test]

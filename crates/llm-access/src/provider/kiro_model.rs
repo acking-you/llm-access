@@ -10,9 +10,9 @@ use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode, ProviderKiroR
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            generation_5_model_spec, preview_session_value, resolve_conversation_id_from_metadata,
-            resolve_root_conversation_id, ResolvedConversationId, SessionFallbackReason,
-            SessionIdSource, SessionTracking,
+            generation_5_model_spec, normalize_session_id, preview_session_value,
+            resolve_conversation_id_from_metadata, resolve_root_conversation_id,
+            ResolvedConversationId, SessionFallbackReason, SessionIdSource, SessionTracking,
         },
         types::{MessagesRequest, OutputConfig, Thinking},
     },
@@ -25,9 +25,7 @@ use llm_access_kiro::{
     wire::Event,
 };
 
-use super::{
-    kiro_session_affinity::KiroSessionAffinity, KiroCacheContext, KIRO_REQUEST_SESSION_ID_HEADERS,
-};
+use super::{KiroCacheContext, KIRO_REQUEST_SESSION_ID_HEADERS};
 
 pub fn apply_kiro_model_mapping(
     model_name_map_json: &str,
@@ -191,6 +189,66 @@ pub(super) fn resolve_kiro_request_thinking(
     override_kiro_thinking_from_model_name(payload)
 }
 
+/// Preserve identity hints from common external envelopes. `user` and
+/// `prompt_cache_key` deliberately are not conversation IDs: many independent
+/// conversations can share them. Unknown request content is not reallocated.
+pub fn apply_kiro_session_envelope(payload: &mut MessagesRequest, body: &[u8]) {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        session_id: Option<serde_json::Value>,
+        conversation_id: Option<serde_json::Value>,
+        thread_id: Option<serde_json::Value>,
+        conversation: Option<serde_json::Value>,
+        root_conversation_id: Option<serde_json::Value>,
+        parent_session_id: Option<serde_json::Value>,
+    }
+    fn identifier(value: Option<serde_json::Value>) -> Option<String> {
+        match value? {
+            serde_json::Value::String(value) => (!value.is_empty()).then_some(value),
+            serde_json::Value::Number(value) => Some(value.to_string()),
+            serde_json::Value::Object(mut value) => identifier(value.remove("id")),
+            _ => None,
+        }
+    }
+    let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else {
+        return;
+    };
+    let session = identifier(envelope.session_id)
+        .or_else(|| identifier(envelope.conversation_id))
+        .or_else(|| identifier(envelope.thread_id))
+        .or_else(|| identifier(envelope.conversation));
+    let root = identifier(envelope.root_conversation_id);
+    let parent = identifier(envelope.parent_session_id);
+    if session.is_some() || root.is_some() || parent.is_some() {
+        let metadata = payload.metadata.get_or_insert_default();
+        if [
+            metadata.kiro_conversation_id.as_deref(),
+            metadata.session_id.as_deref(),
+            metadata.conversation_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .all(str::is_empty)
+        {
+            metadata.session_id = session;
+        }
+        if metadata
+            .root_conversation_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            metadata.root_conversation_id = root;
+        }
+        if metadata
+            .parent_session_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            metadata.parent_session_id = parent;
+        }
+    }
+}
+
 pub fn resolve_kiro_request_session(
     headers: &HeaderMap,
     metadata: Option<&llm_access_kiro::anthropic::types::Metadata>,
@@ -206,10 +264,7 @@ pub fn resolve_kiro_request_session(
         else {
             continue;
         };
-        if uuid::Uuid::try_parse(&raw_value).is_ok() {
-            let conversation_id = uuid::Uuid::try_parse(&raw_value)
-                .expect("validated UUID")
-                .to_string();
+        if let Some(conversation_id) = normalize_session_id(&raw_value) {
             return ResolvedConversationId {
                 root_conversation_id: kiro_root_conversation_id(
                     headers,
@@ -251,35 +306,25 @@ fn kiro_root_conversation_id(
     metadata: Option<&llm_access_kiro::anthropic::types::Metadata>,
     conversation_id: &str,
 ) -> String {
-    headers
-        .get("x-kiro-root-conversation-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| uuid::Uuid::try_parse(value.trim()).ok())
-        .map(|root| root.to_string())
+    ["x-kiro-root-conversation-id", "x-root-conversation-id", "x-parent-session-id"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(normalize_session_id)
+        })
         .unwrap_or_else(|| resolve_root_conversation_id(metadata, conversation_id))
 }
 pub fn kiro_affinity_session_id(resolved_session: &ResolvedConversationId) -> Option<&str> {
-    if matches!(resolved_session.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
-        return None;
-    }
-    let session_id = resolved_session.conversation_id.trim();
+    let session_id = resolved_session.root_conversation_id.as_str();
     (!session_id.is_empty()).then_some(session_id)
-}
-pub fn remember_kiro_session_affinity(
-    affinity: &KiroSessionAffinity,
-    key_id: &str,
-    session_id: Option<&str>,
-    account_name: &str,
-) {
-    let Some(session_id) = session_id else {
-        return;
-    };
-    affinity.remember(key_id, session_id, account_name);
 }
 pub fn build_kiro_cache_context(
     route: &ProviderKiroRoute,
     conversation_state: &llm_access_kiro::wire::ConversationState,
     cache_simulator: &KiroCacheSimulator,
+    system_prompt: Option<&str>,
 ) -> anyhow::Result<KiroCacheContext> {
     let policy = if route.cache_policy_json.trim().is_empty() {
         default_kiro_cache_policy()
@@ -294,7 +339,14 @@ pub fn build_kiro_cache_context(
         conversation_anchor_max_entries: route.conversation_anchor_max_entries as usize,
         conversation_anchor_ttl: Duration::from_secs(route.conversation_anchor_ttl_seconds),
     };
-    let projection = RuntimePromptProjection::from_conversation_state(conversation_state);
+    let projection = RuntimePromptProjection::from_request(conversation_state, system_prompt)
+        .with_cache_scope(
+            &route.routing_identity,
+            &conversation_state
+                .current_message
+                .user_input_message
+                .model_id,
+        );
     let prefix_cache_match = if route.cache_estimation_enabled
         && simulation_config.mode == KiroCacheSimulationMode::PrefixTree
     {

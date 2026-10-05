@@ -602,6 +602,7 @@ pub fn adapt_openai_chat_completions_request(
     if let Some(service_tier) = obj.get("service_tier") {
         out.insert("service_tier".to_string(), service_tier.clone());
     }
+    crate::request::preserve_session_metadata(obj, &mut out);
     if let Some(prompt_cache_key) = obj.get("prompt_cache_key") {
         out.insert("prompt_cache_key".to_string(), prompt_cache_key.clone());
     }

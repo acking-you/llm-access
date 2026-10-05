@@ -1,0 +1,433 @@
+//! Account affinity is the first cache hint; known warm prefixes are the next.
+//! Wait for temporary local contention before allowing account/pool fallback.
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{http::StatusCode, response::Response};
+use llm_access_core::store::ProviderKiroRoute;
+use llm_access_kiro::{
+    anthropic::converter::ConversionResult,
+    cache_sim::{
+        KiroCacheSimulationConfig, KiroCacheSimulationMode, KiroCacheSimulator,
+        RuntimePromptProjection,
+    },
+    scheduler::{KiroRequestLease, KiroRequestScheduler},
+};
+use serde_json::json;
+
+use super::{
+    kiro_error::kiro_json_error,
+    kiro_session_affinity::{scoped_hash, KiroSessionAffinity},
+    route_selection::select_kiro_route_with_account_permit,
+    usage_meta::merge_routing_diagnostics_json,
+    ProviderUsageMetadata,
+};
+use crate::kiro_latency::KiroLatencyRanker;
+
+pub(super) struct CacheRouter<'a> {
+    pub affinity: &'a KiroSessionAffinity,
+    pub scheduler: &'a Arc<KiroRequestScheduler>,
+    pub ranker: &'a KiroLatencyRanker,
+    pub simulator: Option<&'a KiroCacheSimulator>,
+    pub rpm: Option<&'a super::RpmLimiter>,
+}
+
+pub(super) struct CacheRouteInput<'a> {
+    pub key_id: &'a str,
+    pub root: &'a str,
+    pub model: &'a str,
+    pub routes: &'a [ProviderKiroRoute],
+    pub failed: &'a HashSet<String>,
+    pub groups: Option<&'a HashSet<String>>,
+    pub conversion: Option<&'a ConversionResult>,
+    /// MCP may reuse the main session's owner, but must never replace it.
+    pub auxiliary: bool,
+}
+
+fn wait_budget() -> Duration {
+    Duration::from_millis(
+        std::env::var("LLM_ACCESS_KIRO_AFFINITY_WAIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(30_000)
+            .clamp(1, 300_000),
+    )
+}
+
+fn simulation_config(route: &ProviderKiroRoute) -> KiroCacheSimulationConfig {
+    KiroCacheSimulationConfig {
+        mode: KiroCacheSimulationMode::PrefixTree,
+        prefix_cache_max_tokens: route.prefix_cache_max_tokens,
+        prefix_cache_entry_ttl: Duration::from_secs(route.prefix_cache_entry_ttl_seconds),
+        conversation_anchor_max_entries: route.conversation_anchor_max_entries as usize,
+        conversation_anchor_ttl: Duration::from_secs(route.conversation_anchor_ttl_seconds),
+    }
+}
+
+impl CacheRouter<'_> {
+    pub(super) async fn select(
+        &self,
+        input: CacheRouteInput<'_>,
+        meta: &mut ProviderUsageMetadata,
+    ) -> Result<(ProviderKiroRoute, KiroRequestLease), Response> {
+        self.select_with_budget(input, meta, wait_budget()).await
+    }
+
+    pub(super) async fn select_with_budget(
+        &self,
+        input: CacheRouteInput<'_>,
+        meta: &mut ProviderUsageMetadata,
+        budget: Duration,
+    ) -> Result<(ProviderKiroRoute, KiroRequestLease), Response> {
+        let started = Instant::now();
+        let model_id = input
+            .conversion
+            .map(|conversion| {
+                conversion
+                    .conversation_state
+                    .current_message
+                    .user_input_message
+                    .model_id
+                    .as_str()
+            })
+            .unwrap_or(input.model);
+        let binding_key = KiroSessionAffinity::binding_key(input.key_id, input.root, model_id);
+        // A new session cannot race another first request between lookup and
+        // reservation. The lock is released before network generation begins.
+        let _lock = tokio::time::timeout(budget, self.affinity.lock(&binding_key)).await.map_err(|_| {
+            record(meta, json!({"decision":"session_queue_timeout", "wait_ms":started.elapsed().as_millis(), "root_hash":scoped_hash(&[input.key_id, input.root])}));
+            kiro_json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "Kiro session is busy; affinity wait budget exhausted")
+        })?;
+        let mut persistence_error = None;
+        let mut binding = match self.affinity.binding(&binding_key).await {
+            Ok(binding) => binding,
+            Err(_) => {
+                persistence_error = Some("read_failed");
+                self.affinity.local_binding(&binding_key)
+            },
+        };
+        let original_account = binding.as_ref().map(|binding| binding.account.clone());
+        let original_identity = binding
+            .as_ref()
+            .map(|binding| binding.routing_identity.clone());
+        let projections = input.conversion.map(|conversion| {
+            [false, true].map(|top_level| {
+                let state = conversion.conversation_state_for_system_prompt_field(top_level);
+                RuntimePromptProjection::from_request(
+                    &state,
+                    top_level
+                        .then_some(conversion.system_prompt.as_deref())
+                        .flatten(),
+                )
+            })
+        });
+        let counts = binding
+            .is_none()
+            .then(|| self.affinity.account_session_counts());
+        let mut cas_conflicts = 0;
+        loop {
+            let in_group = |route: &ProviderKiroRoute| {
+                input
+                    .groups
+                    .is_none_or(|group| group.is_empty() || group.contains(&route.account_name))
+            };
+            let eligible = |route: &&ProviderKiroRoute| {
+                !input.failed.contains(&route.account_name) && in_group(route)
+            };
+            let scores = input
+                .routes
+                .iter()
+                .filter(eligible)
+                .map(|route| {
+                    let tokens = match (self.simulator, &projections) {
+                        (Some(simulator), Some(projections)) => projections
+                            .iter()
+                            .map(|projection| {
+                                simulator
+                                    .match_prefix_from_runtime_projection(
+                                        &projection
+                                            .clone()
+                                            .with_cache_scope(&route.routing_identity, model_id),
+                                        simulation_config(route),
+                                        Instant::now(),
+                                    )
+                                    .matched_tokens
+                            })
+                            .max()
+                            .unwrap_or(0),
+                        _ => 0,
+                    };
+                    (route, tokens)
+                })
+                .collect::<Vec<_>>();
+            let bound = binding
+                .as_ref()
+                .and_then(|binding| {
+                    input
+                        .routes
+                        .iter()
+                        .find(|route| route.routing_identity == binding.routing_identity)
+                })
+                .filter(|route| eligible(route));
+            let warm = scores
+                .iter()
+                .filter(|(_, tokens)| *tokens > 0)
+                .max_by(|(left, left_tokens), (right, right_tokens)| {
+                    left_tokens
+                        .cmp(right_tokens)
+                        .then_with(|| right.account_name.cmp(&left.account_name))
+                })
+                .map(|(route, _)| *route);
+            let preferred = bound.or(warm);
+            let mut fallback_reason = match (&binding, bound) {
+                (Some(binding), None) if input.failed.contains(&binding.account) => {
+                    Some("account_failed")
+                },
+                (Some(_), None) => Some("account_ineligible_for_model_or_group"),
+                _ => None,
+            };
+            let mut acquired = None;
+            if let Some(route) = preferred {
+                loop {
+                    let remaining = budget.saturating_sub(started.elapsed());
+                    if let Some(key) = super::errors::proxy_cooldown_key_for_route(route) {
+                        if self.scheduler.proxy_cooldown_snapshot().contains_key(&key) {
+                            fallback_reason = Some("proxy_cooldown");
+                            break;
+                        }
+                    }
+                    if let Some(cooldown) =
+                        self.scheduler.cooldown_for_account(&route.routing_identity)
+                    {
+                        if cooldown.remaining <= remaining && !remaining.is_zero() {
+                            self.scheduler
+                                .wait_for_available(Some(
+                                    cooldown.remaining.min(Duration::from_millis(250)),
+                                ))
+                                .await;
+                            continue;
+                        }
+                        fallback_reason = Some("account_cooldown_exceeds_wait_budget");
+                        break;
+                    }
+                    if let Some(rpm) = self.rpm {
+                        let wait = Duration::from_millis(
+                            rpm.snapshot(
+                                &format!("kiro:{}", route.routing_identity),
+                                route.account_request_rpm_limit,
+                                Instant::now(),
+                            )
+                            .retry_after_ms,
+                        );
+                        if !wait.is_zero() {
+                            if wait <= remaining && !remaining.is_zero() {
+                                self.scheduler
+                                    .wait_for_available(Some(wait.min(Duration::from_millis(250))))
+                                    .await;
+                                continue;
+                            }
+                            fallback_reason = Some("account_rpm_exceeds_wait_budget");
+                            break;
+                        }
+                    }
+                    match self.scheduler.try_acquire(
+                        &route.routing_identity,
+                        route.account_request_max_concurrency.unwrap_or(
+                            llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY,
+                        ),
+                        route.account_request_min_start_interval_ms.unwrap_or(
+                            llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
+                        ),
+                        started,
+                    ) {
+                        Ok(permit) => {
+                            acquired = Some((route.clone(), permit));
+                            break;
+                        },
+                        Err(throttle) => {
+                            if remaining.is_zero() {
+                                fallback_reason = Some("affinity_busy_timeout");
+                                break;
+                            }
+                            self.scheduler
+                                .wait_for_available(Some(
+                                    throttle
+                                        .wait
+                                        .unwrap_or(Duration::from_millis(250))
+                                        .min(remaining)
+                                        .min(Duration::from_millis(250)),
+                                ))
+                                .await;
+                        },
+                    }
+                }
+            }
+            // After the preferred account's bounded wait, try every available
+            // warm candidate in descending prefix order before any cold one.
+            if acquired.is_none() {
+                let mut warm_candidates = scores
+                    .iter()
+                    .filter(|(_, tokens)| *tokens > 0)
+                    .collect::<Vec<_>>();
+                warm_candidates.sort_by(|(a, at), (b, bt)| {
+                    bt.cmp(at).then_with(|| a.account_name.cmp(&b.account_name))
+                });
+                for (candidate, _) in warm_candidates {
+                    if self
+                        .scheduler
+                        .cooldown_for_account(&candidate.routing_identity)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    if super::errors::proxy_cooldown_key_for_route(candidate).is_some_and(|key| {
+                        self.scheduler.proxy_cooldown_snapshot().contains_key(&key)
+                    }) {
+                        continue;
+                    }
+                    if self.rpm.is_some_and(|rpm| {
+                        rpm.snapshot(
+                            &format!("kiro:{}", candidate.routing_identity),
+                            candidate.account_request_rpm_limit,
+                            Instant::now(),
+                        )
+                        .retry_after_ms
+                            > 0
+                    }) {
+                        continue;
+                    }
+                    if let Ok(permit) = self.scheduler.try_acquire(
+                        &candidate.routing_identity,
+                        candidate.account_request_max_concurrency.unwrap_or(
+                            llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY,
+                        ),
+                        candidate.account_request_min_start_interval_ms.unwrap_or(
+                            llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
+                        ),
+                        started,
+                    ) {
+                        acquired = Some(((*candidate).clone(), permit));
+                        break;
+                    }
+                }
+            }
+            let selected = match acquired {
+                Some(selected) => Ok(selected),
+                None => tokio::time::timeout(
+                    budget,
+                    select_kiro_route_with_account_permit(
+                        self.scheduler,
+                        input.routes,
+                        input.failed,
+                        self.ranker,
+                        None,
+                        input.groups,
+                        counts.as_ref(),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(kiro_json_error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        "All eligible Kiro accounts are busy",
+                    ))
+                }),
+            };
+            let (route, permit) = match selected {
+                Ok(selected) => selected,
+                Err(response) => {
+                    record(
+                        meta,
+                        json!({"decision":"no_available_account", "previous_account":original_account, "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "persistence_error":persistence_error}),
+                    );
+                    return Err(response);
+                },
+            };
+            if !input.auxiliary {
+                match self
+                    .affinity
+                    .bind_identity(
+                        &binding_key,
+                        binding.as_ref(),
+                        &route.account_name,
+                        &route.routing_identity,
+                    )
+                    .await
+                {
+                    Ok(winner) if winner.routing_identity != route.routing_identity => {
+                        drop(permit);
+                        binding = Some(winner);
+                        cas_conflicts += 1;
+                        if cas_conflicts < 3 {
+                            continue;
+                        }
+                        record(
+                            meta,
+                            json!({"decision":"reservation_conflict", "reservation_conflicts":cas_conflicts}),
+                        );
+                        return Err(kiro_json_error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "rate_limit_error",
+                            "Kiro session ownership changed; retry the request",
+                        ));
+                    },
+                    Ok(_) => {},
+                    Err(_) => {
+                        persistence_error = Some("write_failed");
+                        self.affinity.bind_local(
+                            &binding_key,
+                            &route.account_name,
+                            &route.routing_identity,
+                        );
+                    },
+                }
+            }
+            let estimated = scores
+                .iter()
+                .find(|(candidate, _)| candidate.account_name == route.account_name)
+                .map(|(_, tokens)| *tokens)
+                .unwrap_or(0);
+            let hit = original_identity.as_deref() == Some(route.routing_identity.as_str());
+            record(
+                meta,
+                json!({
+                    "policy":"cache_first", "decision":if hit { "affinity_reused" } else if estimated > 0 { "warm_prefix_selected" } else if original_account.is_some() { "account_fallback" } else { "new_binding" },
+                    "root_hash":scoped_hash(&[input.key_id, input.root]), "model":input.model, "cache_model":model_id,
+                    "affinity_hit":hit, "previous_account":original_account, "selected_account":route.account_name,
+                    "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "wait_budget_ms":budget.as_millis(),
+                    "estimated_cached_tokens":estimated, "cache_evidence":"account_model_scoped_local_estimate",
+                    "persistent":self.affinity.persistent(), "persistence_error":persistence_error,
+                    "reservation_conflicts":cas_conflicts, "auxiliary":input.auxiliary,
+                    "candidate_count":input.routes.len(), "failed_account_count":input.failed.len()
+                }),
+            );
+            return Ok((route, permit));
+        }
+    }
+}
+
+fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
+    let mut history = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+        .and_then(|value| {
+            value
+                .pointer("/kiro_cache_routing/attempts")
+                .and_then(|value| value.as_array())
+                .cloned()
+        })
+        .unwrap_or_default();
+    history.push(value.clone());
+    // Bounded even if a future caller accidentally loops without a retry cap.
+    if history.len() > 16 {
+        history.remove(0);
+    }
+    let mut value = value;
+    value["attempts"] = json!(history);
+    merge_routing_diagnostics_json(meta, &json!({"kiro_cache_routing":value}).to_string());
+}

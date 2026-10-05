@@ -45,6 +45,7 @@ impl ProviderState {
 
     pub(crate) fn session_persistence(&self) -> super::CodexSessionPersistence {
         super::CodexSessionPersistence {
+            kiro: Arc::clone(&self.kiro_session_affinity),
             capacity: Arc::clone(&self.codex_session_capacity),
             store: Arc::clone(&self.control_store),
         }

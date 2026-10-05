@@ -15,7 +15,7 @@
 //!     +-- [path] gateway path classify
 //! ```
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 mod account_session_identity;
 #[cfg(test)]
@@ -113,6 +113,39 @@ fn coerce_non_empty_scalar_to_string(value: Option<&Value>) -> Option<String> {
         _ => None,
     }
 }
+/// Keep caller conversation lineage through protocol translation. Provider
+/// preparation remains responsible for stripping unsupported upstream fields.
+pub(crate) fn preserve_session_metadata(
+    source: &Map<String, Value>,
+    target: &mut Map<String, Value>,
+) {
+    let mut metadata = source
+        .get("metadata")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (source_name, target_name) in [
+        ("session_id", "session_id"),
+        ("conversation_id", "conversation_id"),
+        ("thread_id", "session_id"),
+        ("conversation", "conversation_id"),
+        ("root_conversation_id", "root_conversation_id"),
+        ("parent_session_id", "parent_session_id"),
+    ] {
+        if let Some(value) = source.get(source_name) {
+            let value = value.get("id").unwrap_or(value);
+            if value.is_string() || value.is_number() {
+                metadata
+                    .entry(target_name.to_string())
+                    .or_insert_with(|| value.clone());
+            }
+        }
+    }
+    if !metadata.is_empty() {
+        target.insert("metadata".into(), Value::Object(metadata));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
