@@ -72,6 +72,18 @@ error status/reasons. Validation URLs, tokens, project IDs, and raw prompt
 content are excluded from these diagnostics. Existing heavy-body retention and
 account/model fallback policies remain in force.
 
+The first deployed diagnostics also exposed an independent source-alignment
+defect: even successful requests first received `USER_PROJECT_DENIED` from
+`x-goog-user-project`, then a generic 429 from the enterprise generation host,
+then another quota-project rejection before succeeding on the consumer host.
+Generation now follows the IDE's loaded `paidTier.usesGcpTos` selection directly:
+`cloudcode-pa` for GCP terms and `daily-cloudcode-pa` otherwise. The returned
+companion project remains in the JSON envelope; it is not sent as a
+caller-owned quota-project header. Session lookup errors are preserved rather
+than silently generating without the loaded session, and OAuth may still be
+renewed once when a token expires during the request. Account/model failover
+remains available on the appropriate endpoint.
+
 Regression tests cover both Gemini and Claude conversion, both caller stream
 modes, metadata-only and mixed instruction blocks, CRLF, idempotence, untouched
 user/tool data, and redaction of endpoint error details.

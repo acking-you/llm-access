@@ -155,116 +155,110 @@ impl AntigravityProvider {
                 }
             }
             let client = client_for(credential.proxy.as_ref());
-            let project = fetch_project(&client, &credential.access_token)
-                .await
-                .ok()
-                .flatten();
+            let mut session = fetch_project(&client, &credential.access_token).await;
+            if matches!(session, Err((StatusCode::UNAUTHORIZED, _)))
+                && credential.refresh_token.is_some()
+                && let Ok(Some(refreshed)) = managed.refresh_current(&credential.access_token).await
+            {
+                credential = refreshed;
+                session = fetch_project(&client, &credential.access_token).await;
+            }
+            let session = match session {
+                Ok(session) => session,
+                Err((status, message)) => {
+                    record_upstream_attempt(
+                        ctx,
+                        json!({
+                            "reason":"cloud_code_session_failed", "retry_scope":"account",
+                            "account_name":credential.account_name, "status_code":status.as_u16(),
+                            "upstream_error":safe_upstream_error(&message),
+                        }),
+                    );
+                    last = Some((status, message));
+                    continue;
+                },
+            };
+            let project = session.project.as_deref();
             envelope["requestId"] = json!(format!("agent/{}/{}", now_ms(), uuid::Uuid::new_v4()));
             envelope
                 .as_object_mut()
                 .expect("request envelope")
                 .remove("project");
-            if let Some(project) = project.as_deref() {
+            if let Some(project) = project {
                 envelope["project"] = json!(project);
             }
             let path = if stream { ":streamGenerateContent?alt=sse" } else { ":generateContent" };
-            for base in [
-                "https://cloudcode-pa.googleapis.com/v1internal",
-                "https://daily-cloudcode-pa.googleapis.com/v1internal",
-            ] {
-                // The project returned by loadCodeAssist is an envelope field.
-                // Sending it as x-goog-user-project can make Google treat the
-                // consumer project as a caller-owned quota project and reject
-                // an otherwise valid OAuth token with USER_PROJECT_DENIED.
-                // Match AntigravityManager: retry one 403 without that header.
-                let attempts = usize::from(project.is_some()) + 1;
-                for attempt in 0..attempts {
-                    let mut req = client
-                        // Code Assist's internal RPC uses a colon directly after
-                        // the `/v1internal` prefix (`.../v1internal:generateContent`).
-                        // A slash here is a different, nonexistent resource.
-                        .post(internal_endpoint(base, path))
-                        .bearer_auth(&credential.access_token)
-                        .header("content-type", "application/json")
-                        .header("user-agent", "antigravity");
-                    if attempt == 0
-                        && let Some(project) = project.as_deref()
-                    {
-                        req = req.header("x-goog-user-project", project);
-                    }
-                    let request = match req.json(&envelope).build() {
-                        Ok(request) => request,
-                        Err(error) => {
-                            last = Some((StatusCode::BAD_GATEWAY, error.to_string()));
-                            continue;
-                        },
-                    };
-                    if let Some(monitor) = &ctx.monitor {
-                        monitor.upstream_request_resolved(
-                            &ctx.req_id,
-                            UsageUpstreamRequest::from_http_request(
-                                request.method().as_str(),
-                                request.url(),
-                                request.headers(),
-                            ),
-                            request.body().and_then(reqwest::Body::as_bytes),
-                        );
-                    }
-                    let started = Instant::now();
-                    let response = client.execute(request).await;
-                    let mut diagnostics = json!({
-                        "reason":"upstream_http_attempt", "retry_scope":"endpoint",
-                        "account_name":credential.account_name, "model":model,
-                        "endpoint":internal_endpoint(base, path),
-                        "project_present":project.is_some(),
-                        "quota_project_header":attempt == 0 && project.is_some(),
-                        "headers_wait_ms":started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    });
-                    if let Ok(response) = &response {
-                        diagnostics["status_code"] = json!(response.status().as_u16());
-                        diagnostics["retry_after_seconds"] = json!(
-                            response
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(|v| v.parse::<u64>().ok())
-                        );
-                    }
-                    if response.is_ok()
-                        && let Some(monitor) = &ctx.monitor
-                    {
-                        monitor.upstream_headers_received(&ctx.req_id);
-                    }
-                    match response {
-                        Ok(r) if r.status().is_success() => {
-                            record_upstream_attempt(ctx, diagnostics);
-                            return Ok(r);
-                        },
-                        Ok(r) => {
-                            let status = r.status();
-                            let text = r.text().await.unwrap_or_default();
-                            diagnostics["upstream_error"] = safe_upstream_error(&text);
-                            record_upstream_attempt(ctx, diagnostics);
-                            if status == StatusCode::FORBIDDEN && attempt == 0 && project.is_some()
-                            {
-                                continue;
-                            }
-                            if !llm_access_managed_protocol::error_policy::account_retryable_status(
-                                status.as_u16(),
-                            ) {
-                                // Another endpoint/account cannot fix a request
-                                // rejection. Let the dispatcher advance its model
-                                // or provider layer using this original error.
-                                return Err((
-                                    status,
-                                    if text.is_empty() {
-                                        "Antigravity upstream rejected request".into()
-                                    } else {
-                                        text
-                                    },
-                                ));
-                            }
-                            last = Some((
+            // IDE 2.5.5 chooses this host from paidTier.usesGcpTos. A consumer
+            // account must not probe the enterprise host before every request.
+            let base = session.generation_base;
+            // The companion project is an envelope field, not a caller-owned
+            // x-goog-user-project. The only same-account retry is OAuth renewal.
+            for attempt in 0..2 {
+                let req = client
+                    .post(internal_endpoint(base, path))
+                    .bearer_auth(&credential.access_token)
+                    .header("content-type", "application/json")
+                    .header("user-agent", "antigravity");
+                let request = match req.json(&envelope).build() {
+                    Ok(request) => request,
+                    Err(error) => {
+                        last = Some((StatusCode::BAD_GATEWAY, error.to_string()));
+                        continue;
+                    },
+                };
+                if let Some(monitor) = &ctx.monitor {
+                    monitor.upstream_request_resolved(
+                        &ctx.req_id,
+                        UsageUpstreamRequest::from_http_request(
+                            request.method().as_str(),
+                            request.url(),
+                            request.headers(),
+                        ),
+                        request.body().and_then(reqwest::Body::as_bytes),
+                    );
+                }
+                let started = Instant::now();
+                let response = client.execute(request).await;
+                let mut diagnostics = json!({
+                    "reason":"upstream_http_attempt", "retry_scope":"endpoint",
+                    "account_name":credential.account_name, "model":model,
+                    "endpoint":internal_endpoint(base, path),
+                    "project_present":project.is_some(),
+                    "quota_project_header":false,
+                    "headers_wait_ms":started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                });
+                if let Ok(response) = &response {
+                    diagnostics["status_code"] = json!(response.status().as_u16());
+                    diagnostics["retry_after_seconds"] = json!(
+                        response
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| v.parse::<u64>().ok())
+                    );
+                }
+                if response.is_ok()
+                    && let Some(monitor) = &ctx.monitor
+                {
+                    monitor.upstream_headers_received(&ctx.req_id);
+                }
+                match response {
+                    Ok(r) if r.status().is_success() => {
+                        record_upstream_attempt(ctx, diagnostics);
+                        return Ok(r);
+                    },
+                    Ok(r) => {
+                        let status = r.status();
+                        let text = r.text().await.unwrap_or_default();
+                        diagnostics["upstream_error"] = safe_upstream_error(&text);
+                        record_upstream_attempt(ctx, diagnostics);
+                        if !llm_access_managed_protocol::error_policy::account_retryable_status(
+                            status.as_u16(),
+                        ) {
+                            // Another endpoint/account cannot fix a request
+                            // rejection. Let the dispatcher advance its model
+                            // or provider layer using this original error.
+                            return Err((
                                 status,
                                 if text.is_empty() {
                                     "Antigravity upstream rejected request".into()
@@ -272,30 +266,36 @@ impl AntigravityProvider {
                                     text
                                 },
                             ));
-                            // A token may expire between the preflight check and
-                            // the request. Refresh once on the same account before
-                            // allowing the normal account failover path to run.
-                            if status == StatusCode::UNAUTHORIZED
-                                && credential.refresh_token.is_some()
-                                && let Ok(Some(refreshed)) =
-                                    managed.refresh_current(&credential.access_token).await
-                            {
-                                credential = refreshed;
-                                continue;
-                            }
-                            // The extra attempt is exclusively for removing
-                            // the quota-project header or refreshing OAuth.
-                            // Repeating every rejection here doubled each hop.
-                            break;
-                        },
-                        Err(e) => {
-                            diagnostics["reason"] = json!("upstream_transport_error");
-                            diagnostics["timeout"] = json!(e.is_timeout());
-                            record_upstream_attempt(ctx, diagnostics);
-                            last = Some((StatusCode::BAD_GATEWAY, e.to_string()));
-                            break;
-                        },
-                    }
+                        }
+                        last = Some((
+                            status,
+                            if text.is_empty() {
+                                "Antigravity upstream rejected request".into()
+                            } else {
+                                text
+                            },
+                        ));
+                        // A token may expire between the preflight check and
+                        // the request. Refresh once on the same account before
+                        // allowing the normal account failover path to run.
+                        if status == StatusCode::UNAUTHORIZED
+                            && attempt == 0
+                            && credential.refresh_token.is_some()
+                            && let Ok(Some(refreshed)) =
+                                managed.refresh_current(&credential.access_token).await
+                        {
+                            credential = refreshed;
+                            continue;
+                        }
+                        break;
+                    },
+                    Err(e) => {
+                        diagnostics["reason"] = json!("upstream_transport_error");
+                        diagnostics["timeout"] = json!(e.is_timeout());
+                        record_upstream_attempt(ctx, diagnostics);
+                        last = Some((StatusCode::BAD_GATEWAY, e.to_string()));
+                        break;
+                    },
                 }
             }
         }
@@ -1162,8 +1162,37 @@ fn message_value(
 #[path = "stream.rs"]
 mod stream;
 use stream::stream_response;
-async fn fetch_project(c: &reqwest::Client, token: &str) -> anyhow::Result<Option<String>> {
+struct CloudCodeSession {
+    project: Option<String>,
+    generation_base: &'static str,
+}
+
+impl CloudCodeSession {
+    fn from_load_response(value: &Value) -> Self {
+        // cloudCodeMainService.loadCodeAssist and cloudCode.getBaseUrl in the
+        // official IDE: an omitted paid-tier usesGcpTos is false after loading.
+        let gcp = value["paidTier"]["usesGcpTos"].as_bool().unwrap_or(false);
+        Self {
+            project: value
+                .get("cloudaicompanionProject")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("projectId").and_then(Value::as_str))
+                .map(str::to_owned),
+            generation_base: if gcp {
+                "https://cloudcode-pa.googleapis.com/v1internal"
+            } else {
+                "https://daily-cloudcode-pa.googleapis.com/v1internal"
+            },
+        }
+    }
+}
+
+async fn fetch_project(
+    c: &reqwest::Client,
+    token: &str,
+) -> Result<CloudCodeSession, (StatusCode, String)> {
     let body = json!({"metadata":{"ideType":"ANTIGRAVITY"}});
+    let mut last = (StatusCode::BAD_GATEWAY, "Antigravity session lookup failed".to_owned());
     for endpoint in [
         "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
         "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
@@ -1176,21 +1205,24 @@ async fn fetch_project(c: &reqwest::Client, token: &str) -> anyhow::Result<Optio
             .header("content-type", "application/json")
             .json(&body)
             .send()
-            .await?;
-        if response.status().is_success() {
-            let value = response.json::<Value>().await?;
-            return Ok(value
-                .get("cloudaicompanionProject")
-                .and_then(Value::as_str)
-                .or_else(|| value.get("projectId").and_then(Value::as_str))
-                .map(str::to_string));
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            let value = response
+                .json::<Value>()
+                .await
+                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+            return Ok(CloudCodeSession::from_load_response(&value));
         }
-        if !matches!(response.status().as_u16(), 429 | 500..=599) {
+        last = (status, response.text().await.unwrap_or_default());
+        if !matches!(status.as_u16(), 429 | 500..=599) {
             break;
         }
     }
-    Ok(None)
+    Err(last)
 }
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1205,6 +1237,35 @@ fn internal_endpoint(base: &str, action: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_entitlement_selects_the_ide_generation_endpoint() {
+        for (tier, gcp) in [
+            (json!({"name":"Google AI Pro"}), false),
+            (json!({"usesGcpTos":false}), false),
+            (json!({"usesGcpTos":true}), true),
+            (Value::Null, false),
+        ] {
+            let session = CloudCodeSession::from_load_response(&json!({
+                "cloudaicompanionProject":"companion-project", "paidTier":tier,
+            }));
+            assert_eq!(session.project.as_deref(), Some("companion-project"));
+            assert_eq!(
+                session.generation_base,
+                if gcp {
+                    "https://cloudcode-pa.googleapis.com/v1internal"
+                } else {
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal"
+                }
+            );
+        }
+        let no_project = CloudCodeSession::from_load_response(&json!({}));
+        assert!(no_project.project.is_none());
+        assert_eq!(
+            no_project.generation_base,
+            "https://daily-cloudcode-pa.googleapis.com/v1internal"
+        );
+    }
 
     #[test]
     fn cloud_code_system_metadata_cleanup_preserves_the_request() {
