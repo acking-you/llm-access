@@ -220,3 +220,27 @@ fn jpeg_orientation_is_applied_before_deterministic_resize() {
     let report = normalize_images(&mut request(json!([block]))).expect("replay");
     assert_eq!(report.resized_count, 0);
 }
+
+#[tokio::test]
+async fn async_preflight_matches_sync_and_preserves_original_payload() {
+    let mut req = request(json!([
+        {"type":"text","text":"  "},
+        encoded_image(2020, 1010, ImageFormat::Png)
+    ]));
+    req.messages.insert(0, Message {
+        role: "developer".into(),
+        content: json!("Inspect the screenshot."),
+    });
+    let before = serde_json::to_value(&req).expect("original JSON");
+    let synchronous = normalize_request(&req).expect("sync preflight");
+    let asynchronous = normalize_request_async(&req)
+        .await
+        .expect("async preflight");
+    assert_eq!(
+        serde_json::to_value(&asynchronous.request).expect("async JSON"),
+        serde_json::to_value(&synchronous.request).expect("sync JSON")
+    );
+    assert_eq!(asynchronous.image_preprocessing.resized_count, 1);
+    assert_eq!(asynchronous.normalization_events.len(), synchronous.normalization_events.len());
+    assert_eq!(serde_json::to_value(&req).expect("retained original"), before);
+}

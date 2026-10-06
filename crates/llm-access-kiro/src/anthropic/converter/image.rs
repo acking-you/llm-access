@@ -1,6 +1,8 @@
 //! Image decoding, format detection, and structural validation for Anthropic
 //! image blocks before they are forwarded to the Kiro upstream.
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 
 /// Decode, identify, and structurally validate an Anthropic image block.
@@ -13,15 +15,31 @@ use base64::Engine as _;
 pub fn get_image_from_source(
     source: &crate::anthropic::types::ImageSource,
 ) -> Result<Option<ValidatedImageSource>, ImageDataError> {
-    let bytes = decode_base64_image_data(&source.data)?;
-    let declared_format = get_image_format(&source.media_type);
+    Ok(decode_image_source(&source.media_type, &source.data)?.map(|decoded| ValidatedImageSource {
+        format: decoded.format.to_string(),
+        data: base64::engine::general_purpose::STANDARD.encode(&decoded.bytes),
+    }))
+}
+
+pub(crate) struct DecodedImageSource {
+    pub format: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+/// Validate borrowed fields and retain the decoded buffer for image processing.
+pub(crate) fn decode_image_source(
+    media_type: &str,
+    data: &str,
+) -> Result<Option<DecodedImageSource>, ImageDataError> {
+    let bytes = decode_base64_image_data(data)?;
+    let declared_format = get_image_format(media_type);
     if let Some(format) = detect_image_format_from_bytes(&bytes)
         .or_else(|| truncated_declared_format(declared_format, &bytes))
     {
         validate_image_bytes(format, &bytes)?;
-        return Ok(Some(ValidatedImageSource {
-            format: format.to_string(),
-            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        return Ok(Some(DecodedImageSource {
+            format,
+            bytes,
         }));
     }
     if declared_format.is_some() {
@@ -58,25 +76,30 @@ impl std::fmt::Display for ImageDataError {
 impl std::error::Error for ImageDataError {}
 
 fn decode_base64_image_data(data: &str) -> Result<Vec<u8>, ImageDataError> {
-    // base64 is ASCII, so strip ASCII whitespace over raw bytes and skip the
-    // UTF-8 round-trip a `String` would force; the decoders below surface any
-    // remaining invalid byte.
-    let mut compact: Vec<u8> = data
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
+    // Standard padded input is borrowed directly. Only transport noise needs
+    // an intermediate buffer; both paths share the existing decoder validation.
+    let mut compact = if data.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        Cow::Owned(
+            data.bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        Cow::Borrowed(data.as_bytes())
+    };
     if compact.is_empty() {
         return Err(ImageDataError::new("image data is empty"));
     }
     if compact.len() % 4 == 1 {
         return Err(ImageDataError::new("base64 data has invalid length"));
     }
-    while !compact.len().is_multiple_of(4) {
-        compact.push(b'=');
+    if !compact.len().is_multiple_of(4) {
+        let padded_len = compact.len().div_ceil(4) * 4;
+        compact.to_mut().resize(padded_len, b'=');
     }
     base64::engine::general_purpose::STANDARD
-        .decode(&compact)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&compact))
+        .decode(compact.as_ref())
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(compact.as_ref()))
         .map_err(|_| ImageDataError::new("base64 data is invalid"))
 }
 
@@ -568,6 +591,31 @@ mod tests {
 
         assert_eq!(image.format, "png");
         assert_eq!(image.data, SAMPLE_PNG_BASE64);
+    }
+
+    #[test]
+    fn borrowed_decode_preserves_transport_normalization() {
+        let standard = encode(SAMPLE_PNG_BYTES);
+        let url_safe = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SAMPLE_PNG_BYTES);
+        for data in [
+            standard.clone(),
+            standard.trim_end_matches('=').to_string(),
+            format!(" \t{}\r\n{} ", &standard[..12], &standard[12..]),
+            url_safe,
+        ] {
+            let decoded = decode_image_source("image/jpeg", &data)
+                .expect("transport variant")
+                .expect("detected PNG despite incorrect declared type");
+            assert_eq!(decoded.format, "png");
+            assert_eq!(decoded.bytes, SAMPLE_PNG_BYTES);
+            assert_eq!(
+                get_image_from_source(&source("image/jpeg", data))
+                    .expect("canonical wrapper")
+                    .expect("image")
+                    .data,
+                standard
+            );
+        }
     }
 
     #[test]

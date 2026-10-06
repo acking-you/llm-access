@@ -62,7 +62,6 @@ fn normalize_message(
         },
         serde_json::Value::Array(items) => {
             let mut retained_items = Vec::with_capacity(items.len());
-            let mut normalized_any = false;
             for (block_index, item) in items.iter().enumerate() {
                 let Some(obj) = item.as_object() else {
                     retained_items.push(item.clone());
@@ -92,7 +91,6 @@ fn normalize_message(
                             "rewrite_content_block",
                             "foreign_provider_reasoning_preserved_as_text",
                         );
-                        normalized_any = true;
                         continue;
                     }
                 }
@@ -104,7 +102,6 @@ fn normalize_message(
                         block_index,
                         events,
                     )?);
-                    normalized_any = true;
                     continue;
                 }
 
@@ -118,7 +115,6 @@ fn normalize_message(
                         "drop_content_block",
                         "server_tool_use_not_representable_in_kiro_history",
                     );
-                    normalized_any = true;
                     continue;
                 }
 
@@ -138,7 +134,6 @@ fn normalize_message(
                         "rewrite_content_block",
                         "web_search_tool_result_converted_to_text",
                     );
-                    normalized_any = true;
                     continue;
                 }
 
@@ -163,7 +158,6 @@ fn normalize_message(
                         },
                         "assistant_tool_result_converted_to_text",
                     );
-                    normalized_any = true;
                     continue;
                 }
 
@@ -191,15 +185,10 @@ fn normalize_message(
                         "drop_content_block",
                         reason,
                     );
-                    normalized_any = true;
                     continue;
                 }
 
                 retained_items.push(item.clone());
-            }
-
-            if !normalized_any && !items.is_empty() {
-                return Ok(Some(message.clone()));
             }
 
             if retained_items.is_empty() {
@@ -214,9 +203,10 @@ fn normalize_message(
                 );
                 Ok(None)
             } else {
-                let mut normalized = message.clone();
-                normalized.content = serde_json::Value::Array(retained_items);
-                Ok(Some(normalized))
+                Ok(Some(crate::anthropic::types::Message {
+                    role: message.role.clone(),
+                    content: serde_json::Value::Array(retained_items),
+                }))
             }
         },
         serde_json::Value::Null if matches!(message.role.as_str(), "user" | "assistant") => {
@@ -318,6 +308,15 @@ fn is_dynamic_system_noise(text: &str) -> bool {
 // The goal is to accept harmless transport noise from upstream proxies without
 // inventing new semantics or rewriting the conversation history.
 pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, ConversionError> {
+    let mut normalized = normalize_request_structure(req)?;
+    normalized.image_preprocessing =
+        super::super::image_preprocessing::normalize_images(&mut normalized.request)?;
+    Ok(normalized)
+}
+
+pub(crate) fn normalize_request_structure(
+    req: &MessagesRequest,
+) -> Result<NormalizedRequest, ConversionError> {
     if !req.messages.iter().any(|message| message.role == "user") {
         return Err(no_user_message_error(&req.messages));
     }
@@ -501,7 +500,7 @@ pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, Con
     let (normalized_tools, tool_normalization_events, tool_validation_summary) =
         normalize_tools(&req.tools)?;
 
-    let mut normalized = rewrite_duplicate_tool_use_ids(NormalizedRequest {
+    rewrite_duplicate_tool_use_ids(NormalizedRequest {
         request: MessagesRequest {
             model: req.model.clone(),
             _max_tokens: req._max_tokens,
@@ -520,8 +519,5 @@ pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, Con
         tool_normalization_events,
         tool_validation_summary,
         message_index_map,
-    })?;
-    normalized.image_preprocessing =
-        super::super::image_preprocessing::normalize_images(&mut normalized.request)?;
-    Ok(normalized)
+    })
 }

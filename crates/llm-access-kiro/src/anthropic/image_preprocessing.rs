@@ -19,8 +19,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    converter::{image::get_image_from_source, ConversionError},
-    types::{ImageSource, MessagesRequest},
+    converter::{image::decode_image_source, ConversionError},
+    types::MessagesRequest,
 };
 
 pub const MAX_IMAGE_DIMENSION: u32 = 2000;
@@ -143,10 +143,13 @@ pub async fn normalize_request_async(
         .acquire_owned()
         .await
         .expect("image semaphore is never closed");
-    let request = request.clone();
+    // Build the owned normalized request once, then move it to the worker.
+    // Cloning the input here would copy all image strings again in normalization.
+    let mut normalized = super::converter::normalize_request_structure(request)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        super::converter::normalize_request(&request)
+        normalized.image_preprocessing = normalize_images(&mut normalized.request)?;
+        Ok(normalized)
     })
     .await
     .map_err(|_| invalid("request", "image preprocessing worker failed"))?
@@ -236,16 +239,17 @@ fn normalize_source(
     if source.get("type").and_then(Value::as_str) != Some("base64") {
         return Ok(());
     }
-    let Ok(typed) = serde_json::from_value::<ImageSource>(source.clone()) else {
+    let (Some(media_type), Some(data)) = (
+        source.get("media_type").and_then(Value::as_str),
+        source.get("data").and_then(Value::as_str),
+    ) else {
         return Ok(());
     };
     // Preserve existing invalid-current / invalid-history validation behavior.
-    let Ok(Some(validated)) = get_image_from_source(&typed) else {
+    let Ok(Some(decoded)) = decode_image_source(media_type, data) else {
         return Ok(());
     };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&validated.data)
-        .expect("validated image is canonical base64");
+    let bytes = decoded.bytes;
     let key: [u8; 32] = Sha256::digest(&bytes).into();
     let cached = CACHE.lock().entries.get(&key).cloned();
     let processed = if let Some(cached) = cached {
@@ -334,7 +338,7 @@ fn process_image(bytes: &[u8]) -> Result<ProcessedImage, image::ImageError> {
     let mut encoded = Vec::new();
     if format == ImageFormat::Jpeg {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90)
-            .encode_image(&resized.to_rgb8())?;
+            .encode_image(&resized.into_rgb8())?;
     } else {
         // Preserve transparency without palette quantization. As upstream does,
         // GIF/WebP decoding uses the first frame; qualifying images stay intact.

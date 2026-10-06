@@ -36,6 +36,7 @@ pub use model::{
     generation_5_model_spec, get_context_window_size, map_model, Generation5ModelSpec,
 };
 pub use normalize::normalize_request;
+pub(crate) use normalize::normalize_request_structure;
 pub use session::{
     normalize_session_id, preview_session_value, resolve_conversation_id_from_metadata,
     resolve_root_conversation_id,

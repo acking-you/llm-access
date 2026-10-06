@@ -46,3 +46,29 @@ shared direct-Anthropic preflight, all four formats, the 2000-pixel boundary,
 orientation, deterministic output, idempotence, and decoder/cache bounds.
 
 Upstream reference: [Claude image request limits](https://platform.claude.com/docs/en/build-with-claude/vision#request-limits).
+
+## Allocation check
+
+Preflight borrows JSON image fields and decodes Base64 once, reusing the
+decoded buffer for validation, hashing, and resizing. Standard padded Base64
+needs no compacting buffer. The normalized request moves into the blocking
+worker; retained message blocks are copied once instead of rebuilding and
+then discarding their copies. JPEG encoding consumes an existing RGB buffer.
+Owned JSON output and the bounded transform cache still need separate strings.
+
+Run the reproducible warm-cache probe with:
+
+```bash
+CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access \
+  cargo run -p llm-access-kiro --release --locked --example image_preprocessing_allocations
+```
+
+The three-image fixtures below compare commit `33ca8c2` with the optimized
+preflight on the same local machine (12 iterations, release profile). The
+complete normalized-request SHA-256 matched in both cases. These are cumulative
+allocation bytes per request, not peak memory/RSS or end-to-end API latency.
+
+| Fixture | Allocated bytes before | After | Preflight time before | After |
+| --- | ---: | ---: | ---: | ---: |
+| within_limit | 43,495,319 | 8,324,149 | 7,021 us | 4,043 us |
+| resize_cached | 182,889,187 | 46,104,828 | 29,951 us | 16,266 us |
