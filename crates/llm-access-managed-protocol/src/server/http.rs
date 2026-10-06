@@ -115,13 +115,19 @@ pub(super) async fn read_json_request(
                 format!("Invalid JSON: {error}"),
             ))
         })?;
-    let value = serde_json::from_slice(&bytes).map_err(|error| {
+    let mut value = serde_json::from_slice(&bytes).map_err(|error| {
         Box::new(json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             format!("Invalid JSON: {error}"),
         ))
     })?;
+    let normalization = llm_access_core::client_instructions::normalize(&mut value);
+    let bytes = if normalization.changed() {
+        bytes::Bytes::from(serde_json::to_vec(&value).expect("JSON value"))
+    } else {
+        bytes
+    };
     Ok(PreparedJsonRequest {
         bytes,
         value,

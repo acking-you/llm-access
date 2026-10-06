@@ -56,16 +56,31 @@ Official artifacts: [IDE download](https://www.antigravity.google/download?os=li
 
 ## Fix and visibility
 
-The Antigravity boundary now removes recognized Claude Code billing metadata
-lines from top-level system content and system/developer-role messages, as the
-Kiro boundary already does. Both string and text-block representations are
-handled. It does not search user text, assistant reasoning, tool results,
-tool arguments, or tool schemas. Remaining instruction bytes and line endings
-are preserved, and metadata-only instruction blocks are removed.
+Client instruction normalization is now owned by
+`llm-access-core::client_instructions` and runs at JSON ingress, before session
+identity, cache lookup, provider conversion, or fallback request capture. The
+main API, the shared Cursor/Antigravity policy boundary, standalone protocol
+HTTP parsing, token counting, and Codex WebSocket frame parsing call the same
+implementation. Provider converters no longer contain separate billing-line
+filters.
 
-Usage records now expose
-`responses_adaptation.antigravity.stripped_client_billing_metadata_lines`,
-the converted system/contents counts, and the effective output/thinking limits.
+The normalizer covers Messages `system`, Responses `instructions`, and
+system/developer messages in `messages` or Responses `input`, including text
+blocks and supported WebSocket envelopes. It removes only recognized Claude
+Code billing metadata lines. User/assistant content, reasoning, tool results,
+tool arguments, schemas, and unrelated metadata are untouched. Remaining
+instruction bytes, block metadata, and line endings are preserved. Retry and
+fallback stages receive the already-normalized body; original client bytes are
+retained only for the existing Usage audit policy. Oversized or broken bodies
+keep the original endpoint validation and error-accounting behavior.
+
+Usage records expose the provider-neutral
+`client_instruction_normalization.stripped_client_billing_metadata_lines`.
+A source gateway can report one removed line while its downstream provider
+reports zero: the internal hop already received a clean request. The previous
+provider-specific removal counter under `responses_adaptation.antigravity`
+has been replaced by this ingress field. The converted system/contents counts
+and effective output/thinking limits remain in `responses_adaptation`.
 `transport_attempts` retains each generation endpoint's HTTP result, header
 latency, quota-project-header presence, numeric Retry-After, and safe Google
 error status/reasons. Validation URLs, tokens, project IDs, and raw prompt

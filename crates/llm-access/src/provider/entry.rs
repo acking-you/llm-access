@@ -102,6 +102,36 @@ async fn provider_entry_inner(
         }
     }
     let _activity_guard = state.request_activity.start(&key.key_id);
+    if super::instructions::supports(&request) {
+        let config = match state.admin_config_store.get_admin_runtime_config().await {
+            Ok(config) => config,
+            Err(_) => {
+                let response =
+                    (StatusCode::SERVICE_UNAVAILABLE, "Runtime configuration is unavailable")
+                        .into_response();
+                context
+                    .record_unhandled(state.control_store.clone(), Some(&key), response.status())
+                    .await;
+                return response;
+            },
+        };
+        let normalization_started = std::time::Instant::now();
+        let (prepared, audit) = super::instructions::prepare(
+            request,
+            super::resolve_max_request_body_bytes(config.max_request_body_bytes),
+        )
+        .await;
+        let (original, normalization) = audit.unwrap_or_default();
+        context.set_instruction_normalization(
+            original,
+            normalization,
+            normalization_started
+                .elapsed()
+                .as_millis()
+                .min(i64::MAX as u128) as i64,
+        );
+        request = prepared;
+    }
     let mut deps = state.dispatch_deps();
     deps.control_store = std::sync::Arc::new(super::request_usage::RequestUsageStore {
         inner: deps.control_store,

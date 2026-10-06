@@ -24,6 +24,10 @@ pub(crate) async fn count_tokens(
     State(state): State<HttpState>,
     JsonExtractor(mut payload): JsonExtractor<CountTokensRequest>,
 ) -> Response {
+    let mut value = serde_json::to_value(&payload).expect("token request JSON");
+    if llm_access_core::client_instructions::normalize(&mut value).changed() {
+        payload = serde_json::from_value(value).expect("normalized token request");
+    }
     if let Some(model) = state.kiro_model_registry.resolve(&payload.model) {
         if !model.enabled {
             return (

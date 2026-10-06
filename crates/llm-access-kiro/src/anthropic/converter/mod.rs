@@ -73,7 +73,6 @@ const MULTIMODAL_UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
     "prefixItems",
     "unevaluatedProperties",
 ];
-const CLAUDE_CODE_BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
 // Chunked-write policy suffix appended to the Write tool description.
 const WRITE_TOOL_DESCRIPTION_SUFFIX: &str =
@@ -1750,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn conversion_strips_volatile_claude_code_billing_header() {
+    fn conversion_consumes_centrally_normalized_client_instructions() {
         let mut req = base_request(vec![AnthropicMessage {
             role: "user".to_string(),
             content: serde_json::json!("Hello"),
@@ -1759,6 +1758,10 @@ mod tests {
             text: "x-anthropic-billing-header: cc_version=2.1.153; cch=f03bc;\nKeep this."
                 .to_string(),
         }]);
+
+        let mut input = serde_json::to_value(&req).expect("fixture request JSON");
+        assert!(llm_access_core::client_instructions::normalize(&mut input).changed());
+        let req = serde_json::from_value(input).expect("normalized fixture request");
 
         let result = convert_request(&req).expect("conversion should succeed");
 

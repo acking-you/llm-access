@@ -26,11 +26,7 @@ pub fn flatten_system_text(system_val: Option<&Value>) -> Option<String> {
             .iter()
             .filter_map(|b| {
                 let text = b.get("text").and_then(|v| v.as_str())?;
-                if text.starts_with("x-anthropic-billing-header:") {
-                    None
-                } else {
-                    Some(text.to_string())
-                }
+                Some(text.to_string())
             })
             .collect(),
         _ => return None,

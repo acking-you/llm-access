@@ -357,7 +357,7 @@ impl Provider for AntigravityProvider {
         })
         .into_response()
     }
-    async fn handle_messages(&self, mut body: MessagesRequest, ctx: RequestContext) -> Response {
+    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
         let requested_model = body.model.clone().unwrap_or_else(|| DEFAULT_MODEL.into());
         let model = normalize_model(&requested_model);
         if !is_supported_model(&model)
@@ -378,11 +378,9 @@ impl Provider for AntigravityProvider {
         if let Err(error) = search::validate(&body) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
         }
-        let stripped_billing_lines = crate::client_metadata::normalize(&mut body);
         let request = messages_to_gemini(&body);
         if let Some(monitor) = &ctx.monitor {
             monitor.provider_request_adapted(&ctx.req_id, "antigravity", json!({
-                "stripped_client_billing_metadata_lines": stripped_billing_lines,
                 "system_parts": request["systemInstruction"]["parts"].as_array().map_or(0, Vec::len),
                 "contents": request["contents"].as_array().map_or(0, Vec::len),
                 "max_output_tokens": request["generationConfig"]["maxOutputTokens"].as_u64(),
@@ -1279,7 +1277,9 @@ mod tests {
                     "output_config":{"effort":"medium"}
                 })).unwrap();
                 let before = messages_to_gemini(&body);
-                assert_eq!(crate::client_metadata::normalize(&mut body), 1);
+                let mut input = serde_json::to_value(&body).unwrap();
+                assert!(llm_access_core::client_instructions::normalize(&mut input).changed());
+                body = serde_json::from_value(input).unwrap();
                 let after = messages_to_gemini(&body);
                 for field in ["contents", "tools", "generationConfig"] {
                     assert_eq!(before[field], after[field]);

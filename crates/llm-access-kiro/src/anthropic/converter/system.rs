@@ -3,7 +3,6 @@
 
 use super::{
     invalid_request, tools::structured_output_instruction, ConversionError, KiroRequestProfile,
-    CLAUDE_CODE_BILLING_HEADER_PREFIX,
 };
 use crate::anthropic::types::{MessagesRequest, SystemMessage};
 
@@ -54,22 +53,8 @@ pub fn system_message_from_role_message(
 }
 
 pub fn cleaned_system_message_text(message: &SystemMessage) -> Option<String> {
-    let content = strip_volatile_claude_code_billing_header(message.text.clone());
+    let content = message.text.clone();
     (!content.trim().is_empty()).then_some(content)
-}
-
-fn strip_volatile_claude_code_billing_header(content: String) -> String {
-    content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            !(trimmed.starts_with(CLAUDE_CODE_BILLING_HEADER_PREFIX)
-                && (trimmed.contains("cc_version=")
-                    || trimmed.contains("cc_entrypoint=")
-                    || trimmed.contains("cch=")))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn cleaned_client_system_content(req: &MessagesRequest) -> Option<String> {

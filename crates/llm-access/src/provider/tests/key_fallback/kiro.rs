@@ -177,6 +177,7 @@ async fn exercise_with_targets(
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({"model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
+            "system":"x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.",
             "thinking":{"type":"adaptive"}, "messages":[{"role":"user","content":"hello"}]})
             .to_string(),
         ))
@@ -253,6 +254,22 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].provider_type, ProviderType::Kiro);
         assert_eq!(events[0].model.as_deref(), Some("claude-opus-5.5"));
+        for call in &calls {
+            assert!(!call.to_string().contains("x-anthropic-billing-header:"));
+            assert!(call.to_string().contains("Keep stable instructions."));
+        }
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_ref()
+                .expect("Usage diagnostics"),
+        )
+        .expect("valid diagnostics JSON");
+        assert_eq!(
+            diagnostics["client_instruction_normalization"]
+                ["stripped_client_billing_metadata_lines"],
+            1
+        );
         assert_eq!(events[0].status_code, 200);
         let attempts = request_attempts(&events[0]);
         assert_eq!(attempts.len(), 3, "{attempts:?}");

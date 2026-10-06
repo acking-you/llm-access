@@ -576,6 +576,8 @@ async fn prepare_request(
     let json_parse_started_at = Instant::now();
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body"))?;
+    context.request_metadata.client_instruction_normalization =
+        llm_access_core::client_instructions::normalize(&mut value);
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
         (path.starts_with("/v1/responses"))
@@ -594,6 +596,17 @@ async fn prepare_request(
         context.request_metadata.client_request_body_json = Some(body_json.clone());
         context.request_metadata.full_request_json = Some(body_json);
     }
+    // Preserve original bytes only in the audit fields above. Moderation and
+    // every later conversion operate on the normalized instructions.
+    let bytes = if context
+        .request_metadata
+        .client_instruction_normalization
+        .changed()
+    {
+        Bytes::from(serde_json::to_vec(&value).expect("JSON value"))
+    } else {
+        bytes
+    };
     let model = value
         .get("model")
         .and_then(serde_json::Value::as_str)

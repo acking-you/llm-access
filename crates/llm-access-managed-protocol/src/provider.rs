@@ -177,6 +177,8 @@ pub struct ManagedRequestMetadata {
     pub timing: UsageTiming,
     /// Additional named phases retained in routing diagnostics.
     pub phase_ms: BTreeMap<String, i64>,
+    /// Client instruction cleanup performed at JSON ingress, before routing.
+    pub client_instruction_normalization: llm_access_core::client_instructions::Normalization,
     /// Whether this key opted into heavyweight request/response payload
     /// capture. The outer service resolves the provider-specific key flags;
     /// protocol adapters only honor the resulting request-local decision.

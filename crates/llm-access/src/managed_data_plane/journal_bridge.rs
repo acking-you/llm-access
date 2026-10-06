@@ -181,6 +181,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             .map(|usage| usage.estimation()),
         "response_body_truncated": request.response_body_truncated,
         "responses_adaptation": request.responses_adaptation,
+        "client_instruction_normalization": request.request_metadata.client_instruction_normalization,
     });
     if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
         routing_diagnostics["special_request_type"] = serde_json::Value::String(

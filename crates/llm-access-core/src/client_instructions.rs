@@ -1,0 +1,206 @@
+//! Provider-neutral normalization of client telemetry in instruction fields.
+//!
+//! Call at JSON ingress, before session/cache identity or routing. Providers
+//! and fallback attempts consume the resulting request; they must not
+//! reimplement these rules. User messages, reasoning, tool data and schemas are
+//! never scanned.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Safe ingress diagnostics; contains no client content.
+pub struct Normalization {
+    /// Number of recognized client billing metadata lines removed.
+    pub stripped_client_billing_metadata_lines: usize,
+}
+
+impl Normalization {
+    /// Whether the request needs reserialization before routing.
+    pub fn changed(self) -> bool {
+        self.stripped_client_billing_metadata_lines > 0
+    }
+}
+
+/// Accept the instruction locations in Messages, Chat Completions and
+/// Responses. Also handle the explicit envelope in Responses/Realtime WebSocket
+/// frames.
+pub fn normalize(request: &mut Value) -> Normalization {
+    let mut removed = normalize_request(request);
+    match request.get("type").and_then(Value::as_str) {
+        Some("response.create") => {
+            if let Some(response) = request.get_mut("response") {
+                removed += normalize_request(response);
+            }
+        },
+        Some("session.update") => {
+            if let Some(session) = request.get_mut("session") {
+                removed += normalize_request(session);
+            }
+        },
+        _ => {},
+    }
+    Normalization {
+        stripped_client_billing_metadata_lines: removed,
+    }
+}
+
+fn normalize_request(request: &mut Value) -> usize {
+    let Some(root) = request.as_object_mut() else { return 0 };
+    let mut removed = 0;
+    for field in ["system", "instructions"] {
+        if let Some(content) = root.get_mut(field) {
+            let (count, empty) = clean_content(content);
+            removed += count;
+            if empty {
+                root.remove(field);
+            }
+        }
+    }
+    for field in ["messages", "input"] {
+        if let Some(Value::Array(messages)) = root.get_mut(field) {
+            messages.retain_mut(|message| {
+                if !matches!(
+                    message.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                ) || message.get("type").is_some_and(|kind| kind != "message")
+                {
+                    return true;
+                }
+                let Some(content) = message.get_mut("content") else { return true };
+                let (count, empty) = clean_content(content);
+                removed += count;
+                !empty
+            });
+        }
+    }
+    removed
+}
+
+fn clean_content(content: &mut Value) -> (usize, bool) {
+    match content {
+        Value::String(text) => {
+            let removed = clean_text(text);
+            (removed, removed > 0 && text.trim().is_empty())
+        },
+        Value::Array(parts) => {
+            let mut removed = 0;
+            parts.retain_mut(|part| {
+                if part
+                    .get("type")
+                    .is_some_and(|kind| kind != "text" && kind != "input_text")
+                {
+                    return true;
+                }
+                let Some(Value::String(text)) = part.get_mut("text") else { return true };
+                let count = clean_text(text);
+                removed += count;
+                count == 0 || !text.trim().is_empty()
+            });
+            (removed, removed > 0 && parts.is_empty())
+        },
+        _ => (0, false),
+    }
+}
+
+fn clean_text(text: &mut String) -> usize {
+    let is_metadata = |line: &str| {
+        let line = line.trim_start();
+        line.starts_with("x-anthropic-billing-header:")
+            && ["cc_version=", "cc_entrypoint=", "cch="]
+                .iter()
+                .any(|field| line.contains(field))
+    };
+    let removed = text.lines().filter(|line| is_metadata(line)).count();
+    if removed > 0 {
+        // Preserve every other instruction byte, including CRLF/final newline.
+        *text = text
+            .split_inclusive('\n')
+            .filter(|line| !is_metadata(line))
+            .collect();
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const BILLING: &str = "x-anthropic-billing-header: cc_version=2.1.153; cch=test;";
+
+    #[test]
+    fn normalizes_all_instruction_shapes_without_touching_conversation_or_tools() {
+        let original = json!({
+            "system":[{"type":"text","text":BILLING},
+                {"type":"text","text":format!("Keep.\r\n  {BILLING}\r\n保留。\r\n"),"cache_control":{"type":"ephemeral"}},
+                {"type":"image","source":{"data":BILLING}}],
+            "instructions":format!("{BILLING}\nFollow instructions."),
+            "messages":[{"role":"system","content":BILLING},
+                {"role":"developer","content":[{"type":"text","text":format!("{BILLING}\nDeveloper.")}]},
+                {"role":"user","content":BILLING},
+                {"role":"assistant","content":[{"type":"tool_use","input":{"text":BILLING}},{"type":"thinking","thinking":BILLING,"signature":"sig"}]},
+                {"role":"user","content":[{"type":"tool_result","content":BILLING}]}],
+            "input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":BILLING}]},
+                {"type":"message","role":"user","content":BILLING},
+                {"type":"function_call_output","role":"system","content":BILLING,"output":BILLING}],
+            "tools":[{"name":"inspect","description":BILLING,"input_schema":{"type":"object"}}],
+            "metadata":{"instructions":BILLING},"response":{"instructions":BILLING}
+        });
+        let mut value = original.clone();
+        assert_eq!(normalize(&mut value).stripped_client_billing_metadata_lines, 6);
+        assert_eq!(value["system"][0]["text"], "Keep.\r\n保留。\r\n");
+        assert_eq!(value["system"][0]["cache_control"], original["system"][1]["cache_control"]);
+        assert_eq!(value["system"][1], original["system"][2]);
+        assert_eq!(value["instructions"], "Follow instructions.");
+        assert_eq!(value["messages"][0]["content"][0]["text"], "Developer.");
+        assert_eq!(
+            value["messages"].as_array().expect("fixture array")[1..],
+            original["messages"].as_array().expect("fixture array")[2..]
+        );
+        assert_eq!(
+            value["input"].as_array().expect("fixture array")[..],
+            original["input"].as_array().expect("fixture array")[1..]
+        );
+        for field in ["tools", "metadata", "response"] {
+            assert_eq!(value[field], original[field]);
+        }
+        assert!(!normalize(&mut value).changed());
+    }
+
+    #[test]
+    fn removes_metadata_only_instructions_and_handles_websocket_envelopes() {
+        for system in [json!(BILLING), json!([{"type":"text","text":BILLING}])] {
+            let mut value = json!({"system":system,"messages":[{"role":"user","content":"Hello"}]});
+            assert!(normalize(&mut value).changed());
+            assert!(value.get("system").is_none());
+            assert_eq!(value["messages"][0]["content"], "Hello");
+        }
+        for (kind, field) in [("response.create", "response"), ("session.update", "session")] {
+            let mut value = json!({"type":kind,field:{"instructions":format!("{BILLING}\nKeep.")}});
+            assert!(normalize(&mut value).changed());
+            assert_eq!(value[field]["instructions"], "Keep.");
+        }
+    }
+
+    #[test]
+    fn unrelated_quoted_or_invalid_shapes_are_preserved() {
+        for text in [
+            "x-anthropic-billing-header: documentation example",
+            "Explain x-anthropic-billing-header: cc_version=2.1.153;",
+            "> x-anthropic-billing-header: cch=example;",
+            "Keep CRLF.\r\nKeep final newline.\r\n",
+            "",
+        ] {
+            let mut value = json!({"system":text});
+            assert!(!normalize(&mut value).changed());
+            assert_eq!(value["system"], text);
+        }
+        for mut value in [Value::Null, json!([]), json!({"system":42,"messages":true})] {
+            let original = value.clone();
+            assert!(!normalize(&mut value).changed());
+            assert_eq!(value, original);
+        }
+    }
+}

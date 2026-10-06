@@ -1068,7 +1068,7 @@ pub fn render_cursor_prompt_parts_with(
     req: &MessagesRequest,
     opts: CursorPromptOptions,
 ) -> CursorPromptParts {
-    // Exact Claude Code system (only strips x-anthropic-billing-header lines).
+    // Ingress already normalized client instructions; preserve their contents.
     let system = render_system(req);
 
     let mut sections: Vec<String> = Vec::new();
@@ -1888,7 +1888,6 @@ fn render_system(req: &MessagesRequest) -> Option<String> {
                         None
                     }
                 })
-                .filter(|line| !line.starts_with("x-anthropic-billing-header:"))
                 .collect();
             if parts.is_empty() {
                 return None;
@@ -3903,7 +3902,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_billing_headers_from_system_when_embed_enabled() {
+    fn preserves_non_metadata_billing_header_mentions_when_embed_enabled() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             std::env::remove_var("CCP_CURSOR_USE_CUSTOM_SYSTEM");
@@ -3930,7 +3929,11 @@ mod tests {
             "expected embedded system, got: {}",
             parts.user_text
         );
-        assert!(!parts.user_text.contains("x-anthropic-billing-header"));
+        assert!(
+            parts
+                .user_text
+                .contains("x-anthropic-billing-header: skip-me")
+        );
         unsafe { std::env::remove_var("CCP_CURSOR_EMBED_SYSTEM") };
     }
 

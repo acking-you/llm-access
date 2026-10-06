@@ -783,7 +783,7 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
             let (managed, leases) = both();
             let (monitor, mut completions) = MonitorHandle::with_completion_channel();
             let mut registry = TestRegistry::new();
-            let body = if responses {
+            let mut body = if responses {
                 json!({"model":"grok-4.6","stream":false,"input":[
                     {"role":"user","content":"run this tool"},
                     {"type":"reasoning","summary":[],"encrypted_content":"opaque-moderation-history"},
@@ -793,6 +793,8 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 json!({"model":"grok-4.6","stream":false,"max_tokens":128,"messages":[{"role":"user","content":"run this tool"}],
                     "tools":[{"name":"exec","input_schema":{"type":"object","properties":{"input":{"type":"string"}}}}]})
             };
+            body[if responses { "instructions" } else { "system" }] =
+                json!("x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.");
             let output = if responses {
                 let mut normalized = body.clone();
                 crate::openai::compatibility::ResponsesCompatibility::prepare(
@@ -888,6 +890,18 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
             {
                 let records = calls.lock().unwrap();
                 assert_eq!(records.len(), 2);
+                assert!(
+                    !records[0]
+                        .body
+                        .to_string()
+                        .contains("x-anthropic-billing-header:")
+                );
+                assert!(
+                    records[0]
+                        .body
+                        .to_string()
+                        .contains("Keep stable instructions.")
+                );
                 assert_eq!(records[0].body, records[1].body);
                 assert_eq!(records[0].session, records[1].session);
                 if responses {

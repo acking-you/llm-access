@@ -167,7 +167,7 @@ pub async fn codex_websocket_entry(
         Ok(config) => super::request_fallback::configured(&config, &key),
         Err(_) => {
             return (StatusCode::SERVICE_UNAVAILABLE, "Codex runtime configuration is unavailable")
-                .into_response()
+                .into_response();
         },
     };
     if key.moderation_fallback_enabled || key.codex_fallback.enabled || configured_fallback {
@@ -867,27 +867,31 @@ async fn relay_websocket(
                             return;
                         }
                     }
-                    let (value, use_responses_lite) = match validate_client_frame(
-                        &text,
-                        &endpoint,
-                        guardian_role,
-                        &client_version,
-                        key.codex_responses_lite_enabled,
-                        key.codex_strip_encrypted_content,
-                        Some((key.reasoning_effort, key.reasoning_mode)),
-                    ) {
-                        Ok(frame) => frame,
-                        Err(message) => {
-                            if downstream
-                                .send(local_error_message(&message, "invalid_websocket_request"))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            continue;
-                        },
-                    };
+                    let (value, use_responses_lite, instruction_normalization) =
+                        match validate_client_frame(
+                            &text,
+                            &endpoint,
+                            guardian_role,
+                            &client_version,
+                            key.codex_responses_lite_enabled,
+                            key.codex_strip_encrypted_content,
+                            Some((key.reasoning_effort, key.reasoning_mode)),
+                        ) {
+                            Ok(frame) => frame,
+                            Err(message) => {
+                                if downstream
+                                    .send(local_error_message(
+                                        &message,
+                                        "invalid_websocket_request",
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                continue;
+                            },
+                        };
                     let file_ids = llm_access_codex::files::input_file_ids(&value);
                     let file_owner = match llm_access_codex::files::resolve_file_owner(
                         route_store.as_ref(),
@@ -943,6 +947,11 @@ async fn relay_websocket(
                             )
                         },
                     };
+                    merge_routing_diagnostics_json(
+                        &mut meta,
+                        &json!({"client_instruction_normalization": instruction_normalization})
+                            .to_string(),
+                    );
                     if usage_pre_subtraction_enabled
                         && usage_pre_subtraction_tokens > 0
                         && is_codex_usage_pre_subtraction_candidate(
@@ -1658,7 +1667,7 @@ async fn relay_websocket(
                             let _ = downstream_tx.send(DownstreamMessage::Text(rejection.websocket_event().to_string().into())).await;
                             break;
                         }
-                        let (value, use_responses_lite) = match validate_client_frame(
+                        let (value, use_responses_lite, instruction_normalization) = match validate_client_frame(
                             &text,
                             &endpoint,
                             guardian_role,
@@ -1704,6 +1713,7 @@ async fn relay_websocket(
                             .await
                             .with_request_body(&body, 0)
                             .with_request_activity(Arc::clone(&review_deps.request_activity), &key.key_id);
+                            merge_routing_diagnostics_json(&mut meta, &json!({"client_instruction_normalization": instruction_normalization}).to_string());
                             if usage_pre_subtraction_enabled
                                 && usage_pre_subtraction_tokens > 0
                                 && is_codex_usage_pre_subtraction_candidate(
@@ -1894,8 +1904,9 @@ async fn relay_websocket(
                             }
                             response_in_flight = true;
                             pending_usage = Some(PendingWebsocketUsage { prepared, meta });
-                        } else if upstream_tx.send(UpstreamMessage::Text(text.as_str().into())).await.is_err() {
-                            break;
+                        } else {
+                            let wire = if instruction_normalization.changed() { value.to_string() } else { text.to_string() };
+                            if upstream_tx.send(UpstreamMessage::Text(wire.into())).await.is_err() { break; }
                         }
                     },
                     DownstreamMessage::Binary(_) => {
@@ -2446,12 +2457,13 @@ fn validate_client_frame(
         llm_access_core::store::KeyReasoningEffort,
         llm_access_core::store::KeyReasoningMode,
     )>,
-) -> Result<(Value, bool), String> {
+) -> Result<(Value, bool, llm_access_core::client_instructions::Normalization), String> {
     if text.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
         return Err("Codex websocket frame is too large".to_string());
     }
     let mut value = serde_json::from_str::<Value>(text)
         .map_err(|err| format!("Codex websocket frame is not valid JSON: {err}"))?;
+    let instruction_normalization = llm_access_core::client_instructions::normalize(&mut value);
     let use_responses_lite = if is_responses_inference_path(endpoint) {
         prepare_responses_websocket_request_for_role(
             &mut value,
@@ -2476,7 +2488,7 @@ fn validate_client_frame(
     } else {
         false
     };
-    Ok((value, use_responses_lite))
+    Ok((value, use_responses_lite, instruction_normalization))
 }
 
 fn terminal_response_event(text: &str) -> Option<&'static str> {
@@ -2677,6 +2689,42 @@ fn prepare_websocket_account_retry(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn websocket_instruction_cleanup_precedes_request_preparation() {
+        let billing = "x-anthropic-billing-header: cc_version=2.1.153; cch=test;";
+        let input = json!({"type":"response.create","model":"gpt-5.5","instructions":format!("{billing}\nKeep."),"input":[{"role":"developer","content":[{"type":"input_text","text":billing}]},{"role":"user","content":billing}]});
+        let (wire, _, report) = validate_client_frame(
+            &input.to_string(),
+            "/v1/responses",
+            Some(CodexGuardianRole::Reviewer),
+            "0.153.4",
+            true,
+            false,
+            None,
+        )
+        .expect("valid websocket fixture");
+        assert_eq!(report.stripped_client_billing_metadata_lines, 2);
+        assert_eq!(wire["instructions"], "Keep.");
+        assert_eq!(
+            wire["input"]
+                .as_array()
+                .expect("valid websocket fixture")
+                .len(),
+            1
+        );
+        assert!(wire["input"][0].to_string().contains(billing));
+        let (_, _, report) = validate_client_frame(
+            &wire.to_string(),
+            "/v1/responses",
+            Some(CodexGuardianRole::Reviewer),
+            "0.153.4",
+            true,
+            false,
+            None,
+        )
+        .expect("valid websocket fixture");
+        assert!(!report.changed());
+    }
+    #[test]
     fn guardian_frames_use_body_parent_identity_for_account_affinity() {
         let affinity = super::super::CodexSessionAffinity::default();
         let config = super::super::CodexAffinityRuntimeConfig::default();
@@ -2704,7 +2752,7 @@ mod tests {
         child["client_metadata"] = json!({"x-codex-turn-metadata":json!({"session_id":"root-session", "thread_id":"child", "parent_thread_id":"parent-thread"}).to_string()});
         let endpoint = "/v1/guardian-classifier";
         let role = Some(CodexGuardianRole::Classifier);
-        let (wire, lite) =
+        let (wire, lite, _) =
             validate_client_frame(&child.to_string(), endpoint, role, "0.153.4", true, false, None)
                 .expect("Guardian frame");
         let prepared = websocket_prepared_request(
@@ -2954,7 +3002,7 @@ mod tests {
                     {"role":"user","content":"hello"}
                 ]
             }).to_string();
-            let (value, _) = validate_client_frame(
+            let (value, _, _) = validate_client_frame(
                 &frame,
                 "/v1/responses",
                 None,
@@ -3022,7 +3070,7 @@ mod tests {
             })
             .to_string();
 
-            let (enabled, use_responses_lite) =
+            let (enabled, use_responses_lite, _) =
                 validate_client_frame(&frame, "/v1/responses", None, "0.146.0", true, false, None)
                     .expect("enabled websocket Lite request");
             let expected_instructions =
@@ -3043,7 +3091,7 @@ mod tests {
             assert_eq!(enabled["client_metadata"]["source"], "test");
             assert_eq!(enabled["access_programs"], json!({"cyber": "standard"}));
 
-            let (disabled, use_responses_lite) =
+            let (disabled, use_responses_lite, _) =
                 validate_client_frame(&frame, "/v1/responses", None, "0.146.0", false, false, None)
                     .expect("disabled websocket Lite request");
             assert!(!use_responses_lite, "model={model}");
@@ -3074,7 +3122,7 @@ mod tests {
             .to_string()
         };
 
-        let (_, first_standard) = validate_client_frame(
+        let (_, first_standard, _) = validate_client_frame(
             &frame("gpt-5.5"),
             "/v1/responses",
             None,
@@ -3084,7 +3132,7 @@ mod tests {
             None,
         )
         .expect("first standard request");
-        let (_, lite) = validate_client_frame(
+        let (_, lite, _) = validate_client_frame(
             &frame("gpt-5.6-sol"),
             "/v1/responses",
             None,
@@ -3094,7 +3142,7 @@ mod tests {
             None,
         )
         .expect("Lite request");
-        let (_, second_standard) = validate_client_frame(
+        let (_, second_standard, _) = validate_client_frame(
             &frame("gpt-5.5"),
             "/v1/responses",
             None,

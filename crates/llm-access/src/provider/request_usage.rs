@@ -29,6 +29,11 @@ pub(super) struct RequestUsage {
     admission_wait_ms: AtomicU64,
     admission_error: std::sync::OnceLock<String>,
     reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
+    instruction_normalization: std::sync::OnceLock<(
+        Option<Bytes>,
+        llm_access_core::client_instructions::Normalization,
+        i64,
+    )>,
 }
 impl RequestUsage {
     pub fn new(method: Method, uri: Uri) -> Arc<Self> {
@@ -41,7 +46,51 @@ impl RequestUsage {
             admission_wait_ms: AtomicU64::new(0),
             admission_error: std::sync::OnceLock::new(),
             reservation: std::sync::OnceLock::new(),
+            instruction_normalization: std::sync::OnceLock::new(),
         })
+    }
+    pub fn set_instruction_normalization(
+        &self,
+        original: Bytes,
+        report: llm_access_core::client_instructions::Normalization,
+        elapsed_ms: i64,
+    ) {
+        let _ = self.instruction_normalization.set((
+            report.changed().then_some(original),
+            report,
+            elapsed_ms,
+        ));
+    }
+    fn annotate_instructions(&self, event: &mut UsageEvent) {
+        let Some((original, report, elapsed_ms)) = self.instruction_normalization.get() else {
+            return;
+        };
+        let mut diagnostics = event
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        diagnostics["client_instruction_normalization"] = json!(report);
+        if !diagnostics["timing_phases_ms"].is_object() {
+            diagnostics["timing_phases_ms"] = json!({});
+        }
+        diagnostics["timing_phases_ms"]["client_instruction_ingress"] = json!(elapsed_ms);
+        event.routing_diagnostics_json = Some(diagnostics.to_string());
+        add_pre_handler_elapsed(event, *elapsed_ms);
+        if let Some(original) = original {
+            event.request_body_bytes = Some(original.len().min(i64::MAX as usize) as i64);
+            // Respect the existing retention decision. Never restore bodies on
+            // events that intentionally omit heavy diagnostics.
+            if event.client_request_body_json.is_some() {
+                event.client_request_body_json =
+                    Some(llm_access_core::usage::UsageBody::from_bytes(original.clone()));
+            }
+            if event.full_request_json.is_some() {
+                event.full_request_json =
+                    Some(llm_access_core::usage::UsageBody::from_bytes(original.clone()));
+            }
+        }
     }
     pub async fn reserve(&self, store: &dyn ControlStore, body_bytes: usize) -> anyhow::Result<()> {
         if self.reservation.get().is_none() {
@@ -241,6 +290,7 @@ impl ControlStore for RequestUsageStore {
                 &mut event,
                 self.context.admission_wait_ms.load(Ordering::Acquire) as i64,
             );
+            self.context.annotate_instructions(&mut event);
         }
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
@@ -289,8 +339,13 @@ fn add_admission_wait(event: &mut UsageEvent, wait_ms: i64) {
     }
     diagnostics["timing_phases_ms"]["usage_admission_wait"] = json!(wait_ms);
     event.routing_diagnostics_json = Some(diagnostics.to_string());
-    // Main API handler clocks start after producer admission. Shift cumulative
-    // timestamps once on the root event, but leave phase durations unchanged.
+    add_pre_handler_elapsed(event, wait_ms);
+}
+
+fn add_pre_handler_elapsed(event: &mut UsageEvent, elapsed_ms: i64) {
+    // Main API handler clocks start after producer admission/normalization. Shift
+    // cumulative timestamps once on the root event, but leave phase durations
+    // unchanged.
     for elapsed in [
         &mut event.timing.latency_ms,
         &mut event.timing.upstream_headers_ms,
@@ -301,7 +356,7 @@ fn add_admission_wait(event: &mut UsageEvent, wait_ms: i64) {
     .into_iter()
     .flatten()
     {
-        *elapsed = elapsed.saturating_add(wait_ms);
+        *elapsed = elapsed.saturating_add(elapsed_ms);
     }
 }
 
@@ -415,6 +470,63 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::*;
+    #[test]
+    fn instruction_audit_preserves_original_without_restoring_omitted_payloads() {
+        let context =
+            RequestUsage::new(Method::POST, "/v1/messages".parse().expect("valid Usage fixture"));
+        let original = Bytes::from_static(br#"{"system":"x-anthropic-billing-header: cch=test;"}"#);
+        context.set_instruction_normalization(
+            original.clone(),
+            llm_access_core::client_instructions::Normalization {
+                stripped_client_billing_metadata_lines: 1,
+            },
+            7,
+        );
+        for capture in [false, true] {
+            let mut event = UsageEvent {
+                timing: llm_access_core::usage::UsageTiming {
+                    latency_ms: Some(11),
+                    upstream_headers_ms: Some(5),
+                    ..Default::default()
+                },
+                client_request_body_json: capture.then(|| "normalized".into()),
+                full_request_json: capture.then(|| "normalized".into()),
+                upstream_request_body_json: capture.then(|| "upstream".into()),
+                routing_diagnostics_json: Some(json!({"existing":"kept"}).to_string()),
+                ..Default::default()
+            };
+            context.annotate_instructions(&mut event);
+            assert_eq!(event.request_body_bytes, Some(original.len() as i64));
+            let diagnostics: Value = serde_json::from_str(
+                event
+                    .routing_diagnostics_json
+                    .as_ref()
+                    .expect("valid Usage fixture"),
+            )
+            .expect("valid Usage fixture");
+            assert_eq!(event.timing.latency_ms, Some(18));
+            assert_eq!(event.timing.upstream_headers_ms, Some(12));
+            assert_eq!(diagnostics["timing_phases_ms"]["client_instruction_ingress"], 7);
+            assert_eq!(diagnostics["existing"], "kept");
+            assert_eq!(
+                diagnostics["client_instruction_normalization"]
+                    ["stripped_client_billing_metadata_lines"],
+                1
+            );
+            if capture {
+                assert_eq!(
+                    event.client_request_body_json.as_deref(),
+                    Some(std::str::from_utf8(&original).expect("valid Usage fixture"))
+                );
+                assert_eq!(event.full_request_json, event.client_request_body_json);
+                assert_eq!(event.upstream_request_body_json.as_deref(), Some("upstream"));
+            } else {
+                assert!(event.client_request_body_json.is_none());
+                assert!(event.full_request_json.is_none());
+                assert!(event.upstream_request_body_json.is_none());
+            }
+        }
+    }
     #[tokio::test]
     async fn json_plain_text_and_unreadable_http_failures_always_include_id() {
         for response in [

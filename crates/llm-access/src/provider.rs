@@ -28,6 +28,7 @@ mod codex_websocket_interrupt;
 mod entry;
 mod errors;
 mod hosted_tools;
+mod instructions;
 pub(crate) mod request_usage;
 use llm_access_managed_protocol::server::stream_relay as fallback_stream;
 mod kiro_cache_routing;
