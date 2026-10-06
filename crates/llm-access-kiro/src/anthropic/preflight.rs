@@ -7,8 +7,8 @@
 
 use super::{
     converter::{
-        normalize_request, ConversionError, NormalizationEvent, ToolNormalizationEvent,
-        ToolUseIdRewrite, ToolValidationSummary,
+        normalize_request, ConversionError, NormalizationEvent, NormalizedRequest,
+        ToolNormalizationEvent, ToolUseIdRewrite, ToolValidationSummary,
     },
     types::MessagesRequest,
 };
@@ -16,6 +16,7 @@ use super::{
 #[derive(Debug)]
 pub struct PreprocessedMessagesRequest {
     pub request: MessagesRequest,
+    pub image_preprocessing: super::image_preprocessing::ImagePreprocessingReport,
     pub tool_use_id_rewrites: Vec<ToolUseIdRewrite>,
     pub normalization_events: Vec<NormalizationEvent>,
     pub tool_normalization_events: Vec<ToolNormalizationEvent>,
@@ -26,13 +27,25 @@ pub fn preprocess_messages_request(
     request: &MessagesRequest,
 ) -> Result<PreprocessedMessagesRequest, ConversionError> {
     let normalized = normalize_request(request)?;
-    Ok(PreprocessedMessagesRequest {
+    Ok(from_normalized(normalized))
+}
+
+pub async fn preprocess_messages_request_async(
+    request: &MessagesRequest,
+) -> Result<PreprocessedMessagesRequest, ConversionError> {
+    let normalized = super::image_preprocessing::normalize_request_async(request).await?;
+    Ok(from_normalized(normalized))
+}
+
+fn from_normalized(normalized: NormalizedRequest) -> PreprocessedMessagesRequest {
+    PreprocessedMessagesRequest {
         request: normalized.request,
+        image_preprocessing: normalized.image_preprocessing,
         tool_use_id_rewrites: normalized.tool_use_id_rewrites,
         normalization_events: normalized.normalization_events,
         tool_normalization_events: normalized.tool_normalization_events,
         tool_validation_summary: normalized.tool_validation_summary,
-    })
+    }
 }
 
 #[cfg(test)]

@@ -449,7 +449,9 @@ async fn dispatch_anthropic_upstream_routes(
         &deps.kiro_model_registry,
         key.reasoning_mode,
         key.reasoning_effort,
-    ) {
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(err) => return AnthropicUpstreamDispatchOutcome::Handled(err.into_response()),
     };
@@ -1639,13 +1641,14 @@ mod tests {
         should_failover_direct_route, DirectAnthropicPreparedPayload,
     };
 
-    fn prepare_test_direct_payload(body: &[u8]) -> DirectAnthropicPreparedPayload {
+    async fn prepare_test_direct_payload(body: &[u8]) -> DirectAnthropicPreparedPayload {
         prepare_direct_anthropic_payload(
             body,
             &crate::kiro_models::KiroModelRegistry::default(),
             Default::default(),
             Default::default(),
         )
+        .await
         .expect("test direct payload should be valid")
     }
 
@@ -1837,8 +1840,8 @@ data: [DONE]
         assert_eq!(payload.model, "public-model");
     }
 
-    #[test]
-    fn prepares_direct_payload_with_shared_kiro_anthropic_preflight() {
+    #[tokio::test]
+    async fn prepares_direct_payload_with_shared_kiro_anthropic_preflight() {
         let payload = serde_json::json!({
             "model": "public-model",
             "max_tokens": 128,
@@ -1868,7 +1871,7 @@ data: [DONE]
             ]
         });
 
-        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes()).await;
         assert_eq!(prepared.original_model, "public-model");
         assert_eq!(prepared.preflight.tool_use_id_rewrites.len(), 1);
 
@@ -1882,8 +1885,8 @@ data: [DONE]
         assert_eq!(prepared.preflight.request.messages[2].content[0]["tool_use_id"], *rewritten_id);
     }
 
-    #[test]
-    fn prepares_direct_payload_without_kiro_model_whitelist() {
+    #[tokio::test]
+    async fn prepares_direct_payload_without_kiro_model_whitelist() {
         let dario_models = [
             "claude-fable-5",
             "claude-fable-5[1m]",
@@ -1915,7 +1918,7 @@ data: [DONE]
                 ]
             });
 
-            let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+            let prepared = prepare_test_direct_payload(payload.to_string().as_bytes()).await;
             let (route_payload, mapped_model) =
                 build_route_payload("{}", &prepared.preflight.request).expect("route payload");
 
@@ -1925,8 +1928,8 @@ data: [DONE]
         }
     }
 
-    #[test]
-    fn direct_guard_keeps_original_user_turn_before_preflight_role_normalization() {
+    #[tokio::test]
+    async fn direct_guard_keeps_original_user_turn_before_preflight_role_normalization() {
         let payload = serde_json::json!({
             "model": "claude-fable-5",
             "max_tokens": 128,
@@ -1936,7 +1939,7 @@ data: [DONE]
             ]
         });
 
-        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes()).await;
 
         assert_eq!(prepared.guard_request.model, "claude-fable-5");
         assert_eq!(prepared.guard_request.messages.len(), 2);
@@ -1945,8 +1948,8 @@ data: [DONE]
         assert_eq!(prepared.guard_request.messages[1].role, "system");
     }
 
-    #[test]
-    fn global_model_profile_wins_over_direct_route_mapping_without_identity_rewrite() {
+    #[tokio::test]
+    async fn global_model_profile_wins_over_direct_route_mapping_without_identity_rewrite() {
         let registry = crate::kiro_models::KiroModelRegistry::from_records(vec![
             llm_access_core::store::AdminKiroModelProfile {
                 model_id: "claude-fable-5".to_string(),
@@ -1975,6 +1978,7 @@ data: [DONE]
             Default::default(),
             Default::default(),
         )
+        .await
         .expect("prepared payload");
         let (route_payload, mapped_model) = build_route_payload(
             if prepared.authoritative_target {
@@ -2010,8 +2014,8 @@ data: [DONE]
         assert_eq!(system.last().map(|message| message.text.as_str()), Some("managed instruction"));
     }
 
-    #[test]
-    fn direct_routing_diagnostics_exposes_preflight_summary() {
+    #[tokio::test]
+    async fn direct_routing_diagnostics_exposes_preflight_summary() {
         let payload = serde_json::json!({
             "model": "public-model",
             "max_tokens": 128,
@@ -2040,7 +2044,7 @@ data: [DONE]
                 }
             ]
         });
-        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes()).await;
 
         let diagnostics = build_direct_anthropic_routing_diagnostics(
             "channel-a",
@@ -2064,8 +2068,8 @@ data: [DONE]
         assert_eq!(value["preflight"]["tool_use_id_rewrites"][0]["rewritten_tool_result_count"], 1);
     }
 
-    #[test]
-    fn direct_routing_diagnostics_does_not_mark_schema_observations_as_changes() {
+    #[tokio::test]
+    async fn direct_routing_diagnostics_does_not_mark_schema_observations_as_changes() {
         let payload = serde_json::json!({
             "model": "public-model",
             "max_tokens": 128,
@@ -2090,7 +2094,7 @@ data: [DONE]
                 {"role": "user", "content": "Pick one"}
             ]
         });
-        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes());
+        let prepared = prepare_test_direct_payload(payload.to_string().as_bytes()).await;
 
         let diagnostics = build_direct_anthropic_routing_diagnostics(
             "channel-a",

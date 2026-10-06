@@ -1,6 +1,7 @@
 //! Anthropic-compatible Kiro request and stream conversion.
 
 pub mod converter;
+pub mod image_preprocessing;
 pub mod preflight;
 pub mod stream;
 pub mod types;

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use axum::{http::StatusCode, response::Response};
 use llm_access_kiro::anthropic::{
     converter::KiroRequestProfile,
-    preflight::{preprocess_messages_request, PreprocessedMessagesRequest},
+    preflight::{preprocess_messages_request_async, PreprocessedMessagesRequest},
     types::{MessagesRequest, SystemMessage},
 };
 use serde_json::Value;
@@ -20,7 +20,7 @@ pub(super) struct DirectAnthropicPreparedPayload {
     pub(super) preflight: PreprocessedMessagesRequest,
 }
 
-pub(super) fn prepare_direct_anthropic_payload(
+pub(super) async fn prepare_direct_anthropic_payload(
     body: &[u8],
     registry: &crate::kiro_models::KiroModelRegistry,
     mode: llm_access_core::store::KeyReasoningMode,
@@ -70,7 +70,8 @@ pub(super) fn prepare_direct_anthropic_payload(
             });
     }
     let effective_model = request.model.clone();
-    let preflight = preprocess_messages_request(&request)
+    let preflight = preprocess_messages_request_async(&request)
+        .await
         .map_err(|err| DirectAnthropicPayloadError::InvalidRequest(err.to_string()))?;
 
     Ok(DirectAnthropicPreparedPayload {
@@ -155,8 +156,8 @@ mod tests {
 
     use super::{build_route_payload, prepare_direct_anthropic_payload};
 
-    #[test]
-    fn direct_channel_applies_key_policy_without_changing_guard_input() {
+    #[tokio::test]
+    async fn direct_channel_applies_key_policy_without_changing_guard_input() {
         let cases = [
             (KeyReasoningMode::Default, json!({}), json!({"type":"adaptive"}), json!("medium")),
             (
@@ -206,6 +207,7 @@ mod tests {
                 mode,
                 KeyReasoningEffort::Medium,
             )
+            .await
             .expect("prepared request");
             let guard = serde_json::to_value(prepared.guard_request).expect("guard JSON");
             assert_eq!(guard["thinking"], request["thinking"]);

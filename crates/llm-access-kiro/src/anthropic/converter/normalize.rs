@@ -501,7 +501,7 @@ pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, Con
     let (normalized_tools, tool_normalization_events, tool_validation_summary) =
         normalize_tools(&req.tools)?;
 
-    rewrite_duplicate_tool_use_ids(NormalizedRequest {
+    let mut normalized = rewrite_duplicate_tool_use_ids(NormalizedRequest {
         request: MessagesRequest {
             model: req.model.clone(),
             _max_tokens: req._max_tokens,
@@ -515,9 +515,13 @@ pub fn normalize_request(req: &MessagesRequest) -> Result<NormalizedRequest, Con
             metadata: req.metadata.clone(),
         },
         tool_use_id_rewrites: Vec::new(),
+        image_preprocessing: Default::default(),
         normalization_events: events,
         tool_normalization_events,
         tool_validation_summary,
         message_index_map,
-    })
+    })?;
+    normalized.image_preprocessing =
+        super::super::image_preprocessing::normalize_images(&mut normalized.request)?;
+    Ok(normalized)
 }

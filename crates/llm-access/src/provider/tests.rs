@@ -40,6 +40,8 @@ use llm_access_core::{
 use serde_json::json;
 use tokio::sync::Notify;
 
+mod kiro_images;
+
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
     CodexAffinityId, CodexAffinityRuntimeConfig, CodexAffinitySource, CodexRouteSelectionContext,

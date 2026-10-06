@@ -27,6 +27,7 @@ pub(super) fn direct_anthropic_preflight_stats(
         .values()
         .sum();
     let change_count = [
+        preflight.image_preprocessing.resized_count,
         preflight.tool_use_id_rewrites.len(),
         preflight.normalization_events.len(),
         preflight.tool_normalization_events.len(),
@@ -61,6 +62,7 @@ pub(super) fn build_direct_anthropic_routing_diagnostics(
         "effective_model": effective_model,
         "model_profile": model_profile,
         "model_profile_prompt_sha256": model_profile_prompt_sha256,
+        "kiro_image_preprocessing": preflight.image_preprocessing,
         "preflight": {
             "normalized": stats.normalized(),
             "change_count": stats.change_count,

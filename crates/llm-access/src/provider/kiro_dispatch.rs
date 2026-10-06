@@ -26,8 +26,7 @@ use llm_access_kiro::{
         converter::{
             apply_legacy_adaptive_thinking_prefix,
             convert_normalized_request_with_resolved_session_and_profile, map_model,
-            normalize_request, validate_messages_request, ConversionError, KiroRequestProfile,
-            NormalizedRequest,
+            validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{MessagesRequest, SystemMessage},
@@ -264,11 +263,12 @@ fn is_kiro_upstream_headers_timeout(error: &anyhow::Error) -> bool {
     error.downcast_ref::<KiroUpstreamHeadersTimeout>().is_some()
 }
 
-fn normalize_and_validate_kiro_request(
+async fn normalize_and_validate_kiro_request(
     payload: &MessagesRequest,
     request_validation_enabled: bool,
 ) -> Result<NormalizedRequest, ConversionError> {
-    let normalized = normalize_request(payload)?;
+    let normalized =
+        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(payload).await?;
     if request_validation_enabled {
         validate_messages_request(&normalized.request)?;
     }
@@ -399,8 +399,10 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     }
 
     // The source payload already contains the authenticated key effort.
-    let normalized = normalize_request(&payload)
-        .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
+    let normalized =
+        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(&payload)
+            .await
+            .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
     // A pinned upstream id names the source model, never the fallback model.
     let mut request_profile = plan.request_profile.clone();
     if let Some(profile) = request_profile.as_mut() {
@@ -1088,7 +1090,9 @@ async fn dispatch_kiro_inner(
         }
     }
     let mut normalized =
-        match normalize_and_validate_kiro_request(&payload, routes[0].request_validation_enabled) {
+        match normalize_and_validate_kiro_request(&payload, routes[0].request_validation_enabled)
+            .await
+        {
             Ok(normalized) => normalized,
             Err(err) => {
                 let message = err.to_string();
@@ -1175,6 +1179,15 @@ async fn dispatch_kiro_inner(
             parts,
             Body::from(graph_body.to_string()),
         )));
+    }
+    if normalized.image_preprocessing.image_count > 0 {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
+                "kiro_image_preprocessing": normalized.image_preprocessing
+            })
+            .to_string(),
+        );
     }
     if !normalized.normalization_events.is_empty() {
         merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
@@ -4188,8 +4201,8 @@ mod compaction_gate_tests {
         assert!(request_is_compaction_summary(&req));
     }
 
-    #[test]
-    fn normalizes_non_initial_system_role_before_strict_validation() {
+    #[tokio::test]
+    async fn normalizes_non_initial_system_role_before_strict_validation() {
         let req = request(None, vec![
             ("user", json!("first user turn")),
             ("assistant", json!("first assistant turn")),
@@ -4200,6 +4213,7 @@ mod compaction_gate_tests {
         ]);
 
         let normalized = normalize_and_validate_kiro_request(&req, true)
+            .await
             .expect("system role should normalize before strict validation");
 
         assert_eq!(normalized.request.messages[3].role, "user");
@@ -4212,8 +4226,8 @@ mod compaction_gate_tests {
         );
     }
 
-    #[test]
-    fn thinking_guard_payload_precedes_kiro_role_normalization() {
+    #[tokio::test]
+    async fn thinking_guard_payload_precedes_kiro_role_normalization() {
         let req = request(None, vec![
             ("user", json!("who are you?")),
             ("system", json!("dynamic client context")),
@@ -4222,6 +4236,7 @@ mod compaction_gate_tests {
         let guard_payload =
             super::super::kiro_thinking_guard::public_guard_payload(&req, &requested_model);
         let normalized = normalize_and_validate_kiro_request(&req, true)
+            .await
             .expect("system role should normalize before strict validation");
 
         assert_eq!(normalized.request.messages[1].role, "user");

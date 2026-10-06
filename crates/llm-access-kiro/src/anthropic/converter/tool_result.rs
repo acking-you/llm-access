@@ -10,7 +10,7 @@ use crate::{
 pub fn extract_tool_result_attachments(
     content: &Option<serde_json::Value>,
 ) -> Result<(Vec<KiroImage>, Vec<KiroDocument>), ConversionError> {
-    if let Some(parsed_content) = parse_stringified_tool_result_content(content) {
+    if let Some(parsed_content) = parse_stringified_tool_result_content(content.as_ref()) {
         return extract_tool_result_attachments_from_value(&parsed_content);
     }
     match content {
@@ -79,7 +79,7 @@ fn extract_tool_result_attachments_from_value(
 }
 
 pub fn extract_tool_result_content(content: &Option<serde_json::Value>) -> String {
-    if let Some(parsed_content) = parse_stringified_tool_result_content(content) {
+    if let Some(parsed_content) = parse_stringified_tool_result_content(content.as_ref()) {
         return extract_tool_result_content_from_value(&parsed_content);
     }
     match content {
@@ -105,10 +105,10 @@ fn extract_tool_result_content_from_value(value: &serde_json::Value) -> String {
     }
 }
 
-fn parse_stringified_tool_result_content(
-    content: &Option<serde_json::Value>,
+pub(crate) fn parse_stringified_tool_result_content(
+    content: Option<&serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let serde_json::Value::String(text) = content.as_ref()? else {
+    let serde_json::Value::String(text) = content? else {
         return None;
     };
     let trimmed = text.trim();

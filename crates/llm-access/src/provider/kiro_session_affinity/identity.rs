@@ -3,8 +3,8 @@ use axum::http::HeaderMap;
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            convert_normalized_request_with_resolved_session_and_profile, normalize_request,
-            KiroRequestProfile, ResolvedConversationId, SessionIdSource,
+            convert_normalized_request_with_resolved_session_and_profile, KiroRequestProfile,
+            ResolvedConversationId, SessionIdSource,
         },
         types::MessagesRequest,
     },
@@ -32,14 +32,18 @@ pub(crate) async fn resolve(
     // user ID, a shared system prompt, cache key, or the first user message.
     if let SessionIdSource::GeneratedFallback(reason) = resolved.session_tracking.source.clone() {
         if payload.messages.len() > 1 {
-            if let Ok(conversion) = normalize_request(payload).and_then(|normalized| {
-                convert_normalized_request_with_resolved_session_and_profile(
-                    normalized,
-                    false,
-                    resolved.clone(),
-                    profile,
-                )
-            }) {
+            if let Ok(conversion) =
+                llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(payload)
+                    .await
+                    .and_then(|normalized| {
+                        convert_normalized_request_with_resolved_session_and_profile(
+                            normalized,
+                            false,
+                            resolved.clone(),
+                            profile,
+                        )
+                    })
+            {
                 for top_level in [false, true] {
                     let state = conversion.conversation_state_for_system_prompt_field(top_level);
                     let projection = RuntimePromptProjection::from_conversation_state(&state);

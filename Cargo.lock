@@ -5061,6 +5061,7 @@ dependencies = [
  "crc",
  "flate2",
  "hex",
+ "image",
  "llm-access-core",
  "llm-access-support",
  "lru",

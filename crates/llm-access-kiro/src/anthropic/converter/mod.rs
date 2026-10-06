@@ -12,7 +12,7 @@
 
 mod convert;
 mod document;
-mod image;
+pub(crate) mod image;
 mod model;
 mod normalize;
 mod schema;
@@ -45,6 +45,7 @@ pub use thinking::{
     apply_legacy_adaptive_thinking_prefix, EffortSchemaPath,
 };
 pub use tool_result::extract_tool_result_content;
+pub(crate) use tool_result::parse_stringified_tool_result_content;
 pub use validate::validate_messages_request;
 
 use super::types::{MessagesRequest, SystemMessage};
@@ -250,6 +251,7 @@ struct ActiveToolUse {
 #[derive(Debug)]
 pub struct NormalizedRequest {
     pub request: MessagesRequest,
+    pub image_preprocessing: super::image_preprocessing::ImagePreprocessingReport,
     pub tool_use_id_rewrites: Vec<ToolUseIdRewrite>,
     pub normalization_events: Vec<NormalizationEvent>,
     pub tool_normalization_events: Vec<ToolNormalizationEvent>,
