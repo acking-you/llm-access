@@ -2259,6 +2259,39 @@ fn kiro_auth_from_import_request_preserves_import_metadata() {
 
 
 #[test]
+fn normalize_kiro_key_patch_accepts_native_only_graph_and_rejects_codex_pool() {
+    for provider in ["kiro", "codex"] {
+        let fallback: core_store::CodexFallbackConfig = serde_json::from_value(serde_json::json!({
+            "enabled":false,"targets":[],"graph":{
+                "start_from_graph":true,"entry":"native","stages":[{
+                    "id":"native","name":"Native pool","nodes":[{
+                        "id":"pool","name":"Native pool","provider_type":provider,
+                        "models":[{"model":"*"}]
+                    }]
+                }]
+            }
+        }))
+        .expect("native graph fixture");
+        let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
+            codex_fallback: Some(fallback.clone()),
+            kiro_policy_fallback_enabled: Some(false),
+            ..empty_key_patch_request()
+        });
+        if provider == "kiro" {
+            let patch = patch.expect("Kiro native-only routing must be accepted");
+            assert_eq!(patch.codex_fallback, Some(fallback));
+            assert_eq!(patch.kiro_policy_fallback_enabled, Some(false));
+        } else {
+            assert!(patch.is_err(), "Kiro keys must still reject a Codex native pool");
+        }
+    }
+    assert!(normalize_kiro_key_patch(empty_key_patch_request())
+        .expect("sparse patch")
+        .codex_fallback
+        .is_none());
+}
+
+#[test]
 fn normalize_kiro_key_patch_preserves_fallback_and_validates_deadline() {
     let config = llm_access_core::store::CodexFallbackConfig {
         enabled: true,

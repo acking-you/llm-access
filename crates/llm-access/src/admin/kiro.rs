@@ -1358,8 +1358,9 @@ pub(crate) fn validate_model_channel_preferences_against_channels(
 pub(crate) fn normalize_kiro_key_patch(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
-    request.codex_fallback = request
+    let codex_fallback = request
         .codex_fallback
+        .take()
         .map(|config| config.normalize_for_kiro().map_err(bad_request))
         .transpose()?;
     request.public_visible = None;
@@ -1380,7 +1381,11 @@ pub(crate) fn normalize_kiro_key_patch(
     request.codex_image_generation_enabled = None;
     request.codex_image_standalone_generation_enabled = None;
     request.codex_image_direct_generation_enabled = None;
-    normalize_key_patch(request)
+    // The shared normalizer validates native nodes as Codex. Keep the
+    // provider-specific policy already validated above out of that second pass.
+    let mut patch = normalize_key_patch(request)?;
+    patch.codex_fallback = codex_fallback;
+    Ok(patch)
 }
 
 
