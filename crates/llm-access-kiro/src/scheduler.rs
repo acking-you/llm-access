@@ -53,6 +53,7 @@ pub struct KiroRequestScheduler {
     proxy_cooldowns: Arc<Mutex<HashMap<String, AccountCooldownEntry>>>,
     last_started_at: Arc<Mutex<HashMap<String, Instant>>>,
     notify: Arc<Notify>,
+    selection: Arc<Mutex<()>>,
 }
 
 /// RAII guard representing one in-flight request slot for a specific account.
@@ -72,7 +73,35 @@ impl KiroRequestScheduler {
             proxy_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             last_started_at: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            selection: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// Serialize a cold selection's snapshot/rank/reserve step, never I/O or
+    /// waits. Prevents simultaneous new sessions from choosing the same
+    /// stale minimum.
+    pub fn with_selection<T>(&self, select: impl FnOnce() -> T) -> T {
+        let _guard = self.selection.lock();
+        select()
+    }
+
+    /// Borrow identity strings and return only fixed-size load values. This
+    /// reuses concurrency and last-use state already owned by the scheduler.
+    pub fn load_snapshots<'a>(
+        &self,
+        identities: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(usize, Option<Instant>)> {
+        let states = self.states.lock();
+        let last_started = self.last_started_at.lock();
+        identities
+            .into_iter()
+            .map(|identity| {
+                (
+                    states.get(identity).map_or(0, |state| state.in_flight),
+                    last_started.get(identity).copied(),
+                )
+            })
+            .collect()
     }
 
     /// Attempt to reserve one local request slot for `account_name` without

@@ -21,7 +21,7 @@ use serde_json::json;
 use super::{
     kiro_error::kiro_json_error,
     kiro_session_affinity::{scoped_hash, KiroSessionAffinity},
-    route_selection::select_kiro_route_with_account_permit,
+    route_selection::{select_kiro_route_with_account_permit, KiroSelectionPolicy},
     usage_meta::merge_routing_diagnostics_json,
     ProviderUsageMetadata,
 };
@@ -36,6 +36,7 @@ pub(super) struct CacheRouter<'a> {
 }
 
 pub(super) struct CacheRouteInput<'a> {
+    pub low_load: bool,
     pub key_id: &'a str,
     pub root: &'a str,
     pub model: &'a str,
@@ -124,9 +125,8 @@ impl CacheRouter<'_> {
                 )
             })
         });
-        let counts = binding
-            .is_none()
-            .then(|| self.affinity.account_session_counts());
+        let counts =
+            (binding.is_none() && !input.low_load).then(|| self.affinity.account_session_counts());
         let mut cas_conflicts = 0;
         loop {
             let in_group = |route: &ProviderKiroRoute| {
@@ -325,7 +325,11 @@ impl CacheRouter<'_> {
                         self.ranker,
                         None,
                         input.groups,
-                        counts.as_ref(),
+                        KiroSelectionPolicy {
+                            low_load: input.low_load,
+                            rpm: self.rpm,
+                            session_counts: counts.as_ref(),
+                        },
                     ),
                 )
                 .await
@@ -391,6 +395,16 @@ impl CacheRouter<'_> {
                 .find(|(candidate, _)| candidate.account_name == route.account_name)
                 .map(|(_, tokens)| *tokens)
                 .unwrap_or(0);
+            let load = self
+                .scheduler
+                .load_snapshots([route.routing_identity.as_str()])[0];
+            let rpm_load = self.rpm.map(|rpm| {
+                rpm.load_snapshots(
+                    "kiro:",
+                    [(route.routing_identity.as_str(), route.account_request_rpm_limit)],
+                    Instant::now(),
+                )[0]
+            });
             let hit = original_identity.as_deref() == Some(route.routing_identity.as_str());
             record(
                 meta,
@@ -402,7 +416,11 @@ impl CacheRouter<'_> {
                     "estimated_cached_tokens":estimated, "cache_evidence":"account_model_scoped_local_estimate",
                     "persistent":self.affinity.persistent(), "persistence_error":persistence_error,
                     "reservation_conflicts":cas_conflicts, "auxiliary":input.auxiliary,
-                    "candidate_count":input.routes.len(), "failed_account_count":input.failed.len()
+                    "candidate_count":input.routes.len(), "failed_account_count":input.failed.len(),
+                    "cold_selection_policy":if input.low_load { "least_loaded" } else { "pool" },
+                    "load_scope":"upstream_identity_process", "load_sample":"after_reservation",
+                    "selected_in_flight":load.0, "selected_rpm":rpm_load,
+                    "selected_rpm_limit":route.account_request_rpm_limit
                 }),
             );
             return Ok((route, permit));

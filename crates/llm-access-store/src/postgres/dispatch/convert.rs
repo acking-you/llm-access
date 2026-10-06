@@ -180,6 +180,7 @@ pub(crate) fn key_entry_from_bundle(
         codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: bundle.route.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: bundle.route.kiro_low_load_routing_enabled,
         route_strategy: bundle
             .route
             .route_strategy
@@ -213,6 +214,7 @@ pub(super) fn key_entry_from_kiro_snapshot(
         codex_account_rpm_exempt: snapshot.key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: snapshot.key.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: snapshot.key.kiro_low_load_routing_enabled,
         route_strategy: snapshot.route_strategy.clone(),
         account_group_id: snapshot.account_group_id_at_event.clone(),
         uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
@@ -279,6 +281,7 @@ pub(super) fn key_entry_from_codex_snapshot(
         codex_account_rpm_exempt: snapshot.key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: snapshot.key.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: snapshot.key.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: snapshot.key.kiro_low_load_routing_enabled,
         route_strategy: snapshot.route_strategy.clone(),
         account_group_id: snapshot.account_group_id_at_event.clone(),
         uses_default_account_pool: snapshot.account_group_id_at_event.is_none()
@@ -403,6 +406,7 @@ pub(super) fn authenticated_key_from_entry(key: &KeyDispatchEntry) -> CachedAuth
         codex_account_rpm_exempt: key.codex_account_rpm_exempt,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
         moderation_fallback_enabled: key.policy.moderation_fallback_enabled,
         codex_fallback: key.policy.codex_fallback.clone(),
         cursor_cache_hit_rate_bps: key.policy.cursor_cache_hit_rate_bps,

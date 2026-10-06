@@ -22,6 +22,18 @@ pub struct RpmSnapshot {
     pub retry_after_ms: u64,
 }
 
+/// Compact read-only view of the existing admission log. No second history is
+/// kept.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, PartialEq, Eq)]
+pub struct RpmLoadSnapshot {
+    /// Actual upstream starts in the last 60 seconds.
+    pub started: u64,
+    /// Starts reserved but not yet dispatched.
+    pub pending: u64,
+    /// Time until admission is possible.
+    pub retry_after_ms: u64,
+}
+
 /// A rejected request start and the exact time until the oldest live start
 /// leaves the rolling window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +161,50 @@ impl RpmLimiter {
         }
     }
 
+    /// Snapshot candidate identities with one lock and one reusable scope
+    /// buffer. Results follow input order; aliases read the same log. Empty
+    /// histories are removed, and an unseen identity never allocates
+    /// persistent state.
+    pub fn load_snapshots<'a>(
+        &self,
+        prefix: &str,
+        identities: impl IntoIterator<Item = (&'a str, u64)>,
+        now: Instant,
+    ) -> Vec<RpmLoadSnapshot> {
+        let mut scopes = self
+            .inner
+            .scopes
+            .lock()
+            .expect("rpm limiter mutex poisoned");
+        let mut scope = String::with_capacity(prefix.len() + 64);
+        identities
+            .into_iter()
+            .map(|(identity, limit)| {
+                scope.clear();
+                scope.push_str(prefix);
+                scope.push_str(identity);
+                let Some(starts) = scopes.get_mut(scope.as_str()) else {
+                    return RpmLoadSnapshot {
+                        retry_after_ms: if limit == 0 { 60_000 } else { 0 },
+                        ..Default::default()
+                    };
+                };
+                prune_expired(starts, now);
+                let started = starts.iter().filter(|start| start.committed).count() as u64;
+                let result = RpmLoadSnapshot {
+                    started,
+                    pending: starts.len() as u64 - started,
+                    retry_after_ms: rejection(starts, limit, now)
+                        .map_or(0, |r| r.retry_after.as_millis().min(u128::from(u64::MAX)) as u64),
+                };
+                if starts.is_empty() {
+                    scopes.remove(scope.as_str());
+                }
+                result
+            })
+            .collect()
+    }
+
     /// Atomically reserve one request start, or return the rolling-window wait.
     pub fn try_reserve(
         &self,
@@ -229,6 +285,81 @@ mod tests {
     use std::{sync::Arc, thread};
 
     use super::*;
+
+    #[test]
+    fn load_snapshots_track_commits_aliases_rollbacks_and_window_expiry() {
+        let limiter = RpmLimiter::default();
+        let now = Instant::now();
+        let first = limiter
+            .try_reserve("kiro:shared", 5, now)
+            .expect("valid RPM fixture");
+        let second = limiter
+            .try_reserve("kiro:shared", 5, now)
+            .expect("valid RPM fixture");
+        first.commit_at(now);
+        let snapshot =
+            limiter.load_snapshots("kiro:", [("shared", 5), ("shared", 5), ("new", 5)], now);
+        assert_eq!(snapshot[0], RpmLoadSnapshot {
+            started: 1,
+            pending: 1,
+            retry_after_ms: 0
+        });
+        assert_eq!(snapshot[0], snapshot[1]);
+        assert_eq!(snapshot[2], RpmLoadSnapshot::default());
+        drop(second);
+        assert_eq!(limiter.load_snapshots("kiro:", [("shared", 5)], now)[0].pending, 0);
+        assert_eq!(
+            limiter.load_snapshots("kiro:", [("shared", 5)], now + RPM_WINDOW)[0],
+            RpmLoadSnapshot::default()
+        );
+        assert!(limiter
+            .inner
+            .scopes
+            .lock()
+            .expect("valid RPM fixture")
+            .is_empty());
+    }
+
+    #[test]
+    fn load_snapshots_for_hundreds_of_accounts_keep_no_additional_history() {
+        let limiter = RpmLimiter::default();
+        let now = Instant::now();
+        let names = (0..500).map(|n| format!("account-{n}")).collect::<Vec<_>>();
+        for name in &names {
+            limiter
+                .try_reserve(&format!("kiro:{name}"), 5, now)
+                .expect("valid RPM fixture")
+                .commit_at(now);
+        }
+        for _ in 0..10 {
+            let loads =
+                limiter.load_snapshots("kiro:", names.iter().map(|name| (name.as_str(), 5)), now);
+            assert_eq!(loads.len(), 500);
+            assert!(loads
+                .iter()
+                .all(|load| load.started == 1 && load.pending == 0));
+            assert_eq!(
+                limiter
+                    .inner
+                    .scopes
+                    .lock()
+                    .expect("valid RPM fixture")
+                    .len(),
+                500
+            );
+        }
+        limiter.load_snapshots(
+            "kiro:",
+            names.iter().map(|name| (name.as_str(), 5)),
+            now + RPM_WINDOW,
+        );
+        assert!(limiter
+            .inner
+            .scopes
+            .lock()
+            .expect("valid RPM fixture")
+            .is_empty());
+    }
 
     #[test]
     fn rejects_the_first_start_beyond_the_rolling_limit() {

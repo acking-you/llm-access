@@ -616,6 +616,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "key_reasoning_cap",
         sql: include_str!("../migrations/postgres/0118_key_reasoning_cap.sql"),
     },
+    SqlMigration {
+        version: 119,
+        name: "kiro_low_load_routing",
+        sql: include_str!("../migrations/postgres/0119_kiro_low_load_routing.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

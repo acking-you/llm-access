@@ -1523,6 +1523,7 @@ async fn dispatch_kiro_inner(
         })
         .select(
             CacheRouteInput {
+                low_load: key.kiro_low_load_routing_enabled,
                 key_id: &key.key_id,
                 root: &resolved_session.root_conversation_id,
                 model: &effective_model,
@@ -2387,6 +2388,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
         })
         .select(
             CacheRouteInput {
+                low_load: key.kiro_low_load_routing_enabled,
                 key_id: &key.key_id,
                 root: affinity_session_id.as_deref().unwrap_or(""),
                 model: &payload.model,

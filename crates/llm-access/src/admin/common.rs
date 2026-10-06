@@ -576,6 +576,7 @@ pub(crate) fn normalize_key_patch(
         kiro_latency_routing_enabled: request.kiro_latency_routing_enabled,
         kiro_thinking_guard_enabled: request.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: request.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: request.kiro_low_load_routing_enabled,
         kiro_cache_policy_override_json: request.kiro_cache_policy_override_json,
         kiro_billable_model_multipliers_override_json,
         updated_at_ms: now_ms(),

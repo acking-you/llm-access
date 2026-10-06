@@ -66,6 +66,7 @@ interface KeyDraft {
   kiroLatencyRoutingEnabled: boolean;
   kiroThinkingGuardEnabled: boolean;
   kiroContextCompactionEnabled: boolean;
+  kiroLowLoadRoutingEnabled: boolean;
   cachePolicyOverrideEnabled: boolean;
   cachePolicy: JsonObject;
   billableMultiplierOverrideEnabled: boolean;
@@ -130,6 +131,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     kiroLatencyRoutingEnabled: boolValue(keyItem.kiro_latency_routing_enabled, true),
     kiroThinkingGuardEnabled: boolValue(keyItem.kiro_thinking_guard_enabled),
     kiroContextCompactionEnabled: boolValue(keyItem.kiro_context_compaction_enabled),
+    kiroLowLoadRoutingEnabled: boolValue(keyItem.kiro_low_load_routing_enabled, true),
     cachePolicyOverrideEnabled: !usesGlobalPolicy,
     cachePolicy: jsonObject(keyItem.effective_kiro_cache_policy_json ?? keyItem.kiro_cache_policy_override_json),
     billableMultiplierOverrideEnabled: !usesGlobalMultipliers,
@@ -188,6 +190,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
       kiro_latency_routing_enabled: draft.kiroLatencyRoutingEnabled,
       kiro_thinking_guard_enabled: draft.kiroThinkingGuardEnabled,
       kiro_context_compaction_enabled: draft.kiroContextCompactionEnabled,
+      kiro_low_load_routing_enabled: draft.kiroLowLoadRoutingEnabled,
       kiro_anthropic_upstream_pool_mode: draft.anthropicPoolMode,
       kiro_model_group_preferences: draft.modelGroupPreferences,
       kiro_model_channel_preferences: draft.modelChannelPreferences,
@@ -438,6 +441,7 @@ export function KeyEditor(props: KeyEditorProps) {
           <label className="console-form-field"><span>路由策略</span><select value={draft.routeStrategy} onChange={(event) => update({ routeStrategy: event.target.value })}><option value="auto">自动路由</option><option value="fixed">固定账号</option></select></label>
           <label className="console-form-field"><span>账号组</span><select value={draft.accountGroupId} onChange={(event) => update({ accountGroupId: event.target.value })}><option value="">不绑定账号组</option>{groupOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>
           {draft.routeStrategy === "fixed" && !draft.accountGroupId ? <label className="console-form-field"><span>固定账号</span><select value={draft.fixedAccountName} onChange={(event) => update({ fixedAccountName: event.target.value })}><option value="">选择账号</option>{props.accounts.map((account) => <option key={text(account.name)} value={text(account.name)} disabled={boolValue(account.disabled)}>{text(account.name)}{boolValue(account.disabled) ? " · 已停用" : ""}</option>)}</select></label> : null}
+          {props.provider === "kiro" ? <ToggleField checked={draft.kiroLowLoadRoutingEnabled} label="低负载优先（默认开启）" description="会话和缓存亲和性优先；无亲和性时，依次选择并发更少、最近 60 秒请求量更低、最久未使用的合格账号。关闭后使用原有账号池调度。" onChange={(kiroLowLoadRoutingEnabled) => update({ kiroLowLoadRoutingEnabled })} /> : null}
           {props.provider === "kiro" && draft.routeStrategy !== "fixed" ? <label className="console-form-field"><span>首选账号池策略</span><select value={draft.preferredPoolStrategy} onChange={(event) => update({ preferredPoolStrategy: event.target.value })}><option value="balanced">Balanced · 均衡</option><option value="credit_first">Credit First · 余额优先</option></select></label> : null}
           {props.provider === "kiro" ? <label className="console-form-field"><span>Anthropic 直连</span><select value={draft.anthropicPoolMode} onChange={(event) => update({ anthropicPoolMode: event.target.value })}><option value="disabled">关闭</option><option value="preferred_before_kiro">Anthropic 优先，失败回落 Kiro</option><option value="kiro_before_anthropic">Kiro 优先，不支持时直连</option><option value="only">仅 Anthropic 直连</option></select></label> : null}
         </div>

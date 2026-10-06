@@ -19,6 +19,7 @@ const reasons: Record<string, string> = {
 export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const session = asObject(diagnostics.kiro_session);
   const routing = asObject(diagnostics.kiro_cache_routing);
+  const load = asObject(routing.selected_rpm);
   const reasoning = asObject(diagnostics.kiro_reasoning);
   const nativeReasoning = asObject(reasoning.native_fields);
   const nativeEffort = asObject(nativeReasoning.output_config).effort ?? asObject(nativeReasoning.reasoning).effort;
@@ -37,6 +38,10 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
       { label: "标识字段", value: text(session.source_field) },
       { label: "父子会话", value: typeof session.is_branch === "boolean" ? session.is_branch ? "继承根会话账号" : "根会话" : "—" },
       { label: "路由策略", value: routing.policy === "cache_first" ? "优先复用缓存" : "—" },
+      { label: "无亲和性调度", value: routing.cold_selection_policy === "least_loaded" ? "低负载优先" : routing.cold_selection_policy === "pool" ? "账号池策略" : "未报告" },
+      { label: "所选账号并发（含本次占位）", value: typeof routing.selected_in_flight === "number" ? compactNumber(routing.selected_in_flight) : "未报告" },
+      { label: "近 60 秒已发请求 / RPM 上限", value: typeof load.started === "number" ? `${load.started} / ${routing.selected_rpm_limit}` : "未报告" },
+      { label: "尚未发送的 RPM 预留", value: typeof load.pending === "number" ? compactNumber(load.pending) : "未报告" },
       { label: "当前决定", value: decisions[text(routing.decision, "")] ?? text(routing.decision) },
       { label: "亲和命中", value: typeof routing.affinity_hit === "boolean" ? routing.affinity_hit ? "是" : "否" : "未报告" },
       { label: "原绑定账号", value: text(routing.previous_account) },
@@ -51,7 +56,7 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
       <span>会话指纹</span><CopyValue value={session.conversation_hash} label="会话指纹" />
       <span>根会话指纹</span><CopyValue value={session.root_hash} label="根会话指纹" />
     </div>
-    <p className="console-muted">会话指纹按 Key 隔离。前缀命中是按账号、模型计算的本地估算；实际缓存和积分以服务端返回的 Usage 为准。</p>
+    <p className="console-muted">负载按当前服务进程内的上游账号身份共享，采样于本次路由占位之后、发送之前。会话指纹按 Key 隔离。前缀命中是按账号、模型计算的本地估算；实际缓存和积分以服务端返回的 Usage 为准。</p>
     {attempts.length > 1 ? <ol>{attempts.map((attempt, index) => <li key={index}>
       {decisions[text(attempt.decision, "")] ?? text(attempt.decision)} · {text(attempt.selected_account)}
       {attempt.fallback_reason ? ` · ${reasons[text(attempt.fallback_reason, "")] ?? text(attempt.fallback_reason)}` : ""}

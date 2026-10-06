@@ -239,6 +239,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         kiro_latency_routing_enabled: None,
         kiro_thinking_guard_enabled: None,
         kiro_context_compaction_enabled: None,
+        kiro_low_load_routing_enabled: None,
         kiro_cache_policy_override_json: None,
         kiro_billable_model_multipliers_override_json: None,
     }
@@ -302,6 +303,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         kiro_latency_routing_enabled: true,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
         kiro_cache_policy_override_json: policy_override_json,
         kiro_billable_model_multipliers_override_json: None,
         kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),
@@ -2312,4 +2314,20 @@ fn normalize_kiro_key_patch_preserves_fallback_and_validates_deadline() {
         ..empty_key_patch_request()
     })
     .is_err());
+}
+
+#[test]
+fn kiro_low_load_create_defaults_on_and_patch_preserves_omission() {
+    let default: CreateLlmGatewayKeyRequest =
+        serde_json::from_value(serde_json::json!({"name":"test","quota_billable_limit":0}))
+            .expect("valid key request");
+    assert!(default.kiro_low_load_routing_enabled);
+    let disabled: CreateLlmGatewayKeyRequest = serde_json::from_value(
+        serde_json::json!({"name":"test","quota_billable_limit":0,"kiro_low_load_routing_enabled":false}),
+    )
+    .expect("valid key request");
+    assert!(!disabled.kiro_low_load_routing_enabled);
+    let patch: PatchLlmGatewayKeyRequest =
+        serde_json::from_value(serde_json::json!({})).expect("valid key request");
+    assert_eq!(patch.kiro_low_load_routing_enabled, None);
 }

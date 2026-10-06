@@ -32,6 +32,7 @@ async fn kiro_budget_compaction_defaults_off_and_round_trips_key_caches() {
     let key = repo
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: true,
+            kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             id: "compaction-key".into(),
             name: "Compaction test".into(),

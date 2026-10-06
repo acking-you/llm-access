@@ -493,6 +493,14 @@ pub async fn select_codex_same_account_retry_with_permit(
     }
 }
 
+/// Cold-account selection is independent of account-pool classification.
+#[derive(Default)]
+pub(super) struct KiroSelectionPolicy<'a> {
+    pub low_load: bool,
+    pub rpm: Option<&'a super::RpmLimiter>,
+    pub session_counts: Option<&'a HashMap<String, usize>>,
+}
+
 /// Pick one Kiro candidate and hold its scheduler lease.
 ///
 /// Candidates are already loaded. This loop is the `routing_wait_ms` clock.
@@ -503,7 +511,7 @@ pub async fn select_kiro_route_with_account_permit(
     latency_ranker: &KiroLatencyRanker,
     preferred_account_name: Option<&str>,
     model_preferred_account_names: Option<&HashSet<String>>,
-    session_counts: Option<&HashMap<String, usize>>,
+    policy: KiroSelectionPolicy<'_>,
 ) -> Result<(ProviderKiroRoute, KiroRequestLease), Response> {
     if routes.is_empty() {
         return Err(kiro_json_error(
@@ -521,77 +529,114 @@ pub async fn select_kiro_route_with_account_permit(
         let mut saw_upstream_cooldown = false;
         let mut shortest_upstream_wait: Option<Duration> = None;
         let mut saw_candidate = false;
-        let proxy_cooldowns = scheduler.proxy_cooldown_snapshot();
-        if let Some(preferred_route) = preferred_account_name
-            .filter(|name| {
-                !model_preference_active
-                    || model_preferred_account_names.is_some_and(|names| names.contains(*name))
-            })
-            .and_then(|account_name| {
-                routes.iter().find(|route| {
-                    route.account_name == account_name
-                        && !failed_accounts.contains(&route.account_name)
+        let selected = scheduler.with_selection(|| {
+            let proxy_cooldowns = scheduler.proxy_cooldown_snapshot();
+            if let Some(preferred_route) = preferred_account_name
+                .filter(|name| {
+                    !model_preference_active
+                        || model_preferred_account_names.is_some_and(|names| names.contains(*name))
                 })
-            })
-            .filter(|route| {
-                proxy_cooldown_key_for_route(route)
-                    .is_none_or(|key| !proxy_cooldowns.contains_key(&key))
-            })
-        {
-            saw_candidate = true;
-            if let Some(cooldown) =
-                scheduler.cooldown_for_account(&preferred_route.routing_identity)
+                .and_then(|account_name| {
+                    routes.iter().find(|route| {
+                        route.account_name == account_name
+                            && !failed_accounts.contains(&route.account_name)
+                    })
+                })
+                .filter(|route| {
+                    proxy_cooldown_key_for_route(route)
+                        .is_none_or(|key| !proxy_cooldowns.contains_key(&key))
+                        && policy.rpm.is_none_or(|rpm| {
+                            rpm.snapshot(
+                                &format!("kiro:{}", route.routing_identity),
+                                route.account_request_rpm_limit,
+                                Instant::now(),
+                            )
+                            .retry_after_ms
+                                == 0
+                        })
+                })
             {
-                saw_upstream_cooldown = true;
-                shortest_upstream_wait = shortest_wait(shortest_upstream_wait, cooldown.remaining);
-            } else if let Ok(permit) = scheduler.try_acquire(
-                &preferred_route.routing_identity,
-                preferred_route
-                    .account_request_max_concurrency
-                    .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY),
-                preferred_route
-                    .account_request_min_start_interval_ms
-                    .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS),
-                queued_at,
+                saw_candidate = true;
+                if let Some(cooldown) =
+                    scheduler.cooldown_for_account(&preferred_route.routing_identity)
+                {
+                    saw_upstream_cooldown = true;
+                    shortest_upstream_wait =
+                        shortest_wait(shortest_upstream_wait, cooldown.remaining);
+                } else if let Ok(permit) = scheduler.try_acquire(
+                    &preferred_route.routing_identity,
+                    preferred_route
+                        .account_request_max_concurrency
+                        .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY),
+                    preferred_route
+                        .account_request_min_start_interval_ms
+                        .unwrap_or(
+                            llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
+                        ),
+                    queued_at,
+                ) {
+                    return Some((preferred_route.clone(), permit));
+                }
+            }
+            for route in selection_ordered_kiro_routes_with_model_preference(
+                routes,
+                scheduler,
+                latency_ranker,
+                now_millis(),
+                model_preferred_account_names,
+                &policy,
             ) {
-                return Ok((preferred_route.clone(), permit));
-            }
-        }
-        for route in selection_ordered_kiro_routes_with_model_preference(
-            routes,
-            scheduler,
-            latency_ranker,
-            now_millis(),
-            model_preferred_account_names,
-            session_counts,
-        ) {
-            if failed_accounts.contains(&route.account_name) {
-                continue;
-            }
-            saw_candidate = true;
-            if let Some(cooldown) = scheduler.cooldown_for_account(&route.routing_identity) {
-                saw_upstream_cooldown = true;
-                shortest_upstream_wait = shortest_wait(shortest_upstream_wait, cooldown.remaining);
-                continue;
-            }
-            match scheduler.try_acquire(
-                &route.routing_identity,
-                route
-                    .account_request_max_concurrency
-                    .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY),
-                route
-                    .account_request_min_start_interval_ms
-                    .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS),
-                queued_at,
-            ) {
-                Ok(permit) => return Ok((route.clone(), permit)),
-                Err(rejection) => {
-                    saw_local_limit = true;
-                    if let Some(wait) = rejection.wait {
-                        shortest_local_wait = shortest_wait(shortest_local_wait, wait);
+                if failed_accounts.contains(&route.account_name) {
+                    continue;
+                }
+                saw_candidate = true;
+                if let Some(cooldown) = scheduler.cooldown_for_account(&route.routing_identity) {
+                    saw_upstream_cooldown = true;
+                    shortest_upstream_wait =
+                        shortest_wait(shortest_upstream_wait, cooldown.remaining);
+                    continue;
+                }
+                if let Some(rpm) = policy.rpm {
+                    let snapshot = rpm.snapshot(
+                        &format!("kiro:{}", route.routing_identity),
+                        route.account_request_rpm_limit,
+                        Instant::now(),
+                    );
+                    if snapshot.retry_after_ms > 0 {
+                        // A full rolling window is a cooldown, not a held
+                        // concurrency slot. If the whole pool is full, return
+                        // 429 + Retry-After so the caller can use its fallback.
+                        saw_upstream_cooldown = true;
+                        shortest_upstream_wait = shortest_wait(
+                            shortest_upstream_wait,
+                            Duration::from_millis(snapshot.retry_after_ms),
+                        );
+                        continue;
                     }
-                },
+                }
+                match scheduler.try_acquire(
+                    &route.routing_identity,
+                    route
+                        .account_request_max_concurrency
+                        .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY),
+                    route.account_request_min_start_interval_ms.unwrap_or(
+                        llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
+                    ),
+                    queued_at,
+                ) {
+                    Ok(permit) => return Some((route.clone(), permit)),
+                    Err(rejection) => {
+                        saw_local_limit = true;
+                        if let Some(wait) = rejection.wait {
+                            shortest_local_wait = shortest_wait(shortest_local_wait, wait);
+                        }
+                    },
+                }
             }
+            None
+        });
+        if let Some(selected) = selected {
+            return Ok(selected);
         }
         if !failed_accounts.is_empty()
             && routes
@@ -714,14 +759,15 @@ pub async fn hydrate_kiro_route_for_dispatch(
 /// 2. exact model-group preference, when configured for the request model;
 /// 3. known usable credit before a stale/zero cached balance (the latter is a
 ///    bounded fallback candidate used after quota snapshots filter a pool);
-/// 4. fewest bound affinity sessions (global; only active when `session_counts`
+/// 4. when enabled: lowest in-flight, occupied RPM, then oldest use;
+/// 5. fewest bound affinity sessions (global; only active when `session_counts`
 ///    is supplied for new-session balancing, inert otherwise);
-/// 5. pool rank: the key's preferred pool first, then the remaining pools in
+/// 6. pool rank: the key's preferred pool first, then the remaining pools in
 ///    `KIRO_POOL_STRATEGIES` order;
-/// 6. pool-specific tiebreakers — `balanced`: latency band, last-started,
+/// 7. pool-specific tiebreakers — `balanced`: latency band, last-started,
 ///    remaining credits desc; `credit_first`: remaining credits desc, latency
 ///    band, last-started;
-/// 7. account name, as the deterministic final tiebreaker.
+/// 8. account name, as the deterministic final tiebreaker.
 #[cfg(test)]
 pub fn selection_ordered_kiro_routes<'a>(
     routes: &'a [ProviderKiroRoute],
@@ -736,7 +782,10 @@ pub fn selection_ordered_kiro_routes<'a>(
         latency_ranker,
         now_ms,
         None,
-        session_counts,
+        &KiroSelectionPolicy {
+            session_counts,
+            ..Default::default()
+        },
     )
 }
 
@@ -746,7 +795,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     latency_ranker: &KiroLatencyRanker,
     now_ms: i64,
     model_preferred_account_names: Option<&HashSet<String>>,
-    session_counts: Option<&HashMap<String, usize>>,
+    policy: &KiroSelectionPolicy<'_>,
 ) -> Vec<&'a ProviderKiroRoute> {
     if routes.len() <= 1 {
         return routes.iter().collect();
@@ -763,6 +812,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         last_started_at: Option<Instant>,
         latency_band: Option<i64>,
         remaining_sort: f64,
+        load: Option<(usize, u64)>,
     }
 
     #[derive(Clone, Copy)]
@@ -927,13 +977,32 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         compare_proxy_cooldown(left.proxy_in_cooldown, right.proxy_in_cooldown)
             .or_else(|| compare_model_preferred(left.model_preferred, right.model_preferred))
             .or_else(|| compare_credit_available(left.credit_available, right.credit_available))
+            .or_else(|| match (left.load, right.load) {
+                (Some(left_load), Some(right_load)) => {
+                    let order = left_load
+                        .cmp(&right_load)
+                        .then_with(|| left.last_started_at.cmp(&right.last_started_at));
+                    (order != Ordering::Equal).then_some(order)
+                },
+                _ => None,
+            })
             .or_else(|| compare_session_count(left.session_count, right.session_count))
             .or_else(|| compare_pool_rank(left, right, preferred_pool_strategy))
             .or_else(|| compare_pool_tiebreakers(left, right))
             .unwrap_or_else(|| left.route.account_name.cmp(&right.route.account_name))
     }
 
-    let last_started_snapshot = scheduler.last_started_snapshot();
+    let scheduler_load =
+        scheduler.load_snapshots(routes.iter().map(|r| r.routing_identity.as_str()));
+    let rpm_load = policy.rpm.filter(|_| policy.low_load).map(|rpm| {
+        rpm.load_snapshots(
+            "kiro:",
+            routes
+                .iter()
+                .map(|r| (r.routing_identity.as_str(), r.account_request_rpm_limit)),
+            Instant::now(),
+        )
+    });
     let proxy_cooldowns = scheduler.proxy_cooldown_snapshot();
     // Aggregate the affinity session counts (keyed by account name) onto routing
     // identities, so aliases of the same upstream Kiro account share one load
@@ -941,17 +1010,18 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     // failover all group by `routing_identity`. Without this, sessions bound to
     // one alias would not deter new sessions from another alias of the same
     // upstream account. O(routes), keys borrow from `routes` (zero-alloc).
-    let identity_session_counts: Option<HashMap<&str, usize>> = session_counts.map(|counts| {
-        routes
-            .iter()
-            .fold(HashMap::new(), |mut by_identity, route| {
-                let count = counts.get(&route.account_name).copied().unwrap_or(0);
-                *by_identity
-                    .entry(route.routing_identity.as_str())
-                    .or_insert(0) += count;
-                by_identity
-            })
-    });
+    let identity_session_counts: Option<HashMap<&str, usize>> =
+        policy.session_counts.map(|counts| {
+            routes
+                .iter()
+                .fold(HashMap::new(), |mut by_identity, route| {
+                    let count = counts.get(&route.account_name).copied().unwrap_or(0);
+                    *by_identity
+                        .entry(route.routing_identity.as_str())
+                        .or_insert(0) += count;
+                    by_identity
+                })
+        });
     // Best known balance inside the credit_first pool. Routes without a
     // balance snapshot in that pool substitute this value so a fresh or
     // just-refreshed account ties with the best candidate instead of being
@@ -978,7 +1048,8 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     );
     let mut sorted = routes
         .iter()
-        .map(|route| {
+        .enumerate()
+        .map(|(index, route)| {
             let proxy_key = proxy_cooldown_key_for_route(route);
             let pool_strategy = route_pool_strategy(route);
             // Unknown balances: credit_first ties with the pool's best known
@@ -1012,13 +1083,20 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
                     !remaining.is_finite()
                         || remaining > route.minimum_remaining_credits_before_block
                 }),
-                last_started_at: last_started_snapshot.get(&route.routing_identity).copied(),
+                last_started_at: scheduler_load[index].1,
+                load: rpm_load.as_ref().map(|loads| {
+                    (scheduler_load[index].0, loads[index].started + loads[index].pending)
+                }),
                 latency_band: latency_ranker.route_score_band(route, now_ms),
                 remaining_sort,
             }
         })
         .collect::<Vec<_>>();
-    sorted.sort_by(|left, right| compare_candidate_order(left, right, preferred_pool_strategy));
+    // Account names provide a total tiebreaker; unstable sort needs no scratch
+    // buffer.
+    sorted.sort_unstable_by(|left, right| {
+        compare_candidate_order(left, right, preferred_pool_strategy)
+    });
     sorted
         .into_iter()
         .map(|candidate| candidate.route)

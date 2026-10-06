@@ -620,6 +620,7 @@ function fieldLabel(key: string): string {
     kiro_policy_fallback_enabled: "Kiro Policy Fallback",
     kiro_policy_fallback_model: "Fallback 模型",
     kiro_remote_media_resolution_enabled: "远程媒体解析",
+    kiro_low_load_routing_enabled: "低负载优先（亲和性优先，其次并发 / RPM / 最久未使用；默认开启）",
     kiro_latency_routing_enabled: "Kiro 延迟路由",
     kiro_thinking_guard_enabled: "Kiro Thinking Guard",
     kiro_context_compaction_enabled: "原生 Kiro 自动预算压缩（无需模型摘要）",

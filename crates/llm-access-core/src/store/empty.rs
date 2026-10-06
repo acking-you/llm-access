@@ -707,6 +707,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             kiro_latency_routing_enabled: true,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
+            kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
             kiro_anthropic_upstream_pool_mode: super::default_anthropic_upstream_pool_mode(),

@@ -86,6 +86,7 @@ pub(crate) async fn create_llm_gateway_key(
     }
     let key = NewAdminKey {
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
         codex_strip_encrypted_content: request.codex_strip_encrypted_content,
         codex_fallback,
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,

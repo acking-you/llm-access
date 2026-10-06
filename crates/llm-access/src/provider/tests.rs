@@ -41,6 +41,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 mod kiro_images;
+mod kiro_low_load;
 
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
@@ -521,6 +522,7 @@ impl ControlStore for TestStore {
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
+            kiro_low_load_routing_enabled: true,
         }))
     }
 
@@ -661,6 +663,7 @@ async fn test_review_admin_key() -> AdminKey {
     llm_access_core::store::EmptyAdminKeyStore
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
+            kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
@@ -1273,6 +1276,7 @@ impl ControlStore for RecordingControlStore {
                 .load(Ordering::SeqCst),
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
+            kiro_low_load_routing_enabled: true,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
             kiro_context_compaction_enabled: self
                 .kiro_context_compaction_enabled
@@ -2700,6 +2704,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
     };
 
     let codex_candidates = store
@@ -2864,7 +2869,7 @@ async fn kiro_selection_prefers_sticky_account_when_immediately_available() {
         &ranker,
         Some("beta"),
         None,
-        None,
+        Default::default(),
     )
     .await
     .expect("sticky beta should be selected");
@@ -2889,7 +2894,7 @@ async fn kiro_selection_model_group_preference_outranks_sticky_account() {
         &ranker,
         Some("beta"),
         Some(&model_preferred_accounts),
-        None,
+        Default::default(),
     )
     .await
     .expect("model group preference should select alpha");
@@ -2914,7 +2919,7 @@ async fn kiro_selection_model_group_preference_empty_set_keeps_sticky_account() 
         &ranker,
         Some("beta"),
         Some(&model_preferred_accounts),
-        None,
+        Default::default(),
     )
     .await
     .expect("empty model group preference should keep sticky affinity");
@@ -2942,7 +2947,7 @@ async fn kiro_selection_model_group_preference_soft_falls_back_when_locally_thro
         &ranker,
         None,
         Some(&model_preferred_accounts),
-        None,
+        Default::default(),
     )
     .await
     .expect("available fallback account should be selected");
@@ -2969,7 +2974,7 @@ async fn kiro_selection_skips_sticky_account_when_locally_throttled() {
         &ranker,
         Some("beta"),
         None,
-        None,
+        Default::default(),
     )
     .await
     .expect("alpha should be selected without waiting for beta");
@@ -3005,7 +3010,7 @@ async fn kiro_selection_returns_rate_limit_when_all_accounts_are_upstream_cooled
             &ranker,
             None,
             None,
-            None,
+            Default::default(),
         ),
     )
     .await
@@ -3051,7 +3056,7 @@ async fn kiro_selection_returns_rate_limit_when_preferred_account_is_upstream_co
             &ranker,
             Some("beta"),
             None,
-            None,
+            Default::default(),
         ),
     )
     .await
@@ -3098,7 +3103,7 @@ async fn kiro_selection_rechecks_when_upstream_cooldown_expires_before_local_slo
             &ranker,
             None,
             None,
-            None,
+            Default::default(),
         ),
     )
     .await
@@ -3239,7 +3244,7 @@ async fn kiro_selection_falls_back_when_preferred_pool_is_throttled() {
         &ranker,
         None,
         None,
-        None,
+        Default::default(),
     )
     .await
     .expect("fallback balanced route should be selected");
@@ -3275,7 +3280,7 @@ async fn kiro_selection_keeps_sticky_account_across_pool_preference() {
         &ranker,
         Some("alpha"),
         None,
-        None,
+        Default::default(),
     )
     .await
     .expect("sticky account should still win");
@@ -20325,7 +20330,7 @@ async fn kiro_dispatch_local_rpm_limit_fails_over_to_another_account() {
     };
 
     // Consume the RPM slot before dispatch so the first candidate is rejected
-    // locally and the request must fail over to the second account.
+    // during selection; the second account is the first dispatch attempt.
     let held_rpm = state
         .rpm_limiter
         .try_reserve("kiro:kiro-rpm", 1, Instant::now())
@@ -20348,7 +20353,17 @@ async fn kiro_dispatch_local_rpm_limit_fails_over_to_another_account() {
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].account_name.as_deref(), Some("kiro-success"));
-    assert_eq!(events[0].quota_failover_count, 1);
+    assert_eq!(events[0].quota_failover_count, 0);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("valid routing diagnostics"),
+    )
+    .expect("valid routing diagnostics");
+    assert_eq!(diagnostics["kiro_cache_routing"]["cold_selection_policy"], "least_loaded");
+    assert_eq!(diagnostics["kiro_cache_routing"]["selected_rpm"]["started"], 0);
+    assert_eq!(diagnostics["kiro_cache_routing"]["selected_in_flight"], 1);
 }
 
 #[test]
@@ -20394,6 +20409,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
     };
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
@@ -20501,6 +20517,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
     };
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
@@ -20616,6 +20633,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
     };
     let mut route = static_kiro_route();
     route.full_request_logging_enabled = true;

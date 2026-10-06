@@ -1064,6 +1064,7 @@ mod tests {
     mod key_compaction_tests;
     mod key_fallback_tests;
     mod key_fast_mode_tests;
+    mod key_low_load_tests;
     mod model_catalog_tests;
     mod protocol_alignment_tests;
     mod rpm_exemption_tests;

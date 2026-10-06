@@ -38,6 +38,7 @@ async fn cache_first_waits_for_bound_account_even_inside_model_group() {
     }
     .select_with_budget(
         CacheRouteInput {
+            low_load: true,
             key_id: "key",
             root: "root",
             model: "opus",
@@ -96,6 +97,7 @@ async fn cache_first_rotates_after_bounded_wait_and_records_cause() {
     }
     .select_with_budget(
         CacheRouteInput {
+            low_load: true,
             key_id: "key",
             root: "root",
             model: "opus",
@@ -178,6 +180,7 @@ async fn cache_first_prefers_warm_account_and_mcp_never_overwrites_main_binding(
     let (route, _held) = router
         .select_with_budget(
             CacheRouteInput {
+                low_load: true,
                 key_id: "key",
                 root: "root",
                 model: "claude-sonnet-4-6",
@@ -196,6 +199,7 @@ async fn cache_first_prefers_warm_account_and_mcp_never_overwrites_main_binding(
     let (search, _permit) = router
         .select_with_budget(
             CacheRouteInput {
+                low_load: true,
                 key_id: "key",
                 root: "root",
                 model: "claude-sonnet-4-6",

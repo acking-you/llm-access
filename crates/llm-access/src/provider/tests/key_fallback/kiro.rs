@@ -1189,27 +1189,20 @@ async fn kiro_unmatched_fallback_model_still_rotates_native_accounts() {
 }
 
 #[tokio::test]
-async fn kiro_local_rpm_retries_native_pool_before_model_fallback_with_shared_cap() {
+async fn kiro_local_rpm_full_accounts_are_skipped_without_spending_retry_budget() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for stream in [false, true] {
-        let (native, managed, usage) =
-            exercise_native_pool(vec![Fault::Success], 1, kiro_request(stream)).await;
-        assert_eq!(native, ["Bearer token-1"]);
-        assert!(managed.is_empty());
-        assert_eq!(usage.quota_failover_count, 1);
-        assert_eq!(usage.account_name.as_deref(), Some("native-1"));
-
-        // A fifth eligible account exists; four local RPM rejections must stop
-        // after three retries even though none made an upstream HTTP request.
-        let (native, managed, usage) =
-            exercise_native_pool(vec![Fault::Success], 4, kiro_request(stream)).await;
-        assert!(native.is_empty());
-        assert_eq!(managed.len(), 1);
-        let attempts = request_attempts(&usage);
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0]["status_code"], 429);
-        assert_eq!(attempts[0]["quota_failover_count"], 3);
-        assert_eq!(attempts[0]["account_name"], "native-3");
+        for saturated in [1, 4] {
+            let (native, managed, usage) =
+                exercise_native_pool(vec![Fault::Success], saturated, kiro_request(stream)).await;
+            assert_eq!(native, [format!("Bearer token-{saturated}")]);
+            assert!(managed.is_empty(), "available native capacity precedes model fallback");
+            assert_eq!(
+                usage.quota_failover_count, 0,
+                "admission filtering is not an upstream retry"
+            );
+            assert_eq!(usage.account_name.as_deref(), Some(format!("native-{saturated}").as_str()));
+        }
     }
 }
 
@@ -1297,7 +1290,7 @@ async fn kiro_mcp_cloned_metadata_shares_account_and_same_account_retry_budget()
         .expect("request");
     let (native, managed, usage) =
         exercise_native_pool(vec![Fault::Http(503, "temporary")], 1, request).await;
-    assert_eq!(native, ["Bearer token-1", "Bearer token-1", "Bearer token-1"]);
+    assert_eq!(native, ["Bearer token-1", "Bearer token-1", "Bearer token-1", "Bearer token-2"]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
     assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);

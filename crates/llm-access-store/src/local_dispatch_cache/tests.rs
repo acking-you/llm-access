@@ -108,6 +108,7 @@ fn kiro_key(id: &str, hash: &str, names: Vec<&str>) -> KeyDispatchEntry {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
         route_strategy: "auto".to_string(),
         account_group_id: None,
         selected_account_names: names.into_iter().map(str::to_string).collect(),

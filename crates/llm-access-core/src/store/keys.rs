@@ -160,6 +160,9 @@ pub struct AdminKey {
     /// Enable deterministic native Kiro request budget compaction.
     #[serde(default)]
     pub kiro_context_compaction_enabled: bool,
+    /// Prefer low live load after Kiro session/cache affinity.
+    #[serde(default = "default_true")]
+    pub kiro_low_load_routing_enabled: bool,
     /// Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<String>,
     /// Kiro billable multiplier override JSON.
@@ -393,6 +396,8 @@ pub fn apply_admin_key_query(keys: &mut Vec<AdminKey>, query: &AdminKeyPageQuery
 pub struct NewAdminKey {
     /// Enable deterministic native Kiro request budget compaction.
     pub kiro_context_compaction_enabled: bool,
+    /// Prefer low live load after Kiro session/cache affinity.
+    pub kiro_low_load_routing_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     pub codex_strip_encrypted_content: bool,
     /// Per-key managed-provider chain.
@@ -514,6 +519,8 @@ pub struct AdminKeyPatch {
     pub kiro_thinking_guard_enabled: Option<bool>,
     /// Enable deterministic native Kiro request budget compaction.
     pub kiro_context_compaction_enabled: Option<bool>,
+    /// Prefer low live load after Kiro session/cache affinity.
+    pub kiro_low_load_routing_enabled: Option<bool>,
     /// New Kiro cache policy override JSON.
     pub kiro_cache_policy_override_json: Option<Option<String>>,
     /// New Kiro billable model multiplier override JSON.
@@ -586,6 +593,7 @@ mod tests {
             kiro_latency_routing_enabled: true,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
+            kiro_low_load_routing_enabled: true,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
             kiro_anthropic_upstream_pool_mode: crate::store::default_anthropic_upstream_pool_mode(),

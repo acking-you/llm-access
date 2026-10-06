@@ -72,6 +72,7 @@ pub(crate) async fn create_admin_kiro_key(
     let secret = generate_secret();
     let key = NewAdminKey {
         kiro_context_compaction_enabled: request.kiro_context_compaction_enabled,
+        kiro_low_load_routing_enabled: request.kiro_low_load_routing_enabled,
         codex_strip_encrypted_content: false,
         codex_fallback: fallback,
         cursor_cache_hit_rate_bps: 0,

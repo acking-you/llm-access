@@ -27,6 +27,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
     ] {
         repo.create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
+            kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
@@ -107,6 +108,7 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         codex_account_rpm_exempt: false,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_low_load_routing_enabled: true,
         moderation_fallback_enabled: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
