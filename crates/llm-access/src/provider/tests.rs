@@ -16221,6 +16221,14 @@ async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
         super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
         assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        assert_public_response_model(
+            std::str::from_utf8(&body).expect("UTF-8"),
+            false,
+            "claude-opus-4-8",
+        );
         let requests = captured.requests.lock().expect("captured requests");
         let generate_requests = requests
             .iter()
@@ -16748,7 +16756,7 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
     let body = String::from_utf8(body.to_vec()).expect("utf8 response");
     assert!(body.contains("allback ok"), "stream body: {body}");
-    assert!(body.contains(r#""model":"claude-opus-4-6""#));
+    assert_public_response_model(&body, true, "claude-opus-5");
     assert!(!body.contains("permission_error"));
     assert!(store
         .moderation_records
@@ -16916,7 +16924,7 @@ async fn kiro_stream_policy_fallback_survives_exhausted_same_account_retry_budge
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
     let body = String::from_utf8(body.to_vec()).expect("utf8 response");
     assert!(body.contains("allback ok"), "stream body: {body}");
-    assert!(body.contains(r#""model":"claude-opus-4-6""#));
+    assert_public_response_model(&body, true, "claude-opus-5");
     assert!(!body.contains("permission_error"));
     assert!(store
         .moderation_records
@@ -18200,7 +18208,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
         .await
         .expect("fallback response body");
     let body: serde_json::Value = serde_json::from_slice(&body).expect("fallback response JSON");
-    assert_eq!(body["model"], "grok-4.7");
+    assert_eq!(body["model"], "claude-fable-5");
     assert_eq!(
         *direct_captured
             .request_count
@@ -21354,3 +21362,30 @@ async fn kiro_budget_compaction_reapplies_to_policy_fallback_and_records_both_at
 
 #[path = "tests/kiro_cache_routing.rs"]
 mod kiro_cache_routing;
+
+/// Check every public protocol model field, including streaming lifecycle
+/// events.
+fn assert_public_response_model(body: &str, stream: bool, expected: &str) {
+    let values: Vec<serde_json::Value> = if stream {
+        let mut decoder = llm_access_support::sse::SseDecoder::default();
+        let events = decoder.push(body.as_bytes()).expect("valid SSE");
+        decoder.finish().expect("complete SSE");
+        events
+            .into_iter()
+            .filter(|event| event.data.trim() != "[DONE]")
+            .map(|event| serde_json::from_str(&event.data).expect("event JSON"))
+            .collect()
+    } else {
+        vec![serde_json::from_str(body).expect("response JSON")]
+    };
+    let mut models = 0;
+    for value in values {
+        for pointer in ["/model", "/response/model", "/message/model"] {
+            if let Some(model) = value.pointer(pointer) {
+                assert_eq!(model.as_str(), Some(expected), "{value}");
+                models += 1;
+            }
+        }
+    }
+    assert!(models > 0, "response must declare the public model: {body}");
+}

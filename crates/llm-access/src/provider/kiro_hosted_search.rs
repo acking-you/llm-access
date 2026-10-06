@@ -135,7 +135,7 @@ pub(super) async fn respond(
     if !stream {
         return run(response, ctx, plan, guard, id, None).await;
     }
-    let model = ctx.model.clone();
+    let model = ctx.response_model.clone();
     let (sender, mut receiver) = mpsc::channel::<SseEvent>(8);
     let work = run(response, ctx, plan, guard, id.clone(), Some(sender));
     let body = async_stream::stream! {
@@ -359,7 +359,7 @@ async fn run(
                     "Failed to record hosted-search usage",
                 );
             }
-            return Json(json!({"id":id,"type":"message","role":"assistant","model":ctx.model,"content":content,"stop_reason":stop,"stop_sequence":null,"usage":usage})).into_response();
+            return Json(json!({"id":id,"type":"message","role":"assistant","model":ctx.response_model,"content":content,"stop_reason":stop,"stop_sequence":null,"usage":usage})).into_response();
         }
         let Some(assistant) = assistant else {
             return finish_error(

@@ -414,6 +414,8 @@ async fn all_custom_protocols_serve_responses_messages_and_chat_buffered_and_str
                     "{protocol:?} {endpoint} stream={stream}: {body}"
                 );
                 assert!(body.contains("hello"), "{protocol:?} {endpoint} stream={stream}: {body}");
+                super::assert_public_response_model(&body, stream, "gpt-5.5");
+                assert!(!body.contains("upstream-alias"));
                 if stream {
                     assert!(
                         body.contains("response.completed")
@@ -903,6 +905,7 @@ async fn explicit_fallback_entry_uses_custom_without_native_and_records_one_root
             let (status, body) = invoke(state, endpoint, stream).await;
             assert_eq!(status, StatusCode::OK, "{endpoint} {body}");
             assert!(body.contains("hello"), "{body}");
+            super::assert_public_response_model(&body, stream, "gpt-5.5");
             assert_eq!(fixture.calls.lock().expect("calls").len(), 1);
             wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("events");

@@ -52,6 +52,7 @@ mod kiro_usage;
 mod limiter;
 mod moderation_fallback;
 mod request_fallback;
+mod response_model;
 mod route_selection;
 mod state;
 mod stream_guards;
@@ -564,6 +565,8 @@ struct KiroResponseContext {
     route: ProviderKiroRoute,
     public_path: String,
     model: String,
+    /// Immutable client identity, independent of routing and usage accounting.
+    response_model: String,
     request_input_tokens: i32,
     thinking_enabled: bool,
     hidden_thinking_enabled: bool,

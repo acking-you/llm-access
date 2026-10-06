@@ -6,6 +6,18 @@ external stages, last, disabled, or omitted. A graph consists of a linked sequen
 contains horizontally competing provider/service nodes. Drawing position does not
 determine execution order: the entry stage and explicit next-stage links do.
 
+## Public response model
+
+A fallback node's model and node-local aliases are internal routing identities.
+Successful Responses, Chat Completions and Messages replies retain the original
+main-chain request model, both in buffered JSON and every SSE model field. An
+upstream `openai-model` response header uses that same public name. Native Kiro
+also retains the request identity across model mappings, policy fallback and
+hosted-tool continuations. This changes only
+protocol identity fields; tool inputs, generated content, signatures and usage
+values are preserved. Usage and routing diagnostics continue to record actual
+provider/model attempts for billing and operations.
+
 ## API entry and native account pool
 
 `start_from_graph: true` makes `entry` the real API request entry. A missing or

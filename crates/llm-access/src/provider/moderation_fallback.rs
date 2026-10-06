@@ -39,6 +39,7 @@ use serde_json::{json, Value};
 use super::{
     codex_auth::codex_protocol_family_for_endpoint,
     errors::{anthropic_json_error, codex_surface_error_response},
+    response_model,
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_response_body, capture_upstream_request_body_json, captured_body_json,
@@ -612,7 +613,9 @@ async fn dispatch_fallback_attempt(
     let usage = NormalizedFallbackUsage::from_body(protocol_family, &response_body);
     let downstream_body = if status.is_success() {
         match adapt_completed_response(&response_body, &input.response_adapter) {
-            Ok(body) => body,
+            Ok(body) => {
+                response_model::restore_json(&body, input.original_model.as_deref()).unwrap_or(body)
+            },
             Err(message) => {
                 capture_error_message(&mut input.usage_meta, &message);
                 input

@@ -250,6 +250,7 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         );
         assert_eq!(body.matches("event: message_start").count(), 1);
         assert_eq!(body.matches("event: message_stop").count(), 1);
+        super::super::assert_public_response_model(&body, true, "claude-opus-5.5");
         assert!(!body.contains("event: error"), "{body}");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].provider_type, ProviderType::Kiro);
@@ -357,6 +358,7 @@ async fn kiro_json_fallback_preserves_anthropic_protocol() {
     assert_eq!(status, 200);
     let body: serde_json::Value = serde_json::from_str(&body).expect("response JSON");
     assert_eq!(body["type"], "message");
+    assert_eq!(body["model"], "claude-opus-5.5");
     assert_eq!(body["content"][0]["text"], "hello");
     assert_eq!(calls.len(), 2);
     assert_eq!(request_attempts(&events[0]).len(), 3);

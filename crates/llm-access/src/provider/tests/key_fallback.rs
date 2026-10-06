@@ -294,6 +294,7 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             let (status, body) = invoke(state, endpoint, false, "hello").await;
             assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
             assert!(body.contains("hello"));
+            super::assert_public_response_model(&body, false, "gpt-5.5");
             wait_for_usage_event_count(&store, 1).await;
             let calls = calls.lock().expect("valid key fallback fixture");
             assert_eq!(calls.len(), if first_status == 200 { 1 } else { 2 });
@@ -315,6 +316,10 @@ async fn codex_key_fallback_routes_all_http_protocols_without_codex_accounts_and
             assert!(events[0].error_message.is_none());
             let last = events.last().expect("valid key fallback fixture");
             assert_eq!(last.model.as_deref(), Some("gpt-5.5"));
+            assert_eq!(
+                last.mapped_model.as_deref(),
+                Some(if first_status == 200 { "grok-4.7" } else { "gemini-3.8-flash-tiered" })
+            );
             assert_eq!(last.output_tokens, 5);
             assert!(!last.usage_missing);
             let diag: serde_json::Value = serde_json::from_str(
@@ -361,6 +366,7 @@ async fn codex_key_fallback_streams_and_preserves_final_exhaustion_without_codex
         assert_eq!(calls.lock().expect("valid key fallback fixture").len(), 2);
         if second_status == 200 {
             assert!(body.contains("response.completed"));
+            super::assert_public_response_model(&body, true, "gpt-5.5");
         }
         wait_for_usage_event_count(&store, 1).await;
         let events = store

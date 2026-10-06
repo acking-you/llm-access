@@ -811,6 +811,7 @@ pub async fn stream_kiro_upstream_response(
             route,
             public_path,
             model,
+            response_model,
             request_input_tokens,
             thinking_enabled,
             hidden_thinking_enabled,
@@ -994,7 +995,8 @@ pub async fn stream_kiro_upstream_response(
                                 | Event::ToolUse(_)
                         )
                     {
-                        for initial_event in guard.stream_ctx.generate_initial_events() {
+                        for mut initial_event in guard.stream_ctx.generate_initial_events() {
+                            super::response_model::restore_value(&mut initial_event.data, &response_model);
                             let bytes = Bytes::from(initial_event.to_sse_string());
                             guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
                             yield Ok::<Bytes, std::io::Error>(bytes);
@@ -1632,7 +1634,8 @@ pub async fn stream_kiro_upstream_response(
             );
         }
         if !initial_events_sent {
-            for initial_event in guard.stream_ctx.generate_initial_events() {
+            for mut initial_event in guard.stream_ctx.generate_initial_events() {
+                super::response_model::restore_value(&mut initial_event.data, &response_model);
                 let bytes = Bytes::from(initial_event.to_sse_string());
                 guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
                 yield Ok::<Bytes, std::io::Error>(bytes);
@@ -2461,7 +2464,7 @@ pub(super) async fn non_stream_kiro_turn(
         "type": "message",
         "role": "assistant",
         "content": content,
-        "model": ctx.model,
+        "model": ctx.response_model,
         "stop_reason": stop_reason,
         "stop_sequence": null,
         "usage": anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx),

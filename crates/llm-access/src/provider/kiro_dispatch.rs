@@ -2211,6 +2211,7 @@ async fn dispatch_kiro_inner(
             route,
             public_path: public_path.to_string(),
             model: effective_model,
+            response_model: requested_model,
             request_input_tokens,
             thinking_enabled,
             hidden_thinking_enabled,

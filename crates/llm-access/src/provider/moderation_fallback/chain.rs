@@ -382,8 +382,12 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
         .await;
     }
     loop {
-        let response = chain.next().await;
+        let mut response = chain.next().await;
         if response.status().is_success() {
+            response_model::restore_headers(
+                response.headers_mut(),
+                chain.input.original_model.as_deref(),
+            );
             return if is_event_stream(response.headers()) {
                 streaming_chain(response, chain)
             } else {
@@ -548,7 +552,10 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                     Err(error) => break (502, error.to_string()),
                 };
                 let (events, failure) = attempt.push(&chunk);
-                for event in events {
+                for mut event in events {
+                    if let Some(data) = response_model::restore_json(event.data.as_bytes(), chain.input.original_model.as_deref()) {
+                        event.data = String::from_utf8(data.to_vec()).expect("serialized JSON is UTF-8");
+                    }
                     yield Ok(super::super::fallback_stream::encode_event(event));
                 }
                 if let Some(failure) = failure { break failure; }
@@ -1621,7 +1628,7 @@ mod tests {
             exercise(vec![Reply::DelayedSuccess, Reply::Success, Reply::Success], true, false)
                 .await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("grok-4.7"));
+        assert_eq!(serde_json::from_str::<Value>(&body).expect("JSON")["model"], "original");
         assert_eq!(seen.len(), 1, "must not advance while the channel is still retrying");
         assert_eq!(events.len(), 1);
     }
