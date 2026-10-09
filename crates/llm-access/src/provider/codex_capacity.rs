@@ -358,7 +358,7 @@ impl AccountSessions {
 
     fn plan(
         &self,
-        ids: &CodexIdentityCache,
+        ids: &mut llm_access_codex::request::CodexIdentityScope,
         identity: &str,
         policy: CodexSessionCapacityConfig,
         input: &SessionInput,
@@ -382,7 +382,6 @@ impl AccountSessions {
         let normal = existing
             .map(|binding| binding.assignment.clone())
             .unwrap_or_else(|| {
-                let mut ids = ids.scope();
                 for node in std::iter::once(input.root.as_str()).chain(input.parent.as_deref()) {
                     if let Some(binding) = self.bindings.get(&input.binding_key(node)) {
                         ids.seed_node(identity, &input.owner, node, &binding.assignment.thread_id)
@@ -395,7 +394,7 @@ impl AccountSessions {
                     .and_then(|parent| self.bindings.get(&input.binding_key(parent)))
                     .or_else(|| self.bindings.get(&input.binding_key(&input.root)));
                 let mut assignment = SessionAssignment::allocate(
-                    &mut ids,
+                    ids,
                     identity,
                     &input.owner,
                     &input.root,
@@ -421,6 +420,9 @@ impl AccountSessions {
                 });
             }
             return Ok((normal, "internal_review"));
+        }
+        if policy.max_root_sessions == 0 {
+            return Ok((normal, "identity_only"));
         }
         // prism-codex packs only new standalone conversations. A recorded
         // identity survives idle windows, configuration changes and pool growth.
@@ -561,7 +563,7 @@ impl CodexSessionCapacity {
     /// Seed known client nodes without extending their durable retention.
     pub fn seed_bound_identity_nodes(
         &self,
-        ids: &mut llm_access_codex::request::CodexIdentityScope<'_>,
+        ids: &mut llm_access_codex::request::CodexIdentityScope,
         account: &str,
         input: &SessionInput,
         forked_from: Option<&str>,
@@ -685,24 +687,33 @@ impl CodexSessionCapacity {
         let mut accounts = self.accounts.lock();
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
-        if input.class == SessionClass::Ordinary
-            && route.session_capacity.max_root_sessions == 0
-            && !account
-                .bindings
-                .contains_key(&input.binding_key(&input.thread))
-        {
-            return Ok(());
-        }
         account
-            .plan(&self.identities, &route.rpm_identity, route.session_capacity, input, now)
+            .plan(
+                &mut self.identities.scope(),
+                &route.rpm_identity,
+                route.session_capacity,
+                input,
+                now,
+            )
             .map(|_| ())
     }
 
+    #[cfg(test)]
     pub fn reserve(
         self: &Arc<Self>,
         route: &ProviderCodexRoute,
         input: &SessionInput,
         now: Instant,
+    ) -> Result<Option<Arc<SessionLease>>, CapacityRejection> {
+        self.reserve_with_identities(route, input, now, &mut self.identities.scope())
+    }
+
+    pub fn reserve_with_identities(
+        self: &Arc<Self>,
+        route: &ProviderCodexRoute,
+        input: &SessionInput,
+        now: Instant,
+        ids: &mut llm_access_codex::request::CodexIdentityScope,
     ) -> Result<Option<Arc<SessionLease>>, CapacityRejection> {
         // Select and reserve the family position under one lock. A full pool
         // expands; only continuation ownership or the review cache can reject.
@@ -710,12 +721,6 @@ impl CodexSessionCapacity {
         let account = accounts.entry(route.rpm_identity.clone()).or_default();
         account.prune(now);
         let key = input.binding_key(&input.thread);
-        if input.class == SessionClass::Ordinary
-            && route.session_capacity.max_root_sessions == 0
-            && !account.bindings.contains_key(&key)
-        {
-            return Ok(None);
-        }
         let rotation = if input.class == SessionClass::Ordinary
             && route.session_capacity.max_root_sessions > 0
         {
@@ -723,13 +728,8 @@ impl CodexSessionCapacity {
         } else {
             None
         };
-        let (assignment, decision) = account.plan(
-            &self.identities,
-            &route.rpm_identity,
-            route.session_capacity,
-            input,
-            now,
-        )?;
+        let (assignment, decision) =
+            account.plan(ids, &route.rpm_identity, route.session_capacity, input, now)?;
         if input.class == SessionClass::InternalReview
             && !account.bindings.contains_key(&key)
             && account.review_bindings().count() >= MAX_REVIEW_BINDINGS

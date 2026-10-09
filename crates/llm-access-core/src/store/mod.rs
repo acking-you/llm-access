@@ -12,7 +12,9 @@ mod codex_account;
 mod codex_session_capacity;
 pub use codex_session_capacity::CodexSessionCapacityConfig;
 mod codex_session_snapshot;
-pub use codex_session_snapshot::{CodexSessionSnapshot, CodexSessionSnapshotKind};
+pub use codex_session_snapshot::{
+    CodexIdentityAlias, CodexSessionSnapshot, CodexSessionSnapshotKind,
+};
 mod codex_fallback;
 mod fallback_graph;
 pub use fallback_graph::{

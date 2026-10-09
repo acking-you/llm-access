@@ -154,6 +154,14 @@ pub trait ControlStore: Send + Sync {
     ) -> anyhow::Result<()> {
         self.apply_usage_rollup_owned(event).await
     }
+    /// Atomically allocate missing aliases and return the canonical value for
+    /// every fingerprint. Existing aliases never expire or change. Callers
+    /// must await this before sending identities upstream.
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[super::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<super::CodexIdentityAlias>>;
+
     /// Restore durable Codex identities before accepting mapped requests.
     async fn load_codex_session_snapshots(
         &self,

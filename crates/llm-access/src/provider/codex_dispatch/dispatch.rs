@@ -1163,55 +1163,71 @@ pub async fn dispatch_codex_proxy(
                 continue;
             },
         };
-        let account_preparation = {
+        let account_preparation = async {
             let mut prepared = recovered_request.clone();
             let mut usage_meta = usage_meta;
-            let route = route.clone();
-            let request_headers = request_headers.clone();
-            let upstream_base = upstream_base.clone();
-            let owner = key.key_id.clone();
-            let capacity_input = capacity_input.clone();
-            let codex_session_capacity = Arc::clone(&codex_session_capacity);
-            let max_request_body_bytes = runtime_config.max_request_body_bytes;
-            super::cpu::run(move || {
+            let prepare_route = route.clone();
+            let prepare_headers = request_headers.clone();
+            let prepare_base = upstream_base.clone();
+            let (mut prepared, mut usage_meta, result) = super::cpu::run(move || {
                 let result = (|| {
-                    prepared =
-                        apply_gpt53_codex_spark_mapping(&prepared, route.map_gpt53_codex_to_spark)?;
+                    prepared = apply_gpt53_codex_spark_mapping(
+                        &prepared,
+                        prepare_route.map_gpt53_codex_to_spark,
+                    )?;
                     prepared = crate::provider::codex_fast_policy::apply_route_fast_policy(
                         &prepared,
-                        &route,
+                        &prepare_route,
                         &mut usage_meta,
                     )?;
-                    prepared = align_responses_store_with_upstream(&prepared, &upstream_base)?;
-                    capture_codex_account_installation_id(&mut usage_meta, &route.installation_id);
+                    prepared = align_responses_store_with_upstream(&prepared, &prepare_base)?;
+                    capture_codex_account_installation_id(
+                        &mut usage_meta,
+                        &prepare_route.installation_id,
+                    );
                     force_account_installation_id(
                         &mut prepared,
-                        &request_headers,
-                        &route.installation_id,
-                    )?;
-                    super::super::codex_capacity_routing::project_account_identity(
-                        &mut prepared,
-                        &request_headers,
-                        &route,
-                        &owner,
-                        capacity_input.as_ref(),
-                        &mut usage_meta,
-                        &codex_session_capacity,
-                    )?;
-                    align_responses_lite_prefix_ids(&mut prepared);
-                    apply_route_default_environment(
-                        &mut prepared,
-                        &route,
-                        max_request_body_bytes,
-                        SystemTime::now(),
-                        &mut usage_meta,
-                    )?;
-                    Ok::<_, llm_access_codex::error::CodexGatewayError>(())
+                        &prepare_headers,
+                        &prepare_route.installation_id,
+                    )
                 })();
                 (prepared, usage_meta, result)
             })
+            .await?;
+            if let Err(error) = result {
+                return Ok((prepared, usage_meta, Err(error)));
+            }
+            // Body projection uses bounded CPU workers; only ledger I/O awaits
+            // here, without occupying a worker or blocking the HTTP scheduler.
+            if let Err(error) = super::super::codex_capacity_routing::project_account_identity(
+                &mut prepared,
+                &request_headers,
+                &route,
+                capacity_input.as_ref(),
+                &mut usage_meta,
+                &codex_session_capacity,
+                control_store.as_ref(),
+            )
             .await
-        };
+            {
+                return Ok((prepared, usage_meta, Err(error)));
+            }
+            let route = route.clone();
+            let max_request_body_bytes = runtime_config.max_request_body_bytes;
+            super::cpu::run(move || {
+                align_responses_lite_prefix_ids(&mut prepared);
+                let result = apply_route_default_environment(
+                    &mut prepared,
+                    &route,
+                    max_request_body_bytes,
+                    SystemTime::now(),
+                    &mut usage_meta,
+                );
+                (prepared, usage_meta, result)
+            })
+            .await
+        }
+        .await;
         let (prepared, updated_usage_meta, result) = match account_preparation {
             Ok(result) => result,
             Err(err) => {

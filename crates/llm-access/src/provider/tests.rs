@@ -54,6 +54,7 @@ const SAMPLE_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
 
 mod codex_alignment;
+mod codex_identity_ledger;
 mod fallback_graph;
 mod key_fallback;
 mod kiro_hosted_search;
@@ -466,6 +467,12 @@ pub(super) struct TestStore;
 
 #[async_trait]
 impl ControlStore for TestStore {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        Ok(proposed.to_vec())
+    }
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -556,6 +563,12 @@ struct FailingStore;
 
 #[async_trait]
 impl ControlStore for FailingStore {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        Ok(proposed.to_vec())
+    }
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -1194,6 +1207,8 @@ pub(super) struct RecordingControlStore {
     usage_write_gate: Option<Arc<tokio::sync::Semaphore>>,
     codex_strip_encrypted_content: AtomicBool,
     session_snapshots: Mutex<Vec<llm_access_core::store::CodexSessionSnapshot>>,
+    identity_aliases: Mutex<std::collections::BTreeMap<String, String>>,
+    fail_identity_ledger: AtomicBool,
     fail_session_restore: AtomicBool,
     session_restore_count: AtomicUsize,
     pub(super) usage_events: Mutex<Vec<llm_access_core::usage::UsageEvent>>,
@@ -1212,6 +1227,28 @@ pub(super) struct RecordingControlStore {
 
 #[async_trait]
 impl ControlStore for RecordingControlStore {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        let mut aliases = self.identity_aliases.lock().expect("identity ledger");
+        anyhow::ensure!(
+            !self.fail_identity_ledger.load(Ordering::SeqCst),
+            "injected identity ledger failure"
+        );
+        Ok(proposed
+            .iter()
+            .map(|alias| {
+                let id = aliases
+                    .entry(alias.fingerprint.clone())
+                    .or_insert_with(|| alias.id.clone());
+                llm_access_core::store::CodexIdentityAlias {
+                    fingerprint: alias.fingerprint.clone(),
+                    id: id.clone(),
+                }
+            })
+            .collect())
+    }
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -9302,7 +9339,7 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
         ("child-thread", "parent-thread", true),
         ("grandchild-thread", "child-thread", true),
     ] {
-        let mut metadata = json!({"session_id":thread, "thread_id":thread});
+        let mut metadata = json!({"session_id":if metadata_in_body { "root-session" } else { thread }, "thread_id":thread});
         metadata[if metadata_in_body { "parent_thread_id" } else { "forked_from_thread_id" }] =
             json!(parent);
         let mut body = json!({"model":"gpt-5.5", "input":"continue the task", "stream":false, "prompt_cache_key":format!("cache-{thread}")});
@@ -9357,7 +9394,8 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
         } else {
             assert_ne!(request.body["prompt_cache_key"].as_str(), request.session_id.as_deref());
         }
-        let routing_node = if index == 0 { format!("cache-{thread}") } else { thread.to_string() };
+        let routing_node =
+            if index == 0 { format!("cache-{thread}") } else { "root-session".to_string() };
         assert_eq!(
             request.session_id.as_deref(),
             Some(

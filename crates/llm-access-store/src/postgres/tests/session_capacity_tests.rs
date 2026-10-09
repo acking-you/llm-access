@@ -1,6 +1,76 @@
 use super::{super::PostgresControlRepository, *};
 
 #[tokio::test]
+async fn identity_ledger_is_atomic_across_connections_and_survives_snapshot_cleanup() {
+    use llm_access_core::store::{CodexIdentityAlias, ControlStore};
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
+        eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let first = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("first connection");
+    let second = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("second connection");
+    let proposals = |suffix| {
+        vec![
+            CodexIdentityAlias {
+                fingerprint: "a".repeat(64),
+                id: format!("01900000-0000-7000-8000-{suffix:012}"),
+            },
+            CodexIdentityAlias {
+                fingerprint: "b".repeat(64),
+                id: format!("01900000-0000-7000-8001-{suffix:012}"),
+            },
+        ]
+    };
+    let a = proposals(1);
+    let mut b = proposals(2);
+    b.reverse();
+    let (left, right) = tokio::join!(
+        first.resolve_codex_identity_aliases(&a),
+        second.resolve_codex_identity_aliases(&b)
+    );
+    let canonical = left.expect("first allocation");
+    assert_eq!(canonical, right.expect("concurrent allocation uses same UUIDs"));
+    assert_eq!(canonical.len(), 2);
+    first
+        .save_codex_session_snapshots(&[])
+        .await
+        .expect("expire routing snapshots");
+    drop(first);
+    drop(second);
+    let restarted = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("reconnect");
+    assert_eq!(
+        restarted
+            .resolve_codex_identity_aliases(&b)
+            .await
+            .expect("durable lookup"),
+        canonical
+    );
+    let invalid = vec![CodexIdentityAlias {
+        fingerprint: "invalid".into(),
+        id: a[0].id.clone(),
+    }];
+    assert!(restarted
+        .resolve_codex_identity_aliases(&invalid)
+        .await
+        .is_err());
+    assert_eq!(
+        restarted
+            .resolve_codex_identity_aliases(&a)
+            .await
+            .expect("valid rows survive"),
+        canonical
+    );
+}
+
+#[tokio::test]
 async fn codex_session_capacity_migration_enables_old_defaults_once_and_preserves_custom_policies()
 {
     use llm_access_core::store::{AdminCodexAccountPatch, CodexSessionCapacityConfig};

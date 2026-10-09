@@ -367,12 +367,14 @@ async fn guardian_http_routes_preserve_instructions_and_parent_response_on_the_w
 
 #[tokio::test]
 async fn guardian_websocket_reselects_parent_account_and_keeps_child_cache_on_continuation() {
-    for (exempt, fail_first) in [(false, false), (true, false), (false, true)] {
-        assert_guardian_websocket_identity_and_rpm(exempt, fail_first).await;
+    for (exempt, fail_first, packing) in
+        [(false, false, true), (true, false, true), (false, true, true), (false, false, false)]
+    {
+        assert_guardian_websocket_identity_and_rpm(exempt, fail_first, packing).await;
     }
 }
 
-async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bool) {
+async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bool, packing: bool) {
     let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
         .lock()
         .expect("upstream env lock");
@@ -408,6 +410,9 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
     ];
     for route in &mut routes {
         route.session_capacity = Default::default();
+        if !packing {
+            route.session_capacity.max_root_sessions = 0;
+        }
         if exempt {
             route.account_request_rpm_limit = 1;
         }
@@ -534,6 +539,22 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
                 .expect("reply JSON"),
         );
     }
+    let mut foreign = identity_wire_body("guardian-v2:parent-thread", "child-thread");
+    foreign["type"] = json!("response.create");
+    foreign["previous_response_id"] = json!("resp-foreign-thread");
+    socket
+        .send(tungstenite::Message::Text(foreign.to_string().into()))
+        .await
+        .expect("foreign continuation");
+    let rejection = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("rejection timeout")
+        .expect("rejection")
+        .expect("valid frame");
+    assert!(rejection
+        .to_text()
+        .expect("JSON error")
+        .contains("session_continuation_unbound"));
     let _ = socket.close(None).await;
     std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
     gateway_server.abort();

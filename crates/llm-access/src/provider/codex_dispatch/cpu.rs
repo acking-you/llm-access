@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 
 static REQUEST_CPU_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 
-pub(super) async fn run<T: Send + 'static>(
+pub(in crate::provider) async fn run<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> CodexGatewayResult<T> {
     let permit = Arc::clone(&REQUEST_CPU_SLOTS)

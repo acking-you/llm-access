@@ -22,6 +22,12 @@ pub(super) struct UsageCollector {
 
 #[async_trait]
 impl ControlStore for UsageCollector {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        self.inner.resolve_codex_identity_aliases(proposed).await
+    }
     async fn load_codex_session_snapshots(&self) -> anyhow::Result<Vec<CodexSessionSnapshot>> {
         self.inner.load_codex_session_snapshots().await
     }

@@ -6,7 +6,7 @@
 
 - 身份映射基线：`llm-access d02ec8608212fd03a2fc20f24e4938ccc0eee967`。2026-09-16 更新准入队列、流前置事件缓冲和一级会话打包，对照本地 `prism-codex 177b497`。
 - UUID 生成规则对照：本地 Codex CLI `17a9df60e4`（2026-09-29）。2026-09-30 将网关新会话映射迁移为有界 UUIDv7 缓存。
-- 2026-10-09 按 Codex `2351d9e1b6` 更新 fork 缓存路由与 WebSocket 握手顺序。
+- 2026-10-09 按 Codex `2351d9e1b6` 更新 fork 缓存路由与 WebSocket 握手顺序；迁移 121 将显式 ID 从缓存寿命中分离，并收窄响应还原路径。
 - 本文描述当前源码；部署版本以 `/version` 和发布清单为准。默认值是源码默认值，账号可有运维覆盖。
 - 本文讨论 `/v1/responses`、其 WebSocket、compact 和 Guardian 路径；Chat Completions / Messages 只在兼容身份派生部分涉及。鉴权、内容审核和用量计费仍独立执行。
 - [离线阅读版](codex-identity-routing.html)：此前版本的静态快照；2026-10-09 的协议修订以本文为准。
@@ -149,14 +149,17 @@ affinity_key = len(K) + ":" + K + 原始逻辑 ID
 节点与缓存使用不同的域分隔字符串，对每段参数做长度前缀编码后计算 SHA-256。指纹仅作查找键；首次访问分配 UUIDv7，后续在保留期内复用：
 
 ```text
-N(A, K, x) = alias_cache.resolve(["account-node", A, K, x])
-C(A, K, q) = alias_cache.resolve(["account-cache", A, K, q])
-cache miss -> UUID::now_v7()
+N(A, K, x) = ledger.resolve(SHA256(length_prefix(["account-node", A, K, x])))
+C(A, K, q) = ledger.resolve(SHA256(length_prefix(["account-cache", A, K, q])))
+hot cache miss -> ledger lookup / atomically insert UUID::now_v7()
+ledger commit -> serialize canonical IDs -> upstream
 ```
 
-同一账号、Key 和原始节点在缓存命中或准入绑定仍有效时保持稳定。共享 UUID 缓存复用 `codex_session_affinity_max_entries`（默认 20,000，硬上限 65,536），按 LRU 淘汰；显式身份使用 `codex_session_affinity_ttl_seconds`（默认 6 小时），内容派生使用 `codex_fallback_affinity_ttl_seconds`（默认 30 分钟），均为滑动空闲 TTL，硬上限 7 天。容量或相应 TTL 为 0 时关闭跨请求保留；账号亲和性开关只影响选路偏好。单请求最多保留 4,096 个不同引用，超限返回 400，避免全局淘汰导致单次投影中的同一引用变号。
+同一账号、Key 和原始节点使用持久化台账 `llm_codex_identity_aliases` 中的唯一 UUID。新增映射必须在发送上游前落库；多个分配者并发提出不同 UUID 时，数据库返回同一既有值。请求内的候选值与台账不一致时，从原始请求按最终映射重新生成 headers、metadata、输入 turn 引用及回显还原表，避免混用两套 ID。数据库错误会在上游调用前中止请求。
 
-对照本地 Codex CLI `17a9df60e4`（2026-09-29）：session/thread、turn 和 context-window 新 ID 使用 v7；installation 保持账号固定的 v4；Responses Lite 的工具/指令前缀内容 ID 保留 CLI 使用的 v5。`window_id` 仍是 `<thread_id>:<window_number>`。可定位的已发送会话沿用旧身份至绑定失效，新增会话分配 v7。首次升级时，旧版仅靠内容派生且未提供显式 ID 的会话没有 UUID 缓存快照，会获得新身份。
+共享 UUID 热缓存复用 `codex_session_affinity_max_entries`（默认 20,000，硬上限 65,536），按 LRU 淘汰；显式身份的热缓存空闲 TTL 默认 6 小时。淘汰、TTL 到期或将容量/TTL 设为 0，都只会使后续请求重新查询台账，不再改变显式 session、thread、turn、context-window 或缓存分组的映射。台账只保存作用域指纹和 UUID，不保存客户端原始 ID 或凭据，也不按路由缓存 TTL 清理。
+
+CPA 内容派生身份仍使用默认 30 分钟的短期缓存。单次投影最多保留 4,096 个不同引用，超限返回 400。新别名使用 UUIDv7；已保留的历史 UUID 继续使用。installation 保持账号固定的 v4，已有 item/call/response ID 保持原值，生成的 Lite 前缀 ID 使用 v5；`window_id` 仍是 `<thread_id>:<window_number>`。
 
 ### 4.2 正常分配与挂载分配
 
@@ -296,7 +299,7 @@ roots_used = active_roots 的去重数量
 
 同一 `rpm_identity` 的已知账号别名共享账本，采用更严格的启用策略：根/子数量取较小值、窗口取较大值、挂载开关取逻辑与。禁用策略与启用策略相交时保留启用策略；账号 RPM 取较小值。当前并发/发送节奏许可仍以本地账号名获取，不应把“别名共享容量”扩大成所有限制都采用完全相同的计数域。
 
-`max_root_sessions = 0` 关闭新普通会话的容量预留，但身份映射仍执行；仍在内存中的已有 binding 可继续沿用身份。该设置不会禁用账号 RPM、并发、鉴权或审核。
+`max_root_sessions = 0` 关闭新会话打包，仍建立身份 binding、持有 lease 并记录响应所有权。关闭打包不会跳过续接归属校验，也不会禁用账号 RPM、并发、鉴权或审核。
 
 ### 6.2 挂载的条件与宿主排序
 
@@ -337,7 +340,7 @@ roots_used = active_roots 的去重数量
 | 原生 HTTP Responses | 每次请求按原始身份重新进入路由 | 当前契约拒绝 `previous_response_id`，调用方提供完整历史 |
 | WebSocket Responses 握手 | 先按 header 身份准入并完成上游握手，再返回 101；缺少身份时返回 426 | 可重试握手失败只在 101 前切换候选；426 原样转交 |
 | 已建立 WebSocket | 连接维持选定账号与线程，每帧单独预留 RPM | 引用的响应还必须属于当前准入线程 |
-| WebSocket 重连续接 | 握手按会话绑定定位账号，首帧校验响应所有权 | 启用会话租约时未知响应归属返回 409；不能清除引用或在 101 后更换账号 |
+| WebSocket 重连续接 | 握手按会话绑定定位账号，首帧校验响应所有权 | 未知响应归属返回 409，包括关闭会话打包时；不能清除引用或在 101 后更换账号 |
 | compact | 映射 session 请求头、缓存 key、输入节点引用 | 不往 compact 正文加入不支持的 metadata |
 
 ### 7.2 跨账号重试的重新投影
@@ -375,7 +378,7 @@ internal review 保留自己的 binding、响应所有权和 lease，但不消�
 
 ### 8.2 回显恢复的边界
 
-映射时记录“字段名 + 上游值 → 原始客户端值”。JSON 响应、SSE 和 WebSocket 在返回前恢复有记录的协议 ID；先记录上游 response 所有权，再恢复客户端字段。响应 ID 本身、不透明检查点、工具参数/结果和模型正文不做字符串替换。
+映射时记录“字段名 + 上游值 → 原始客户端值”。JSON 响应、SSE 和 WebSocket 在返回前恢复有记录的协议 ID；先记录上游 response 所有权，再恢复客户端字段。还原仅访问 Responses 的顶层 `prompt_cache_key`、`client_metadata`、其中的 turn metadata 字符串、输入/输出项的 `internal_chat_message_metadata_passthrough.turn_id`，以及 output-item 事件的同类字段。响应 ID 本身、不透明检查点、JSON Schema、工具参数/结果和模型正文保持不变；同名业务字段即使值恰好等于映射 ID，也不会被递归修改。
 
 恢复不负责合成原请求没有的字段。比如客户端根本未提供缓存 key，不能把“恢复回显”理解为返回时一定删除网关后来补齐的 key。排障应同时观察 Usage 中的原始/上游映射和客户端实际收到的字段。
 
@@ -384,19 +387,21 @@ internal review 保留自己的 binding、响应所有权和 lease，但不消�
 
 | 状态 | 默认/保留范围 | 重启后的行为 |
 |---|---|---|
-| `N`、`C` 映射函数 | 无状态，输入固定则结果固定 | 同输入重新计算相同 UUID |
+| `N`、`C` 显式映射台账 | 不可变，按账号、Key 和原始值的指纹索引；无路由 TTL | 热缓存未命中时查询原 UUID |
 | Key、账号、容量策略 | 控制存储及 dispatch 配置副本 | 按配置重新装载 |
 | 显式身份黏性 | 默认 6 小时、最多 20,000 条，运行时可改 | 进程内 LRU 清空 |
 | CPA 内容派生黏性 | 默认 30 分钟，另有开关 | 清空；`CpaExecution` 不属于该短 TTL 类别 |
-| UUIDv7 身份映射 | 默认 20,000 条、硬上限 65,536；会话 TTL 6 小时、内容派生 30 分钟 | 从类型化快照恢复，停机时间计入 TTL |
+| UUIDv7 热缓存 | 默认 20,000 条、硬上限 65,536；显式热缓存 TTL 6 小时、内容派生 30 分钟 | 显式值由台账保证稳定；缓存快照仅作加速 |
 | 普通 binding / 响应归属 | binding 闲置 24 小时；响应记录按观察时间保留 24 小时，活跃 lease 保留 binding | 从持久化快照恢复最终 wire 身份及响应归属 |
 | 根暴露与新挂载记录 | 账本保留至 24 小时；活跃判定使用配置窗口 | 从快照恢复暴露、根创建时间、排空状态及间隔 |
 | 内部 review binding | 闲置 1 小时；每账号最多 1,024 个，每 binding 最多 128 个响应 | 从快照恢复身份，进程租约归零 |
 | 不透明 turn-state 归属 | 16,384 项 LRU，保存哈希 | 清空 |
 
-**UUIDv7 映射和已准入绑定一起持久化。** 迁移 97 新增 `llm_codex_session_snapshots`，迁移 117 用类型区分账号绑定和共享身份缓存；每 30 秒在同一事务中保存快照，正常退出尝试最终刷新。缓存仅保存固定大小的指纹、UUID 和时间戳；恢复遵守当前容量和 TTL，停机时间计入空闲时间。首个 HTTP、fallback 或 WebSocket 请求在生成身份前等待恢复，失败返回 session_restore_failed（500），后续请求可重试。异常退出可能丢失最近快照后的变化；缓存淘汰或到期会重新分配，但已发送 binding 中的最终身份仍优先使用。
+**显式 UUID 别名与运行态快照分别持久化。** 迁移 121 新增 `llm_codex_identity_aliases`，首次分配在上游发送前提交，不依赖每 30 秒的快照周期。升级后的首次恢复会把旧身份缓存快照和已准入 thread 别名导入台账，已有绑定优先于旧缓存；已经从旧快照丢失的映射无法凭空恢复。
 
-这些状态不协调多个独立 API 进程。多实例会分别计算占用、黏性和响应归属，不能把单进程的容量限额解释成集群全局限额。控制面共享数据库也不会自动共享这些运行态账本。
+迁移 97/117 的快照继续保存绑定、响应归属、根生命周期和热缓存。首个 HTTP、fallback 或 WebSocket 请求等待恢复屏障，失败返回 `session_restore_failed`（500）。运行态快照仍每 30 秒保存，正常退出尝试最终刷新；异常退出可能丢失最近的响应归属或挂载关系。显式别名已落库，故不再随这类快照损失重新分配。
+
+台账的唯一键协调并发别名分配；容量、RPM、绑定及响应归属仍是单进程运行态，不能视为集群全局配额。部署前先执行迁移 121。账号隔离和按策略合成子线程属于网关设计，仍与原生 Codex 的安装目录、会话树语义不同；关闭会话打包可避免新会话被挂载。
 
 <a id="operations"></a>
 ## 10. 诊断方法与设计取舍
@@ -429,7 +434,7 @@ flowchart LR
 
 | 现象 | 依次核对 | 判断与下一步 |
 |---|---|---|
-| 用户传 R，上游看到另一个 UUID | `session_source`、最终 account、projection 的 client/upstream 对 | 正常账号映射；用 A/K/R 重算，勿只比较字符串是否原样透传 |
+| 用户传 R，上游看到另一个 UUID | `session_source`、最终 account、projection 的 client/upstream 对 | 正常账号映射；按 A/K/R 的作用域查台账，勿只比较字符串是否原样透传 |
 | 新会话突然共用另一根 session | `decision=subagent_fallback`、assignment、`expanded_root` 或宿主位置 | 核对容量和同 Key 宿主；这是挂载，不代表历史合并 |
 | 相同 session 换了账号/cache | retry 事件、Key ID、rpm_identity、进程实例、绑定是否还在 | 区分故障切换、Key/账号身份变化和重启；不要仅凭 cache 改变判断随机 ID 问题 |
 | 明明权重高却没被选 | preferred/binding、session spread、RPM/冷却/并发、容量 skip | 按分层顺序解释；高额度分数不会覆盖已有可用绑定 |
@@ -443,7 +448,7 @@ flowchart LR
 
 | 设计 | 获得的能力 | 成本与边界 |
 |---|---|---|
-| 按 A/K 有界 UUIDv7 映射 | 保留期内同作用域稳定，不同账号/Key 隔离 | 切账号会改变上游 ID 和缓存分组；不能直接沿用其他账号响应 |
+| 按 A/K 持久 UUIDv7 台账和有界热缓存 | 同作用域显式 ID 稳定，不受热缓存淘汰影响，不同账号/Key 隔离 | 切账号会改变上游 ID 和缓存分组；不能直接沿用其他账号响应 |
 | 父线程与已有 binding 优先 | 减少无必要的账号漂移，保持代理树关联 | 高权重账号不一定承接每次请求 |
 | 根池软目标与一级挂载 | 默认优先填同 Key 直接子位置，满后扩根 | 已有身份不移动，原生父子关系保留 |
 | 子位置用完就扩根 | 打包不阻止健康账号承接请求 | 目标是软值；RPM、并发与冷却仍限制准入 |
@@ -467,7 +472,7 @@ flowchart LR
 | 逻辑黏性 | [`codex_session_affinity.rs`](../crates/llm-access/src/provider/codex_session_affinity.rs)，`request_id` / `lookup` |
 | 偏好与动态许可 | [`route_selection.rs`](../crates/llm-access/src/provider/route_selection.rs)，`select_codex_route_with_account_permit` |
 | 两阶段准入与最终投影 | [`codex_capacity_routing.rs`](../crates/llm-access/src/provider/codex_capacity_routing.rs)，`session_input` / `select_capacity_route` / `project_account_identity` |
-| 绑定、挂载、lease、响应所有权 | [`codex_capacity.rs`](../crates/llm-access/src/provider/codex_capacity.rs)，`plan` / `reserve` / `mark_sent` / `continuation_identity` |
+| 绑定、挂载、lease、响应所有权 | [`codex_capacity.rs`](../crates/llm-access/src/provider/codex_capacity.rs)，`plan` / `reserve_with_identities` / `mark_sent` / `continuation_identity` |
 | HTTP / WebSocket 实际发送 | [`codex_dispatch/dispatch.rs`](../crates/llm-access/src/provider/codex_dispatch/dispatch.rs)；[`codex_websocket.rs`](../crates/llm-access/src/provider/codex_websocket.rs) |
 | 网关审核线程与缓存 | [`structured_review.rs`](../crates/llm-access/src/provider/structured_review.rs)；[`structured_review_session.rs`](../crates/llm-access/src/provider/structured_review_session.rs) |
 | 控制台诊断 | [`codex-capacity.tsx`](../apps/llm-access-frontend/src/console/codex-capacity.tsx) |

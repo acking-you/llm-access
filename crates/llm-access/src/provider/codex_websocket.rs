@@ -465,20 +465,21 @@ pub async fn codex_websocket_entry(
                     Err(error) => return (error.status, error.message).into_response(),
                 };
 
-                if let Err(error) =
-                    force_account_installation_id(prepared, &headers, &route.installation_id)
-                        .and_then(|()| {
-                            super::codex_capacity_routing::project_account_identity(
-                                prepared,
-                                &headers,
-                                &route,
-                                &key.key_id,
-                                handshake_input.as_ref(),
-                                &mut handshake_meta,
-                                &state.codex_session_capacity,
-                            )
-                        })
-                {
+                let identity_result = async {
+                    force_account_installation_id(prepared, &headers, &route.installation_id)?;
+                    super::codex_capacity_routing::project_account_identity(
+                        prepared,
+                        &headers,
+                        &route,
+                        handshake_input.as_ref(),
+                        &mut handshake_meta,
+                        &state.codex_session_capacity,
+                        state.control_store.as_ref(),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = identity_result {
                     return (error.status, error.message).into_response();
                 }
             }
@@ -1196,16 +1197,14 @@ async fn relay_websocket(
                                 .await;
                             continue;
                         }
-                        if admission.meta.session_lease.is_some()
-                            && capacity_input.as_ref().is_some_and(|input| {
-                                input.continuation
-                                    && review_deps
-                                        .codex_session_capacity
-                                        .continuation_identity(input)
-                                        .as_deref()
-                                        != Some(route.rpm_identity.as_str())
-                            })
-                        {
+                        if capacity_input.as_ref().is_some_and(|input| {
+                            input.continuation
+                                && review_deps
+                                    .codex_session_capacity
+                                    .continuation_identity(input)
+                                    .as_deref()
+                                    != Some(route.rpm_identity.as_str())
+                        }) {
                             let _ = downstream
                                 .send(local_capacity_error_message(
                                     "response ID does not belong to the admitted account and \
@@ -1268,11 +1267,13 @@ async fn relay_websocket(
                         &mut prepared,
                         &usage_headers,
                         &route,
-                        &key.key_id,
                         capacity_input.as_ref(),
                         &mut meta,
                         &review_deps.codex_session_capacity,
-                    ) {
+                        control_store.as_ref(),
+                    )
+                    .await
+                    {
                         let _ = downstream
                             .send(local_error_message(&error.message, "invalid_websocket_request"))
                             .await;
@@ -1672,7 +1673,7 @@ async fn relay_websocket(
                                 merge_routing_diagnostics_json(&mut meta, &json!({"codex_session_capacity": event}).to_string());
                             }
                             let identity_input = super::codex_capacity_routing::session_input(&key.key_id, &prepared, &usage_headers);
-                            if let Err(error) = super::codex_capacity_routing::project_account_identity(&mut prepared, &usage_headers, &route, &key.key_id, identity_input.as_ref(), &mut meta, &review_deps.codex_session_capacity) {
+                            if let Err(error) = super::codex_capacity_routing::project_account_identity(&mut prepared, &usage_headers, &route, identity_input.as_ref(), &mut meta, &review_deps.codex_session_capacity, control_store.as_ref()).await {
                                 let _ = send_local_error(&mut downstream_tx, &error.message, "invalid_websocket_request").await;
                                 continue;
                             }

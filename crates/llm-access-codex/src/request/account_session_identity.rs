@@ -52,7 +52,7 @@ pub struct CodexAccountSessionIdentity {
 impl CodexAccountSessionIdentity {
     /// Allocate a coherent family using a shared, bounded UUIDv7 resolver.
     pub fn allocate(
-        ids: &mut CodexIdentityScope<'_>,
+        ids: &mut CodexIdentityScope,
         account: &str,
         owner: &str,
         root: &str,
@@ -87,7 +87,7 @@ fn map_node_reference(
     account: &str,
     owner: &str,
     restore: &mut BTreeMap<String, String>,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<String> {
     let mapped = ids.account_node(account, owner, original)?;
     restore.insert(format!("{field}:{mapped}"), original.to_string());
@@ -99,7 +99,7 @@ fn map_input_turn_references(
     account: &str,
     owner: &str,
     restore: &mut BTreeMap<String, String>,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     let Some(input) = root
         .original("input")
@@ -157,7 +157,7 @@ pub fn apply_account_session_identity(
     assignment: &CodexAccountSessionIdentity,
     account: &str,
     owner: &str,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     let compact = prepared.upstream_path.split('?').next() == Some("/v1/responses/compact");
     let mut root = RawObject::parse(&prepared.request_body)
@@ -413,54 +413,105 @@ pub fn apply_account_session_identity(
     Ok(())
 }
 
-/// Restore exact echoed protocol identifiers without changing model text or
-/// response IDs.
+/// Restore only Responses envelope metadata and typed item turn references.
+/// Schemas, content, tool arguments/results and arbitrary nested JSON are
+/// opaque.
 pub fn restore_account_session_identity(value: &mut Value, restore: &BTreeMap<String, String>) {
-    match value {
-        Value::Object(object) => {
-            for (key, value) in object {
-                if matches!(
-                    key.as_str(),
-                    "prompt_cache_key"
-                        | "session_id"
-                        | "thread_id"
-                        | "parent_thread_id"
-                        | "turn_id"
-                        | "parent_turn_id"
-                        | "root_turn_id"
-                        | "forked_from_thread_id"
-                        | "context_window_id"
-                        | "guardian_classifier_source_thread_id"
-                        | "window_id"
-                        | "x-codex-window-id"
-                        | "x-codex-parent-thread-id"
-                ) {
-                    if let Some(original) = value
-                        .as_str()
-                        .and_then(|id| restore.get(&format!("{key}:{id}")))
-                    {
-                        *value = Value::String(original.clone());
-                    }
-                } else if key == "x-codex-turn-metadata" {
-                    if let Some(mut turn) = value
-                        .as_str()
-                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    {
-                        restore_account_session_identity(&mut turn, restore);
-                        *value = Value::String(turn.to_string());
-                    }
-                } else {
-                    restore_account_session_identity(value, restore);
+    if let Some(response) = value.get_mut("response") {
+        restore_response_identity(response, restore);
+    } else {
+        restore_response_identity(value, restore);
+    }
+    // response.output_item.added/done carry a single item outside the response.
+    if value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| {
+            matches!(kind, "response.output_item.added" | "response.output_item.done")
+        })
+    {
+        if let Some(item) = value.get_mut("item") {
+            restore_item_identity(item, restore);
+        }
+    }
+}
+
+fn restore_response_identity(value: &mut Value, restore: &BTreeMap<String, String>) {
+    let Some(response) = value.as_object_mut() else {
+        return;
+    };
+    restore_field(response, "prompt_cache_key", restore);
+    if let Some(metadata) = response
+        .get_mut("client_metadata")
+        .and_then(Value::as_object_mut)
+    {
+        restore_metadata_identity(metadata, restore);
+        if let Some(raw) = metadata.get_mut("x-codex-turn-metadata") {
+            if let Some(mut turn) = raw
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
+            {
+                if restore_metadata_identity(&mut turn, restore) {
+                    *raw = Value::String(Value::Object(turn).to_string());
                 }
             }
-        },
-        Value::Array(values) => {
-            for value in values {
-                restore_account_session_identity(value, restore);
-            }
-        },
-        _ => {},
+        }
     }
+    for field in ["input", "output"] {
+        if let Some(items) = response.get_mut(field).and_then(Value::as_array_mut) {
+            for item in items {
+                restore_item_identity(item, restore);
+            }
+        }
+    }
+}
+
+fn restore_item_identity(value: &mut Value, restore: &BTreeMap<String, String>) {
+    if let Some(metadata) = value
+        .get_mut("internal_chat_message_metadata_passthrough")
+        .and_then(Value::as_object_mut)
+    {
+        restore_field(metadata, "turn_id", restore);
+    }
+}
+
+fn restore_metadata_identity(
+    metadata: &mut Map<String, Value>,
+    restore: &BTreeMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    for field in [
+        "session_id",
+        "thread_id",
+        "parent_thread_id",
+        "x-codex-parent-thread-id",
+        "window_id",
+        "x-codex-window-id",
+    ]
+    .into_iter()
+    .chain(NODE_REFERENCE_FIELDS.iter().copied())
+    {
+        changed |= restore_field(metadata, field, restore);
+    }
+    changed
+}
+
+fn restore_field(
+    object: &mut Map<String, Value>,
+    field: &str,
+    restore: &BTreeMap<String, String>,
+) -> bool {
+    let Some(value) = object.get_mut(field) else {
+        return false;
+    };
+    let Some(original) = value
+        .as_str()
+        .and_then(|id| restore.get(&format!("{field}:{id}")))
+    else {
+        return false;
+    };
+    *value = Value::String(original.clone());
+    true
 }
 
 #[cfg(test)]
@@ -831,6 +882,49 @@ mod tests {
         .expect("original metadata JSON");
         for &field in NODE_REFERENCE_FIELDS {
             assert_eq!(restored[field], original_turn[field], "{field}");
+        }
+    }
+    #[test]
+    fn response_restore_is_limited_to_protocol_paths() {
+        let restore = BTreeMap::from([
+            ("thread_id:upstream-thread".into(), "client-thread".into()),
+            ("turn_id:upstream-turn".into(), "client-turn".into()),
+        ]);
+        let opaque = json!({"thread_id":"upstream-thread","turn_id":"upstream-turn"});
+        let mut response = json!({
+            "id":"resp_keep", "previous_response_id":"resp_previous",
+            "client_metadata": {"thread_id":"upstream-thread","custom":opaque,
+                "x-codex-turn-metadata":json!({"turn_id":"upstream-turn","custom":opaque}).to_string()},
+            "text":{"format":{"type":"json_schema","schema":{"const":opaque}}},
+            "tools":[{"parameters":{"default":opaque}}],
+            "output":[{"id":"fc_keep","call_id":"call_keep","type":"function_call",
+                "arguments":opaque.to_string(), "content":[opaque],
+                "internal_chat_message_metadata_passthrough":{"turn_id":"upstream-turn","custom":opaque}}]
+        });
+        let original = response.clone();
+        restore_account_session_identity(&mut response, &restore);
+        assert_eq!(response["client_metadata"]["thread_id"], "client-thread");
+        let turn: Value = serde_json::from_str(
+            response["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("turn"),
+        )
+        .expect("JSON");
+        assert_eq!(turn["turn_id"], "client-turn");
+        assert_eq!(turn["custom"], opaque);
+        assert_eq!(response["client_metadata"]["custom"], opaque);
+        assert_eq!(response["text"], original["text"]);
+        assert_eq!(response["tools"], original["tools"]);
+        let mut expected_item = original["output"][0].clone();
+        expected_item["internal_chat_message_metadata_passthrough"]["turn_id"] =
+            json!("client-turn");
+        assert_eq!(response["output"][0], expected_item);
+        assert_eq!(response["id"], "resp_keep");
+        assert_eq!(response["previous_response_id"], "resp_previous");
+        for kind in ["response.output_item.added", "response.output_item.done"] {
+            let mut event = json!({"type":kind,"item":original["output"][0]});
+            restore_account_session_identity(&mut event, &restore);
+            assert_eq!(event["item"], expected_item);
         }
     }
 }

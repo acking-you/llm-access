@@ -934,8 +934,30 @@ fn increasing_window_keeps_prior_exposure_and_disabling_keeps_bindings() {
         .expect("capacity test fixture")
         .expect("capacity test fixture");
     assert_eq!(assignment, root.assignment);
-    assert!(sessions
+    let unlimited = sessions
         .reserve(&route, &input("unlimited"), now)
         .expect("capacity test fixture")
+        .expect("disabled packing still retains identity and response ownership");
+    assert!(!unlimited.assignment.synthetic_subagent);
+    assert!(unlimited.assignment.parent_thread_id.is_none());
+    unlimited.mark_sent(now);
+    unlimited.remember_response(&serde_json::json!({"response":{"id":"resp-unlimited"}}));
+    let continuation = SessionInput {
+        continuation: true,
+        previous_response_id: Some("resp-unlimited".into()),
+        ..input("unlimited")
+    };
+    assert_eq!(sessions.continuation_identity(&continuation), Some(route.rpm_identity.clone()));
+    assert!(sessions
+        .continuation_identity(&SessionInput {
+            owner: "other-key".into(),
+            ..continuation.clone()
+        })
+        .is_none());
+    assert!(sessions
+        .continuation_identity(&SessionInput {
+            thread: "other-thread".into(),
+            ..continuation
+        })
         .is_none());
 }

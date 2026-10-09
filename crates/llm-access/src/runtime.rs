@@ -1963,6 +1963,14 @@ impl UsageAccountingControlStore {
 #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
 #[async_trait]
 impl ControlStore for UsageAccountingControlStore {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        self.control_store
+            .resolve_codex_identity_aliases(proposed)
+            .await
+    }
     fn reserve_usage_request(
         &self,
         bytes: usize,
@@ -2494,6 +2502,12 @@ mod tests {
     #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
     #[async_trait::async_trait]
     impl ControlStore for StaticControlStore {
+        async fn resolve_codex_identity_aliases(
+            &self,
+            proposed: &[llm_access_core::store::CodexIdentityAlias],
+        ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+            Ok(proposed.to_vec())
+        }
         async fn load_codex_session_snapshots(
             &self,
         ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {

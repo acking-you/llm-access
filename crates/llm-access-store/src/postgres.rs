@@ -934,6 +934,45 @@ fn now_ms() -> i64 {
 
 #[async_trait]
 impl ControlStore for PostgresControlRepository {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[core_store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<core_store::CodexIdentityAlias>> {
+        anyhow::ensure!(proposed.len() <= 4096, "too many Codex identity aliases");
+        if proposed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let payload = serde_json::to_value(proposed)?;
+        let client = self.connect_fresh_client().await?;
+        // Sort inserts to avoid lock-order inversions between overlapping
+        // batches. A separate SELECT sees concurrent conflict winners after
+        // INSERT waits for them; a single CTE would use an older MVCC snapshot.
+        client
+            .execute(
+                "INSERT INTO llm_codex_identity_aliases (fingerprint, id)
+             SELECT fingerprint, id::uuid FROM jsonb_to_recordset($1::jsonb)
+             AS proposed(fingerprint TEXT, id TEXT) ORDER BY fingerprint
+             ON CONFLICT (fingerprint) DO NOTHING",
+                &[&payload],
+            )
+            .await?;
+        Ok(client
+            .query(
+                "SELECT aliases.fingerprint, aliases.id::text AS id
+             FROM llm_codex_identity_aliases aliases
+             JOIN jsonb_to_recordset($1::jsonb) AS proposed(fingerprint TEXT)
+             USING (fingerprint) ORDER BY aliases.fingerprint",
+                &[&payload],
+            )
+            .await?
+            .into_iter()
+            .map(|row| core_store::CodexIdentityAlias {
+                fingerprint: row.get("fingerprint"),
+                id: row.get("id"),
+            })
+            .collect())
+    }
+
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<core_store::CodexSessionSnapshot>> {
@@ -1160,6 +1199,8 @@ mod tests {
         client
             .batch_execute(
                 "TRUNCATE TABLE
+                    llm_codex_identity_aliases,
+                    llm_codex_session_snapshots,
                     llm_codex_reset_credit_attempts,
                     llm_moderation_banned_sessions,
                     llm_moderation_allowlist_keywords,

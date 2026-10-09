@@ -266,6 +266,7 @@ impl CodexSessionCapacity {
             .restored
             .get_or_try_init(|| async {
                 let snapshots = store.load_codex_session_snapshots().await?;
+                Self::import_identity_aliases(store, &snapshots).await?;
                 let bindings = self.restore_snapshots(snapshots, Instant::now(), wall_ms())?;
                 let mut status = self.persistence.lock();
                 status.restored_at_ms = Some(wall_ms());
@@ -285,6 +286,67 @@ impl CodexSessionCapacity {
             .expect("session persistence status");
         status["identity_cache"] = self.identities.diagnostics();
         status
+    }
+
+    async fn import_identity_aliases(
+        store: &dyn ControlStore,
+        snapshots: &[CodexSessionSnapshot],
+    ) -> anyhow::Result<()> {
+        use llm_access_codex::request::codex_account_node_alias;
+        let mut aliases = std::collections::BTreeMap::new();
+        let mut admitted = std::collections::BTreeMap::new();
+        for snapshot in snapshots {
+            if snapshot.kind == CodexSessionSnapshotKind::IdentityCache {
+                let cache: CodexIdentityCacheSnapshot =
+                    serde_json::from_value(snapshot.state.clone())?;
+                for alias in cache.aliases()? {
+                    aliases.insert(alias.fingerprint.clone(), alias);
+                }
+            } else {
+                let account: PersistedAccount = serde_json::from_value(snapshot.state.clone())?;
+                anyhow::ensure!(account.version == 1, "unsupported Codex session snapshot version");
+                for binding in account.bindings {
+                    let alias = codex_account_node_alias(
+                        &snapshot.account_identity,
+                        &binding.key.1,
+                        &binding.key.2,
+                        &binding.assignment.thread_id,
+                    )?;
+                    if let Some(old) = admitted.insert(alias.fingerprint.clone(), alias.clone()) {
+                        anyhow::ensure!(old == alias, "conflicting admitted Codex identities");
+                    }
+                }
+            }
+        }
+        // Already exposed bindings take precedence over an evicted/reallocated
+        // legacy cache row. Backfill before admitting any new requests.
+        aliases.extend(admitted.clone());
+        let aliases = aliases.into_values().collect::<Vec<_>>();
+        for batch in aliases.chunks(llm_access_codex::request::MAX_REQUEST_IDENTITY_REFERENCES) {
+            let canonical_rows = store.resolve_codex_identity_aliases(batch).await?;
+            let mut expected: HashSet<_> = batch
+                .iter()
+                .map(|alias| alias.fingerprint.as_str())
+                .collect();
+            anyhow::ensure!(
+                canonical_rows.len() == expected.len(),
+                "incomplete Codex identity import"
+            );
+            for canonical in canonical_rows {
+                anyhow::ensure!(
+                    expected.remove(canonical.fingerprint.as_str()),
+                    "invalid Codex identity import fingerprint"
+                );
+                uuid::Uuid::parse_str(&canonical.id)?;
+                if let Some(expected) = admitted.get(&canonical.fingerprint) {
+                    anyhow::ensure!(
+                        *expected == canonical,
+                        "Codex identity ledger conflicts with an admitted binding"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn restore_snapshots(

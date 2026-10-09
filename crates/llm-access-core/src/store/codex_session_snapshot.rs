@@ -3,6 +3,16 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Immutable account/key-scoped alias. Only a SHA-256 fingerprint is stored;
+/// original client identifiers and credentials never enter the ledger.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodexIdentityAlias {
+    /// Lowercase hexadecimal SHA-256 of the domain and length-delimited scope.
+    pub fingerprint: String,
+    /// Canonical UUID; newly allocated aliases use UUIDv7.
+    pub id: String,
+}
+
 /// Snapshot payload namespace, separate from upstream account names.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

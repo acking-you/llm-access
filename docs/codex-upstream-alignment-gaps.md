@@ -353,3 +353,17 @@ ultrafast/long_context_ultrafast 档位。6 倍依据 API token 价格，不混�
 固定上游：[client.rs](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/core/src/client.rs)、
 [Responses 类型](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/codex-api/src/common.rs)、
 [历史类型](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/protocol/src/models.rs)。
+
+## 13. ID 生命周期与还原边界（2026-10-09）
+
+继续对照 Codex `2351d9e1b6` 后修复三项边界：
+
+- 显式 ID 的 UUID 映射改为持久化台账（迁移 121）。LRU/TTL 只决定热缓存命中；新增映射先落库再发送。旧缓存及已准入 thread 别名在恢复屏障内导入；缓存淘汰、停机或并发冷启动不再让同一个 turn/context-window 变号。
+- `max_root_sessions=0` 只关闭打包，仍记录绑定和响应归属。WebSocket 首帧与后续帧都拒绝不属于当前账号和线程的 `previous_response_id`。
+- 响应 ID 还原改为协议路径白名单，不递归修改 JSON Schema、工具内容或普通业务 JSON。原生 item/call/response ID 保留原值。
+
+验证入口：`provider/tests/codex_identity_ledger.rs`（冷热缓存、恢复、落库失败、本地 HTTP）、`provider/tests/codex_alignment.rs`（关闭打包时的真实 WS 续接与非法引用）、`postgres/tests/session_capacity_tests.rs`（隔离数据库并发与重连）、`account_session_identity.rs`（metadata 与业务 JSON 边界）。账号隔离、每账号 installation 和显式配置的会话打包策略继续保留。
+
+大请求的 ID 投影继续在受限 CPU 工作线程执行；台账 I/O 单独异步等待，不持有缓存锁或 CPU 工作许可。
+
+最终本地验证：`cargo test --workspace --offline --locked --jobs 4` 共 3,492 项通过、0 失败，4 项原有忽略用例（3 项需要 Valkey、1 项手动基准）；Postgres 使用隔离实例，新增并发/重连用例实际通过。`cargo clippy --workspace --all-targets --offline --locked --jobs 4 -- -D warnings` 通过。

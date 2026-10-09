@@ -1250,6 +1250,12 @@ mod tests {
 
     #[async_trait]
     impl ControlStore for EmptyStore {
+        async fn resolve_codex_identity_aliases(
+            &self,
+            proposed: &[llm_access_core::store::CodexIdentityAlias],
+        ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+            Ok(proposed.to_vec())
+        }
         async fn load_codex_session_snapshots(
             &self,
         ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {

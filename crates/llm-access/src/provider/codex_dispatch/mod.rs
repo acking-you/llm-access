@@ -12,7 +12,7 @@
 //!                         -> classify recoverable error -> cooldown/failover
 //! ```
 
-mod cpu;
+pub(super) mod cpu;
 mod diagnostics;
 pub(super) mod dispatch;
 pub(super) mod fallback;

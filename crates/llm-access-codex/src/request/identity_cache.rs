@@ -1,20 +1,22 @@
-//! Bounded, durable UUIDv7 aliases for client-chosen identities. Fingerprints
-//! identify cache entries only; they are never used as upstream UUIDs.
+//! Bounded hot cache for UUIDv7 aliases. Explicit aliases are committed to the
+//! immutable control-store ledger before use; only derived identities expire.
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use llm_access_core::store::{CodexIdentityAlias, ControlStore};
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::error::{bad_request, CodexGatewayResult};
+use crate::error::{bad_request, internal_error, CodexGatewayResult};
 
-/// Hard ceiling for in-memory and persisted alias entries.
+/// Hard ceiling for the hot cache and its acceleration snapshot, not the
+/// ledger.
 pub const MAX_IDENTITY_CACHE_ENTRIES: usize = 65_536;
 /// Maximum distinct aliases held by one request during projection.
 pub const MAX_REQUEST_IDENTITY_REFERENCES: usize = 4_096;
@@ -22,9 +24,10 @@ pub const MAX_REQUEST_IDENTITY_REFERENCES: usize = 4_096;
 /// Capacity and sliding idle expiry, shared with account-affinity settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexIdentityCacheConfig {
-    /// Zero disables retention between requests; clamped to the hard ceiling.
+    /// Zero disables hot-cache retention; ledger-backed identity remains
+    /// stable.
     pub max_entries: usize,
-    /// Idle lifetime of explicit/account-scoped aliases (at most seven days).
+    /// Hot-cache idle lifetime of explicit aliases (at most seven days).
     pub session_ttl: Duration,
     /// Idle lifetime of identities derived from generic client requests.
     pub derived_ttl: Duration,
@@ -63,6 +66,7 @@ impl CodexIdentityCacheConfig {
 struct Entry {
     id: Uuid,
     derived: bool,
+    durable: bool,
     seen: Instant,
 }
 
@@ -73,9 +77,9 @@ struct Inner {
 }
 
 /// Process-owned, synchronized cache containing only fingerprints and UUIDs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CodexIdentityCache {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl Default for CodexIdentityCache {
@@ -89,12 +93,12 @@ impl CodexIdentityCache {
     pub fn new(config: CodexIdentityCacheConfig) -> Self {
         let config = config.normalized();
         Self {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 entries: LruCache::new(
                     NonZeroUsize::new(config.max_entries.max(1)).expect("positive capacity"),
                 ),
                 config,
-            }),
+            })),
         }
     }
 
@@ -126,32 +130,39 @@ impl CodexIdentityCache {
 
     /// A request keeps its own small alias set, so eviction, disabled caching,
     /// or a runtime config change cannot split repeated references mid-request.
-    pub fn scope(&self) -> CodexIdentityScope<'_> {
+    pub fn scope(&self) -> CodexIdentityScope {
         CodexIdentityScope {
-            cache: self,
+            cache: self.clone(),
             local: HashMap::new(),
+            pending: HashMap::new(),
         }
     }
 
-    fn resolve(&self, key: [u8; 32], derived: bool, now: Instant) -> Uuid {
+    fn resolve_entry(&self, key: [u8; 32], derived: bool, now: Instant) -> (Uuid, bool) {
         let mut inner = self.inner.lock().expect("identity cache");
         let ttl = inner.config.ttl(derived);
         if inner.config.max_entries == 0 || ttl.is_zero() {
-            return Uuid::now_v7();
+            return (Uuid::now_v7(), false);
         }
         if let Some(entry) = inner.entries.get_mut(&key) {
             if entry.derived == derived && now.saturating_duration_since(entry.seen) < ttl {
                 entry.seen = now;
-                return entry.id;
+                return (entry.id, entry.durable);
             }
         }
         let id = Uuid::now_v7();
         inner.entries.put(key, Entry {
             id,
             derived,
+            durable: false,
             seen: now,
         });
-        id
+        (id, false)
+    }
+
+    #[cfg(test)]
+    fn resolve(&self, key: [u8; 32], derived: bool, now: Instant) -> Uuid {
+        self.resolve_entry(key, derived, now).0
     }
 
     /// Capture unexpired entries in MRU order with portable wall timestamps.
@@ -169,6 +180,7 @@ impl CodexIdentityCache {
                 key: *key,
                 id: entry.id,
                 derived: entry.derived,
+                durable: entry.durable,
                 seen_ms: wall_ms.saturating_sub(
                     now.saturating_duration_since(entry.seen)
                         .as_millis()
@@ -194,8 +206,7 @@ impl CodexIdentityCache {
     }
 
     /// Validate before publishing; a corrupt snapshot cannot partially replace
-    /// a live cache. Old sent v5 bindings are owned by session admission, not
-    /// by this cache of newly generated v7 identities.
+    /// a live cache. Retained legacy v5 aliases remain valid; new IDs use v7.
     pub fn restore(
         &self,
         snapshot: CodexIdentityCacheSnapshot,
@@ -211,7 +222,7 @@ impl CodexIdentityCache {
             snapshot
                 .rows
                 .iter()
-                .all(|row| row.id.get_version_num() == 7),
+                .all(|row| row.durable || matches!(row.id.get_version_num(), 5 | 7)),
             "invalid Codex identity cache UUID"
         );
         let mut inner = self.inner.lock().expect("identity cache");
@@ -235,6 +246,9 @@ impl CodexIdentityCache {
             entries.put(row.key, Entry {
                 id: row.id,
                 derived: row.derived,
+                // Restoring a cache is not proof that an alias was committed.
+                // The first request reconciles it against the ledger.
+                durable: false,
                 seen,
             });
         }
@@ -258,21 +272,47 @@ pub struct CodexIdentityCacheSnapshot {
     rows: Vec<SnapshotEntry>,
 }
 
+impl CodexIdentityCacheSnapshot {
+    /// Import all retained explicit aliases when upgrading from cache-only
+    /// persistence, including rows whose hot-cache TTL has elapsed.
+    pub fn aliases(&self) -> anyhow::Result<Vec<CodexIdentityAlias>> {
+        anyhow::ensure!(self.version == 1, "unsupported Codex identity cache snapshot");
+        anyhow::ensure!(
+            self.rows.len() <= MAX_IDENTITY_CACHE_ENTRIES,
+            "identity snapshot too large"
+        );
+        self.rows
+            .iter()
+            .filter(|row| !row.derived)
+            .map(|row| {
+                anyhow::ensure!(
+                    row.durable || matches!(row.id.get_version_num(), 5 | 7),
+                    "invalid identity cache UUID"
+                );
+                Ok(alias(row.key, row.id))
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SnapshotEntry {
     key: [u8; 32],
     id: Uuid,
     derived: bool,
+    #[serde(default)]
+    durable: bool,
     seen_ms: i64,
 }
 
 /// Request-local aliases remain consistent during global eviction.
-pub struct CodexIdentityScope<'a> {
-    cache: &'a CodexIdentityCache,
+pub struct CodexIdentityScope {
+    cache: CodexIdentityCache,
     local: HashMap<[u8; 32], Uuid>,
+    pending: HashMap<[u8; 32], Uuid>,
 }
 
-impl CodexIdentityScope<'_> {
+impl CodexIdentityScope {
     /// Resolve a length-delimited identity, allocating UUIDv7 on a cache miss.
     pub fn resolve(&mut self, parts: &[&str], derived: bool) -> CodexGatewayResult<String> {
         let key = fingerprint(parts);
@@ -282,7 +322,10 @@ impl CodexIdentityScope<'_> {
         if self.local.len() >= MAX_REQUEST_IDENTITY_REFERENCES {
             return Err(bad_request("Too many Codex identity references in one request"));
         }
-        let id = self.cache.resolve(key, derived, Instant::now());
+        let (id, durable) = self.cache.resolve_entry(key, derived, Instant::now());
+        if !derived && !durable {
+            self.pending.insert(key, id);
+        }
         self.local.insert(key, id);
         Ok(id.to_string())
     }
@@ -297,9 +340,8 @@ impl CodexIdentityScope<'_> {
         self.resolve(&["account-node", account, owner, node], false)
     }
 
-    /// An admitted/persisted assignment is authoritative even if its cache
-    /// entry expired. Seeds remain request-local and never resurrect old UUIDs
-    /// in the cache used to allocate new sessions.
+    /// Keep an admitted assignment authoritative within a request. Persisted
+    /// bindings are imported into the ledger before admission starts.
     pub fn seed_node(
         &mut self,
         account: &str,
@@ -313,8 +355,89 @@ impl CodexIdentityScope<'_> {
         }
         let id = Uuid::parse_str(id).map_err(|_| bad_request("Invalid admitted Codex identity"))?;
         self.local.insert(key, id);
+        self.pending.remove(&key);
         Ok(())
     }
+
+    /// Commit all new explicit aliases before sending the request. A concurrent
+    /// writer or a cold cache can return an older canonical UUID; in that case
+    /// the caller must rebuild its projection from the original request using
+    /// this same scope. No mutex is held over database I/O.
+    pub async fn persist(&mut self, store: &dyn ControlStore) -> CodexGatewayResult<bool> {
+        if self.pending.is_empty() {
+            return Ok(false);
+        }
+        let proposed: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(key, id)| alias(*key, *id))
+            .collect();
+        let canonical = store
+            .resolve_codex_identity_aliases(&proposed)
+            .await
+            .map_err(|error| internal_error("persist Codex identity aliases", error))?;
+        let expected: HashMap<_, _> = self
+            .pending
+            .keys()
+            .map(|key| (hex_key(key), *key))
+            .collect();
+        let mut resolved = HashMap::new();
+        for row in canonical {
+            let key = expected.get(&row.fingerprint).ok_or_else(|| {
+                internal_error("resolve Codex identity", "unexpected fingerprint")
+            })?;
+            let id = Uuid::parse_str(&row.id)
+                .map_err(|error| internal_error("resolve Codex identity UUID", error))?;
+            if resolved.insert(*key, id).is_some() {
+                return Err(internal_error("resolve Codex identity", "duplicate fingerprint"));
+            }
+        }
+        if resolved.len() != expected.len() {
+            return Err(internal_error("resolve Codex identity", "incomplete ledger result"));
+        }
+        let mut changed = false;
+        let now = Instant::now();
+        let mut inner = self.cache.inner.lock().expect("identity cache");
+        for (key, id) in resolved {
+            changed |= self.local.insert(key, id) != Some(id);
+            if inner.config.max_entries > 0 && !inner.config.session_ttl.is_zero() {
+                inner.entries.put(key, Entry {
+                    id,
+                    derived: false,
+                    durable: true,
+                    seen: now,
+                });
+            }
+        }
+        self.pending.clear();
+        Ok(changed)
+    }
+}
+
+/// Seed a historical admitted node into the immutable alias ledger.
+pub fn codex_account_node_alias(
+    account: &str,
+    owner: &str,
+    node: &str,
+    id: &str,
+) -> anyhow::Result<CodexIdentityAlias> {
+    Ok(alias(fingerprint(&["account-node", account, owner, node]), Uuid::parse_str(id)?))
+}
+
+fn alias(key: [u8; 32], id: Uuid) -> CodexIdentityAlias {
+    CodexIdentityAlias {
+        fingerprint: hex_key(&key),
+        id: id.to_string(),
+    }
+}
+
+fn hex_key(key: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(64);
+    for byte in key {
+        write!(output, "{byte:02x}").expect("write to String");
+    }
+    output
 }
 
 fn fingerprint(parts: &[&str]) -> [u8; 32] {

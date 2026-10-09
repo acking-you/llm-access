@@ -626,6 +626,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_protocol_0162",
         sql: include_str!("../migrations/postgres/0120_codex_protocol_0162.sql"),
     },
+    SqlMigration {
+        version: 121,
+        name: "codex_identity_ledger",
+        sql: include_str!("../migrations/postgres/0121_codex_identity_ledger.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

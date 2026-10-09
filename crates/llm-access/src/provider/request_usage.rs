@@ -256,6 +256,12 @@ pub(super) struct RequestUsageStore {
 }
 #[async_trait]
 impl ControlStore for RequestUsageStore {
+    async fn resolve_codex_identity_aliases(
+        &self,
+        proposed: &[llm_access_core::store::CodexIdentityAlias],
+    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+        self.inner.resolve_codex_identity_aliases(proposed).await
+    }
     async fn load_codex_session_snapshots(
         &self,
     ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
@@ -587,6 +593,12 @@ mod tests {
         }
         #[async_trait]
         impl ControlStore for Store {
+            async fn resolve_codex_identity_aliases(
+                &self,
+                proposed: &[llm_access_core::store::CodexIdentityAlias],
+            ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
+                Ok(proposed.to_vec())
+            }
             async fn reserve_usage_request_wait(
                 &self,
                 bytes: usize,

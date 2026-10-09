@@ -6,7 +6,7 @@ see [Codex 会话身份映射与账号路由](codex-identity-routing.md).
 Configure each account in **Codex accounts → account settings → 会话容量**.
 The default is a **five-root soft target and a 600-second activity window**,
 with existing roots' direct child positions filled first. The target does not
-reject requests or preallocate roots. Set `max_root_sessions: 0` to disable new packing bindings.
+reject requests or preallocate roots. Set `max_root_sessions: 0` to disable packing. Identity leases and response-ownership validation remain enabled.
 Migration 83 updates missing policies and policies exactly equal to the old
 disabled default (`0 / 600 / false / 8 / 32`); customized policies are retained.
 This is a one-time backfill, so a subsequent explicit opt-out stays disabled.
@@ -112,27 +112,29 @@ retained until released. Known response IDs expire 24 hours after observation.
 The exposure ledger also retains 24 hours so increasing a configured window does not forget recent
 starts. Migration 97 adds durable session snapshots: every 30 seconds and on
 graceful shutdown, preserve wire identities, response ownership and root lifecycle.
-Migration 117 adds a separate typed identity-cache snapshot to the same atomic transaction.
-The first HTTP, fallback or WebSocket identity resolution waits for restore; failure
-returns `session_restore_failed` (500) and subsequent requests can retry restoration. Already-sent assignments
-(including older v5 identities) remain authoritative until their binding expires.
-New identities always use v7. During the first upgrade, generic clients whose
-identity was only content-derived have no preexisting UUID-cache snapshot and
-receive a new alias; explicit client IDs can still locate their sent bindings. Like Kiro anchors, retention is bounded:
+Migration 117 adds a typed hot-cache snapshot. Migration 121 adds the immutable
+`llm_codex_identity_aliases` ledger, keyed only by scope fingerprints. Explicit
+aliases are committed before the first upstream send; cold-cache proposals resolve
+to existing IDs instead of changing the identity. The first restore imports
+retained legacy cache aliases and admitted thread IDs into this ledger. Historical
+aliases already missing from old snapshots cannot be recovered.
 
-- `codex_session_affinity_max_entries`: default 20,000; the shared UUID cache
-  has a hard ceiling of 65,536 entries and uses LRU eviction. This is a separate
-  budget from the account-affinity cache with the same configured limit.
-- `codex_session_affinity_ttl_seconds`: default six hours of inactivity;
-  `codex_fallback_affinity_ttl_seconds`: default 30 minutes for content-derived
-  roots. Identity-cache TTLs are capped at seven days; zero capacity/TTL disables
-  the corresponding cross-request retention. Account-affinity switches only
-  control account selection, not identity isolation.
-- A request memoizes at most 4,096 identity references, so eviction during a
-  projection cannot split repeated references; exceeding this limit returns 400.
-- Snapshots retain only fixed-size fingerprints, UUIDs and expiry timestamps.
-  UUIDs can change after eviction/expiry unless an admitted session still owns
-  the binding. A sudden crash can lose changes since the last 30-second snapshot.
+The first HTTP, fallback or WebSocket identity resolution waits for restore;
+failure returns `session_restore_failed` (500). A ledger lookup/write failure
+also fails before upstream dispatch. New identities use v7; retained legacy IDs
+remain unchanged. The hot-cache budget is independent of durable identity:
+
+- `codex_session_affinity_max_entries`: default 20,000; hard ceiling 65,536,
+  with LRU eviction. Zero disables this accelerator, not the ledger.
+- `codex_session_affinity_ttl_seconds`: default six hours of cache inactivity;
+  expiry queries the ledger again. Explicit aliases do not expire with this TTL.
+- `codex_fallback_affinity_ttl_seconds`: default 30 minutes for generic,
+  content-derived identities, which still have a bounded compatibility lifetime.
+- A request memoizes at most 4,096 identity references; exceeding this bound
+  returns 400. Body/header references use one canonical assignment per request.
+- Runtime snapshots still retain bindings, response ownership and packing state;
+  a crash can lose their latest 30 seconds. Explicit aliases are already committed
+  and do not depend on that snapshot interval.
 
 The local Codex CLI comparison is revision `17a9df60e4` (2026-09-29):
 thread, turn and context-window IDs use v7; installation IDs remain v4;

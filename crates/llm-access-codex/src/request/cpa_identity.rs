@@ -44,7 +44,7 @@ pub fn apply_cpa_request_identity(
     prepared: &mut PreparedGatewayRequest,
     caller_id: &str,
     headers: &HeaderMap,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     apply_cpa_request_identity_inner(prepared, caller_id, headers, None, ids)
 }
@@ -56,7 +56,7 @@ pub fn apply_cpa_execution_request_identity(
     caller_id: &str,
     headers: &HeaderMap,
     execution_session_id: &str,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     apply_cpa_request_identity_inner(prepared, caller_id, headers, Some(execution_session_id), ids)
 }
@@ -66,7 +66,7 @@ fn apply_cpa_request_identity_inner(
     caller_id: &str,
     headers: &HeaderMap,
     execution_session_id: Option<&str>,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     let mut upstream = serde_json::from_slice::<Value>(&prepared.request_body)
         .map_err(|err| internal_error("failed to decode adapted CPA request", err))?;
@@ -176,7 +176,7 @@ fn apply_openai_chat_fallback(
     prepared: &mut PreparedGatewayRequest,
     mut upstream: Value,
     caller_id: &str,
-    ids: &mut CodexIdentityScope<'_>,
+    ids: &mut CodexIdentityScope,
 ) -> CodexGatewayResult<()> {
     if prepared.response_adapter != GatewayResponseAdapter::ChatCompletions {
         return Ok(());

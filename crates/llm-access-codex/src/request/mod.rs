@@ -34,7 +34,8 @@ mod headers;
 mod identity;
 mod identity_cache;
 pub use identity_cache::{
-    CodexIdentityCache, CodexIdentityCacheConfig, CodexIdentityCacheSnapshot, CodexIdentityScope,
+    codex_account_node_alias, CodexIdentityCache, CodexIdentityCacheConfig,
+    CodexIdentityCacheSnapshot, CodexIdentityScope, MAX_REQUEST_IDENTITY_REFERENCES,
 };
 mod installation_identity;
 mod last_message;

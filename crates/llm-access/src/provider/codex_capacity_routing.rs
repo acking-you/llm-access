@@ -169,13 +169,7 @@ pub(super) async fn select_capacity_route(
     if input.is_some() {
         restore_session_identities(sessions, store, meta, selection.endpoint).await?;
     }
-    let Some(input) = input.filter(|input| {
-        input.class == SessionClass::InternalReview
-            || routes
-                .iter()
-                .any(|route| route.session_capacity.max_root_sessions > 0)
-            || sessions.bound_identity(input).is_some()
-    }) else {
+    let Some(input) = input else {
         return super::codex_admission::admit(
             super::codex_admission::AdmissionRequest {
                 limiter,
@@ -263,7 +257,31 @@ pub(super) async fn select_capacity_route(
             meta,
         )
         .await?;
-        match sessions.reserve(&route, input, Instant::now()) {
+        let mut ids = sessions.identities.scope();
+        let identity_result = async {
+            sessions.seed_bound_identity_nodes(&mut ids, &route.rpm_identity, input, None)?;
+            llm_access_codex::request::CodexAccountSessionIdentity::allocate(
+                &mut ids,
+                &route.rpm_identity,
+                &input.owner,
+                &input.root,
+                &input.thread,
+                input.parent.as_deref(),
+            )?;
+            ids.persist(store).await?;
+            Ok::<(), llm_access_codex::error::CodexGatewayError>(())
+        }
+        .await;
+        if let Err(error) = identity_result {
+            meta.capture_error_class("identity_persistence_failed");
+            return Err(codex_surface_error_response_with_code(
+                selection.endpoint,
+                error.status,
+                &error.message,
+                Some("identity_persistence_failed"),
+            ));
+        }
+        match sessions.reserve_with_identities(&route, input, Instant::now(), &mut ids) {
             Ok(lease) => {
                 if let Some(lease) = &lease {
                     if let Some(rotation) = &lease.rotation {
@@ -365,7 +383,7 @@ pub(super) fn reserve_account_rpm(
 
 /// Restore before allocating any UUID, including generic/fallback requests.
 pub(super) async fn restore_session_identities(
-    sessions: &CodexSessionCapacity,
+    sessions: &Arc<CodexSessionCapacity>,
     store: &dyn llm_access_core::store::ControlStore,
     meta: &mut ProviderUsageMetadata,
     endpoint: &str,
@@ -406,16 +424,19 @@ pub(super) async fn restore_session_identities(
 /// Project each attempt from its original client request. Session admission may
 /// supply a mounted identity; disabling capacity must not disable account
 /// isolation. Only typed identity fields are retained in the usage summary.
-pub(super) fn project_account_identity(
+pub(super) async fn project_account_identity(
     prepared: &mut PreparedGatewayRequest,
     headers: &HeaderMap,
     route: &ProviderCodexRoute,
-    owner: &str,
     input: Option<&SessionInput>,
     meta: &mut ProviderUsageMetadata,
-    sessions: &CodexSessionCapacity,
+    sessions: &Arc<CodexSessionCapacity>,
+    store: &dyn llm_access_core::store::ControlStore,
 ) -> llm_access_codex::error::CodexGatewayResult<()> {
     use llm_access_codex::request::CodexAccountSessionIdentity;
+    let Some(owner) = input.map(|input| input.owner.as_str()) else {
+        return Ok(());
+    };
     let mut ids = sessions.identities.scope();
     if let Some(input) = input {
         sessions.seed_bound_identity_nodes(
@@ -443,10 +464,10 @@ pub(super) fn project_account_identity(
             })
         })
         .transpose()?;
-    let Some(assignment) = assignment else {
+    let Some(mut assignment) = assignment else {
         return Ok(());
     };
-    if let Some(input) = input {
+    if let Some(input) = input.filter(|_| meta.session_lease.is_some()) {
         // Sent bindings outlive LRU eviction and are authoritative after restore.
         if !assignment.synthetic_subagent && input.parent.is_none() {
             ids.seed_node(&route.rpm_identity, owner, &input.root, &assignment.session_id)?;
@@ -456,14 +477,39 @@ pub(super) fn project_account_identity(
             ids.seed_node(&route.rpm_identity, owner, parent, mapped)?;
         }
     }
-    llm_access_codex::request::apply_account_session_identity(
-        prepared,
-        headers,
-        &assignment,
-        &route.rpm_identity,
-        owner,
-        &mut ids,
-    )?;
+    let original = prepared.clone();
+    let (mut projected, mut ids) = project_identity_body(
+        original.clone(),
+        headers.clone(),
+        assignment.clone(),
+        route.rpm_identity.clone(),
+        owner.to_string(),
+        ids,
+    )
+    .await?;
+    if ids.persist(store).await? {
+        // A cold cache or concurrent writer can resolve to an existing UUID.
+        // Rebuild from the original using the same canonical request scope.
+        if let Some(input) = input.filter(|_| meta.session_lease.is_none()) {
+            assignment = CodexAccountSessionIdentity::allocate(
+                &mut ids,
+                &route.rpm_identity,
+                owner,
+                &input.root,
+                &input.thread,
+                input.parent.as_deref(),
+            )?;
+        }
+        (projected, _) = project_identity_body(
+            original,
+            headers.clone(),
+            assignment.clone(),
+            route.rpm_identity.clone(),
+            owner.to_string(),
+            ids,
+        )
+        .await?;
+    }
     let previous = meta
         .routing_diagnostics_json
         .as_deref()
@@ -480,28 +526,37 @@ pub(super) fn project_account_identity(
                 .as_str()
                 .map(str::to_string)
         });
-    let mut body: Value =
-        serde_json::from_slice(&prepared.request_body).expect("validated projected request");
-    let body_token = body
-        .get("client_metadata")
-        .and_then(|metadata| metadata.get("x-codex-turn-state"))
-        .and_then(Value::as_str);
+    let sessions = Arc::clone(sessions);
+    let previous_account = previous.clone();
+    let account = route.rpm_identity.clone();
+    let owner = owner.to_string();
     let header_token = headers
         .get("x-codex-turn-state")
-        .and_then(|value| value.to_str().ok());
-    for token in [body_token, header_token].into_iter().flatten() {
-        prepared.strip_account_bound_turn_state |=
-            sessions.foreign_turn_state(owner, token, &route.rpm_identity, previous.as_deref());
-    }
-    if prepared.strip_account_bound_turn_state {
-        if let Some(metadata) = body
-            .get_mut("client_metadata")
-            .and_then(Value::as_object_mut)
-        {
-            metadata.remove("x-codex-turn-state");
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    *prepared = super::codex_dispatch::cpu::run(move || {
+        let mut body: Value =
+            serde_json::from_slice(&projected.request_body).expect("validated projected request");
+        let body_token = body
+            .get("client_metadata")
+            .and_then(|metadata| metadata.get("x-codex-turn-state"))
+            .and_then(Value::as_str);
+        for token in [body_token, header_token.as_deref()].into_iter().flatten() {
+            projected.strip_account_bound_turn_state |=
+                sessions.foreign_turn_state(&owner, token, &account, previous_account.as_deref());
         }
-        prepared.request_body = serde_json::to_vec(&body).expect("projected request").into();
-    }
+        if projected.strip_account_bound_turn_state {
+            if let Some(metadata) = body
+                .get_mut("client_metadata")
+                .and_then(Value::as_object_mut)
+            {
+                metadata.remove("x-codex-turn-state");
+            }
+            projected.request_body = serde_json::to_vec(&body).expect("projected request").into();
+        }
+        projected
+    })
+    .await?;
     let fields = prepared
         .account_identity_restore_map
         .iter()
@@ -522,4 +577,31 @@ pub(super) fn project_account_identity(
     append_routing_diagnostic_event(meta, "codex_session_events", event.clone());
     merge_routing_diagnostics_json(meta, &json!({"codex_identity_projection":event}).to_string());
     Ok(())
+}
+
+/// Keep large body traversal off the async scheduler. The owned scope survives
+/// both blocking workers and the ledger await without holding a cache lock.
+async fn project_identity_body(
+    mut prepared: PreparedGatewayRequest,
+    headers: HeaderMap,
+    assignment: llm_access_codex::request::CodexAccountSessionIdentity,
+    account: String,
+    owner: String,
+    mut ids: llm_access_codex::request::CodexIdentityScope,
+) -> llm_access_codex::error::CodexGatewayResult<(
+    PreparedGatewayRequest,
+    llm_access_codex::request::CodexIdentityScope,
+)> {
+    super::codex_dispatch::cpu::run(move || {
+        llm_access_codex::request::apply_account_session_identity(
+            &mut prepared,
+            &headers,
+            &assignment,
+            &account,
+            &owner,
+            &mut ids,
+        )?;
+        Ok((prepared, ids))
+    })
+    .await?
 }
