@@ -230,11 +230,7 @@ fn merge_admission(meta: &mut ProviderUsageMetadata, details: serde_json::Value)
 }
 
 #[derive(Clone)]
-pub(super) struct AdmissionRejection {
-    pub code: &'static str,
-    pub message: String,
-    pub retry_after_ms: u64,
-}
+pub(super) struct AdmissionRejection;
 
 fn refusal(
     request: &AdmissionRequest<'_>,
@@ -356,11 +352,7 @@ fn refusal(
         ),
     };
     super::usage_meta::capture_error_body(meta, &error_body);
-    response.extensions_mut().insert(AdmissionRejection {
-        code,
-        message,
-        retry_after_ms: wait.as_millis() as u64,
-    });
+    response.extensions_mut().insert(AdmissionRejection);
     response.extensions_mut().insert(survey.diagnostics.clone());
     response
 }

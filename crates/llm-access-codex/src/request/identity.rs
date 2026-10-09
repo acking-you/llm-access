@@ -51,6 +51,17 @@ pub fn resolve_codex_request_identity(
             let value: Value = serde_json::from_str(raw).map_err(|_| {
                 bad_request("client_metadata x-codex-turn-metadata must be valid JSON")
             })?;
+            // Flat and nested body metadata describe the same identity;
+            // unlike the session-id cache-routing header they must agree.
+            for field in ["session_id", "thread_id"] {
+                if let (Some(direct), Some(nested)) = (metadata.get(field), value.get(field)) {
+                    if direct != nested {
+                        return Err(bad_request(&format!(
+                            "conflicting Codex identity values for client_metadata {field}"
+                        )));
+                    }
+                }
+            }
             for (field, aliases) in [
                 ("session_id", &["session-id", "session_id"][..]),
                 ("thread_id", &["thread-id", "thread_id"][..]),

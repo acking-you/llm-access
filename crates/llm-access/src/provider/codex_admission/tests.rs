@@ -335,11 +335,7 @@ async fn mixed_pool_blockers_match_http_usage_and_websocket_rejection_metadata()
         let response = admit(request, &mut meta).await.err().expect("pool blocked");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key("retry-after"));
-        let rejection = response
-            .extensions()
-            .get::<AdmissionRejection>()
-            .expect("WS rejection")
-            .clone();
+        assert!(response.extensions().get::<AdmissionRejection>().is_some());
         let body = axum::body::to_bytes(response.into_body(), 8192)
             .await
             .expect("error body");
@@ -350,9 +346,10 @@ async fn mixed_pool_blockers_match_http_usage_and_websocket_rejection_metadata()
         } else {
             assert_eq!(body["error"]["code"], "server_is_overloaded");
         }
-        assert_eq!(rejection.code, "server_is_overloaded");
-        assert_eq!(body["error"]["message"], rejection.message);
-        assert_eq!(meta.error_message.as_deref(), Some(rejection.message.as_str()));
+        let message = body["error"]["message"]
+            .as_str()
+            .expect("rejection message");
+        assert_eq!(meta.error_message.as_deref(), Some(message));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
                 meta.error_body.as_deref().expect("usage error")
@@ -368,9 +365,9 @@ async fn mixed_pool_blockers_match_http_usage_and_websocket_rejection_metadata()
             "model quota cooldown",
             "account start interval",
         ] {
-            assert!(rejection.message.contains(&format!("{reason}: 1")), "{}", rejection.message);
+            assert!(message.contains(&format!("{reason}: 1")), "{message}");
         }
-        assert!(!rejection.message.contains("All compatible"));
+        assert!(!message.contains("All compatible"));
         let diagnostics: serde_json::Value = serde_json::from_str(
             meta.routing_diagnostics_json
                 .as_deref()

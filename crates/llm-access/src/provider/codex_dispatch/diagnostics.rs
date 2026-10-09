@@ -399,7 +399,7 @@ pub(super) fn codex_saved_upstream_failure_response(
         &error.message,
         error.surface_error_code(),
     );
-    if let Some(retry_after) = error.retry_after {
+    if let Some(retry_after) = error.remaining_retry_after() {
         if let Ok(value) =
             header::HeaderValue::from_str(&duration_ceil_seconds(retry_after).to_string())
         {

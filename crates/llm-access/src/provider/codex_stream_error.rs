@@ -109,11 +109,18 @@ fn stream_error_object(
     effective_status: StatusCode,
     error: &CodexClassifiedUpstreamError,
 ) -> Value {
-    json!({
+    let mut object = json!({
         "type": codex_error_type_for_status(effective_status),
         "message": error.message,
         "code": error.surface_error_code().map_or(Value::Null, Value::from),
-    })
+    });
+    if let Some(delay) = error.remaining_retry_after() {
+        let seconds = delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() > 0));
+        object["headers"] = json!({"retry-after": seconds.to_string()});
+    }
+    object
 }
 
 fn encode_sse_event(event: &str, payload: &Value) -> Bytes {

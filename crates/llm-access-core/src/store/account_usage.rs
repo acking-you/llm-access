@@ -159,9 +159,11 @@ impl AdminUsageCost {
         let write_tokens = cache_write_input_tokens.clamp(0, input_uncached_tokens.max(0));
         let (input_multiplier, output_multiplier) = match pricing_tier {
             "priority" => (2.0, 2.0),
+            "ultrafast" => (6.0, 6.0),
             "flex" => (0.5, 0.5),
             "long_context_standard" => (2.0, 1.5),
             "long_context_priority" => (4.0, 3.0),
+            "long_context_ultrafast" => (12.0, 9.0),
             "long_context_flex" => (1.0, 0.75),
             _ => (1.0, 1.0),
         };
@@ -246,9 +248,11 @@ mod tests {
         assert!((cost.total_usd - 2.8).abs() < 1e-12);
         for (tier, expected) in [
             ("priority", 5.6),
+            ("ultrafast", 16.8),
             ("flex", 1.4),
             ("long_context_standard", 5.35),
             ("long_context_priority", 10.7),
+            ("long_context_ultrafast", 32.1),
             ("long_context_flex", 2.675),
         ] {
             let cost = AdminUsageCost::from_tokens(200_000, 50_000, 100_000, 10_000, tier, &price);

@@ -393,11 +393,7 @@ pub(super) async fn restore_session_identities(
         );
         response
             .extensions_mut()
-            .insert(super::codex_admission::AdmissionRejection {
-                code,
-                message: message.into(),
-                retry_after_ms: 1000,
-            });
+            .insert(super::codex_admission::AdmissionRejection);
         return Err(response);
     }
     merge_routing_diagnostics_json(

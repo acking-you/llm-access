@@ -204,3 +204,38 @@ async fn protocol_version_migration_advances_old_defaults_and_preserves_operator
         );
     }
 }
+
+#[tokio::test]
+async fn codex_0162_migration_advances_only_the_previous_default() {
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await.expect("isolated database");
+    let repo = PostgresControlRepository::connect(&url, None)
+        .await
+        .expect("repository");
+    repo.update_admin_runtime_config(llm_access_core::store::AdminRuntimeConfig::default())
+        .await
+        .expect("seed runtime");
+    let client = SqlxClient::connect(&url).await.expect("client");
+    let migration = llm_access_migrations::postgres_migrations()
+        .iter()
+        .find(|migration| migration.version == 120)
+        .expect("protocol migration");
+    for (old, expected) in [("0.159.1", "0.162.0"), ("0.161.0-custom", "0.161.0-custom")] {
+        client
+            .execute("UPDATE llm_runtime_config SET codex_client_version = $1", &[&old])
+            .await
+            .expect("old runtime");
+        client
+            .batch_execute(migration.sql)
+            .await
+            .expect("migration");
+        assert_eq!(
+            repo.get_admin_runtime_config()
+                .await
+                .expect("valid protocol regression fixture")
+                .codex_client_version,
+            expected
+        );
+    }
+}

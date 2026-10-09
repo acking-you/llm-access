@@ -87,6 +87,7 @@ fn codex_stream_protocol_error(
         secondary_used_percent: None,
         secondary_reset_at: None,
         retry_after: None,
+        retry_after_deadline: None,
     }
 }
 

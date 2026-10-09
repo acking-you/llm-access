@@ -621,6 +621,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_low_load_routing",
         sql: include_str!("../migrations/postgres/0119_kiro_low_load_routing.sql"),
     },
+    SqlMigration {
+        version: 120,
+        name: "codex_protocol_0162",
+        sql: include_str!("../migrations/postgres/0120_codex_protocol_0162.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

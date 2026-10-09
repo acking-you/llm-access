@@ -2117,7 +2117,7 @@ async fn codex_capacity_http_keeps_account_spread_and_records_mounting_usage() {
 }
 
 #[tokio::test]
-async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations() {
+async fn codex_capacity_websocket_admits_handshake_and_pins_child_continuations() {
     use axum::extract::ws::{Message, WebSocketUpgrade};
     use futures_util::{SinkExt, StreamExt};
     use tungstenite::client::IntoClientRequest;
@@ -2127,7 +2127,7 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
     let captured = Arc::new(Mutex::new(Vec::<(HeaderMap, serde_json::Value)>::new()));
     let capture = captured.clone();
     let upstream = Router::new().route("/v1/responses", axum::routing::get(move |ws: WebSocketUpgrade, headers: HeaderMap| {
-        let capture = capture.clone(); async move { ws.on_upgrade(move |mut socket| async move {
+        let capture = capture.clone(); async move { let mut response = ws.on_upgrade(move |mut socket| async move {
             while let Some(Ok(Message::Text(text))) = socket.recv().await {
                 let body: serde_json::Value = serde_json::from_str(&text).expect("capacity integration fixture");
                 capture.lock().expect("capacity integration fixture").push((headers.clone(), body.clone()));
@@ -2135,7 +2135,11 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
                 let event = json!({"type":"response.completed", "response":{"id":response_id,"status":"completed","model":"gpt-5.5","output":[],"prompt_cache_key":body["prompt_cache_key"],"client_metadata":body["client_metadata"],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}}});
                 if socket.send(Message::Text(event.to_string().into())).await.is_err() { break; }
             }
-        }) }
+        });
+        for (name,value) in [("x-codex-turn-state","turn-state-from-handshake"),("x-reasoning-included","true"),("openai-model","gpt-5.5")] {
+            response.headers_mut().insert(name, value.parse().expect("valid protocol regression fixture"));
+        }
+        response }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2203,24 +2207,27 @@ async fn codex_capacity_websocket_defers_handshake_and_pins_child_continuations(
         tokio_tungstenite::connect_async(request)
     };
     let frame = |session: &str| json!({"type":"response.create","model":"gpt-5.5","input":[{"role":"user","content":"independent"}],"prompt_cache_key":session,"client_metadata":{"session_id":session,"thread_id":session}});
-    let (mut root, _) = connect("ws-root")
+    let (mut root, response) = connect("ws-root")
         .await
         .expect("capacity integration fixture");
+    assert_eq!(response.headers()["x-codex-turn-state"], "turn-state-from-handshake");
+    assert_eq!(response.headers()["x-reasoning-included"], "true");
+    assert_eq!(response.headers()["openai-model"], "gpt-5.5");
     assert!(
-        !state
+        state
             .request_limiter
             .scopes
             .lock()
             .expect("limiter scopes")
             .contains_key("account:codex:ws-capacity"),
-        "no account concurrency or pacing before the first frame"
+        "account admission occurs before upgrading the client"
     );
     assert!(
         captured
             .lock()
             .expect("capacity integration fixture")
             .is_empty(),
-        "no upstream request before identity admission"
+        "no inference before the first reviewed frame"
     );
     root.send(tungstenite::Message::Text(frame("ws-root").to_string().into()))
         .await
@@ -9150,7 +9157,7 @@ async fn codex_dispatch_gives_prompt_cache_key_cpa_upstream_session_precedence()
                 .codex_session_capacity
                 .identities
                 .scope()
-                .account_node("codex-a", "key-2", "legacy-session")
+                .account_node("codex-a", "key-2", "thread-anchor")
                 .expect("mapped identity")
                 .as_str()
         )
@@ -9159,10 +9166,11 @@ async fn codex_dispatch_gives_prompt_cache_key_cpa_upstream_session_precedence()
     assert!(requests[0].x_client_request_id.is_some());
     assert_eq!(requests[0].x_codex_turn_state.as_deref(), Some("stale-turn-state"));
     assert_ne!(requests[0].body["prompt_cache_key"].as_str(), Some("thread-anchor"));
+    assert_eq!(requests[0].body["prompt_cache_key"].as_str(), requests[0].session_id.as_deref());
     assert_ne!(
-        requests[0].body["prompt_cache_key"].as_str(),
+        requests[0].body["client_metadata"]["session_id"].as_str(),
         requests[0].session_id.as_deref(),
-        "custom cache partition stays distinct from root"
+        "cache routing remains separate from root identity"
     );
 }
 
@@ -9222,7 +9230,7 @@ async fn codex_dispatch_forwards_only_explicit_thread_metadata_headers() {
                 .codex_session_capacity
                 .identities
                 .scope()
-                .account_node("codex-a", "key-2", "session-from-metadata")
+                .account_node("codex-a", "key-2", "thread-anchor")
                 .expect("mapped identity")
                 .as_str()
         )
@@ -9344,7 +9352,12 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
         let request = &requests[index + 1];
         assert_eq!(request.authorization.as_deref(), Some("Bearer upstream-token-a"));
         assert_ne!(request.body["prompt_cache_key"], format!("cache-{thread}"));
-        assert_ne!(request.body["prompt_cache_key"].as_str(), request.session_id.as_deref());
+        if index == 0 {
+            assert_eq!(request.body["prompt_cache_key"].as_str(), request.session_id.as_deref());
+        } else {
+            assert_ne!(request.body["prompt_cache_key"].as_str(), request.session_id.as_deref());
+        }
+        let routing_node = if index == 0 { format!("cache-{thread}") } else { thread.to_string() };
         assert_eq!(
             request.session_id.as_deref(),
             Some(
@@ -9352,7 +9365,7 @@ async fn codex_dispatch_inherits_parent_account_affinity_for_forks_and_subagents
                     .codex_session_capacity
                     .identities
                     .scope()
-                    .account_node("codex-a", "key-2", thread)
+                    .account_node("codex-a", "key-2", &routing_node)
                     .expect("mapped identity")
                     .as_str()
             )
@@ -11479,7 +11492,12 @@ async fn codex_dispatch_blocks_dynamic_cyber_call_without_blocking_harness_polic
         request.body.get("instructions").is_none()
             && request.body.get("tools").is_none()
             && request.body["parallel_tool_calls"] == false
-            && request.body["input"][0]["type"] == "additional_tools"
+            && request.body["input"][0]["role"] == "developer"
+            && request.body["input"]
+                .as_array()
+                .expect("valid protocol regression fixture")
+                .iter()
+                .all(|item| item["type"] != "additional_tools")
     }));
     assert!(review_requests.iter().all(|request| {
         request.body["input"]
@@ -21408,4 +21426,142 @@ fn assert_public_response_model(body: &str, stream: bool, expected: &str) {
         }
     }
     assert!(models > 0, "response must declare the public model: {body}");
+}
+
+#[test]
+fn streamed_retry_advice_survives_error_rendering_without_reusing_handshake_delay() {
+    use super::codex_upstream_error::classify_codex_sse_event_failure;
+    let mut headers = HeaderMap::new();
+    headers.insert("retry-after", "999".parse().expect("valid protocol regression fixture"));
+    for event in [
+        json!({"type":"response.failed","response":{"error":{"code":"server_overloaded","message":"busy","headers":{"Retry-After":"17","authorization":"never-forward"}}}}),
+        json!({"type":"error","error":{"code":"server_overloaded","message":"busy","headers":{"retry-after":"17"}}}),
+        json!({"type":"error","error":{"code":"server_overloaded","message":"busy"},"headers":{"retry-after":"17"}}),
+        json!({"type":"response.failed","response":{"error":{"code":"server_overloaded","message":"busy","headers":{"retry-after":"17"}}},"headers":{"retry-after":"99"}}),
+    ] {
+        let mut error =
+            classify_codex_sse_event_failure(StatusCode::OK, &headers, None, &event.to_string())
+                .expect("valid protocol regression fixture");
+        assert_eq!(error.retry_after, Some(Duration::from_secs(17)));
+        error.retry_after_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+        let chunks = super::codex_stream_error::codex_stream_failure_chunks(
+            llm_access_codex::types::GatewayResponseAdapter::Responses,
+            "/v1/responses",
+            StatusCode::SERVICE_UNAVAILABLE,
+            &error,
+        );
+        let text =
+            String::from_utf8(chunks[0].to_vec()).expect("valid protocol regression fixture");
+        let payload: serde_json::Value = serde_json::from_str(
+            text.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .expect("valid protocol regression fixture"),
+        )
+        .expect("valid protocol regression fixture");
+        assert_eq!(payload["response"]["error"]["headers"], json!({"retry-after":"3"}));
+    }
+    let error = classify_codex_sse_event_failure(
+        StatusCode::OK,
+        &headers,
+        None,
+        r#"{"type":"error","error":{"code":"server_overloaded","message":"busy"}}"#,
+    )
+    .expect("valid protocol regression fixture");
+    assert_eq!(error.retry_after, None);
+}
+
+#[tokio::test]
+async fn codex_websocket_forwards_upstream_http_rejection_before_downstream_upgrade() {
+    let _guard = crate::CODEX_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("valid protocol regression fixture");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let capture = Arc::clone(&hits);
+    let upstream = Router::new().route(
+        "/v1/responses",
+        get(move || {
+            capture.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    StatusCode::UPGRADE_REQUIRED,
+                    [("x-request-id", "upgrade-rejected"), ("retry-after", "7")],
+                    "use HTTP Responses",
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("valid protocol regression fixture");
+    let addr = listener
+        .local_addr()
+        .expect("valid protocol regression fixture");
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, upstream)
+            .await
+            .expect("valid protocol regression fixture");
+    });
+    std::env::set_var("CODEX_UPSTREAM_BASE_URL", format!("http://{addr}"));
+    let state = super::ProviderState::new(
+        Arc::new(RecordingControlStore::default()),
+        Arc::new(StaticMultiCodexRouteStore {
+            codex_routes: vec![codex_route_for_account("ws-reject", "token")],
+            kiro_route: static_kiro_route(),
+        }),
+    );
+    let gateway = Router::new()
+        .route(
+            "/v1/responses",
+            get(
+                |State(state): State<super::ProviderState>,
+                 ws: axum::extract::ws::WebSocketUpgrade,
+                 headers: HeaderMap,
+                 uri: axum::http::Uri| async move {
+                    super::codex_websocket::codex_websocket_entry(state, ws, headers, uri).await
+                },
+            ),
+        )
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("valid protocol regression fixture");
+    let addr = listener
+        .local_addr()
+        .expect("valid protocol regression fixture");
+    let gateway_task = tokio::spawn(async move {
+        axum::serve(listener, gateway)
+            .await
+            .expect("valid protocol regression fixture");
+    });
+    for identity in [false, true] {
+        let mut request = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/responses"))
+            .header("authorization", "Bearer codex-secret")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+        if identity {
+            request = request
+                .header("session-id", "ws-root")
+                .header("thread-id", "ws-root");
+        }
+        let response = request
+            .send()
+            .await
+            .expect("valid protocol regression fixture");
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        if identity {
+            assert_eq!(response.headers()["x-request-id"], "upgrade-rejected");
+            assert_eq!(response.headers()["retry-after"], "7");
+        }
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "body-only identity negotiates HTTP before upstream admission"
+    );
+    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
+    gateway_task.abort();
+    upstream_task.abort();
 }

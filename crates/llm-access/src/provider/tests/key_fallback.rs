@@ -652,6 +652,18 @@ async fn codex_key_fallback_hot_toggle_stops_existing_websocket_before_next_gene
         request
             .headers_mut()
             .insert(header::AUTHORIZATION, "Bearer codex-secret".parse().expect("authorization"));
+        request.headers_mut().insert(
+            "session-id",
+            "toggle-session"
+                .parse()
+                .expect("valid protocol regression fixture"),
+        );
+        request.headers_mut().insert(
+            "thread-id",
+            "toggle-session"
+                .parse()
+                .expect("valid protocol regression fixture"),
+        );
         let (mut socket, _) = tokio_tungstenite::connect_async(request)
             .await
             .expect("websocket connection");

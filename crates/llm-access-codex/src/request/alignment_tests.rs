@@ -207,7 +207,12 @@ fn reserve_keeps_client_model_and_instructions_without_inventing_a_profile() {
         );
         for wire in [&http, &ws] {
             assert_eq!(wire["model"], "gpt-reserve");
-            assert_eq!(wire["instructions"], "Account model policy");
+            assert!(wire.get("instructions").is_none());
+            assert!(wire["input"]
+                .as_array()
+                .expect("valid protocol regression fixture")
+                .iter()
+                .any(|item| item["content"][0]["text"] == "Account model policy"));
             assert_eq!(wire["reasoning"]["effort"], "low");
         }
     }
@@ -351,14 +356,14 @@ fn fallback_reasoning_replay_drops_corrupted_state_and_preserves_plaintext_and_t
         json!({"id":"rs_short-fallback-1-fallback-2","type":"reasoning","summary":[],"encrypted_content":"nested-relay-ciphertext"}),
         json!({"id":"cmp_old-fallback-3","type":"compaction","encrypted_content":"original-checkpoint"}),
         json!({"id":"cmp_old-fallback-4","type":"context_compaction","encrypted_content":"original-context-checkpoint"}),
-        native_with_output, call.clone(), output.clone(), message.clone(),
+        native_with_output.clone(), call.clone(), output.clone(), message.clone(),
         json!({"role":"user","content":"continue"}),
     ]);
     let mut expected: Vec<_> = input[..257].to_vec();
     expected.extend([
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"fallback reasoning"}]}),
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"foreign reasoning"}]}),
-        native, call, output, message, input.last().expect("last").clone()]);
+        native_with_output, call, output, message, input.last().expect("last").clone()]);
     for model in ["gpt-5.5", "gpt-6-astra"] {
         let body = json!({"model":model,"input":input});
         let mut variants = Vec::new();

@@ -336,6 +336,17 @@ async fn websocket_interrupt_preserves_usage_and_allows_continuation_without_ext
         .expect("other owner");
     *routes.routes.lock().expect("routes") = vec![other, owner];
     let state = super::super::ProviderState::new(store.clone(), routes);
+    let affinity = super::super::build_codex_affinity_id(
+        &key.key_id,
+        Some("interrupt-session"),
+        Some(llm_access_codex::types::CodexResolvedSessionSource::HeaderSessionId),
+    )
+    .expect("valid protocol regression fixture");
+    state.codex_session_affinity.remember(
+        &affinity,
+        "interrupt-account",
+        &super::super::CodexAffinityRuntimeConfig::default(),
+    );
     let gateway = Router::new()
         .route(
             "/v1/responses",
@@ -360,6 +371,18 @@ async fn websocket_interrupt_preserves_usage_and_allows_continuation_without_ext
     handshake
         .headers_mut()
         .insert(header::AUTHORIZATION, "Bearer codex-secret".parse().expect("header"));
+    handshake.headers_mut().insert(
+        "session-id",
+        "interrupt-session"
+            .parse()
+            .expect("valid protocol regression fixture"),
+    );
+    handshake.headers_mut().insert(
+        "thread-id",
+        "interrupt-session"
+            .parse()
+            .expect("valid protocol regression fixture"),
+    );
     let (mut socket, _) = tokio_tungstenite::connect_async(handshake)
         .await
         .expect("connect");

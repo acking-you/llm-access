@@ -7,10 +7,8 @@ use llm_access_core::store::CodexDefaultEnvironment;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::native_responses::validate_responses_context_window;
 use crate::{
     error::{bad_request, internal_error, CodexGatewayResult},
-    models::codex_model_transport_profile,
     types::PreparedGatewayRequest,
 };
 
@@ -136,14 +134,6 @@ pub fn apply_account_default_environment(
         }),
     );
 
-    let profile = prepared
-        .model
-        .as_deref()
-        .map(codex_model_transport_profile)
-        .transpose()
-        .map_err(|err| internal_error("failed to load Codex model profile", err))?
-        .flatten();
-    validate_responses_context_window(root, profile.as_deref())?;
     let request_body = serde_json::to_vec(&value)
         .map_err(|err| internal_error("failed to encode Codex environment context", err))?;
     if request_body.len() > max_request_body_bytes {

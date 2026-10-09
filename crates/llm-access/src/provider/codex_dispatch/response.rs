@@ -137,6 +137,7 @@ pub(super) async fn adapt_codex_upstream_response(
                         secondary_used_percent: None,
                         secondary_reset_at: None,
                         retry_after: None,
+                        retry_after_deadline: None,
                     });
                 tracing::error!(
                     endpoint = %prepared.original_path,

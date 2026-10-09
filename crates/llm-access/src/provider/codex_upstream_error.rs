@@ -1,6 +1,6 @@
 //! Codex upstream error-envelope classification.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::{
     body::Bytes,
@@ -77,9 +77,16 @@ pub(crate) struct CodexClassifiedUpstreamError {
     pub secondary_used_percent: Option<f64>,
     pub secondary_reset_at: Option<i64>,
     pub retry_after: Option<Duration>,
+    pub retry_after_deadline: Option<Instant>,
 }
 
 impl CodexClassifiedUpstreamError {
+    pub(crate) fn remaining_retry_after(&self) -> Option<Duration> {
+        self.retry_after_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .or(self.retry_after)
+    }
+
     pub(crate) fn surface_error_code(&self) -> Option<&str> {
         self.machine_code
             .as_deref()
@@ -161,6 +168,8 @@ pub(crate) fn classify_codex_upstream_failure(
         secondary_used_percent,
         secondary_reset_at,
         retry_after: retry_after(headers),
+        retry_after_deadline: retry_after(headers)
+            .and_then(|delay| Instant::now().checked_add(delay)),
     }
 }
 
@@ -224,9 +233,26 @@ pub(crate) fn classify_codex_sse_event_failure(
     let mut error = classify_codex_upstream_failure(status, headers, bytes);
     // A successful stream's handshake advice is not a delay for an error
     // emitted later inside that stream. Preserve its quota metadata separately.
-    if status.is_success() {
-        error.retry_after = None;
-    }
+    let embedded_retry = ["/response/error/headers", "/error/headers", "/headers"]
+        .into_iter()
+        .filter_map(|pointer| value.pointer(pointer).and_then(Value::as_object))
+        .find_map(|headers| {
+            headers.iter().find_map(|(key, value)| {
+                if key.eq_ignore_ascii_case("retry-after") {
+                    value.as_str().and_then(parse_retry_after)
+                } else {
+                    None
+                }
+            })
+        });
+    error.retry_after = embedded_retry.or_else(|| {
+        (!status.is_success())
+            .then_some(error.retry_after)
+            .flatten()
+    });
+    error.retry_after_deadline = error
+        .retry_after
+        .and_then(|delay| Instant::now().checked_add(delay));
     Some(error)
 }
 
@@ -274,6 +300,7 @@ fn incomplete_response_error(
         secondary_used_percent: None,
         secondary_reset_at: None,
         retry_after: None,
+        retry_after_deadline: None,
     }
 }
 
@@ -688,6 +715,11 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
         .get(header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .map(str::trim)?;
+    parse_retry_after(value)
+}
+
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let value = value.trim();
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(Duration::from_secs(seconds));
     }

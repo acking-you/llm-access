@@ -19,6 +19,8 @@ pub const GPT53_CODEX_MODEL_ID: &str = "gpt-5.3-codex";
 pub const GPT53_CODEX_SPARK_MODEL_ID: &str = "gpt-5.3-codex-spark";
 /// Billing multiplier for OpenAI-compatible fast/priority service tier hints.
 pub const FAST_BILLABLE_MULTIPLIER: u64 = 2;
+/// Ultrafast token-price multiplier relative to the standard tier.
+pub const ULTRAFAST_BILLABLE_MULTIPLIER: u64 = 6;
 /// Maximum function/tool name length accepted by the upstream Codex wire API.
 pub const MAX_OPENAI_TOOL_NAME_LEN: usize = 64;
 

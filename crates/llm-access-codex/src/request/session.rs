@@ -88,16 +88,9 @@ pub fn validate_codex_identity_headers(headers: &HeaderMap) -> CodexGatewayResul
             return Err(invalid_identity_error(&format!("x-codex-turn-metadata `{name}`")));
         }
     }
-    let metadata_session = metadata
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(normalize_explicit_id);
-    let direct_session = session_id.or(legacy_session_id);
-    reject_conflicting_identity(
-        "session-id and x-codex-turn-metadata session_id",
-        direct_session,
-        metadata_session,
-    )?;
+    // Responses session-id is a cache-routing header. Ephemeral root
+    // forks deliberately reuse their parent's value while metadata retains
+    // the new session identity. Only aliases of the same field must match.
     let metadata_thread = metadata
         .get("thread_id")
         .and_then(Value::as_str)
@@ -156,17 +149,17 @@ fn normalize_explicit_id(value: &str) -> Option<&str> {
 }
 
 fn explicit_session(headers: &HeaderMap) -> Option<ResolvedCodexSession> {
-    if let Some(value) = first_header_value(headers, &["session_id", "session-id"]) {
-        return Some(ResolvedCodexSession::explicit(
-            value,
-            CodexResolvedSessionSource::HeaderSessionId,
-        ));
-    }
     let metadata = parse_codex_turn_metadata_header(headers);
     if let Some(value) = metadata.session_id {
         return Some(ResolvedCodexSession::explicit(
             value,
             CodexResolvedSessionSource::MetadataSessionId,
+        ));
+    }
+    if let Some(value) = first_header_value(headers, &["session_id", "session-id"]) {
+        return Some(ResolvedCodexSession::explicit(
+            value,
+            CodexResolvedSessionSource::HeaderSessionId,
         ));
     }
     if let Some(value) = first_header_value(headers, &["thread_id", "thread-id"]) {
@@ -239,7 +232,16 @@ mod tests {
             SESSION_METADATA_HEADER,
             HeaderValue::from_static(r#"{"session_id":"metadata-session"}"#),
         );
-        headers.insert("session-id", HeaderValue::from_static("header-session"));
+        headers.insert("session-id", HeaderValue::from_static("parent-cache"));
+        validate_codex_identity_headers(&headers)
+            .expect("fork cache routing may differ from identity");
+        assert_eq!(
+            resolve_codex_session(&headers)
+                .expect("valid protocol regression fixture")
+                .id,
+            "metadata-session"
+        );
+        headers.insert("session_id", HeaderValue::from_static("conflicting-alias"));
         assert!(validate_codex_identity_headers(&headers).is_err());
     }
 

@@ -57,23 +57,14 @@ fn http(body: &Value, endpoint: &str, enabled: bool) -> CodexGatewayResult<(bool
 }
 
 #[test]
-fn displaced_prefix_keeps_all_leading_instructions_and_original_tool_inventory() {
+fn displaced_tools_keep_their_visibility_position_and_all_instructions() {
     for with_base in [false, true] {
-        let body = request(with_base);
-        let (lite, wire) = http(&body, "/v1/responses", true).expect("displaced Lite prefix");
+        let mut body = request(with_base);
+        let (lite, wire) = http(&body, "/v1/responses", true).expect("displaced Lite tools");
         assert!(lite);
-        assert_eq!(wire["input"][0]["type"], "additional_tools");
-        assert_eq!(wire["input"][0]["id"], "at_inventory");
-        assert_eq!(wire["input"][0]["tools"][0]["name"], "lookup");
-        assert!(wire["input"][1]["content"][0]["text"]
-            .as_str()
-            .expect("model base instructions")
-            .starts_with("You are Codex"));
-        assert_eq!(wire["input"][2]["role"], "developer");
-        assert_eq!(wire["input"][2]["content"], body["input"][0]["content"]);
-        assert_eq!(wire["input"][3], body["input"][1]);
-        assert_eq!(wire["input"][4], json!({"role": "user", "content": "hello"}));
-        assert_eq!(wire["input"].as_array().expect("input array").len(), 5);
+        body["input"][0]["role"] = json!("developer");
+        assert_eq!(wire["input"], body["input"]);
+        assert_eq!(wire["input"][2]["id"], "at_inventory");
         assert_eq!(wire["parallel_tool_calls"], false);
         assert_eq!(wire["reasoning"]["context"], "all_turns");
         assert_eq!(
@@ -86,7 +77,7 @@ fn displaced_prefix_keeps_all_leading_instructions_and_original_tool_inventory()
 }
 
 #[test]
-fn standard_conversion_removes_only_the_reserved_lite_prefix() {
+fn standard_conversion_lifts_only_tools_and_preserves_every_message() {
     for (model, enabled) in [("gpt-5.6-sol", false), ("gpt-5.5", true)] {
         for with_base in [false, true] {
             let mut body = request(with_base);
@@ -94,17 +85,15 @@ fn standard_conversion_removes_only_the_reserved_lite_prefix() {
             let (lite, wire) = http(&body, "/v1/responses", enabled).expect("standard conversion");
             assert!(!lite);
             assert_eq!(wire["tools"][0]["name"], "lookup");
-            assert_eq!(wire["input"].as_array().expect("input array").len(), 3);
-            assert_eq!(wire["input"][0]["role"], "developer");
-            assert_eq!(wire["input"][0]["content"], body["input"][0]["content"]);
-            assert_eq!(wire["input"][1], body["input"][1]);
-            assert_eq!(wire["input"][2]["role"], "user");
+            body["input"][0]["role"] = json!("developer");
+            body["input"].as_array_mut().expect("input").remove(2);
+            assert_eq!(wire["input"], body["input"]);
         }
     }
 }
 
 #[test]
-fn guardian_and_reserve_keep_caller_instructions_when_reordering() {
+fn guardian_and_reserve_keep_caller_instructions_in_order() {
     for (model, endpoint) in [
         ("gpt-5.6-sol", "/v1/guardian"),
         ("gpt-5.6-sol", "/v1/guardian-classifier"),
@@ -112,23 +101,17 @@ fn guardian_and_reserve_keep_caller_instructions_when_reordering() {
     ] {
         let mut body = request(true);
         body["model"] = json!(model);
-        let (_, wire) = http(&body, endpoint, true).expect("preserved client instructions");
-        let input = wire["input"].as_array().expect("input array");
-        assert_eq!(input[0]["type"], "additional_tools");
-        assert_eq!(input[1], body["input"][3]);
-        assert_eq!(input[2]["content"], body["input"][0]["content"]);
-        assert_eq!(input[3], body["input"][1]);
-
+        let (_, wire) = http(&body, endpoint, true).expect("client instructions");
+        body["input"][0]["role"] = json!("developer");
+        assert_eq!(wire["input"], body["input"]);
         body["instructions"] = json!("current review instructions");
-        let (_, wire) = http(&body, endpoint, true).expect("preserved top-level instructions");
-        if model == "gpt-reserve" {
-            assert_eq!(wire["instructions"], body["instructions"]);
-        } else {
-            assert_eq!(wire["input"][1]["content"][0]["text"], body["instructions"]);
-            assert_eq!(wire["input"][2], body["input"][3]);
-            assert_eq!(wire["input"][3]["content"], body["input"][0]["content"]);
-            assert_eq!(wire["input"][4], body["input"][1]);
-        }
+        let (_, wire) = http(&body, endpoint, true).expect("legacy instructions");
+        assert!(wire.get("instructions").is_none());
+        assert_eq!(wire["input"][0]["content"][0]["text"], body["instructions"]);
+        assert_eq!(
+            wire["input"].as_array().expect("input")[1..],
+            body["input"].as_array().expect("input")[..]
+        );
     }
 }
 
@@ -160,7 +143,7 @@ fn websocket_uses_the_same_prefix_order_as_http() {
 }
 
 #[test]
-fn duplicate_or_mid_conversation_tools_remain_invalid() {
+fn incremental_tools_require_lite_and_valid_developer_catalogs() {
     for enabled in [false, true] {
         for preceding in [
             json!({"role": "user", "content": "hello"}),
@@ -170,10 +153,15 @@ fn duplicate_or_mid_conversation_tools_remain_invalid() {
         ] {
             let mut body = request(true);
             body["input"][0] = preceding;
-            let error = http(&body, "/v1/responses", enabled)
-                .expect_err("ambiguous or mid-conversation tools must fail");
-            assert_eq!(error.status, StatusCode::BAD_REQUEST);
-            assert!(error.message.contains("exactly one additional_tools"));
+            if enabled {
+                let (_, wire) = http(&body, "/v1/responses", true).expect("incremental tools");
+                assert_eq!(wire["input"], body["input"]);
+            } else {
+                let error = http(&body, "/v1/responses", false)
+                    .expect_err("cannot flatten historical visibility");
+                assert_eq!(error.status, StatusCode::BAD_REQUEST);
+                assert!(error.message.contains("exactly one additional_tools"));
+            }
         }
         for invalid_tools in [
             json!({"type": "additional_tools", "role": "user", "tools": []}),

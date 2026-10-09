@@ -68,7 +68,11 @@ fn astra_adapters_use_lite_and_upstream_ultra_effort() {
         let upstream: Value =
             serde_json::from_slice(&prepared.request_body).expect("valid Astra protocol fixture");
         assert!(prepared.use_responses_lite);
-        assert_eq!(upstream["input"][0]["type"], "additional_tools");
+        assert!(upstream["input"]
+            .as_array()
+            .expect("valid protocol regression fixture")
+            .iter()
+            .all(|item| item["type"] != "additional_tools"));
         assert_eq!(upstream["reasoning"]["context"], "all_turns");
         if path == "/v1/chat/completions" {
             assert_eq!(upstream["reasoning"]["effort"], "xhigh");

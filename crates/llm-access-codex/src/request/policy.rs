@@ -14,6 +14,7 @@ use crate::{
     error::{internal_error, CodexGatewayResult},
     types::PreparedGatewayRequest,
     FAST_BILLABLE_MULTIPLIER, GPT53_CODEX_MODEL_ID, GPT53_CODEX_SPARK_MODEL_ID,
+    ULTRAFAST_BILLABLE_MULTIPLIER,
 };
 
 /// Remove request fields that the Spark transport explicitly rejects.
@@ -64,8 +65,9 @@ pub struct CodexFastPolicyOutcome {
     pub requested: Option<String>,
     /// Tier sent upstream, or `None` when the policy removed it.
     pub effective: Option<String>,
-    /// Whether a requested fast/priority tier was removed because the policy
-    /// disallowed it. Normalizing `fast` to `priority` is not a removal.
+    /// Whether a requested fast/priority/ultrafast tier was removed because the
+    /// policy disallowed it. Normalizing `fast` to `priority` is not a
+    /// removal.
     pub stripped: bool,
 }
 
@@ -74,7 +76,8 @@ pub struct CodexFastPolicyOutcome {
 /// `ForceOff` and `Passthrough` leave an explicit `flex` tier untouched,
 /// matching Codex, which treats Flex as a plain API request option rather than
 /// a fast-tier hint. `ForceOn` deliberately overrides it: that mode is an
-/// operator decision to put the key on the priority tier.
+/// operator decision to use at least priority. Explicit ultrafast stays
+/// ultrafast.
 pub fn apply_codex_fast_policy(
     prepared: &PreparedGatewayRequest,
     mode: CodexFastMode,
@@ -107,11 +110,16 @@ pub fn apply_codex_fast_policy_with_outcome(
         let is_priority = tier
             .as_str()
             .is_some_and(|raw| raw.eq_ignore_ascii_case("priority"));
+        let is_ultrafast = tier
+            .as_str()
+            .is_some_and(|raw| raw.eq_ignore_ascii_case("ultrafast"));
         if normalized_fast {
             *tier = Value::String("priority".to_string());
             changed = true;
         }
-        if matches!(mode, CodexFastMode::ForceOff) && (normalized_fast || is_priority) {
+        if matches!(mode, CodexFastMode::ForceOff)
+            && (normalized_fast || is_priority || is_ultrafast)
+        {
             root.remove("service_tier");
             service_tier = None;
             changed = true;
@@ -120,8 +128,9 @@ pub fn apply_codex_fast_policy_with_outcome(
     }
     if matches!(mode, CodexFastMode::ForceOn)
         && !service_tier.as_ref().is_some_and(|tier| {
-            tier.as_str()
-                .is_some_and(|raw| raw.eq_ignore_ascii_case("priority"))
+            tier.as_str().is_some_and(|raw| {
+                raw.eq_ignore_ascii_case("priority") || raw.eq_ignore_ascii_case("ultrafast")
+            })
         })
     {
         let tier = Value::String("priority".to_string());
@@ -135,16 +144,8 @@ pub fn apply_codex_fast_policy_with_outcome(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let billable_multiplier = if service_tier
-        .as_ref()
-        .and_then(Value::as_str)
-        .is_some_and(|tier| {
-            tier.eq_ignore_ascii_case("priority") || tier.eq_ignore_ascii_case("fast")
-        }) {
-        FAST_BILLABLE_MULTIPLIER
-    } else {
-        1
-    };
+    let billable_multiplier =
+        service_tier_multiplier(service_tier.as_ref().and_then(Value::as_str));
     if !changed && prepared.billable_multiplier == billable_multiplier {
         return Ok((prepared.clone(), outcome));
     }
@@ -222,19 +223,21 @@ pub fn align_responses_store_with_upstream(
 /// Convert request-level service tier hints into a billing multiplier.
 /// Resolve the billing multiplier implied by a request JSON object.
 pub fn resolve_billable_multiplier(json_value: Option<&Value>) -> u64 {
-    if request_uses_fast_service_tier(json_value) {
-        FAST_BILLABLE_MULTIPLIER
-    } else {
-        1
-    }
+    service_tier_multiplier(
+        json_value
+            .and_then(|value| value.get("service_tier"))
+            .and_then(Value::as_str),
+    )
 }
-/// Detect whether the request explicitly opted into the fast/priority tier.
-fn request_uses_fast_service_tier(json_value: Option<&Value>) -> bool {
-    json_value
-        .and_then(Value::as_object)
-        .and_then(|root| root.get("service_tier"))
-        .and_then(Value::as_str)
-        .is_some_and(|tier| {
-            tier.eq_ignore_ascii_case("fast") || tier.eq_ignore_ascii_case("priority")
-        })
+
+fn service_tier_multiplier(tier: Option<&str>) -> u64 {
+    match tier {
+        Some(tier) if tier.eq_ignore_ascii_case("ultrafast") => ULTRAFAST_BILLABLE_MULTIPLIER,
+        Some(tier)
+            if tier.eq_ignore_ascii_case("priority") || tier.eq_ignore_ascii_case("fast") =>
+        {
+            FAST_BILLABLE_MULTIPLIER
+        },
+        _ => 1,
+    }
 }

@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(prepared.last_message_content.as_deref(), Some("hello"));
         assert_eq!(upstream["input"][0]["role"], json!("user"));
         assert_eq!(upstream["stream"], json!(true));
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
+        assert!(upstream.get("instructions").is_none());
         assert!(upstream.get("prompt_cache_key").is_none());
     }
 
@@ -668,7 +668,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_responses_expands_string_input_before_lite_prefix() {
+    async fn native_responses_expands_string_input_without_empty_lite_prefix() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(r#"{"model":"gpt-5.6-sol","input":"hello sol shorthand"}"#);
 
@@ -686,11 +686,16 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert!(prepared.use_responses_lite);
-        assert_eq!(upstream["input"][0]["type"], "additional_tools");
-        assert_eq!(upstream["input"][1]["role"], "developer");
-        assert_eq!(upstream["input"][2]["type"], "message");
-        assert_eq!(upstream["input"][2]["role"], "user");
-        assert_eq!(upstream["input"][2]["content"][0]["text"], "hello sol shorthand");
+        assert_eq!(
+            upstream["input"]
+                .as_array()
+                .expect("valid protocol regression fixture")
+                .len(),
+            1
+        );
+        assert_eq!(upstream["input"][0]["type"], "message");
+        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "hello sol shorthand");
     }
 
     #[tokio::test]
@@ -698,7 +703,7 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("thread-id", "thread-1".parse().expect("thread header"));
         let body = Body::from(
-            r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
+            r#"{"model":"gpt-5.6-sol","input":"hello","instructions":"legacy base","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_blue"}}"#,
         );
 
         let mut prepared = prepare_gateway_request(
@@ -749,7 +754,7 @@ mod tests {
             axum::http::Method::POST,
             &headers,
             Body::from(
-                r#"{"model":"gpt-5.6-sol","input":"hello","prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_red"}}"#,
+                r#"{"model":"gpt-5.6-sol","input":"hello","instructions":"legacy base","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"prompt_cache_key":"thread-1","access_programs":{"cyber":"daybreak_red"}}"#,
             ),
             1024 * 1024,
         )
@@ -922,7 +927,10 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
+        assert_eq!(
+            upstream["input"][0]["content"][0]["text"].as_str(),
+            Some(model_instructions("gpt-5.5").as_str())
+        );
     }
 
     #[tokio::test]
@@ -954,11 +962,14 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert_eq!(upstream["text"]["format"]["type"], "json_object");
-        assert_eq!(upstream["input"][0]["type"], "message");
-        assert_eq!(upstream["input"][0]["role"], "developer");
-        assert_eq!(upstream["input"][0]["content"][0]["type"], "input_text");
-        assert_eq!(upstream["input"][0]["content"][0]["text"], "Return valid JSON only.");
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
+        assert_eq!(upstream["input"][1]["type"], "message");
+        assert_eq!(upstream["input"][1]["role"], "developer");
+        assert_eq!(upstream["input"][1]["content"][0]["type"], "input_text");
+        assert_eq!(upstream["input"][1]["content"][0]["text"], "Return valid JSON only.");
+        assert_eq!(
+            upstream["input"][0]["content"][0]["text"].as_str(),
+            Some(model_instructions("gpt-5.5").as_str())
+        );
     }
 
     #[tokio::test]
@@ -988,9 +999,9 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
-        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(2));
-        assert_eq!(upstream["input"][0]["role"], "developer");
-        assert_eq!(upstream["input"][1]["role"], "user");
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(3));
+        assert_eq!(upstream["input"][1]["role"], "developer");
+        assert_eq!(upstream["input"][2]["role"], "user");
     }
 
     #[tokio::test]
@@ -1496,12 +1507,12 @@ mod tests {
 
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
-        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(1));
-        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(2));
+        assert_eq!(upstream["input"][1]["role"], "user");
     }
 
     #[tokio::test]
-    async fn prepare_gateway_request_chat_strips_response_only_tool_call_namespace() {
+    async fn prepare_gateway_request_chat_preserves_tool_call_namespace() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{
@@ -1535,9 +1546,9 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
-        assert_eq!(upstream["input"][1]["type"], "function_call");
-        assert!(upstream["input"][1].get("namespace").is_none());
-        assert_eq!(upstream["input"][2]["type"], "function_call_output");
+        assert_eq!(upstream["input"][2]["type"], "function_call");
+        assert_eq!(upstream["input"][2]["namespace"], "catalog");
+        assert_eq!(upstream["input"][3]["type"], "function_call_output");
     }
 
     #[tokio::test]
@@ -1586,9 +1597,9 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
-        assert_eq!(upstream["input"][0]["type"], "tool_search_call");
-        assert_eq!(upstream["input"][1]["type"], "tool_search_output");
-        assert_eq!(upstream["input"][2]["role"], "user");
+        assert_eq!(upstream["input"][1]["type"], "tool_search_call");
+        assert_eq!(upstream["input"][2]["type"], "tool_search_output");
+        assert_eq!(upstream["input"][3]["role"], "user");
     }
 
     #[tokio::test]
@@ -1645,8 +1656,8 @@ mod tests {
 
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
-        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(1));
-        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(2));
+        assert_eq!(upstream["input"][1]["role"], "user");
     }
 
     #[tokio::test]
@@ -1675,8 +1686,8 @@ mod tests {
 
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
-        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(1));
-        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"].as_array().map(Vec::len), Some(2));
+        assert_eq!(upstream["input"][1]["role"], "user");
     }
 
     #[tokio::test]
@@ -1707,7 +1718,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_gateway_request_responses_strips_function_call_namespace() {
+    async fn prepare_gateway_request_responses_preserves_function_call_namespace() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             r#"{
@@ -1743,7 +1754,7 @@ mod tests {
         let upstream: serde_json::Value =
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
         assert_eq!(upstream["input"][0]["type"], json!("function_call"));
-        assert!(upstream["input"][0].get("namespace").is_none());
+        assert_eq!(upstream["input"][0]["namespace"], "game_tools");
         assert_eq!(upstream["input"][0]["name"], json!("find_gameobjects"));
     }
 
@@ -2071,19 +2082,22 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert_eq!(prepared.upstream_path, "/v1/responses");
-        assert_eq!(upstream["instructions"].as_str(), Some(model_instructions("gpt-5.5").as_str()));
-        assert_eq!(upstream["input"][0]["role"], "developer");
-        assert_eq!(upstream["input"][0]["content"][0]["text"], "Return JSON only.");
-        assert_eq!(upstream["input"][1]["role"], "user");
-        assert_eq!(upstream["input"][1]["content"][0]["text"], "weather in tokyo");
-        assert_eq!(upstream["input"][2]["role"], "assistant");
-        assert_eq!(upstream["input"][2]["content"][0]["type"], "output_text");
-        assert_eq!(upstream["input"][2]["content"][0]["text"], "Let me check.");
-        assert_eq!(upstream["input"][3]["type"], "function_call");
-        assert_eq!(upstream["input"][3]["call_id"], "toolu_1");
-        assert_eq!(upstream["input"][3]["name"], "lookup_weather");
-        assert_eq!(upstream["input"][4]["type"], "function_call_output");
+        assert_eq!(
+            upstream["input"][0]["content"][0]["text"].as_str(),
+            Some(model_instructions("gpt-5.5").as_str())
+        );
+        assert_eq!(upstream["input"][1]["role"], "developer");
+        assert_eq!(upstream["input"][1]["content"][0]["text"], "Return JSON only.");
+        assert_eq!(upstream["input"][2]["role"], "user");
+        assert_eq!(upstream["input"][2]["content"][0]["text"], "weather in tokyo");
+        assert_eq!(upstream["input"][3]["role"], "assistant");
+        assert_eq!(upstream["input"][3]["content"][0]["type"], "output_text");
+        assert_eq!(upstream["input"][3]["content"][0]["text"], "Let me check.");
+        assert_eq!(upstream["input"][4]["type"], "function_call");
         assert_eq!(upstream["input"][4]["call_id"], "toolu_1");
+        assert_eq!(upstream["input"][4]["name"], "lookup_weather");
+        assert_eq!(upstream["input"][5]["type"], "function_call_output");
+        assert_eq!(upstream["input"][5]["call_id"], "toolu_1");
         assert_eq!(upstream["text"]["format"]["type"], "json_schema");
         assert_eq!(upstream["reasoning"]["effort"], "high");
         assert_eq!(upstream["tool_choice"], json!({"type":"function","name":"lookup_weather"}));
@@ -2630,7 +2644,11 @@ mod tests {
             assert!(!prepared.use_responses_lite, "model={model}");
             assert_eq!(upstream["model"], model);
             assert_eq!(upstream["tools"][0]["name"], "lookup");
-            assert_eq!(upstream["instructions"].as_str(), Some(model_instructions(model).as_str()));
+            assert!(upstream.get("instructions").is_none());
+            assert_eq!(
+                upstream["input"][0]["content"][0]["text"],
+                "client supplied reserved instructions"
+            );
             assert!(upstream["input"]
                 .as_array()
                 .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));
@@ -2673,15 +2691,15 @@ mod tests {
                 serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
             assert!(prepared.use_responses_lite, "model={model}");
-            assert_eq!(upstream["input"][0]["type"], "additional_tools");
-            assert_eq!(upstream["input"][1]["content"][0]["text"], model_instructions(model));
+            assert_eq!(upstream["input"][0]["role"], "developer");
+            assert_eq!(upstream["input"][0]["content"][0]["text"], model_instructions(model));
             assert_eq!(upstream.get("instructions"), None);
             assert_eq!(upstream["parallel_tool_calls"], false);
         }
     }
 
     #[tokio::test]
-    async fn prepare_native_luna_replaces_reserved_lite_instruction_with_model_base() {
+    async fn prepare_native_luna_preserves_native_developer_instructions() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
@@ -2722,7 +2740,7 @@ mod tests {
 
         assert!(prepared.use_responses_lite);
         assert_eq!(additional_tools_count, 1);
-        assert_eq!(upstream["input"][1]["content"][0]["text"], model_instructions("gpt-5.6-luna"));
+        assert_eq!(upstream["input"][1]["content"][0]["text"], "official instructions");
         assert_eq!(upstream.get("instructions"), None);
         assert_eq!(upstream.get("tools"), None);
         assert_eq!(upstream["tool_choice"], "auto");
@@ -2764,7 +2782,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_native_luna_folds_top_level_fields_into_existing_lite_prefix() {
+    async fn prepare_native_luna_rejects_conflicting_tool_catalog_representations() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
@@ -2803,29 +2821,14 @@ mod tests {
             .to_string(),
         );
 
-        let prepared =
+        let error =
             prepare_gateway_request("/v1/responses", "", Method::POST, &headers, body, 1024 * 1024)
                 .await
-                .expect("mixed Lite representations should canonicalize");
-        let upstream: serde_json::Value =
-            serde_json::from_slice(&prepared.request_body).expect("upstream body json");
-        let input = upstream["input"].as_array().expect("input array");
-
-        assert!(prepared.use_responses_lite);
-        assert_eq!(upstream.get("instructions"), None);
-        assert_eq!(upstream.get("tools"), None);
-        assert_eq!(input[0]["type"], "additional_tools");
-        assert_eq!(input[0]["tools"][0]["name"], "current_lookup");
-        assert_eq!(input[0]["tools"].as_array().map(Vec::len), Some(1));
-        assert_eq!(input[1]["content"][0]["text"], model_instructions("gpt-5.6-luna"));
-        assert_eq!(input[2]["role"], "user");
-        assert_eq!(
-            input
-                .iter()
-                .filter(|item| item["type"] == "additional_tools")
-                .count(),
-            1
-        );
+                .expect_err("mixed catalogs have ambiguous visibility");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error
+            .message
+            .contains("cannot mix historical additional_tools"));
     }
 
     #[test]
@@ -2876,7 +2879,7 @@ mod tests {
         assert_eq!(upstream.get("instructions"), None);
         assert_eq!(upstream.get("tools"), None);
         assert_eq!(upstream["input"][0]["tools"][0]["name"], "lookup");
-        assert_eq!(upstream["input"][1]["content"][0]["text"], model_instructions("gpt-5.6-luna"));
+        assert_eq!(upstream["input"][1]["content"][0]["text"], "Lite instructions");
     }
 
     #[tokio::test]
@@ -2933,11 +2936,14 @@ mod tests {
         assert!(prepared.use_responses_lite);
         assert_eq!(upstream["input"][0]["type"], "additional_tools");
         assert_eq!(upstream["input"][1]["type"], "message");
-        assert_eq!(upstream["input"][1]["role"], "developer");
-        assert!(upstream["input"][1]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|instructions| instructions.starts_with("You are Codex")));
-        assert_eq!(upstream["input"][2]["role"], "user");
+        assert_eq!(upstream["input"][1]["role"], "user");
+        assert_eq!(
+            upstream["input"]
+                .as_array()
+                .expect("valid protocol regression fixture")
+                .len(),
+            2
+        );
 
         let parameters = &upstream["input"][0]["tools"][0]["tools"][0]["parameters"];
         assert_eq!(parameters["required"], json!(["includeArchived", "rowId"]));
@@ -2992,13 +2998,13 @@ mod tests {
 
         assert!(!prepared.use_responses_lite);
         assert_eq!(upstream["tools"][0]["name"], "lookup");
-        assert_eq!(upstream["input"][0]["role"], "user");
+        assert_eq!(upstream["input"][0]["role"], "developer");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "old Lite instructions");
+        assert_eq!(upstream["input"][1]["role"], "user");
         assert!(upstream["input"]
             .as_array()
             .is_some_and(|input| input.iter().all(|item| item["type"] != "additional_tools")));
-        assert!(upstream["instructions"]
-            .as_str()
-            .is_some_and(|instructions| instructions.starts_with("You are Codex")));
+        assert!(upstream.get("instructions").is_none());
         assert!(upstream["reasoning"].get("context").is_none());
     }
 
@@ -3053,7 +3059,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_native_sol_synthesizes_empty_lite_prefix_for_minimal_request() {
+    async fn prepare_native_sol_preserves_minimal_request_without_empty_prefix() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
@@ -3072,19 +3078,13 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert!(prepared.use_responses_lite);
-        assert_eq!(upstream["input"][0]["type"], "additional_tools");
-        assert_eq!(upstream["input"][0]["tools"], json!([]));
-        assert_eq!(upstream["input"][1]["role"], "developer");
-        assert!(upstream["input"][1]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|instructions| instructions.starts_with("You are Codex")));
-        assert_eq!(upstream["input"][2]["role"], "user");
+        assert_eq!(upstream["input"], json!([{"role":"user","content":"hello sol"}]));
         assert_eq!(upstream.get("instructions"), None);
         assert_eq!(upstream.get("tools"), None);
     }
 
     #[tokio::test]
-    async fn prepare_native_sol_strips_namespace_from_replayed_tool_calls() {
+    async fn prepare_native_sol_preserves_namespace_from_replayed_tool_calls() {
         let headers = axum::http::HeaderMap::new();
         let body = Body::from(
             json!({
@@ -3121,9 +3121,9 @@ mod tests {
             serde_json::from_slice(&prepared.request_body).expect("upstream body json");
 
         assert!(prepared.use_responses_lite);
-        assert_eq!(upstream["input"][2]["type"], "function_call");
-        assert!(upstream["input"][2].get("namespace").is_none());
-        assert_eq!(upstream["input"][3]["type"], "function_call_output");
+        assert_eq!(upstream["input"][0]["type"], "function_call");
+        assert_eq!(upstream["input"][0]["namespace"], "catalog");
+        assert_eq!(upstream["input"][1]["type"], "function_call_output");
     }
 
     #[tokio::test]
@@ -3294,7 +3294,15 @@ mod tests {
                 let upstream: serde_json::Value =
                     serde_json::from_slice(&prepared.request_body).expect("upstream body json");
                 assert!(prepared.use_responses_lite, "path={path} effort={effort:?}");
-                assert_eq!(upstream["input"][0]["type"], "additional_tools");
+                assert_eq!(
+                    upstream["input"]
+                        .as_array()
+                        .expect("valid protocol regression fixture")
+                        .iter()
+                        .filter(|item| item["type"] == "additional_tools")
+                        .count(),
+                    usize::from(path.starts_with("/v1/responses"))
+                );
                 assert_eq!(upstream["reasoning"]["effort"], expected_wire_effort);
                 assert_eq!(upstream["reasoning"]["context"], "all_turns");
                 assert_eq!(upstream["parallel_tool_calls"], false);

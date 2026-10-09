@@ -2538,7 +2538,23 @@ fn classify_codex_upstream_outcome(
             mut usage_meta,
             ..
         } = *ctx;
-        let delay = record_codex_overload_retry(&mut usage_meta, 1, "codex_sse_precommit");
+        let delay = if let Some(delay) = error.remaining_retry_after() {
+            usage_meta.record_same_account_retry(
+                super::super::errors::SameAccountRetryReason::CodexServerOverloaded,
+                delay,
+            );
+            super::super::usage_meta::append_routing_diagnostic_event(
+                &mut usage_meta,
+                "codex_retry_events",
+                serde_json::json!({
+                    "reason":"codex_server_overloaded", "status":503, "attempt":attempt_count,
+                    "delay_ms":delay.as_millis().min(u128::from(u64::MAX)) as u64, "policy":"retry_after"
+                }),
+            );
+            delay
+        } else {
+            record_codex_overload_retry(&mut usage_meta, 1, "codex_sse_precommit")
+        };
         let mut permits = permits.into_iter();
         let key_permit = permits
             .next()
@@ -2938,6 +2954,7 @@ mod quota_cooldown_tests {
             secondary_used_percent: None,
             secondary_reset_at: None,
             retry_after: None,
+            retry_after_deadline: None,
         };
         let configured = Duration::from_secs(17);
 

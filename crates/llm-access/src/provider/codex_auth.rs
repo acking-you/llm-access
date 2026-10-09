@@ -339,10 +339,10 @@ pub(super) fn codex_websocket_upstream_headers(
     if responses_protocol
         && !guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing)
     {
-        if let Some(value) = prepared
-            .and_then(codex_routing_hint)
-            .or_else(|| header_value(request_headers, "x-codex-routing-hint"))
-        {
+        if let Some(value) = match prepared {
+            Some(prepared) => codex_routing_hint(prepared),
+            None => header_value(request_headers, "x-codex-routing-hint"),
+        } {
             insert("x-codex-routing-hint", value);
         }
     }
@@ -354,10 +354,7 @@ pub(super) fn codex_websocket_upstream_headers(
     }
     let session_headers = resolve_codex_upstream_session_headers(request_headers, prepared);
     if let Some(value) = session_headers.session_id {
-        insert("session-id", value.clone());
-        if responses_protocol && prepared.is_some() {
-            insert("conversation_id", value);
-        }
+        insert("session-id", value);
     }
     if let Some(value) = session_headers.thread_id {
         insert("thread-id", value);
@@ -371,7 +368,9 @@ pub(super) fn codex_websocket_upstream_headers(
     if auth.is_fedramp_account {
         insert("x-openai-fedramp", "true".to_string());
     }
-    insert("x-codex-installation-id", auth.installation_id.clone());
+    if !responses_protocol {
+        insert("x-codex-installation-id", auth.installation_id.clone());
+    }
     if let Some(value) = account_codex_turn_metadata_header(request_headers, &auth.installation_id)
     {
         insert("x-codex-turn-metadata", value);
@@ -533,8 +532,12 @@ pub fn add_codex_upstream_headers(
             header_value(request_headers, "originator")
                 .unwrap_or_else(|| DEFAULT_WIRE_ORIGINATOR.to_string()),
         )
-        .header("version", codex_client_version)
-        .header("x-codex-installation-id", &auth.installation_id);
+        .header("version", codex_client_version);
+    if !prepared.upstream_path.starts_with("/v1/responses")
+        && !llm_access_codex::request::is_responses_inference_path(&prepared.upstream_path)
+    {
+        upstream = upstream.header("x-codex-installation-id", &auth.installation_id);
+    }
     if let Some(routing_hint) = codex_routing_hint(prepared) {
         upstream = upstream.header("x-codex-routing-hint", routing_hint);
     }
@@ -728,10 +731,7 @@ mod tests {
         assert_eq!(request.headers()["x-openai-internal-codex-residency"], "us");
         assert_eq!(request.headers()["x-openai-internal-codex-responses-lite"], "true");
         assert_eq!(request.headers()["x-codex-routing-hint"], "model=gpt-5.6-luna;tier=priority");
-        assert_eq!(
-            request.headers()["x-codex-installation-id"],
-            "f930da16-c89f-4d3c-b5d0-58b50f5d71e8"
-        );
+        assert!(request.headers().get("x-codex-installation-id").is_none());
         let turn_metadata: Value = serde_json::from_str(
             request.headers()["x-codex-turn-metadata"]
                 .to_str()
@@ -962,7 +962,7 @@ mod tests {
             upstream
                 .get("conversation_id")
                 .and_then(|value| value.to_str().ok()),
-            Some(session_id)
+            None
         );
         assert!(upstream
             .get("x-openai-internal-codex-responses-lite")

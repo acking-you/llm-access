@@ -201,7 +201,10 @@ fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
     // The same rules are published for each model under
     // https://developers.openai.com/api/docs/models/<model-id>
     if event.provider_type != crate::provider::ProviderType::Codex
-        || !matches!(model, "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-sol" | "gpt-6-luna")
+        || !matches!(
+            model,
+            "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-sol" | "gpt-6-luna" | "gpt-5.6-sol"
+        )
     {
         return standard_pricing_tier();
     }
@@ -212,9 +215,13 @@ fn account_usage_pricing_tier(event: &UsageEvent, model: &str) -> String {
         .and_then(serde_json::Value::as_str)
     {
         Some("priority" | "fast") => "priority",
+        Some("ultrafast") => "ultrafast",
         Some("flex") => "flex",
         _ => "standard",
     };
+    if model == "gpt-5.6-sol" {
+        return if tier == "ultrafast" { tier.to_string() } else { standard_pricing_tier() };
+    }
     if event
         .input_uncached_tokens
         .saturating_add(event.input_cached_tokens)
@@ -1260,12 +1267,27 @@ mod tests {
                 .pricing_tier,
             "long_context_flex"
         );
+        event.routing_diagnostics_json =
+            Some(serde_json::json!({"codex_usage":{"service_tier":"ultrafast"}}).to_string());
+        assert_eq!(
+            super::AccountModelUsageRollupDelta::from_usage_event(&event)
+                .expect("valid protocol regression fixture")
+                .pricing_tier,
+            "long_context_ultrafast"
+        );
+        event.input_uncached_tokens = 100;
+        assert_eq!(
+            super::AccountModelUsageRollupDelta::from_usage_event(&event)
+                .expect("valid protocol regression fixture")
+                .pricing_tier,
+            "ultrafast"
+        );
         event.mapped_model = Some("gpt-5.6-sol".to_string());
         assert_eq!(
             super::AccountModelUsageRollupDelta::from_usage_event(&event)
                 .expect("valid account pricing fixture")
                 .pricing_tier,
-            "standard"
+            "ultrafast"
         );
         assert_eq!(event.billable_tokens, 12);
     }

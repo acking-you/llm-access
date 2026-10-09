@@ -96,31 +96,27 @@ fn assert_identity_on_wire(headers: &HeaderMap, body: &Value, client_thread: &st
         assert_eq!(input.len(), 2, "incremental input must not grow a new prefix");
         return;
     }
-    // Independent oracle from Codex core's thread namespace + payload formula.
+    if body.get("instructions").is_some() {
+        assert_eq!(input.len(), 2, "compact keeps its endpoint-specific instructions field");
+        return;
+    }
+    // Upstream derives the base message ID from thread namespace and text.
     let namespace = uuid::Uuid::new_v5(
         &uuid::Uuid::NAMESPACE_OID,
         turn["thread_id"]
             .as_str()
-            .expect("thread ID string")
+            .expect("valid protocol regression fixture")
             .as_bytes(),
     );
+    assert_eq!(input[0]["role"], "developer");
+    let instructions = input[0]["content"][0]["text"]
+        .as_str()
+        .expect("valid protocol regression fixture");
     assert_eq!(
         input[0]["id"],
-        format!(
-            "at_{}",
-            uuid::Uuid::new_v5(
-                &namespace,
-                &serde_json::to_vec(&input[0]["tools"]).expect("serialize prefix tools")
-            )
-        )
-    );
-    let instructions = input[1]["content"][0]["text"]
-        .as_str()
-        .expect("prefix instruction text");
-    assert_eq!(
-        input[1]["id"],
         format!("msg_{}", uuid::Uuid::new_v5(&namespace, instructions.as_bytes()))
     );
+    assert!(input.iter().all(|item| item["type"] != "additional_tools"));
 }
 
 #[tokio::test]
@@ -478,6 +474,38 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
     request
         .headers_mut()
         .insert("x-codex-routing-hint", "model=gpt-6-astra;tier=priority".parse().expect("hint"));
+    let fixture = identity_wire_body("guardian-v2:parent-thread", "child-thread");
+    let mut turn: Value = serde_json::from_str(
+        fixture["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .expect("valid protocol regression fixture"),
+    )
+    .expect("valid protocol regression fixture");
+    turn.as_object_mut()
+        .expect("valid protocol regression fixture")
+        .remove("tool_namespaces_info");
+    let turn_header = turn
+        .to_string()
+        .replace("项目", "\\u9879\\u76ee")
+        .replace('🚀', "\\ud83d\\ude80");
+    request.headers_mut().insert(
+        "session-id",
+        "root-session"
+            .parse()
+            .expect("valid protocol regression fixture"),
+    );
+    request.headers_mut().insert(
+        "thread-id",
+        "child-thread"
+            .parse()
+            .expect("valid protocol regression fixture"),
+    );
+    request.headers_mut().insert(
+        "x-codex-turn-metadata",
+        turn_header
+            .parse()
+            .expect("valid protocol regression fixture"),
+    );
     let (mut socket, _) = tokio_tungstenite::connect_async(request)
         .await
         .expect("connect gateway");
@@ -556,7 +584,7 @@ async fn assert_guardian_websocket_identity_and_rpm(exempt: bool, fail_first: bo
     for (headers, frame) in frames.iter() {
         // Only the reviewer role suppresses routing hints; classifier traffic
         // keeps them, matching Codex.
-        assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra");
+        assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra;tier=priority");
         assert_eq!(headers[header::AUTHORIZATION], "Bearer upstream-token-b");
         assert_identity_on_wire(headers, frame, "child-thread");
         assert_ne!(frame["prompt_cache_key"], "guardian-v2:parent-thread");

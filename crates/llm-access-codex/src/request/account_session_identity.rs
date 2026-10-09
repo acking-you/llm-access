@@ -200,16 +200,28 @@ pub fn apply_account_session_identity(
                 .and_then(|value| value.to_str().ok())
         })
         .or(prepared.resolved_session_id.as_deref());
-    // Normal Codex traffic shares its root's cache. Internal reviewers may
-    // deliberately choose a separate cache (e.g. guardian-v2:<parent thread>).
-    // Preserve that partition across reviewer sockets and retries without
-    // turning the cache key into an extra root-session reservation.
+    let non_root = assignment.synthetic_subagent
+        || assignment.parent_thread_id.is_some()
+        || prepared.guardian_role.is_some()
+        || metadata.contains_key("x-openai-subagent")
+        || headers.contains_key("x-openai-subagent")
+        || turn
+            .get("thread_source")
+            .and_then(Value::as_str)
+            .is_some_and(|source| matches!(source, "subagent" | "internal"));
     let cache_key = match original_cache_key.as_deref() {
         Some(original) if Some(original) != original_session => {
-            ids.resolve(&["account-cache", account, owner, original], false)?
+            if non_root {
+                ids.resolve(&["account-cache", account, owner, original], false)?
+            } else {
+                // A fork's inherited cache uses exactly the same alias as
+                // its parent session, still scoped to account and gateway key.
+                ids.account_node(account, owner, original)?
+            }
         },
         _ => assignment.session_id.clone(),
     };
+    let routing_session = if non_root { assignment.session_id.clone() } else { cache_key.clone() };
     // Installation normalization runs before this projection. Even clients
     // without turn metadata need the same installation in the newly built turn.
     if let Some(installation) = metadata
@@ -374,7 +386,12 @@ pub fn apply_account_session_identity(
     root.set("client_metadata", &metadata_value)
         .map_err(|error| internal_error("encode account metadata", error))?;
     prepared.thread_anchor = Some(cache_key);
-    prepared.upstream_session_id = Some(assignment.session_id.clone());
+    projected.insert(
+        "session-id",
+        HeaderValue::from_str(&routing_session)
+            .map_err(|error| internal_error("invalid mapped cache routing ID", error))?,
+    );
+    prepared.upstream_session_id = Some(routing_session);
     prepared.upstream_identity_headers = Some(projected);
     map_input_turn_references(
         &mut root,

@@ -6,9 +6,10 @@
 
 - 身份映射基线：`llm-access d02ec8608212fd03a2fc20f24e4938ccc0eee967`。2026-09-16 更新准入队列、流前置事件缓冲和一级会话打包，对照本地 `prism-codex 177b497`。
 - UUID 生成规则对照：本地 Codex CLI `17a9df60e4`（2026-09-29）。2026-09-30 将网关新会话映射迁移为有界 UUIDv7 缓存。
+- 2026-10-09 按 Codex `2351d9e1b6` 更新 fork 缓存路由与 WebSocket 握手顺序。
 - 本文描述当前源码；部署版本以 `/version` 和发布清单为准。默认值是源码默认值，账号可有运维覆盖。
 - 本文讨论 `/v1/responses`、其 WebSocket、compact 和 Guardian 路径；Chat Completions / Messages 只在兼容身份派生部分涉及。鉴权、内容审核和用量计费仍独立执行。
-- [离线阅读版](codex-identity-routing.html)：完整正文与预渲染流程图，可直接在浏览器打开，无需登录或联网。
+- [离线阅读版](codex-identity-routing.html)：此前版本的静态快照；2026-10-09 的协议修订以本文为准。
 - [会话容量配置手册](codex-session-capacity.md)：管理接口与运行配置的简明参考。
 
 ## 目录
@@ -44,7 +45,8 @@
 
 | 字段 | 含义 | 本设计的处理 |
 |---|---|---|
-| `session_id` / `session-id` | 整棵代理树的根会话 | 解析后按账号映射；挂载时可采用宿主根 |
+| metadata 中的 `session_id` | 整棵代理树的根会话 | 解析后按账号映射；挂载时可采用宿主根 |
+| 请求头 `session-id` | Responses 缓存路由 | 普通根使用映射后的缓存 key；子代理/Guardian 使用最终根 session |
 | `thread_id` / `thread-id` | 单个执行线程 | 独立映射，不因共享 session 而合并 |
 | `parent_thread_id` | 直接父线程 | 使用与父线程相同的节点映射函数 |
 | `forked_from_thread_id` | 历史从哪个线程分叉 | 保留其独立语义并映射；不等同于直接父线程 |
@@ -101,7 +103,7 @@ HTTP 与 WebSocket 最终共用 `session_input`、`select_capacity_route` 和 `p
 
 ### 3.1 当前请求优先于连接握手
 
-网关先校验握手/HTTP 头，再把当前请求的 `client_metadata` 投影到临时解析视图，最后重新校验。正文里的当前身份可以覆盖 WebSocket 旧握手中的身份；正文内部相互矛盾的字段会被拒绝。
+网关先校验握手/HTTP 头，再把当前请求的 `client_metadata` 投影到临时解析视图，最后重新校验。HTTP 正文 metadata 提供当前身份；WebSocket 升级后固定 root/thread/parent，正文可以更新 turn 等每轮信息，但不能改换连接身份。正文内部相互矛盾的字段会被拒绝。
 
 | 输入 | 解析规则 |
 |---|---|
@@ -193,13 +195,14 @@ flowchart LR
 投影读取当前请求的原始缓存 key `q` 和原始 session `R`：
 
 ```text
-若 q 是字符串，且 q != R：上游缓存 key = C(A,K,q)
+若 q != R 且为普通根线程： 上游缓存 key = N(A,K,q)
+若 q != R 且为子代理/审核： 上游缓存 key = C(A,K,q)
 否则：                    上游缓存 key = 最终分配的 session
 ```
 
 这里的 `q` 已经经过前面的请求适配/CPA 阶段。不能把该分支误读为“客户端只要省略缓存 key，最终一定采用根 session”。
 
-普通 Codex 的 `q = R`，所以父子共享映射后的根缓存。Guardian 的 `q = guardian:P`，所以审核线程虽可变化，`C(A,K,q)` 在同账号、同 Key 下仍稳定。用户自定义的独立缓存分组也走这个分支；账号切换后缓存命名空间会改变。
+普通 Codex 的 `q = R`，所以父子共享映射后的根缓存。Guardian 的 `q = guardian:P`，所以审核线程虽可变化，`C(A,K,q)` 在同账号、同 Key 下仍稳定。普通根 fork 继承父缓存时走 N，因此与父会话共享别名，而 metadata 仍描述 fork 自身。账号切换后缓存命名空间会改变。
 
 缓存 key 的稳定只建立分组关系。真实命中还依赖输入前缀、模型、缓存保留和服务端路由；本地映射测试不能证明实际命中率。OpenAI 公共 API 的[缓存文档](https://developers.openai.com/api/docs/guides/prompt-caching)可以解释这些概念，但不能据此假定 ChatGPT Codex 后端支持公共 API 的所有缓存参数。
 
@@ -207,7 +210,7 @@ flowchart LR
 
 投影同步更新直接请求头、平铺 `client_metadata`、序列化 turn metadata。`x-client-request-id` 使用最终 thread。turn、context window、Guardian 来源线程等节点引用统一调用 `N`，输入项仅改写明确的 `internal_chat_message_metadata_passthrough.turn_id`。
 
-形如 `<thread>:<数字代次>` 的 window ID 保留代次，替换为最终 thread 前缀；其他 window ID 使用节点映射。Responses Lite 的补充前缀项 ID 基于最终 **thread** 生成，避免共享根/cache 的子线程混用前缀项身份。
+形如 `<thread>:<数字代次>` 的 window ID 保留代次，替换为最终 thread 前缀；其他 window ID 使用节点映射。网关生成、尚未带 ID 的补充前缀项基于最终 **thread** 生成 ID；客户端已经持久化的 item ID 保留，不随重连或账号投影覆盖。
 
 compact 保留其支持的映射缓存 key 和输入引用，正文不添加 `client_metadata`。完整 turn metadata 留在正文，兼容请求头采用精简 ASCII 形式，移除体积较大的工具命名空间信息。
 
@@ -332,9 +335,9 @@ roots_used = active_roots 的去重数量
 | 路径 | 身份与连接行为 | 续接边界 |
 |---|---|---|
 | 原生 HTTP Responses | 每次请求按原始身份重新进入路由 | 当前契约拒绝 `previous_response_id`，调用方提供完整历史 |
-| WebSocket 首个 Responses 帧 | 解析当前帧后准入，再建立上游连接 | 首次握手/发送在未输出时可尝试其他候选 |
+| WebSocket Responses 握手 | 先按 header 身份准入并完成上游握手，再返回 101；缺少身份时返回 426 | 可重试握手失败只在 101 前切换候选；426 原样转交 |
 | 已建立 WebSocket | 连接维持选定账号与线程，每帧单独预留 RPM | 引用的响应还必须属于当前准入线程 |
-| WebSocket 重连续接 | 从响应所有权索引定位账号 | 未知绑定返回 409，不能偷偷清除引用再发其他账号 |
+| WebSocket 重连续接 | 握手按会话绑定定位账号，首帧校验响应所有权 | 启用会话租约时未知响应归属返回 409；不能清除引用或在 101 后更换账号 |
 | compact | 映射 session 请求头、缓存 key、输入节点引用 | 不往 compact 正文加入不支持的 metadata |
 
 ### 7.2 跨账号重试的重新投影

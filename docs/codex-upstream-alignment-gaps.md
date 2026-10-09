@@ -1,8 +1,8 @@
 # Codex 上游协议对齐差距
 
-当前对照基准：`openai/codex` 的 `17a9df60e420b58e3edc55efb1bb052e39492bbc`
-（2026-09-29），网关客户端版本 `0.159.1`。本轮覆盖 `49e95cc73f..17a9df60e4`
-的 410 个提交，完成项见第 11 条。第 1–10 条保留此前对齐背景；历史版本号不代表当前运行值。
+当前对照基准：`openai/codex` 的 `2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4`
+（2026-10-09），默认客户端版本 `0.162.0`。本次修复见第 12 条；第 1–11 条为历史记录，
+其中旧请求形状、版本及测试数量不能作为当前实现或已部署版本的证明。
 
 本文只记录影响 **API 调用线协议** 的差异,不含上游沙箱、TUI、插件等与网关无关的改动。
 每项标注上游落地版本,便于判断是否已经影响线上。
@@ -284,3 +284,72 @@ Guardian、Reserve、Responses Lite 前缀及通用工具/事件透传继续使�
 - `cargo clippy --workspace --all-targets --locked --jobs 8 -- -D warnings`、逐文件
   rustfmt、`git diff --check`。本地审查覆盖账号身份、跨服务转发、流式错误和迁移边界。
 - HTTP/WS 和图片端到端验证使用本地模拟上游；尚未通过生产账号验证真实上游调用。
+
+
+## 12. 2026-10-09 请求协议修复
+
+### 请求历史和身份
+
+原生 Responses 输入由客户端维护。工具可见性、developer 更新、工具调用 namespace 和
+reasoning 文本都是可重放历史，网关不能根据相邻位置猜测用途再覆盖它们。
+兼容入口生成的基础指令与显式旧式 `instructions` 使用 developer 输入项；旧 compact
+端点保留自身的顶层 instructions 格式。
+
+| 审计项 | 当前处理 |
+|---|---|
+| F01–F02：fork 的 session/cache 分离 | `session-id` 可与 metadata.session_id 不同。普通根 fork 的继承缓存与父 session 使用同一账号、Key 范围的别名；metadata 保留 fork 自身身份。子代理和 Guardian 仍按根 session 路由。 |
+| F03–F04：增量工具和 WS delta | Lite 接受历史中多个、后置的 `additional_tools`，保留顺序、developer 更新及已有 item ID；不补空工具目录。混合顶层工具和历史工具目录仍拒绝，避免猜测可见性。 |
+| F05：基础指令位置 | 普通 HTTP/WS 不再发送旧式顶层 instructions。原生 input 中的基础指令原样保留；旧式入口的受管基础指令转为输入消息。 |
+| F06：持久化 effort | 仅在模型支持且启用 Lite 时保留 `configuration_update`；Key 的 force/cap 策略仍适用于有效配置更新。 |
+| F07–F08：历史字段 | 保留原生 function/custom call 的 namespace 与 reasoning.content。已识别的跨提供商损坏加密历史继续走定向恢复。 |
+| F09：图片处理范围 | 只处理消息 content、工具返回 output 内的媒体项；工具 schema、参数和遥测中的示例 JSON 不作为图片请求。 |
+| F14：上下文上限 | 删除整份 JSON 字符数除四的硬拒绝。请求字节上限仍生效；上下文是否超限由上游实际 tokenizer 判断，错误继续按 context 类返回。 |
+
+强制非 Lite 或跨提供商转换不能无损表示多次工具可见性变化，仍显式拒绝此类历史；
+不会把多个历史目录合并成一个全局目录。
+
+### 握手和错误时序
+
+Responses WebSocket 先按握手中的 session/thread 完成账号准入、身份投影与上游连接，
+再向客户端返回 101。上游响应的 turn state、reasoning-included、model 等头可在真实
+握手中返回；上游 426 在升级前转交，允许官方客户端立即改走 HTTP。账号认证或可重试
+连接失败可在 101 前按原有预算切换账号。101 后固定账号和会话，所有推理帧仍需通过
+内容审核及 RPM 准入。仅在首帧正文中携带身份的第三方客户端收到 426，须使用 HTTP
+或在握手中提供身份。上传文件必须属于该会话已选账号；需要按首帧 file_id 重新选账号时使用 HTTP。路由 hint 中的付费档位与正文使用同一账号策略。
+
+流中错误的 `response.error.headers`、`error.headers`、顶层 headers 中的 Retry-After
+现在参与重试。HTTP 200 的握手 Retry-After 不被误用作后来流错误的等待时间。
+重建 Responses 错误事件仅输出允许的 retry-after，按剩余等待时间计算，不转发任意
+错误 headers。原生 WS 错误帧继续原样转发。
+
+Responses HTTP/WS 不再附加直接的 `x-codex-installation-id`；installation 仍保留在
+官方 turn metadata 中。WS 不再发送额外 `conversation_id`。其他辅助端点的头不受影响。
+
+### Ultrafast 与版本迁移
+
+Ultrafast 使用独立 service tier：ForceOff 移除该付费档位，Passthrough/ForceOn 保留
+显式 ultrafast，避免降为 priority。Key token 倍率为 6，账号成本与 journal 汇总保留
+ultrafast/long_context_ultrafast 档位。6 倍依据 API token 价格，不混用订阅额度消耗的
+8 倍规则。参考 [模型价格](https://developers.openai.com/api/docs/models/gpt-6.1-sol) 与
+[Ultrafast 指南](https://developers.openai.com/api/docs/guides/ultrafast-mode)。
+
+迁移 0120 只将已知旧默认 `0.159.1` 升至 `0.162.0`，保留运营方其他固定版本。
+新 journal 档位要求 reader 同步支持：发布时应先升级 usage worker，再升级 API；
+本次源码修改不包含生产发布。
+
+### 验证入口
+
+- `llm-access-codex/tests/upstream_wire_fidelity.rs`：固定上游格式的历史、delta、fork、媒体、配置和倍率回归。
+- `provider/tests/codex_alignment.rs` 与 WebSocket 集成测试：真实本地 HTTP/WS、账号切换、容量、续接和握手错误。
+- Postgres protocol migration、account pricing、journal V2 roundtrip：隔离数据库迁移与账务边界。
+
+本轮本地验证（2026-10-09）：
+
+- `cargo test --workspace --offline --locked --jobs 4`：3487 通过、0 失败、4 个已有 ignored。Postgres 使用临时本地实例，包含迁移 0120 的真实执行；3 个 Redis/Valkey 集成测试与 1 个手动分配基准未执行。
+- `cargo clippy --workspace --all-targets --offline --locked --jobs 4 -- -D warnings`：通过。Cargo 仍报告依赖 `redis 1.6.0` 的既有 future-incompatibility 提示；本次没有调整该依赖。
+- 重放原审计的 35 个 HTTP/WS 请求转换样例并逐项断言：fork 的 header/cache 关系、增量 developer 文本、历史字段、schema 与 ultrafast 均符合修复后的约定。保留 5 个非 Lite 历史工具变化拒绝，以及 1 个既无历史也无前缀的空 warmup 拒绝；这不是 35 次线上推理。
+- 真实本地 HTTP/WS 集成覆盖 101 响应头、升级前 426、握手账号失败切换、后续帧身份固定、内容审核与 RPM。未部署或向生产上游发送验证请求。
+
+固定上游：[client.rs](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/core/src/client.rs)、
+[Responses 类型](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/codex-api/src/common.rs)、
+[历史类型](https://github.com/openai/codex/blob/2351d9e1b608e6f9d9a3699b71d7eb39ee41cfa4/codex-rs/protocol/src/models.rs)。

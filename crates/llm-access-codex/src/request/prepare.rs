@@ -25,10 +25,8 @@ use super::{
     native_responses::{
         align_responses_lite_prefix_item_ids, apply_codex_model_transport_profile,
         normalize_input_replay_items, normalize_native_responses_request,
-        set_codex_default_instructions, strip_responses_input_item_namespaces,
         validate_native_responses_contract, validate_native_responses_request,
-        validate_responses_context_window, validate_responses_media_urls,
-        validate_responses_websocket_request,
+        validate_responses_media_urls, validate_responses_websocket_request,
     },
     normalization::{
         filter_responses_request_fields, normalize_codex_public_model, normalize_responses_request,
@@ -509,13 +507,6 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
             if let Some(prompt_cache_key) = extract_non_empty_string(root.get("prompt_cache_key")) {
                 thread_anchor = Some(prompt_cache_key.to_string());
             }
-            if !guardian
-                && !reserve
-                && !(policy.responses_lite_enabled
-                    && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
-            {
-                set_codex_default_instructions(root);
-            }
             normalize_native_responses_request(gateway_path, root)?;
             if gateway_path == "/v1/responses" && !original_wants_stream {
                 root.insert("stream".to_string(), Value::Bool(true));
@@ -528,12 +519,6 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
 
     let resolves_codex_session = matches!(gateway_path, "/v1/chat/completions" | "/v1/messages")
         || is_responses_prompt_path(gateway_path);
-    if resolves_codex_session {
-        if let Some(Value::Object(root)) = json_value.as_mut() {
-            strip_responses_input_item_namespaces(root);
-        }
-    }
-
     let identity = if resolves_codex_session {
         resolve_codex_request_identity(headers, json_value.as_ref())?
     } else {
@@ -573,7 +558,6 @@ pub fn prepare_gateway_request_from_bytes_with_policy(
         validate_responses_stream_options(root)?;
         validate_native_responses_request(normalized_path, root)?;
         validate_responses_media_urls(root)?;
-        validate_responses_context_window(root, trusted_model_profile)?;
         if matches!(gateway_path, "/v1/chat/completions" | "/v1/messages") {
             validate_responses_request(normalized_path, root)?;
         }
@@ -656,21 +640,12 @@ pub fn prepare_responses_websocket_request_for_role(
         .expect("validated responses websocket frame must be an object");
     let model = extract_non_empty_string(root.get("model"))
         .expect("validated responses websocket frame must contain a model");
-    let reserve = model == "gpt-reserve";
     let trusted_model_profile = codex_model_transport_profile(model)
         .map_err(|err| internal_error("Failed to load Codex model transport profiles", err))?;
     let trusted_model_profile = trusted_model_profile.as_deref();
-    if !guardian
-        && !reserve
-        && !(policy.responses_lite_enabled
-            && trusted_model_profile.is_some_and(|profile| profile.use_responses_lite))
-    {
-        set_codex_default_instructions(root);
-    }
     if guardian_role.is_some_and(CodexGuardianRole::suppresses_tier_and_routing) {
         root.remove("service_tier");
     }
-    strip_responses_input_item_namespaces(root);
     if policy.strip_encrypted_content {
         super::encrypted_history::strip_encrypted_history(root);
     }
@@ -690,7 +665,6 @@ pub fn prepare_responses_websocket_request_for_role(
     validate_responses_stream_options(root)?;
     validate_native_responses_request("/v1/responses", root)?;
     validate_responses_media_urls(root)?;
-    validate_responses_context_window(root, trusted_model_profile)?;
     set_responses_websocket_lite_metadata(root, use_responses_lite)?;
     Ok(use_responses_lite)
 }

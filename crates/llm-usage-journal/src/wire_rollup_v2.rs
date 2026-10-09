@@ -66,9 +66,11 @@ impl JournalRollupBatchV2 {
                     pricing.pricing_tier.as_str(),
                     "standard"
                         | "priority"
+                        | "ultrafast"
                         | "flex"
                         | "long_context_standard"
                         | "long_context_priority"
+                        | "long_context_ultrafast"
                         | "long_context_flex"
                 ),
                 "invalid rollup V2 pricing tier"
@@ -148,6 +150,18 @@ mod tests {
                 usage_missing_events: 0,
                 last_used_at_ms: Some(1),
             }],
+        }
+    }
+
+    #[test]
+    fn ultrafast_pricing_survives_rollup_wire_roundtrip() {
+        for tier in ["ultrafast", "long_context_ultrafast"] {
+            let mut batch = batch();
+            batch.account_model_deltas[0].pricing_tier = tier.into();
+            let decoded = JournalRollupBatchV2::from_rollup_batch(&batch)
+                .into_rollup_batch()
+                .expect("valid protocol regression fixture");
+            assert_eq!(decoded.account_model_deltas[0].pricing_tier, tier);
         }
     }
 
