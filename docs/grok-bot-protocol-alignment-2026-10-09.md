@@ -88,17 +88,39 @@ requires the final reply's explicit wire-frame opener as well as idle status;
 the entire frame and tool payload are then validated normally. Final-tail reads
 paginate by sequence. Progress messages cannot become tool calls.
 
-Final local verification:
+Post-review completion corrections:
+
+- Completion waits until every partially received Connect frame has been
+  decoded. A split `turnFailed` or Connect error frame cannot be bypassed by
+  either watch-state completion or the status RPC. An incomplete frame at EOF
+  remains an error.
+- A clean Connect end can finish an already-completed reply. Typed Connect
+  errors still take precedence; malformed endings and trailing data already
+  received after an end frame are rejected. A clean end alone cannot complete
+  a busy turn.
+- The latest owned live state determines watch completion, including multiple
+  states in one snapshot. A later busy state cancels an earlier idle decision.
+  Completion survives a split heartbeat, but new or changed reply text requires
+  confirmation again so an earlier idle state cannot finish a newer reply.
+
+Nine additional regression tests exercise these cases through the public
+provider against a local mock RPC server, including split headers and payloads,
+status-based completion, actual final replies after resumed work, and exactly
+one agent deletion per request.
+
+Final local verification after these corrections:
 
 - `cargo test -p llm-access-cursor-protocol -p llm-access-cursor --locked --jobs 4`:
-  1,068 tests passed, zero failures (`RUST_TEST_THREADS=1`).
+  1,077 tests passed, zero failures (`RUST_TEST_THREADS=1`).
 - `cargo clippy -p llm-access-cursor-protocol -p llm-access-cursor --all-targets
   --locked --jobs 4 -- -D warnings`: passed. Cargo still reports the existing
   Redis 1.6.0 future-incompatibility notice; there are no Clippy warnings.
 - Exact changed Rust files formatted; dedicated local diff review completed.
 
-The final adapter was also called directly with the existing managed OAuth
-account and its configured proxy, outside the running production service.
+Before the post-review completion corrections, the adapter was also called
+directly with the existing managed OAuth account and its configured proxy,
+outside the running production service. These live checks were not repeated
+for the transport/state corrections, which use the local regression server.
 Each check asserted its expected output marker; the tool check additionally
 asserted `tool_use`, and the streaming check required `response.completed`
 without `response.failed`.

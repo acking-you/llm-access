@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{provider::*, providers::cursor::connect::encode_connect_frame};
+mod completion;
 mod protocol_alignment;
 fn token(kind: &str) -> String {
     use base64::Engine;

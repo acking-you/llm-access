@@ -176,8 +176,9 @@ async fn read_turn(
         .await
         .context("Grok Bot transcript idle timeout")?
     {
-        let mut completed = false;
+        let mut ended = false;
         for frame in decoder.push_with_limit(chunk?, client::MAX_FRAME)? {
+            ensure!(!ended, "Grok Bot sent data after the Connect end frame");
             ensure!(
                 frame.flags & !(FLAG_END | FLAG_GZIP) == 0,
                 "Unsupported Grok Bot Connect frame"
@@ -191,24 +192,42 @@ async fn read_turn(
                 if let Some(error) = parse_connect_error(&payload) {
                     return Err(error.into());
                 }
-                bail!("Grok Bot watch ended before the turn completed");
+                if !payload.is_empty() {
+                    let end: Value = serde_json::from_slice(&payload)
+                        .context("Invalid Grok Bot Connect end frame")?;
+                    ensure!(
+                        end.is_object() && end["error"].is_null(),
+                        "Invalid Grok Bot Connect end frame"
+                    );
+                }
+                ended = true;
+                continue;
             }
             let mut value: Value =
                 serde_json::from_slice(&payload).context("Invalid Grok Bot watch frame")?;
             hydrate_rows(&mut value["rows"], client, agent, ctx).await?;
-            completed |= transcript.apply(&value, agent)?;
+            transcript.apply(&value, agent)?;
         }
-        if completed && transcript.has_final_reply() {
+        if ended {
+            ensure!(decoder.buffered() == 0, "Grok Bot sent data after the Connect end frame");
+        }
+        // A network chunk can end midway through a failure or state update.
+        // Decode that frame before either completion path can release a reply.
+        if decoder.buffered() != 0 {
+            continue;
+        }
+        if transcript.watch_complete && transcript.has_final_reply() {
             return Ok(transcript);
         }
         // 0.68.1 exposes status separately. The live watch can contain no state
         // for a fresh Temporal agent, even after its complete reply is durable.
         // Confirm current status after receiving a reply instead of requiring
         // an earlier running transition that the client may never observe.
-        // Process the whole received chunk first so a queued turnFailed wins.
+        // Process complete protocol frames first so a queued turnFailed wins.
         if !transcript.replies.is_empty()
-            && last_status_check
-                .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(2))
+            && (ended
+                || last_status_check
+                    .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(2)))
         {
             let status = client
                 .unary("ListGrokBotAgentStatuses", json!({"agentIds":[agent]}), ctx)
@@ -227,6 +246,9 @@ async fn read_turn(
                     return Ok(transcript);
                 }
             }
+        }
+        if ended {
+            bail!("Grok Bot watch ended before the turn completed");
         }
     }
     bail!("Grok Bot transcript stream was truncated")
@@ -255,6 +277,7 @@ async fn hydrate_rows(
 #[derive(Default)]
 pub(super) struct Transcript {
     running: bool,
+    watch_complete: bool,
     generation: Option<u64>,
     replies: BTreeMap<u64, String>,
 }
@@ -389,6 +412,15 @@ impl Transcript {
                 let text = body["message"]["content"]
                     .as_str()
                     .context("Missing reply text")?;
+                // An earlier idle state cannot complete a newer reply. A
+                // subsequent live state or the status RPC must confirm it.
+                if self
+                    .replies
+                    .get(&seq)
+                    .is_none_or(|previous| previous != text)
+                {
+                    self.watch_complete = false;
+                }
                 self.replies.insert(seq, text.into());
                 ensure!(
                     self.replies.len() <= 64
@@ -411,12 +443,15 @@ impl Transcript {
                 .any(|key| state[*key] == true);
             if running {
                 self.running = true;
+                self.watch_complete = false;
             } else if self.running {
                 ensure!(!self.replies.is_empty(), "Grok Bot ended without a text reply");
-                return Ok(true);
+                self.watch_complete = true;
             }
         }
-        Ok(false)
+        // Keep completion across packet boundaries, but let every later owned
+        // live state supersede it, including states in the same snapshot.
+        Ok(self.watch_complete)
     }
     pub(super) fn answer(&self, request: &Prepared) -> anyhow::Result<Answer> {
         let (&last, text) = self
