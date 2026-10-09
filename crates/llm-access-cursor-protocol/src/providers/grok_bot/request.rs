@@ -30,14 +30,22 @@ pub fn answer(prepared: &Prepared, text: &str) -> anyhow::Result<Answer> {
     prepared.answer(unframe_reply(text)?)
 }
 
+pub(super) fn has_reply_frame_opener(text: &str) -> bool {
+    text.split_once('\n')
+        .is_some_and(|(opening, _)| frame_marker(opening).is_some())
+}
+
+fn frame_marker(opening: &str) -> Option<&str> {
+    opening
+        .strip_suffix("llm-access")
+        .filter(|marker| marker.len() >= 4 && marker.bytes().all(|b| b == b'~'))
+}
+
 fn unframe_reply(text: &str) -> anyhow::Result<&str> {
     let (opening, rest) = text
         .split_once('\n')
         .context("Grok Bot reply is missing its escape-preserving frame")?;
-    let marker = opening
-        .strip_suffix("llm-access")
-        .filter(|marker| marker.len() >= 4 && marker.bytes().all(|b| b == b'~'))
-        .context("Grok Bot reply has an invalid frame opener")?;
+    let marker = frame_marker(opening).context("Grok Bot reply has an invalid frame opener")?;
     // Permit one final line feed outside the frame. Never trim the payload.
     let rest = rest.strip_suffix('\n').unwrap_or(rest);
     let payload = rest

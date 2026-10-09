@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{provider::*, providers::cursor::connect::encode_connect_frame};
+mod protocol_alignment;
 fn token(kind: &str) -> String {
     use base64::Engine;
     format!(
@@ -97,7 +98,7 @@ async fn rpc(
     bytes: Bytes,
 ) -> Response {
     assert_eq!(headers["authorization"], format!("Bearer {}", token("oauth")));
-    assert_eq!(headers["x-cursor-client-version"], "0.59.1");
+    assert_eq!(headers["x-cursor-client-version"], "0.68.1");
     assert_eq!(headers["x-cursor-team-id"], "42");
     let body: Value = serde_json::from_slice(if method == "WatchGrokBotTranscripts" {
         &bytes[5..]
@@ -122,36 +123,61 @@ async fn rpc(
         .unwrap()
         .to_string();
     match method.as_str() {
-        "CreateGrokBotTemporalAgent" => Json(json!({"agent":{"agentId":agent,"id":"fixture-created"}})).into_response(),
+        "CreateGrokBotTemporalAgent" => {
+            Json(json!({"agent":{"agentId":agent,"id":"fixture-created","harness":"temporal"}}))
+                .into_response()
+        },
         "UploadGrokBotAgentAttachmentChunk" => {
             use base64::Engine;
             use sha2::{Digest, Sha256};
-            let data = base64::engine::general_purpose::STANDARD.decode(body["data"].as_str().unwrap()).unwrap();
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(body["data"].as_str().unwrap())
+                .unwrap();
             assert_eq!(body["offset"], "0");
             assert_eq!(body["totalSize"], data.len().to_string());
             assert_eq!(body["sha256Hex"], format!("{:x}", Sha256::digest(&data)));
             Json(json!({"receivedBytes": data.len().to_string(), "path":format!("/home/box/sand-data/agents/{agent}/attachments/request.txt")})).into_response()
         },
-        "SendGrokBotUserMessage" => Json(json!({"dispatched":true,"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL"})).into_response(),
+        "SendGrokBotUserMessage" => {
+            assert_eq!(body["initiator"], "GROK_BOT_USER_MESSAGE_INITIATOR_USER");
+            Json(json!({"dispatched":true,"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL"})).into_response()
+        },
         "WatchGrokBotTranscripts" => {
             use base64::Engine;
-            let entry = json!({"kind":"send-message","message":{"type":"text","content":state.output}});
+            let entry =
+                json!({"kind":"send-message","message":{"type":"text","content":state.output}});
             let encoded = base64::engine::general_purpose::STANDARD.encode(entry.to_string());
-            let mut frames = vec![json!({"agentState":{"live":[{"agentId":agent,"isRunning":true}]}}),
+            let mut frames = vec![
+                json!({"agentState":{"live":[{"agentId":agent,"isRunning":true}]}}),
                 json!({"rows":{"agentId":"unrelated","entries":[{"entryKind":"send-message","body":"invalid"}]}}),
-                json!({"rows":{"agentId":agent,"entries":[{"seq":"2","entryKind":"send-message","body":encoded}]}})];
-            if state.calls.lock().unwrap().iter().any(|(method,_)|method=="UploadGrokBotAgentAttachmentChunk") {
+                json!({"rows":{"agentId":agent,"entries":[{"seq":"2","entryKind":"send-message","body":encoded}]}}),
+            ];
+            if state
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, _)| method == "UploadGrokBotAgentAttachmentChunk")
+            {
                 let progress=base64::engine::general_purpose::STANDARD.encode(json!({"kind":"send-message","message":{"type":"text","content":"Reading the request attachment."}}).to_string());
                 frames.push(json!({"rows":{"agentId":agent,"entries":[{"seq":"1","entryKind":"send-message","body":progress}]}}));
             }
-            if let Some(code) = state.failure { frames.push(json!({"turnFailed":{"agentId":agent,"code":code}})); }
-            else if !state.truncate { frames.push(json!({"agentState":{"live":[{"agentId":agent}]}})); }
+            if let Some(code) = state.failure {
+                frames.push(json!({"turnFailed":{"agentId":agent,"code":code}}));
+            } else if !state.truncate {
+                frames.push(json!({"agentState":{"live":[{"agentId":agent}]}}));
+            }
             let mut payload = Vec::new();
-            for frame in frames { payload.extend_from_slice(&encode_connect_frame(frame.to_string(),0)); }
-            ([("content-type","application/connect+json")],payload).into_response()
+            for frame in frames {
+                payload.extend_from_slice(&encode_connect_frame(frame.to_string(), 0));
+            }
+            ([("content-type", "application/connect+json")], payload).into_response()
         },
         "InterruptGrokBotAgentRun" => Json(json!({})).into_response(),
-        "DeleteGrokBotAgent" => { assert_eq!(body["id"], "fixture-created"); Json(json!({})).into_response() },
+        "DeleteGrokBotAgent" => {
+            assert_eq!(body["id"], "fixture-created");
+            Json(json!({})).into_response()
+        },
         _ => panic!("unexpected RPC {method}"),
     }
 }

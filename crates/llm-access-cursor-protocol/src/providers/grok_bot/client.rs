@@ -191,7 +191,9 @@ impl Client {
         agent: &str,
         ctx: &RequestContext,
     ) -> anyhow::Result<reqwest::Response> {
-        let payload = json!({"cursors":[{"agentId":agent,"generation":0,"afterUpdatedSeq":"0","sessionId":""}],"includeUnlistedAgents":false,"inlineBodyMaxBytes":MAX_FRAME});
+        // Match the desktop watcher, including automatically created agents.
+        // Every transcript/status frame is still filtered to our exact UUID.
+        let payload = json!({"cursors":[{"agentId":agent,"generation":0,"afterUpdatedSeq":"0","sessionId":""}],"includeUnlistedAgents":true,"inlineBodyMaxBytes":MAX_FRAME});
         let request = self
             .builder("WatchGrokBotTranscripts", ctx)
             .header("content-type", "application/connect+json")
@@ -207,6 +209,135 @@ impl Client {
             "Grok Bot returned an unexpected watch content type"
         );
         Ok(response)
+    }
+
+    /// Follow the desktop transcript reader: re-list omitted rows, then resolve
+    /// content-addressed bodies through the authenticated store presign RPC.
+    pub async fn transcript_body(
+        &self,
+        agent: &str,
+        generation: u64,
+        entry: &Value,
+        ctx: &RequestContext,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut entry = entry.clone();
+        if entry["body"].is_null() && entry["blobHash"].is_null() && entry["bodyOmitted"] == true {
+            let seq = entry["seq"]
+                .as_str()
+                .context("Missing Grok Bot transcript sequence")?
+                .parse::<u64>()?;
+            let before = seq
+                .checked_add(1)
+                .context("Grok Bot transcript sequence overflow")?;
+            let page = self
+                .unary(
+                    "ListGrokBotTranscriptEntries",
+                    json!({
+                        "agentId":agent, "sessionId":"", "generation":generation,
+                        "beforeSeq":before.to_string(), "limit":1,
+                    }),
+                    ctx,
+                )
+                .await?;
+            ensure!(
+                page["generation"].as_u64().unwrap_or(0) == generation,
+                "Grok Bot transcript generation changed while retrieving a body"
+            );
+            let row = page["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| row["seq"] == entry["seq"])
+                .context("Grok Bot omitted transcript body is unavailable")?;
+            ensure!(
+                row["entryKind"] == entry["entryKind"],
+                "Grok Bot transcript entry changed while retrieving a body"
+            );
+            entry = row.clone();
+        }
+        if let Some(body) = entry["body"].as_str() {
+            ensure!(body.len() <= MAX_FRAME, "Grok Bot transcript body exceeds size limit");
+            return Ok(base64::engine::general_purpose::STANDARD.decode(body)?);
+        }
+        let hash = entry["blobHash"]
+            .as_str()
+            .context("Missing Grok Bot transcript body")?;
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Grok Bot transcript blob hash"
+        );
+        let path = format!("blobs/{hash}");
+        let signed = self
+            .unary("PresignSandBoxStoreReads", json!({"relPaths":[path]}), ctx)
+            .await?;
+        let instruction = signed["instructions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|row| row["relPath"] == path)
+            .context("Grok Bot did not provide the requested transcript blob")?;
+        let url = blob_url(
+            instruction["url"]
+                .as_str()
+                .context("Missing Grok Bot blob URL")?,
+        )?;
+        // The presigned URL carries its own authorization. Never send the
+        // account token or Cursor headers to the blob host, nor follow redirects.
+        let response = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Grok Bot transcript blob request failed"))?;
+        ensure!(
+            response.status().is_success(),
+            "Grok Bot transcript blob returned HTTP {}",
+            response.status()
+        );
+        let bytes = limited_bytes(response, MAX_FRAME).await.map_err(|_| {
+            anyhow::anyhow!("Grok Bot transcript blob body could not be read within limits")
+        })?;
+        verified_blob(hash, bytes)
+    }
+}
+
+fn blob_url(value: &str) -> anyhow::Result<url::Url> {
+    let url = url::Url::parse(value).context("Invalid Grok Bot transcript blob URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Invalid Grok Bot transcript blob URL"
+    );
+    Ok(url)
+}
+
+fn verified_blob(hash: &str, bytes: Bytes) -> anyhow::Result<Vec<u8>> {
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(hash),
+        "Grok Bot transcript blob checksum mismatch"
+    );
+    Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_reads_require_https_and_matching_content() {
+        for url in
+            ["http://example.com/blob", "file:///tmp/blob", "https://user:secret@example.com/blob"]
+        {
+            assert!(blob_url(url).is_err());
+        }
+        assert!(blob_url("https://example.com/blob?signature=value").is_ok());
+        let bytes = Bytes::from_static(b"complete body");
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        assert_eq!(verified_blob(&hash, bytes.clone()).unwrap(), bytes);
+        assert!(verified_blob(&hash, Bytes::from_static(b"truncated")).is_err());
     }
 }
 

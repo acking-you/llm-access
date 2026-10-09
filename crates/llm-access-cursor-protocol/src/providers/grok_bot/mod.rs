@@ -1,6 +1,7 @@
 //! Grok Bot inference in the existing Cursor gateway binary and policy plane.
 
 mod client;
+mod errors;
 mod inference_auth;
 pub mod models;
 pub(crate) mod request;
@@ -41,7 +42,7 @@ fn best_effort_reasoning(ctx: &RequestContext) -> bool {
 }
 
 /// Official stable desktop bundle used to verify the Bot wire contract.
-pub const CLIENT_VERSION: &str = "0.59.1";
+pub const CLIENT_VERSION: &str = "0.68.1";
 
 pub(crate) fn request_checksum(access_token: &str) -> String {
     inference_auth::current_checksum(&crate::providers::cursor::auth::cursor_account_digest(

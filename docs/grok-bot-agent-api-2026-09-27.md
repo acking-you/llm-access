@@ -1,5 +1,8 @@
 # Grok Bot agent API and shared tool simulation
 
+For the subsequent desktop 0.68.1 schema comparison and adapter changes, see
+[October 9 protocol alignment](grok-bot-protocol-alignment-2026-10-09.md).
+
 The September 27 live probe confirmed that OAuth-authenticated
 `GrokBotService.SendGrokBotUserMessage` works, while the old
 `InferenceService.Stream` rejects this Bot account and `RunInferenceSSE`
@@ -56,7 +59,8 @@ Plain text receives the same protection. Usage records
 `reply_framing: tilde_code_fence` in addition to the inner `tool_envelope`.
 
 Grok Bot creates a new temporary agent for each request. It watches only that
-agent's default session, waits for running-to-idle completion, and interrupts
+agent's default session, confirms completion through live state or the status
+API plus the durable transcript tail, and interrupts
 and deletes the agent on completion, errors, timeouts, and client disconnects.
 Creation with an ambiguous response is reconciled by its random agent UUID.
 Cleanup failures are logged and are not reported as successful requests.
