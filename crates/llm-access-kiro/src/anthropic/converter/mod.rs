@@ -33,7 +33,8 @@ pub use convert::{
     web_search_tool_result_text,
 };
 pub use model::{
-    generation_5_model_spec, get_context_window_size, map_model, Generation5ModelSpec,
+    generation_5_model_spec, get_context_window_size, map_model, model_effort_alias,
+    Generation5ModelSpec,
 };
 pub use normalize::normalize_request;
 pub(crate) use normalize::normalize_request_structure;

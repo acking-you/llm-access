@@ -10,9 +10,10 @@ use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode, ProviderKiroR
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            generation_5_model_spec, normalize_session_id, preview_session_value,
-            resolve_conversation_id_from_metadata, resolve_root_conversation_id,
-            ResolvedConversationId, SessionFallbackReason, SessionIdSource, SessionTracking,
+            generation_5_model_spec, model_effort_alias, normalize_session_id,
+            preview_session_value, resolve_conversation_id_from_metadata,
+            resolve_root_conversation_id, ResolvedConversationId, SessionFallbackReason,
+            SessionIdSource, SessionTracking,
         },
         types::{MessagesRequest, OutputConfig, Thinking},
     },
@@ -68,7 +69,8 @@ pub fn apply_kiro_model_mapping(
 pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> Option<String> {
     let model = payload.model.to_lowercase();
     let generation_5 = generation_5_model_spec(&model);
-    if !model.contains("thinking") && generation_5.is_none() {
+    let alias_effort = model_effort_alias(&model).map(|(_, effort)| effort);
+    if !model.contains("thinking") && generation_5.is_none() && alias_effort.is_none() {
         return None;
     }
     let is_high_reasoning_opus = model.contains("opus")
@@ -78,7 +80,7 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
             || model.contains("4.7")
             || model.contains("4-8")
             || model.contains("4.8"));
-    let is_adaptive = is_high_reasoning_opus || generation_5.is_some();
+    let is_adaptive = is_high_reasoning_opus || generation_5.is_some() || alias_effort.is_some();
     let thinking = payload.thinking.get_or_insert(Thinking {
         thinking_type: String::new(),
         display: None,
@@ -92,7 +94,7 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
             effort: None,
             format: None,
         });
-        if let Some(effort) = generation_5.and_then(|spec| spec.effort()) {
+        if let Some(effort) = alias_effort {
             output_config.effort = Some(effort.to_string());
         } else if output_config.effort.is_none() {
             let effort = generation_5
@@ -121,9 +123,12 @@ pub(super) fn apply_kiro_key_reasoning(
             .as_mut()
             .and_then(|config| config.effort.as_mut())
         {
-            if KeyReasoningEffort::parse(selected).is_some_and(|selected| selected > effort) {
-                *selected = effort.as_str().to_string();
-            }
+            let mut value = serde_json::Value::String(selected.clone());
+            effort.cap_value(&mut value);
+            *selected = value
+                .as_str()
+                .expect("capping a string retains its type")
+                .to_string();
         }
         if let Some(thinking) = payload
             .thinking
@@ -187,9 +192,13 @@ pub(super) fn resolve_kiro_request_thinking(
         .is_some_and(|config| config.effort.is_some());
     let client_thinking = payload.thinking.is_some() || explicit_effort;
     let model = payload.model.to_lowercase();
-    let explicit_alias = model.contains("thinking")
-        || generation_5_model_spec(&model).is_some_and(|spec| spec.effort().is_some());
-    if !client_thinking && explicit_alias {
+    let explicit_alias = model.contains("thinking") || model_effort_alias(&model).is_some();
+    let can_apply_alias = !explicit_effort
+        && payload
+            .thinking
+            .as_ref()
+            .is_none_or(|thinking| thinking.thinking_type == "adaptive");
+    if can_apply_alias && explicit_alias {
         return override_kiro_thinking_from_model_name(payload);
     }
     let key_effort = apply_kiro_key_reasoning(payload, mode, effort);
@@ -462,10 +471,57 @@ mod thinking_override_tests {
     }
 
     #[test]
+    fn latest_model_alias_levels_are_capped_after_client_precedence() {
+        let efforts = [
+            KeyReasoningEffort::Low,
+            KeyReasoningEffort::Medium,
+            KeyReasoningEffort::High,
+            KeyReasoningEffort::Xhigh,
+            KeyReasoningEffort::Max,
+        ];
+        for base in ["claude-opus-5.5", "claude-sonnet-4.7", "claude-opus-5", "claude-sonnet-5"] {
+            for requested in efforts {
+                for suffix in
+                    [requested.as_str().to_string(), format!("thinking-{}", requested.as_str())]
+                {
+                    for ceiling in efforts {
+                        let model = format!("{base}-{suffix}");
+                        let mut req = request(json!({"model":model}));
+                        resolve_kiro_request_thinking(&mut req, KeyReasoningMode::Cap, ceiling);
+                        assert_eq!(
+                            req.thinking.as_ref().expect("thinking").thinking_type,
+                            "adaptive"
+                        );
+                        assert_eq!(
+                            req.output_config
+                                .as_ref()
+                                .expect("effort")
+                                .effort
+                                .as_deref(),
+                            Some(requested.min(ceiling).as_str()),
+                            "{model} cap={ceiling:?}"
+                        );
+                        // A lower explicit client setting wins over the alias.
+                        let mut req =
+                            request(json!({"model":model,"output_config":{"effort":"low"}}));
+                        resolve_kiro_request_thinking(&mut req, KeyReasoningMode::Cap, ceiling);
+                        assert_eq!(
+                            req.output_config.expect("effort").effort.as_deref(),
+                            Some("low")
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ceiling_limits_aliases_without_raising_lower_client_settings() {
         for (fields, expected_effort, expected_type, expected_budget) in [
             (json!({"model":"claude-opus-5-max"}), Some("medium"), "adaptive", 0),
             (json!({"model":"claude-opus-5-low"}), Some("low"), "adaptive", 0),
+            (json!({"output_config":{"effort":"ultra"}}), Some("medium"), "adaptive", 0),
+            (json!({"output_config":{"effort":"auto"}}), Some("medium"), "adaptive", 0),
             (
                 json!({"model":"claude-opus-5-max","output_config":{"effort":"low"}}),
                 Some("low"),

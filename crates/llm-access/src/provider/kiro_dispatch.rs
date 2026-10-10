@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use llm_access_codex::request::external_origin;
 use llm_access_core::{
     provider::ProviderType,
-    store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
+    store::{AuthenticatedKey, KeyReasoningMode, ProviderKiroRoute, ProviderRouteStore},
 };
 use llm_access_kiro::{
     anthropic::{
@@ -411,7 +411,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     if plan.model_registry.is_upstream_model(&model) {
         request_profile
             .get_or_insert_with(KiroRequestProfile::default)
-            .upstream_model_id = Some(model.clone());
+            .upstream_model_id = plan.model_registry.upstream_model_id(&model);
     }
     let conversion = convert_normalized_request_with_resolved_session_and_profile(
         normalized,
@@ -437,8 +437,15 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .output_config
         .as_ref()
         .and_then(|config| config.effort.clone());
+    // A capped source effort is a hard ceiling even when switching models.
+    // Do not negotiate it up to the fallback model's advertised default.
     let resolved_effort = capabilities
-        .request_effort(&payload, preferred_effort.as_deref())
+        .request_effort(
+            &payload,
+            (plan.reasoning_mode != KeyReasoningMode::Cap)
+                .then_some(preferred_effort.as_deref())
+                .flatten(),
+        )
         .map_err(|message| {
             format!("configured Kiro policy fallback effort is invalid: {message}")
         })?;
@@ -1342,7 +1349,7 @@ async fn dispatch_kiro_inner(
     if synced_model {
         request_profile
             .get_or_insert_with(KiroRequestProfile::default)
-            .upstream_model_id = Some(effective_model.clone());
+            .upstream_model_id = kiro_model_registry.upstream_model_id(&effective_model);
     } else if native_model {
         let mut discovered = false;
         for candidate in routes.iter().take(account_attempt_limit) {
@@ -1453,6 +1460,7 @@ async fn dispatch_kiro_inner(
         .policy_fallback_enabled
         .then(|| KiroPolicyFallbackPlan {
             context_compaction_enabled: key.kiro_context_compaction_enabled,
+            reasoning_mode: key.reasoning_mode,
             source_model: effective_model.clone(),
             configured_model: routes[0].policy_fallback_model.trim().to_string(),
             payload: payload.clone(),

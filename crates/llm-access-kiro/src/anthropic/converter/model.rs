@@ -2,6 +2,16 @@
 
 const GENERATION_5_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
+/// Split a named thinking level from a public model alias. Keep the base id
+/// intact so synced models retain their exact upstream spelling.
+pub fn model_effort_alias(model: &str) -> Option<(&str, &'static str)> {
+    let (base, suffix) = model.trim().rsplit_once('-')?;
+    let effort = GENERATION_5_EFFORTS
+        .into_iter()
+        .find(|effort| suffix.eq_ignore_ascii_case(effort))?;
+    Some((base.strip_suffix("-thinking").unwrap_or(base), effort))
+}
+
 /// Parsed public Generation 5 model alias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation5ModelSpec {

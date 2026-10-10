@@ -16402,6 +16402,77 @@ async fn kiro_policy_fallback_prepare_failure_is_recorded() {
 }
 
 #[tokio::test]
+async fn kiro_policy_fallback_cannot_negotiate_above_key_effort_ceiling() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let app = Router::new()
+        .route("/generateAssistantResponse", post(fake_kiro_generate_refusal_then_model_success))
+        .route("/List-Available-Models", get(|| async {
+            Json(json!({"models": [{"modelId":"claude-opus-4.6",
+                "additionalModelRequestFieldsSchema":{"properties":{
+                    "output_config":{"properties":{"effort":{"enum":["high","max"],"default":"high"}}}
+                }}
+            }]}))
+        }))
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    let store = Arc::new(RecordingControlStore {
+        reasoning_mode: llm_access_core::store::KeyReasoningMode::Cap,
+        ..Default::default()
+    });
+    let state = super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+    let response = super::provider_entry(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"claude-opus-5-max","max_tokens":128,
+            "messages":[{"role":"user","content":"hello"}],"stream":false})
+                .to_string(),
+            ))
+            .expect("request"),
+    )
+    .await;
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    server.abort();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{}", String::from_utf8_lossy(&body));
+    let requests = captured.requests.lock().expect("requests");
+    let generated = requests
+        .iter()
+        .filter(|request| request.path == "/generateAssistantResponse")
+        .collect::<Vec<_>>();
+    assert_eq!(generated.len(), 1, "fallback must not send an effort above the key ceiling");
+    assert!(generated[0].body["conversationState"]["currentMessage"]["userInputMessage"]
+        ["content"]
+        .as_str()
+        .expect("content")
+        .contains("<thinking_effort>medium</thinking_effort>"));
+    let events = store.usage_events.lock().expect("usage events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].error_class.as_deref(), Some("kiro_policy_fallback_prepare_failed"));
+}
+
+#[tokio::test]
 async fn kiro_stream_policy_fallback_prepare_failure_returns_bad_gateway() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -17693,6 +17764,124 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
             .expect("content");
         assert_eq!(content.contains("<max_thinking_length>8192</max_thinking_length>"), budget);
         assert!(!content.contains("<thinking_effort>"));
+    }
+}
+
+#[tokio::test]
+async fn kiro_latest_synced_model_aliases_reach_native_upstream_with_key_ceiling() {
+    use llm_access_core::store::KeyReasoningMode::{Cap, Passthrough};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("kiro upstream env lock");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let app = Router::new()
+        .route("/generateAssistantResponse", post(fake_kiro_generate))
+        .route("/featureConfiguration", get(fake_kiro_feature_configuration))
+        .route(
+            "/List-Available-Models",
+            get(|| async {
+                Json(json!({"models": (["claude-opus-5.5", "claude-sonnet-4.7"].map(|model| json!({
+                    "modelId": model,
+                    "additionalModelRequestFieldsSchema": {"properties": {
+                        "thinking": {"properties": {"type": {"enum": ["disabled", "adaptive"]}}},
+                        "reasoning": {"properties": {"effort": {
+                            "enum": ["low", "medium", "high", "xhigh", "max"], "default": "high"
+                        }}}
+                    }}
+                })))}))
+            }),
+        )
+        .with_state(captured.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let upstream_base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &upstream_base);
+    std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
+    let registry = Arc::new(
+        crate::kiro_models::KiroModelRegistry::new(
+            Vec::new(),
+            ["claude-opus-5.5", "claude-sonnet-4.7"]
+                .map(|id| crate::kiro_models::KiroUpstreamModel {
+                    model_id: id.into(),
+                    display_name: id.into(),
+                    created: 1_800_000_000,
+                })
+                .to_vec(),
+        )
+        .expect("registry"),
+    );
+    let mut results = Vec::new();
+    for stream in [false, true] {
+        for base in ["claude-opus-5.5", "claude-sonnet-4.7"] {
+            for (mode, suffix, client_effort, expected) in [
+                (Passthrough, "max", None, "max"),
+                (Cap, "max", None, "medium"),
+                (Cap, "thinking-xhigh", None, "medium"),
+                (Cap, "low", None, "low"),
+                (Cap, "max", Some("low"), "low"),
+                (Cap, "low", Some("max"), "medium"),
+            ] {
+                let store = Arc::new(RecordingControlStore {
+                    reasoning_mode: mode,
+                    ..Default::default()
+                });
+                let mut state = super::ProviderState::new(store, static_kiro_route_store());
+                state.set_kiro_model_registry(registry.clone());
+                let model = format!("{base}-{suffix}");
+                let mut body = json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"hello"}],"stream":stream});
+                if let Some(effort) = client_effort {
+                    body["output_config"] = json!({"effort":effort});
+                }
+                let response = super::provider_entry(
+                    state,
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/kiro-gateway/v1/messages")
+                        .header("x-api-key", "valid-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await;
+                let status = response.status();
+                let response_body = to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let wire = captured
+                    .requests
+                    .lock()
+                    .expect("requests")
+                    .last()
+                    .expect("request")
+                    .body
+                    .clone();
+                results.push((stream, model, base, expected, status, response_body, wire));
+            }
+        }
+    }
+    std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    server.abort();
+    for (stream, model, base, expected, status, body, wire) in results {
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{model} streaming={stream}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_public_response_model(std::str::from_utf8(&body).expect("UTF-8"), stream, &model);
+        assert_eq!(
+            wire["conversationState"]["currentMessage"]["userInputMessage"]["modelId"],
+            base
+        );
+        assert_eq!(wire["additionalModelRequestFields"]["reasoning"]["effort"], expected);
+        assert_eq!(wire["additionalModelRequestFields"]["thinking"]["type"], "adaptive");
     }
 }
 

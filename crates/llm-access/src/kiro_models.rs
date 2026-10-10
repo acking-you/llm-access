@@ -14,7 +14,10 @@ use llm_access_core::store::{
     KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
 };
 use llm_access_kiro::anthropic::{
-    converter::map_model, model, types::ModelsResponse, SUPPORTED_MODEL_CATALOG,
+    converter::{generation_5_model_spec, map_model, model_effort_alias},
+    model,
+    types::ModelsResponse,
+    SUPPORTED_MODEL_CATALOG,
 };
 use sha2::{Digest, Sha256};
 
@@ -35,6 +38,8 @@ pub struct ManagedKiroModel {
     /// Built-in model that came from the synced upstream catalog; it routes to
     /// Kiro by its exact id.
     pub upstream: bool,
+    /// Exact synced upstream id, including for generated thinking aliases.
+    pub native_model_id: Option<String>,
     pub overridden: bool,
     pub authoritative_target: bool,
     pub created_at_ms: i64,
@@ -136,8 +141,11 @@ impl KiroModelRegistry {
     /// their exact id because the bundled mapping coerces unfamiliar Claude ids
     /// onto older model families.
     pub fn upstream_model_id(&self, model_id: &str) -> Option<String> {
-        if self.is_upstream_model(model_id) {
-            return Some(model_id.trim().to_string());
+        if let Some(native) = self
+            .resolve(model_id)
+            .and_then(|model| model.native_model_id)
+        {
+            return Some(native);
         }
         map_model(model_id)
     }
@@ -208,6 +216,7 @@ struct BuiltinModel {
     display_name: String,
     created: i64,
     upstream: bool,
+    native_model_id: Option<String>,
 }
 
 /// Bundled models plus synced upstream models that no bundled id routes to.
@@ -219,6 +228,7 @@ fn builtin_catalog(upstream: &[KiroUpstreamModel]) -> BTreeMap<String, BuiltinMo
                 display_name: (*display_name).to_string(),
                 created: *created,
                 upstream: false,
+                native_model_id: None,
             })
         })
         .collect::<BTreeMap<_, _>>();
@@ -228,7 +238,52 @@ fn builtin_catalog(upstream: &[KiroUpstreamModel]) -> BTreeMap<String, BuiltinMo
                 display_name: model.display_name.clone(),
                 created: model.created,
                 upstream: true,
+                native_model_id: Some(model.model_id.clone()),
             });
+        }
+    }
+    // New synced Opus/Sonnet ids must not be coerced through the legacy family
+    // mapper. Publish the same effort ladder as Generation 5 while retaining
+    // the exact upstream id for every generated alias.
+    let bases = builtins
+        .iter()
+        .filter(|(id, builtin)| {
+            (id.starts_with("claude-opus-") || id.starts_with("claude-sonnet-"))
+                && !id.ends_with("-thinking")
+                && model_effort_alias(id).is_none()
+                && (builtin.upstream || generation_5_model_spec(id).is_some())
+        })
+        .map(|(id, builtin)| {
+            (
+                id.clone(),
+                builtin.display_name.clone(),
+                builtin.created,
+                builtin.upstream,
+                builtin.native_model_id.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    for (base, display_name, created, upstream, native_model_id) in bases {
+        for suffix in [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "thinking-low",
+            "thinking-medium",
+            "thinking-high",
+            "thinking-xhigh",
+            "thinking-max",
+        ] {
+            builtins
+                .entry(format!("{base}-{suffix}"))
+                .or_insert_with(|| BuiltinModel {
+                    display_name: format!("{display_name} ({suffix})"),
+                    created,
+                    upstream,
+                    native_model_id: native_model_id.clone(),
+                });
         }
     }
     builtins
@@ -278,6 +333,7 @@ fn build_snapshot(
             enabled: true,
             builtin: true,
             upstream: builtin.upstream,
+            native_model_id: builtin.native_model_id.clone(),
             overridden: override_record.is_some(),
             authoritative_target: override_record.is_some(),
             created_at_ms: override_record
@@ -304,6 +360,7 @@ fn build_snapshot(
             enabled: record.enabled,
             builtin: false,
             upstream: false,
+            native_model_id: None,
             overridden: true,
             authoritative_target: true,
             created_at_ms: record.created_at_ms,
@@ -393,6 +450,29 @@ fn validate_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_opus_and_sonnet_effort_aliases_preserve_exact_upstream_ids() {
+        let registry = KiroModelRegistry::new(Vec::new(), vec![
+            upstream_model("claude-opus-5.5"),
+            upstream_model("claude-sonnet-4.7"),
+            upstream_model("other-model"),
+        ])
+        .expect("registry");
+        let public = registry.public_models_response();
+        for base in ["claude-opus-5", "claude-sonnet-5", "claude-opus-5.5", "claude-sonnet-4.7"] {
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                for suffix in [effort.to_string(), format!("thinking-{effort}")] {
+                    let id = format!("{base}-{suffix}");
+                    assert!(public.data.iter().any(|model| model.id == id), "{id}");
+                    assert_eq!(registry.upstream_model_id(&id).as_deref(), Some(base), "{id}");
+                }
+            }
+        }
+        assert!(registry.resolve("claude-haiku-4-5-20251001-max").is_none());
+        assert!(registry.resolve("other-model-max").is_none());
+        assert!(registry.resolve("claude-opus-4-8-max").is_none());
+    }
 
     #[test]
     fn custom_model_inherits_target_capabilities_and_is_listed() {

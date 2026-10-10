@@ -596,6 +596,7 @@ struct KiroResponseContext {
 #[derive(Clone)]
 struct KiroPolicyFallbackPlan {
     context_compaction_enabled: bool,
+    reasoning_mode: llm_access_core::store::KeyReasoningMode,
     source_model: String,
     configured_model: String,
     payload: MessagesRequest,
