@@ -210,6 +210,19 @@ fn validate_assistant_message_content(
                             has_supported_content = true;
                         }
                     },
+                    "redacted_thinking" => {
+                        if obj
+                            .get("data")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(|value| value.trim().is_empty())
+                        {
+                            return Err(invalid_request(format!(
+                                "message {message_index} redacted_thinking block {block_index} \
+                                 must contain non-empty string data"
+                            )));
+                        }
+                        has_supported_content = true;
+                    },
                     "tool_use" => {
                         if obj
                             .get("id")
@@ -253,5 +266,104 @@ fn validate_assistant_message_content(
         _ => Err(invalid_request(format!(
             "message {message_index} content must be a string or array"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::anthropic::converter::convert::convert_request;
+
+    fn request(role: &str, content: Value) -> MessagesRequest {
+        serde_json::from_value(json!({
+            "model": "claude-opus-5",
+            "max_tokens": 128,
+            "messages": [
+                {"role": "user", "content": "Check the result."},
+                {"role": role, "content": content},
+                {"role": "user", "content": "Continue."}
+            ]
+        }))
+        .expect("request")
+    }
+
+    #[test]
+    fn redacted_thinking_survives_validated_history_conversion() {
+        let data = "opaque-encrypted-reasoning+/=";
+        for companion in [None, Some(json!({"type": "text", "text": "Done."}))] {
+            let mut content = vec![json!({"type": "redacted_thinking", "data": data})];
+            content.extend(companion);
+            let req = request("assistant", json!(content));
+            validate_messages_request(&req).expect("valid redacted thinking");
+            let converted = convert_request(&req).expect("validated conversion");
+            let native = serde_json::to_value(converted.conversation_state).expect("native JSON");
+            assert_eq!(
+                native["history"][1]["assistantResponseMessage"]["reasoningContent"],
+                json!({"redactedContent": data})
+            );
+        }
+    }
+
+    #[test]
+    fn redacted_thinking_survives_tool_result_continuation() {
+        let data = "opaque-tool-reasoning+/=";
+        let mut req = request(
+            "assistant",
+            json!([
+                {"type": "redacted_thinking", "data": data},
+                {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {"id": 1}}
+            ]),
+        );
+        req.messages[2].content = json!([
+            {"type": "tool_result", "tool_use_id": "call_1", "content": "Found."}
+        ]);
+        let converted = convert_request(&req).expect("tool continuation with redacted thinking");
+        let native = serde_json::to_value(converted.conversation_state).expect("native JSON");
+        let assistant = &native["history"][1]["assistantResponseMessage"];
+        assert_eq!(assistant["reasoningContent"], json!({"redactedContent": data}));
+        assert_eq!(assistant["toolUses"][0]["toolUseId"], "call_1");
+        assert_eq!(
+            native["currentMessage"]["userInputMessage"]["userInputMessageContext"]["toolResults"]
+                [0]["toolUseId"],
+            "call_1"
+        );
+    }
+
+    #[test]
+    fn redacted_thinking_requires_nonempty_string_data_even_with_text() {
+        for data in [
+            None,
+            Some(Value::Null),
+            Some(json!(42)),
+            Some(json!([])),
+            Some(json!("")),
+            Some(json!(" \n")),
+        ] {
+            let mut block = json!({"type": "redacted_thinking"});
+            if let Some(data) = data {
+                block["data"] = data;
+            }
+            let req = request("assistant", json!([block, {"type": "text", "text": "Done."}]));
+            let error = validate_messages_request(&req).expect_err("invalid data must fail");
+            assert!(error
+                .to_string()
+                .contains("redacted_thinking block 0 must contain non-empty string data"));
+        }
+    }
+
+    #[test]
+    fn redacted_thinking_is_not_valid_user_content() {
+        let req = request(
+            "user",
+            json!([
+                {"type": "redacted_thinking", "data": "opaque"}
+            ]),
+        );
+        let error = validate_messages_request(&req).expect_err("assistant-only block");
+        assert!(error
+            .to_string()
+            .contains("unsupported type `redacted_thinking` for role `user`"));
     }
 }

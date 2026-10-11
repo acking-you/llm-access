@@ -368,7 +368,7 @@ impl AssistantMessage {
 
 /// Kiro-native sealed reasoning carried in assistant history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged, rename_all = "camelCase")]
+#[serde(untagged, rename_all_fields = "camelCase")]
 pub enum ReasoningContent {
     ReasoningText { reasoning_text: ReasoningText },
     RedactedContent { redacted_content: String },
@@ -1201,6 +1201,18 @@ mod tests {
         ))
         .expect("document citation should parse");
         assert!(matches!(citation, Event::DocumentCitation(_)));
+    }
+
+    #[test]
+    fn reasoning_content_uses_native_camel_case_fields() {
+        for payload in [
+            serde_json::json!({"redactedContent": "opaque+/="}),
+            serde_json::json!({"reasoningText": {"text": "reasoning", "signature": "sealed"}}),
+        ] {
+            let content: super::ReasoningContent = serde_json::from_value(payload.clone())
+                .expect("native reasoning content must deserialize");
+            assert_eq!(serde_json::to_value(content).expect("native JSON"), payload);
+        }
     }
 
     #[test]
