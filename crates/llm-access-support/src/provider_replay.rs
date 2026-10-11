@@ -140,18 +140,23 @@ pub fn adapt_responses(root: &mut Map<String, Value>, destination: Source) -> Re
     Ok(omitted)
 }
 
-/// Messages carries Responses items in thinking signatures. Only the owning
-/// Responses adapter can consume them; native Kiro/Codex must receive text.
+/// Keep provider-owned Messages replay state within its provider boundary.
+/// Foreign opaque blocks have no portable text; callers may omit the returned
+/// empty text block while preserving adjacent tool calls and results.
 pub fn foreign_thinking(block: &Value, destination: Source) -> Result<Option<Value>> {
-    if block["type"] != "thinking" {
-        return Ok(None);
+    let opaque = match block["type"].as_str() {
+        Some("thinking") => block["signature"].as_str(),
+        Some("redacted_thinking") => block["data"].as_str(),
+        _ => return Ok(None),
+    };
+    // Antigravity owns these versioned tool/search replay envelopes. They are
+    // not native encrypted reasoning bytes for any of the destinations here.
+    if opaque
+        .is_some_and(|value| value.starts_with("ag_call_v1:") || value.starts_with("ag_search_v1:"))
+    {
+        return Ok(Some(json!({"type":"text", "text":block["thinking"].as_str().unwrap_or("")})));
     }
-    let Some((source, native)) = block["signature"]
-        .as_str()
-        .map(decode)
-        .transpose()?
-        .flatten()
-    else {
+    let Some((source, native)) = opaque.map(decode).transpose()?.flatten() else {
         return Ok(None);
     };
     if source == destination {
@@ -272,6 +277,53 @@ pub fn validate_portable_history(value: &Value) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_replay_is_not_native_thinking_for_other_providers() {
+        for destination in [Source::Codex, Source::Kiro, Source::Grok] {
+            for prefix in ["ag_call_v1:", "ag_search_v1:"] {
+                let data = format!("{prefix}opaque");
+                assert_eq!(
+                    foreign_thinking(&json!({"type":"redacted_thinking","data":data}), destination)
+                        .expect("valid provider replay"),
+                    Some(json!({"type":"text","text":""}))
+                );
+                assert_eq!(
+                    foreign_thinking(
+                        &json!({"type":"thinking","thinking":"visible context","signature":data}),
+                        destination
+                    )
+                    .expect("valid provider replay"),
+                    Some(json!({"type":"text","text":"visible context"}))
+                );
+                for block in [
+                    json!({"type":"text","text":data}),
+                    json!({"type":"tool_use","input":{"data":data}}),
+                    json!({"type":"tool_result","content":data}),
+                    json!({"type":"redacted_thinking","data":"bmF0aXZlKz0="}),
+                ] {
+                    assert!(foreign_thinking(&block, destination)
+                        .expect("valid provider replay")
+                        .is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tagged_redacted_state_is_only_replayed_to_its_owner() {
+        let native = json!({"type":"reasoning","id":"rs_a","summary":[{"text":"past plan"}],"encrypted_content":"cipher"});
+        let data = encode(Source::Grok, &native).expect("valid provider replay");
+        let block = json!({"type":"redacted_thinking","data":data});
+        assert!(foreign_thinking(&block, Source::Grok)
+            .expect("valid provider replay")
+            .is_none());
+        assert_eq!(
+            foreign_thinking(&block, Source::Kiro).expect("valid provider replay"),
+            Some(json!({"type":"text","text":"past plan"}))
+        );
+    }
+
     #[test]
     fn tagged_state_round_trips_only_to_its_owner() {
         let native = json!({"type":"reasoning","id":"rs_a","content":[{"type":"reasoning_text","text":"plan"}],"encrypted_content":"cipher"});

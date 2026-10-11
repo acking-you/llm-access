@@ -72,14 +72,17 @@ fn normalize_message(
                     continue;
                 };
 
-                if message.role == "assistant" && block_type == "thinking" {
+                if message.role == "assistant"
+                    && matches!(block_type, "thinking" | "redacted_thinking")
+                {
                     if let Some(plain) = llm_access_support::provider_replay::foreign_thinking(
                         item,
                         llm_access_support::provider_replay::Source::Kiro,
                     )
                     .map_err(|error| super::invalid_request(error.to_string()))?
                     {
-                        if plain["text"].as_str().is_some_and(|text| !text.is_empty()) {
+                        let has_text = plain["text"].as_str().is_some_and(|text| !text.is_empty());
+                        if has_text {
                             retained_items.push(plain);
                         }
                         push_normalization_event(
@@ -88,8 +91,12 @@ fn normalize_message(
                             &message.role,
                             Some(block_index),
                             Some(block_type),
-                            "rewrite_content_block",
-                            "foreign_provider_reasoning_preserved_as_text",
+                            if has_text { "rewrite_content_block" } else { "drop_content_block" },
+                            if has_text {
+                                "foreign_provider_reasoning_preserved_as_text"
+                            } else {
+                                "foreign_provider_opaque_reasoning_omitted"
+                            },
                         );
                         continue;
                     }
@@ -520,4 +527,72 @@ pub(crate) fn normalize_request_structure(
         tool_validation_summary,
         message_index_map,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::anthropic::converter::convert::convert_request;
+
+    #[test]
+    fn foreign_replay_never_overwrites_native_reasoning_or_tool_history() {
+        for (native, expected_reasoning) in [
+            (None, Value::Null),
+            (
+                Some(
+                    json!({"type":"thinking","thinking":"native plan","signature":"native-signature"}),
+                ),
+                json!({"reasoningText":{"text":"native plan","signature":"native-signature"}}),
+            ),
+            (
+                Some(json!({"type":"redacted_thinking","data":"bmF0aXZlKz0="})),
+                json!({"redactedContent":"bmF0aXZlKz0="}),
+            ),
+        ] {
+            let mut blocks = Vec::new();
+            blocks.extend(native);
+            blocks.extend([
+                json!({"type":"redacted_thinking","data":"ag_call_v1:opaque"}),
+                json!({"type":"redacted_thinking","data":"ag_search_v1:opaque"}),
+                json!({"type":"text","text":"ag_call_v1:visible user data"}),
+                json!({"type":"tool_use","id":"call_1","name":"lookup","input":{"data":"ag_call_v1:argument"}}),
+            ]);
+            let req: MessagesRequest = serde_json::from_value(json!({
+                "model":"claude-opus-5","max_tokens":128,
+                "messages":[
+                    {"role":"user","content":"Look this up."},
+                    {"role":"assistant","content":blocks},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ag_search_v1:tool output"}]}
+                ]
+            })).expect("valid Messages request");
+            let normalized = normalize_request(&req).expect("cross-provider history");
+            assert_eq!(
+                req.messages[1].content,
+                json!(blocks),
+                "source history must remain available to fallback providers"
+            );
+            assert_eq!(
+                normalized
+                    .normalization_events
+                    .iter()
+                    .filter(|event| event.reason == "foreign_provider_opaque_reasoning_omitted"
+                        && event.action == "drop_content_block")
+                    .count(),
+                2
+            );
+            let converted = convert_request(&req).expect("valid native request");
+            let wire = serde_json::to_value(converted.conversation_state)
+                .expect("serializable native request");
+            let assistant = &wire["history"][1]["assistantResponseMessage"];
+            assert_eq!(assistant["reasoningContent"], expected_reasoning);
+            assert_eq!(assistant["content"], "ag_call_v1:visible user data");
+            assert_eq!(assistant["toolUses"][0]["input"]["data"], "ag_call_v1:argument");
+            let result = &wire["currentMessage"]["userInputMessage"]["userInputMessageContext"]
+                ["toolResults"][0];
+            assert_eq!(result["toolUseId"], "call_1");
+            assert_eq!(result["content"][0]["text"], "ag_search_v1:tool output");
+        }
+    }
 }
