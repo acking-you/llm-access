@@ -225,9 +225,17 @@ pub(crate) struct AvailableModel {
     pub rate_unit: Option<String>,
     pub token_limits: Option<ModelTokenLimits>,
     pub additional_model_request_fields_schema: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub disclaimers: Vec<ModelDisclaimer>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_list",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub refusal_fallback_models: Vec<RefusalFallbackModel>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consent_status: Option<String>,
@@ -235,6 +243,16 @@ pub(crate) struct AvailableModel {
     pub terms_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consent_description: Option<String>,
+}
+
+// The control plane uses both omitted fields and explicit null for optional
+// metadata lists. Keep an absent list empty without accepting malformed values.
+fn deserialize_optional_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -1068,6 +1086,40 @@ mod tests {
 #[cfg(test)]
 mod stable_catalog_tests {
     use super::*;
+
+    #[test]
+    fn optional_metadata_lists_accept_null_missing_and_empty() {
+        let catalog: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
+            "defaultModel": null,
+            "models": [
+                {"modelId": "null", "disclaimers": null, "refusalFallbackModels": null},
+                {"modelId": "missing"},
+                {"modelId": "empty", "disclaimers": [], "refusalFallbackModels": []}
+            ]
+        }))
+        .expect("optional upstream metadata must not prevent capability discovery");
+        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.default_model_id, None);
+        for model in catalog.models {
+            assert!(model.disclaimers.is_empty());
+            assert!(model.refusal_fallback_models.is_empty());
+            let serialized = serde_json::to_value(model).expect("serialize model");
+            assert!(serialized.get("disclaimers").is_none());
+            assert!(serialized.get("refusalFallbackModels").is_none());
+        }
+    }
+
+    #[test]
+    fn optional_metadata_lists_reject_malformed_values() {
+        for field in ["disclaimers", "refusalFallbackModels"] {
+            for value in [serde_json::json!({}), serde_json::json!([null])] {
+                let mut model = serde_json::json!({"modelId": "malformed"});
+                model[field] = value;
+                assert!(serde_json::from_value::<AvailableModel>(model).is_err());
+            }
+        }
+    }
+
     #[test]
     fn default_and_consent_metadata_survive_catalog_parsing() {
         let catalog: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
