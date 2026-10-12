@@ -25,10 +25,10 @@ pub const DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY: u64 = 1;
 pub const DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS: u64 = 0;
 
 /// Default Kiro client version string sent in request headers.
-pub const DEFAULT_KIRO_VERSION: &str = "1.1.70";
+pub const DEFAULT_KIRO_VERSION: &str = "1.2.56";
 
 /// Agent runtime version, distinct from the IDE and extension versions.
-pub const DEFAULT_KAS_VERSION: &str = "0.66.7";
+pub const DEFAULT_KAS_VERSION: &str = "0.66.32";
 
 /// Default system/OS version string sent in request headers.
 pub const DEFAULT_SYSTEM_VERSION: &str = "linux#6.8.0";
@@ -215,18 +215,25 @@ impl KiroAuthRecord {
             .unwrap_or(DEFAULT_KIRO_REGION)
     }
 
-    /// Return the effective API region, falling back through the generic
-    /// region and finally the global default.
+    /// Explicit API override, then the profile's Region, then the login Region.
+    /// Auth endpoints continue to use `effective_auth_region` independently.
     pub fn effective_api_region(&self) -> &str {
         self.api_region
             .as_deref()
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| {
-                self.region
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-            })
+            .or_else(|| self.profile_region())
+            .or_else(|| self.region.as_deref().filter(|value| valid_region(value)))
             .unwrap_or(DEFAULT_KIRO_REGION)
+    }
+
+    /// Region carried by a Kiro profile ARN, validated like the stable IDE.
+    pub fn profile_region(&self) -> Option<&str> {
+        let mut parts = self.profile_arn.as_deref()?.split(':');
+        if parts.next()? != "arn" {
+            return None;
+        }
+        let region = parts.nth(2)?;
+        valid_region(region).then_some(region)
     }
 
     /// Whether this record contains a non-empty refresh token.
@@ -340,4 +347,36 @@ pub async fn delete_auth_file(path: &Path) -> Result<()> {
             .with_context(|| format!("failed to delete `{}`", path.display()))?;
     }
     Ok(())
+}
+
+// Equivalent to the IDE's /^[a-z]{2,4}(-[a-z]+)+-\d{1,2}$/.
+fn valid_region(value: &str) -> bool {
+    let parts = value.split('-').collect::<Vec<_>>();
+    parts.len() >= 3
+        && (2..=4).contains(&parts[0].len())
+        && parts[..parts.len() - 1]
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase()))
+        && (1..=2).contains(&parts[parts.len() - 1].len())
+        && parts[parts.len() - 1].bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod stable_region_tests {
+    use super::*;
+    #[test]
+    fn profile_region_does_not_change_auth_region_and_respects_override() {
+        let mut auth = KiroAuthRecord {
+            region: Some("us-east-1".into()),
+            profile_arn: Some("arn:aws:codewhisperer:eu-central-1:123:profile/test".into()),
+            ..Default::default()
+        };
+        assert_eq!(auth.effective_api_region(), "eu-central-1");
+        assert_eq!(auth.effective_auth_region(), "us-east-1");
+        auth.api_region = Some("us-west-2".into());
+        assert_eq!(auth.effective_api_region(), "us-west-2");
+        auth.api_region = None;
+        auth.profile_arn = Some("arn:aws:codewhisperer:example.com:123:profile/test".into());
+        assert_eq!(auth.effective_api_region(), "us-east-1");
+    }
 }

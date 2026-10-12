@@ -1,8 +1,5 @@
-//! Deterministic image sizing shared by native Kiro and its Anthropic surface.
-//!
-//! Use the many-image limit from the first turn, so growing a conversation does
-//! not change the bytes of its existing images and invalidate the cached
-//! prefix.
+//! Bounded image processing for native Kiro model limits and the direct
+//! Anthropic surface's stable 2000-pixel policy.
 
 use std::{
     io::Cursor,
@@ -24,6 +21,73 @@ use super::{
 };
 
 pub const MAX_IMAGE_DIMENSION: u32 = 2000;
+
+#[derive(Clone, Copy)]
+struct ImagePolicy {
+    side: u32,
+    base64_bytes: usize,
+    native: bool,
+}
+impl ImagePolicy {
+    const ANTHROPIC: Self = Self {
+        side: MAX_IMAGE_DIMENSION,
+        base64_bytes: usize::MAX,
+        native: false,
+    };
+    fn kiro(model: &str, count: usize) -> Self {
+        let model = model.to_ascii_lowercase();
+        if [
+            "deepseek-3.2",
+            "glm-5",
+            "minimax-m2.5",
+            "qwen3-coder-next",
+            "minimax-m2.1",
+            "kirin-inference-glm",
+        ]
+        .contains(&model.as_str())
+        {
+            return Self {
+                side: 0,
+                base64_bytes: 0,
+                native: true,
+            };
+        }
+        let mut side = 8000;
+        let mut base64_bytes = 5242880;
+        if model.starts_with("claude-") {
+            if let Some(start) = model.find(|c: char| c.is_ascii_digit()) {
+                let mut version = model[start..].split(|c: char| !c.is_ascii_digit());
+                let major = version
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let minor = version
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                side = if (major, minor) >= (4, 7) { 2576 } else { 1568 };
+            }
+            if count > 20 {
+                side = side.min(2000);
+            }
+        } else if model.starts_with("gpt-") {
+            base64_bytes = 11582828;
+        } else if model.starts_with("kimi-") {
+            base64_bytes = 6730572;
+        } else if model.starts_with("grok-") {
+            base64_bytes = 6730572;
+            side = 1568;
+        } else if count > 20 {
+            side = 2000;
+        }
+        Self {
+            side,
+            base64_bytes,
+            native: true,
+        }
+    }
+}
+
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 128;
 const REPORT_IMAGES: usize = 128;
@@ -36,6 +100,7 @@ pub struct ImagePreprocessingReport {
     pub image_count: usize,
     pub inspected_count: usize,
     pub resized_count: usize,
+    pub omitted_count: usize,
     pub cache_hits: usize,
     pub input_bytes: usize,
     pub output_bytes: usize,
@@ -53,6 +118,7 @@ impl Default for ImagePreprocessingReport {
             image_count: 0,
             inspected_count: 0,
             resized_count: 0,
+            omitted_count: 0,
             cache_hits: 0,
             input_bytes: 0,
             output_bytes: 0,
@@ -132,6 +198,21 @@ static PROCESSING: LazyLock<Arc<tokio::sync::Semaphore>> =
 pub async fn normalize_request_async(
     request: &MessagesRequest,
 ) -> Result<super::converter::NormalizedRequest, ConversionError> {
+    normalize_request_with_policy_async(request, None).await
+}
+
+/// Fits native Kiro images to the resolved model's current IDE limits.
+pub async fn normalize_kiro_request_async(
+    request: &MessagesRequest,
+    model: &str,
+) -> Result<super::converter::NormalizedRequest, ConversionError> {
+    normalize_request_with_policy_async(request, Some(model)).await
+}
+
+async fn normalize_request_with_policy_async(
+    request: &MessagesRequest,
+    model: Option<&str>,
+) -> Result<super::converter::NormalizedRequest, ConversionError> {
     if !request
         .messages
         .iter()
@@ -146,9 +227,20 @@ pub async fn normalize_request_async(
     // Build the owned normalized request once, then move it to the worker.
     // Cloning the input here would copy all image strings again in normalization.
     let mut normalized = super::converter::normalize_request_structure(request)?;
+    let model = model.map(str::to_string);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        normalized.image_preprocessing = normalize_images(&mut normalized.request)?;
+        let count = normalized
+            .request
+            .messages
+            .iter()
+            .map(|message| count_images(&message.content))
+            .sum();
+        let policy = model
+            .as_deref()
+            .map_or(ImagePolicy::ANTHROPIC, |model| ImagePolicy::kiro(model, count));
+        normalized.image_preprocessing =
+            normalize_images_with_policy(&mut normalized.request, policy)?;
         Ok(normalized)
     })
     .await
@@ -176,9 +268,40 @@ fn contains_image(value: &Value) -> bool {
 pub fn normalize_images(
     request: &mut MessagesRequest,
 ) -> Result<ImagePreprocessingReport, ConversionError> {
-    let mut report = ImagePreprocessingReport::default();
+    normalize_images_with_policy(request, ImagePolicy::ANTHROPIC)
+}
+
+fn count_images(value: &Value) -> usize {
+    if let Some(items) = value.as_array() {
+        return items.iter().map(count_images).sum();
+    }
+    match value["type"].as_str() {
+        Some("image") => 1,
+        Some("tool_result") => {
+            let content = &value["content"];
+            super::converter::parse_stringified_tool_result_content(Some(content))
+                .map_or_else(|| count_images(content), |parsed| count_images(&parsed))
+        },
+        _ => 0,
+    }
+}
+
+fn normalize_images_with_policy(
+    request: &mut MessagesRequest,
+    policy: ImagePolicy,
+) -> Result<ImagePreprocessingReport, ConversionError> {
+    let mut report = ImagePreprocessingReport {
+        max_dimension: policy.side,
+        ..Default::default()
+    };
     for (index, message) in request.messages.iter_mut().enumerate() {
-        visit_content(&mut message.content, &format!("messages.{index}.content"), 0, &mut report)?;
+        visit_content(
+            &mut message.content,
+            &format!("messages.{index}.content"),
+            0,
+            &mut report,
+            policy,
+        )?;
     }
     Ok(report)
 }
@@ -188,20 +311,24 @@ fn visit_content(
     path: &str,
     depth: usize,
     report: &mut ImagePreprocessingReport,
+    policy: ImagePolicy,
 ) -> Result<(), ConversionError> {
     if depth > 32 {
         return Err(invalid(path, "image content nesting exceeds 32 levels"));
     }
     if let Some(items) = value.as_array_mut() {
         for (index, item) in items.iter_mut().enumerate() {
-            visit_content(item, &format!("{path}.{index}"), depth + 1, report)?;
+            visit_content(item, &format!("{path}.{index}"), depth + 1, report, policy)?;
         }
     } else {
         match value.get("type").and_then(Value::as_str) {
             Some("image") => {
                 report.image_count += 1;
-                if let Some(source) = value.get_mut("source") {
-                    normalize_source(source, path, report)?;
+                if policy.side == 0 {
+                    *value = serde_json::json!({"type":"text","text":"[image omitted: the selected model does not read images]"});
+                    report.omitted_count += 1;
+                } else if let Some(source) = value.get_mut("source") {
+                    normalize_source(source, path, report, policy)?;
                 }
             },
             Some("tool_result") => {
@@ -209,13 +336,25 @@ fn visit_content(
                     if let Some(mut parsed) =
                         super::converter::parse_stringified_tool_result_content(Some(content))
                     {
-                        let previous = report.resized_count;
-                        visit_content(&mut parsed, &format!("{path}.content"), depth + 1, report)?;
-                        if report.resized_count > previous {
+                        let previous = report.resized_count + report.omitted_count;
+                        visit_content(
+                            &mut parsed,
+                            &format!("{path}.content"),
+                            depth + 1,
+                            report,
+                            policy,
+                        )?;
+                        if report.resized_count + report.omitted_count > previous {
                             *content = Value::String(parsed.to_string());
                         }
                     } else {
-                        visit_content(content, &format!("{path}.content"), depth + 1, report)?;
+                        visit_content(
+                            content,
+                            &format!("{path}.content"),
+                            depth + 1,
+                            report,
+                            policy,
+                        )?;
                     }
                 }
             },
@@ -233,6 +372,7 @@ fn normalize_source(
     source: &mut Value,
     path: &str,
     report: &mut ImagePreprocessingReport,
+    policy: ImagePolicy,
 ) -> Result<(), ConversionError> {
     // URL fetching retains the existing route policy and SSRF checks. Native
     // dispatch resolves URLs before its final normalization pass.
@@ -250,13 +390,18 @@ fn normalize_source(
         return Ok(());
     };
     let bytes = decoded.bytes;
-    let key: [u8; 32] = Sha256::digest(&bytes).into();
+    let mut hasher = Sha256::new();
+    hasher.update(policy.side.to_be_bytes());
+    hasher.update(policy.base64_bytes.to_be_bytes());
+    hasher.update(&bytes);
+    let key: [u8; 32] = hasher.finalize().into();
     let cached = CACHE.lock().entries.get(&key).cloned();
     let processed = if let Some(cached) = cached {
         report.cache_hits += 1;
         cached
     } else {
-        let processed = Arc::new(process_image(&bytes).map_err(|err| invalid(path, err))?);
+        let processed =
+            Arc::new(process_image_with_policy(&bytes, policy).map_err(|err| invalid(path, err))?);
         CACHE.lock().insert(key, Arc::clone(&processed));
         processed
     };
@@ -291,7 +436,15 @@ fn normalize_source(
     Ok(())
 }
 
+#[cfg(test)]
 fn process_image(bytes: &[u8]) -> Result<ProcessedImage, image::ImageError> {
+    process_image_with_policy(bytes, ImagePolicy::ANTHROPIC)
+}
+
+fn process_image_with_policy(
+    bytes: &[u8],
+    policy: ImagePolicy,
+) -> Result<ProcessedImage, image::ImageError> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let format = reader.format().expect("validated supported image format");
     let mut limits = image::Limits::default();
@@ -317,7 +470,14 @@ fn process_image(bytes: &[u8]) -> Result<ProcessedImage, image::ImageError> {
         input_bytes: bytes.len(),
         output_bytes: bytes.len(),
     };
-    if width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION {
+    let orientation = decoder.orientation()?;
+    if width <= policy.side
+        && height <= policy.side
+        && bytes.len().div_ceil(3) * 4 <= policy.base64_bytes
+        && (!policy.native
+            || (orientation == image::metadata::Orientation::NoTransforms
+                && format != ImageFormat::Gif))
+    {
         return Ok(result);
     }
     // The output-buffer bound also applies to codecs whose allocation limits
@@ -327,24 +487,64 @@ fn process_image(bytes: &[u8]) -> Result<ProcessedImage, image::ImageError> {
             image::error::LimitErrorKind::InsufficientMemory,
         )));
     }
-    let orientation = decoder.orientation()?;
     let mut decoded = DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);
     // Area thumbnailing avoids the large floating-point intermediate buffers of
     // convolution resize on long screenshots. No enlargement or cropping.
-    let resized = decoded.thumbnail(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION);
+    let mut resized = if decoded.width() > policy.side || decoded.height() > policy.side {
+        decoded.thumbnail(policy.side, policy.side)
+    } else {
+        decoded
+    };
     result.output_width = resized.width();
     result.output_height = resized.height();
     let mut encoded = Vec::new();
     if format == ImageFormat::Jpeg {
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, 90)
-            .encode_image(&resized.into_rgb8())?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut encoded,
+            if policy.native { 85 } else { 90 },
+        )
+        .encode_image(&resized.to_rgb8())?;
     } else {
         // Preserve transparency without palette quantization. As upstream does,
         // GIF/WebP decoding uses the first frame; qualifying images stay intact.
         resized.write_to(Cursor::new(&mut encoded), ImageFormat::Png)?;
         result.output_media_type = "image/png";
     }
+    while encoded.len().div_ceil(3) * 4 > policy.base64_bytes {
+        // Same bounded quality ladder and 0.8 size reduction as stable KAS.
+        let mut rgb = resized.to_rgb8();
+        if resized.color().has_alpha() {
+            for (pixel, rgba) in rgb.pixels_mut().zip(resized.to_rgba8().pixels()) {
+                for channel in 0..3 {
+                    pixel[channel] = ((u16::from(rgba[channel]) * u16::from(rgba[3])
+                        + 255 * (255 - u16::from(rgba[3])))
+                        / 255) as u8;
+                }
+            }
+        }
+        for quality in [85, 70, 55] {
+            encoded.clear();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded, quality)
+                .encode_image(&rgb)?;
+            if encoded.len().div_ceil(3) * 4 <= policy.base64_bytes {
+                break;
+            }
+        }
+        result.output_media_type = "image/jpeg";
+        if encoded.len().div_ceil(3) * 4 <= policy.base64_bytes {
+            break;
+        }
+        let side = resized.width().max(resized.height()) * 4 / 5;
+        if side < 1024 {
+            return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
+                image::error::LimitErrorKind::InsufficientMemory,
+            )));
+        }
+        resized = resized.thumbnail(side, side);
+    }
+    result.output_width = resized.width();
+    result.output_height = resized.height();
     result.output_bytes = encoded.len();
     result.data = Some(base64::engine::general_purpose::STANDARD.encode(encoded));
     Ok(result)

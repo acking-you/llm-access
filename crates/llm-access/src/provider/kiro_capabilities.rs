@@ -33,6 +33,9 @@ const CONTROL_PLANE_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub(super) struct KiroRuntimeCapabilities {
+    pub create_response_enabled: bool,
+    pub stall_reasoning_retry_enabled: bool,
+    pub stall_tool_continuation_enabled: bool,
     pub system_prompt_field_enabled: bool,
     pub empty_response_retry_enabled: bool,
     pub truncated_response_retry_enabled: bool,
@@ -51,8 +54,11 @@ pub(super) struct KiroRuntimeCapabilities {
 impl KiroRuntimeCapabilities {
     pub(super) fn latest_defaults() -> Self {
         Self {
-            // Kiro IDE 1.1.70 uses these values when featureConfiguration is
+            // Kiro IDE 1.2.56 uses these values when featureConfiguration is
             // unavailable; account-scoped values override them at runtime.
+            create_response_enabled: false,
+            stall_reasoning_retry_enabled: true,
+            stall_tool_continuation_enabled: true,
             system_prompt_field_enabled: false,
             empty_response_retry_enabled: true,
             truncated_response_retry_enabled: true,
@@ -189,7 +195,23 @@ pub(crate) struct ListAvailableModelsResponse {
     pub models: Vec<AvailableModel>,
     #[serde(skip_serializing)]
     next_token: Option<String>,
+    #[serde(
+        default,
+        rename(deserialize = "defaultModel"),
+        deserialize_with = "deserialize_default_model"
+    )]
     pub default_model_id: Option<String>,
+}
+
+fn deserialize_default_model<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DefaultModel {
+        model_id: String,
+    }
+    Ok(Option::<DefaultModel>::deserialize(deserializer)?.map(|model| model.model_id))
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -203,7 +225,29 @@ pub(crate) struct AvailableModel {
     pub rate_unit: Option<String>,
     pub token_limits: Option<ModelTokenLimits>,
     pub additional_model_request_fields_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disclaimers: Vec<ModelDisclaimer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusal_fallback_models: Vec<RefusalFallbackModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terms_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consent_description: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub(crate) struct ModelDisclaimer {
+    pub r#type: String,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RefusalFallbackModel {
+    pub model_id: String,
+}
+
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -339,6 +383,12 @@ pub(super) async fn resolve_kiro_runtime_features(
 ) -> KiroRuntimeCapabilities {
     let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
     let feature_config = resolve_kiro_feature_config(route, route_store).await;
+    capabilities.create_response_enabled = feature_config.create_response_enabled.unwrap_or(false);
+    capabilities.stall_reasoning_retry_enabled =
+        feature_config.stall_reasoning_retry_enabled.unwrap_or(true);
+    capabilities.stall_tool_continuation_enabled = feature_config
+        .stall_tool_continuation_enabled
+        .unwrap_or(true);
     capabilities.system_prompt_field_enabled = feature_config
         .system_prompt_field_enabled
         .unwrap_or(capabilities.system_prompt_field_enabled);
@@ -486,6 +536,9 @@ impl AvailableModel {
             "effort_levels": effort.as_ref().map(|effort| &effort.levels),
             "default_effort": effort.as_ref().and_then(|effort| effort.default_level.as_ref()),
             "additional_model_request_fields_schema": self.additional_model_request_fields_schema,
+            "disclaimers": self.disclaimers, "consent_status": self.consent_status,
+            "terms_url": self.terms_url, "consent_description": self.consent_description,
+            "refusal_fallback_models": self.refusal_fallback_models,
         })
     }
 }
@@ -571,14 +624,15 @@ async fn fetch_model_catalog(
     route_store: &dyn ProviderRouteStore,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
-    let endpoint = control_plane_base_url(&route.api_region);
+    let endpoint = control_plane_base_url(context.auth.effective_api_region());
     let client =
         provider_client(route.proxy.as_ref()).context("build Kiro control-plane client")?;
     let mut next_token = None::<String>;
     let mut catalog = ListAvailableModelsResponse::default();
     for _ in 0..MAX_MODEL_PAGES {
         let mut query = vec![("origin", "AI_EDITOR".to_string())];
-        if let Some(profile_arn) = route
+        if let Some(profile_arn) = context
+            .auth
             .profile_arn
             .as_deref()
             .map(str::trim)
@@ -1008,5 +1062,20 @@ mod tests {
             .lock()
             .expect("capability cache")
             .remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod stable_catalog_tests {
+    use super::*;
+    #[test]
+    fn default_and_consent_metadata_survive_catalog_parsing() {
+        let catalog: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
+            "defaultModel":{"modelId":"m"},"models":[{"modelId":"m","consentStatus":"REQUIRED","termsUrl":"https://example.com/terms","consentDescription":"Read terms","disclaimers":[{"type":"NOTICE","message":"Notice"}],"refusalFallbackModels":[{"modelId":"fallback"}]}]
+        })).expect("valid fixture");
+        assert_eq!(catalog.default_model_id.as_deref(), Some("m"));
+        let public = catalog.models[0].public_entry("m", None, true);
+        assert_eq!(public["consent_status"], "REQUIRED");
+        assert_eq!(public["refusal_fallback_models"][0]["modelId"], "fallback");
     }
 }

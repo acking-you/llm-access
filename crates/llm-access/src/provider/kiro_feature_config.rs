@@ -24,6 +24,9 @@ const FEATURE_CONFIG_KEY_SALT: &str = "kiro-feature-config-key-salt-3e9b1d7a";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct KiroFeatureConfig {
+    pub create_response_enabled: Option<bool>,
+    pub stall_reasoning_retry_enabled: Option<bool>,
+    pub stall_tool_continuation_enabled: Option<bool>,
     pub system_prompt_field_enabled: Option<bool>,
     pub empty_response_retry_enabled: Option<bool>,
     pub truncated_response_retry_enabled: Option<bool>,
@@ -36,6 +39,12 @@ pub(super) struct KiroFeatureConfig {
 impl KiroFeatureConfig {
     fn from_values(values: &HashMap<String, Value>) -> Self {
         Self {
+            create_response_enabled: values
+                .get(&feature_config_wire_key("create_response_api"))
+                .and_then(Value::as_str)
+                .map(|value| value == "create_response"),
+            stall_reasoning_retry_enabled: bool_value(values, "stall_reasoning_retry"),
+            stall_tool_continuation_enabled: bool_value(values, "stall_tool_continuation"),
             system_prompt_field_enabled: bool_value(values, "system_field_injection"),
             empty_response_retry_enabled: bool_value(values, "empty_response_retry"),
             truncated_response_retry_enabled: bool_value(values, "truncated_response_retry"),
@@ -147,8 +156,9 @@ async fn fetch_kiro_feature_config(
     route_store: &dyn ProviderRouteStore,
 ) -> anyhow::Result<KiroFeatureConfig> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
-    let endpoint = std::env::var(KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV)
-        .unwrap_or_else(|_| kiro_refresh::runtime_upstream_base_url(&route.api_region));
+    let endpoint = std::env::var(KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV).unwrap_or_else(|_| {
+        kiro_refresh::runtime_upstream_base_url(context.auth.effective_api_region())
+    });
     let url = format!("{}/featureConfiguration", endpoint.trim_end_matches('/'));
     let client = provider_client(route.proxy.as_ref()).context("build Kiro Runtime client")?;
     let request = client
@@ -158,7 +168,7 @@ async fn fetch_kiro_feature_config(
     let response = add_kiro_feature_config_headers(
         request,
         &url,
-        route.profile_arn.as_deref(),
+        context.auth.profile_arn.as_deref(),
         &context.access_token,
         Some(&context.auth),
     )?
@@ -202,5 +212,26 @@ mod tests {
             stream_error_retry_enabled: Some(true),
             ..KiroFeatureConfig::default()
         });
+    }
+}
+
+#[cfg(test)]
+mod stable_tests {
+    use super::*;
+    #[test]
+    fn responses_requires_exact_remote_mode_not_boolean_or_unknown_string() {
+        for (value, expected) in [
+            (serde_json::json!("create_response"), Some(true)),
+            (serde_json::json!("disabled"), Some(false)),
+            (serde_json::json!(true), None),
+            (serde_json::json!("enabled"), Some(false)),
+        ] {
+            let config = KiroFeatureConfig::from_values(&HashMap::from([(
+                feature_config_wire_key("create_response_api"),
+                value,
+            )]));
+            assert_eq!(config.create_response_enabled, expected);
+        }
+        assert_eq!(KiroFeatureConfig::default().create_response_enabled, None);
     }
 }

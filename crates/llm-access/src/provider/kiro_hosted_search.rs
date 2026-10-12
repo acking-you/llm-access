@@ -403,7 +403,7 @@ async fn run(
 
 fn continue_request(
     ctx: &mut KiroResponseContext,
-    assistant: wire::AssistantMessage,
+    assistant: Vec<wire::AssistantMessage>,
     results: Vec<ToolResult>,
     exhausted: bool,
 ) -> anyhow::Result<()> {
@@ -435,8 +435,10 @@ fn continue_request(
         }));
     state
         .history
-        .push(wire::Message::Assistant(wire::HistoryAssistantMessage {
-            assistant_response_message: assistant,
+        .extend(assistant.into_iter().map(|assistant_response_message| {
+            wire::Message::Assistant(wire::HistoryAssistantMessage {
+                assistant_response_message,
+            })
         }));
     state.current_message.user_input_message = next;
     let offset = ctx.cache_ctx.system_prompt_token_offset;

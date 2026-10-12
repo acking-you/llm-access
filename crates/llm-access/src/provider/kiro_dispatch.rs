@@ -266,9 +266,16 @@ fn is_kiro_upstream_headers_timeout(error: &anyhow::Error) -> bool {
 async fn normalize_and_validate_kiro_request(
     payload: &MessagesRequest,
     request_validation_enabled: bool,
+    upstream_model: Option<&str>,
 ) -> Result<NormalizedRequest, ConversionError> {
-    let normalized =
-        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(payload).await?;
+    let normalized = llm_access_kiro::anthropic::image_preprocessing::normalize_kiro_request_async(
+        payload,
+        &upstream_model
+            .map(str::to_string)
+            .or_else(|| map_model(&payload.model))
+            .unwrap_or_else(|| payload.model.clone()),
+    )
+    .await?;
     if request_validation_enabled {
         validate_messages_request(&normalized.request)?;
     }
@@ -399,10 +406,16 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     }
 
     // The source payload already contains the authenticated key effort.
-    let normalized =
-        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(&payload)
-            .await
-            .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
+    let normalized = llm_access_kiro::anthropic::image_preprocessing::normalize_kiro_request_async(
+        &payload,
+        &plan
+            .model_registry
+            .upstream_model_id(&model)
+            .or_else(|| map_model(&model))
+            .unwrap_or_else(|| model.clone()),
+    )
+    .await
+    .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
     // A pinned upstream id names the source model, never the fallback model.
     let mut request_profile = plan.request_profile.clone();
     if let Some(profile) = request_profile.as_mut() {
@@ -1096,34 +1109,39 @@ async fn dispatch_kiro_inner(
             );
         }
     }
-    let mut normalized =
-        match normalize_and_validate_kiro_request(&payload, routes[0].request_validation_enabled)
-            .await
-        {
-            Ok(normalized) => normalized,
-            Err(err) => {
-                let message = err.to_string();
-                let response = kiro_conversion_error_response(err);
-                capture_error_message(&mut usage_meta, &message);
-                capture_error_body(
-                    &mut usage_meta,
-                    &anthropic_json_error_body("invalid_request_error", &message),
-                );
-                capture_client_request_body_json(&mut usage_meta, &body);
-                record_kiro_preflight_failure(KiroPreflightFailureRecord {
-                    control_store: control_store.as_ref(),
-                    key: &key,
-                    route: &routes[0],
-                    endpoint: public_path,
-                    model: &effective_model,
-                    status: StatusCode::BAD_REQUEST,
-                    meta: &mut usage_meta,
-                    cache_simulator: kiro_cache_simulator.as_ref(),
-                })
-                .await;
-                return KiroDispatchOutcome::Response(response);
-            },
-        };
+    let mut normalized = match normalize_and_validate_kiro_request(
+        &payload,
+        routes[0].request_validation_enabled,
+        kiro_model_registry
+            .upstream_model_id(&effective_model)
+            .as_deref(),
+    )
+    .await
+    {
+        Ok(normalized) => normalized,
+        Err(err) => {
+            let message = err.to_string();
+            let response = kiro_conversion_error_response(err);
+            capture_error_message(&mut usage_meta, &message);
+            capture_error_body(
+                &mut usage_meta,
+                &anthropic_json_error_body("invalid_request_error", &message),
+            );
+            capture_client_request_body_json(&mut usage_meta, &body);
+            record_kiro_preflight_failure(KiroPreflightFailureRecord {
+                control_store: control_store.as_ref(),
+                key: &key,
+                route: &routes[0],
+                endpoint: public_path,
+                model: &effective_model,
+                status: StatusCode::BAD_REQUEST,
+                meta: &mut usage_meta,
+                cache_simulator: kiro_cache_simulator.as_ref(),
+            })
+            .await;
+            return KiroDispatchOutcome::Response(response);
+        },
+    };
     if let Some(mut parts) = graph_parts {
         let permit = match super::request_fallback::kiro::admit(
             &key,
@@ -3037,6 +3055,8 @@ async fn prepare_kiro_non_stream_response_for_route(
     route: &ProviderKiroRoute,
     ctx: KiroStreamPrepareContext<'_>,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
+    let recovery_features = resolve_kiro_runtime_features(route, ctx.route_store).await;
+    let mut retry_budget = super::kiro_stream_retry::KiroStreamRetryBudget::default();
     let mut response = initial_response;
     let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
     for retry in 0..=max_retries {
@@ -3048,14 +3068,21 @@ async fn prepare_kiro_non_stream_response_for_route(
             route.stream_idle_timeout_ms,
             ctx.usage_meta,
             retry + 1,
+            ctx.stream_error_retry_enabled,
+            recovery_features.stall_tool_continuation_enabled,
         )
         .await
         {
             Ok(bytes) => bytes,
             Err(error)
-                if ctx.stream_error_retry_enabled
-                    && retry < max_retries
-                    && ctx.usage_meta.kiro_same_account_retry_available() =>
+                if retry_budget.try_body_retry(
+                    &error,
+                    ctx.stream_error_retry_enabled
+                        && retry < max_retries
+                        && ctx.usage_meta.kiro_same_account_retry_available(),
+                    recovery_features.stall_reasoning_retry_enabled,
+                    retry + 1,
+                ) =>
             {
                 tracing::warn!(
                     model = %ctx.model,
@@ -3733,19 +3760,50 @@ pub async fn call_kiro_mcp_for_route(
     }
     Ok(mcp_response)
 }
+fn refreshed_runtime_url(
+    url: &str,
+    route: &ProviderKiroRoute,
+    auth: &llm_access_kiro::auth_file::KiroAuthRecord,
+) -> anyhow::Result<String> {
+    if ["KIRO_RUNTIME_UPSTREAM_BASE_URL", "KIRO_UPSTREAM_BASE_URL"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+    {
+        return Ok(url.to_string());
+    }
+    let mut parsed = reqwest::Url::parse(url)?;
+    if parsed.host_str() == Some(format!("runtime.{}.kiro.dev", route.api_region).as_str()) {
+        parsed.set_host(Some(&format!("runtime.{}.kiro.dev", auth.effective_api_region())))?;
+    }
+    Ok(parsed.to_string())
+}
+
 async fn send_kiro_generate_request(
     route: &ProviderKiroRoute,
     call_ctx: &kiro_refresh::KiroCallContext,
-    upstream_url: String,
+    mut upstream_url: String,
     request_body: Vec<u8>,
     usage_meta: &mut ProviderUsageMetadata,
     rpm_reservation: super::RpmReservation,
     runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
+    upstream_url = refreshed_runtime_url(&upstream_url, route, &call_ctx.auth)?;
     let client = provider_client(route.proxy.as_ref())?;
-    let request_body =
+    let mut request_body =
         kiro_request_body_with_profile_arn(request_body, call_ctx.auth.profile_arn.as_deref())?;
-    let request = add_kiro_upstream_headers(
+    if runtime.create_response {
+        let native = serde_json::from_slice(&request_body)?;
+        request_body =
+            serde_json::to_vec(&llm_access_kiro::responses::request(&native, runtime.agent_mode)?)?;
+        let mut url = reqwest::Url::parse(&upstream_url)?;
+        url.set_path("/v1/responses");
+        url.set_query(None);
+        upstream_url = url.to_string();
+        if route.full_request_logging_enabled {
+            usage_meta.upstream_request_body_json = Some(Bytes::copy_from_slice(&request_body));
+        }
+    }
+    let mut request = add_kiro_upstream_headers(
         client.post(&upstream_url),
         &upstream_url,
         &call_ctx.access_token,
@@ -3753,14 +3811,27 @@ async fn send_kiro_generate_request(
         runtime,
     )?
     .body(request_body);
-    send_kiro_upstream_request_with_headers_timeout(
+    if runtime.create_response {
+        request = request
+            .header("accept", "text/event-stream")
+            .header("x-amzn-kiro-origin", "AI_EDITOR");
+        if let Some(profile) = call_ctx.auth.profile_arn.as_deref() {
+            request = request.header("x-amzn-kiro-profile", profile);
+        }
+    }
+    let response = send_kiro_upstream_request_with_headers_timeout(
         route,
         &client,
         request,
         usage_meta,
         rpm_reservation,
     )
-    .await
+    .await?;
+    if runtime.create_response {
+        super::kiro_responses::adapt(response).await
+    } else {
+        Ok(response)
+    }
 }
 async fn send_kiro_mcp_request(
     route: &ProviderKiroRoute,
@@ -3771,6 +3842,7 @@ async fn send_kiro_mcp_request(
     rpm_reservation: super::RpmReservation,
     runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
+    let upstream_url = refreshed_runtime_url(&upstream_url, route, &call_ctx.auth)?;
     let client = provider_client(route.proxy.as_ref())?;
     let request = add_kiro_mcp_headers(
         client.post(&upstream_url),
@@ -4151,6 +4223,11 @@ mod compaction_gate_tests {
                 max_output_tokens: Some(128_000),
             }),
             additional_model_request_fields_schema: None,
+            disclaimers: Vec::new(),
+            refusal_fallback_models: Vec::new(),
+            consent_status: None,
+            terms_url: None,
+            consent_description: None,
         });
         let req = request(None, vec![("user", json!("hello"))]);
         let mut state = llm_access_kiro::wire::ConversationState::new("test");
@@ -4222,7 +4299,7 @@ mod compaction_gate_tests {
             ("user", json!("current user turn")),
         ]);
 
-        let normalized = normalize_and_validate_kiro_request(&req, true)
+        let normalized = normalize_and_validate_kiro_request(&req, true, None)
             .await
             .expect("system role should normalize before strict validation");
 
@@ -4245,7 +4322,7 @@ mod compaction_gate_tests {
         let requested_model = req.model.clone();
         let guard_payload =
             super::super::kiro_thinking_guard::public_guard_payload(&req, &requested_model);
-        let normalized = normalize_and_validate_kiro_request(&req, true)
+        let normalized = normalize_and_validate_kiro_request(&req, true, None)
             .await
             .expect("system role should normalize before strict validation");
 

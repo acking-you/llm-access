@@ -16,7 +16,7 @@ use super::{
     image::get_image_from_source,
     invalid_request,
     model::map_model,
-    schema::{apply_multimodal_tool_schema_compatibility, request_message_contains_image},
+    schema::request_message_contains_image,
     system::build_injected_system_content,
     thinking::apply_thinking_prefix_to_current_turn,
     tool_name::{collect_history_tool_names, create_placeholder_tool, map_tool_name},
@@ -215,10 +215,6 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
             tools.push(create_placeholder_tool(&tool_name));
         }
     }
-    apply_multimodal_tool_schema_compatibility(
-        &mut tools,
-        !user_input.images.is_empty() || has_history_images,
-    );
 
     let mut context = user_input.user_input_message_context.clone();
     if !tools.is_empty() {
@@ -388,10 +384,11 @@ fn build_history(
     for message in messages {
         if message.role == "user" {
             if !assistant_buffer.is_empty() {
-                history.push(Message::Assistant(merge_assistant_messages(
+                history.extend(convert_assistant_history(
                     &assistant_buffer,
+                    model_id,
                     tool_name_map,
-                )?));
+                )?);
                 assistant_buffer.clear();
             }
             user_buffer.push(message);
@@ -405,8 +402,7 @@ fn build_history(
     }
 
     if !assistant_buffer.is_empty() {
-        history
-            .push(Message::Assistant(merge_assistant_messages(&assistant_buffer, tool_name_map)?));
+        history.extend(convert_assistant_history(&assistant_buffer, model_id, tool_name_map)?);
     }
     if !user_buffer.is_empty() {
         history.push(Message::User(merge_user_messages(&user_buffer, model_id)?));
@@ -527,6 +523,80 @@ fn ensure_document_content_placeholder(content: &mut String, documents: &[KiroDo
     }
 }
 
+// Native history permits consecutive assistant records. Preserve sealed phases
+// and their interleaving instead of overwriting all but the last signature.
+fn is_sealed_reasoning(block: &serde_json::Value) -> bool {
+    block["type"] == "redacted_thinking"
+        || (block["type"] == "thinking"
+            && block["signature"].as_str().is_some_and(|s| !s.is_empty()))
+}
+
+fn convert_assistant_history(
+    messages: &[&crate::anthropic::types::Message],
+    model_id: &str,
+    tool_name_map: &mut HashMap<String, String>,
+) -> Result<Vec<Message>, ConversionError> {
+    let sealed_count = messages
+        .iter()
+        .filter_map(|message| message.content.as_array())
+        .flatten()
+        .filter(|block| is_sealed_reasoning(block))
+        .count();
+    let mut result = Vec::new();
+    if sealed_count > 1 {
+        for message in messages {
+            if let Some(blocks) = message.content.as_array() {
+                if blocks
+                    .iter()
+                    .filter(|block| is_sealed_reasoning(block))
+                    .count()
+                    == 1
+                {
+                    // Each legacy envelope is bound to its original message's
+                    // text and tools, not to all consecutive assistant messages.
+                    result.extend(super::replay::restore(
+                        convert_assistant_message(message, tool_name_map)?,
+                        model_id,
+                    ));
+                    continue;
+                }
+                let mut remaining = blocks.as_slice();
+                while let Some(block) = remaining.first() {
+                    let envelope = block["type"] == "redacted_thinking"
+                        && block["data"]
+                            .as_str()
+                            .is_some_and(super::replay::is_envelope);
+                    let count = if envelope {
+                        // A merged client message can contain several envelopes.
+                        // Keep each envelope with the content it authenticates.
+                        1 + remaining[1..]
+                            .iter()
+                            .take_while(|block| !is_sealed_reasoning(block))
+                            .count()
+                    } else {
+                        1
+                    };
+                    let single = crate::anthropic::types::Message {
+                        role: "assistant".to_string(),
+                        content: serde_json::json!(&remaining[..count]),
+                    };
+                    let converted = convert_assistant_message(&single, tool_name_map)?;
+                    result.extend(super::replay::restore(converted, model_id));
+                    remaining = &remaining[count..];
+                }
+            } else {
+                result.push(Message::Assistant(convert_assistant_message(message, tool_name_map)?));
+            }
+        }
+    } else {
+        result.extend(super::replay::restore(
+            merge_assistant_messages(messages, tool_name_map)?,
+            model_id,
+        ));
+    }
+    Ok(result)
+}
+
 fn convert_assistant_message(
     message: &crate::anthropic::types::Message,
     tool_name_map: &mut HashMap<String, String>,
@@ -585,15 +655,15 @@ fn convert_assistant_message(
         },
         _ => {},
     }
-    // When an assistant message has only tool_uses and no text, use a
-    // single space as content placeholder (Kiro requires non-empty content).
+    // Retain the ordinary tool-only placeholder, but never add text to a
+    // sealed phase: replay envelopes are bound to the exact original text.
     let final_content = if !thinking_content.is_empty() {
         if !text_content.is_empty() {
             format!("<thinking>{thinking_content}</thinking>\n\n{text_content}")
         } else {
             format!("<thinking>{thinking_content}</thinking>")
         }
-    } else if text_content.is_empty() && !tool_uses.is_empty() {
+    } else if text_content.is_empty() && !tool_uses.is_empty() && reasoning_content.is_none() {
         " ".to_string()
     } else {
         text_content
@@ -657,6 +727,103 @@ mod tests {
 
     use super::*;
     use crate::anthropic::types::Message as AnthropicMessage;
+
+    #[test]
+    fn consecutive_legacy_envelopes_keep_their_own_bound_content() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let seal = STANDARD.encode(br#"{"id":"r","encrypted_content":"sealed"}"#);
+        let messages = ["first", "second"].map(|text| {
+            let envelope = serde_json::json!({"version":1,"modelId":"model","slots":[{"redactedContent":seal},{"text":text}]});
+            AnthropicMessage {
+                role: "assistant".into(),
+                content: serde_json::json!([
+                    {"type":"redacted_thinking","data":STANDARD.encode(format!(".KAS-LRP1:{envelope}"))},
+                    {"type":"text","text":text}
+                ]),
+            }
+        });
+        let merged = AnthropicMessage {
+            role: "assistant".into(),
+            content: serde_json::json!(messages
+                .iter()
+                .flat_map(|message| message.content.as_array().expect("blocks"))
+                .collect::<Vec<_>>()),
+        };
+        for input in [messages.iter().collect::<Vec<_>>(), vec![&merged]] {
+            let result = convert_assistant_history(&input, "model", &mut HashMap::new())
+                .expect("valid envelopes");
+            let result = serde_json::to_value(result).expect("wire history");
+            assert_eq!(result.as_array().expect("history").len(), 4);
+            for (index, text) in [(0, "first"), (2, "second")] {
+                assert_eq!(
+                    result[index]["assistantResponseMessage"]["reasoningContent"]
+                        ["redactedContent"],
+                    seal
+                );
+                assert_eq!(result[index + 1]["assistantResponseMessage"]["content"], text);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_only_legacy_envelope_does_not_gain_placeholder_text() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let seal = STANDARD.encode(br#"{"id":"r","encrypted_content":"sealed"}"#);
+        let envelope = serde_json::json!({"version":1,"modelId":"model","slots":[{"redactedContent":seal},{"toolUseId":"t"}]});
+        let data = STANDARD.encode(format!(".KAS-LRP1:{envelope}"));
+        let message = AnthropicMessage {
+            role: "assistant".into(),
+            content: serde_json::json!([
+                {"type":"redacted_thinking","data":data},{"type":"tool_use","id":"t","name":"read","input":{}}
+            ]),
+        };
+        let messages = convert_assistant_history(&[&message], "model", &mut HashMap::new())
+            .expect("valid envelope");
+        let messages = serde_json::to_value(messages).expect("wire history");
+        assert_eq!(messages.as_array().expect("history").len(), 2);
+        assert_eq!(
+            messages[0]["assistantResponseMessage"]["reasoningContent"]["redactedContent"],
+            seal
+        );
+        assert_eq!(messages[1]["assistantResponseMessage"]["toolUses"][0]["toolUseId"], "t");
+    }
+
+    #[test]
+    fn assistant_history_preserves_sealed_phases_across_merged_turns() {
+        let first = AnthropicMessage {
+            role: "assistant".into(),
+            content: serde_json::json!([
+                {"type":"thinking","thinking":"first","signature":"sig1"},
+                {"type":"text","text":"answer"},
+                {"type":"redacted_thinking","data":"opaque"},
+                {"type":"tool_use","id":"t","name":"read","input":{}}
+            ]),
+        };
+        let second = AnthropicMessage {
+            role: "assistant".into(),
+            content: serde_json::json!([
+                {"type":"thinking","thinking":"last","signature":"sig2"}
+            ]),
+        };
+        let output = convert_assistant_history(&[&first, &second], "model", &mut HashMap::new())
+            .expect("valid fixture");
+        let value = serde_json::to_value(output).expect("valid fixture");
+        assert_eq!(value.as_array().expect("valid fixture").len(), 5);
+        assert_eq!(
+            value[0]["assistantResponseMessage"]["reasoningContent"]["reasoningText"]["signature"],
+            "sig1"
+        );
+        assert_eq!(value[1]["assistantResponseMessage"]["content"], "answer");
+        assert_eq!(
+            value[2]["assistantResponseMessage"]["reasoningContent"]["redactedContent"],
+            "opaque"
+        );
+        assert_eq!(value[3]["assistantResponseMessage"]["toolUses"][0]["toolUseId"], "t");
+        assert_eq!(
+            value[4]["assistantResponseMessage"]["reasoningContent"]["reasoningText"]["signature"],
+            "sig2"
+        );
+    }
 
     #[test]
     fn convert_assistant_message_tool_use_only_uses_space_placeholder() {

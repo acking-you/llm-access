@@ -375,6 +375,7 @@ pub struct StreamContext {
     content_blocks: BTreeMap<i32, serde_json::Value>,
     upstream_reasoning_blocks: Vec<ReasoningContent>,
     completed_thinking_blocks: usize,
+    replay: super::replay::Replay,
     upstream_token_usage: Option<TokenUsage>,
     upstream_stop_details: Option<StopDetails>,
     upstream_stop_reason_observed: bool,
@@ -430,6 +431,7 @@ impl StreamContext {
             content_blocks: BTreeMap::new(),
             upstream_reasoning_blocks: Vec::new(),
             completed_thinking_blocks: 0,
+            replay: super::replay::Replay::default(),
             upstream_token_usage: None,
             upstream_stop_details: None,
             upstream_stop_reason_observed: false,
@@ -586,6 +588,30 @@ impl StreamContext {
             .unwrap_or_else(|| synthetic_thinking_signature(&self.model, thinking))
     }
 
+    /// Discard an unsealed phase only when the gateway has committed no
+    /// content.
+    pub fn discard_open_reasoning(&mut self) {
+        self.replay.discard_open_reasoning();
+        self.thinking_buffer.clear();
+        self.open_thinking_content.clear();
+        self.reasoning_content_events_observed = false;
+        self.upstream_reasoning_event_count = 0;
+    }
+
+    /// Ordered native history for hosted tool continuations, including hidden
+    /// seals.
+    pub fn final_assistant_messages(&self) -> Vec<AssistantMessage> {
+        let messages = self.replay.messages(&self.completed_tool_uses);
+        if messages
+            .iter()
+            .any(|message| message.reasoning_content.is_some())
+        {
+            messages
+        } else {
+            vec![self.final_assistant_message()]
+        }
+    }
+
     pub fn final_assistant_message(&self) -> AssistantMessage {
         let mut completed_tool_uses = self.completed_tool_uses.clone();
         completed_tool_uses.sort_by_key(|(start_order, _)| *start_order);
@@ -661,6 +687,7 @@ impl StreamContext {
 
     /// Dispatches a single Kiro upstream event into zero or more SSE events.
     pub fn process_kiro_event(&mut self, event: &Event) -> Vec<SseEvent> {
+        self.replay.observe(event);
         match event {
             Event::AssistantResponse(response) => {
                 if !response.content.is_empty() {
@@ -1433,8 +1460,10 @@ fn normalize_upstream_stop_reason(reason: &str) -> &'static str {
     match reason.trim().to_ascii_uppercase().as_str() {
         "MAX_TOKENS" | "LENGTH" => "max_tokens",
         "TOOL_USE" => "tool_use",
-        "REFUSAL" | "CONTENT_FILTER" | "GUARDRAIL_INTERVENED" => "refusal",
-        "MODEL_CONTEXT_WINDOW_EXCEEDED" => "model_context_window_exceeded",
+        "REFUSAL" | "CONTENT_FILTER" | "CONTENT_FILTERED" | "GUARDRAIL_INTERVENED" => "refusal",
+        "MODEL_CONTEXT_WINDOW_EXCEEDED" | "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF" => {
+            "model_context_window_exceeded"
+        },
         _ => "end_turn",
     }
 }

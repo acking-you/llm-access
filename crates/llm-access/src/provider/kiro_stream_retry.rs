@@ -5,6 +5,7 @@
 #[derive(Debug, Default)]
 pub(super) struct KiroStreamRetryBudget {
     duplication_retries_used: usize,
+    reasoning_stall_retries_used: usize,
     stream_error_retries_used: usize,
 }
 
@@ -21,6 +22,36 @@ pub(super) struct StreamErrorRetryInput {
 }
 
 impl KiroStreamRetryBudget {
+    pub fn try_body_retry(
+        &mut self,
+        error: &anyhow::Error,
+        enabled: bool,
+        reasoning_enabled: bool,
+        attempt: usize,
+    ) -> bool {
+        if let Some(body) = error.downcast_ref::<super::kiro_timeout::BodyInterrupted>() {
+            if body.idle && body.progress.pure_open_reasoning() {
+                return self.try_reasoning_stall_retry(
+                    enabled && reasoning_enabled,
+                    attempt,
+                    &body.progress,
+                );
+            }
+            return self.try_stream_error_retry(StreamErrorRetryInput {
+                feature_enabled: enabled,
+                retryable_error: true,
+                attempt_number: attempt,
+                text_emitted: body.progress.text,
+                reasoning_emitted: body.progress.reasoning,
+                tool_emitted: body.progress.tool_seen,
+                reference_emitted: body.progress.reference,
+                stop_emitted: body.progress.stop,
+            });
+        }
+        // Malformed frames and adapter validation errors are not transport retries.
+        false
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -145,5 +176,158 @@ mod tests {
         assert!(budget.try_stream_error_retry(input));
         assert_eq!(budget.stream_error_retries_used(), 1);
         assert!(!budget.try_stream_error_retry(input));
+    }
+}
+
+/// Observed native events, independent of whether reasoning is displayed.
+#[derive(Debug, Default, Clone)]
+pub(super) struct StreamProgress {
+    pub text: bool,
+    pub reasoning: bool,
+    pub sealed_reasoning: bool,
+    pub reference: bool,
+    pub stop: bool,
+    pub failed: bool,
+    tools: std::collections::HashSet<String>,
+    tool_seen: bool,
+    trailing_complete_tool: bool,
+}
+
+impl StreamProgress {
+    pub fn observe(&mut self, event: &llm_access_kiro::wire::Event) {
+        use llm_access_kiro::wire::Event;
+        match event {
+            Event::AssistantResponse(value) if !value.content.is_empty() => {
+                self.text = true;
+                self.trailing_complete_tool = false;
+            },
+            Event::ReasoningContent(value) => {
+                self.reasoning = true;
+                self.sealed_reasoning |= value.signature.as_ref().is_some_and(|s| !s.is_empty())
+                    || value
+                        .redacted_content
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty());
+                self.trailing_complete_tool = false;
+            },
+            Event::ToolUse(value) => {
+                self.tool_seen = true;
+                if value.stop {
+                    self.tools.remove(&value.tool_use_id);
+                } else {
+                    self.tools.insert(value.tool_use_id.clone());
+                }
+                self.trailing_complete_tool = value.stop;
+            },
+            Event::CodeReference(_) => self.reference = true,
+            Event::Metadata(value) => {
+                self.stop |= value.stop_reason.as_ref().is_some_and(|s| !s.is_empty())
+            },
+            Event::RuntimeError {
+                ..
+            }
+            | Event::Error {
+                ..
+            }
+            | Event::Exception {
+                ..
+            } => self.failed = true,
+            _ => {},
+        }
+    }
+
+    pub fn completion(
+        &self,
+        idle: bool,
+        stream_error: bool,
+        tool_continuation: bool,
+    ) -> Option<&'static str> {
+        if !stream_error || self.failed || !self.tools.is_empty() {
+            return None;
+        }
+        if self.stop {
+            Some("post_stop_complete")
+        } else if idle && tool_continuation && self.tool_seen && self.trailing_complete_tool {
+            Some("stall_tool_complete")
+        } else {
+            None
+        }
+    }
+
+    pub fn pure_open_reasoning(&self) -> bool {
+        self.reasoning
+            && !self.text
+            && !self.tool_seen
+            && !self.reference
+            && !self.stop
+            && !self.sealed_reasoning
+            && !self.failed
+    }
+}
+
+impl KiroStreamRetryBudget {
+    pub fn try_reasoning_stall_retry(
+        &mut self,
+        enabled: bool,
+        attempt: usize,
+        progress: &StreamProgress,
+    ) -> bool {
+        if !enabled
+            || attempt >= 3
+            || self.reasoning_stall_retries_used >= 1
+            || !progress.pure_open_reasoning()
+        {
+            return false;
+        }
+        self.reasoning_stall_retries_used += 1;
+        self.stream_error_retries_used += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+mod stable_tests {
+    use llm_access_kiro::wire::{Event, MetadataEvent, ToolUseEvent};
+
+    use super::*;
+    #[test]
+    fn post_stop_requires_all_tools_and_preserves_failures() {
+        let mut state = StreamProgress::default();
+        let tool = |stop| {
+            Event::ToolUse(
+                serde_json::from_value::<ToolUseEvent>(
+                    serde_json::json!({"toolUseId":"t","name":"read","input":"{}","stop":stop}),
+                )
+                .expect("valid fixture"),
+            )
+        };
+        state.observe(&tool(false));
+        state.observe(&Event::Metadata(MetadataEvent {
+            stop_reason: Some("END_TURN".into()),
+            ..Default::default()
+        }));
+        assert_eq!(state.completion(true, true, true), None);
+        state.observe(&tool(true));
+        assert_eq!(state.completion(false, true, true), Some("post_stop_complete"));
+        state.failed = true;
+        assert_eq!(state.completion(true, true, true), None);
+    }
+    #[test]
+    fn open_reasoning_stall_has_its_own_single_retry_budget() {
+        let state = StreamProgress {
+            reasoning: true,
+            ..Default::default()
+        };
+        let mut budget = KiroStreamRetryBudget::default();
+        assert!(budget.try_reasoning_stall_retry(true, 1, &state));
+        assert!(!budget.try_reasoning_stall_retry(true, 2, &state));
+        assert!(!KiroStreamRetryBudget::default().try_reasoning_stall_retry(
+            true,
+            1,
+            &StreamProgress {
+                sealed_reasoning: true,
+                ..state
+            }
+        ));
     }
 }

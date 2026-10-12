@@ -117,3 +117,33 @@ pub fn parse_frame(buffer: &[u8]) -> ParseResult<Option<(Frame, usize)>> {
         total_length,
     )))
 }
+
+/// Encodes a bounded JSON event or exception with AWS EventStream CRCs.
+pub fn encode_json_frame(
+    output: &mut Vec<u8>,
+    message_type: &str,
+    header: &str,
+    kind: &str,
+    payload: &serde_json::Value,
+) {
+    use super::crc::crc32;
+    let mut headers = Vec::new();
+    for (key, value) in
+        [(":message-type", message_type), (header, kind), (":content-type", "application/json")]
+    {
+        headers.push(key.len() as u8);
+        headers.extend_from_slice(key.as_bytes());
+        headers.push(7);
+        headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        headers.extend_from_slice(value.as_bytes());
+    }
+    let payload = payload.to_string();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&((16 + headers.len() + payload.len()) as u32).to_be_bytes());
+    bytes.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&crc32(&bytes).to_be_bytes());
+    bytes.extend(headers);
+    bytes.extend_from_slice(payload.as_bytes());
+    bytes.extend_from_slice(&crc32(&bytes).to_be_bytes());
+    output.extend(bytes);
+}

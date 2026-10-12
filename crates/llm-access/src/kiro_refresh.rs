@@ -961,7 +961,7 @@ fn parse_route_auth(route: &ProviderKiroRoute) -> anyhow::Result<KiroAuthRecord>
     if auth.profile_arn.is_none() {
         auth.profile_arn = route.profile_arn.clone();
     }
-    if auth.api_region.is_none() {
+    if auth.api_region.is_none() && auth.profile_region().is_none() && auth.region.is_none() {
         auth.api_region = Some(route.api_region.clone());
     }
     Ok(auth.canonicalize())
@@ -1587,7 +1587,7 @@ mod tests {
 
     #[test]
     fn refresh_user_agents_match_desktop_social_and_oidc_clients() {
-        assert_eq!(super::social_refresh_user_agent("test-machine"), "KiroIDE-1.1.70-test-machine");
+        assert_eq!(super::social_refresh_user_agent("test-machine"), "KiroIDE-1.2.56-test-machine");
         assert_eq!(super::idc_refresh_amz_user_agent(), "aws-sdk-js/3.980.0 KiroIDE");
         let oidc = super::idc_refresh_user_agent();
         assert!(oidc.contains("md/nodejs#24.18.0 api/sso-oidc#3.980.0"));

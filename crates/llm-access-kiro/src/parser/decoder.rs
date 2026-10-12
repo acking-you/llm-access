@@ -134,6 +134,12 @@ impl EventStreamDecoder {
         }
     }
 
+    /// Bytes after the last complete frame, used when recovering a stopped
+    /// stream.
+    pub fn pending_bytes(&self) -> usize {
+        self.buffer.len()
+    }
+
     // Attempt to skip past a corrupted frame so the decoder can resync.
     // For prelude-level errors we advance one byte; for message-level errors
     // we try to skip the entire declared message length.

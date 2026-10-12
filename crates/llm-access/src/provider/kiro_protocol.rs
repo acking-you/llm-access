@@ -26,6 +26,7 @@ pub(super) fn runtime_headers(
         .and_then(|body| body.pointer("/conversationState/agentTaskType").cloned());
     kiro_headers::KiroRuntimeHeaders {
         invocation_id: uuid::Uuid::new_v4().to_string(),
+        create_response: features.create_response_enabled,
         attempt: 1,
         max_attempts: 3,
         refactored_user_agent: features.user_agent_refactoring_enabled,

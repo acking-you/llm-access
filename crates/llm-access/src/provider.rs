@@ -43,6 +43,7 @@ mod kiro_model;
 mod kiro_policy;
 mod kiro_progress;
 mod kiro_protocol;
+mod kiro_responses;
 mod kiro_session_affinity;
 mod kiro_stream_retry;
 mod kiro_summary;

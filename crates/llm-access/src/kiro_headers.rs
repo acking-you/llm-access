@@ -41,6 +41,7 @@ pub(crate) struct KiroHeaderConfig<'a> {
 /// Per-command protocol state; all transport retries share the invocation ID.
 pub(crate) struct KiroRuntimeHeaders {
     pub invocation_id: String,
+    pub create_response: bool,
     pub attempt: usize,
     pub max_attempts: usize,
     pub refactored_user_agent: bool,
@@ -154,11 +155,11 @@ mod tests {
     use llm_access_kiro::auth_file::KiroAuthRecord;
 
     #[test]
-    fn legacy_and_refactored_user_agents_match_kiro_1_1_70() {
+    fn legacy_and_refactored_user_agents_match_kiro_1_2_56() {
         for service in [super::KiroAwsService::Runtime, super::KiroAwsService::ControlPlane] {
             for (refactored, custom) in [
-                (false, "KiroIDE-1.1.70-test-machine-KAS/0.66.7"),
-                (true, "KiroIDE/1.1.70 KAS/0.66.7 os/linux md/appVersion-1.1.70"),
+                (false, "KiroIDE-1.2.56-test-machine-KAS/0.66.32"),
+                (true, "KiroIDE/1.2.56 KAS/0.66.32 os/linux md/appVersion-1.2.56"),
             ] {
                 let agents = super::kiro_user_agents(service, "1.0.0", "test-machine", refactored);
                 assert_eq!(agents.x_amz_user_agent, format!("aws-sdk-js/1.0.0 {custom}"));
@@ -173,7 +174,7 @@ mod tests {
             "test-machine",
             false,
         );
-        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.1.70-test-machine");
+        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.2.56-test-machine");
         assert!(!agents.user_agent.contains("KAS/"));
     }
 

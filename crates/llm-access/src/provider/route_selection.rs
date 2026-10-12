@@ -711,10 +711,11 @@ pub async fn hydrate_codex_route_for_dispatch(
 /// Load auth JSON for a selected Kiro route. Candidate resolve leaves
 /// `auth_json` empty so the hot path does not pull every account secret.
 pub async fn hydrate_kiro_route_for_dispatch(
-    route: ProviderKiroRoute,
+    mut route: ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
 ) -> Result<ProviderKiroRoute, Response> {
     if !route.auth_json.is_empty() {
+        resolve_kiro_route_region(&mut route);
         return Ok(route);
     }
     let account_name = route.account_name.clone();
@@ -746,8 +747,22 @@ pub async fn hydrate_kiro_route_for_dispatch(
     route.account_request_max_concurrency = loaded.account_request_max_concurrency;
     route.account_request_min_start_interval_ms = loaded.account_request_min_start_interval_ms;
     route.proxy = loaded.proxy;
+    resolve_kiro_route_region(&mut route);
     Ok(route)
 }
+fn resolve_kiro_route_region(route: &mut ProviderKiroRoute) {
+    if let Ok(mut auth) =
+        serde_json::from_str::<llm_access_kiro::auth_file::KiroAuthRecord>(&route.auth_json)
+    {
+        if auth.profile_arn.is_none() {
+            auth.profile_arn.clone_from(&route.profile_arn);
+        }
+        if auth.api_region.is_some() || auth.profile_region().is_some() || auth.region.is_some() {
+            route.api_region = auth.effective_api_region().to_string();
+        }
+    }
+}
+
 /// Order candidate routes for one authenticated Kiro key.
 ///
 /// All routes in `routes` must come from the same key route config, so their

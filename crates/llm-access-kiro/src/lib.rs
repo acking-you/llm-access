@@ -87,3 +87,6 @@ pub mod token;
 pub mod wire;
 
 pub mod budget_compaction;
+
+#[allow(missing_docs, reason = "Wire adapter internals share the documented module contract.")]
+pub mod responses;

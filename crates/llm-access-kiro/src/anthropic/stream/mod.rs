@@ -15,6 +15,7 @@
 
 mod context;
 mod inline_thinking;
+mod replay;
 mod signature;
 mod sse_event;
 mod state;

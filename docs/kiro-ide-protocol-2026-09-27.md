@@ -231,3 +231,52 @@ pre-existing tests ignored. All-target Clippy passed with `-D warnings`.
 These tests use local HTTP upstream fixtures;
 live account eligibility and search service availability are not established
 by the suite. Production has not been updated.
+
+## Stable 1.2.56 alignment (2026-10-12)
+
+The official stable download page still lists IDE **1.2.56**. This update pins
+KAS **0.66.32** and the agent bundle SHA-256
+`ad80fe24b08aa8b8ab9987c9f42870e5b8539c6e97aa4243d8ebfeac3a72da1e`.
+The previous 1.1.70 archive remains available. All 88 Runtime Smithy shapes
+remain identical; the control-plane catalog adds consent/disclaimer/fallback
+metadata. Source comparison and pure-helper probes were performed against this
+bundle, not inferred from SDK types alone.
+
+| Surface | Implemented behavior / source anchor |
+| --- | --- |
+| Tool schemas | `d2r`, `g0t`, `G6u`: retain root unions and referenced definitions; collapse nullable array wrappers only when references remain valid, then relocate local JSON pointers. Images no longer replace tool schemas with permissive objects. |
+| Reasoning replay | `XKu`, `S0t`: retain ordered sealed phases across consecutive assistant blocks; validate `.KAS-LRP1:` envelopes against the selected model, exact text and tool set. Invalid envelopes lose only the envelope. `KIRO_LEGACY_RESPONSES_REPLAY=false` disables restoration. Hosted-search continuation keeps sealed phases even when client thinking is hidden. |
+| Recovery | `QKu`: complete a retryable transport/stall after stop only with no unfinished tool; complete a stalled trailing tool only after its stop. Pure open reasoning has one retry. Standard downstream SSE cannot retract committed content, so retry is restricted to requests with no committed output. |
+| Region | `VAe`, `HAe`, `zJo`: explicit API override, profile ARN Region, login Region, then `us-east-1`. Authentication Region remains separate. Refreshed profiles affect canonical Runtime endpoints; explicit endpoint overrides remain respected. |
+| Model catalog | Read `defaultModel.modelId`; retain disclaimers, consent status/description/terms and advertised refusal fallback models. Metadata does not grant consent or change configured gateway fallback policy. |
+| Images | `u$r`, `jDi`, `L4u`: model/count limits and Base64 byte ceilings, bounded encoding ladder, and no-vision placeholders. See [image preprocessing](kiro-image-preprocessing.md) for codec/resource boundaries. |
+| CreateResponse | `l6u`, `M6u`: feature-selected `/v1/responses`, `instructions`, reasoning seals, documents/images, tools, SSE usage/credits, refusals, code references and normalized errors. Model handoff compaction maps to `model_context_window_exceeded`. |
+
+`create_response_api` is read from the hashed, account-scoped feature
+configuration. Only the exact value `create_response` selects the new path;
+missing, disabled, boolean or unknown values keep native generation. Native
+`systemPrompt` remains governed by `system_field_injection`; mapping that field
+to Responses `instructions` does not override server-side eligibility. No
+account feature flag is forced on locally.
+
+The adapter feeds both protocols into the existing native event pipeline, so
+streaming/buffered clients, hosted search, usage accounting and error routing
+share the same behavior. Missing metering after recovered stream tails remains
+missing; the gateway does not synthesize credits. Recovery reasons are recorded
+as `post_stop_complete`, `stall_tool_complete` or `reasoning_stall` in the Kiro
+timeout diagnostics. Complete tools can be returned to a client for execution;
+the gateway does not execute arbitrary client tools itself.
+
+Control-plane opt-in/telemetry/device-sign-in SDK shapes are retained as source
+findings, not exposed as account mutations. The inspected IDE does not exercise
+those new organization-management shapes on the API generation path.
+
+Validation used an isolated local PostgreSQL database: the full workspace suite
+passed 3,542 tests with four existing ignores. After adding the consecutive
+replay-envelope regression, the final affected-crate suite passed 1,404 tests
+with three existing ignores. The ignored cases require Valkey or a manual
+allocation benchmark. Full-workspace all-target Clippy passed with
+`-D warnings`; Cargo still reports the existing Redis dependency's future
+incompatibility notice. Local HTTP tests exercise native/Responses dispatch in
+both streaming and buffered modes. Account eligibility and production behavior
+have not been verified by these local fixtures; this change is not deployed.

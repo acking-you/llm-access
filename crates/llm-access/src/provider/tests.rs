@@ -1,3 +1,4 @@
+mod kiro_stable;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -15203,7 +15204,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE-1.1.70-")));
+        .is_some_and(|value| value.contains("KiroIDE-1.2.56-")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -17629,7 +17630,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.1.70");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.2.56");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent

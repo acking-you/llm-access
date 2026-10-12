@@ -497,7 +497,7 @@ mod tests {
                 {"modelId": "claude-lyric-1", "modelName": "Lyric", "rateMultiplier": 1.0},
                 {"modelId": "claude-old", "modelName": "Old"}
             ],
-            "defaultModelId": "claude-old"
+            "defaultModel": {"modelId": "claude-old"}
         }));
         let fetched = kiro_catalog(json!({
             "models": [

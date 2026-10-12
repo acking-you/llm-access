@@ -15,7 +15,9 @@ mod document;
 pub(crate) mod image;
 mod model;
 mod normalize;
+mod replay;
 mod schema;
+mod schema_sanitizer;
 mod session;
 mod system;
 mod thinking;
@@ -281,7 +283,6 @@ mod tests {
         },
         convert::{convert_request, convert_request_with_validation},
         document::generate_document_name,
-        schema::permissive_object_schema,
         session::is_valid_uuid,
         *,
     };
@@ -1225,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_request_rewrites_anyof_tool_schema_for_current_image_turn() {
+    fn convert_request_preserves_anyof_tool_schema_for_current_image_turn() {
         let mut req = base_request(vec![AnthropicMessage {
             role: "user".to_string(),
             content: serde_json::json!([
@@ -1277,7 +1278,7 @@ mod tests {
             schema,
             &serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {"size": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
                 "required": [],
                 "additionalProperties": true
             })
@@ -1285,7 +1286,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_request_rewrites_anyof_tool_schema_for_history_image_turn() {
+    fn convert_request_preserves_anyof_tool_schema_for_history_image_turn() {
         let mut req = base_request(vec![
             AnthropicMessage {
                 role: "user".to_string(),
@@ -1347,7 +1348,7 @@ mod tests {
             schema,
             &serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {"size": {"anyOf": [{"type": "integer"}, {"type": "null"}]}},
                 "required": [],
                 "additionalProperties": true
             })
@@ -2817,7 +2818,7 @@ mod tests {
                 .tool_specification
                 .input_schema
                 .json,
-            permissive_object_schema()
+            serde_json::json!({"type":"object","anyOf":[{"type":"object"},{"type":"string"}]})
         );
         let history_user_with_image = result
             .conversation_state

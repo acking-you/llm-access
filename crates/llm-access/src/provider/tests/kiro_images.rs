@@ -14,7 +14,7 @@ fn assert_sized_png(data: &str) {
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     let width = u32::from_be_bytes(bytes[16..20].try_into().expect("PNG width"));
     let height = u32::from_be_bytes(bytes[20..24].try_into().expect("PNG height"));
-    assert_eq!((width, height), (2000, 1000));
+    assert_eq!((width, height), (1568, 784));
 }
 
 #[tokio::test]
@@ -85,7 +85,7 @@ async fn kiro_upstream_gets_sized_history_and_tool_images_and_usage_keeps_diagno
         assert_eq!(diag["kiro_image_preprocessing"]["image_count"], 21);
         assert_eq!(diag["kiro_image_preprocessing"]["resized_count"], 21);
         assert_eq!(diag["kiro_image_preprocessing"]["input_max_dimension"], 2050);
-        assert_eq!(diag["kiro_image_preprocessing"]["output_max_dimension"], 2000);
+        assert_eq!(diag["kiro_image_preprocessing"]["output_max_dimension"], 1568);
     }
 }
 
@@ -115,10 +115,12 @@ async fn resolved_url_image_uses_the_same_preprocessing_as_inline_images() {
     super::super::resolve_kiro_remote_media_sources_with_fetcher(&mut request, &LargeImageFetcher)
         .await
         .expect("resolve image");
-    let normalized =
-        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(&request)
-            .await
-            .expect("preprocess URL image");
+    let normalized = llm_access_kiro::anthropic::image_preprocessing::normalize_kiro_request_async(
+        &request,
+        "claude-opus-4.6",
+    )
+    .await
+    .expect("preprocess URL image");
     assert_eq!(normalized.image_preprocessing.resized_count, 1);
     assert_sized_png(
         normalized.request.messages[0].content[0]["source"]["data"]
@@ -128,9 +130,12 @@ async fn resolved_url_image_uses_the_same_preprocessing_as_inline_images() {
     let mut inline = request;
     inline.messages[0].content = json!([image_block()]);
     let normalized_inline =
-        llm_access_kiro::anthropic::image_preprocessing::normalize_request_async(&inline)
-            .await
-            .expect("inline");
+        llm_access_kiro::anthropic::image_preprocessing::normalize_kiro_request_async(
+            &inline,
+            "claude-opus-4.6",
+        )
+        .await
+        .expect("inline");
     assert_eq!(
         normalized.request.messages[0].content,
         normalized_inline.request.messages[0].content

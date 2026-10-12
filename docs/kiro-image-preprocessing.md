@@ -1,27 +1,43 @@
 # Kiro image preprocessing
 
-The shared Anthropic request preflight sizes inline images before native Kiro
-wire conversion or direct Anthropic dispatch. This prevents the upstream
-`many-image requests: 2000 pixels` validation error as image history grows.
+Native Kiro now fits inline images to the resolved model's Kiro IDE 1.2.56
+limits. Direct Anthropic dispatch retains its existing fixed 2000-pixel policy.
 Native Kiro resolves permitted remote image URLs through its existing media
-resolver before this final preflight. Direct Anthropic URL forwarding keeps its
-existing behavior; this policy applies to image bytes available to the gateway.
+resolver before preflight; direct Anthropic URL forwarding keeps its behavior.
 
-- The long edge is capped at 2000 pixels from the first request, regardless of
-  image count or account. Aspect ratio is retained; images are not enlarged or
-  cropped. Images already within the bound retain their original bytes.
+| Native model family | Long edge | Base64 byte ceiling |
+| --- | ---: | ---: |
+| Claude 4.7 and newer | 2576; 2000 above 20 images | 5,242,880 |
+| Older Claude | 1568 | 5,242,880 |
+| GPT | 8000 | 11,582,828 |
+| Kimi | 8000 | 6,730,572 |
+| Grok | 1568 | 6,730,572 |
+| Other models | 8000; 2000 above 20 images | 5,242,880 |
+
+Known non-vision models receive the IDE's explicit image-omission placeholder.
+Aspect ratio is retained without enlargement or cropping. The native byte-size
+ladder uses JPEG qualities 85/70/55, then reduces the long edge by 0.8, stopping
+before 1024 pixels. Decode/allocation failures still return a local validation
+error with a content path. The gateway uses its available Rust codecs; encoded
+bytes need not equal Sharp output. The inspected IDE bundle has Sharp disabled
+and uses its decoder-unavailable branch when that codec cannot be loaded.
+
+- Direct Anthropic images use the stable 2000-pixel bound from the first turn.
+  Native Kiro uses the model/count policy above, so changing models or crossing
+  its many-image boundary can change historical image bytes and cache hits.
 - The same traversal covers current and historical image blocks, nested
   `tool_result` content, and stringified tool-result blocks recognized by the
   existing converter. Tool arguments, document bodies, and arbitrary JSON text
   are left intact. This does not change the existing Kiro attachment-count
   policy.
-- JPEG images use quality 90 after applying EXIF orientation. Oversized PNG,
+- Direct Anthropic JPEG images use quality 90 after applying EXIF orientation.
+  Oversized PNG,
   GIF, and WebP images become PNG, preserving transparency without palette
   quantization. For animated sources, the first frame is used, matching the
   upstream image behavior. Resizing reduces the detail in oversized images;
   coordinate-based tools must use coordinates for the processed image size.
-- Transformation output is deterministic. A process-local, content-addressed
-  LRU retains at most 128 entries and 32 MiB of encoded output. No original
+- Transformation output is deterministic. A process-local LRU keyed by content
+  and image policy retains at most 128 entries and 32 MiB of encoded output. No original
   image or transform is written to disk. History-based session recovery uses
   the same normalized image bytes as the actual upstream request.
 - Image preflight runs on a blocking worker with a single shared processing
@@ -34,7 +50,7 @@ existing behavior; this policy applies to image bytes available to the gateway.
   memory usage of the entire HTTP request.
 
 Usage `routing_diagnostics_json.kiro_image_preprocessing` records the policy
-version, image and resize counts, transform-cache hits, input/output byte
+version, image/resize/omission counts, transform-cache hits, input/output byte
 counts and maximum dimensions. Up to 128 resize details include the normalized
 Anthropic content path, dimensions, byte counts, and output media type. It never
 contains image bytes, URLs, or credentials. Native model retries reuse the
@@ -53,7 +69,7 @@ Preflight borrows JSON image fields and decodes Base64 once, reusing the
 decoded buffer for validation, hashing, and resizing. Standard padded Base64
 needs no compacting buffer. The normalized request moves into the blocking
 worker; retained message blocks are copied once instead of rebuilding and
-then discarding their copies. JPEG encoding consumes an existing RGB buffer.
+then discarding their copies. JPEG encoding uses a bounded RGB buffer.
 Owned JSON output and the bounded transform cache still need separate strings.
 
 Run the reproducible warm-cache probe with:

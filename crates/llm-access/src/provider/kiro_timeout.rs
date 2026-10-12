@@ -48,16 +48,32 @@ pub(super) fn record_stream_stall(
     });
 }
 
-/// Applies the IDE watchdog to buffered responses as well as SSE. Only a
-/// complete EventStream event resets the clock; partial network chunks do not.
+/// A body failure retains event progress for the dedicated reasoning-stall cap.
+#[derive(Debug)]
+pub(super) struct BodyInterrupted {
+    pub progress: super::kiro_stream_retry::StreamProgress,
+    pub idle: bool,
+    message: String,
+}
+impl std::fmt::Display for BodyInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for BodyInterrupted {}
+
+/// Applies the same event watchdog and completion rules to buffered requests.
 pub(super) async fn read_response_body(
     response: reqwest::Response,
     timeout_ms: u64,
     meta: &mut ProviderUsageMetadata,
     attempt: usize,
+    stream_error_recovery: bool,
+    tool_continuation: bool,
 ) -> anyhow::Result<Bytes> {
     let mut stream = response.bytes_stream();
     let mut decoder = EventStreamDecoder::new();
+    let mut progress = super::kiro_stream_retry::StreamProgress::default();
     let mut body = Vec::new();
     let timeout = Duration::from_millis(timeout_ms);
     let warn_ms = watchdog_warn_ms();
@@ -69,14 +85,13 @@ pub(super) async fn read_response_body(
         let warn_enabled = timeout_ms > 0 && warn_ms > 0 && warn < timeout && !warned;
         let warning_remaining = remaining.saturating_sub(timeout.saturating_sub(warn));
         let chunk = tokio::select! {
-            chunk = stream.next() => chunk,
+            chunk = stream.next() => match chunk {
+                Some(Ok(bytes)) => Ok(Some(bytes)),
+                Some(Err(error)) => Err((false, error.to_string())),
+                None => Ok(None),
+            },
             _ = tokio::time::sleep(remaining), if timeout_ms > 0 => {
-                record_kiro_timeout(meta, KiroTimeoutDiagnostic {
-                    phase: "response_body", reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
-                    attempt, timeout_ms, received_output_tokens: 0,
-                    attempt_received_output_tokens: 0, retry_action: "retry_budget",
-                });
-                anyhow::bail!("{KIRO_STREAM_IDLE_TIMEOUT_REASON}: no upstream event for {timeout_ms}ms");
+                Err((true, format!("{KIRO_STREAM_IDLE_TIMEOUT_REASON}: no upstream event for {timeout_ms}ms")))
             }
             _ = tokio::time::sleep(warning_remaining), if warn_enabled => {
                 remaining = remaining.saturating_sub(started.elapsed());
@@ -86,11 +101,59 @@ pub(super) async fn read_response_body(
             }
         };
         remaining = remaining.saturating_sub(started.elapsed());
-        let Some(chunk) = chunk else { break };
-        let chunk = chunk?;
+        let chunk = match chunk {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err((idle, message)) => {
+                if let Some(reason) =
+                    progress.completion(idle, stream_error_recovery, tool_continuation)
+                {
+                    record_kiro_timeout(meta, KiroTimeoutDiagnostic {
+                        phase: "response_body",
+                        reason,
+                        attempt,
+                        timeout_ms,
+                        received_output_tokens: 0,
+                        attempt_received_output_tokens: 0,
+                        retry_action: "complete_turn",
+                    });
+                    body.truncate(body.len().saturating_sub(decoder.pending_bytes()));
+                    if reason == "stall_tool_complete" {
+                        // Explicitly inferred local completion, recorded above. No
+                        // metering or token usage is fabricated for the missing tail.
+                        llm_access_kiro::parser::frame::encode_json_frame(
+                            &mut body,
+                            "event",
+                            ":event-type",
+                            "metadataEvent",
+                            &json!({"stopReason":"TOOL_USE"}),
+                        );
+                    }
+                    return Ok(Bytes::from(body));
+                }
+                if idle {
+                    record_kiro_timeout(meta, KiroTimeoutDiagnostic {
+                        phase: "response_body",
+                        reason: KIRO_STREAM_IDLE_TIMEOUT_REASON,
+                        attempt,
+                        timeout_ms,
+                        received_output_tokens: 0,
+                        attempt_received_output_tokens: 0,
+                        retry_action: "retry_budget",
+                    });
+                }
+                return Err(BodyInterrupted {
+                    progress,
+                    idle,
+                    message,
+                }
+                .into());
+            },
+        };
         decoder.feed(&chunk)?;
         for frame in decoder.decode_iter() {
-            frame?;
+            let event = llm_access_kiro::wire::Event::from_frame(frame?)?;
+            progress.observe(&event);
             remaining = timeout;
             warned = false;
         }
@@ -224,5 +287,90 @@ mod tests {
             KIRO_STREAM_IDLE_TIMEOUT_REASON
         );
         assert_eq!(diagnostics["kiro_upstream_headers_timeout"]["count"], 1);
+    }
+}
+
+#[cfg(test)]
+mod stable_recovery_tests {
+    use llm_access_kiro::{parser::frame::encode_json_frame, wire::Event};
+
+    use super::*;
+
+    fn stalled(events: &[(&str, Value)], trailing_partial: bool) -> reqwest::Response {
+        let mut bytes = Vec::new();
+        for (kind, value) in events {
+            encode_json_frame(&mut bytes, "event", ":event-type", kind, value);
+        }
+        if trailing_partial {
+            bytes.extend_from_slice(&[0, 0, 0]);
+        }
+        let stream =
+            futures_util::stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(bytes)) })
+                .chain(futures_util::stream::pending());
+        reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(stream)))
+    }
+
+    #[tokio::test]
+    async fn buffered_post_stop_and_complete_tool_stalls_recover_without_fake_usage() {
+        for (events, reason) in [
+            (
+                vec![
+                    ("assistantResponseEvent", json!({"content":"done"})),
+                    ("metadataEvent", json!({"stopReason":"END_TURN"})),
+                ],
+                "post_stop_complete",
+            ),
+            (
+                vec![(
+                    "toolUseEvent",
+                    json!({"toolUseId":"t","name":"read","input":"{}","stop":true}),
+                )],
+                "stall_tool_complete",
+            ),
+        ] {
+            let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+            let bytes = read_response_body(stalled(&events, true), 5, &mut meta, 1, true, true)
+                .await
+                .expect("valid fixture");
+            let mut decoder = EventStreamDecoder::new();
+            decoder.feed(&bytes).expect("valid fixture");
+            let decoded: Vec<_> = decoder
+                .decode_iter()
+                .map(|f| Event::from_frame(f.expect("valid fixture")).expect("valid fixture"))
+                .collect();
+            assert_eq!(decoder.pending_bytes(), 0);
+            assert!(!decoded.iter().any(|e| matches!(e, Event::Metering(_))));
+            assert!(decoded
+                .iter()
+                .any(|e| matches!(e,Event::Metadata(m) if m.stop_reason.is_some())));
+            assert!(meta
+                .routing_diagnostics_json
+                .expect("valid fixture")
+                .contains(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_incomplete_tools_fail_and_open_reasoning_retries_only_once() {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+        let body = stalled(
+            &[
+                ("toolUseEvent", json!({"toolUseId":"t","name":"read","input":"{","stop":false})),
+                ("metadataEvent", json!({"stopReason":"END_TURN"})),
+            ],
+            false,
+        );
+        assert!(read_response_body(body, 5, &mut meta, 1, true, true)
+            .await
+            .is_err());
+        let body = stalled(&[("reasoningContentEvent", json!({"text":"thinking"}))], false);
+        let error = read_response_body(body, 5, &mut meta, 1, true, true)
+            .await
+            .expect_err("expected failure");
+        let mut budget = super::super::kiro_stream_retry::KiroStreamRetryBudget::default();
+        assert!(budget.try_body_retry(&error, true, true, 1));
+        assert!(!budget.try_body_retry(&error, true, true, 2));
+        assert!(!super::super::kiro_stream_retry::KiroStreamRetryBudget::default()
+            .try_body_retry(&error, true, false, 1));
     }
 }

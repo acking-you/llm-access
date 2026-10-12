@@ -244,3 +244,57 @@ async fn async_preflight_matches_sync_and_preserves_original_payload() {
     assert_eq!(asynchronous.normalization_events.len(), synchronous.normalization_events.len());
     assert_eq!(serde_json::to_value(&req).expect("retained original"), before);
 }
+
+#[tokio::test]
+async fn native_model_limits_are_distinct_and_cache_does_not_cross_policies() {
+    let image = encoded_image(3000, 30, ImageFormat::Png);
+    let request = request(json!([image]));
+    for (model, side) in [("claude-opus-5.5", 2576), ("claude-sonnet-4.6", 1568), ("gpt-5.4", 3000)]
+    {
+        let normalized = normalize_kiro_request_async(&request, model)
+            .await
+            .expect("valid fixture");
+        assert_eq!(decoded(&normalized.request.messages[0].content[0]).width(), side);
+    }
+    let mut many = request.clone();
+    many.messages[0].content = json!(vec![image; 21]);
+    let normalized = normalize_kiro_request_async(&many, "claude-opus-5.5")
+        .await
+        .expect("valid fixture");
+    assert_eq!(decoded(&normalized.request.messages[0].content[0]).width(), 2000);
+    let normalized = normalize_kiro_request_async(&request, "deepseek-3.2")
+        .await
+        .expect("valid fixture");
+    assert_eq!(normalized.request.messages[0].content[0]["type"], "text");
+    assert!(normalized.request.messages[0].content[0]["text"]
+        .as_str()
+        .expect("valid fixture")
+        .contains("does not read images"));
+}
+
+#[test]
+fn native_image_byte_cap_is_enforced_after_encoding() {
+    let mut image = encoded_image(256, 256, ImageFormat::Png);
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(image["source"]["data"].as_str().expect("valid fixture"))
+        .expect("valid fixture");
+    bytes.extend(vec![0; 5000]);
+    image["source"]["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+    assert!(
+        image["source"]["data"]
+            .as_str()
+            .expect("valid fixture")
+            .len()
+            > 4000
+    );
+    let mut request = request(json!([image]));
+    let policy = ImagePolicy {
+        side: 8000,
+        base64_bytes: 4000,
+        native: true,
+    };
+    normalize_images_with_policy(&mut request, policy).expect("valid fixture");
+    let source = &request.messages[0].content[0]["source"];
+    assert!(source["data"].as_str().expect("valid fixture").len() <= 4000);
+    assert_eq!(decoded(&request.messages[0].content[0]).width(), 256);
+}

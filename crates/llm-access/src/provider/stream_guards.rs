@@ -804,6 +804,11 @@ pub async fn stream_kiro_upstream_response(
         return kiro_json_error(status, "permission_error", &message);
     }
 
+    let recovery_features = super::kiro_capabilities::resolve_kiro_runtime_features(
+        &ctx.route,
+        ctx.route_store.as_ref(),
+    )
+    .await;
     let status = response.status;
     let body_stream = stream! {
         let KiroResponseContext {
@@ -882,6 +887,7 @@ pub async fn stream_kiro_upstream_response(
             let tool_use_count_before = guard.stream_ctx.upstream_tool_use_count();
             let reasoning_event_count_before = guard.stream_ctx.upstream_reasoning_event_count();
             let received_tokens_before = guard.stream_ctx.received_output_tokens();
+            let mut progress = super::kiro_stream_retry::StreamProgress::default();
             let mut stream_read_failure = None::<String>;
             let mut stream_token_idle_timeout = false;
             let response = upstream_response
@@ -986,6 +992,7 @@ pub async fn stream_kiro_upstream_response(
                         guard.usage_meta.mark_first_kiro_frame();
                         first_kiro_frame_marked = true;
                     }
+                    progress.observe(&event);
                     guard.usage_meta.observe_kiro_content(&event);
                     if !initial_events_sent
                         && matches!(
@@ -1288,7 +1295,31 @@ pub async fn stream_kiro_upstream_response(
             let mut retry_reason = None;
             let mut terminal_failure = None::<(StatusCode, &'static str, String)>;
             let mut terminal_retryable_failure = None::<KiroRuntimeFailure>;
-            if stream_token_idle_timeout {
+            if let Some(reason) = progress.completion(stream_token_idle_timeout,
+                stream_error_retry_enabled && (stream_token_idle_timeout || stream_read_failure.is_some()),
+                recovery_features.stall_tool_continuation_enabled) {
+                record_kiro_timeout(&mut guard.usage_meta, KiroTimeoutDiagnostic {
+                    phase: "response_stream", reason, attempt: attempt_number,
+                    timeout_ms: guard.route.stream_idle_timeout_ms,
+                    received_output_tokens: guard.stream_ctx.received_output_tokens(),
+                    attempt_received_output_tokens: guard.stream_ctx.received_output_tokens().saturating_sub(received_tokens_before),
+                    retry_action: "complete_turn",
+                });
+                break;
+            }
+            if stream_token_idle_timeout && retry_budget.try_reasoning_stall_retry(
+                recovery_features.stall_reasoning_retry_enabled && stream_error_retry_enabled && !output_committed
+                    && guard.usage_meta.kiro_same_account_retry_available(), attempt_number, &progress)
+            {
+                guard.stream_ctx.discard_open_reasoning();
+                retry_reason = Some(SameAccountRetryReason::StreamError);
+                record_kiro_timeout(&mut guard.usage_meta, KiroTimeoutDiagnostic {
+                    phase: "response_stream", reason: "reasoning_stall", attempt: attempt_number,
+                    timeout_ms: guard.route.stream_idle_timeout_ms,
+                    received_output_tokens: guard.stream_ctx.received_output_tokens(),
+                    attempt_received_output_tokens: 0, retry_action: "same_account",
+                });
+            } else if stream_token_idle_timeout {
                 let received_output_tokens = guard.stream_ctx.received_output_tokens();
                 let attempt_received_output_tokens =
                     received_output_tokens.saturating_sub(received_tokens_before);
@@ -1713,8 +1744,13 @@ pub async fn non_stream_kiro_response(
 pub(super) async fn non_stream_kiro_turn(
     response: reqwest::Response,
     ctx: &mut KiroResponseContext,
-    assistant: &mut Option<llm_access_kiro::wire::AssistantMessage>,
+    assistant: &mut Option<Vec<llm_access_kiro::wire::AssistantMessage>>,
 ) -> Response {
+    let recovery_features = super::kiro_capabilities::resolve_kiro_runtime_features(
+        &ctx.route,
+        ctx.route_store.as_ref(),
+    )
+    .await;
     let mut usage_meta = ctx.usage_meta.clone();
     let mut response = response;
     let mut retry_request_body = ctx.upstream_request_body.to_vec();
@@ -1734,22 +1770,20 @@ pub(super) async fn non_stream_kiro_turn(
             ctx.route.stream_idle_timeout_ms,
             &mut usage_meta,
             attempt,
+            ctx.stream_error_retry_enabled,
+            recovery_features.stall_tool_continuation_enabled,
         )
         .await
         {
             Ok(bytes) => bytes,
             Err(err)
-                if retry_budget.try_stream_error_retry(StreamErrorRetryInput {
-                    feature_enabled: ctx.stream_error_retry_enabled
+                if retry_budget.try_body_retry(
+                    &err,
+                    ctx.stream_error_retry_enabled
                         && usage_meta.kiro_same_account_retry_available(),
-                    retryable_error: true,
-                    attempt_number: attempt,
-                    text_emitted: total_content_chars > 0,
-                    reasoning_emitted: false,
-                    tool_emitted: total_tool_use_events > 0,
-                    reference_emitted: false,
-                    stop_emitted: false,
-                }) =>
+                    recovery_features.stall_reasoning_retry_enabled,
+                    attempt,
+                ) =>
             {
                 capture_kiro_runtime_error_diagnostic(
                     &mut usage_meta,
@@ -2396,7 +2430,7 @@ pub(super) async fn non_stream_kiro_turn(
         &ctx.cache_ctx,
     );
     let assistant_message = stream_ctx.final_assistant_message();
-    *assistant = Some(assistant_message.clone());
+    *assistant = Some(stream_ctx.final_assistant_messages());
     let mut content = stream_ctx.final_content_blocks();
     if let Some(tool_uses) = assistant_message.tool_uses.clone() {
         content.extend(tool_uses.into_iter().map(|tool_use| {
