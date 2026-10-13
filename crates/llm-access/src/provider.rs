@@ -33,6 +33,7 @@ pub(crate) mod request_usage;
 use llm_access_managed_protocol::server::stream_relay as fallback_stream;
 mod kiro_cache_routing;
 mod kiro_capabilities;
+mod kiro_claude_auto;
 mod kiro_dispatch;
 mod kiro_error;
 mod kiro_error_disposition;

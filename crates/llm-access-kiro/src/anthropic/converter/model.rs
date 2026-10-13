@@ -122,8 +122,9 @@ pub fn map_model(model: &str) -> Option<String> {
 /// Returns the context window size (in tokens) for the given model.
 /// Newer long-context Kiro models get 1M; everything else defaults to 200K.
 pub fn get_context_window_size(model: &str) -> i32 {
+    let base = model_effort_alias(model).map_or(model, |(base, _)| base);
     if matches!(
-        model.trim().to_ascii_lowercase().replace('.', "-").as_str(),
+        base.trim().to_ascii_lowercase().replace('.', "-").as_str(),
         "claude-opus-5-5" | "claude-opus-5-5-thinking"
     ) {
         return 1_000_000;
@@ -150,6 +151,11 @@ mod tests {
 
     #[test]
     fn get_context_window_size_matches_latest_kiro_model_rules() {
+        for base in ["claude-opus-5.5", "claude-opus-5-5"] {
+            for suffix in ["", "-thinking", "-high", "-thinking-max"] {
+                assert_eq!(get_context_window_size(&format!("{base}{suffix}")), 1_000_000);
+            }
+        }
         for (family, canonical) in [("sonnet", "claude-sonnet-5"), ("opus", "claude-opus-5")] {
             for suffix in ["", "-thinking", "-low", "-medium", "-high", "-xhigh", "-max"] {
                 let model = format!("claude-{family}-5{suffix}");

@@ -79,7 +79,9 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
             || model.contains("4-7")
             || model.contains("4.7")
             || model.contains("4-8")
-            || model.contains("4.8"));
+            || model.contains("4.8")
+            || model.contains("5-5")
+            || model.contains("5.5"));
     let is_adaptive = is_high_reasoning_opus || generation_5.is_some() || alias_effort.is_some();
     let thinking = payload.thinking.get_or_insert(Thinking {
         thinking_type: String::new(),
@@ -479,7 +481,13 @@ mod thinking_override_tests {
             KeyReasoningEffort::Xhigh,
             KeyReasoningEffort::Max,
         ];
-        for base in ["claude-opus-5.5", "claude-sonnet-4.7", "claude-opus-5", "claude-sonnet-5"] {
+        for base in [
+            "claude-opus-5.5",
+            "claude-opus-5-5",
+            "claude-sonnet-4.7",
+            "claude-opus-5",
+            "claude-sonnet-5",
+        ] {
             for requested in efforts {
                 for suffix in
                     [requested.as_str().to_string(), format!("thinking-{}", requested.as_str())]
@@ -512,6 +520,20 @@ mod thinking_override_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn opus_five_five_thinking_alias_uses_adaptive_mode() {
+        for model in ["claude-opus-5.5-thinking", "claude-opus-5-5-thinking"] {
+            let mut req = request(json!({"model":model}));
+            resolve_kiro_request_thinking(
+                &mut req,
+                KeyReasoningMode::Passthrough,
+                KeyReasoningEffort::Medium,
+            );
+            assert_eq!(req.thinking.expect("thinking").thinking_type, "adaptive");
+            assert_eq!(req.output_config.expect("output config").effort.as_deref(), Some("xhigh"));
         }
     }
 

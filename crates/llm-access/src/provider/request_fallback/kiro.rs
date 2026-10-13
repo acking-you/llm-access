@@ -30,6 +30,31 @@ pub(in crate::provider) async fn admit(
     diagnostics: &mut Option<super::super::KiroThinkingGuardDiagnostics>,
     deps: &ProviderDispatchDeps,
 ) -> Result<Arc<super::super::LimitPermit>, Response> {
+    let permit = acquire_permit(key, route, automatic, deps)?;
+    if diagnostics.is_none() {
+        *diagnostics = automatic.and_then(|request| request.kiro_thinking_guard.lock().clone());
+    }
+    if diagnostics.is_none() && key.kiro_thinking_guard_enabled {
+        *diagnostics =
+            Some(super::super::kiro_thinking_guard::inspect_messages(key, input, deps).await?);
+    }
+    if let Some(automatic) = automatic {
+        // The original request has already passed this guard. Account rotation
+        // changes neither its latest user turn nor its admission decision.
+        if let Some(diagnostics) = diagnostics.as_ref() {
+            *automatic.kiro_thinking_guard.lock() = Some(diagnostics.clone());
+        }
+        automatic.admit_kiro(permit.clone());
+    }
+    Ok(permit)
+}
+
+pub(in crate::provider) fn acquire_permit(
+    key: &AuthenticatedKey,
+    route: &llm_access_core::store::ProviderKiroRoute,
+    automatic: Option<&AutomaticRequest>,
+    deps: &ProviderDispatchDeps,
+) -> Result<Arc<super::super::LimitPermit>, Response> {
     let permit = if let Some(automatic) = automatic {
         automatic.acquire_kiro_permit(
             &deps.request_limiter,
@@ -47,21 +72,6 @@ pub(in crate::provider) async fn admit(
         .map(Arc::new)
     }
     .map_err(|rejection| super::super::limiter::kiro_key_limit_response(&rejection))?;
-    if diagnostics.is_none() {
-        *diagnostics = automatic.and_then(|request| request.kiro_thinking_guard.lock().clone());
-    }
-    if diagnostics.is_none() && key.kiro_thinking_guard_enabled {
-        *diagnostics =
-            Some(super::super::kiro_thinking_guard::inspect_messages(key, input, deps).await?);
-    }
-    if let Some(automatic) = automatic {
-        // The original request has already passed this guard. Account rotation
-        // changes neither its latest user turn nor its admission decision.
-        if let Some(diagnostics) = diagnostics.as_ref() {
-            *automatic.kiro_thinking_guard.lock() = Some(diagnostics.clone());
-        }
-        automatic.admit_kiro(permit.clone());
-    }
     Ok(permit)
 }
 

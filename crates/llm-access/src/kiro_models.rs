@@ -211,7 +211,7 @@ pub fn bundled_kiro_aliases(upstream_model_id: &str) -> Vec<&'static str> {
         .collect()
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct BuiltinModel {
     display_name: String,
     created: i64,
@@ -242,6 +242,21 @@ fn builtin_catalog(upstream: &[KiroUpstreamModel]) -> BTreeMap<String, BuiltinMo
             });
         }
     }
+    // Claude Code spells decimal versions with hyphens (e.g. opus-5-5),
+    // while Kiro advertises opus-5.5. Only alias discovered models, and keep
+    // their exact native id; never route a new version to an older family.
+    let aliases = builtins
+        .iter()
+        .filter(|(id, builtin)| {
+            builtin.upstream
+                && id.contains('.')
+                && (id.starts_with("claude-opus-") || id.starts_with("claude-sonnet-"))
+        })
+        .map(|(id, builtin)| (id.replace('.', "-"), builtin.clone()))
+        .collect::<Vec<_>>();
+    for (alias, builtin) in aliases {
+        builtins.entry(alias).or_insert(builtin);
+    }
     // New synced Opus/Sonnet ids must not be coerced through the legacy family
     // mapper. Publish the same effort ladder as Generation 5 while retaining
     // the exact upstream id for every generated alias.
@@ -265,6 +280,7 @@ fn builtin_catalog(upstream: &[KiroUpstreamModel]) -> BTreeMap<String, BuiltinMo
         .collect::<Vec<_>>();
     for (base, display_name, created, upstream, native_model_id) in bases {
         for suffix in [
+            "thinking",
             "low",
             "medium",
             "high",
@@ -472,6 +488,30 @@ mod tests {
         assert!(registry.resolve("claude-haiku-4-5-20251001-max").is_none());
         assert!(registry.resolve("other-model-max").is_none());
         assert!(registry.resolve("claude-opus-4-8-max").is_none());
+    }
+
+    #[test]
+    fn claude_code_version_aliases_route_only_to_discovered_exact_versions() {
+        let registry = KiroModelRegistry::new(Vec::new(), vec![
+            upstream_model("claude-opus-5.5"),
+            upstream_model("claude-sonnet-4.7"),
+        ])
+        .expect("registry");
+        for (alias, native) in
+            [("claude-opus-5-5", "claude-opus-5.5"), ("claude-sonnet-4-7", "claude-sonnet-4.7")]
+        {
+            for suffix in
+                ["", "-thinking", "-low", "-medium", "-high", "-xhigh", "-max", "-thinking-high"]
+            {
+                let id = format!("{alias}{suffix}");
+                assert!(registry.is_upstream_model(&id), "{id}");
+                assert_eq!(registry.upstream_model_id(&id).as_deref(), Some(native));
+            }
+            assert!(registry.resolve(&format!("{alias}-ultra")).is_none());
+        }
+        assert!(KiroModelRegistry::default()
+            .resolve("claude-opus-5-5")
+            .is_none());
     }
 
     #[test]
