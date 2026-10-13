@@ -14,6 +14,77 @@ fn context() -> RequestContext {
     }
 }
 
+#[tokio::test]
+async fn store_attachment_upload_preserves_bytes_and_does_not_forward_account_headers() {
+    use axum::routing::put;
+    use sha2::{Digest, Sha256};
+    for fail_put in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let signed_url = format!("{base}/attachment?signature=private");
+        let seen = calls.clone();
+        let rpc = move |Path(method): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+            let seen = seen.clone();
+            let url = signed_url.clone();
+            async move {
+                assert!(headers.contains_key("authorization"));
+                seen.lock().unwrap().push(method.clone());
+                match method.as_str() {
+                    "BeginGrokBotAttachmentUpload" => {
+                        assert_eq!(body["agentId"], "owned");
+                        assert_eq!(body["sizeBytes"], "6");
+                        assert_eq!(body["sha256Hex"], format!("{:x}", Sha256::digest("请求")));
+                        assert_eq!(body["supportsMultipart"], false);
+                        Json(
+                            json!({"mode":"GROK_BOT_ATTACHMENT_UPLOAD_MODE_SINGLE_PUT", "uploadToken":"owned-upload", "put":{"url":url,"headers":{"content-length":"6","content-type":"text/plain"}}}),
+                        )
+                    },
+                    "CompleteGrokBotAttachmentUpload" => {
+                        assert_eq!(body["uploadToken"], "owned-upload");
+                        Json(json!({"alias":"request.txt"}))
+                    },
+                    "AbortGrokBotAttachmentUpload" => {
+                        assert_eq!(body["uploadToken"], "owned-upload");
+                        Json(json!({}))
+                    },
+                    _ => panic!("unexpected RPC {method}"),
+                }
+            }
+        };
+        let upload = move |headers: HeaderMap, bytes: Bytes| async move {
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("x-cursor-checksum"));
+            assert!(!headers.contains_key("x-cursor-team-id"));
+            assert_eq!(headers["content-length"], "6");
+            assert_eq!(bytes, "请求".as_bytes());
+            if fail_put { StatusCode::FORBIDDEN } else { StatusCode::OK }
+        };
+        let router = Router::new()
+            .route("/aiserver.v1.GrokBotService/{method}", post(rpc))
+            .route("/attachment", put(upload));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client =
+            client::Client::new(&base, Pool.candidates(ManagedAccountProvider::GrokBot).remove(0))
+                .unwrap();
+        let result = client.upload_request("owned", "请求", &context()).await;
+        if fail_put {
+            assert!(!result.unwrap_err().to_string().contains("private"));
+        } else {
+            assert_eq!(result.unwrap(), "request.txt");
+        }
+        assert_eq!(*calls.lock().unwrap(), vec![
+            "BeginGrokBotAttachmentUpload",
+            if fail_put {
+                "AbortGrokBotAttachmentUpload"
+            } else {
+                "CompleteGrokBotAttachmentUpload"
+            }
+        ]);
+        server.abort();
+    }
+}
+
 #[test]
 fn delivery_is_authoritative_and_refusals_preserve_the_failure() {
     for delivery in [
@@ -211,30 +282,30 @@ async fn blob_presign_must_match_the_exact_transcript_hash() {
 }
 
 #[test]
-fn status_requires_a_complete_reply_and_no_running_or_approval_state() {
+fn idle_status_is_independent_of_reply_delivery_and_rejects_running_or_approval_state() {
     use base64::Engine;
     let mut transcript = stream::Transcript::default();
     let idle = json!({"statuses":[{"agentId":"mine"}]});
-    assert!(!transcript.status_complete(&idle, "mine").unwrap());
+    assert!(transcript.status_idle(&idle, "mine").unwrap());
     let body = base64::engine::general_purpose::STANDARD.encode(
         json!({"kind":"send-message","message":{"type":"text","content":"reply"}}).to_string(),
     );
     transcript.apply(&json!({"rows":{"agentId":"mine","entries":[{"seq":"2","entryKind":"send-message","body":body}]}}),"mine").unwrap();
-    assert!(transcript.status_complete(&idle, "mine").unwrap());
+    assert!(transcript.status_idle(&idle, "mine").unwrap());
     assert!(
         transcript
-            .status_complete(&json!({"statuses":[{"agentId":"other"}]}), "mine")
+            .status_idle(&json!({"statuses":[{"agentId":"other"}]}), "mine")
             .is_err()
     );
     assert!(
         !transcript
-            .status_complete(&json!({"statuses":[{"agentId":"mine","isRunning":true}]}), "mine")
+            .status_idle(&json!({"statuses":[{"agentId":"mine","isRunning":true}]}), "mine")
             .unwrap()
     );
     for flag in ["isRunning", "isComposingMessage", "isRetrying", "hasRunningSubagents"] {
         assert!(
             !transcript
-                .status_complete(
+                .status_idle(
                     &json!({"statuses":[{"agentId":"mine","live":{"agentId":"mine",flag:true}}]}),
                     "mine"
                 )
@@ -248,9 +319,93 @@ fn status_requires_a_complete_reply_and_no_running_or_approval_state() {
     ] {
         assert!(
             transcript
-                .status_complete(&json!({"statuses":[{"agentId":"mine","live":live}]}), "mine")
+                .status_idle(&json!({"statuses":[{"agentId":"mine","live":live}]}), "mine")
                 .is_err()
         );
+    }
+}
+
+#[tokio::test]
+async fn idle_before_first_watch_reply_reads_durable_output_instead_of_failing() {
+    async fn delayed_rows(
+        State(state): State<Fixture>,
+        Path(method): Path<String>,
+        headers: HeaderMap,
+        bytes: Bytes,
+    ) -> Response {
+        let agent = state
+            .calls
+            .lock()
+            .unwrap()
+            .first()
+            .map(|(_, body)| body["agentId"].clone());
+        match method.as_str() {
+            "WatchGrokBotTranscripts" => {
+                let mut frames = Vec::new();
+                for live in [
+                    json!({"agentId":agent,"isRunning":true}),
+                    json!({"agentId":agent,"awaiting":null}),
+                ] {
+                    frames.extend(encode_connect_frame(
+                        json!({"agentState":{"live":[live]}}).to_string(),
+                        0,
+                    ));
+                }
+                ([("content-type", "application/connect+json")], frames).into_response()
+            },
+            "ListGrokBotAgentStatuses" => {
+                Json(json!({"statuses":[{"agentId":agent}]})).into_response()
+            },
+            "ListGrokBotTranscriptEntries" => {
+                use base64::Engine;
+                let body = base64::engine::general_purpose::STANDARD.encode(
+                    json!({"kind":"send-message","message":{"type":"text","content":state.output}})
+                        .to_string(),
+                );
+                Json(json!({"entries":[{"seq":"3","entryKind":"send-message","body":body}]}))
+                    .into_response()
+            },
+            _ => rpc(State(state), Path(method), headers, bytes).await,
+        }
+    }
+    for streaming in [false, true] {
+        let fixture = Fixture {
+            calls: Default::default(),
+            output: "~~~~llm-access\ncomplete\n~~~~".into(),
+            failure: None,
+            truncate: false,
+        };
+        let (base, server) = serve(
+            Router::new()
+                .route("/aiserver.v1.GrokBotService/{method}", post(delayed_rows))
+                .with_state(fixture.clone()),
+        )
+        .await;
+        let body = serde_json::from_value(json!({"model":"default","stream":streaming,"messages":[{"role":"user","content":"hi"}]})).unwrap();
+        let response = GrokBotProvider {
+            base,
+        }
+        .handle_messages(body, context())
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = if streaming {
+            crate::anthropic::accumulate::message_from_sse(&bytes).unwrap()
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        assert_eq!(value["content"][0]["text"], "complete");
+        assert_eq!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(method, _)| method == "DeleteGrokBotAgent")
+                .count(),
+            1
+        );
+        server.abort();
     }
 }
 

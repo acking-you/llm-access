@@ -18,6 +18,8 @@ use crate::{
     providers::cursor::connect,
 };
 static NEXT_ACCOUNT: AtomicU64 = AtomicU64::new(0);
+#[path = "attachment.rs"]
+mod attachment;
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVICE: &str = "/aiserver.v1.GrokBotService/";
@@ -138,7 +140,7 @@ impl Client {
             .context("Invalid Grok Bot RPC response")
     }
 
-    pub async fn upload_request(
+    async fn upload_box_request(
         &self,
         agent: &str,
         prompt: &str,

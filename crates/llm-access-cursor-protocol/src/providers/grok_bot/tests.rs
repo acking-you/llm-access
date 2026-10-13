@@ -99,7 +99,7 @@ async fn rpc(
     bytes: Bytes,
 ) -> Response {
     assert_eq!(headers["authorization"], format!("Bearer {}", token("oauth")));
-    assert_eq!(headers["x-cursor-client-version"], "0.68.1");
+    assert_eq!(headers["x-cursor-client-version"], "0.70.2");
     assert_eq!(headers["x-cursor-team-id"], "42");
     let body: Value = serde_json::from_slice(if method == "WatchGrokBotTranscripts" {
         &bytes[5..]
@@ -128,6 +128,9 @@ async fn rpc(
             Json(json!({"agent":{"agentId":agent,"id":"fixture-created","harness":"temporal"}}))
                 .into_response()
         },
+        "BeginGrokBotAttachmentUpload" => {
+            Json(json!({"mode":"GROK_BOT_ATTACHMENT_UPLOAD_MODE_USE_BOX"})).into_response()
+        },
         "UploadGrokBotAgentAttachmentChunk" => {
             use base64::Engine;
             use sha2::{Digest, Sha256};
@@ -141,6 +144,7 @@ async fn rpc(
         },
         "SendGrokBotUserMessage" => {
             assert_eq!(body["initiator"], "GROK_BOT_USER_MESSAGE_INITIATOR_USER");
+            assert_eq!(body["sendSource"], "GROK_BOT_SEND_SOURCE_CHAT");
             Json(json!({"dispatched":true,"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL"})).into_response()
         },
         "WatchGrokBotTranscripts" => {
@@ -436,6 +440,10 @@ async fn attachment_upload_requires_complete_acknowledgement_and_owned_path() {
         let (base, server) = serve(
             Router::new()
                 .route(
+                    "/aiserver.v1.GrokBotService/BeginGrokBotAttachmentUpload",
+                    post(|| async { Json(json!({"mode":1})) }),
+                )
+                .route(
                     "/aiserver.v1.GrokBotService/UploadGrokBotAgentAttachmentChunk",
                     post(upload),
                 )
@@ -651,7 +659,7 @@ fn transcript_filters_other_accounts_and_waits_for_running_to_idle() {
     assert!(
         transcript
             .apply(&json!({"agentState":{"live":[{"agentId":"mine"}]}}), "mine")
-            .is_err()
+            .unwrap()
     );
 }
 

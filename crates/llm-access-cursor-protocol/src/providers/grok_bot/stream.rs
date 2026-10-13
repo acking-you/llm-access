@@ -106,7 +106,7 @@ async fn generate(
         None
     };
     let watch = client.watch(agent_id, ctx).await?;
-    let mut message = json!({"agentId":agent_id,"sessionId":"","messageId":uuid::Uuid::new_v4().to_string(),"text":if attachment { instructions } else { &request.prompt },"sentAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().to_string(),"mcpConfigJson":"{\"mcpServers\":{}}","onePasswordAppInstalled":false,"initiator":"GROK_BOT_USER_MESSAGE_INITIATOR_USER"});
+    let mut message = json!({"agentId":agent_id,"sessionId":"","messageId":uuid::Uuid::new_v4().to_string(),"text":if attachment { instructions } else { &request.prompt },"sentAtMs":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis().to_string(),"mcpConfigJson":"{\"mcpServers\":{}}","onePasswordAppInstalled":false,"initiator":"GROK_BOT_USER_MESSAGE_INITIATOR_USER","sendSource":"GROK_BOT_SEND_SOURCE_CHAT"});
     if let Some(path) = attachment_path {
         message["attachmentPaths"] = json!([path]);
         message["attachmentNames"] = json!([request::ATTACHMENT_NAME]);
@@ -221,19 +221,18 @@ async fn read_turn(
         }
         // 0.68.1 exposes status separately. The live watch can contain no state
         // for a fresh Temporal agent, even after its complete reply is durable.
-        // Confirm current status after receiving a reply instead of requiring
-        // an earlier running transition that the client may never observe.
+        // Check status even before the first reply: idle notifications can
+        // overtake rows, and a fresh watch may omit running transitions.
         // Process complete protocol frames first so a queued turnFailed wins.
-        if !transcript.replies.is_empty()
-            && (ended
-                || last_status_check
-                    .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(2)))
+        if ended
+            || last_status_check
+                .is_none_or(|at: std::time::Instant| at.elapsed() >= Duration::from_secs(2))
         {
             let status = client
                 .unary("ListGrokBotAgentStatuses", json!({"agentIds":[agent]}), ctx)
                 .await?;
             last_status_check = Some(std::time::Instant::now());
-            if transcript.status_complete(&status, agent)? {
+            if transcript.status_idle(&status, agent)? {
                 // The status RPC can overtake transcript delivery: the watch
                 // may still show an earlier progress message. Read the durable
                 // tail before selecting the final reply.
@@ -294,11 +293,9 @@ impl Transcript {
         agent: &str,
         ctx: &RequestContext,
     ) -> anyhow::Result<()> {
-        let anchor = *self
-            .replies
-            .last_key_value()
-            .context("Missing Grok Bot reply")?
-            .0;
+        // Status and transcript delivery are independent. Idle can arrive
+        // before the first send-message row, so zero is a valid tail anchor.
+        let anchor = self.replies.last_key_value().map_or(0, |(&seq, _)| seq);
         let generation = self.generation.unwrap_or(0);
         let mut before = None;
         loop {
@@ -341,7 +338,7 @@ impl Transcript {
         }
     }
 
-    pub(super) fn status_complete(&self, value: &Value, agent: &str) -> anyhow::Result<bool> {
+    pub(super) fn status_idle(&self, value: &Value, agent: &str) -> anyhow::Result<bool> {
         let status = value["statuses"]
             .as_array()
             .into_iter()
@@ -360,8 +357,7 @@ impl Transcript {
             );
         }
         // Absent protobuf scalar booleans have their default value, false.
-        Ok(!self.replies.is_empty()
-            && status["isRunning"] != true
+        Ok(status["isRunning"] != true
             && !["isRunning", "isComposingMessage", "isRetrying", "hasRunningSubagents"]
                 .iter()
                 .any(|key| live[*key] == true))
@@ -435,7 +431,7 @@ impl Transcript {
                 continue;
             }
             ensure!(
-                state.get("awaiting").is_none() && state.get("boxHandoffRequestId").is_none(),
+                state["awaiting"].is_null() && state["boxHandoffRequestId"].is_null(),
                 "Grok Bot requested native tool interaction"
             );
             let running = ["isRunning", "isComposingMessage", "isRetrying", "hasRunningSubagents"]
@@ -445,7 +441,6 @@ impl Transcript {
                 self.running = true;
                 self.watch_complete = false;
             } else if self.running {
-                ensure!(!self.replies.is_empty(), "Grok Bot ended without a text reply");
                 self.watch_complete = true;
             }
         }
