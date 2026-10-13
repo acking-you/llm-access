@@ -105,6 +105,12 @@ pub fn plaintext(item: &Value) -> Option<Value> {
     (!content.is_empty()).then(|| json!({"type":"message","role":"assistant","content":content}))
 }
 
+fn is_antigravity_replay(value: &str) -> bool {
+    ["ag_call_v1:", "ag_search_v1:", "ag_content_v1:"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
 /// Unwrap native state and lower foreign state before upstream validation.
 /// Returns the count of foreign opaque items removed (including those whose
 /// readable content was preserved). Untagged historical client data is intact.
@@ -119,6 +125,16 @@ pub fn adapt_responses(root: &mut Map<String, Value>, destination: Source) -> Re
         }
         if matches!(item["type"].as_str(), Some("reasoning" | "compaction" | "context_compaction"))
         {
+            if item["encrypted_content"]
+                .as_str()
+                .is_some_and(is_antigravity_replay)
+            {
+                omitted += 1;
+                if let Some(readable) = plaintext(&item) {
+                    out.push(readable);
+                }
+                continue;
+            }
             if let Some((source, native)) = item["encrypted_content"]
                 .as_str()
                 .map(decode)
@@ -151,9 +167,7 @@ pub fn foreign_thinking(block: &Value, destination: Source) -> Result<Option<Val
     };
     // Antigravity owns these versioned tool/search replay envelopes. They are
     // not native encrypted reasoning bytes for any of the destinations here.
-    if opaque
-        .is_some_and(|value| value.starts_with("ag_call_v1:") || value.starts_with("ag_search_v1:"))
-    {
+    if opaque.is_some_and(is_antigravity_replay) {
         return Ok(Some(json!({"type":"text", "text":block["thinking"].as_str().unwrap_or("")})));
     }
     let Some((source, native)) = opaque.map(decode).transpose()?.flatten() else {
@@ -281,8 +295,26 @@ mod tests {
     #[test]
     fn antigravity_replay_is_not_native_thinking_for_other_providers() {
         for destination in [Source::Codex, Source::Kiro, Source::Grok] {
-            for prefix in ["ag_call_v1:", "ag_search_v1:"] {
+            for prefix in ["ag_call_v1:", "ag_search_v1:", "ag_content_v1:"] {
                 let data = format!("{prefix}opaque");
+                let mut responses = json!({"input":[
+                    {"type":"reasoning","encrypted_content":data,"summary":[{"type":"summary_text","text":"visible context"}]},
+                    {"type":"reasoning","encrypted_content":data},
+                    {"type":"function_call","arguments":{"data":data}},
+                    {"role":"user","content":data}
+                ]});
+                assert_eq!(
+                    adapt_responses(
+                        responses.as_object_mut().expect("response object"),
+                        destination
+                    )
+                    .expect("foreign Antigravity reasoning"),
+                    2
+                );
+                assert_eq!(responses["input"].as_array().expect("input array").len(), 3);
+                assert_eq!(responses["input"][0]["content"][0]["text"], "visible context");
+                assert_eq!(responses["input"][1]["arguments"]["data"], data);
+                assert_eq!(responses["input"][2]["content"], data);
                 assert_eq!(
                     foreign_thinking(&json!({"type":"redacted_thinking","data":data}), destination)
                         .expect("valid provider replay"),

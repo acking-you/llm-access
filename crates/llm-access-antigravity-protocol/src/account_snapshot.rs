@@ -7,22 +7,11 @@ use llm_access_core::store::{
     ManagedAccountModelQuota, ManagedAccountPlan, ManagedAccountSnapshot,
 };
 use llm_access_managed_protocol::account_snapshot::{
-    RefreshedManagedAccountSnapshot, SnapshotUpstreamStatus, snapshot_http_status,
+    RefreshedManagedAccountSnapshot, SnapshotUpstreamStatus,
 };
-use serde_json::{Value, json};
-const ANTIGRAVITY_USER_AGENT: &str = "antigravity/1.0";
-const ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS: &[&str] = &[
-    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
-];
-const ANTIGRAVITY_MODELS_ENDPOINTS: &[&str] = &[
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
-    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-];
-
-
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 pub async fn fetch_snapshot(
     credential: &ManagedAccountCredential,
 ) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
@@ -48,56 +37,28 @@ async fn fetch_antigravity_snapshot(
     access_token: &str,
 ) -> anyhow::Result<RefreshedManagedAccountSnapshot> {
     let user = fetch_google_userinfo(client, access_token).await?;
-    let (project_id, subscription_tier, mut warnings) =
-        match fetch_antigravity_project(client, access_token).await {
-            Ok(value) => value,
-            Err(error) => {
-                (None, None, vec![format!("Antigravity project refresh failed: {error}")])
-            },
-        };
-
-    let mut models = Vec::new();
-    let mut last_error = None;
-    let mut payload = project_id
-        .as_deref()
-        .map(|project| json!({"project": project}))
-        .unwrap_or_else(|| json!({}));
-    for endpoint in ANTIGRAVITY_MODELS_ENDPOINTS {
-        let mut retried_without_project = false;
-        loop {
-            match post_antigravity_json(client, endpoint, access_token, &payload).await {
-                Ok(value) => {
-                    models = parse_antigravity_models(&value);
-                    if models.is_empty() {
-                        warnings.push("Antigravity returned an empty model catalog".to_string());
-                    }
-                    last_error = None;
-                    break;
-                },
-                Err(error) => {
-                    let status = snapshot_http_status(&error);
-                    if status == Some(403)
-                        && !retried_without_project
-                        && payload.get("project").is_some()
-                    {
-                        payload = json!({});
-                        retried_without_project = true;
-                        continue;
-                    }
-                    last_error = Some(error);
-                    if matches!(status, Some(429) | Some(500..=599)) {
-                        break;
-                    }
-                    break;
-                },
-            }
-        }
-        if last_error.is_none() || !models.is_empty() {
-            break;
-        }
-    }
-    if let Some(error) = last_error {
-        warnings.push(format!("Antigravity model catalog refresh failed: {error}"));
+    let session = crate::cloud_code::fetch_project(client, access_token)
+        .await
+        .map_err(|(status, _)| SnapshotUpstreamStatus {
+            provider: "Antigravity",
+            status: status.as_u16(),
+        })?;
+    let value = &session.load_response;
+    let subscription_tier = ["paidTier", "currentTier"].into_iter().find_map(|key| {
+        value
+            .get(key)
+            .and_then(|tier| value_string(tier, "name").or_else(|| value_string(tier, "id")))
+    });
+    let mut warnings = antigravity_project_warnings(value, subscription_tier.as_deref());
+    let catalog = crate::cloud_code::fetch_models(client, access_token, &session)
+        .await
+        .map_err(|(status, _)| SnapshotUpstreamStatus {
+            provider: "Antigravity",
+            status: status.as_u16(),
+        })?;
+    let models = parse_antigravity_models(&catalog);
+    if models.is_empty() {
+        warnings.push("Antigravity returned an empty model catalog".to_string());
     }
 
     let identity = ManagedAccountIdentity {
@@ -133,7 +94,7 @@ async fn fetch_google_userinfo(
     let response = client
         .get("https://www.googleapis.com/oauth2/v2/userinfo")
         .bearer_auth(access_token)
-        .header("user-agent", ANTIGRAVITY_USER_AGENT)
+        .header("user-agent", crate::cloud_code::user_agent())
         .send()
         .await
         .context("send Google userinfo request")?;
@@ -149,82 +110,6 @@ async fn fetch_google_userinfo(
         .json()
         .await
         .context("decode Google userinfo response")
-}
-
-async fn fetch_antigravity_project(
-    client: &reqwest::Client,
-    access_token: &str,
-) -> anyhow::Result<(Option<String>, Option<String>, Vec<String>)> {
-    let body = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-    let mut warnings = Vec::new();
-    let mut last_error = None;
-    for endpoint in ANTIGRAVITY_LOAD_PROJECT_ENDPOINTS {
-        match post_antigravity_json(client, endpoint, access_token, &body).await {
-            Ok(value) => {
-                let project = value_string(&value, "cloudaicompanionProject")
-                    .or_else(|| value_string(&value, "projectId"));
-                let tier = value
-                    .get("paidTier")
-                    .and_then(|tier| {
-                        value_string(tier, "name").or_else(|| value_string(tier, "id"))
-                    })
-                    .or_else(|| {
-                        value.get("currentTier").and_then(|tier| {
-                            value_string(tier, "name").or_else(|| value_string(tier, "id"))
-                        })
-                    });
-                // Google may return the unavailable free Antigravity tier next
-                // to an eligible paid Google AI tier. Once a paid tier is
-                // selected, that unrelated capability warning must not mark
-                // the account as unavailable.
-                warnings.extend(antigravity_project_warnings(&value, tier.as_deref()));
-                if project.is_none() && tier.is_none() && warnings.is_empty() {
-                    warnings.push(
-                        "Antigravity project response did not include a project or tier"
-                            .to_string(),
-                    );
-                }
-                return Ok((project, tier, warnings));
-            },
-            Err(error) => {
-                let status = snapshot_http_status(&error);
-                last_error = Some(error);
-                if !matches!(status, Some(429) | Some(500..=599)) {
-                    break;
-                }
-            },
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow!("Antigravity project lookup failed")))
-}
-
-async fn post_antigravity_json(
-    client: &reqwest::Client,
-    endpoint: &str,
-    access_token: &str,
-    body: &Value,
-) -> anyhow::Result<Value> {
-    let response = client
-        .post(endpoint)
-        .bearer_auth(access_token)
-        .header("user-agent", ANTIGRAVITY_USER_AGENT)
-        .header("content-type", "application/json")
-        .json(body)
-        .send()
-        .await
-        .context("send Antigravity account request")?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(SnapshotUpstreamStatus {
-            provider: "Antigravity",
-            status: status.as_u16(),
-        }
-        .into());
-    }
-    response
-        .json()
-        .await
-        .context("decode Antigravity account response")
 }
 
 fn parse_antigravity_models(value: &Value) -> Vec<ManagedAccountModel> {
@@ -315,6 +200,29 @@ fn value_u64(value: &Value, field: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_keeps_advertised_argon_ids_without_inventing_entitlements() {
+        let models = parse_antigravity_models(&json!({"models": {
+            "gemini-4-argon-low": {"model":"MODEL_PLACEHOLDER_M400","displayName":"Gemini 4 Argon (Low)","maxTokens":1048576,"maxOutputTokens":65536,"quotaInfo":null},
+            "gemini-4-argon-medium": {},
+            "gemini-4-argon-high": {}
+        }, "tieredModelIds":{"pro":["gemini-4-argon-high"]}}));
+        assert_eq!(models.len(), 3);
+        let low = models
+            .iter()
+            .find(|model| model.model_id == "gemini-4-argon-low")
+            .unwrap();
+        assert_eq!(low.context_window, Some(1048576));
+        assert_eq!(low.max_completion_tokens, Some(65536));
+        assert!(low.quota.is_none());
+        for value in [json!({}), json!({"models":null}), json!({"models":{}})] {
+            assert!(parse_antigravity_models(&value).is_empty());
+        }
+        let models = parse_antigravity_models(&json!({"models":{"gemini-3.8-flash-low":{}}}));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "gemini-3.8-flash-low");
+    }
+
     #[test]
     fn model_quota_preserves_zero_unknown_reset_and_fraction_precision() {
         let models = parse_antigravity_models(&json!({"models": {

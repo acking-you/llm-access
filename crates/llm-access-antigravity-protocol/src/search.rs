@@ -192,6 +192,9 @@ struct Live {
 #[async_trait]
 impl Transport for Live {
     async fn request(&self, request: Value, initial: bool) -> Result<Value, Error> {
+        if self.model.starts_with("gemini-4-argon") {
+            return collect_native(self.open(request, initial, true).await?).await;
+        }
         let response = AntigravityProvider
             .send_with_failover(request, &self.model, false, &self.ctx, initial)
             .await?;
@@ -200,7 +203,7 @@ impl Transport for Live {
         })
     }
     async fn open(&self, request: Value, initial: bool, stream: bool) -> Result<RpcStream, Error> {
-        if !stream {
+        if !stream && !self.model.starts_with("gemini-4-argon") {
             let value = self.request(request, initial).await?;
             return Ok(Box::pin(futures_util::stream::once(async { Ok(value) })));
         }
@@ -262,6 +265,62 @@ impl Transport for Live {
         );
         Ok(Box::pin(stream))
     }
+}
+
+async fn collect_native(mut stream: RpcStream) -> Result<Value, Error> {
+    let mut root = json!({});
+    let mut candidate = json!({});
+    let mut parts = Vec::new();
+    while let Some(value) = stream.next().await {
+        let value = value?;
+        let value = value.get("response").unwrap_or(&value);
+        if value.get("error").is_some() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Cloud Code rejected the streaming request".into(),
+            ));
+        }
+        for (key, value) in value.as_object().into_iter().flatten() {
+            if key != "candidates" && key != "usageMetadata" {
+                root[key] = value.clone();
+            }
+        }
+        if let Some(metadata) = value["usageMetadata"].as_object() {
+            let merged = root
+                .as_object_mut()
+                .expect("root object")
+                .entry("usageMetadata")
+                .or_insert_with(|| json!({}));
+            merged
+                .as_object_mut()
+                .expect("metadata object")
+                .extend(metadata.clone());
+        }
+        if let Some(next) = value["candidates"]
+            .as_array()
+            .and_then(|items| items.first())
+        {
+            parts.extend(
+                next["content"]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+            if let Some(fields) = next.as_object() {
+                candidate
+                    .as_object_mut()
+                    .expect("candidate object")
+                    .extend(fields.clone());
+            }
+        }
+    }
+    if !matches!(candidate["finishReason"].as_str(), Some("STOP" | "MAX_TOKENS")) {
+        return Err((StatusCode::BAD_GATEWAY, "Cloud Code returned no completed candidate".into()));
+    }
+    candidate["content"] = json!({"role":"model","parts":parts});
+    root["candidates"] = json!([candidate]);
+    Ok(root)
 }
 async fn rpc(
     transport: &impl Transport,
@@ -368,7 +427,13 @@ async fn read_round(
             .into_iter()
             .flatten()
         {
-            content.push(block.clone()).await?;
+            // This path appends its own complete multi-step replay at the end.
+            if !block["data"]
+                .as_str()
+                .is_some_and(|data| data.starts_with(super::content_replay::PREFIX))
+            {
+                content.push(block.clone()).await?;
+            }
         }
     }
     usage.finish_call();
@@ -473,6 +538,24 @@ async fn run(
         if hosted.is_empty() || output.max_tokens {
             if replay.len() > 1 {
                 content.push(replay_block(&replay)).await?;
+            } else {
+                let replay = super::content_replay::Replay {
+                    parts,
+                    call_ids: content
+                        .blocks
+                        .iter()
+                        .filter(|block| block["type"] == "tool_use")
+                        .filter_map(|block| block["id"].as_str().map(str::to_owned))
+                        .collect(),
+                    visible_parts: content
+                        .blocks
+                        .iter()
+                        .filter(|block| block["type"] != "redacted_thinking")
+                        .count(),
+                };
+                if let Some(block) = replay.block() {
+                    content.push(block).await?;
+                }
             }
             message["content"] = json!(content.blocks);
             message["usage"]["server_tool_use"] = json!({"web_search_requests":search_requests});
@@ -704,6 +787,53 @@ mod tests {
             replies: Mutex::new(replies.into()),
             requests: Mutex::new(Vec::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn argon_buffered_search_collects_signed_chunks_and_requires_completion() {
+        let first = json!({"response":{"candidates":[{"content":{"parts":[{"text":"found","thoughtSignature":"signed"}]},"groundingMetadata":{"webSearchQueries":["fixture"]}}],"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":3}}});
+        let last = json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":7}});
+        let output =
+            collect_native(Box::pin(futures_util::stream::iter(vec![Ok(first.clone()), Ok(last)])))
+                .await
+                .unwrap();
+        assert_eq!(output["candidates"][0]["content"]["parts"][0]["thoughtSignature"], "signed");
+        assert_eq!(
+            output["candidates"][0]["groundingMetadata"]["webSearchQueries"],
+            json!(["fixture"])
+        );
+        assert_eq!(
+            output["usageMetadata"],
+            json!({"promptTokenCount":10,"cachedContentTokenCount":3,"candidatesTokenCount":7})
+        );
+        assert!(
+            collect_native(Box::pin(futures_util::stream::iter(vec![Ok(first)])))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unused_search_bridge_retains_signed_parts_and_client_call_names() {
+        let parts = json!([
+            {"text":"summary", "thought":true},
+            {"text":"reading", "thoughtSignature":"text-signature"},
+            {"functionCall":{"name":"read","args":{}},"thoughtSignature":"call-signature"}
+        ]);
+        let fake = fake(vec![]);
+        let first: RpcStream =
+            Box::pin(futures_util::stream::iter(vec![Ok(response(parts.clone(), 10))]));
+        let message = run(
+            &fake,
+            request(),
+            first,
+            &settings(),
+            &mut UsageTracker::new(None, "search-replay".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        super::super::tests::assert_signed_turn_round_trip(&message, &parts);
     }
 
     #[test]

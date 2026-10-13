@@ -23,6 +23,8 @@ use llm_access_managed_protocol::{
 };
 use serde_json::{Value, json};
 
+use crate::cloud_code::fetch_project;
+
 pub(super) fn upstream_error(status: StatusCode, message: impl Into<String>) -> Response {
     let message = message.into();
     json_error_with_upstream_details(
@@ -198,7 +200,7 @@ impl AntigravityProvider {
                     .post(internal_endpoint(base, path))
                     .bearer_auth(&credential.access_token)
                     .header("content-type", "application/json")
-                    .header("user-agent", "antigravity");
+                    .header("user-agent", crate::cloud_code::user_agent());
                 let request = match req.json(&envelope).build() {
                     Ok(request) => request,
                     Err(error) => {
@@ -343,7 +345,7 @@ impl Provider for AntigravityProvider {
         MODELS.iter().map(|x| (*x).into()).collect()
     }
     fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
-        &[CALL_SIGNATURE_PREFIX, search::REPLAY_PREFIX]
+        &[CALL_SIGNATURE_PREFIX, search::REPLAY_PREFIX, content_replay::PREFIX]
     }
     async fn handle_count_tokens(&self, body: MessagesRequest, _ctx: RequestContext) -> Response {
         let text = body
@@ -374,6 +376,17 @@ impl Provider for AntigravityProvider {
         }
         if let Err(error) = validate_tool_results(&body) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+        }
+        if !model.starts_with("claude-") {
+            for message in &body.messages {
+                if let Err(error) = content_replay::decode(&message.content) {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        error.to_string(),
+                    );
+                }
+            }
         }
         if let Err(error) = search::validate(&body) {
             return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
@@ -417,7 +430,10 @@ impl Provider for AntigravityProvider {
         // Cloud Code's Claude unary endpoint can finish with OTHER and no
         // candidate for a valid tool request that succeeds on its SSE endpoint.
         // Use the working upstream transport, retaining the client's response mode.
-        let upstream_stream = stream || model.starts_with("claude-");
+        // Argon has a lower unary output cap. Retain the streaming transport
+        // and its normal output limit when the caller wants one JSON result.
+        let upstream_stream =
+            stream || model.starts_with("claude-") || model.starts_with("gemini-4-argon");
         drop(body);
         let upstream = match self.send(request, &model, upstream_stream, &ctx).await {
             Ok(r) => r,
@@ -554,6 +570,19 @@ fn validate_reasoning_ceiling(
     }
 }
 
+fn uses_thinking_levels(model: &str) -> bool {
+    model.starts_with("gemini-3")
+        || model == "gemini-4-argon"
+        || model.starts_with("gemini-4-argon-")
+}
+
+fn model_effort(model: &str) -> Option<&str> {
+    uses_thinking_levels(model)
+        .then(|| model.rsplit('-').next())
+        .flatten()
+        .filter(|level| matches!(*level, "low" | "medium" | "high"))
+}
+
 fn messages_to_gemini(body: &MessagesRequest) -> Value {
     let model = normalize_model(body.model.as_deref().unwrap_or_default());
     let claude = model.starts_with("claude-");
@@ -595,6 +624,22 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             }
             search::align_replay_function_names(&mut replay, &p);
             contents.extend(replay);
+            continue;
+        }
+        if !claude
+            && m.role == "assistant"
+            && let Some((replay, visible_parts)) = content_replay::parts(&m.content, &names)
+        {
+            // Responses may split one assistant turn across message, reasoning,
+            // and function items. The trailing envelope replaces that whole turn.
+            let mut previous = contents
+                .pop_if(|last: &mut Value| last["role"] == "model")
+                .and_then(|last| last["parts"].as_array().cloned())
+                .unwrap_or_default();
+            previous.extend(p);
+            previous.truncate(previous.len().saturating_sub(visible_parts));
+            previous.extend(replay);
+            contents.push(json!({"role":"model","parts":previous}));
             continue;
         }
         if m.role == "system" {
@@ -664,6 +709,16 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
         .get("output_config")
         .and_then(|v| v.get("effort"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            // Native model IDs already encode these picker preferences. Explicit
+            // client/key effort wins; an explicit token budget stays authoritative.
+            (body
+                .extra
+                .get("thinking")
+                .is_none_or(|v| v["type"] == "adaptive"))
+            .then(|| model_effort(&model))
+            .flatten()
+        })
     {
         let include = body
             .extra
@@ -671,10 +726,12 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
             .and_then(|v| v.get("display"))
             .and_then(Value::as_str)
             != Some("omitted");
-        if !claude && model.starts_with("gemini-3") {
+        if uses_thinking_levels(&model) {
             let level = match effort {
                 "low" | "minimal" | "fast" => "low",
-                "medium" if model.contains("flash") => "medium",
+                "medium" if model.contains("flash") || model.starts_with("gemini-4-argon") => {
+                    "medium"
+                },
                 _ => "high",
             };
             generation["thinkingConfig"] = json!({"includeThoughts":include,"thinkingLevel":level});
@@ -702,6 +759,16 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
     {
         generation["thinkingConfig"] =
             json!({"includeThoughts":true,"thinkingBudget":thinking["budget_tokens"]});
+    }
+    if uses_thinking_levels(&model)
+        && body
+            .extra
+            .get("thinking")
+            .is_some_and(|value| value["type"] == "adaptive")
+        && generation.get("thinkingConfig").is_none()
+    {
+        generation["thinkingConfig"] =
+            json!({"includeThoughts":body.extra["thinking"]["display"] != "omitted"});
     }
     if claude && let Some(budget) = generation["thinkingConfig"]["thinkingBudget"].as_u64() {
         // Match Antigravity's Claude default instead of letting Cloud Code
@@ -860,6 +927,8 @@ fn messages_to_gemini(body: &MessagesRequest) -> Value {
     }
     r
 }
+#[path = "content_replay.rs"]
+mod content_replay;
 #[path = "schema.rs"]
 mod schema;
 #[path = "search.rs"]
@@ -1007,6 +1076,7 @@ struct Output {
     citations: Vec<Value>,
     queries: Vec<String>,
     max_tokens: bool,
+    native_parts: Vec<Value>,
 }
 fn extract_output(bytes: &[u8]) -> Output {
     let mut out = Output::default();
@@ -1031,6 +1101,7 @@ fn extract_output(bytes: &[u8]) -> Output {
         let x = value.get("response").unwrap_or(&value);
         if let Some(c) = x["candidates"].as_array().and_then(|a| a.first()) {
             for p in c["content"]["parts"].as_array().into_iter().flatten() {
+                out.native_parts.push(p.clone());
                 if let Some(t) = p["text"].as_str() {
                     if p["thought"].as_bool().unwrap_or(false) {
                         out.thinking.push_str(t);
@@ -1140,8 +1211,13 @@ fn message_value(
         }
         content.push(text);
     }
+    let mut replay = content_replay::Replay {
+        parts: o.native_parts.clone(),
+        ..Default::default()
+    };
     for call in &o.tools {
         let id = format!("call_{}", uuid::Uuid::new_v4().simple());
+        replay.call_ids.push(id.clone());
         if let Some(signature) = call_signature(
             &id,
             &json!({"functionCall":call,"thoughtSignature":call["thoughtSignature"]}),
@@ -1149,6 +1225,15 @@ fn message_value(
             content.push(json!({"type":"redacted_thinking","data":signature}));
         }
         content.push(json!({"type":"tool_use","id":id,"name":call["name"].as_str().unwrap_or("tool"),"input":call.get("args").cloned().unwrap_or_else(||json!({}))}));
+    }
+    replay.visible_parts = content
+        .iter()
+        .filter(|block| block["type"] != "redacted_thinking")
+        .count();
+    if !model.starts_with("claude-")
+        && let Some(block) = replay.block()
+    {
+        content.push(block);
     }
     let (input, output, read, write) = usage.messages_counts();
     let mut message = json!({"id":format!("msg_{}",uuid::Uuid::new_v4().simple()),"type":"message","role":"assistant","model":model,"content":content,"stop_reason":if o.max_tokens{"max_tokens"}else if o.tools.is_empty(){"end_turn"}else{"tool_use"},"usage":{"input_tokens":input,"output_tokens":output,"cache_read_input_tokens":read,"cache_creation_input_tokens":write}});
@@ -1160,67 +1245,6 @@ fn message_value(
 #[path = "stream.rs"]
 mod stream;
 use stream::stream_response;
-struct CloudCodeSession {
-    project: Option<String>,
-    generation_base: &'static str,
-}
-
-impl CloudCodeSession {
-    fn from_load_response(value: &Value) -> Self {
-        // cloudCodeMainService.loadCodeAssist and cloudCode.getBaseUrl in the
-        // official IDE: an omitted paid-tier usesGcpTos is false after loading.
-        let gcp = value["paidTier"]["usesGcpTos"].as_bool().unwrap_or(false);
-        Self {
-            project: value
-                .get("cloudaicompanionProject")
-                .and_then(Value::as_str)
-                .or_else(|| value.get("projectId").and_then(Value::as_str))
-                .map(str::to_owned),
-            generation_base: if gcp {
-                "https://cloudcode-pa.googleapis.com/v1internal"
-            } else {
-                "https://daily-cloudcode-pa.googleapis.com/v1internal"
-            },
-        }
-    }
-}
-
-async fn fetch_project(
-    c: &reqwest::Client,
-    token: &str,
-) -> Result<CloudCodeSession, (StatusCode, String)> {
-    let body = json!({"metadata":{"ideType":"ANTIGRAVITY"}});
-    let mut last = (StatusCode::BAD_GATEWAY, "Antigravity session lookup failed".to_owned());
-    for endpoint in [
-        "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-        "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
-        "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
-    ] {
-        let response = c
-            .post(endpoint)
-            .bearer_auth(token)
-            .header("user-agent", "antigravity/1.0")
-            .header("content-type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-        let status = response.status();
-        if status.is_success() {
-            let value = response
-                .json::<Value>()
-                .await
-                .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-            return Ok(CloudCodeSession::from_load_response(&value));
-        }
-        last = (status, response.text().await.unwrap_or_default());
-        if !matches!(status.as_u16(), 429 | 500..=599) {
-            break;
-        }
-    }
-    Err(last)
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1236,32 +1260,155 @@ fn internal_endpoint(base: &str, action: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn loaded_entitlement_selects_the_ide_generation_endpoint() {
-        for (tier, gcp) in [
-            (json!({"name":"Google AI Pro"}), false),
-            (json!({"usesGcpTos":false}), false),
-            (json!({"usesGcpTos":true}), true),
-            (Value::Null, false),
-        ] {
-            let session = CloudCodeSession::from_load_response(&json!({
-                "cloudaicompanionProject":"companion-project", "paidTier":tier,
-            }));
-            assert_eq!(session.project.as_deref(), Some("companion-project"));
-            assert_eq!(
-                session.generation_base,
-                if gcp {
-                    "https://cloudcode-pa.googleapis.com/v1internal"
-                } else {
-                    "https://daily-cloudcode-pa.googleapis.com/v1internal"
+    pub(super) fn assert_signed_turn_round_trip(message: &Value, native: &Value) {
+        // Exercise both public protocols, including function-name qualification
+        // and Responses splitting reasoning, text and calls into separate items.
+        for responses in [false, true] {
+            let mut request = if responses {
+                let response = llm_access_managed_protocol::openai::messages_json_to_responses(
+                    message,
+                    "r",
+                    "gemini-4-argon-low",
+                );
+                let mut history = json!({"model":"gemini-4-argon-low","input":response["output"]});
+                let adaptation = llm_access_managed_protocol::openai::compatibility::ResponsesCompatibility::prepare_with_native_reasoning(
+                    &mut history,
+                    llm_access_managed_protocol::openai::compatibility::OpaqueContextPolicy::PlaintextOnly,
+                    AntigravityProvider::new().native_reasoning_prefixes(),
+                ).unwrap();
+                assert_eq!(adaptation.diagnostics()["omitted_encrypted_parts"], 0);
+                llm_access_managed_protocol::openai::responses_to_messages(&history).unwrap()
+            } else {
+                serde_json::from_value::<MessagesRequest>(json!({"model":"gemini-4-argon-low","messages":[{"role":"assistant","content":message["content"]}]})).unwrap()
+            };
+            let mut results = Vec::new();
+            for message in &mut request.messages {
+                assert!(content_replay::decode(&message.content).is_ok());
+                for block in message.content.as_array_mut().into_iter().flatten() {
+                    if block["type"] == "tool_use" {
+                        block["name"] = json!("functions.read");
+                        results.push(
+                            json!({"type":"tool_result","tool_use_id":block["id"],"content":"OK"}),
+                        );
+                    }
                 }
+            }
+            request.messages.push(serde_json::from_value(json!({"role":"user","content":if results.is_empty(){json!("continue")}else{json!(results)}})).unwrap());
+            let converted = messages_to_gemini(&request);
+            let mut expected = native.clone();
+            for part in expected.as_array_mut().unwrap() {
+                if part.get("functionCall").is_some() {
+                    part["functionCall"]["name"] = json!("functions.read");
+                }
+            }
+            assert_eq!(converted["contents"][0]["parts"], expected, "Responses={responses}");
+            assert_eq!(converted["contents"].as_array().unwrap().len(), 2);
+            if !results.is_empty() {
+                assert_eq!(
+                    converted["contents"][1]["parts"][0]["functionResponse"]["name"],
+                    "functions.read"
+                );
+                assert_eq!(
+                    converted["contents"][1]["parts"][0]["functionResponse"]["id"],
+                    native[2]["functionCall"]["id"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn buffered_signed_text_and_thoughts_keep_native_parts_on_replay() {
+        for id in [None, Some("google-call")] {
+            let mut native = json!([
+                {"text":"Reasoning summary", "thought":true, "thoughtSignature":"thought-signature"},
+                {"text":"Reading.","thoughtSignature":"text-signature"},
+                {"functionCall":{"name":"read","args":{"path":"a"}},"thoughtSignature":"tool-signature"},
+                {"text":"","thoughtSignature":"trailing-signature"}
+            ]);
+            if let Some(id) = id {
+                native[2]["functionCall"]["id"] = json!(id);
+            }
+            let output = extract_output(
+                json!({"candidates":[{"content":{"parts":native}}]})
+                    .to_string()
+                    .as_bytes(),
+            );
+            let message = message_value("gemini-4-argon-low", &output, &Default::default());
+            assert_signed_turn_round_trip(&message, &native);
+        }
+    }
+
+    #[test]
+    fn native_replay_preserves_earlier_adjacent_assistant_context() {
+        let native = json!([{"text":"answer","thoughtSignature":"signed"}]);
+        let output = extract_output(
+            json!({"candidates":[{"content":{"parts":native}}]})
+                .to_string()
+                .as_bytes(),
+        );
+        let message = message_value("gemini-4-argon-low", &output, &Default::default());
+        for split in [false, true] {
+            let mut messages = vec![json!({"role":"assistant","content":"earlier context"})];
+            if split {
+                for block in message["content"].as_array().unwrap() {
+                    messages.push(json!({"role":"assistant","content":[block]}));
+                }
+            } else {
+                messages.push(json!({"role":"assistant","content":message["content"]}));
+            }
+            let body =
+                serde_json::from_value(json!({"model":"gemini-4-argon-low","messages":messages}))
+                    .unwrap();
+            assert_eq!(
+                messages_to_gemini(&body)["contents"][0]["parts"],
+                json!([{"text":"earlier context"}, native[0]])
             );
         }
-        let no_project = CloudCodeSession::from_load_response(&json!({}));
-        assert!(no_project.project.is_none());
+    }
+
+    #[test]
+    fn argon_uses_native_levels_and_keeps_explicit_effort_authoritative() {
+        for level in ["low", "medium", "high"] {
+            let body: MessagesRequest = serde_json::from_value(json!({"model":format!("gemini-4-argon-{level}"),"messages":[{"role":"user","content":"hello"}]})).unwrap();
+            let converted = messages_to_gemini(&body);
+            assert_eq!(
+                converted["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel":level,"includeThoughts":true})
+            );
+            let mut body = body;
+            body.extra
+                .insert("output_config".into(), json!({"effort":"medium"}));
+            body.extra
+                .insert("thinking".into(), json!({"type":"adaptive","display":"omitted"}));
+            let converted = messages_to_gemini(&body);
+            assert_eq!(
+                converted["generationConfig"]["thinkingConfig"],
+                json!({"thinkingLevel":"medium","includeThoughts":false})
+            );
+            assert!(
+                validate_reasoning_ceiling(
+                    &converted,
+                    llm_access_core::store::KeyReasoningEffort::Medium
+                )
+                .is_ok()
+            );
+            assert!(
+                validate_reasoning_ceiling(
+                    &converted,
+                    llm_access_core::store::KeyReasoningEffort::Low
+                )
+                .is_err()
+            );
+        }
+        let body: MessagesRequest = serde_json::from_value(json!({"model":"gemini-4-argon","messages":[{"role":"user","content":"hello"}],"output_config":{"effort":"high"}})).unwrap();
         assert_eq!(
-            no_project.generation_base,
-            "https://daily-cloudcode-pa.googleapis.com/v1internal"
+            messages_to_gemini(&body)["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        let body: MessagesRequest = serde_json::from_value(json!({"model":"gemini-4-argon-low","messages":[{"role":"user","content":"hello"}],"thinking":{"type":"enabled","budget_tokens":512}})).unwrap();
+        assert_eq!(
+            messages_to_gemini(&body)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            512
         );
     }
 

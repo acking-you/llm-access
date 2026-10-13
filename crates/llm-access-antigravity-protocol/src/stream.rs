@@ -63,6 +63,7 @@ struct State<S> {
     stop_reason: &'static str,
     usage: UsageTracker,
     grounding: super::Output,
+    replay: super::content_replay::Replay,
 }
 impl<S> State<S> {
     fn new(upstream: S, model: &str, usage: UsageTracker) -> Self {
@@ -79,6 +80,7 @@ impl<S> State<S> {
             stop_reason: "end_turn",
             usage,
             grounding: super::Output::default(),
+            replay: super::content_replay::Replay::default(),
         }
     }
     fn close(&mut self, out: &mut Vec<u8>) {
@@ -129,12 +131,17 @@ impl<S> State<S> {
             .into_iter()
             .flatten()
         {
+            if !self.model.starts_with("claude-") {
+                self.replay.parts.push(part.clone());
+            }
             if let Some(call) = part.get("functionCall") {
                 let id = format!("call_{}", uuid::Uuid::new_v4().simple());
+                self.replay.call_ids.push(id.clone());
                 if let Some(signature) = super::call_signature(&id, part) {
                     self.block(out, json!({"type":"redacted_thinking","data":signature}), None);
                 }
                 self.block(out,json!({"type":"tool_use","id":id,"name":call["name"],"input":{}}),Some(json!({"type":"input_json_delta","partial_json":call.get("args").cloned().unwrap_or_else(||json!({})).to_string()})));
+                self.replay.visible_parts += 1;
                 self.has_tools = true;
                 continue;
             }
@@ -145,6 +152,7 @@ impl<S> State<S> {
                     let index = self.next_index;
                     self.next_index += 1;
                     self.open = Some((index, thought));
+                    self.replay.visible_parts += 1;
                     let block = if thought {
                         json!({"type":"thinking","thinking":""})
                     } else {
@@ -169,7 +177,12 @@ impl<S> State<S> {
             if let Some(signature) = part["thoughtSignature"].as_str()
                 && let Some((index, true)) = self.open
             {
-                out.extend(event("content_block_delta",json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}})));
+                // Gemini's full native turn is carried by the tagged replay
+                // block. An untagged copy here would look like native reasoning
+                // to Codex/Grok when a later request changes providers.
+                if self.model.starts_with("claude-") {
+                    out.extend(event("content_block_delta",json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":signature}})));
+                }
                 self.close(out);
             }
         }
@@ -193,6 +206,7 @@ impl<S> State<S> {
                 let index = self.next_index;
                 self.next_index += 1;
                 self.open = Some((index, false));
+                self.replay.visible_parts += 1;
                 out.extend(event("content_block_start",json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}})));
                 index
             };
@@ -254,6 +268,10 @@ where
                             block["input"] = json!({});
                         }
                         self.block(&mut out, block, delta);
+                        self.replay.visible_parts += 1;
+                    }
+                    if let Some(block) = self.replay.block() {
+                        self.block(&mut out, block, None);
                     }
                     let reason = if self.has_tools && self.stop_reason != "max_tokens" {
                         "tool_use"
@@ -300,6 +318,51 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_text_and_signature_only_chunks_survive_stream_and_buffering() {
+        let parts = json!([
+            {"text":"Thinking", "thought":true, "thoughtSignature":"thought-signature"},
+            {"text":"hello", "thoughtSignature":"text-signature"},
+            {"functionCall":{"id":"upstream-call","name":"read","args":{"path":"a"}}, "thoughtSignature":"call-signature"},
+            {"thoughtSignature":"trailing-signature"}
+        ]);
+        let mut chunks = Vec::new();
+        for part in parts.as_array().unwrap() {
+            let frame = json!({"response":{"candidates":[{"content":{"parts":[part]}}]}});
+            chunks.push(Ok::<_, std::io::Error>(Bytes::from(format!("data: {frame}\n\n"))));
+        }
+        chunks.push(Ok(Bytes::from(
+            "data: {\"response\":{\"candidates\":[{\"finishReason\":\"STOP\"}]}}\n\n",
+        )));
+        let mut state = State::new(
+            futures_util::stream::iter(chunks),
+            "gemini-4-argon-low",
+            UsageTracker::new(None, "signed".into()),
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = state.next().await {
+            bytes.extend(chunk);
+        }
+        let message =
+            llm_access_managed_protocol::anthropic::accumulate::message_from_sse(&bytes).unwrap();
+        assert!(
+            message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|block| block["type"] == "thinking")
+                .all(|block| block.get("signature").is_none())
+        );
+        super::super::tests::assert_signed_turn_round_trip(&message, &parts);
+        let response = collect_response(Body::from(bytes).into_response()).await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let message = serde_json::from_slice(&body).unwrap();
+        super::super::tests::assert_signed_turn_round_trip(&message, &parts);
+    }
+
     #[tokio::test]
     async fn buffered_claude_tool_response_requires_completion_and_keeps_usage() {
         for finish in [Some("STOP"), Some("OTHER"), None] {
