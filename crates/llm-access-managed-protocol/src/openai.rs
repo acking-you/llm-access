@@ -8,6 +8,18 @@ use crate::anthropic::{
     sse::{SseEvent, encode_sse_event, parse_sse_events},
 };
 
+/// A Responses tool cannot be represented by the Messages provider bridge.
+#[derive(Debug)]
+pub struct UnsupportedMessagesTool(String);
+
+impl std::fmt::Display for UnsupportedMessagesTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "unsupported Responses tool type for this Messages provider: {}", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedMessagesTool {}
+
 pub fn responses_model(body: &Value) -> Option<String> {
     body.get("model")
         .and_then(Value::as_str)
@@ -183,7 +195,7 @@ fn convert_tools(tools: &Value) -> anyhow::Result<Value> {
                     "input_schema": schema
                 }));
             }
-            _ => anyhow::bail!("unsupported Responses tool type for Cursor: {kind}"),
+            _ => return Err(UnsupportedMessagesTool(kind.to_owned()).into()),
         }
     }
     // Responses' web_search capability includes opening result pages. Keep

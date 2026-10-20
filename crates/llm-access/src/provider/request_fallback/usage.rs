@@ -14,6 +14,7 @@ pub(super) struct Outcome {
     first_output_ms: Option<i64>,
     bytes_streamed: i64,
     compaction_failure: Option<CompactionFailure>,
+    compatibility_failure: Option<(String, Option<String>)>,
 }
 
 struct CompactionFailure {
@@ -64,6 +65,7 @@ impl Default for Outcome {
             first_output_ms: None,
             bytes_streamed: 0,
             compaction_failure: None,
+            compatibility_failure: None,
         }
     }
 }
@@ -80,10 +82,38 @@ impl Completion {
         }
     }
 
-    fn finish(&self, status: u16, error: Option<String>) {
+    fn finish(&self, status: u16, mut error: Option<String>) {
+        let compatibility_failure = if (400..600).contains(&status) && status != 499 {
+            let events = self.store.events.lock();
+            events
+                .last_key_value()
+                .filter(|(_, attempt)| {
+                    attempt.error_class.as_deref() == Some("fallback_unsupported_capability")
+                })
+                .and_then(|_| {
+                    events.values().rev().find(|attempt| {
+                        attempt.error_class.as_deref() != Some("fallback_unsupported_capability")
+                    })
+                })
+                .filter(|attempt| attempt.status_code == i64::from(status))
+                .map(|attempt| (attempt.event_id.clone(), attempt.error_class.clone()))
+        } else {
+            None
+        };
+        if let Some((source_id, _)) = &compatibility_failure {
+            error.get_or_insert_with(|| {
+                format!(
+                    "{} (usage id: {source_id})",
+                    llm_access_managed_protocol::anthropic::error::public_upstream_error_message(
+                        StatusCode::from_u16(status).expect("validated error status"),
+                    )
+                )
+            });
+        }
         let mut outcome = self.store.outcome.lock();
         outcome.status = status;
         outcome.error = error;
+        outcome.compatibility_failure = compatibility_failure;
         outcome.finished_at = Some(Instant::now());
     }
 
@@ -123,7 +153,9 @@ impl Completion {
 
     fn finish_compaction(&self, failure: CompactionFailure) {
         self.finish(413, Some(failure.message.clone()));
-        self.store.outcome.lock().compaction_failure = Some(failure);
+        let mut outcome = self.store.outcome.lock();
+        outcome.compatibility_failure = None;
+        outcome.compaction_failure = Some(failure);
     }
 
     fn compaction_frame(&self, status: u16, message: &str) -> Option<Bytes> {
@@ -461,6 +493,18 @@ impl ChainStore {
             event.error_body = Some(body.clone());
             event.response_body = Some(body);
         }
+        if let Some((_, error_class)) = &outcome.compatibility_failure {
+            event.error_class = error_class
+                .clone()
+                .or_else(|| Some("request_chain_failed".into()));
+            let body = super::super::errors::codex_surface_error_body(
+                &self.base.endpoint,
+                StatusCode::from_u16(outcome.status).expect("validated error status"),
+                outcome.error.as_deref().expect("preserved failure message"),
+            );
+            event.error_body = Some(body.clone());
+            event.response_body = Some(body);
+        }
         [
             event.input_uncached_tokens,
             event.input_cached_tokens,
@@ -477,6 +521,12 @@ impl ChainStore {
         if let Some(failure) = &outcome.compaction_failure {
             diagnostics["client_compaction_error"] = json!({
                 "source_usage_event_id":failure.source_usage_event_id,
+                "terminal_attempt_status_code":original_outcome,
+            });
+        }
+        if let Some((source_id, _)) = &outcome.compatibility_failure {
+            diagnostics["fallback_compatibility_failure"] = json!({
+                "source_usage_event_id":source_id,
                 "terminal_attempt_status_code":original_outcome,
             });
         }

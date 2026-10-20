@@ -1,4 +1,5 @@
 pub mod error;
+pub mod history;
 pub mod schema;
 pub mod sse;
 

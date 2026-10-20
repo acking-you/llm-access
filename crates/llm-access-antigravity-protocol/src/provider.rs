@@ -254,9 +254,7 @@ impl AntigravityProvider {
                         let text = r.text().await.unwrap_or_default();
                         diagnostics["upstream_error"] = safe_upstream_error(&text);
                         record_upstream_attempt(ctx, diagnostics);
-                        if !llm_access_managed_protocol::error_policy::account_retryable_status(
-                            status.as_u16(),
-                        ) {
+                        if !self.account_retryable_error(status.as_u16(), &text) {
                             // Another endpoint/account cannot fix a request
                             // rejection. Let the dispatcher advance its model
                             // or provider layer using this original error.
@@ -340,6 +338,18 @@ fn safe_upstream_error(body: &str) -> Value {
 impl Provider for AntigravityProvider {
     fn name(&self) -> &'static str {
         "antigravity"
+    }
+    fn account_retryable_error(&self, status: u16, message: &str) -> bool {
+        if llm_access_managed_protocol::error_policy::account_retryable_status(status) {
+            return true;
+        }
+        // Google's typed device/account validation rejection belongs to this
+        // account, not every account's allowance for the requested model.
+        // An arbitrary 403 or a matching phrase is not sufficient evidence.
+        status == 403
+            && safe_upstream_error(message)["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == "VALIDATION_REQUIRED"))
     }
     fn supported_models(&self) -> Vec<String> {
         MODELS.iter().map(|x| (*x).into()).collect()
@@ -1453,6 +1463,59 @@ mod tests {
         assert_eq!(
             safe_upstream_error("not JSON"),
             json!({"code":null,"status":null,"reasons":[]})
+        );
+    }
+
+    #[test]
+    fn only_typed_google_account_validation_403_can_try_another_account() {
+        let provider = AntigravityProvider::new();
+        let validation = json!({"error":{"code":403,"status":"PERMISSION_DENIED","details":[{
+            "@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":"VALIDATION_REQUIRED"
+        }]}})
+        .to_string();
+        assert!(provider.account_retryable_error(403, &validation));
+        for body in [
+            "VALIDATION_REQUIRED".to_owned(),
+            json!({"error":{"message":"VALIDATION_REQUIRED"}}).to_string(),
+            json!({"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}).to_string(),
+            validation.replace("VALIDATION_REQUIRED", "SERVICE_DISABLED"),
+        ] {
+            assert!(!provider.account_retryable_error(403, &body), "{body}");
+        }
+        assert!(!provider.account_retryable_error(400, &validation));
+        assert!(provider.account_retryable_error(401, "token expired"));
+    }
+
+    #[test]
+    fn trusted_messages_fallback_keeps_google_replay_but_never_sends_foreign_signatures() {
+        let native_part = json!({"text":"native context", "thought":true, "thoughtSignature":"native-signed-part"});
+        let replay = content_replay::Replay {
+            parts: vec![native_part.clone()],
+            call_ids: vec![],
+            visible_parts: 1,
+        }
+        .block()
+        .unwrap();
+        let mut body: MessagesRequest = serde_json::from_value(json!({
+            "model":"gemini-3.8-flash-tiered", "messages":[
+                {"role":"assistant", "content":[
+                    {"type":"thinking", "thinking":"foreign context", "signature":"cursor-proxy"},
+                    {"type":"thinking", "thinking":"native context", "signature":"native-signed-part"},
+                    replay
+                ]},
+                {"role":"user", "content":"continue"}
+            ]
+        })).unwrap();
+        llm_access_managed_protocol::anthropic::history::prepare_fallback_history(
+            &mut body,
+            AntigravityProvider::new().native_reasoning_prefixes(),
+        )
+        .unwrap();
+        assert_eq!(
+            messages_to_gemini(&body)["contents"][0]["parts"],
+            json!([
+                {"text":"foreign context"}, native_part
+            ])
         );
     }
 

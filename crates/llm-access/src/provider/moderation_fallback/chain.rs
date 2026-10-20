@@ -25,6 +25,8 @@ struct Chain {
     executed_attempts: usize,
     trace: Option<ModerationFallbackTrace>,
     failures: Vec<Value>,
+    last_compatible_failure: Option<(u16, String)>,
+    unsupported_capability: bool,
 }
 
 impl Chain {
@@ -38,6 +40,26 @@ impl Chain {
     }
 
     fn new(mut input: ModerationFallbackInput) -> Self {
+        let diagnostics: Value = input
+            .usage_meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let last_compatible_failure = [
+            "request_chain_previous_failure",
+            "graph_previous_failure",
+            "codex_primary_failure",
+            "kiro_primary_failure",
+        ]
+        .into_iter()
+        .find_map(|field| {
+            let failure = &diagnostics[field];
+            let status = failure["status_code"]
+                .as_u64()
+                .filter(|status| (400..=599).contains(status))? as u16;
+            Some((status, failure["usage_event_id"].as_str()?.to_owned()))
+        });
         let graph_enabled = input.config.graph.is_some();
         // The resolved plan is the only routing state needed during dispatch.
         // Drop the full model catalog before cloning the per-attempt input.
@@ -80,7 +102,32 @@ impl Chain {
             executed_attempts: 0,
             trace: None,
             failures: Vec::new(),
+            last_compatible_failure,
+            unsupported_capability: false,
         }
+    }
+
+    fn terminal_failure(&self, status: u16) -> (u16, &str) {
+        if self.unsupported_capability {
+            if let Some((status, usage_id)) = &self.last_compatible_failure {
+                return (*status, usage_id);
+            }
+        }
+        (
+            status,
+            &self
+                .trace
+                .as_ref()
+                .expect("attempt trace")
+                .source_usage_event_id,
+        )
+    }
+
+    fn classify_response(&mut self, response: &Response) {
+        self.unsupported_capability = response
+            .headers()
+            .get(llm_access_managed_protocol::anthropic::error::UNSUPPORTED_CAPABILITY_HEADER)
+            .is_some_and(|value| value == "tool");
     }
 
     fn has_next(&self) -> bool {
@@ -293,12 +340,16 @@ impl Chain {
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
         let trace = self.trace.as_ref().expect("attempt has trace");
+        if !self.unsupported_capability {
+            self.last_compatible_failure = Some((status, trace.source_usage_event_id.clone()));
+        }
         self.failures.push(json!({
             "attempt": self.active_index + 1,
             "provider_type": target.provider_type,
             "model": target.model,
             "status_code": status,
             "retry_vetoed": retry_vetoed,
+            "unsupported_capability":self.unsupported_capability,
             "error": message.chars().take(2048).collect::<String>(),
             "source_usage_event_id": trace.source_usage_event_id,
             "provider_usage_event_id": trace.cursor_usage_event_id,
@@ -399,6 +450,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
         }
         let retry_after = response_retry_after(&response);
         let retry_vetoed = response_retry_vetoed(&response);
+        chain.classify_response(&response);
         let (status, message) = rejection(response).await;
         // A client disconnect is terminal. Do not spend another fallback
         // target on a request whose downstream has already gone away.
@@ -418,19 +470,16 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
         }
         chain.failed(status, message, retry_after, retry_vetoed);
         if !chain.has_next() {
+            let (status, usage_id) = chain.terminal_failure(status);
             let protocol =
                 resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
             let mut response = fallback_error_response(
                 protocol,
                 &chain.input.endpoint,
                 StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                &chain
-                    .trace
-                    .as_ref()
-                    .expect("attempt trace")
-                    .source_usage_event_id,
+                usage_id,
             );
-            if let Some(delay) = retry_after {
+            if let Some(delay) = retry_after.filter(|_| !chain.unsupported_capability) {
                 if let Ok(value) = delay.as_secs().to_string().parse() {
                     response.headers_mut().insert(header::RETRY_AFTER, value);
                 }
@@ -497,14 +546,11 @@ async fn rejection(response: Response) -> (u16, String) {
 }
 
 fn terminal_error(chain: &Chain, status: u16) -> Bytes {
+    let (status, usage_id) = chain.terminal_failure(status);
     let protocol = resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);
     let message = fallback_public_error(
         StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-        &chain
-            .trace
-            .as_ref()
-            .expect("attempt has trace")
-            .source_usage_event_id,
+        usage_id,
     );
     let error_type = match status {
         400 => "invalid_request_error",
@@ -531,6 +577,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
     let body = stream! {
         let mut response = response;
         'attempt: loop {
+            chain.classify_response(&response);
             let retry_vetoed = response_retry_vetoed(&response);
             let mut chunks = response.into_body().into_data_stream();
             let mut attempt = super::super::fallback_stream::Attempt::default();
@@ -585,6 +632,7 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
                 }
                 let retry_after = response_retry_after(&response);
                 let retry_vetoed = response_retry_vetoed(&response);
+                chain.classify_response(&response);
                 let (status, message) = rejection(response).await;
                 let status = if (200..300).contains(&status) { 502 } else { status };
                 if status == 499 || client_disconnect(&message) { return; }

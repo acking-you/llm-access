@@ -6,6 +6,7 @@ use llm_access_core::{
     store::{CodexFallbackConfig, ModerationFallbackTarget},
     usage::MODERATION_FALLBACK_TRIGGER_HEADER,
 };
+use serde_json::Value;
 
 use super::*;
 
@@ -17,6 +18,7 @@ struct TargetFixture {
     second_status: u16,
     malformed_review: bool,
     first_stream_error: u16,
+    unsupported_tools: bool,
 }
 
 async fn target(
@@ -30,6 +32,12 @@ async fn target(
         .expect("valid key fallback fixture")
         .push((headers.clone(), body.clone()));
     let model = body["model"].as_str().expect("valid key fallback fixture");
+    if fixture.unsupported_tools {
+        return llm_access_managed_protocol::anthropic::error::request_conversion_error(
+            llm_access_managed_protocol::openai::responses_to_messages(&body)
+                .expect_err("unsupported tool"),
+        );
+    }
     let status = if model == "grok-4.7" { fixture.first_status } else { fixture.second_status };
     if status >= 400 {
         return (
@@ -196,6 +204,89 @@ async fn invoke(
         .await
         .expect("valid key fallback fixture");
     (status, String::from_utf8(body.to_vec()).expect("valid key fallback fixture"))
+}
+
+#[tokio::test]
+async fn unsupported_tool_fallbacks_preserve_native_failure_and_request_usage() {
+    for stream in [false, true] {
+        let fixture = TargetFixture {
+            unsupported_tools: true,
+            ..Default::default()
+        };
+        let calls = fixture.calls.clone();
+        let (state, store, server) = setup(fixture).await;
+        let (parts, body) = request("/v1/responses", stream, "draw a square").into_parts();
+        let mut body: Value =
+            serde_json::from_slice(&to_bytes(body, 1024 * 1024).await.expect("body"))
+                .expect("JSON");
+        body["tools"] = json!([{"type":"image_generation"}]);
+        let response = super::super::provider_entry(
+            state,
+            Request::from_parts(parts, Body::from(body.to_string())),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let response_body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response body");
+        assert!(!String::from_utf8_lossy(&response_body).contains("unsupported Responses tool"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .usage_events
+                    .lock()
+                    .expect("events")
+                    .iter()
+                    .any(|event| {
+                        event
+                            .routing_diagnostics_json
+                            .as_deref()
+                            .is_some_and(|diag| diag.contains("fallback_compatibility_failure"))
+                    })
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("root usage recorded");
+        let events = store.usage_events.lock().expect("events");
+        let root = events
+            .iter()
+            .find(|event| {
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .is_some_and(|diag| diag.contains("fallback_compatibility_failure"))
+            })
+            .expect("root event");
+        assert_eq!(root.status_code, 503);
+        assert!(!root
+            .error_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unsupported Responses tool"));
+        let diagnostics: Value = serde_json::from_str(
+            root.routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let attempts = diagnostics["codex_request_chain"]["attempts"]
+            .as_array()
+            .expect("attempts");
+        assert!(attempts.iter().any(|attempt| attempt["status_code"] == 503));
+        assert_eq!(
+            attempts
+                .iter()
+                .filter(|attempt| attempt["error_class"] == "fallback_unsupported_capability")
+                .count(),
+            2
+        );
+        assert_eq!(calls.lock().expect("calls").len(), 2);
+        server.abort();
+    }
 }
 
 

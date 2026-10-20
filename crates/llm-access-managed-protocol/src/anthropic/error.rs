@@ -5,6 +5,26 @@ use axum::{
 };
 use serde::Serialize;
 
+/// A local protocol conversion rejected a capability before provider inference.
+pub const UNSUPPORTED_CAPABILITY_HEADER: &str = "x-llm-access-unsupported-capability";
+
+/// Convert a bridge error without retrying an unsupported tool on more
+/// accounts.
+pub fn request_conversion_error(error: anyhow::Error) -> Response {
+    let unsupported_tool = error.is::<crate::openai::UnsupportedMessagesTool>();
+    let mut response =
+        json_error(StatusCode::BAD_REQUEST, "invalid_request_error", error.to_string());
+    if unsupported_tool {
+        response
+            .headers_mut()
+            .insert(UNSUPPORTED_CAPABILITY_HEADER, "tool".parse().expect("static capability"));
+        response
+            .headers_mut()
+            .insert("x-should-retry", "false".parse().expect("static retry veto"));
+    }
+    response
+}
+
 /// Original provider error retained for request accounting while the public
 /// response carries a stable, provider-neutral message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,5 +92,30 @@ pub fn public_upstream_error_message(status: StatusCode) -> &'static str {
         },
         status if status.is_client_error() => "The upstream provider rejected the request.",
         _ => "The upstream provider returned an error. Please retry later.",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_typed_unsupported_tool_marks_local_capability_failure() {
+        let unsupported = crate::openai::responses_to_messages(&serde_json::json!({
+            "tools":[{"type":"image_generation"}], "input":"draw"
+        }))
+        .unwrap_err();
+        let response = request_conversion_error(unsupported);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[UNSUPPORTED_CAPABILITY_HEADER], "tool");
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        let invalid =
+            crate::openai::responses_to_messages(&serde_json::json!({"tools":42})).unwrap_err();
+        let response = request_conversion_error(invalid);
+        assert!(
+            !response
+                .headers()
+                .contains_key(UNSUPPORTED_CAPABILITY_HEADER)
+        );
     }
 }

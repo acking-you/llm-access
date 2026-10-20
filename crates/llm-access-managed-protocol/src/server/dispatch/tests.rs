@@ -268,6 +268,52 @@ fn context(
     }
 }
 
+#[tokio::test]
+async fn messages_history_conversion_requires_trusted_fallback_and_keeps_native_replay() {
+    for trusted in [false, true] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (mut managed, _) = both();
+        if !trusted {
+            managed.request_metadata.moderation_fallback = None;
+        }
+        let (monitor, _) = MonitorHandle::with_completion_channel();
+        let provider = Stub {
+            name: "grok",
+            native_reasoning_prefixes: &["fixture_native:"],
+            reply: Mutex::new(Some(StatusCode::OK.into_response())),
+            calls: calls.clone(),
+        };
+        let body = json!({"model":"grok-4.6", "messages":[
+            {"role":"assistant", "content":[
+                {"type":"thinking", "thinking":"foreign readable context", "signature":"cursor-proxy"},
+                {"type":"redacted_thinking", "data":"fixture_native:owned"}
+            ]},
+            {"role":"user", "content":"continue"}
+        ]});
+        let request = ProviderRequest::Messages(serde_json::from_value(body.clone()).unwrap());
+        let response = request
+            .clone()
+            .call(&provider, "grok-4.6", context(managed, "grok", monitor))
+            .await;
+        assert_eq!(response.status(), 200);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].body["messages"][0]["content"][1], body["messages"][0]["content"][1]);
+        assert_eq!(
+            calls[0].body["messages"][0]["content"][0],
+            if trusted {
+                json!({"type":"text", "text":"foreign readable context"})
+            } else {
+                body["messages"][0]["content"][0].clone()
+            }
+        );
+        let ProviderRequest::Messages(original) = request else { unreachable!() };
+        assert_eq!(
+            original.messages[0].content, body["messages"][0]["content"],
+            "one destination must not alter the next destination's native history"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
     for newline in ["\n", "\r\n", "\r"] {

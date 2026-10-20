@@ -716,7 +716,9 @@ impl PendingFallback {
             } else {
                 "graph_previous_failure"
             };
-            automatic.diagnostics[failure_key] = json!({"status_code":status.as_u16(), "message":error, "usage_event_id":current_id});
+            let failure = json!({"status_code":status.as_u16(), "message":error, "usage_event_id":current_id});
+            automatic.diagnostics[failure_key] = failure.clone();
+            automatic.diagnostics["request_chain_previous_failure"] = failure;
             if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 || status.as_u16() == 499
                 || (segment.is_native()

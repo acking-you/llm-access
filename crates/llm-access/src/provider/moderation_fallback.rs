@@ -665,9 +665,32 @@ async fn dispatch_fallback_attempt(
     );
     if !status.is_success() {
         capture_error_bytes(&mut input.usage_meta, &response_body);
+        let unsupported_capability = status == StatusCode::BAD_REQUEST
+            && input
+                .config
+                .node
+                .as_ref()
+                .is_none_or(|node| node.protocol.is_none())
+            && matches!(input.config.provider_type.as_str(), "cursor" | "antigravity")
+            && response_headers
+                .get(llm_access_managed_protocol::anthropic::error::UNSUPPORTED_CAPABILITY_HEADER)
+                .is_some_and(|value| value == "tool");
         input
             .usage_meta
-            .capture_error_class("moderation_fallback_upstream");
+            .capture_error_class(if unsupported_capability {
+                "fallback_unsupported_capability"
+            } else {
+                "moderation_fallback_upstream"
+            });
+        if unsupported_capability {
+            merge_routing_diagnostics_json(&mut input.usage_meta, &json!({
+                "fallback_compatibility":{"supported":false,"capability":"tool","provider_generation_dispatched":false}
+            }).to_string());
+        } else {
+            response_headers.remove(
+                llm_access_managed_protocol::anthropic::error::UNSUPPORTED_CAPABILITY_HEADER,
+            );
+        }
     }
     record_fallback_usage(
         &input,
@@ -691,7 +714,11 @@ async fn dispatch_fallback_attempt(
                 message: String::from_utf8_lossy(&response_body).into_owned(),
             },
         );
-        for name in ["retry-after", "x-should-retry"] {
+        for name in [
+            "retry-after",
+            "x-should-retry",
+            llm_access_managed_protocol::anthropic::error::UNSUPPORTED_CAPABILITY_HEADER,
+        ] {
             if let Some(value) = response_headers.get(name) {
                 response.headers_mut().insert(name, value.clone());
             }

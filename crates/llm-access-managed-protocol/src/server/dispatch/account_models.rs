@@ -464,6 +464,10 @@ mod tests {
         fn supported_models(&self) -> Vec<String> {
             vec!["gemini".into(), "claude".into()]
         }
+        fn account_retryable_error(&self, status: u16, message: &str) -> bool {
+            crate::error_policy::account_retryable_status(status)
+                || (status == 403 && message == "fixture account verification required")
+        }
         async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response {
             let model = body.model.unwrap();
             let account = ctx
@@ -477,9 +481,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((account.clone(), model.clone()));
-            let success = model == "claude" && (account == "b" || self.1 == 400);
+            let success = if self.1 == 403 {
+                account == "b"
+            } else {
+                model == "claude" && (account == "b" || self.1 == 400)
+            };
+            let message = if self.1 == 403 {
+                "fixture account verification required"
+            } else {
+                "fixture upstream rejection"
+            };
             let error_kind = match self.1 {
                 400 => "invalid_request_error",
+                403 => "permission_error",
                 429 => "rate_limit_error",
                 503 => "overloaded_error",
                 _ => "api_error",
@@ -489,7 +503,7 @@ mod tests {
                     return crate::anthropic::json_error(
                         http::StatusCode::from_u16(self.1).unwrap(),
                         error_kind,
-                        "fixture upstream rejection",
+                        message,
                     );
                 }
                 return Json(json!({"id":"success","type":"message","role":"assistant","model":model,"content":[{"type":"text","text":"BALANCE_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":1}})).into_response();
@@ -506,7 +520,7 @@ mod tests {
             } else {
                 vec![
                     json!({"type":"message_start","message":{"id":"discarded-account","type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}),
-                    json!({"type":"error","error":{"type":error_kind,"message":"fixture upstream rejection"}}),
+                    json!({"type":"error","error":{"type":error_kind,"message":message}}),
                 ]
             };
             Response::builder()
@@ -605,6 +619,50 @@ mod tests {
                     assert!(String::from_utf8_lossy(&body).contains("BALANCE_OK"));
                     assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_account_permission_errors_keep_the_requested_model_for_http_and_sse() {
+        for responses in [false, true] {
+            for streaming in [false, true] {
+                let (ctx, pool) = setup(&[], None);
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let request = if responses {
+                    super::super::ProviderRequest::Responses {
+                        body: json!({"model":"gemini", "input":"test", "stream":streaming}),
+                        headers: Default::default(),
+                    }
+                } else {
+                    super::super::ProviderRequest::Messages(
+                        serde_json::from_value(json!({
+                            "model":"gemini", "stream":streaming,
+                            "messages":[{"role":"user", "content":"test"}]
+                        }))
+                        .unwrap(),
+                    )
+                };
+                let response = super::super::dispatch(
+                    Arc::new(BalanceProbe(calls.clone(), 403)),
+                    vec![],
+                    "gemini".into(),
+                    ctx,
+                    request,
+                )
+                .await;
+                assert_eq!(response.status(), 200);
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let text = String::from_utf8_lossy(&body);
+                assert!(text.contains("BALANCE_OK"), "{text}");
+                assert!(!text.contains("discarded-account"), "{text}");
+                let calls = calls.lock().unwrap();
+                assert!(calls.iter().all(|(_, model)| model == "gemini"), "{calls:?}");
+                assert_eq!(calls.last().unwrap().0, "b");
+                assert!((1..=2).contains(&calls.len()));
+                assert_eq!(pool.leases.load(Ordering::SeqCst), 0);
             }
         }
     }

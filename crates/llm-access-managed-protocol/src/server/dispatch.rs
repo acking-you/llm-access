@@ -106,7 +106,37 @@ impl ProviderRequest {
 
     async fn call(self, provider: &dyn Provider, model: &str, ctx: RequestContext) -> Response {
         match self {
-            Self::Messages(body) => provider.handle_messages(body, ctx).await,
+            Self::Messages(mut body) => {
+                if ctx
+                    .managed_context
+                    .as_ref()
+                    .is_some_and(|managed| managed.request_metadata.moderation_fallback.is_some())
+                {
+                    let omitted = match crate::anthropic::history::prepare_fallback_history(
+                        &mut body,
+                        provider.native_reasoning_prefixes(),
+                    ) {
+                        Ok(omitted) => omitted,
+                        Err(error) => {
+                            return crate::anthropic::json_error(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_request_error",
+                                error.to_string(),
+                            );
+                        },
+                    };
+                    if let Some(monitor) = &ctx.monitor {
+                        monitor.provider_request_adapted(
+                            &ctx.req_id,
+                            "messages_history",
+                            json!({
+                                "omitted_encrypted_parts":omitted,
+                            }),
+                        );
+                    }
+                }
+                provider.handle_messages(body, ctx).await
+            },
             Self::Responses {
                 body,
                 headers,
@@ -189,7 +219,9 @@ impl Dispatch {
             return None;
         }
         let classified_status = self.error_policy.classify(status, message);
-        let retry_account = crate::error_policy::account_retryable_status(classified_status)
+        let retry_account = self
+            .active
+            .account_retryable_error(classified_status, message)
             && (self.exhaust_account_errors() || replay_safe(message));
         if let Some(plan) = &mut self.account_models {
             if !(400..600).contains(&status) {

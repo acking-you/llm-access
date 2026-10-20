@@ -31,6 +31,13 @@ pub trait Provider: Send + Sync {
     fn error_policy(&self) -> crate::error_policy::ErrorPolicy {
         Default::default()
     }
+    /// Whether another account can recover this explicit provider rejection.
+    /// Providers may recognize account-scoped permission errors while keeping
+    /// ordinary request/model permission failures terminal for the account
+    /// pool.
+    fn account_retryable_error(&self, status: u16, _message: &str) -> bool {
+        crate::error_policy::account_retryable_status(status)
+    }
     fn supported_models(&self) -> Vec<String>;
     /// Provider-owned opaque reasoning formats that can be replayed natively.
     /// Unrecognized formats still follow the request's cross-provider policy.
@@ -54,11 +61,7 @@ pub trait Provider: Send + Sync {
         let mut messages = match crate::openai::responses_to_messages(&body) {
             Ok(messages) => messages,
             Err(error) => {
-                return crate::anthropic::json_error(
-                    http::StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    error.to_string(),
-                );
+                return crate::anthropic::error::request_conversion_error(error);
             },
         };
         messages.model = Some(model.clone());
