@@ -29,7 +29,7 @@ use llm_access_kiro::{
             validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
-        types::{MessagesRequest, SystemMessage},
+        types::{CountTokensRequest, MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
     },
     cache_sim::AnchorTokenCounts,
@@ -1091,18 +1091,58 @@ async fn dispatch_kiro_inner(
             Ok(permit) => permit,
             Err(response) => return KiroDispatchOutcome::Response(response),
         };
+        let input_tokens =
+            match crate::kiro::count_request_tokens(&kiro_model_registry, CountTokensRequest {
+                model: requested_model.clone(),
+                messages: payload.messages.clone(),
+                system: payload.system.clone(),
+                tools: payload.tools.clone(),
+            }) {
+                Ok(tokens) => tokens,
+                Err(message) => {
+                    return KiroDispatchOutcome::Response(kiro_json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        &message,
+                    ));
+                },
+            };
+        let output_tokens = token::count_tokens(reply.text()).min(i32::MAX as u64) as i32;
+        let (usage, response_usage) = match super::kiro_usage::build_local_kiro_usage(
+            &routes[0],
+            &effective_model,
+            input_tokens,
+            output_tokens,
+        ) {
+            Ok(usage) => usage,
+            Err(_) => {
+                return KiroDispatchOutcome::Response(kiro_json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "Kiro cache policy configuration is invalid",
+                ));
+            },
+        };
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &serde_json::json!({
                 "special_request_type":"claude_code_auto_mode",
                 "claude_code_auto_mode":{
                     "action":"allow", "protocol":reply.protocol(),
-                    "synthetic_response":true, "upstream_called":false
+                    "synthetic_response":true, "upstream_called":false,
+                    "usage_source":"local_token_estimate",
+                    "estimated_input_tokens":input_tokens,
+                    "estimated_output_tokens":output_tokens,
+                    "cache_estimation_enabled":routes[0].cache_estimation_enabled,
+                    "cache_hit_source":"key_policy"
                 }
             })
             .to_string(),
         );
         let event = llm_access_core::usage::UsageEvent {
+            input_uncached_tokens: i64::from(usage.input_uncached_tokens),
+            input_cached_tokens: i64::from(usage.input_cached_tokens),
+            output_tokens: i64::from(usage.output_tokens),
             credit_usage: Some("0".into()),
             usage_missing: false,
             credit_usage_missing: false,
@@ -1119,7 +1159,11 @@ async fn dispatch_kiro_inner(
             tracing::warn!(key_id = %key.key_id, error = %err,
                 "failed to record local Claude Code auto-mode usage");
         }
-        return KiroDispatchOutcome::Response(reply.response(&requested_model, payload.stream));
+        return KiroDispatchOutcome::Response(reply.response(
+            &requested_model,
+            payload.stream,
+            response_usage,
+        ));
     }
     let hosted_search =
         match super::kiro_hosted_search::prepare(&mut payload, &body, route_mcp_web_search) {

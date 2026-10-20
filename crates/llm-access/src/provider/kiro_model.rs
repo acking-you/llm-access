@@ -349,18 +349,23 @@ pub fn kiro_affinity_session_id(resolved_session: &ResolvedConversationId) -> Op
     let session_id = resolved_session.root_conversation_id.as_str();
     (!session_id.is_empty()).then_some(session_id)
 }
-pub fn build_kiro_cache_context(
-    route: &ProviderKiroRoute,
-    conversation_state: &llm_access_kiro::wire::ConversationState,
-    cache_simulator: &KiroCacheSimulator,
-    system_prompt: Option<&str>,
-) -> anyhow::Result<KiroCacheContext> {
+pub(super) fn cache_policy_for_route(route: &ProviderKiroRoute) -> anyhow::Result<KiroCachePolicy> {
     let policy = if route.cache_policy_json.trim().is_empty() {
         default_kiro_cache_policy()
     } else {
         serde_json::from_str::<KiroCachePolicy>(&route.cache_policy_json)?
     };
     validate_kiro_cache_policy(&policy)?;
+    Ok(policy)
+}
+
+pub fn build_kiro_cache_context(
+    route: &ProviderKiroRoute,
+    conversation_state: &llm_access_kiro::wire::ConversationState,
+    cache_simulator: &KiroCacheSimulator,
+    system_prompt: Option<&str>,
+) -> anyhow::Result<KiroCacheContext> {
+    let policy = cache_policy_for_route(route)?;
     let simulation_config = KiroCacheSimulationConfig {
         mode: KiroCacheSimulationMode::from_runtime_value(&route.prefix_cache_mode),
         prefix_cache_max_tokens: route.prefix_cache_max_tokens,

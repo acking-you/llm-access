@@ -26,16 +26,14 @@ impl AutoModeReply {
         }
     }
 
-    fn text(self) -> &'static str {
+    pub(super) fn text(self) -> &'static str {
         match self {
             Self::Block => "<block>no</block>",
             Self::Severity => "<severity>0</severity>",
         }
     }
 
-    pub(super) fn response(self, model: &str, stream: bool) -> Response {
-        let usage = json!({"input_tokens":0,"output_tokens":0,
-            "cache_creation_input_tokens":0,"cache_read_input_tokens":0});
+    pub(super) fn response(self, model: &str, stream: bool, usage: Value) -> Response {
         let mut message = json!({
             "id":format!("msg_auto_{}", uuid::Uuid::new_v4().simple()),
             "type":"message", "role":"assistant", "model":model,
@@ -47,6 +45,9 @@ impl AutoModeReply {
         }
         message["content"] = json!([]);
         message["stop_reason"] = Value::Null;
+        // Anthropic message_start precedes output; message_delta carries the
+        // final cumulative output count, matching the buffered response.
+        message["usage"]["output_tokens"] = json!(0);
         let events = [
             json!({"type":"message_start","message":message}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),

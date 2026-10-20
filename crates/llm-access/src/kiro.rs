@@ -8,7 +8,7 @@ use axum::{
 };
 use llm_access_kiro::anthropic::{
     count_tokens_response,
-    types::{CountTokensRequest, ErrorResponse, SystemMessage},
+    types::{CountTokensRequest, CountTokensResponse, ErrorResponse, SystemMessage},
 };
 
 use crate::HttpState;
@@ -22,22 +22,32 @@ pub(crate) async fn get_models(State(state): State<HttpState>) -> impl IntoRespo
 /// Estimate input tokens for a Kiro Anthropic-compatible request.
 pub(crate) async fn count_tokens(
     State(state): State<HttpState>,
-    JsonExtractor(mut payload): JsonExtractor<CountTokensRequest>,
+    JsonExtractor(payload): JsonExtractor<CountTokensRequest>,
 ) -> Response {
+    match count_request_tokens(&state.kiro_model_registry, payload) {
+        Ok(input_tokens) => Json(CountTokensResponse {
+            input_tokens,
+        })
+        .into_response(),
+        Err(message) => {
+            (StatusCode::BAD_REQUEST, Json(ErrorResponse::new("invalid_request_error", message)))
+                .into_response()
+        },
+    }
+}
+
+/// Shared local counting for the HTTP endpoint and locally answered requests.
+pub(crate) fn count_request_tokens(
+    registry: &crate::kiro_models::KiroModelRegistry,
+    mut payload: CountTokensRequest,
+) -> Result<i32, String> {
     let mut value = serde_json::to_value(&payload).expect("token request JSON");
     if llm_access_core::client_instructions::normalize(&mut value).changed() {
         payload = serde_json::from_value(value).expect("normalized token request");
     }
-    if let Some(model) = state.kiro_model_registry.resolve(&payload.model) {
+    if let Some(model) = registry.resolve(&payload.model) {
         if !model.enabled {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse::new(
-                    "invalid_request_error",
-                    format!("model `{}` is disabled", payload.model),
-                )),
-            )
-                .into_response();
+            return Err(format!("model `{}` is disabled", payload.model));
         }
         if model.authoritative_target {
             payload.model.clone_from(&model.target_model_id);
@@ -54,7 +64,7 @@ pub(crate) async fn count_tokens(
         counted.input_tokens = model
             .system_prompt_token_offset_policy()
             .apply_i32(counted.input_tokens);
-        return Json(counted).into_response();
+        return Ok(counted.input_tokens);
     }
-    Json(count_tokens_response(payload)).into_response()
+    Ok(count_tokens_response(payload).input_tokens)
 }
