@@ -103,6 +103,243 @@ async fn recorded(store: &Store) -> UsageEvent {
     events[0].clone()
 }
 
+fn kiro_context_fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
+    let (store, context, mut collector) = fixture();
+    let chain = Arc::get_mut(&mut collector).expect("sole collector");
+    chain.base.provider_type = ProviderType::Kiro;
+    chain.base.model = Some("claude-opus-5.5".into());
+    let mut native = chain.base.clone();
+    native.status_code = 413;
+    native.error_class = Some("kiro_context_compaction_cannot_fit".into());
+    native.error_message =
+        Some("Prompt is too long: protected content cannot fit the model context window.".into());
+    let mut fallback = chain.base.clone();
+    fallback.event_id = "attempt-1".into();
+    fallback.mapped_model = Some("grok-4.7".into());
+    fallback.status_code = 503;
+    fallback.error_class = Some("moderation_fallback_upstream".into());
+    fallback.error_message = Some("Cursor KV blob store limit exceeded".into());
+    fallback.error_body = Some("fallback body".into());
+    chain.events.get_mut().insert(0, native);
+    chain.events.get_mut().insert(1, fallback);
+    (store, context, collector)
+}
+
+#[tokio::test]
+async fn exhausted_fallback_returns_and_records_the_native_compaction_error() {
+    for status in [400, 502, 503] {
+        let (store, context, collector) = kiro_context_fixture();
+        collector
+            .events
+            .lock()
+            .get_mut(&1)
+            .expect("fallback")
+            .status_code = status;
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        let response = completion.respond((StatusCode::from_u16(status as u16).expect("status"),
+            Json(json!({"type":"error","error":{"type":"api_error","message":"fallback failed"}}))).into_response());
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = to_bytes(response.into_body(), 4096).await.expect("body");
+        let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .starts_with("Prompt is too long"));
+        drop(collector);
+        let event = recorded(&store).await;
+        assert_eq!(event.status_code, 413);
+        assert_eq!(event.error_class.as_deref(), Some("kiro_context_compaction_cannot_fit"));
+        assert_eq!(event.error_message.as_deref(), body["error"]["message"].as_str());
+        assert_eq!(event.error_body.as_deref(), std::str::from_utf8(&bytes).ok());
+        let diag: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diag["codex_request_chain"]["attempts"][0]["status_code"], 413);
+        assert_eq!(diag["codex_request_chain"]["attempts"][1]["status_code"], status);
+        assert_eq!(diag["client_compaction_error"]["terminal_attempt_status_code"], status);
+    }
+}
+
+#[tokio::test]
+async fn compaction_does_not_replace_success_cancellation_policy_or_non_context_errors() {
+    for (status, message, native_status, provider) in [
+        (200, "success", 413, ProviderType::Kiro),
+        (499, "Client disconnected", 413, ProviderType::Kiro),
+        (503, "content policy refusal", 413, ProviderType::Kiro),
+        (403, "permission denied", 413, ProviderType::Kiro),
+        (503, "fallback failed", 400, ProviderType::Kiro),
+        (503, "fallback failed", 413, ProviderType::Codex),
+    ] {
+        let (store, context, mut collector) = kiro_context_fixture();
+        let chain = Arc::get_mut(&mut collector).expect("sole collector");
+        chain.base.provider_type = provider;
+        chain
+            .events
+            .get_mut()
+            .get_mut(&0)
+            .expect("native")
+            .status_code = native_status;
+        let fallback = chain.events.get_mut().get_mut(&1).expect("fallback");
+        fallback.status_code = status;
+        fallback.error_message = Some(message.into());
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        let response = completion.respond(
+            (StatusCode::from_u16(status as u16).expect("status"), message).into_response(),
+        );
+        assert_eq!(response.status().as_u16(), status as u16);
+        drop(response);
+        drop(collector);
+        assert_eq!(recorded(&store).await.status_code, status);
+    }
+}
+
+#[tokio::test]
+async fn fragmented_sse_errors_keep_compaction_signal_and_exact_usage_bytes() {
+    let wire = concat!(
+        ": keepalive\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+        "event: error\ndata: \
+         {\"type\":\"error\",\"status\":502,\"error\":{\"type\":\"api_error\",\"message\":\"\
+         fallback failed\"}}\n\n"
+    );
+    for chunk_size in [1, 2, 7, wire.len()] {
+        let (store, context, collector) = kiro_context_fixture();
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        let chunks: Vec<_> = wire
+            .as_bytes()
+            .chunks(chunk_size)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let response = completion.respond(
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::iter(
+                    chunks.into_iter().map(Ok::<_, std::io::Error>),
+                )),
+            )
+                .into_response(),
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await.expect("stream");
+        let mut decoder = llm_access_support::sse::SseDecoder::default();
+        let frames = decoder.push(&bytes).expect("valid SSE");
+        decoder.finish().expect("frame boundary");
+        let error: Value = serde_json::from_str(&frames.last().expect("error").data).expect("JSON");
+        assert_eq!(error["status"], 413);
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert!(error["error"]["message"]
+            .as_str()
+            .expect("message")
+            .starts_with("Prompt is too long"));
+        drop(collector);
+        let event = recorded(&store).await;
+        assert_eq!(event.status_code, 413);
+        assert_eq!(event.stream.bytes_streamed, Some(bytes.len() as i64));
+        assert_eq!(event.stream.downstream_disconnect, Some(false));
+        assert!(event.timing.first_sse_write_ms.is_none());
+    }
+}
+
+#[tokio::test]
+async fn sse_compaction_does_not_rewrite_after_output_or_a_policy_refusal() {
+    for (prefix, message) in [
+        (
+            concat!(
+                "data: ",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}"#,
+                "\n\n"
+            ),
+            "fallback failed",
+        ),
+        ("", "safety refusal"),
+    ] {
+        let (store, context, collector) = kiro_context_fixture();
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        let error = json!({"type":"error","status":503,"error":{"type":"overloaded_error","message":message}});
+        let frame = llm_access_support::sse::encode_json_sse("error", &error);
+        let response = completion.respond(
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                format!("{prefix}{}", std::str::from_utf8(&frame).expect("UTF-8")),
+            )
+                .into_response(),
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await.expect("stream");
+        assert!(!String::from_utf8_lossy(&bytes).contains("Prompt is too long"));
+        assert!(String::from_utf8_lossy(&bytes).contains(message));
+        drop(collector);
+        assert_eq!(recorded(&store).await.status_code, 503);
+    }
+}
+
+#[tokio::test]
+async fn failed_stream_preludes_retain_context_errors_but_cancellation_stays_499() {
+    for failure in 0..3 {
+        let (store, context, collector) = kiro_context_fixture();
+        let completion = CURRENT
+            .scope(context, async { Completion::new(collector.clone()) })
+            .await;
+        let chunks = match failure {
+            0 => vec![Err(std::io::Error::other("upstream transport closed"))],
+            1 => vec![Ok(Bytes::from_static(b"data: {\"type\":\"error\""))],
+            _ => vec![Ok(Bytes::from_static(b"data: \xff\n\n"))],
+        };
+        let response = completion.respond(
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(futures_util::stream::iter(chunks)),
+            )
+                .into_response(),
+        );
+        let bytes = to_bytes(response.into_body(), 4096)
+            .await
+            .expect("compaction SSE");
+        assert!(String::from_utf8_lossy(&bytes).contains("Prompt is too long"));
+        drop(collector);
+        assert_eq!(recorded(&store).await.status_code, 413);
+    }
+    let (store, context, collector) = kiro_context_fixture();
+    let completion = CURRENT
+        .scope(context, async { Completion::new(collector.clone()) })
+        .await;
+    drop(completion.respond(
+        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], "data: {}\n\n").into_response(),
+    ));
+    drop(collector);
+    assert_eq!(recorded(&store).await.status_code, 499);
+}
+
+#[tokio::test]
+async fn unclassified_upstream_context_errors_keep_details_private() {
+    let (_store, context, collector) = kiro_context_fixture();
+    {
+        let mut events = collector.events.lock();
+        let native = events.get_mut(&0).expect("native");
+        native.error_class = None;
+        native.error_message = Some("Prompt is too long: private upstream detail".into());
+    }
+    let completion = CURRENT
+        .scope(context, async { Completion::new(collector.clone()) })
+        .await;
+    let response = completion.respond(StatusCode::BAD_GATEWAY.into_response());
+    let bytes = to_bytes(response.into_body(), 4096).await.expect("body");
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("Prompt is too long"));
+    assert!(!body.contains("private upstream detail"));
+}
+
 #[tokio::test]
 async fn first_output_timing_is_observed_at_the_final_relay_and_ignores_heartbeats() {
     let (store, context, collector) = fixture();

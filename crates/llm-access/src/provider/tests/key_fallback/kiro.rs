@@ -479,25 +479,35 @@ async fn kiro_downstream_node_errors_advance_but_policy_denials_stop() {
 #[tokio::test]
 async fn exhausted_kiro_fallback_context_error_still_triggers_client_compaction() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    let (status, body, calls, _, _) =
-        exercise_with_targets(Fault::Http(413, "Prompt is too long"), true, false, TargetFixture {
-            first_status: 413,
-            second_status: 413,
-            ..Default::default()
-        })
+    for (first_status, second_status) in [(413, 413), (503, 503), (413, 400)] {
+        let (status, body, calls, _, events) = exercise_with_targets(
+            Fault::Http(413, "Prompt is too long"),
+            true,
+            false,
+            TargetFixture {
+                first_status,
+                second_status,
+                ..Default::default()
+            },
+        )
         .await;
-    assert_eq!(status, 413);
-    assert_eq!(calls.len(), 2);
-    let body: serde_json::Value = serde_json::from_str(&body).expect("error JSON");
-    assert_eq!(body["error"]["type"], "invalid_request_error");
-    assert!(body["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("Prompt is too long"));
-    assert!(body["error"]["message"]
-        .as_str()
-        .expect("message")
-        .contains("context window"));
+        assert_eq!(status, 413, "{body}");
+        assert_eq!(calls.len(), 2);
+        let body: serde_json::Value = serde_json::from_str(&body).expect("error JSON");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.starts_with("Prompt is too long"));
+        assert!(message.contains("context window"));
+        assert_eq!(events[0].status_code, 413);
+        assert!(events[0]
+            .error_message
+            .as_deref()
+            .expect("Usage error")
+            .starts_with("Prompt is too long"));
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts[0]["status_code"], 413);
+        assert_eq!(attempts.last().expect("fallback")["status_code"], second_status);
+    }
 }
 
 fn kiro_request(stream: bool) -> Request<Body> {

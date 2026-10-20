@@ -11,6 +11,9 @@ use super::{
 };
 use crate::wire::{InputSchema, Message, Tool, ToolSpecification};
 
+// Native toolUseId/toolResult references share the Bedrock 64-byte limit.
+const TOOL_USE_ID_MAX_LEN: usize = 64;
+
 pub fn rewrite_duplicate_tool_use_ids(
     mut normalized: NormalizedRequest,
 ) -> Result<NormalizedRequest, ConversionError> {
@@ -163,7 +166,7 @@ fn next_rewritten_tool_use_id(
 ) -> String {
     let mut suffix = occurrence;
     loop {
-        let candidate = format!("{original_id}__sfdup{suffix}");
+        let candidate = bound_tool_use_id(&format!("{original_id}__sfdup{suffix}"));
         if !used_ids.contains(&candidate) {
             return candidate;
         }
@@ -194,6 +197,7 @@ fn normalize_tool_use_id_for_kiro(
 
 fn is_valid_kiro_tool_use_id(id: &str) -> bool {
     !id.is_empty()
+        && id.len() <= TOOL_USE_ID_MAX_LEN
         && id
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
@@ -206,9 +210,21 @@ fn sanitize_tool_use_id(id: &str) -> String {
         .collect::<String>();
     if sanitized.is_empty() {
         "tool_use".to_string()
+    } else if sanitized.len() > TOOL_USE_ID_MAX_LEN {
+        bound_tool_use_id(id)
     } else {
         sanitized
     }
+}
+
+fn bound_tool_use_id(id: &str) -> String {
+    if id.len() <= TOOL_USE_ID_MAX_LEN {
+        return id.to_owned();
+    }
+    // Hash the entire ID: truncating a shared prefix would merge distinct
+    // calls. The existing rewrite map updates history and current results.
+    let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
+    format!("tooluse_sf_{}", &digest[..32])
 }
 
 // Collects unique tool names from assistant messages in history, used to
@@ -318,5 +334,107 @@ mod tests {
 
         assert_eq!(short1, short2);
         assert!(short1.len() <= TOOL_NAME_MAX_LEN);
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::anthropic::{converter::convert::convert_request, types::MessagesRequest};
+
+    fn request(ids: &[String]) -> MessagesRequest {
+        let mut messages = vec![json!({"role":"user","content":"Read the files."})];
+        for id in ids {
+            messages.push(json!({"role":"assistant","content":[{
+                "type":"tool_use","id":id,"name":"read","input":{"path":"file.txt"}
+            }]}));
+            messages.push(json!({"role":"user","content":[{
+                "type":"tool_result","tool_use_id":id,"content":"file content"
+            }]}));
+        }
+        serde_json::from_value(json!({
+            "model":"claude-opus-4-6","max_tokens":128,"messages":messages,
+            "tools":[{"name":"read","description":"Read a file","input_schema":{
+                "type":"object","properties":{"path":{"type":"string"}},"required":["path"]
+            }}]
+        }))
+        .expect("request")
+    }
+
+    #[test]
+    fn tool_id_length_boundary_preserves_history_and_current_result_pairing() {
+        let ids: Vec<_> = [64, 65, 85, 135].map(|len| "x".repeat(len)).into();
+        let req = request(&ids);
+        let normalized = super::super::normalize_request(&req).expect("normalized");
+        assert_eq!(normalized.tool_use_id_rewrites.len(), 3);
+        assert!(normalized
+            .tool_use_id_rewrites
+            .iter()
+            .all(|rewrite| rewrite.rewritten_tool_result_count == 1));
+        let converted = convert_request(&req).expect("converted");
+        let mut uses = Vec::new();
+        let mut results = Vec::new();
+        for message in &converted.conversation_state.history {
+            match message {
+                Message::Assistant(message) => {
+                    uses.extend(
+                        message
+                            .assistant_response_message
+                            .tool_uses
+                            .iter()
+                            .flatten()
+                            .map(|tool| tool.tool_use_id.clone()),
+                    );
+                },
+                Message::User(message) => {
+                    results.extend(
+                        message
+                            .user_input_message
+                            .user_input_message_context
+                            .tool_results
+                            .iter()
+                            .map(|result| result.tool_use_id.clone()),
+                    );
+                },
+            }
+        }
+        results.extend(
+            converted
+                .conversation_state
+                .current_message
+                .user_input_message
+                .user_input_message_context
+                .tool_results
+                .iter()
+                .map(|result| result.tool_use_id.clone()),
+        );
+        assert_eq!(uses, results);
+        assert_eq!(uses.len(), ids.len());
+        assert_eq!(uses[0], ids[0]);
+        assert!(uses.iter().all(|id| is_valid_kiro_tool_use_id(id)));
+        assert_eq!(uses.iter().collect::<HashSet<_>>().len(), uses.len());
+        assert_eq!(normalized.request.messages[3].content[0]["id"], uses[1]);
+        let again = super::super::normalize_request(&req).expect("normalized again");
+        assert_eq!(normalized.request.messages[3].content, again.request.messages[3].content);
+    }
+
+    #[test]
+    fn long_duplicate_and_reserved_alias_collisions_remain_unique_and_bounded() {
+        let first = format!("{}a", "x".repeat(100));
+        let second = format!("{}b", "x".repeat(100));
+        let reserved = bound_tool_use_id(&first);
+        let req =
+            request(&[reserved, first.clone(), second, first, "z".repeat(64), "z".repeat(64)]);
+        let normalized = super::super::normalize_request(&req).expect("normalized");
+        let mut uses = HashSet::new();
+        for pair in normalized.request.messages[1..].as_chunks::<2>().0 {
+            let id = pair[0].content[0]["id"].as_str().expect("id");
+            assert!(is_valid_kiro_tool_use_id(id), "{id}");
+            assert!(uses.insert(id));
+            assert_eq!(pair[1].content[0]["tool_use_id"], id);
+        }
+        assert_eq!(uses.len(), 6);
     }
 }

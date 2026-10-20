@@ -13,6 +13,45 @@ pub(super) struct Outcome {
     finished_at: Option<Instant>,
     first_output_ms: Option<i64>,
     bytes_streamed: i64,
+    compaction_failure: Option<CompactionFailure>,
+}
+
+struct CompactionFailure {
+    message: String,
+    error_class: String,
+    source_usage_event_id: String,
+}
+
+impl CompactionFailure {
+    fn body(&self) -> Value {
+        json!({"type":"error", "error":{"type":"invalid_request_error", "message":self.message}})
+    }
+
+    fn public_message(message: &str, error_class: Option<&str>) -> String {
+        // Preserve the gateway's numeric overflow contract without forwarding
+        // arbitrary text from an otherwise unclassified upstream error.
+        let numeric_overflow = message
+            .strip_prefix("Prompt is too long: ")
+            .and_then(|rest| rest.strip_suffix(" tokens for the model context window."))
+            .and_then(|rest| rest.split_once(" tokens > "))
+            .is_some_and(|(actual, limit)| {
+                matches!(
+                    (actual.parse::<u64>(), limit.parse::<u64>()),
+                    (Ok(actual), Ok(limit)) if actual > limit
+                )
+            });
+        if numeric_overflow
+            || (matches!(
+                error_class,
+                Some("kiro_context_compaction_cannot_fit" | "kiro_input_content_length_exceeded")
+            ) && message.to_ascii_lowercase().contains("context window"))
+        {
+            return message.to_owned();
+        }
+        "Prompt is too long: request exceeds the model context window or input size limit. Please \
+         compact the conversation before retrying."
+            .into()
+    }
 }
 
 impl Default for Outcome {
@@ -24,6 +63,7 @@ impl Default for Outcome {
             finished_at: None,
             first_output_ms: None,
             bytes_streamed: 0,
+            compaction_failure: None,
         }
     }
 }
@@ -47,6 +87,60 @@ impl Completion {
         outcome.finished_at = Some(Instant::now());
     }
 
+    fn compaction_failure(&self, status: u16, message: &str) -> Option<CompactionFailure> {
+        if self.store.base.provider_type != ProviderType::Kiro
+            || !kiro::allows_failure(status, message)
+        {
+            return None;
+        }
+        let events = self.store.events.lock();
+        if events.last_key_value().is_some_and(|(_, attempt)| {
+            !kiro::allows_failure(
+                attempt.status_code as u16,
+                attempt.error_message.as_deref().unwrap_or(message),
+            )
+        }) {
+            return None;
+        }
+        events.values().find_map(|attempt| {
+            let message = attempt.error_message.as_deref()?;
+            let native =
+                attempt.provider_type == ProviderType::Kiro && attempt.mapped_model.is_none();
+            (native && attempt.status_code == 413 && message.starts_with("Prompt is too long"))
+                .then(|| CompactionFailure {
+                    message: CompactionFailure::public_message(
+                        message,
+                        attempt.error_class.as_deref(),
+                    ),
+                    error_class: attempt
+                        .error_class
+                        .clone()
+                        .unwrap_or_else(|| "kiro_context_length_exceeded".into()),
+                    source_usage_event_id: attempt.event_id.clone(),
+                })
+        })
+    }
+
+    fn finish_compaction(&self, failure: CompactionFailure) {
+        self.finish(413, Some(failure.message.clone()));
+        self.store.outcome.lock().compaction_failure = Some(failure);
+    }
+
+    fn compaction_frame(&self, status: u16, message: &str) -> Option<Bytes> {
+        let failure = self.compaction_failure(status, message)?;
+        let mut value = failure.body();
+        value["status"] = json!(413);
+        self.finish_compaction(failure);
+        Some(llm_access_support::sse::encode_json_sse("error", &value))
+    }
+
+    fn count_bytes(&self, bytes: &[u8]) {
+        let mut outcome = self.store.outcome.lock();
+        outcome.bytes_streamed = outcome
+            .bytes_streamed
+            .saturating_add(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
+    }
+
     pub fn respond(self, response: Response) -> Response {
         let streaming = response
             .headers()
@@ -54,6 +148,39 @@ impl Completion {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if !streaming {
+            let terminal_message = response
+                .extensions()
+                .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
+                .map(|details| details.message.clone())
+                .or_else(|| {
+                    self.store
+                        .events
+                        .lock()
+                        .last_key_value()
+                        .and_then(|(_, event)| event.error_message.clone())
+                });
+            if let Some(failure) = terminal_message
+                .and_then(|message| self.compaction_failure(response.status().as_u16(), &message))
+            {
+                let body = failure.body().to_string();
+                let message = failure.message.clone();
+                self.finish_compaction(failure);
+                let (mut parts, _) = response.into_parts();
+                parts.status = StatusCode::PAYLOAD_TOO_LARGE;
+                for header in ["content-length", "retry-after", "x-should-retry"] {
+                    parts.headers.remove(header);
+                }
+                parts.headers.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                );
+                parts.extensions.insert(
+                    llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails {
+                        message,
+                    },
+                );
+                return Response::from_parts(parts, Body::from(body));
+            }
             self.finish(response.status().as_u16(), None);
             return response;
         }
@@ -66,14 +193,18 @@ impl Completion {
             let mut completed = false;
             let mut failure = None;
             let mut output_observed = false;
+            // Once native context overflow is known, buffer complete prelude
+            // events so a split error cannot leak half its original frame.
+            let mut normalize_prelude = false;
             while let Some(chunk) = chunks.next().await {
                 match chunk {
                     Ok(chunk) => {
+                        if !output_observed && !normalize_prelude && decoder.finish().is_ok()
+                            && self.compaction_failure(502, "Fallback stream prelude").is_some()
                         {
-                            let mut outcome = self.store.outcome.lock();
-                            outcome.bytes_streamed = outcome.bytes_streamed.saturating_add(
-                                i64::try_from(chunk.len()).unwrap_or(i64::MAX));
+                            normalize_prelude = true;
                         }
+                        let mut outgoing = Vec::new();
                         match decoder.push(&chunk) {
                             Ok(events) => for event in events {
                                 use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
@@ -86,6 +217,15 @@ impl Completion {
                                             value["status"].as_u64().filter(|status| (400..=599).contains(status))
                                                 .map_or(status, |status| status as u16)
                                         } else { status };
+                                        if !output_observed && normalize_prelude {
+                                            if let Some(frame) = self.compaction_frame(status, &message) {
+                                                outgoing.extend_from_slice(&frame);
+                                                drop(chunks);
+                                                self.count_bytes(&outgoing);
+                                                yield Ok::<Bytes, axum::Error>(Bytes::from(outgoing));
+                                                return;
+                                            }
+                                        }
                                         failure = Some((status, message));
                                     },
                                     SsePreludeDecision::Commit if !output_observed => {
@@ -100,18 +240,53 @@ impl Completion {
                                 if kind == "response.incomplete" {
                                     failure = Some((502, "Request stream was incomplete".into()));
                                 }
+                                if normalize_prelude {
+                                    outgoing.extend_from_slice(&llm_access_support::sse::encode_sse(event.event.as_deref(), &event.data));
+                                }
                             },
-                            Err(error) => failure = Some((502, error.to_string())),
+                            Err(error) => {
+                                if !output_observed && normalize_prelude {
+                                    if let Some(frame) = self.compaction_frame(502, &error.to_string()) {
+                                        drop(chunks);
+                                        self.count_bytes(&frame);
+                                        yield Ok(frame);
+                                        return;
+                                    }
+                                }
+                                failure = Some((502, error.to_string()));
+                            },
                         }
+                        let outgoing = if normalize_prelude {
+                            if outgoing.is_empty() && decoder.finish().is_ok() {
+                                outgoing.extend_from_slice(b": keepalive\n\n");
+                            }
+                            if output_observed && decoder.finish().is_ok() {
+                                normalize_prelude = false;
+                            }
+                            Bytes::from(outgoing)
+                        } else {
+                            chunk
+                        };
                         if let Some((status, message)) = &failure {
                             self.finish(*status, Some(message.clone()));
                         } else if completed {
                             // A consumer can stop polling after receiving the terminal frame.
                             self.finish(http_status, None);
                         }
-                        yield Ok::<Bytes, axum::Error>(chunk);
+                        if !outgoing.is_empty() {
+                            self.count_bytes(&outgoing);
+                            yield Ok::<Bytes, axum::Error>(outgoing);
+                        }
                     },
                     Err(error) => {
+                        if !output_observed && (normalize_prelude || decoder.finish().is_ok()) {
+                            if let Some(frame) = self.compaction_frame(502, &error.to_string()) {
+                                drop(chunks);
+                                self.count_bytes(&frame);
+                                yield Ok(frame);
+                                return;
+                            }
+                        }
                         self.finish(502, Some(error.to_string()));
                         yield Err(error);
                         return;
@@ -120,6 +295,15 @@ impl Completion {
             }
             // Dropping the inner body releases its provider finalizer first.
             drop(chunks);
+            if !completed && failure.is_none() && !output_observed
+                && (normalize_prelude || decoder.finish().is_ok())
+            {
+                if let Some(frame) = self.compaction_frame(502, "Request stream ended before completion") {
+                    self.count_bytes(&frame);
+                    yield Ok(frame);
+                    return;
+                }
+            }
             if let Some((status, message)) = failure {
                 self.finish(status, Some(message));
             } else if (completed && decoder.finish().is_ok()) || http_status >= 400 {
@@ -271,6 +455,12 @@ impl ChainStore {
         } else if original_outcome < 400 || event.error_message.is_none() {
             event.error_message = Some(format!("Request failed with HTTP {}", outcome.status));
         }
+        if let Some(failure) = &outcome.compaction_failure {
+            event.error_class = Some(failure.error_class.clone());
+            let body = failure.body().to_string();
+            event.error_body = Some(body.clone());
+            event.response_body = Some(body);
+        }
         [
             event.input_uncached_tokens,
             event.input_cached_tokens,
@@ -284,6 +474,12 @@ impl ChainStore {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        if let Some(failure) = &outcome.compaction_failure {
+            diagnostics["client_compaction_error"] = json!({
+                "source_usage_event_id":failure.source_usage_event_id,
+                "terminal_attempt_status_code":original_outcome,
+            });
+        }
         if outcome.streaming {
             // A provider finalizer can be dropped by the relay after its
             // terminal frame. The client-facing outcome owns this reason.

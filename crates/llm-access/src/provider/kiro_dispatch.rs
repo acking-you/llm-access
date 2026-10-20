@@ -1291,6 +1291,23 @@ async fn dispatch_kiro_inner(
             .to_string(),
         );
     }
+    if !normalized.tool_use_id_rewrites.is_empty() {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
+                "kiro_tool_use_id_normalization": {
+                    "rewrite_count": normalized.tool_use_id_rewrites.len(),
+                    "rewritten_tool_result_count": normalized.tool_use_id_rewrites.iter()
+                        .map(|rewrite| rewrite.rewritten_tool_result_count).sum::<usize>(),
+                    "original_max_id_bytes": normalized.tool_use_id_rewrites.iter()
+                        .map(|rewrite| rewrite.original_tool_use_id.len()).max(),
+                    "rewritten_max_id_bytes": normalized.tool_use_id_rewrites.iter()
+                        .map(|rewrite| rewrite.rewritten_tool_use_id.len()).max(),
+                }
+            })
+            .to_string(),
+        );
+    }
     if !normalized.normalization_events.is_empty() {
         merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
             "kiro_request_normalization": {
