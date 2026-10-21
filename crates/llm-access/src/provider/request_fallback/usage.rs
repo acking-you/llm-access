@@ -117,21 +117,17 @@ impl Completion {
         outcome.finished_at = Some(Instant::now());
     }
 
-    fn compaction_failure(&self, status: u16, message: &str) -> Option<CompactionFailure> {
+    fn compaction_failure(&self, status: u16) -> Option<CompactionFailure> {
         if self.store.base.provider_type != ProviderType::Kiro
-            || !kiro::allows_failure(status, message)
+            || !(400..=599).contains(&status)
+            || status == 499
         {
             return None;
         }
+        // Routing eligibility belongs to the attempt, not to the client error
+        // contract. Even a terminal fallback 403 must retain the original
+        // compaction signal, while the real errors remain in ordered attempts.
         let events = self.store.events.lock();
-        if events.last_key_value().is_some_and(|(_, attempt)| {
-            !kiro::allows_failure(
-                attempt.status_code as u16,
-                attempt.error_message.as_deref().unwrap_or(message),
-            )
-        }) {
-            return None;
-        }
         events.values().find_map(|attempt| {
             let message = attempt.error_message.as_deref()?;
             let native =
@@ -158,8 +154,8 @@ impl Completion {
         outcome.compaction_failure = Some(failure);
     }
 
-    fn compaction_frame(&self, status: u16, message: &str) -> Option<Bytes> {
-        let failure = self.compaction_failure(status, message)?;
+    fn compaction_frame(&self, status: u16) -> Option<Bytes> {
+        let failure = self.compaction_failure(status)?;
         let mut value = failure.body();
         value["status"] = json!(413);
         self.finish_compaction(failure);
@@ -180,20 +176,7 @@ impl Completion {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if !streaming {
-            let terminal_message = response
-                .extensions()
-                .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
-                .map(|details| details.message.clone())
-                .or_else(|| {
-                    self.store
-                        .events
-                        .lock()
-                        .last_key_value()
-                        .and_then(|(_, event)| event.error_message.clone())
-                });
-            if let Some(failure) = terminal_message
-                .and_then(|message| self.compaction_failure(response.status().as_u16(), &message))
-            {
+            if let Some(failure) = self.compaction_failure(response.status().as_u16()) {
                 let body = failure.body().to_string();
                 let message = failure.message.clone();
                 self.finish_compaction(failure);
@@ -232,7 +215,7 @@ impl Completion {
                 match chunk {
                     Ok(chunk) => {
                         if !output_observed && !normalize_prelude && decoder.finish().is_ok()
-                            && self.compaction_failure(502, "Fallback stream prelude").is_some()
+                            && self.compaction_failure(502).is_some()
                         {
                             normalize_prelude = true;
                         }
@@ -246,11 +229,12 @@ impl Completion {
                                         // The Kiro relay embeds a terminal HTTP failure's
                                         // status when that response arrives after SSE started.
                                         let status = if self.store.base.provider_type == ProviderType::Kiro {
-                                            value["status"].as_u64().filter(|status| (400..=599).contains(status))
-                                                .map_or(status, |status| status as u16)
+                                            let status = value["status"].as_u64().filter(|status| (400..=599).contains(status))
+                                                .map_or(status, |status| status as u16);
+                                            if kiro::client_compaction_required(status, &message) { 413 } else { status }
                                         } else { status };
                                         if !output_observed && normalize_prelude {
-                                            if let Some(frame) = self.compaction_frame(status, &message) {
+                                            if let Some(frame) = self.compaction_frame(status) {
                                                 outgoing.extend_from_slice(&frame);
                                                 drop(chunks);
                                                 self.count_bytes(&outgoing);
@@ -278,7 +262,7 @@ impl Completion {
                             },
                             Err(error) => {
                                 if !output_observed && normalize_prelude {
-                                    if let Some(frame) = self.compaction_frame(502, &error.to_string()) {
+                                    if let Some(frame) = self.compaction_frame(502) {
                                         drop(chunks);
                                         self.count_bytes(&frame);
                                         yield Ok(frame);
@@ -312,7 +296,7 @@ impl Completion {
                     },
                     Err(error) => {
                         if !output_observed && (normalize_prelude || decoder.finish().is_ok()) {
-                            if let Some(frame) = self.compaction_frame(502, &error.to_string()) {
+                            if let Some(frame) = self.compaction_frame(502) {
                                 drop(chunks);
                                 self.count_bytes(&frame);
                                 yield Ok(frame);
@@ -330,7 +314,7 @@ impl Completion {
             if !completed && failure.is_none() && !output_observed
                 && (normalize_prelude || decoder.finish().is_ok())
             {
-                if let Some(frame) = self.compaction_frame(502, "Request stream ended before completion") {
+                if let Some(frame) = self.compaction_frame(502) {
                     self.count_bytes(&frame);
                     yield Ok(frame);
                     return;

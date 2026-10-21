@@ -721,6 +721,7 @@ impl PendingFallback {
             automatic.diagnostics["request_chain_previous_failure"] = failure;
             if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 || status.as_u16() == 499
+                || (key.provider_type == "kiro" && !kiro::allows_failure(status.as_u16(), &error))
                 || (segment.is_native()
                     && matches!(
                         automatic.diagnostics["codex_primary_error_class"].as_str(),

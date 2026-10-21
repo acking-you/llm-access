@@ -127,7 +127,7 @@ fn kiro_context_fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
 
 #[tokio::test]
 async fn exhausted_fallback_returns_and_records_the_native_compaction_error() {
-    for status in [400, 502, 503] {
+    for status in [400, 401, 403, 413, 429, 502, 503] {
         let (store, context, collector) = kiro_context_fixture();
         collector
             .events
@@ -168,12 +168,10 @@ async fn exhausted_fallback_returns_and_records_the_native_compaction_error() {
 }
 
 #[tokio::test]
-async fn compaction_does_not_replace_success_cancellation_policy_or_non_context_errors() {
+async fn compaction_does_not_replace_success_cancellation_or_non_context_errors() {
     for (status, message, native_status, provider) in [
         (200, "success", 413, ProviderType::Kiro),
         (499, "Client disconnected", 413, ProviderType::Kiro),
-        (503, "content policy refusal", 413, ProviderType::Kiro),
-        (403, "permission denied", 413, ProviderType::Kiro),
         (503, "fallback failed", 400, ProviderType::Kiro),
         (503, "fallback failed", 413, ProviderType::Codex),
     ] {
@@ -204,65 +202,73 @@ async fn compaction_does_not_replace_success_cancellation_policy_or_non_context_
 
 #[tokio::test]
 async fn fragmented_sse_errors_keep_compaction_signal_and_exact_usage_bytes() {
-    let wire = concat!(
-        ": keepalive\n\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
-        "event: error\ndata: \
-         {\"type\":\"error\",\"status\":502,\"error\":{\"type\":\"api_error\",\"message\":\"\
-         fallback failed\"}}\n\n"
-    );
-    for chunk_size in [1, 2, 7, wire.len()] {
-        let (store, context, collector) = kiro_context_fixture();
-        let completion = CURRENT
-            .scope(context, async { Completion::new(collector.clone()) })
-            .await;
-        let chunks: Vec<_> = wire
-            .as_bytes()
-            .chunks(chunk_size)
-            .map(Bytes::copy_from_slice)
-            .collect();
-        let response = completion.respond(
-            (
-                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-                Body::from_stream(futures_util::stream::iter(
-                    chunks.into_iter().map(Ok::<_, std::io::Error>),
-                )),
-            )
-                .into_response(),
+    for status in [403, 503] {
+        let wire = format!(
+            "{}event: error\ndata: {}\n\n",
+            concat!(
+                ": keepalive\n\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n",
+            ),
+            json!({
+                "type":"error", "status":status,
+                "error":{"type":"api_error", "message":"fallback permission denied"}
+            })
         );
-        let bytes = to_bytes(response.into_body(), 4096).await.expect("stream");
-        let mut decoder = llm_access_support::sse::SseDecoder::default();
-        let frames = decoder.push(&bytes).expect("valid SSE");
-        decoder.finish().expect("frame boundary");
-        let error: Value = serde_json::from_str(&frames.last().expect("error").data).expect("JSON");
-        assert_eq!(error["status"], 413);
-        assert_eq!(error["error"]["type"], "invalid_request_error");
-        assert!(error["error"]["message"]
-            .as_str()
-            .expect("message")
-            .starts_with("Prompt is too long"));
-        drop(collector);
-        let event = recorded(&store).await;
-        assert_eq!(event.status_code, 413);
-        assert_eq!(event.stream.bytes_streamed, Some(bytes.len() as i64));
-        assert_eq!(event.stream.downstream_disconnect, Some(false));
-        assert!(event.timing.first_sse_write_ms.is_none());
+        for chunk_size in [1, 2, 7, wire.len()] {
+            let (store, context, collector) = kiro_context_fixture();
+            collector
+                .events
+                .lock()
+                .get_mut(&1)
+                .expect("fallback")
+                .status_code = status;
+            let completion = CURRENT
+                .scope(context, async { Completion::new(collector.clone()) })
+                .await;
+            let chunks: Vec<_> = wire
+                .as_bytes()
+                .chunks(chunk_size)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let response = completion.respond(
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(futures_util::stream::iter(
+                        chunks.into_iter().map(Ok::<_, std::io::Error>),
+                    )),
+                )
+                    .into_response(),
+            );
+            let bytes = to_bytes(response.into_body(), 4096).await.expect("stream");
+            let mut decoder = llm_access_support::sse::SseDecoder::default();
+            let frames = decoder.push(&bytes).expect("valid SSE");
+            decoder.finish().expect("frame boundary");
+            let error: Value =
+                serde_json::from_str(&frames.last().expect("error").data).expect("JSON");
+            assert_eq!(error["status"], 413);
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(error["error"]["message"]
+                .as_str()
+                .expect("message")
+                .starts_with("Prompt is too long"));
+            drop(collector);
+            let event = recorded(&store).await;
+            assert_eq!(event.status_code, 413);
+            assert_eq!(event.stream.bytes_streamed, Some(bytes.len() as i64));
+            assert_eq!(event.stream.downstream_disconnect, Some(false));
+            assert!(event.timing.first_sse_write_ms.is_none());
+        }
     }
 }
 
 #[tokio::test]
-async fn sse_compaction_does_not_rewrite_after_output_or_a_policy_refusal() {
-    for (prefix, message) in [
-        (
-            concat!(
-                "data: ",
-                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}"#,
-                "\n\n"
-            ),
-            "fallback failed",
-        ),
-        ("", "safety refusal"),
-    ] {
+async fn sse_compaction_does_not_rewrite_after_output() {
+    for message in ["fallback failed", "safety refusal"] {
+        let prefix = concat!(
+            "data: ",
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}"#,
+            "\n\n"
+        );
         let (store, context, collector) = kiro_context_fixture();
         let completion = CURRENT
             .scope(context, async { Completion::new(collector.clone()) })

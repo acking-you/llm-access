@@ -77,8 +77,15 @@ pub(in crate::provider) fn acquire_permit(
 
 /// An upstream failure can be terminal for a node without being terminal for
 /// the request. Native admission rejects caller errors before this point.
-/// Content decisions and unclassified permission refusals remain terminal.
+/// Client compaction signals, content decisions and unclassified permission
+/// refusals remain terminal.
 pub(in crate::provider) fn allows_failure(status: u16, message: &str) -> bool {
+    // This is the gateway's client-compaction contract, including budget
+    // compaction that cannot fit protected input. Another provider must not
+    // consume the same oversized request or replace this signal with its error.
+    if client_compaction_required(status, message) {
+        return false;
+    }
     let message = message.to_ascii_lowercase();
     if [
         "content policy",
@@ -137,6 +144,14 @@ pub(in crate::provider) fn allows_failure(status: u16, message: &str) -> bool {
         .any(|needle| message.contains(needle)),
         _ => false,
     }
+}
+
+pub(super) fn client_compaction_required(status: u16, message: &str) -> bool {
+    // Anthropic invalid_request_error SSE frames are classified as HTTP 400.
+    matches!(status, 400 | 413)
+        && message
+            .to_ascii_lowercase()
+            .starts_with("prompt is too long")
 }
 
 pub(super) async fn dispatch(
@@ -245,5 +260,8 @@ mod tests {
         assert!(!allows_failure(403, "Forbidden"));
         assert!(!allows_failure(503, "moderation review unavailable"));
         assert!(allows_failure(502, "tcp connect error: Connection refused (os error 111)"));
+        assert!(!allows_failure(413, "Prompt is too long: input exceeds context window"));
+        assert!(!allows_failure(400, "Prompt is too long: input exceeds context window"));
+        assert!(allows_failure(413, "upstream request size limit exceeded"));
     }
 }

@@ -19,6 +19,7 @@ enum Fault {
     PreludeTimeout,
     PreludeServiceError,
     PreludeCapacityError,
+    PreludeContextError,
 }
 
 async fn fixture_response(fault: Fault) -> Response {
@@ -40,7 +41,10 @@ async fn fixture_response(fault: Fault) -> Response {
             tokio::time::sleep(Duration::from_secs(1)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
         },
-        Fault::PreludeTimeout | Fault::PreludeServiceError | Fault::PreludeCapacityError => {
+        Fault::PreludeTimeout
+        | Fault::PreludeServiceError
+        | Fault::PreludeCapacityError
+        | Fault::PreludeContextError => {
             let stream = async_stream::stream! {
                 yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
                     "metadataEvent", &json!({}),
@@ -53,6 +57,9 @@ async fn fixture_response(fault: Fault) -> Response {
                         "serviceUnavailableError", &json!({"message":"temporarily unavailable"}),
                     ))),
                     Fault::PreludeCapacityError => yield Ok(Bytes::from(kiro_model_temporarily_unavailable_frame())),
+                    Fault::PreludeContextError => yield Ok(Bytes::from(kiro_exception_frame(
+                        "ContentLengthExceededException", "Input content length exceeds threshold.",
+                    ))),
                     _ => unreachable!(),
                 }
             };
@@ -383,7 +390,6 @@ async fn kiro_node_terminal_errors_advance_to_the_next_model() {
         (403, "quota_exceeded"),
         (400, "unsupported model parameter"),
         (404, "model unavailable"),
-        (413, "Prompt is too long: input exceeds context window"),
         (422, "unsupported tool schema"),
     ] {
         let (returned, body, calls, count, events) =
@@ -477,22 +483,22 @@ async fn kiro_downstream_node_errors_advance_but_policy_denials_stop() {
 }
 
 #[tokio::test]
-async fn exhausted_kiro_fallback_context_error_still_triggers_client_compaction() {
+async fn kiro_context_error_stops_before_fallback_and_triggers_client_compaction() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for (first_status, second_status) in [(413, 413), (503, 503), (413, 400)] {
+    for stream in [false, true] {
         let (status, body, calls, _, events) = exercise_with_targets(
             Fault::Http(413, "Prompt is too long"),
             true,
-            false,
+            stream,
             TargetFixture {
-                first_status,
-                second_status,
+                first_status: 200,
+                second_status: 200,
                 ..Default::default()
             },
         )
         .await;
         assert_eq!(status, 413, "{body}");
-        assert_eq!(calls.len(), 2);
+        assert!(calls.is_empty());
         let body: serde_json::Value = serde_json::from_str(&body).expect("error JSON");
         assert_eq!(body["error"]["type"], "invalid_request_error");
         let message = body["error"]["message"].as_str().expect("message");
@@ -506,8 +512,27 @@ async fn exhausted_kiro_fallback_context_error_still_triggers_client_compaction(
             .starts_with("Prompt is too long"));
         let attempts = request_attempts(&events[0]);
         assert_eq!(attempts[0]["status_code"], 413);
-        assert_eq!(attempts.last().expect("fallback")["status_code"], second_status);
+        assert_eq!(attempts.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn kiro_stream_context_error_stops_before_fallback_and_keeps_compaction_signal() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, body, calls, _, events) =
+        exercise_with_targets(Fault::PreludeContextError, true, true, TargetFixture {
+            first_status: 200,
+            second_status: 200,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(status, 200, "SSE has already started: {body}");
+    assert!(body.contains("invalid_request_error"));
+    assert!(body.contains("Prompt is too long"));
+    assert!(body.contains("context window"));
+    assert!(calls.is_empty());
+    assert_eq!(events[0].status_code, 413);
+    assert_eq!(request_attempts(&events[0]).len(), 1);
 }
 
 fn kiro_request(stream: bool) -> Request<Body> {
@@ -542,6 +567,80 @@ fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> CodexFallbackC
     serde_json::from_value(json!({"enabled":false,"targets":[],"graph":{"start_from_graph":true,
         "entry":"first","stages":stages}}))
     .expect("graph")
+}
+
+#[tokio::test]
+async fn kiro_budget_compaction_exhaustion_stops_native_and_graph_fallback() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream);
+    for graph in [false, true] {
+        for stream in [false, true] {
+            let fixture = TargetFixture {
+                first_status: if graph { 503 } else { 200 },
+                second_status: 200,
+                ..Default::default()
+            };
+            let calls = fixture.calls.clone();
+            let (mut state, store, server) = setup(fixture).await;
+            store
+                .kiro_context_compaction_enabled
+                .store(true, Ordering::SeqCst);
+            if graph {
+                *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(true, false);
+            }
+            state.route_store = Arc::new(StaticRouteStore {
+                kiro_route: static_kiro_route(),
+                codex_route: codex_route_for_account("unused", "unused"),
+            });
+            let (parts, _) = kiro_request(stream).into_parts();
+            let response = super::super::super::provider_entry(
+                state,
+                Request::from_parts(
+                    parts,
+                    Body::from(
+                        json!({"model":"claude-opus-4-6", "max_tokens":128, "stream":stream,
+                    "messages":[{"role":"user","content":"x".repeat(1_100_000)}]})
+                        .to_string(),
+                    ),
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let bytes = to_bytes(response.into_body(), 4096)
+                .await
+                .expect("error body");
+            let body: Value = serde_json::from_slice(&bytes).expect("error JSON");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            let message = body["error"]["message"].as_str().expect("message");
+            assert!(message.starts_with("Prompt is too long:"));
+            assert!(message.contains("context window"));
+            assert!(message.contains("after automatic budget compaction"));
+            assert_eq!(calls.lock().expect("calls").len(), usize::from(graph));
+            wait_for_usage_event_count(&store, 1).await;
+            let events = store.usage_events.lock().expect("usage");
+            let event = &events[0];
+            assert_eq!(event.status_code, 413);
+            assert_eq!(event.error_class.as_deref(), Some("kiro_context_compaction_cannot_fit"));
+            assert!(message.starts_with(event.error_message.as_deref().expect("Usage message")));
+            let attempts = request_attempts(event);
+            assert_eq!(attempts.len(), 1 + usize::from(graph));
+            let native = attempts.last().expect("native attempt");
+            assert_eq!(native["status_code"], 413);
+            assert_eq!(
+                native["routing_diagnostics_json"]["kiro_context_compaction"]["outcome"],
+                "cannot_fit"
+            );
+            server.abort();
+        }
+    }
+    assert!(captured
+        .requests
+        .lock()
+        .expect("generation requests")
+        .is_empty());
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }
 
 #[tokio::test]
