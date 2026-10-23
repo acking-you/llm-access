@@ -2722,6 +2722,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                         output_tokens: 0,
                         credit_usage: None,
                         credit_usage_missing: true,
+                        credit_input_floor_adjustment: None,
                         cache_adjustment: None,
                         upstream_token_usage: None,
                     },
@@ -2751,6 +2752,7 @@ async fn build_kiro_websearch_response(input: WebsearchResponseInput) -> Respons
         output_tokens,
         credit_usage: None,
         credit_usage_missing: true,
+        credit_input_floor_adjustment: None,
         cache_adjustment: None,
         upstream_token_usage: None,
     };

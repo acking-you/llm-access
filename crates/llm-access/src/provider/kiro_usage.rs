@@ -80,6 +80,32 @@ pub fn build_kiro_usage_summary(
     usage: KiroUsageInputs,
     cache_ctx: &KiroCacheContext,
 ) -> KiroUsageSummary {
+    let mut summary = build_kiro_usage_before_credit_floor(model, usage, cache_ctx);
+    if let Some((uncached, cached, adjustment)) = cache_ctx.policy.credit_input_floor.apply(
+        model,
+        summary.credit_usage,
+        summary.credit_usage_missing,
+        summary.input_uncached_tokens,
+        summary.input_cached_tokens,
+    ) {
+        summary
+            .cache_adjustment
+            .get_or_insert(KiroCacheUsageAdjustment {
+                real_input_uncached_tokens: summary.input_uncached_tokens,
+                real_input_cached_tokens: summary.input_cached_tokens,
+            });
+        summary.input_uncached_tokens = uncached;
+        summary.input_cached_tokens = cached;
+        summary.credit_input_floor_adjustment = Some(adjustment);
+    }
+    summary
+}
+
+fn build_kiro_usage_before_credit_floor(
+    model: &str,
+    usage: KiroUsageInputs,
+    cache_ctx: &KiroCacheContext,
+) -> KiroUsageSummary {
     if let Some(upstream) = usage.upstream_token_usage.filter(|usage| usage.observed()) {
         let real_uncached = clamp_u64_to_i32(
             upstream
@@ -107,6 +133,7 @@ pub fn build_kiro_usage_summary(
             output_tokens: clamp_u64_to_i32(upstream.output_tokens),
             credit_usage: usage.credit_usage,
             credit_usage_missing: usage.credit_usage_missing,
+            credit_input_floor_adjustment: None,
             cache_adjustment: (uncached != real_uncached || cached != real_cached).then_some(
                 KiroCacheUsageAdjustment {
                     real_input_uncached_tokens: real_uncached,
@@ -131,6 +158,7 @@ pub fn build_kiro_usage_summary(
             output_tokens: usage.output_tokens,
             credit_usage: usage.credit_usage,
             credit_usage_missing: usage.credit_usage_missing,
+            credit_input_floor_adjustment: None,
             cache_adjustment: None,
             upstream_token_usage: None,
         };
@@ -168,6 +196,7 @@ pub fn build_kiro_usage_summary(
         output_tokens: usage.output_tokens,
         credit_usage: usage.credit_usage,
         credit_usage_missing: usage.credit_usage_missing,
+        credit_input_floor_adjustment: None,
         cache_adjustment: (uncached != real_uncached || cached != real_cached).then_some(
             KiroCacheUsageAdjustment {
                 real_input_uncached_tokens: real_uncached,
@@ -198,6 +227,7 @@ pub(super) fn build_local_kiro_usage(
         output_tokens: output_tokens.max(0),
         credit_usage: Some(0.0),
         credit_usage_missing: false,
+        credit_input_floor_adjustment: None,
         cache_adjustment: None,
         upstream_token_usage: None,
     };
@@ -391,6 +421,7 @@ fn zero_kiro_usage_summary() -> KiroUsageSummary {
         output_tokens: 0,
         credit_usage: None,
         credit_usage_missing: false,
+        credit_input_floor_adjustment: None,
         cache_adjustment: None,
         upstream_token_usage: None,
     }
@@ -404,7 +435,10 @@ fn kiro_cache_adjustment_routing_diagnostics(
     usage: KiroUsageSummary,
     policy: &KiroCachePolicy,
 ) -> Option<String> {
-    if usage.cache_adjustment.is_none() && usage.upstream_token_usage.is_none() {
+    if usage.cache_adjustment.is_none()
+        && usage.upstream_token_usage.is_none()
+        && usage.credit_input_floor_adjustment.is_none()
+    {
         return existing.map(ToString::to_string);
     }
     let mut diagnostics = existing
@@ -421,6 +455,23 @@ fn kiro_cache_adjustment_routing_diagnostics(
                 "output_tokens": upstream.output_tokens,
                 "total_input_tokens": upstream.total_input_tokens(),
                 "source": "metadataEvent.tokenUsage",
+            }),
+        );
+    }
+    if let Some(floor) = usage.credit_input_floor_adjustment {
+        diagnostics.insert(
+            "kiro_credit_input_floor".to_string(),
+            serde_json::json!({
+                "source": "credit_calibrated_billing_estimate",
+                "reference": policy.credit_input_floor.reference,
+                "model": llm_access_kiro::cache_policy::credit_input_floor_model_id(model),
+                "credit_usage": usage.credit_usage,
+                "before_input_uncached_tokens": floor.before_input_uncached_tokens,
+                "before_input_cached_tokens": floor.before_input_cached_tokens,
+                "lookup_input_floor_tokens": floor.lookup_input_floor_tokens,
+                "effective_input_floor_tokens": floor.effective_input_floor_tokens,
+                "after_input_uncached_tokens": usage.input_uncached_tokens,
+                "after_input_cached_tokens": usage.input_cached_tokens,
             }),
         );
     }
@@ -779,6 +830,7 @@ mod tests {
             output_tokens: 5,
             credit_usage: Some(1.0),
             credit_usage_missing: false,
+            credit_input_floor_adjustment: None,
             cache_adjustment: Some(KiroCacheUsageAdjustment {
                 real_input_uncached_tokens: 80,
                 real_input_cached_tokens: 20,
@@ -813,6 +865,7 @@ mod tests {
             output_tokens: 5,
             credit_usage: Some(1.0),
             credit_usage_missing: false,
+            credit_input_floor_adjustment: None,
             cache_adjustment: None,
             upstream_token_usage: None,
         };

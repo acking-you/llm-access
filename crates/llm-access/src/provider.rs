@@ -771,6 +771,8 @@ struct KiroUsageSummary {
     credit_usage: Option<f64>,
     credit_usage_missing: bool,
     cache_adjustment: Option<KiroCacheUsageAdjustment>,
+    credit_input_floor_adjustment:
+        Option<llm_access_kiro::cache_policy::KiroCreditInputFloorAdjustment>,
     upstream_token_usage: Option<llm_access_kiro::wire::TokenUsage>,
 }
 

@@ -1,6 +1,12 @@
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
+mod credit_input_floor;
+pub use credit_input_floor::{
+    credit_input_floor_model_id, KiroCreditInputFloor, KiroCreditInputFloorAdjustment,
+    KiroCreditInputFloorModel, KiroCreditInputFloorOverride, KiroCreditInputFloorPoint,
+};
+
 const BAND_CONTIGUITY_TOLERANCE: f64 = 1e-12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13,6 +19,8 @@ pub struct KiroCachePolicy {
     pub anthropic_cache_creation_input_ratio: f64,
     #[serde(default)]
     pub minimum_cache_hit_rate: KiroMinimumCacheHitRatePolicy,
+    #[serde(default)]
+    pub credit_input_floor: KiroCreditInputFloor,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -63,6 +71,8 @@ pub struct KiroCachePolicyOverride {
     pub anthropic_cache_creation_input_ratio: Option<f64>,
     #[serde(default)]
     pub minimum_cache_hit_rate: Option<KiroMinimumCacheHitRateOverride>,
+    #[serde(default)]
+    pub credit_input_floor: Option<KiroCreditInputFloorOverride>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -111,6 +121,7 @@ pub fn default_kiro_cache_policy() -> KiroCachePolicy {
         high_credit_diagnostic_threshold: 2.0,
         anthropic_cache_creation_input_ratio: 0.0,
         minimum_cache_hit_rate: KiroMinimumCacheHitRatePolicy::default(),
+        credit_input_floor: KiroCreditInputFloor::default(),
     }
 }
 
@@ -159,6 +170,9 @@ pub fn merge_kiro_cache_policy(
         if let Some(value) = minimum.max_input_growth_multiplier {
             merged.minimum_cache_hit_rate.max_input_growth_multiplier = value;
         }
+    }
+    if let Some(floor) = &override_policy.credit_input_floor {
+        floor.apply(&mut merged.credit_input_floor);
     }
     validate_kiro_cache_policy(&merged)?;
     Ok(merged)
@@ -260,6 +274,7 @@ pub fn interpolate_prefix_tree_cache_ratio(
 }
 
 pub fn validate_kiro_cache_policy(policy: &KiroCachePolicy) -> Result<()> {
+    policy.credit_input_floor.validate()?;
     let boost = &policy.small_input_high_credit_boost;
     if boost.target_input_tokens == 0 {
         return Err(anyhow!("small_input_high_credit_boost.target_input_tokens must be positive"));
@@ -367,6 +382,11 @@ pub fn validate_kiro_cache_policy(policy: &KiroCachePolicy) -> Result<()> {
 pub fn validate_kiro_cache_policy_override(
     override_policy: &KiroCachePolicyOverride,
 ) -> Result<()> {
+    if let Some(floor) = &override_policy.credit_input_floor {
+        let mut effective = KiroCreditInputFloor::default();
+        floor.apply(&mut effective);
+        effective.validate()?;
+    }
     if let Some(boost) = override_policy.small_input_high_credit_boost.as_ref() {
         if let Some(value) = boost.target_input_tokens {
             if value == 0 {
@@ -421,6 +441,31 @@ pub fn validate_kiro_cache_policy_override(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_floor_defaults_and_key_override_preserve_existing_cache_policy() {
+        let mut policy = default_kiro_cache_policy();
+        policy.minimum_cache_hit_rate.enabled = true;
+        policy.minimum_cache_hit_rate.ratio = 0.7;
+        let effective = resolve_effective_kiro_cache_policy(
+            &policy,
+            Some(r#"{"credit_input_floor":{"enabled":false}}"#),
+        )
+        .expect("key override");
+        assert!(!effective.credit_input_floor.enabled);
+        assert_eq!(effective.minimum_cache_hit_rate, policy.minimum_cache_hit_rate);
+        assert_eq!(
+            effective.credit_input_floor.model_curves,
+            policy.credit_input_floor.model_curves
+        );
+        let mut old = serde_json::to_value(&policy).expect("serialize");
+        old.as_object_mut()
+            .expect("object")
+            .remove("credit_input_floor");
+        let restored: KiroCachePolicy = serde_json::from_value(old).expect("persisted policy");
+        assert_eq!(restored.credit_input_floor, policy.credit_input_floor);
+        assert_eq!(restored.minimum_cache_hit_rate, policy.minimum_cache_hit_rate);
+    }
 
     #[test]
     fn effective_policy_uses_key_override_for_only_changed_fields() {

@@ -686,6 +686,12 @@ function fieldLabel(key: string): string {
     high_credit_diagnostic_threshold: "高 Credits 诊断阈值",
     anthropic_cache_creation_input_ratio: "Anthropic Cache Creation 输入比例",
     minimum_cache_hit_rate: "最低缓存命中率",
+    credit_input_floor: "积分对应输入 Token 保底",
+    reference: "校准基准说明",
+    model_curves: "模型分布表",
+    points: "积分 / 输入下限数据点",
+    credits: "消耗积分",
+    input_tokens: "输入 Token 下限",
     enabled: "启用",
     ratio: "目标命中率",
     max_input_growth_multiplier: "最大输入增长倍率",
@@ -734,6 +740,8 @@ function collectionItemTemplate(key: string, value: JsonValue[]): JsonObject | n
   if (key === "cache_hit_rate_limits") {
     return { min_context_tokens: 0, max_cache_hit_rate_basis_points: 10_000 };
   }
+  if (key === "points") return { credits: 0, input_tokens: 0 };
+  if (key === "model_curves") return { model: "", points: [{ credits: 0, input_tokens: 0 }, { credits: 1, input_tokens: 100_000 }] };
   const existing = value.find(isObject);
   if (existing) return structuredClone(existing);
   return null;
@@ -1016,6 +1024,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
       return (
         <fieldset className="console-typed-fieldset" key={path.join(".") || "root"}>
           {key ? <legend>{fieldLabel(key)}</legend> : null}
+          {key === "credit_input_floor" ? <small>按模型和积分在相邻数据点之间线性插值；最终输入低于下限时等比例放大，保留当前 Key 的缓存命中率。首点为 0 积分 / 0 Token，后续积分递增、Token 不递减。输出 Token 保持原值；缺失积分或未配置的模型不保底。保存后用于后续请求。</small> : null}
           <div className="console-form-grid">
             {Object.entries(value).map(([childKey, childValue]) => render(childValue, [...path, childKey], childKey))}
           </div>
@@ -1080,10 +1089,11 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     }
     if (isNumericLeaf(key, value, initial)) {
       const display = typeof value === "number" || typeof value === "string" ? value : "";
+      const fractionalPolicyValue = ["credits", "credit_start", "credit_end", "cache_ratio_start", "cache_ratio_end", "high_credit_diagnostic_threshold", "anthropic_cache_creation_input_ratio", "ratio", "max_input_growth_multiplier"].includes(key);
       return (
         <label className="console-form-field" key={path.join(".")}>
           <span>{fieldLabel(key)}</span>
-          <input type="number" value={display} onChange={(event) => set(parseNumberInput(event.target.value))} />
+          <input type="number" step={fractionalPolicyValue ? "any" : undefined} value={display} onChange={(event) => set(parseNumberInput(event.target.value))} />
           {value === null ? <small>留空表示不设置。</small> : null}
         </label>
       );

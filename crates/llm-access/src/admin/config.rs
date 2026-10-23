@@ -15,7 +15,16 @@ struct RuntimeConfigResponse {
     moderation_fallback_additional_targets: Vec<llm_access_core::store::ModerationFallbackTarget>,
 }
 
-fn runtime_config_response(config: AdminRuntimeConfig) -> Response {
+fn runtime_config_response(mut config: AdminRuntimeConfig) -> Response {
+    // Return the same resolved defaults used by dispatch, including new fields
+    // absent from persisted JSON, so operators can edit or disable them.
+    config.kiro_cache_policy_json =
+        match parse_kiro_cache_policy_json(&config.kiro_cache_policy_json)
+            .and_then(|policy| Ok(serde_json::to_string(&policy)?))
+        {
+            Ok(policy) => policy,
+            Err(_) => return internal_error("Invalid Kiro cache policy").into_response(),
+        };
     let moderation_fallback_api_key = config.moderation_fallback_api_key.clone();
     let moderation_fallback_additional_targets =
         config.moderation_fallback_additional_targets.clone();
@@ -28,6 +37,45 @@ fn runtime_config_response(config: AdminRuntimeConfig) -> Response {
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod credit_floor_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn config_read_exposes_floor_defaults_and_update_persists_disable() {
+        let current = AdminRuntimeConfig::default();
+        let response = runtime_config_response(current.clone());
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("response JSON");
+        let mut policy: serde_json::Value = serde_json::from_str(
+            json["kiro_cache_policy_json"]
+                .as_str()
+                .expect("policy string"),
+        )
+        .expect("policy JSON");
+        assert_eq!(policy["credit_input_floor"]["enabled"], true);
+        assert_eq!(
+            policy["credit_input_floor"]["model_curves"]
+                .as_array()
+                .expect("curves")
+                .len(),
+            7
+        );
+        policy["credit_input_floor"]["enabled"] = serde_json::json!(false);
+        let updated = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
+            kiro_cache_policy_json: Some(policy.to_string()),
+            ..Default::default()
+        })
+        .expect("valid update");
+        let parsed =
+            parse_kiro_cache_policy_json(&updated.kiro_cache_policy_json).expect("resolved policy");
+        assert!(!parsed.credit_input_floor.enabled);
+    }
 }
 
 
@@ -462,7 +510,8 @@ pub(crate) fn apply_runtime_config_update(
     let kiro_cache_policy_json = request
         .kiro_cache_policy_json
         .unwrap_or(current.kiro_cache_policy_json);
-    parse_kiro_cache_policy_json(&kiro_cache_policy_json)
+    let kiro_cache_policy_json = parse_kiro_cache_policy_json(&kiro_cache_policy_json)
+        .and_then(|policy| Ok(serde_json::to_string(&policy)?))
         .map_err(|_| bad_request("kiro_cache_policy_json is invalid"))?;
 
     let kiro_context_usage_min_request_tokens = request

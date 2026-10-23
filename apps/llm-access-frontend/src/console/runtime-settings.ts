@@ -97,6 +97,7 @@ const LABELS: Record<string, string> = {
   usage_query_base_url: "用量查询服务地址",
 };
 const DETAILS: Record<string, Omit<FieldMetadata, "label">> = {
+  kiro_cache_policy_json: { description: "包含每 Key 缓存策略与积分对应输入 Token 保底。默认表按 2026-10-22（UTC+8）成功请求的分模型、积分区间输入中位数校准；可修改、关闭，或在 Key 中覆盖。保底只提高最终输入估算，并保留该请求的缓存命中率；不保证每天请求分布或额度相同。" },
   global_request_rpm_limit: { description: "主 API 与 Cursor/Grok 共用滚动 60 秒额度，默认 240。保存后立即生效；HTTP 超限在读取请求体前返回 429；WebSocket 在解析消息前检查。健康检查、管理页面和模型列表不占额度。", min: 1, max: 1000000 },
   max_request_body_bytes: { description: "超限请求直接返回 400；无 Content-Length 时也限制流式读取大小。", min: 1024, max: 256 * 1024 * 1024 },
   dispatch_cache_max_bytes: { description: "单进程选路工作集的内存预算；保存后按 LRU 淘汰账号视图与 token。", min: 8 * 1024 * 1024, max: 1024 * 1024 * 1024 },

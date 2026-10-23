@@ -42,6 +42,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 mod kiro_claude_auto;
+mod kiro_credit_input_floor;
 mod kiro_images;
 mod kiro_low_load;
 
@@ -20621,6 +20622,7 @@ fn kiro_billable_tokens_discounts_cached_input_like_legacy_gateway() {
         output_tokens: 4,
         credit_usage: None,
         credit_usage_missing: false,
+        credit_input_floor_adjustment: None,
         cache_adjustment: None,
         upstream_token_usage: None,
     };
@@ -20722,6 +20724,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
             output_tokens: 3,
             credit_usage: None,
             credit_usage_missing: true,
+            credit_input_floor_adjustment: None,
             cache_adjustment: None,
             upstream_token_usage: None,
         },
@@ -20830,6 +20833,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
             output_tokens: 3,
             credit_usage: None,
             credit_usage_missing: true,
+            credit_input_floor_adjustment: None,
             cache_adjustment: None,
             upstream_token_usage: None,
         },
@@ -20948,6 +20952,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
             output_tokens: 3,
             credit_usage: None,
             credit_usage_missing: true,
+            credit_input_floor_adjustment: None,
             cache_adjustment: None,
             upstream_token_usage: None,
         },
