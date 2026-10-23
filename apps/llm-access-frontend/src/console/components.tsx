@@ -687,6 +687,9 @@ function fieldLabel(key: string): string {
     anthropic_cache_creation_input_ratio: "Anthropic Cache Creation 输入比例",
     minimum_cache_hit_rate: "最低缓存命中率",
     credit_input_floor: "积分对应输入 Token 保底",
+    small_request_burst: "高频小请求取消倍率上限",
+    max_input_tokens: "输入 Token 上限（含缓存）",
+    request_threshold: "窗口内触发请求数",
     reference: "校准基准说明",
     model_curves: "模型分布表",
     points: "积分 / 输入下限数据点",
@@ -1024,7 +1027,8 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
       return (
         <fieldset className="console-typed-fieldset" key={path.join(".") || "root"}>
           {key ? <legend>{fieldLabel(key)}</legend> : null}
-          {key === "credit_input_floor" ? <small>按模型和积分在相邻数据点之间线性插值；最终输入低于下限时等比例放大，保留当前 Key 的缓存命中率。首点为 0 积分 / 0 Token，后续积分递增、Token 不递减。输出 Token 保持原值；缺失积分或未配置的模型不保底。保存后用于后续请求。</small> : null}
+          {key === "credit_input_floor" ? <small>按模型和积分在相邻数据点之间线性插值；输入低于参考值时等比例提高，保留当前 Key 的缓存命中率。最大输入增长倍率以现有 Key 策略处理后的输入为基准，默认 3（最多增加 200%），可设为 1 至 10；设为 1 时普通请求不增加。启用高频小请求规则后，达到阈值的小请求可取消倍率上限，按参考值调整。首点为 0 积分 / 0 Token，后续积分递增、Token 不递减。输出 Token 保持原值；缺失积分或未配置的模型不调整。保存后用于后续请求。</small> : null}
+          {key === "small_request_burst" ? <small>每个 Key 独立统计最近 5 分钟内成功完成、有有效积分和模型曲线的小请求。默认保底前完整输入不超过 3,000 Token，累计 5 次时从该次起取消这类请求的倍率上限；触发数可设为 1 至 10。窗口内计数回落后恢复普通倍率，正常大请求不受影响。单个请求的重试和重复汇总仅计一次。调整目标仍由积分曲线及模型窗口决定；进程重启会清空观察窗口。</small> : null}
           <div className="console-form-grid">
             {Object.entries(value).map(([childKey, childValue]) => render(childValue, [...path, childKey], childKey))}
           </div>

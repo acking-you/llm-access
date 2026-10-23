@@ -46,7 +46,8 @@ use super::{
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
     kiro_timeout::{record_kiro_timeout, KiroTimeoutDiagnostic, KIRO_STREAM_IDLE_TIMEOUT_REASON},
     kiro_usage::{
-        anthropic_usage_json_from_summary_with_policy, build_kiro_usage_summary, record_kiro_usage,
+        anthropic_usage_json_from_summary_with_policy, build_kiro_usage_summary,
+        build_successful_kiro_usage_summary, record_kiro_usage,
     },
     usage_meta::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
@@ -1676,7 +1677,20 @@ pub async fn stream_kiro_upstream_response(
         // Finalization can flush buffered thinking/structured output and update
         // token counts. Both normal recording and Drop use this same final state.
         let mut final_events = guard.stream_ctx.generate_final_events();
-        let usage = guard.current_usage_summary();
+        let usage = build_successful_kiro_usage_summary(
+            &guard.model,
+            KiroUsageInputs {
+                request_input_tokens: guard.stream_ctx.request_input_tokens(),
+                context_input_tokens: guard.stream_ctx.context_input_tokens(),
+                context_usage_min_request_tokens: guard.route.context_usage_min_request_tokens,
+                output_tokens: guard.stream_ctx.final_usage().1,
+                credit_usage: guard.stream_ctx.final_credit_usage().0,
+                credit_usage_missing: guard.stream_ctx.final_credit_usage().1,
+                cache_estimation_enabled: guard.route.cache_estimation_enabled,
+                upstream_token_usage: guard.stream_ctx.upstream_token_usage(),
+            },
+            &guard.cache_ctx,
+        );
         let anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
         for event in &mut final_events {
             if event.event == "message_delta" {
@@ -2415,7 +2429,7 @@ pub(super) async fn non_stream_kiro_turn(
     let _ = stream_ctx.generate_final_events();
     let (_resolved_input_tokens, output_tokens) = stream_ctx.final_usage();
     let (credit_usage, credit_usage_missing) = stream_ctx.final_credit_usage();
-    let usage = build_kiro_usage_summary(
+    let usage = build_successful_kiro_usage_summary(
         &ctx.model,
         KiroUsageInputs {
             request_input_tokens: ctx.request_input_tokens,

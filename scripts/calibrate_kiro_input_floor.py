@@ -92,11 +92,14 @@ def main():
     parser.add_argument("--key-name")
     parser.add_argument("--reference", required=True)
     parser.add_argument("--min-samples", type=int, default=30)
+    parser.add_argument("--max-input-growth-multiplier", type=float, default=3.0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     if args.min_samples < 2:
         parser.error("--min-samples must be >= 2")
+    if not math.isfinite(args.max_input_growth_multiplier) or not 1 <= args.max_input_growth_multiplier <= 10:
+        parser.error("--max-input-growth-multiplier must be finite and between 1 and 10")
     accepted, dropped = samples(json.loads(args.export.read_text()), args.key_name)
     models, report = [], {}
     for model in sorted({row["model"] for row in accepted}):
@@ -105,7 +108,10 @@ def main():
         report[model] = {"samples": len(rows), "knots": knots}
         if points:
             models.append({"model": model, "points": points})
-    args.output.write_text(json.dumps({"enabled": True, "reference": args.reference, "model_curves": models}, indent=2) + "\n")
+    args.output.write_text(json.dumps({"enabled": True, "reference": args.reference,
+                                      "max_input_growth_multiplier": args.max_input_growth_multiplier,
+                                      "small_request_burst": {"enabled": True, "max_input_tokens": 3000, "request_threshold": 5},
+                                      "model_curves": models}, indent=2) + "\n")
     args.report.write_text(json.dumps({"accepted": len(accepted), "dropped": dropped, "models": report}, indent=2) + "\n")
     print(json.dumps({"accepted": len(accepted), "dropped": dropped, "models": len(models)}))
 

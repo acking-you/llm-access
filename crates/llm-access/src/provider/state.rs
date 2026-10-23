@@ -148,6 +148,9 @@ impl ProviderState {
             admin_config_store,
             dispatcher,
             kiro_cache_simulator: Arc::new(KiroCacheSimulator::default()),
+            kiro_credit_floor_bursts: Arc::new(super::kiro_credit_floor_burst::BurstTracker::new(
+                gc_wheel.clone(),
+            )),
             request_limiter: Arc::new(RequestLimiter::default()),
             rpm_limiter: Arc::new(RpmLimiter::default()),
             codex_session_capacity: Arc::new(super::codex_capacity::CodexSessionCapacity::default()),
@@ -258,6 +261,7 @@ impl ProviderState {
             geoip: self.geoip.clone(),
             admin_config_store: Arc::clone(&self.admin_config_store),
             kiro_cache_simulator: Arc::clone(&self.kiro_cache_simulator),
+            kiro_credit_floor_bursts: Arc::clone(&self.kiro_credit_floor_bursts),
             request_limiter: Arc::clone(&self.request_limiter),
             rpm_limiter: Arc::clone(&self.rpm_limiter),
             global_request_limiter: Arc::clone(&self.global_request_limiter),

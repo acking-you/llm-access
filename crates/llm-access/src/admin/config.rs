@@ -59,6 +59,9 @@ mod credit_floor_tests {
         )
         .expect("policy JSON");
         assert_eq!(policy["credit_input_floor"]["enabled"], true);
+        assert_eq!(policy["credit_input_floor"]["max_input_growth_multiplier"], 3.0);
+        assert_eq!(policy["credit_input_floor"]["small_request_burst"]["request_threshold"], 5);
+        assert_eq!(policy["credit_input_floor"]["small_request_burst"]["max_input_tokens"], 3000);
         assert_eq!(
             policy["credit_input_floor"]["model_curves"]
                 .as_array()
@@ -67,6 +70,9 @@ mod credit_floor_tests {
             7
         );
         policy["credit_input_floor"]["enabled"] = serde_json::json!(false);
+        policy["credit_input_floor"]["max_input_growth_multiplier"] = serde_json::json!(2.5);
+        policy["credit_input_floor"]["small_request_burst"]["request_threshold"] =
+            serde_json::json!(4);
         let updated = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
             kiro_cache_policy_json: Some(policy.to_string()),
             ..Default::default()
@@ -75,6 +81,14 @@ mod credit_floor_tests {
         let parsed =
             parse_kiro_cache_policy_json(&updated.kiro_cache_policy_json).expect("resolved policy");
         assert!(!parsed.credit_input_floor.enabled);
+        assert_eq!(parsed.credit_input_floor.max_input_growth_multiplier, 2.5);
+        assert_eq!(
+            parsed
+                .credit_input_floor
+                .small_request_burst
+                .request_threshold,
+            4
+        );
     }
 }
 

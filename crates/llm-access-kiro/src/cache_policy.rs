@@ -5,6 +5,7 @@ mod credit_input_floor;
 pub use credit_input_floor::{
     credit_input_floor_model_id, KiroCreditInputFloor, KiroCreditInputFloorAdjustment,
     KiroCreditInputFloorModel, KiroCreditInputFloorOverride, KiroCreditInputFloorPoint,
+    KiroSmallRequestBurstOverride, KiroSmallRequestBurstPolicy,
 };
 
 const BAND_CONTIGUITY_TOLERANCE: f64 = 1e-12;
@@ -449,10 +450,12 @@ mod tests {
         policy.minimum_cache_hit_rate.ratio = 0.7;
         let effective = resolve_effective_kiro_cache_policy(
             &policy,
-            Some(r#"{"credit_input_floor":{"enabled":false}}"#),
+            Some(r#"{"credit_input_floor":{"enabled":false,"max_input_growth_multiplier":1.25}}"#),
         )
         .expect("key override");
         assert!(!effective.credit_input_floor.enabled);
+        assert_eq!(effective.credit_input_floor.max_input_growth_multiplier, 1.25);
+        assert_eq!(policy.credit_input_floor.max_input_growth_multiplier, 3.0);
         assert_eq!(effective.minimum_cache_hit_rate, policy.minimum_cache_hit_rate);
         assert_eq!(
             effective.credit_input_floor.model_curves,
@@ -465,6 +468,36 @@ mod tests {
         let restored: KiroCachePolicy = serde_json::from_value(old).expect("persisted policy");
         assert_eq!(restored.credit_input_floor, policy.credit_input_floor);
         assert_eq!(restored.minimum_cache_hit_rate, policy.minimum_cache_hit_rate);
+        let custom_burst = resolve_effective_kiro_cache_policy(
+            &policy,
+            Some(r#"{"credit_input_floor":{"small_request_burst":{"request_threshold":3}}}"#),
+        )
+        .expect("partial burst override");
+        assert_eq!(
+            custom_burst
+                .credit_input_floor
+                .small_request_burst
+                .request_threshold,
+            3
+        );
+        assert_eq!(
+            custom_burst
+                .credit_input_floor
+                .small_request_burst
+                .max_input_tokens,
+            3000
+        );
+        assert_eq!(custom_burst.credit_input_floor.max_input_growth_multiplier, 3.0);
+        assert!(resolve_effective_kiro_cache_policy(
+            &policy,
+            Some(r#"{"credit_input_floor":{"small_request_burst":{"request_threshold":11}}}"#)
+        )
+        .is_err());
+        for invalid in [0.9, 10.1] {
+            let override_json =
+                format!(r#"{{"credit_input_floor":{{"max_input_growth_multiplier":{invalid}}}}}"#);
+            assert!(resolve_effective_kiro_cache_policy(&policy, Some(&override_json)).is_err());
+        }
     }
 
     #[test]

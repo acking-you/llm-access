@@ -393,6 +393,7 @@ pub fn build_kiro_cache_context(
         llm_access_kiro::cache_sim::PrefixCacheMatch::default()
     };
     Ok(KiroCacheContext {
+        credit_floor_burst: None,
         policy,
         simulation_config,
         projection,

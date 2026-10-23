@@ -120,6 +120,7 @@ use crate::{
 /// Shared with stream recovery so restarting dispatch cannot replenish retries.
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
+    credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
 }
@@ -517,6 +518,11 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             .flatten(),
     )
     .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
+    cache_ctx.credit_floor_burst = usage_meta
+        .kiro_level_retries
+        .credit_floor_burst
+        .get()
+        .cloned();
     cache_ctx.system_prompt_token_offset = plan
         .model_registry
         .resolve(&plan.configured_model)
@@ -684,6 +690,7 @@ async fn dispatch_kiro_inner(
         geoip,
         admin_config_store,
         kiro_cache_simulator,
+        kiro_credit_floor_bursts,
         request_limiter,
         rpm_limiter,
         global_request_limiter,
@@ -741,6 +748,10 @@ async fn dispatch_kiro_inner(
             .to_string(),
         );
     }
+    usage_meta
+        .kiro_level_retries
+        .credit_floor_burst
+        .get_or_init(|| kiro_credit_floor_bursts.request(key.key_id.clone()));
     let mut thinking_guard_diagnostics = request
         .extensions()
         .get::<super::KiroThinkingGuardDiagnostics>()
@@ -1567,6 +1578,7 @@ async fn dispatch_kiro_inner(
                         geoip,
                         admin_config_store,
                         kiro_cache_simulator: kiro_cache_simulator.clone(),
+                        kiro_credit_floor_bursts: kiro_credit_floor_bursts.clone(),
                         request_limiter: request_limiter.clone(),
                         rpm_limiter: rpm_limiter.clone(),
                         global_request_limiter,
@@ -1994,6 +2006,11 @@ async fn dispatch_kiro_inner(
             system_prompt,
         ) {
             Ok(mut context) => {
+                context.credit_floor_burst = usage_meta
+                    .kiro_level_retries
+                    .credit_floor_burst
+                    .get()
+                    .cloned();
                 context.system_prompt_token_offset = managed_model
                     .as_ref()
                     .map(|model| model.system_prompt_token_offset_policy())

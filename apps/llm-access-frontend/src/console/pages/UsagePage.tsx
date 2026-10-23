@@ -910,7 +910,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (Number.isFinite(multiplier)) badges.push({ label: `input ×${multiplier.toFixed(3)}`, tone: "info" });
   const creditFloor = asObject(diagnostics.kiro_credit_input_floor);
   const floorTokens = numberValue(creditFloor.effective_input_floor_tokens);
-  if (floorTokens > 0) badges.push({ label: `积分保底 ${compactNumber(floorTokens)} input`, tone: "info", title: `计费估算；${text(creditFloor.reference, "")}` });
+  if (floorTokens > 0) badges.push({ label: `积分保底 ${compactNumber(floorTokens)} input${creditFloor.growth_limit_bypassed === true ? " · 高频小请求不限倍率" : creditFloor.growth_limit_applied === true ? " · 倍率封顶" : ""}`, tone: "info", title: `计费估算；${text(creditFloor.reference, "")}` });
 
   const fallback = asObject(diagnostics.kiro_policy_fallback);
   if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {

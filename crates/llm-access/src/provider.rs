@@ -34,6 +34,7 @@ use llm_access_managed_protocol::server::stream_relay as fallback_stream;
 mod kiro_cache_routing;
 mod kiro_capabilities;
 mod kiro_claude_auto;
+mod kiro_credit_floor_burst;
 mod kiro_dispatch;
 mod kiro_error;
 mod kiro_error_disposition;
@@ -323,6 +324,7 @@ pub struct ProviderState {
     admin_config_store: Arc<dyn AdminConfigStore>,
     dispatcher: Arc<dyn ProviderDispatcher>,
     kiro_cache_simulator: Arc<KiroCacheSimulator>,
+    kiro_credit_floor_bursts: Arc<kiro_credit_floor_burst::BurstTracker>,
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
@@ -351,6 +353,7 @@ pub struct ProviderDispatchDeps {
     geoip: GeoIpResolver,
     admin_config_store: Arc<dyn AdminConfigStore>,
     kiro_cache_simulator: Arc<KiroCacheSimulator>,
+    kiro_credit_floor_bursts: Arc<kiro_credit_floor_burst::BurstTracker>,
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
@@ -697,6 +700,7 @@ enum KiroStreamPeekError {
 
 #[derive(Clone)]
 struct KiroCacheContext {
+    credit_floor_burst: Option<Arc<kiro_credit_floor_burst::BurstRequest>>,
     policy: KiroCachePolicy,
     simulation_config: KiroCacheSimulationConfig,
     projection: RuntimePromptProjection,

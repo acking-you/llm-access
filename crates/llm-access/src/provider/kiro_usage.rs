@@ -80,13 +80,45 @@ pub fn build_kiro_usage_summary(
     usage: KiroUsageInputs,
     cache_ctx: &KiroCacheContext,
 ) -> KiroUsageSummary {
+    build_kiro_usage_summary_with_outcome(model, usage, cache_ctx, false)
+}
+
+pub(super) fn build_successful_kiro_usage_summary(
+    model: &str,
+    usage: KiroUsageInputs,
+    cache_ctx: &KiroCacheContext,
+) -> KiroUsageSummary {
+    build_kiro_usage_summary_with_outcome(model, usage, cache_ctx, true)
+}
+
+fn build_kiro_usage_summary_with_outcome(
+    model: &str,
+    usage: KiroUsageInputs,
+    cache_ctx: &KiroCacheContext,
+    successful: bool,
+) -> KiroUsageSummary {
     let mut summary = build_kiro_usage_before_credit_floor(model, usage, cache_ctx);
-    if let Some((uncached, cached, adjustment)) = cache_ctx.policy.credit_input_floor.apply(
+    let floor = &cache_ctx.policy.credit_input_floor;
+    let burst = cache_ctx.credit_floor_burst.as_ref().and_then(|request| {
+        if successful
+            && !summary.credit_usage_missing
+            && floor.lookup(model, summary.credit_usage).is_some()
+        {
+            request.observe_success(
+                &floor.small_request_burst,
+                i64::from(summary.input_uncached_tokens) + i64::from(summary.input_cached_tokens),
+            )
+        } else {
+            request.observation()
+        }
+    });
+    if let Some((uncached, cached, adjustment)) = floor.apply_with_burst(
         model,
         summary.credit_usage,
         summary.credit_usage_missing,
         summary.input_uncached_tokens,
         summary.input_cached_tokens,
+        burst.is_some_and(|observation| observation.triggered),
     ) {
         summary
             .cache_adjustment
@@ -434,10 +466,12 @@ fn kiro_cache_adjustment_routing_diagnostics(
     model: &str,
     usage: KiroUsageSummary,
     policy: &KiroCachePolicy,
+    burst: Option<super::kiro_credit_floor_burst::BurstObservation>,
 ) -> Option<String> {
     if usage.cache_adjustment.is_none()
         && usage.upstream_token_usage.is_none()
         && usage.credit_input_floor_adjustment.is_none()
+        && burst.is_none()
     {
         return existing.map(ToString::to_string);
     }
@@ -445,6 +479,9 @@ fn kiro_cache_adjustment_routing_diagnostics(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
+    if let Some(burst) = burst {
+        diagnostics.insert("kiro_small_request_burst".to_string(), serde_json::json!(burst));
+    }
     if let Some(upstream) = usage.upstream_token_usage {
         diagnostics.insert(
             "kiro_runtime_token_usage".to_string(),
@@ -469,6 +506,10 @@ fn kiro_cache_adjustment_routing_diagnostics(
                 "before_input_uncached_tokens": floor.before_input_uncached_tokens,
                 "before_input_cached_tokens": floor.before_input_cached_tokens,
                 "lookup_input_floor_tokens": floor.lookup_input_floor_tokens,
+                "configured_max_input_growth_multiplier": policy.credit_input_floor.max_input_growth_multiplier,
+                "growth_limit_input_tokens": floor.growth_limit_input_tokens,
+                "growth_limit_applied": floor.growth_limit_applied,
+                "growth_limit_bypassed": floor.growth_limit_bypassed,
                 "effective_input_floor_tokens": floor.effective_input_floor_tokens,
                 "after_input_uncached_tokens": usage.input_uncached_tokens,
                 "after_input_cached_tokens": usage.input_cached_tokens,
@@ -606,6 +647,11 @@ pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()
         record.model,
         record.usage,
         &record.cache_ctx.policy,
+        record
+            .cache_ctx
+            .credit_floor_burst
+            .as_ref()
+            .and_then(|request| request.observation()),
     );
     let event = UsageEvent {
         routing_diagnostics_json,
@@ -843,6 +889,7 @@ mod tests {
             "claude-opus-4-6",
             usage,
             &policy,
+            None,
         )
         .expect("adjustment diagnostics");
         let value: serde_json::Value = serde_json::from_str(&diagnostics).expect("valid json");
@@ -876,6 +923,7 @@ mod tests {
                 "claude-opus-4-6",
                 usage,
                 &policy,
+                None,
             )
             .as_deref(),
             Some(r#"{"selected_account":"kiro-a"}"#),

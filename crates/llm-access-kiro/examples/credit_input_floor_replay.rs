@@ -1,6 +1,6 @@
 //! Offline replay of the production credit-floor function over anonymized rows.
 //! Usage: cargo run -p llm-access-kiro --example credit_input_floor_replay --
-//! rows.json
+//! rows.json [max-input-growth-multiplier]
 
 use std::{env, fs};
 
@@ -15,6 +15,8 @@ struct Sample {
     credit_usage_missing: bool,
     input_uncached_tokens: i32,
     input_cached_tokens: i32,
+    #[serde(default)]
+    small_request_burst: bool,
 }
 
 #[derive(Serialize)]
@@ -22,22 +24,28 @@ struct Adjusted {
     input_uncached_tokens: i32,
     input_cached_tokens: i32,
     applied: bool,
+    growth_limit_applied: bool,
+    growth_limit_bypassed: bool,
 }
 
 fn main() -> Result<()> {
     let path = env::args().nth(1).context("expected sample JSON path")?;
     let rows: Vec<Sample> = serde_json::from_slice(&fs::read(path)?)?;
-    let policy = KiroCreditInputFloor::default();
+    let mut policy = KiroCreditInputFloor::default();
+    if let Some(multiplier) = env::args().nth(2) {
+        policy.max_input_growth_multiplier = multiplier.parse().context("invalid multiplier")?;
+    }
     policy.validate()?;
     let adjusted: Vec<Adjusted> = rows
         .into_iter()
         .map(|row| {
-            let result = policy.apply(
+            let result = policy.apply_with_burst(
                 &row.model,
                 row.credit_usage,
                 row.credit_usage_missing,
                 row.input_uncached_tokens,
                 row.input_cached_tokens,
+                row.small_request_burst,
             );
             let (uncached, cached) = result
                 .map_or((row.input_uncached_tokens, row.input_cached_tokens), |(u, c, _)| (u, c));
@@ -45,6 +53,10 @@ fn main() -> Result<()> {
                 input_uncached_tokens: uncached,
                 input_cached_tokens: cached,
                 applied: result.is_some(),
+                growth_limit_applied: result
+                    .is_some_and(|(_, _, adjustment)| adjustment.growth_limit_applied),
+                growth_limit_bypassed: result
+                    .is_some_and(|(_, _, adjustment)| adjustment.growth_limit_bypassed),
             }
         })
         .collect();
