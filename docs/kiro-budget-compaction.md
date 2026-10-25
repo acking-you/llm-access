@@ -28,10 +28,21 @@ Setting the global trigger to zero does not disable an enabled key's model or
 character budget. Keys with this setting off retain the original 413 behavior.
 
 The token estimate covers the final serialized messages, schemas, nested tool
-arguments/results and separately transported system prompt. Media bytes are
-counted conservatively and never modified. This estimate is not the model's
-exact tokenizer: media-heavy requests can overestimate, and upstream framing
-or tokenization can still reject an estimated fit. The separate native text
+arguments/results and separately transported system prompt. Claude image
+attachments use their decoded dimensions and the documented
+28-by-28 visual patch count after the model's aspect-preserving edge/token
+resize (standard tier: 1568 px / 1568 tokens; Claude 4.7 and newer: 2576 px /
+4784 tokens). Base64 transport strings are excluded from text estimation.
+Headers are read once per compaction and costs are reused across stages;
+image bytes are never changed. Current, historical, and converted tool-result
+images all use the selected model's limits. Invalid image headers produce an
+explicit validation error before compaction. Other native model families and
+document attachments retain their existing conservative estimates.
+
+This estimate is not the model's exact text tokenizer; upstream framing or
+tokenization can still reject an estimated fit. Image counting follows
+[Claude's vision rules](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates).
+The separate native text
 limit remains 1,000,000 Unicode scalar values, using the existing lower-bound
 counter in [the preflight design](kiro-input-content-limit.md).
 
@@ -64,8 +75,8 @@ error normalization is unchanged.
 
 Usage `routing_diagnostics_json.kiro_context_compaction` records the last
 attempt's versioned report: outcome, trigger, budgets, model/window source,
-output/safety reserves, original/final token and character estimates, processing
-time and ordered transformations. Each transformation includes output and pair
+output/safety reserves, original/final token and character estimates, separate
+`estimated_image_tokens`, processing time and ordered transformations. Each transformation includes output and pair
 counts. `summary_model_calls` is always zero for this algorithm. Up to 32 reports
 are retained in `kiro_context_compaction_attempts` for retries/model fallback.
 Reports contain no original tool text or arguments.
@@ -88,3 +99,20 @@ needed output shortening only; one also omitted 72 completed historical tool
 exchanges. The local debug replay took 94–475 ms per request; this is not a
 production latency measurement. Public endpoint verification is performed
 separately during release with a temporary, non-public key.
+
+Offline image-budget replay accepts a Messages request or saved Usage JSON,
+prints only counts/timing and whether the forwarded payload stayed unchanged:
+
+```bash
+CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access \
+  cargo run -p llm-access-kiro --release --locked --jobs 4 \
+  --example budget_compaction_replay -- /tmp/request.json
+```
+
+The two 1672-by-941 PNGs in the 2026-10-25 incident contribute 4080 visual tokens,
+instead of 811151 tokens from counting their Base64 as text. Offline replay of
+the original converted request changed the total estimate from 824014 to 16943
+and verified that the complete forwarded payload was unchanged. Regression
+coverage also checks encoding-size invariance, both resolution tiers, historical media
+through tool-exchange removal, invalid images, real text overflow, and streaming
+and buffered dispatch. Private request payloads are never committed.

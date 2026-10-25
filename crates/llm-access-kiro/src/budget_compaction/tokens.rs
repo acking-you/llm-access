@@ -1,0 +1,463 @@
+//! Budget-only borrowed views keep image transport bytes out of text counting.
+
+use std::io::Cursor;
+
+use base64::Engine as _;
+use serde::Serialize;
+
+use super::{json_tokens, Size};
+use crate::{
+    request_limits::input_content_chars,
+    token::count_tokens,
+    wire::{
+        ConversationState, KiroDocument, KiroImage, Message, UserInputMessage,
+        UserInputMessageContext,
+    },
+};
+
+pub(super) struct Counter {
+    images: Option<(u64, Vec<u64>)>,
+}
+
+impl Counter {
+    pub(super) fn new(state: &ConversationState, model: &str) -> Result<Self, String> {
+        // Other native model families retain their existing estimate until their
+        // own vision-token contracts are implemented.
+        let Some(limits) = claude_limits(model) else {
+            return Ok(Self {
+                images: None,
+            });
+        };
+        let current = image_tokens(&state.current_message.user_input_message.images, limits)?;
+        let history = state
+            .history
+            .iter()
+            .map(|message| match message {
+                Message::User(message) => image_tokens(&message.user_input_message.images, limits),
+                Message::Assistant(_) => Ok(0),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            images: Some((current, history)),
+        })
+    }
+
+    pub(super) fn measure(&self, state: &ConversationState, system_prompt: Option<&str>) -> Size {
+        let mut tokens = system_prompt.map_or(0, count_tokens);
+        tokens = tokens.saturating_add(self.current(&state.current_message.user_input_message));
+        for (index, message) in state.history.iter().enumerate() {
+            tokens = tokens.saturating_add(self.history(index, message));
+        }
+        Size {
+            estimated_input_tokens: tokens,
+            estimated_image_tokens: self.images.as_ref().map_or(0, |(current, history)| {
+                history
+                    .iter()
+                    .fold(*current, |sum, count| sum.saturating_add(*count))
+            }),
+            input_content_chars: input_content_chars(state, system_prompt),
+        }
+    }
+
+    fn current(&self, message: &UserInputMessage) -> u64 {
+        let Some((tokens, _)) = &self.images else { return json_tokens(message) };
+        if message.images.is_empty() {
+            return json_tokens(message);
+        }
+        json_tokens(&UserView {
+            content: &message.content,
+            model_id: &message.model_id,
+            origin: message.origin.as_deref(),
+            user_input_message_context: Some(&message.user_input_message_context),
+            documents: &message.documents,
+            images: image_views(&message.images),
+        })
+        .saturating_add(*tokens)
+    }
+
+    pub(super) fn history(&self, index: usize, message: &Message) -> u64 {
+        let (Some((_, counts)), Message::User(history)) = (&self.images, message) else {
+            return json_tokens(message);
+        };
+        let user = &history.user_input_message;
+        if user.images.is_empty() {
+            return json_tokens(message);
+        }
+        let context = &user.user_input_message_context;
+        let empty_context = context.editor_state.is_none()
+            && context.env_state.is_none()
+            && context.additional_context.is_empty()
+            && context.tools.is_empty()
+            && context.tool_results.is_empty();
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HistoryView<'a> {
+            user_input_message: UserView<'a>,
+        }
+        json_tokens(&HistoryView {
+            user_input_message: UserView {
+                content: &user.content,
+                model_id: &user.model_id,
+                origin: user.origin.as_deref(),
+                user_input_message_context: (!empty_context).then_some(context),
+                documents: &user.documents,
+                images: image_views(&user.images),
+            },
+        })
+        .saturating_add(counts[index])
+    }
+}
+
+// Match the non-image wire fields, including optional history context. The
+// borrowed view neither clones Base64 strings nor changes the forwarded input.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UserView<'a> {
+    content: &'a str,
+    model_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_input_message_context: Option<&'a UserInputMessageContext>,
+    #[serde(skip_serializing_if = "<[KiroDocument]>::is_empty")]
+    documents: &'a [KiroDocument],
+    images: Vec<ImageView<'a>>,
+}
+
+#[derive(Serialize)]
+struct ImageView<'a> {
+    format: &'a str,
+    source: ImageSourceView,
+}
+#[derive(Serialize)]
+struct ImageSourceView {
+    bytes: &'static str,
+}
+
+fn image_views(images: &[KiroImage]) -> Vec<ImageView<'_>> {
+    images
+        .iter()
+        .map(|image| ImageView {
+            format: &image.format,
+            source: ImageSourceView {
+                bytes: "",
+            },
+        })
+        .collect()
+}
+
+fn claude_limits(model: &str) -> Option<(u32, u64)> {
+    let model = model.to_ascii_lowercase();
+    if !model.starts_with("claude-") {
+        return None;
+    }
+    let version = model
+        .find(|c: char| c.is_ascii_digit())
+        .map(|start| {
+            let mut parts = model[start..].split(|c: char| !c.is_ascii_digit());
+            (
+                parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0),
+                parts
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0));
+    Some(if version >= (4, 7) { (2576, 4784) } else { (1568, 1568) })
+}
+
+fn image_tokens(images: &[KiroImage], limits: (u32, u64)) -> Result<u64, String> {
+    let mut total = 0u64;
+    for (index, image) in images.iter().enumerate() {
+        let dimensions = || -> Result<(u32, u32), Box<dyn std::error::Error>> {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(&image.source.bytes)?;
+            // Read dimensions only; never allocate a decoded pixel buffer here.
+            let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(32768);
+            limits.max_image_height = Some(32768);
+            limits.max_alloc = Some(128 * 1024 * 1024);
+            reader.limits(limits);
+            Ok(reader.into_dimensions()?)
+        };
+        let (width, height) = dimensions()
+            .map_err(|error| format!("cannot measure native image {index}: {error}"))?;
+        if width == 0 || height == 0 {
+            return Err(format!("cannot measure native image {index}: zero image dimension"));
+        }
+        total = total.saturating_add(visual_tokens(width, height, limits));
+    }
+    Ok(total)
+}
+
+// https://platform.claude.com/docs/en/build-with-claude/vision-coordinates
+// Count 28px patches after the model's aspect-preserving edge/token resize.
+fn visual_tokens(width: u32, height: u32, (edge, budget): (u32, u64)) -> u64 {
+    let patches = |w: u32, h: u32| u64::from(w.div_ceil(28)) * u64::from(h.div_ceil(28));
+    let fits = |w: u32, h: u32| {
+        w.div_ceil(28) <= edge / 28 && h.div_ceil(28) <= edge / 28 && patches(w, h) <= budget
+    };
+    if fits(width, height) {
+        return patches(width, height);
+    }
+    let (long, short) = (width.max(height), width.min(height));
+    let short_at = |long_edge: u32| {
+        (f64::from(long_edge) * f64::from(short) / f64::from(long))
+            .round_ties_even()
+            .max(1.0) as u32
+    };
+    let (mut lo, mut hi) = (1, long);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid, short_at(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    patches(lo, short_at(lo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        budget_compaction::{compact, Budget},
+        wire::{HistoryUserMessage, ToolResult},
+    };
+
+    fn png(width: u32, height: u32, padding: usize) -> KiroImage {
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .expect("fixture PNG");
+        let mut bytes = bytes.into_inner();
+        // Legal trailing transport bytes change encoding size, not visual input.
+        bytes.resize(bytes.len() + padding, 0);
+        KiroImage::from_base64("png", base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    #[test]
+    fn published_claude_patch_and_resize_examples() {
+        for (width, height, standard, high) in [
+            (200, 200, 64, 64),
+            (1000, 1000, 1296, 1296),
+            (1092, 1092, 1521, 1521),
+            (1920, 1080, 1560, 2691),
+            (2000, 1500, 1564, 3888),
+            (3840, 2160, 1560, 4784),
+            (1672, 941, 1560, 2040),
+        ] {
+            assert_eq!(visual_tokens(width, height, (1568, 1568)), standard);
+            assert_eq!(visual_tokens(width, height, (2576, 4784)), high);
+            assert_eq!(visual_tokens(height, width, (2576, 4784)), high);
+        }
+        assert_eq!(claude_limits("claude-opus-5.5"), Some((2576, 4784)));
+        assert_eq!(claude_limits("claude-4-7-opus"), Some((2576, 4784)));
+        assert_eq!(claude_limits("claude-sonnet-4-6"), Some((1568, 1568)));
+        assert_eq!(claude_limits("gpt-5.4"), None);
+    }
+
+    #[test]
+    fn image_size_is_independent_of_base64_size_and_payload_is_unchanged() {
+        let mut state = ConversationState::new("image-regression");
+        state.current_message.user_input_message.content = "Compare the two images.".into();
+        state.current_message.user_input_message.images = vec![png(1672, 941, 1_400_000); 2];
+        let original = serde_json::to_vec(&state).expect("original");
+        assert!(json_tokens(&state.current_message.user_input_message) > 779_999);
+        let report = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 779_999,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect("compaction");
+        assert_eq!(report.outcome, "within_budget");
+        assert_eq!(report.before.estimated_image_tokens, 4080);
+        assert!(report.before.estimated_input_tokens < 5000);
+        assert!(report.stages.is_empty());
+        assert_eq!(serde_json::to_vec(&state).expect("after"), original);
+        let previous = report.before.estimated_input_tokens;
+        state.current_message.user_input_message.images = vec![png(1672, 941, 0); 2];
+        let counter = Counter::new(&state, "claude-opus-5.5").expect("counter");
+        assert_eq!(counter.measure(&state, None).estimated_input_tokens, previous);
+    }
+
+    #[test]
+    fn history_image_cost_survives_tool_exchange_compaction() {
+        let mut state = super::super::tests::fixture("current result");
+        let mut history = HistoryUserMessage::new("Keep this image.", "claude-opus-5.5");
+        history.user_input_message.images = vec![png(1000, 1000, 100_000)];
+        history
+            .user_input_message
+            .user_input_message_context
+            .tool_results = vec![ToolResult::success("completed", "x".repeat(50_000))];
+        let mut assistant = crate::wire::HistoryAssistantMessage::new("old call");
+        assistant.assistant_response_message.tool_uses =
+            Some(vec![crate::wire::ToolUseEntry::new("completed", "read_file")
+                .with_input(serde_json::json!({"data":"x".repeat(50_000)}))]);
+        state.history.insert(0, Message::Assistant(assistant));
+        state.history.insert(1, Message::User(history));
+        let report = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 3000,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect("compaction");
+        assert_eq!(report.outcome, "compacted");
+        assert_eq!(report.after.estimated_image_tokens, 1296);
+        assert!(report
+            .stages
+            .iter()
+            .any(|stage| stage.removed_exchanges == 1));
+        assert_eq!(
+            report.after.estimated_input_tokens,
+            Counter::new(&state, "claude-opus-5.5")
+                .expect("counter")
+                .measure(&state, None)
+                .estimated_input_tokens
+        );
+        let report = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 1000,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect("compaction");
+        assert_eq!(report.outcome, "cannot_fit", "images still consume the budget");
+        assert_eq!(report.after.estimated_image_tokens, 1296);
+    }
+
+    #[test]
+    fn non_claude_estimates_and_large_text_are_not_discounted() {
+        let mut state = ConversationState::new("text-budget");
+        state.current_message.user_input_message.images = vec![png(28, 28, 100_000)];
+        let count = Counter::new(&state, "gpt-5.4")
+            .expect("counter")
+            .measure(&state, None);
+        assert_eq!(
+            count.estimated_input_tokens,
+            json_tokens(&state.current_message.user_input_message)
+        );
+        state.current_message.user_input_message.content = "x".repeat(4_000_000);
+        let report = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 779_999,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect("compaction");
+        assert_eq!(report.outcome, "cannot_fit");
+        assert!(report.after.estimated_input_tokens > 1_000_000);
+    }
+
+    #[test]
+    fn malformed_image_is_an_explicit_error_before_compaction() {
+        let mut state = ConversationState::new("invalid-image");
+        state.current_message.user_input_message.images =
+            vec![KiroImage::from_base64("png", "bad")];
+        let original = serde_json::to_vec(&state).expect("original");
+        let error = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 779_999,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect_err("invalid image");
+        assert!(error.contains("cannot measure native image 0"));
+        assert_eq!(serde_json::to_vec(&state).expect("after"), original);
+    }
+
+    #[test]
+    fn supported_image_formats_use_dimensions_without_decoding_pixels() {
+        for format in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::Gif,
+            image::ImageFormat::WebP,
+        ] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(280, 140)
+                .write_to(&mut bytes, format)
+                .expect("encoded image");
+            let image = KiroImage::from_base64(
+                format.extensions_str()[0],
+                base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
+            );
+            assert_eq!(image_tokens(&[image], (2576, 4784)).expect("image count"), 50);
+        }
+    }
+
+    #[test]
+    fn converted_nested_tool_images_and_all_other_user_fields_are_counted() {
+        use crate::anthropic::converter::{
+            convert_normalized_request_with_resolved_session, normalize_request,
+            resolve_conversation_id_from_metadata,
+        };
+        let image = png(280, 140, 100_000);
+        let block = serde_json::json!({"type":"image","source":{
+            "type":"base64","media_type":"image/png","data":image.source.bytes}});
+        let request = serde_json::from_value(serde_json::json!({
+            "model":"claude-opus-5", "max_tokens":32,
+            "tools":[{"name":"read_file","description":"read","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":[block]},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call","name":"read_file","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":[block]}]}]
+        })).expect("Messages request");
+        let conversion = convert_normalized_request_with_resolved_session(
+            normalize_request(&request).expect("normalize"),
+            true,
+            resolve_conversation_id_from_metadata(None),
+        )
+        .expect("convert");
+        let mut state = conversion.conversation_state;
+        let user = &mut state.current_message.user_input_message;
+        user.documents
+            .push(KiroDocument::from_base64("document", "pdf", "x".repeat(9000)));
+        user.user_input_message_context.editor_state =
+            Some(serde_json::json!({"text":"e".repeat(9000)}));
+        user.user_input_message_context.env_state =
+            Some(serde_json::json!({"text":"v".repeat(9000)}));
+        let count = Counter::new(&state, "claude-opus-5.5")
+            .expect("counter")
+            .measure(&state, None);
+        assert_eq!(
+            count.estimated_image_tokens, 100,
+            "current tool result and historical user image"
+        );
+        // Compare every non-media field to the original wire serialization.
+        for image in &mut state.current_message.user_input_message.images {
+            image.source.bytes.clear();
+        }
+        for message in &mut state.history {
+            if let Message::User(message) = message {
+                for image in &mut message.user_input_message.images {
+                    image.source.bytes.clear();
+                }
+            }
+        }
+        let text = json_tokens(&state.current_message.user_input_message)
+            + state.history.iter().map(json_tokens).sum::<u64>();
+        assert_eq!(count.estimated_input_tokens, text + 100);
+    }
+}

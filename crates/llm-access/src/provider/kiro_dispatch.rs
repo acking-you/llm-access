@@ -332,7 +332,7 @@ fn compact_native_kiro_request(
     capabilities: &super::kiro_capabilities::KiroRuntimeCapabilities,
     compact_trigger: u64,
     model: &str,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, String> {
     use llm_access_kiro::budget_compaction::{compact, Budget};
     let started = Instant::now();
     let catalog_limit = capabilities
@@ -360,10 +360,15 @@ fn compact_native_kiro_request(
     if compact_trigger > 0 && !request_is_compaction_summary(payload) {
         input_tokens = input_tokens.min(compact_trigger.saturating_sub(1));
     }
-    let report = compact(state, system_prompt, Budget {
-        input_tokens,
-        content_chars: MAX_INPUT_CONTENT_CHARS,
-    });
+    let report = compact(
+        state,
+        system_prompt,
+        Budget {
+            input_tokens,
+            content_chars: MAX_INPUT_CONTENT_CHARS,
+        },
+        model,
+    )?;
     let mut value = serde_json::to_value(report).expect("compaction diagnostics serialize");
     value["model"] = model.into();
     value["context_window_tokens"] = window.into();
@@ -372,7 +377,7 @@ fn compact_native_kiro_request(
     value["budget_source"] =
         if catalog_limit.is_some() { "upstream_catalog" } else { "model_default" }.into();
     value["duration_ms"] = clamp_duration_ms(started.elapsed()).into();
-    value
+    Ok(value)
 }
 
 pub(super) async fn prepare_kiro_policy_fallback_request(
@@ -490,7 +495,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             &capabilities,
             route.compact_trigger_tokens,
             &model,
-        );
+        )?;
         let failed = report["outcome"] == "cannot_fit";
         let count = report["after"]["estimated_input_tokens"]
             .as_u64()
@@ -1912,14 +1917,37 @@ async fn dispatch_kiro_inner(
             .then_some(conversion.system_prompt.as_deref())
             .flatten();
         let request_input_tokens = if key.kiro_context_compaction_enabled {
-            let report = compact_native_kiro_request(
+            let report = match compact_native_kiro_request(
                 &mut conversation_state,
                 system_prompt,
                 &payload,
                 &capabilities,
                 route.compact_trigger_tokens,
                 &effective_model,
-            );
+            ) {
+                Ok(report) => report,
+                Err(message) => {
+                    let status = StatusCode::BAD_REQUEST;
+                    record_kiro_pre_dispatch_failure_response(
+                        KiroPreDispatchFailureRecord {
+                            control_store: control_store.as_ref(),
+                            key: &key,
+                            endpoint: public_path,
+                            model: Some(&effective_model),
+                            status,
+                            meta: &mut usage_meta,
+                        },
+                        "kiro_context_compaction_invalid_image",
+                        &message,
+                    )
+                    .await;
+                    return KiroDispatchOutcome::Response(kiro_json_error(
+                        status,
+                        "invalid_request_error",
+                        &message,
+                    ));
+                },
+            };
             let message = (report["outcome"] == "cannot_fit").then(|| {
                 "Prompt is too long: protected instructions, user content, media or pending tool \
                  calls cannot fit the model context window after automatic budget compaction. \
@@ -4395,7 +4423,8 @@ mod compaction_gate_tests {
             &capabilities,
             780_000,
             "claude-opus-5.5",
-        );
+        )
+        .expect("valid budget");
         assert_eq!(report["context_window_tokens"], 1_000_000);
         assert_eq!(report["output_reserve_tokens"], 128_000);
         assert_eq!(report["safety_reserve_tokens"], 8192);
@@ -4408,7 +4437,8 @@ mod compaction_gate_tests {
             &capabilities,
             0,
             "claude-opus-5.5",
-        );
+        )
+        .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 863_808);
         capabilities
             .model
@@ -4425,7 +4455,8 @@ mod compaction_gate_tests {
             &capabilities,
             780_000,
             "fallback",
-        );
+        )
+        .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 63_808);
     }
 

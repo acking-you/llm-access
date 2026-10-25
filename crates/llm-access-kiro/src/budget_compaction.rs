@@ -6,12 +6,14 @@
 //! historical tool exchanges may subsequently be removed. Current calls stay
 //! paired with their results. Failure to fit is explicit, never silent success.
 
+mod tokens;
+
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
 use crate::{
-    request_limits::{input_content_chars, message_content_chars},
+    request_limits::message_content_chars,
     token::count_tokens,
     wire::{ConversationState, Message, ToolResult},
 };
@@ -30,6 +32,9 @@ pub struct Budget {
 pub struct Size {
     /// Estimated tokens, including tools, nested arguments/results and media.
     pub estimated_input_tokens: u64,
+    /// Visual tokens for Claude image attachments, excluding their transport
+    /// encoding.
+    pub estimated_image_tokens: u64,
     /// Same Unicode-character lower bound used by the native hard preflight.
     pub input_content_chars: usize,
 }
@@ -83,18 +88,13 @@ fn json_tokens(value: &impl Serialize) -> u64 {
     count_tokens(&serde_json::to_string(value).expect("native wire JSON serialization"))
 }
 
-/// Estimate the complete converted input; opaque media is counted
-/// conservatively.
-pub fn measure(state: &ConversationState, system_prompt: Option<&str>) -> Size {
-    let mut tokens = system_prompt.map_or(0, count_tokens);
-    tokens = tokens.saturating_add(json_tokens(&state.current_message.user_input_message));
-    for message in &state.history {
-        tokens = tokens.saturating_add(json_tokens(message));
-    }
-    Size {
-        estimated_input_tokens: tokens,
-        input_content_chars: input_content_chars(state, system_prompt),
-    }
+/// Estimate the converted input using the selected model's image rules.
+pub fn measure(
+    state: &ConversationState,
+    system_prompt: Option<&str>,
+    model: &str,
+) -> Result<Size, String> {
+    Ok(tokens::Counter::new(state, model)?.measure(state, system_prompt))
 }
 
 #[derive(Clone, Copy)]
@@ -169,8 +169,12 @@ pub fn compact(
     state: &mut ConversationState,
     system_prompt: Option<&str>,
     budget: Budget,
-) -> Report {
-    let before = measure(state, system_prompt);
+    model: &str,
+) -> Result<Report, String> {
+    // Images are immutable during compaction. Inspect their headers once, then
+    // reuse their costs while tool output and completed exchanges are reduced.
+    let counter = tokens::Counter::new(state, model)?;
+    let before = counter.measure(state, system_prompt);
     let mut report = Report {
         version: 1,
         outcome: "within_budget",
@@ -182,7 +186,7 @@ pub fn compact(
         summary_model_calls: 0,
     };
     if before.fits(budget) {
-        return report;
+        return Ok(report);
     }
     if before.estimated_input_tokens > budget.input_tokens {
         report.triggers.push("input_tokens");
@@ -304,7 +308,7 @@ pub fn compact(
         }
         // Re-measure at stage boundaries: component estimates are not exactly
         // additive because short-string overhead and JSON framing differ.
-        report.after = measure(state, system_prompt);
+        report.after = counter.measure(state, system_prompt);
         stage.after = report.after;
         if stage.shortened_results > 0 {
             report.stages.push(stage);
@@ -334,8 +338,9 @@ pub fn compact(
             if report.after.fits(budget) {
                 break;
             }
-            let previous_tokens = json_tokens(&state.history[call_index])
-                .saturating_add(json_tokens(&state.history[result_index]));
+            let previous_tokens = counter
+                .history(call_index, &state.history[call_index])
+                .saturating_add(counter.history(result_index, &state.history[result_index]));
             let previous_chars = message_content_chars(&state.history[call_index])
                 .saturating_add(message_content_chars(&state.history[result_index]));
             if let Message::Assistant(message) = &mut state.history[call_index] {
@@ -368,8 +373,8 @@ pub fn compact(
                 .after
                 .estimated_input_tokens
                 .saturating_sub(previous_tokens)
-                .saturating_add(json_tokens(&state.history[call_index]))
-                .saturating_add(json_tokens(&state.history[result_index]));
+                .saturating_add(counter.history(call_index, &state.history[call_index]))
+                .saturating_add(counter.history(result_index, &state.history[result_index]));
             report.after.input_content_chars = report
                 .after
                 .input_content_chars
@@ -378,14 +383,14 @@ pub fn compact(
                 .saturating_add(message_content_chars(&state.history[result_index]));
             stage.removed_exchanges += 1;
         }
-        report.after = measure(state, system_prompt);
+        report.after = counter.measure(state, system_prompt);
         stage.after = report.after;
         if stage.removed_exchanges > 0 {
             report.stages.push(stage);
         }
     }
     report.outcome = if report.after.fits(budget) { "compacted" } else { "cannot_fit" };
-    report
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -393,7 +398,7 @@ mod tests {
     use super::*;
     use crate::wire::{HistoryAssistantMessage, HistoryUserMessage, ToolUseEntry};
 
-    fn fixture(output: &str) -> ConversationState {
+    pub(super) fn fixture(output: &str) -> ConversationState {
         let mut state = ConversationState::new("conversation");
         state.current_message.user_input_message.content =
             "Never delete user data. Continue.".into();
@@ -425,7 +430,9 @@ mod tests {
     fn within_budget_is_byte_for_byte_unchanged() {
         let mut state = fixture("normal result");
         let original = serde_json::to_vec(&state).expect("wire");
-        let report = compact(&mut state, Some("system instructions"), budget(1_000_000));
+        let report =
+            compact(&mut state, Some("system instructions"), budget(1_000_000), "claude-opus-5.5")
+                .expect("compaction");
         assert_eq!(report.outcome, "within_budget");
         assert!(report.stages.is_empty());
         assert_eq!(serde_json::to_vec(&state).expect("wire"), original);
@@ -435,7 +442,9 @@ mod tests {
     fn huge_current_result_preserves_pair_status_utf8_and_user_instructions() {
         let mut state = fixture(&format!("BEGIN{}END", "中文😀".repeat(400_000)));
         let original_history = serde_json::to_vec(&state.history).expect("history");
-        let report = compact(&mut state, Some("system instructions"), budget(1_000_000));
+        let report =
+            compact(&mut state, Some("system instructions"), budget(1_000_000), "claude-opus-5.5")
+                .expect("compaction");
         assert_eq!(report.outcome, "compacted");
         assert_eq!(report.summary_model_calls, 0);
         assert_eq!(serde_json::to_vec(&state.history).expect("history"), original_history);
@@ -458,7 +467,9 @@ mod tests {
         assert!(report.after.input_content_chars <= 1_000_000);
         assert_eq!(
             report.after.estimated_input_tokens,
-            measure(&state, Some("system instructions")).estimated_input_tokens
+            measure(&state, Some("system instructions"), "claude-opus-5.5")
+                .expect("measure")
+                .estimated_input_tokens
         );
     }
 
@@ -472,7 +483,8 @@ mod tests {
             .push(ToolResult::success("old", "x".repeat(100_000)));
         state.history.insert(0, Message::User(old));
         let current = serde_json::to_vec(&state.current_message).expect("current");
-        let report = compact(&mut state, None, budget(10_000));
+        let report =
+            compact(&mut state, None, budget(10_000), "claude-opus-5.5").expect("compaction");
         assert_eq!(report.outcome, "compacted");
         assert_eq!(report.stages.len(), 1);
         assert_eq!(report.stages[0].operation, "shorten_old_tool_outputs");
@@ -493,7 +505,8 @@ mod tests {
             .push(ToolResult::success("old", "written"));
         state.history.insert(1, Message::Assistant(assistant));
         state.history.insert(2, Message::User(old));
-        let report = compact(&mut state, None, budget(5_000));
+        let report =
+            compact(&mut state, None, budget(5_000), "claude-opus-5.5").expect("compaction");
         assert_eq!(report.outcome, "compacted");
         assert_eq!(report.stages.last().expect("stage").removed_exchanges, 1);
         let json = serde_json::to_string(&state).expect("wire");
@@ -515,7 +528,9 @@ mod tests {
                 .input = serde_json::json!({"data":"x".repeat(100_000)});
         }
         let original = serde_json::to_vec(&state).expect("wire");
-        let report = compact(&mut state, Some(&"system".repeat(10_000)), budget(5_000));
+        let report =
+            compact(&mut state, Some(&"system".repeat(10_000)), budget(5_000), "claude-opus-5.5")
+                .expect("compaction");
         assert_eq!(report.outcome, "cannot_fit");
         assert_eq!(serde_json::to_vec(&state).expect("wire"), original);
     }
@@ -532,10 +547,16 @@ mod tests {
                 .name = "AskUserQuestion".into();
         }
         let original = serde_json::to_vec(&state).expect("wire");
-        let report = compact(&mut state, None, Budget {
-            input_tokens: 1000,
-            content_chars: 1_000_000,
-        });
+        let report = compact(
+            &mut state,
+            None,
+            Budget {
+                input_tokens: 1000,
+                content_chars: 1_000_000,
+            },
+            "claude-opus-5.5",
+        )
+        .expect("compaction");
         assert_eq!(report.outcome, "cannot_fit");
         assert_eq!(report.triggers, vec!["input_tokens"]);
         assert_eq!(serde_json::to_vec(&state).expect("wire"), original);

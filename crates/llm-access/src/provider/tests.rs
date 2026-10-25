@@ -21418,6 +21418,82 @@ fn without_usage_id(mut body: serde_json::Value) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn kiro_budget_compaction_counts_images_without_base64_inflation() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("upstream lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream);
+    let store = Arc::new(RecordingControlStore::default());
+    store
+        .kiro_context_compaction_enabled
+        .store(true, Ordering::SeqCst);
+    let state = super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let mut png = SAMPLE_PNG_BYTES.to_vec();
+    png.resize(1_400_000, 0);
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}});
+    for stream in [false, true] {
+        let body = json!({"model":"claude-opus-5", "max_tokens":128, "stream":stream,
+            "messages":[{"role":"user","content":[image,image,{"type":"text","text":"Describe both images."}]}]});
+        let response = super::provider_entry(
+            state.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request"),
+        )
+        .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+    wait_for_usage_event_count(&store, 2).await;
+    {
+        let requests = captured.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 2);
+        for request in requests.iter() {
+            let images = request.body["conversationState"]["currentMessage"]["userInputMessage"]
+                ["images"]
+                .as_array()
+                .expect("forwarded images");
+            assert_eq!(images.len(), 2);
+            assert!(images.iter().all(|image| image["source"]["bytes"] == data));
+        }
+    }
+    for event in store.usage_events.lock().expect("events").iter() {
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let report = &diagnostics["kiro_context_compaction"];
+        assert_eq!(report["outcome"], "within_budget");
+        assert!(
+            report["before"]["estimated_image_tokens"]
+                .as_u64()
+                .expect("image tokens")
+                > 0
+        );
+        assert!(
+            report["before"]["estimated_input_tokens"]
+                .as_u64()
+                .expect("tokens")
+                < 10_000
+        );
+        assert_eq!(report["stages"], json!([]));
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
 async fn kiro_budget_compaction_handles_large_tool_results_and_protected_input() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
