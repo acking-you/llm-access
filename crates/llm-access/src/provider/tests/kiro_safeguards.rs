@@ -486,6 +486,8 @@ async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_at
         (429, "retry-after", "60", true, 1),
         (401, "retry-after", "0", true, 1),
         (429, "retry-after", "0", false, 3),
+        (500, "retry-after", "0", false, 3),
+        (503, "retry-after", "0", false, 3),
     ] {
         super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let captures = Arc::new(Mutex::new(Vec::new()));
@@ -569,6 +571,15 @@ async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_at
             assert_eq!(usage["safeguard_usage"]["usage_missing"], true);
         } else {
             assert_eq!(result[0]["status"]["tool_uses"]["a"]["type"], "unavailable");
+            assert_eq!(result[0]["status"]["tool_uses"]["a"]["reason"], "error");
+            let last = calls
+                .as_array()
+                .expect("attempt ledger")
+                .last()
+                .expect("attempt");
+            assert_eq!(last["status_code"], status);
+            assert_eq!(last["attempt"], expected_calls);
+            assert_eq!(last["outcome"], "error");
         }
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         server.abort();

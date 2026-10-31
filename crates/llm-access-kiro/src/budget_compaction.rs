@@ -103,7 +103,10 @@ struct Location {
     result: usize,
 }
 
-fn result_mut(state: &mut ConversationState, location: Location) -> &mut ToolResult {
+fn result_mut(
+    state: &mut ConversationState,
+    location: Location,
+) -> Result<&mut ToolResult, String> {
     let context = match location.history {
         None => {
             &mut state
@@ -111,12 +114,17 @@ fn result_mut(state: &mut ConversationState, location: Location) -> &mut ToolRes
                 .user_input_message
                 .user_input_message_context
         },
-        Some(index) => match &mut state.history[index] {
-            Message::User(message) => &mut message.user_input_message.user_input_message_context,
-            Message::Assistant(_) => unreachable!("locations only reference user results"),
+        Some(index) => {
+            let Some(Message::User(message)) = state.history.get_mut(index) else {
+                return Err("compaction result location does not refer to a user message".into());
+            };
+            &mut message.user_input_message.user_input_message_context
         },
     };
-    &mut context.tool_results[location.result]
+    context
+        .tool_results
+        .get_mut(location.result)
+        .ok_or_else(|| "compaction result location is out of bounds".into())
 }
 
 fn protected_tool(name: &str) -> bool {
@@ -278,7 +286,7 @@ pub fn compact(
             if report.after.fits(budget) {
                 break;
             }
-            let result = result_mut(state, location);
+            let result = result_mut(state, location)?;
             let previous_tokens = json_tokens(result);
             let previous_chars = result_chars(result);
             let mut changed = false;
@@ -424,6 +432,39 @@ mod tests {
             input_tokens: u64::MAX,
             content_chars: chars,
         }
+    }
+
+    #[test]
+    fn invalid_result_locations_return_errors_without_changing_request() {
+        let mut state = fixture("original tool result");
+        let before = serde_json::to_vec(&state).expect("wire");
+        for location in [
+            Location {
+                history: Some(1),
+                result: 0,
+            }, // assistant message
+            Location {
+                history: Some(99),
+                result: 0,
+            }, // absent history
+            Location {
+                history: Some(0),
+                result: 0,
+            }, // user without results
+            Location {
+                history: None,
+                result: 99,
+            }, // absent current result
+        ] {
+            assert!(result_mut(&mut state, location).is_err());
+            assert_eq!(serde_json::to_vec(&state).expect("wire"), before);
+        }
+        let result = result_mut(&mut state, Location {
+            history: None,
+            result: 0,
+        })
+        .expect("current result");
+        assert_eq!(result.tool_use_id, "call");
     }
 
     #[test]

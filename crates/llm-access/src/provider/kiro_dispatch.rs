@@ -2963,7 +2963,10 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
 ) -> Result<KiroPeekedStream, KiroRouteFailure> {
     let mut response = initial_response;
     let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
-    for retry in 0..=max_retries {
+    let mut attempts = 0;
+    loop {
+        let retry = attempts;
+        attempts += 1;
         match peek_kiro_stream(response, route.stream_idle_timeout_ms, ctx.usage_meta).await {
             Ok(stream) => {
                 if kiro_chunk_contains_content_length_exceeded(&stream.buffered_prefix) {
@@ -3085,7 +3088,8 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                 ));
             },
             Err(KiroStreamPeekError::TokenIdleTimeout)
-                if retry < KIRO_FIRST_EVENT_IDLE_MAX_RETRIES
+                if retry < max_retries
+                    && retry < KIRO_FIRST_EVENT_IDLE_MAX_RETRIES
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
             {
                 record_kiro_timeout(ctx.usage_meta, KiroTimeoutDiagnostic {
@@ -3164,7 +3168,6 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
             },
         }
     }
-    unreachable!("bounded kiro empty stream retry loop should return")
 }
 
 async fn prepare_kiro_non_stream_response_for_route(
@@ -3176,7 +3179,10 @@ async fn prepare_kiro_non_stream_response_for_route(
     let mut retry_budget = super::kiro_stream_retry::KiroStreamRetryBudget::default();
     let mut response = initial_response;
     let max_retries = KIRO_EMPTY_STREAM_MAX_RETRIES;
-    for retry in 0..=max_retries {
+    let mut attempts = 0;
+    loop {
+        let retry = attempts;
+        attempts += 1;
         let status = response.status();
         let version = response.version();
         let headers = response.headers().clone();
@@ -3320,7 +3326,6 @@ async fn prepare_kiro_non_stream_response_for_route(
         *buffered.headers_mut() = headers;
         return Ok(buffered.into());
     }
-    unreachable!("bounded Kiro non-stream preparation loop should return")
 }
 
 #[derive(Debug, Clone, Copy)]

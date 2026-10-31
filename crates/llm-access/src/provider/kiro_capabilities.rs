@@ -702,7 +702,8 @@ async fn send_list_available_models(
     access_token: &str,
     auth: &llm_access_kiro::auth_file::KiroAuthRecord,
 ) -> anyhow::Result<reqwest::Response> {
-    for attempt in 1..=CONTROL_PLANE_MAX_ATTEMPTS {
+    let mut attempt = 1;
+    loop {
         let request = add_kiro_control_plane_headers(
             client
                 .get(url)
@@ -720,18 +721,18 @@ async fn send_list_available_models(
                 let retryable =
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 let body = response.text().await.unwrap_or_default();
-                if !retryable || attempt == CONTROL_PLANE_MAX_ATTEMPTS {
+                if !retryable || attempt >= CONTROL_PLANE_MAX_ATTEMPTS {
                     bail!("Kiro List-Available-Models failed: {status} {body}");
                 }
             },
-            Err(err) if attempt == CONTROL_PLANE_MAX_ATTEMPTS => {
+            Err(err) if attempt >= CONTROL_PLANE_MAX_ATTEMPTS => {
                 return Err(err).context("request Kiro List-Available-Models");
             },
             Err(_) => {},
         }
         tokio::time::sleep(CONTROL_PLANE_RETRY_BASE_DELAY * attempt as u32).await;
+        attempt += 1;
     }
-    unreachable!("control-plane attempt loop always returns on its final attempt")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -839,6 +840,57 @@ mod tests {
             value["output_config"] = serde_json::json!({"effort": effort});
         }
         serde_json::from_value(value).expect("adaptive request")
+    }
+
+    #[tokio::test]
+    async fn model_catalog_retry_exhaustion_returns_last_error_and_stops() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        use axum::{http::StatusCode, Router};
+        for (status, expected_calls) in [
+            (StatusCode::INTERNAL_SERVER_ERROR, 3),
+            (StatusCode::TOO_MANY_REQUESTS, 3),
+            (StatusCode::UNAUTHORIZED, 1),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let app = Router::new().fallback(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                async move { (status, "catalog failure fixture") }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url =
+                format!("http://{}/List-Available-Models", listener.local_addr().expect("address"));
+            let server =
+                tokio::spawn(
+                    async move { axum::serve(listener, app).await.expect("fixture server") },
+                );
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("fixture client");
+            let error = super::send_list_available_models(
+                &client,
+                &url,
+                &[],
+                "fixture-token",
+                &llm_access_kiro::auth_file::KiroAuthRecord {
+                    machine_id: Some("a".repeat(64)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("terminal error");
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            assert!(error.to_string().contains(status.as_str()));
+            assert!(error.to_string().contains("catalog failure fixture"));
+            server.abort();
+        }
     }
 
     #[test]

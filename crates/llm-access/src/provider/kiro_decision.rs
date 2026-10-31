@@ -150,7 +150,8 @@ async fn call<P: DecisionPolicy>(
 ) -> Result<P::Decision, DecisionError> {
     let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
     let invocation_id = uuid::Uuid::new_v4().to_string();
-    for number in 1..=MAX_ATTEMPTS {
+    let mut number = 1;
+    loop {
         let result = call_attempt(
             client,
             policy,
@@ -164,7 +165,7 @@ async fn call<P: DecisionPolicy>(
         )
         .await;
         let entry = usage.attempts.last().expect("attempt recorded");
-        if number == MAX_ATTEMPTS
+        if number >= MAX_ATTEMPTS
             || entry.failure_kind != Some(DecisionError::Upstream)
             || entry.upstream_called != Some(true)
             || !matches!(entry.status_code, 429 | 500 | 502 | 503 | 504)
@@ -185,8 +186,8 @@ async fn call<P: DecisionPolicy>(
             return result;
         }
         tokio::time::sleep(delay).await;
+        number += 1;
     }
-    unreachable!("bounded attempts return")
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap, body: &Value) -> Option<u64> {
