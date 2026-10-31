@@ -7,6 +7,10 @@ const count = (value: unknown) => typeof value === "number" ? value.toLocaleStri
 const duration = (value: unknown) => typeof value === "number" ? value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(2)} s` : "未记录";
 
 export function UsageDecisions({ safeguards }: { safeguards: JsonObject }) {
+  if (safeguards.synthetic_response === true) return <section className="console-usage-section console-decisions" aria-label="Claude Code 工具判定直接允许">
+    <h3>Claude Code 工具判定直接允许</h3>
+    <p>此 Key 启用了直接允许，对 {count(safeguards.tool_count)} 个工具调用返回允许；未调用判定模型，也没有新增判定用量。</p>
+  </section>;
   const runs = decisionRuns(safeguards);
   if (!runs.length) return null;
   const calls = runs.flatMap(run => run.calls);

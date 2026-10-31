@@ -705,6 +705,8 @@ pub(crate) struct ReviewQueueActionRequest {
 pub(crate) struct CreateLlmGatewayKeyRequest {
     #[serde(default)]
     kiro_context_compaction_enabled: bool,
+    #[serde(default)]
+    kiro_claude_auto_approve_enabled: bool,
     #[serde(default = "default_true")]
     kiro_low_load_routing_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
@@ -821,6 +823,8 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     kiro_thinking_guard_enabled: Option<bool>,
     #[serde(default)]
     kiro_context_compaction_enabled: Option<bool>,
+    #[serde(default)]
+    kiro_claude_auto_approve_enabled: Option<bool>,
     #[serde(default)]
     kiro_low_load_routing_enabled: Option<bool>,
     #[serde(default)]

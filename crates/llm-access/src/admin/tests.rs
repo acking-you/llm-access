@@ -239,6 +239,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         kiro_latency_routing_enabled: None,
         kiro_thinking_guard_enabled: None,
         kiro_context_compaction_enabled: None,
+        kiro_claude_auto_approve_enabled: None,
         kiro_low_load_routing_enabled: None,
         kiro_cache_policy_override_json: None,
         kiro_billable_model_multipliers_override_json: None,
@@ -303,6 +304,7 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         kiro_latency_routing_enabled: true,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
+        kiro_claude_auto_approve_enabled: false,
         kiro_low_load_routing_enabled: true,
         kiro_cache_policy_override_json: policy_override_json,
         kiro_billable_model_multipliers_override_json: None,
@@ -593,6 +595,21 @@ fn normalize_key_patch_accepts_kiro_thinking_guard_toggle() {
     let patch = normalize_key_patch(request).expect("thinking guard toggle");
 
     assert_eq!(patch.kiro_thinking_guard_enabled, Some(true));
+}
+
+#[test]
+fn kiro_auto_approval_defaults_off_and_is_patchable() {
+    let create: CreateLlmGatewayKeyRequest = serde_json::from_value(serde_json::json!({
+        "name": "test", "quota_billable_limit": 0
+    }))
+    .expect("create request");
+    assert!(!create.kiro_claude_auto_approve_enabled);
+    for enabled in [true, false] {
+        let mut request = empty_key_patch_request();
+        request.kiro_claude_auto_approve_enabled = Some(enabled);
+        let patch = normalize_kiro_key_patch(request).expect("Kiro key patch");
+        assert_eq!(patch.kiro_claude_auto_approve_enabled, Some(enabled));
+    }
 }
 
 #[test]

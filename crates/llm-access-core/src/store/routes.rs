@@ -108,6 +108,9 @@ pub struct AuthenticatedKey {
     pub kiro_thinking_guard_enabled: bool,
     /// Enable deterministic native Kiro request budget compaction.
     pub kiro_context_compaction_enabled: bool,
+    /// Return synthetic approvals for Claude Code safeguard and legacy
+    /// classifier requests.
+    pub kiro_claude_auto_approve_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
     /// Whether an AI-reviewed moderation rejection falls back to the global

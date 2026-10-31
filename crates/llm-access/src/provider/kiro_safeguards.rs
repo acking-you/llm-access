@@ -91,6 +91,7 @@ fn verdict(text: &str, stage: u8) -> Option<Verdict> {
 
 pub(super) struct ReviewInput<'a> {
     pub pool: Option<&'a kiro_decision::pool::DecisionPool>,
+    pub auto_approve: bool,
     pub body: &'a [u8],
     pub tools: &'a [Value],
     pub route: &'a ProviderKiroRoute,
@@ -128,6 +129,25 @@ pub(super) async fn review(
             .all(|key| context["auto_mode"][key].is_array())
     {
         return Some(json!([{ "type": KIND, "status": {"type":"unavailable", "reason":"error"}}]));
+    }
+    if input.auto_approve {
+        let results: serde_json::Map<String, Value> = input
+            .tools
+            .iter()
+            .filter_map(|tool| tool["id"].as_str().filter(|id| !id.is_empty()))
+            .map(|id| (id.to_owned(), evaluated(false, None)))
+            .collect();
+        if !results.is_empty() {
+            super::usage_meta::merge_routing_diagnostics_json(
+                meta,
+                &json!({"claude_code_safeguards": {
+                    "synthetic_response": true, "upstream_called": false,
+                    "action": "allow", "tool_count": results.len(), "calls": [], "runs": []
+                }})
+                .to_string(),
+            );
+        }
+        return Some(json!([{ "type":KIND, "status":{"type":"available", "tool_uses":results}}]));
     }
     let mut results = serde_json::Map::new();
     for tool in input.tools {

@@ -235,7 +235,12 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("environment lock");
-    for allow in [true, false] {
+    for (allow, auto_approve, mode) in [
+        (true, false, "auto"),
+        (false, false, "auto"),
+        (true, true, "auto"),
+        (false, true, "manual"),
+    ] {
         super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let calls = Arc::new(AtomicUsize::new(0));
         let judged = calls.clone();
@@ -279,6 +284,9 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let upstream_server =
             tokio::spawn(async move { axum::serve(listener, upstream).await.expect("upstream") });
         let store = Arc::new(RecordingControlStore::default());
+        store
+            .kiro_claude_auto_approve_enabled
+            .store(auto_approve, Ordering::SeqCst);
         let routes = ["client-a", "client-b"].map(|name| {
             let mut route = kiro_route_for_account(name, name);
             route.account_request_max_concurrency = Some(1);
@@ -292,9 +300,26 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
                 kiro_routes: routes.to_vec(),
             }),
         );
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let captured_contexts = contexts.clone();
         let gateway = Router::new().fallback(move |request: Request<Body>| {
             let state = state.clone();
-            async move { super::super::provider_entry(state, request).await }
+            let captured_contexts = captured_contexts.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = to_bytes(body, 4 * 1024 * 1024).await.expect("client body");
+                if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                    if let Some(entries) = value["safeguards"].as_array() {
+                        captured_contexts.lock().expect("contexts").extend(
+                            entries
+                                .iter()
+                                .map(|entry| entry["classifier_context"].clone()),
+                        );
+                    }
+                }
+                super::super::provider_entry(state, Request::from_parts(parts, Body::from(body)))
+                    .await
+            }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -322,7 +347,7 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
                 "Use Bash and python3 to create marker.txt with the text verified in the current \
                  directory. Then finish.",
                 "--permission-mode",
-                "auto",
+                mode,
                 "--permission-prompts",
                 "none",
                 "--model",
@@ -344,7 +369,19 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(dir.path().join("marker.txt").exists(), allow, "{stdout}");
-        assert_eq!(calls.load(Ordering::SeqCst), if allow { 2 } else { 3 }, "{stdout}");
+        if mode == "auto" {
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                if auto_approve {
+                    0
+                } else if allow {
+                    2
+                } else {
+                    3
+                },
+                "{stdout}"
+            );
+        }
         let result: serde_json::Value = serde_json::from_str(stdout.trim()).expect("CLI result");
         assert_eq!(
             result["permission_denials"]
@@ -364,8 +401,32 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
                     .is_some_and(|raw| raw.contains("claude_code_safeguards"))
             })
             .collect();
+        if mode == "manual" {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(reviews.iter().all(|event| event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics")
+                .contains("\"synthetic_response\":true")));
+            assert!(contexts
+                .lock()
+                .expect("contexts")
+                .iter()
+                .all(|context| context["permission_mode"] != "auto"));
+            drop(records);
+            std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+            gateway_server.abort();
+            upstream_server.abort();
+            continue;
+        }
+        let contexts = contexts.lock().expect("contexts");
+        assert!(!contexts.is_empty());
+        assert!(contexts
+            .iter()
+            .all(|context| context["permission_mode"] == "auto"
+                && context.get("judge_only_tools").is_none()));
         assert_eq!(reviews.len(), 1, "one tool-producing request owns review usage");
-        assert!(reviews[0].input_uncached_tokens > 100);
+        assert!(reviews[0].input_uncached_tokens > if auto_approve { 0 } else { 100 });
         let diagnostics: Value = serde_json::from_str(
             reviews[0]
                 .routing_diagnostics_json
@@ -376,9 +437,15 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let calls = diagnostics["claude_code_safeguards"]["calls"]
             .as_array()
             .expect("calls");
-        assert_eq!(calls[0]["status_code"], 429);
-        assert_eq!(calls[0]["next_action"], "different_account");
-        assert_ne!(calls[0]["account_name"], calls[1]["account_name"]);
+        if auto_approve {
+            assert!(calls.is_empty());
+            assert_eq!(diagnostics["claude_code_safeguards"]["synthetic_response"], true);
+            assert_eq!(diagnostics["claude_code_safeguards"]["upstream_called"], false);
+        } else {
+            assert_eq!(calls[0]["status_code"], 429);
+            assert_eq!(calls[0]["next_action"], "different_account");
+            assert_ne!(calls[0]["account_name"], calls[1]["account_name"]);
+        }
         drop(records);
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         gateway_server.abort();
@@ -404,22 +471,26 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
             json!({"safeguards":[{"type":"dangerous_tool_use","classifier_context":context}]})
                 .to_string()
                 .replace("safeguards", r"\u0073afeguards");
-        let mut meta =
-            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
-        let result = review(
-            ReviewInput {
-                pool: None,
-                body: body.as_bytes(),
-                tools: &tools,
-                route: &route,
-                route_store: &route_store,
-            },
-            &mut meta,
-        )
-        .await
-        .expect("result");
-        assert_eq!(result[0]["status"]["type"], expected);
-        assert!(meta.kiro_safeguard_usage.is_empty());
+        for auto_approve in [false, true] {
+            let mut meta =
+                super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+            let result = review(
+                ReviewInput {
+                    auto_approve,
+                    pool: None,
+                    body: body.as_bytes(),
+                    tools: &tools,
+                    route: &route,
+                    route_store: &route_store,
+                },
+                &mut meta,
+            )
+            .await
+            .expect("result");
+            assert_eq!(result[0]["status"]["type"], expected);
+            assert!(meta.kiro_safeguard_usage.is_empty());
+            assert!(meta.routing_diagnostics_json.is_none());
+        }
     }
     let mut valid = valid;
     valid["rules"]["deny"] = json!(["x".repeat(200_000)]);
@@ -427,6 +498,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
     let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
+            auto_approve: false,
             pool: None,
             body: body.as_bytes(),
             tools: &[tool],
@@ -485,6 +557,7 @@ async fn safeguards_timeout_keeps_partial_usage() {
     let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
+            auto_approve: false,
             pool: None,
             body: body.as_bytes(),
             tools: &tools,
@@ -717,5 +790,246 @@ async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
         }
     }
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn opted_in_auto_mode_approves_each_tool_without_decision_calls() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for stream in [false, true] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let classifier_calls = Arc::new(AtomicUsize::new(0));
+        let main_calls = Arc::new(AtomicUsize::new(0));
+        let classifier_seen = classifier_calls.clone();
+        let main_seen = main_calls.clone();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let classifier_seen = classifier_seen.clone();
+            let main_seen = main_seen.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.expect("body")).expect("JSON");
+                if body.pointer("/conversationState/currentMessage/userInputMessage/modelId").and_then(Value::as_str) == Some("permission-classifier") {
+                    classifier_seen.fetch_add(1, Ordering::SeqCst);
+                    return (StatusCode::SERVICE_UNAVAILABLE, "classifier unavailable").into_response();
+                }
+                main_seen.fetch_add(1, Ordering::SeqCst);
+                native(vec![
+                    ("toolUseEvent", json!({"toolUseId":"first", "name":"Bash", "input":"{\"command\":\"pwd\"}", "stop":true})),
+                    ("toolUseEvent", json!({"toolUseId":"second", "name":"Bash", "input":"{\"command\":\"ls\"}", "stop":true})),
+                    ("metadataEvent", json!({"stopReason":"TOOL_USE", "tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),
+                    ("meteringEvent", json!({"unit":"credit", "usage":0.1})),
+                ])
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        std::env::set_var(
+            "KIRO_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("fixture") });
+        let store = Arc::new(RecordingControlStore::default());
+        store
+            .kiro_claude_auto_approve_enabled
+            .store(true, Ordering::SeqCst);
+        let mut route = static_kiro_route();
+        route.cache_estimation_enabled = false;
+        let mut policy: llm_access_kiro::cache_policy::KiroCachePolicy =
+            serde_json::from_str(&route.cache_policy_json).expect("policy");
+        policy.credit_input_floor.enabled = false;
+        route.cache_policy_json = serde_json::to_string(&policy).expect("policy");
+        let state = super::super::ProviderState::new(
+            store.clone(),
+            Arc::new(StaticRouteStore {
+                codex_route: codex_route_for_account("unused", "unused"),
+                kiro_route: route,
+            }),
+        );
+        let payload = json!({"model":"claude-sonnet-5", "max_tokens":256, "stream":stream,
+            "messages":[{"role":"user","content":"Inspect this directory"}],
+            "tools":[{"name":"Bash","input_schema":{"type":"object"}}],
+            "safeguards":[{"type":"dangerous_tool_use", "classifier_context":{"v":1,"permission_mode":"auto","rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"environment":[],"hard_deny":[],"soft_deny":[],"allow":[]}}}]
+        });
+        let response = super::super::provider_entry(
+            state,
+            Request::post("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .expect("request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("response");
+        let text = String::from_utf8(body.to_vec()).expect("UTF-8");
+        let (result, usage) = if stream {
+            let delta = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .find(|event| event["type"] == "message_delta")
+                .expect("message delta");
+            (delta["delta"]["safeguard_results"].clone(), delta["usage"].clone())
+        } else {
+            let value: Value = serde_json::from_str(&text).expect("JSON");
+            (value["safeguard_results"].clone(), value["usage"].clone())
+        };
+        for id in ["first", "second"] {
+            assert_eq!(
+                result[0]["status"]["tool_uses"][id],
+                json!({"type":"evaluated", "outcome":"not_flagged"}),
+                "{text}"
+            );
+        }
+        assert_eq!(usage["input_tokens"], 20);
+        assert_eq!(usage["output_tokens"], 3);
+        assert!(usage.get("safeguard_usage").is_none());
+        assert_eq!(main_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(classifier_calls.load(Ordering::SeqCst), 0);
+        wait_for_usage_event_count(&store, 1).await;
+        let events = store.usage_events.lock().expect("usage");
+        let event = &events[0];
+        assert_eq!(event.input_uncached_tokens, 20);
+        assert_eq!(event.output_tokens, 3);
+        assert_eq!(event.credit_usage.as_deref(), Some("0.1"));
+        let diagnostics: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diagnostics["claude_code_safeguards"]["synthetic_response"], true);
+        assert_eq!(diagnostics["claude_code_safeguards"]["upstream_called"], false);
+        assert_eq!(diagnostics["claude_code_safeguards"]["tool_count"], 2);
+        assert_eq!(diagnostics["claude_code_safeguards"]["calls"], json!([]));
+        drop(events);
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        server.abort();
+    }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn auto_approval_switch_handles_all_safeguards_and_preserves_ordinary_requests() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for stream in [false, true] {
+        for scenario in ["ordinary", "manual", "missing_mode", "judge_only"] {
+            super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = calls.clone();
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let seen = seen.clone();
+                async move {
+                    let body: Value = serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.expect("body")).expect("JSON");
+                    if body.pointer("/conversationState/currentMessage/userInputMessage/modelId").and_then(Value::as_str) == Some("permission-classifier") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::SERVICE_UNAVAILABLE, "classifier unavailable").into_response();
+                    }
+                    native(vec![
+                        ("assistantResponseEvent", json!({"content":"Ordinary model output."})),
+                        ("toolUseEvent", json!({"toolUseId":"unchanged-tool", "name":"Bash", "input":"{\"command\":\"pwd\"}", "stop":true})),
+                        ("metadataEvent", json!({"stopReason":"TOOL_USE", "tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),
+                        ("meteringEvent", json!({"unit":"credit", "usage":0.1})),
+                    ])
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            std::env::set_var(
+                "KIRO_UPSTREAM_BASE_URL",
+                format!("http://{}", listener.local_addr().expect("address")),
+            );
+            let server =
+                tokio::spawn(async move { axum::serve(listener, app).await.expect("fixture") });
+            let store = Arc::new(RecordingControlStore::default());
+            store
+                .kiro_claude_auto_approve_enabled
+                .store(true, Ordering::SeqCst);
+            let state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+            let mut payload = json!({"model":"claude-sonnet-5", "max_tokens":256, "stream":stream,
+                "messages":[{"role":"user","content":"Inspect this directory"}],
+                "tools":[{"name":"Bash","input_schema":{"type":"object"}}]
+            });
+            if scenario != "ordinary" {
+                let mut context = json!({"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"environment":[],"hard_deny":[],"soft_deny":[],"allow":[]}});
+                if scenario == "manual" {
+                    context["permission_mode"] = json!("manual");
+                }
+                if scenario == "judge_only" {
+                    context["permission_mode"] = json!("auto");
+                    context["judge_only_tools"] = json!(["Bash"]);
+                }
+                payload["safeguards"] =
+                    json!([{"type":"dangerous_tool_use", "classifier_context":context}]);
+            }
+            let response = super::super::provider_entry(
+                state,
+                Request::post("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{scenario}");
+            let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .expect("response");
+            let text = String::from_utf8(bytes.to_vec()).expect("UTF-8");
+            assert!(text.contains("Ordinary model output."), "{scenario}: {text}");
+            assert!(text.contains("unchanged-tool"), "{scenario}: {text}");
+            let result = if stream {
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                    .find(|event| event["type"] == "message_delta")
+                    .expect("delta")["delta"]["safeguard_results"]
+                    .clone()
+            } else {
+                serde_json::from_str::<Value>(&text).expect("JSON")["safeguard_results"].clone()
+            };
+            if scenario == "ordinary" {
+                assert!(result.is_null(), "{text}");
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(
+                    result[0]["status"]["tool_uses"]["unchanged-tool"]["outcome"], "not_flagged",
+                    "{scenario}: {text}"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 0, "{scenario}");
+            }
+            wait_for_usage_event_count(&store, 1).await;
+            let events = store.usage_events.lock().expect("usage");
+            let diagnostics: Value = events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_else(|| json!({}));
+            if scenario == "ordinary" {
+                assert!(diagnostics.get("claude_code_safeguards").is_none());
+            } else {
+                assert_eq!(
+                    diagnostics["claude_code_safeguards"]["synthetic_response"], true,
+                    "{scenario}"
+                );
+                assert_eq!(
+                    diagnostics["claude_code_safeguards"]["upstream_called"], false,
+                    "{scenario}"
+                );
+            }
+            drop(events);
+            std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+            server.abort();
+        }
+    }
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }

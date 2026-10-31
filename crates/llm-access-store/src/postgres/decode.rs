@@ -211,6 +211,9 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
             kiro_context_compaction_enabled: row
                 .get_optional_bool("kiro_context_compaction_enabled")
                 .unwrap_or(false),
+            kiro_claude_auto_approve_enabled: row
+                .get_optional_bool("kiro_claude_auto_approve_enabled")
+                .unwrap_or(false),
             kiro_low_load_routing_enabled: row
                 .get_optional_bool("kiro_low_load_routing_enabled")
                 .unwrap_or(true),
@@ -318,6 +321,7 @@ pub fn admin_key_from_bundle(bundle: &KeyBundle) -> AdminKey {
         kiro_latency_routing_enabled: bundle.route.kiro_latency_routing_enabled,
         kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: bundle.route.kiro_context_compaction_enabled,
+        kiro_claude_auto_approve_enabled: bundle.route.kiro_claude_auto_approve_enabled,
         kiro_low_load_routing_enabled: bundle.route.kiro_low_load_routing_enabled,
         kiro_cache_policy_override_json: bundle.route.kiro_cache_policy_override_json.clone(),
         kiro_billable_model_multipliers_override_json: bundle

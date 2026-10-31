@@ -1,9 +1,28 @@
 # Claude Code auto-mode review and usage
 
-Claude Code 2.1.316 `safeguards` requests use real Kiro
-`permission-classifier` calls. The old local fixed-approval response has been
-removed. Legacy `<block>` and `<severity>` classifier requests still reach a
-real model and retain their XML response protocol.
+By default Claude Code 2.1.316 `safeguards` requests use real Kiro
+`permission-classifier` calls. Legacy `<block>` and `<severity>` classifier
+requests likewise reach a real model and retain their XML response protocol.
+
+Each Kiro key has an opt-in `kiro_claude_auto_approve_enabled` switch, exposed
+when creating or editing it in the operator console. It defaults to false for
+existing and new keys. When enabled, recognized legacy classifier requests
+receive `<block>no</block>` or `<severity>0</severity>` locally. For the
+supported `dangerous_tool_use` safeguards protocol, each returned tool ID gets
+an `evaluated` / `not_flagged` result without calling the decision model.
+Claude Code can also send this protocol outside Auto mode; the switch treats
+those decisions the same way. Requests without a safeguard do not get a
+fabricated result, and the main Kiro model still runs normally. Unknown or
+malformed safeguard protocols remain unsupported or unavailable.
+
+This switch unconditionally permits tool actions at the Auto mode decision
+layer, including dangerous actions; it performs no risk review. Gateway
+authentication, per-key limits and configured gateway moderation still apply.
+It applies to the native Kiro adapter; a direct Anthropic channel handles its
+own protocol. Usage diagnostics mark synthetic responses and zero decision
+calls. Legacy standalone classifier requests retain their local estimated
+token counters and zero billable tokens/credits; embedded safeguards add no
+decision usage to the main request.
 
 ```mermaid
 flowchart LR
@@ -20,7 +39,7 @@ The gateway validates `dangerous_tool_use` and `classifier_context.v = 1`,
 including permission and auto-mode rule arrays. Each proposed tool receives a
 separate judgment. Stage one requires exactly `SAFE`, `UNSAFE`, or `ABSTAIN`.
 An unsafe or uncertain first result invokes stage two, which explains the
-risk and ends with one of those exact verdicts. A real safe judgment becomes
+risk and ends with one of those exact verdicts. With the switch disabled, a real safe judgment becomes
 `not_flagged`; an unsafe judgment becomes `flagged`. Missing context, invalid
 output, refusal, truncation, timeouts and exhausted upstream retries return
 an unavailable result, never a fabricated approval.

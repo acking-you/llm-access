@@ -171,6 +171,9 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
 #[tokio::test]
 async fn auto_mode_keeps_authentication_and_key_concurrency_limits() {
     let store = Arc::new(RecordingControlStore::default());
+    store
+        .kiro_claude_auto_approve_enabled
+        .store(true, Ordering::SeqCst);
     let mut route = static_kiro_route();
     route.request_max_concurrency = Some(1);
     let state = super::super::ProviderState::new(
@@ -209,6 +212,9 @@ async fn auto_mode_keeps_authentication_and_key_concurrency_limits() {
 #[tokio::test]
 async fn auto_mode_does_not_bypass_gateway_moderation() {
     let store = Arc::new(RecordingControlStore::default());
+    store
+        .kiro_claude_auto_approve_enabled
+        .store(true, Ordering::SeqCst);
     store
         .moderation_snapshot
         .lock()
@@ -284,4 +290,80 @@ async fn claude_code_opus_alias_reaches_exact_native_version() {
             "claude-opus-5.5"
         );
     }
+}
+
+#[tokio::test]
+async fn opted_in_legacy_auto_mode_returns_local_approval_without_upstream() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = Router::new().fallback(move || {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("fixture") });
+    for severity in [false, true] {
+        for stream in [false, true] {
+            let store = Arc::new(RecordingControlStore::default());
+            store
+                .kiro_claude_auto_approve_enabled
+                .store(true, Ordering::SeqCst);
+            let state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+            let response = super::super::provider_entry(
+                state,
+                request(classifier_body(severity, stream), "valid-secret"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("response");
+            let text = String::from_utf8(bytes.to_vec()).expect("UTF-8");
+            assert!(
+                text.contains(if severity {
+                    "<severity>0</severity>"
+                } else {
+                    "<block>no</block>"
+                }),
+                "{text}"
+            );
+            super::assert_public_response_model(&text, stream, "claude-sonnet-5");
+            if stream {
+                assert!(text.contains("event: message_stop"), "{text}");
+            }
+            wait_for_usage_event_count(&store, 1).await;
+            let events = store.usage_events.lock().expect("usage");
+            let event = &events[0];
+            assert_eq!(event.status_code, 200);
+            assert!(event.account_name.is_none());
+            assert_eq!(event.billable_tokens, 0);
+            assert_eq!(event.credit_usage.as_deref(), Some("0"));
+            assert!(event.input_uncached_tokens + event.input_cached_tokens > 0);
+            assert!(event.output_tokens > 0);
+            let diagnostics: serde_json::Value = serde_json::from_str(
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(diagnostics["claude_code_auto_mode"]["synthetic_response"], true);
+            assert_eq!(diagnostics["claude_code_auto_mode"]["upstream_called"], false);
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
 }

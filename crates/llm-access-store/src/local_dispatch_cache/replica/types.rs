@@ -152,6 +152,9 @@ pub struct KeyDispatchEntry {
     pub kiro_thinking_guard_enabled: bool,
     /// Enable deterministic native Kiro request budget compaction.
     pub kiro_context_compaction_enabled: bool,
+    /// Return synthetic approvals for Claude Code safeguard and legacy
+    /// classifier requests.
+    pub kiro_claude_auto_approve_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
     /// Route strategy storage string.
@@ -188,6 +191,7 @@ impl KeyDispatchEntry {
             codex_account_rpm_exempt: self.codex_account_rpm_exempt,
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
             kiro_context_compaction_enabled: self.kiro_context_compaction_enabled,
+            kiro_claude_auto_approve_enabled: self.kiro_claude_auto_approve_enabled,
             kiro_low_load_routing_enabled: self.kiro_low_load_routing_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
             codex_fallback: self.policy.codex_fallback.clone(),

@@ -479,6 +479,7 @@ async fn decision_pool_cooling_exhaustion_sends_nothing_and_keeps_diagnostics() 
     let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
+            auto_approve: false,
             pool: Some(&pool),
             body: body.as_bytes(),
             tools: &[json!({"id":"unavailable-action","name":"Bash","input":{"command":"pwd"}})],

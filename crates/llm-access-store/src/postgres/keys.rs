@@ -44,7 +44,8 @@ impl PostgresControlRepository {
                  COALESCE(r.codex_strip_encrypted_content, FALSE),
                     COALESCE(r.reasoning_mode, 'default'), \
                  COALESCE(r.kiro_context_compaction_enabled, FALSE),
-                 COALESCE(r.kiro_low_load_routing_enabled, TRUE)
+                 COALESCE(r.kiro_low_load_routing_enabled, TRUE),
+                 COALESCE(r.kiro_claude_auto_approve_enabled, FALSE)
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -81,6 +82,7 @@ impl PostgresControlRepository {
                 codex_account_rpm_exempt: row.get(11),
                 kiro_thinking_guard_enabled: row.get(9),
                 kiro_context_compaction_enabled: row.get(19),
+                kiro_claude_auto_approve_enabled: row.get(21),
                 kiro_low_load_routing_enabled: row.get(20),
                 moderation_fallback_enabled: row.get(10),
                 codex_fallback: serde_json::from_str(
@@ -154,6 +156,7 @@ impl PostgresControlRepository {
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                     r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
@@ -222,6 +225,7 @@ impl PostgresControlRepository {
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                     r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
@@ -366,6 +370,7 @@ impl PostgresControlRepository {
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                     r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
@@ -451,6 +456,7 @@ impl PostgresControlRepository {
                         r.kiro_latency_routing_enabled,
                         r.kiro_thinking_guard_enabled,
                         r.kiro_context_compaction_enabled,
+                        r.kiro_claude_auto_approve_enabled,
                         r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                         r.kiro_cache_policy_override_json,
                         r.kiro_billable_model_multipliers_override_json,
@@ -680,6 +686,7 @@ impl PostgresControlRepository {
                     page_keys.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                     page_keys.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     page_keys.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    page_keys.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     page_keys.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                     page_keys.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
@@ -763,6 +770,7 @@ impl PostgresControlRepository {
                     r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                     r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                     r.kiro_anthropic_upstream_pool_mode
                         AS kiro_anthropic_upstream_pool_mode,
@@ -878,13 +886,13 @@ impl PostgresControlRepository {
                     kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
                  cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode, \
                  codex_strip_encrypted_content, reasoning_mode, kiro_context_compaction_enabled, \
-                 kiro_low_load_routing_enabled
+                 kiro_low_load_routing_enabled, kiro_claude_auto_approve_enabled
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
                     COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
-                 $36, $37, $38, $39, $40
+                 $36, $37, $38, $39, $40, $41
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -940,7 +948,8 @@ impl PostgresControlRepository {
                     codex_fast_mode = EXCLUDED.codex_fast_mode,
                     codex_strip_encrypted_content = EXCLUDED.codex_strip_encrypted_content,
                     kiro_context_compaction_enabled = EXCLUDED.kiro_context_compaction_enabled,
-                    kiro_low_load_routing_enabled = EXCLUDED.kiro_low_load_routing_enabled",
+                    kiro_low_load_routing_enabled = EXCLUDED.kiro_low_load_routing_enabled,
+                    kiro_claude_auto_approve_enabled = EXCLUDED.kiro_claude_auto_approve_enabled",
                 &[
                     &route.key_id,
                     &route.route_strategy,
@@ -982,6 +991,7 @@ impl PostgresControlRepository {
                     &route.reasoning_mode.as_str(),
                     &route.kiro_context_compaction_enabled,
                     &route.kiro_low_load_routing_enabled,
+                    &route.kiro_claude_auto_approve_enabled,
                 ],
             )
             .await
@@ -1158,6 +1168,7 @@ impl AdminKeyStore for PostgresControlRepository {
                 r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
                 r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
                     r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
+                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
                     r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
                 r.kiro_anthropic_upstream_pool_mode
                     AS kiro_anthropic_upstream_pool_mode,
@@ -1285,6 +1296,7 @@ impl AdminKeyStore for PostgresControlRepository {
             kiro_latency_routing_enabled: true,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
+            kiro_claude_auto_approve_enabled: key.kiro_claude_auto_approve_enabled,
             kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,
@@ -1471,6 +1483,9 @@ impl AdminKeyStore for PostgresControlRepository {
         }
         if let Some(value) = patch.kiro_context_compaction_enabled {
             bundle.route.kiro_context_compaction_enabled = value;
+        }
+        if let Some(value) = patch.kiro_claude_auto_approve_enabled {
+            bundle.route.kiro_claude_auto_approve_enabled = value;
         }
         if let Some(value) = patch.kiro_thinking_guard_enabled {
             bundle.route.kiro_thinking_guard_enabled = value;

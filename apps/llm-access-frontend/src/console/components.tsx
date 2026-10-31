@@ -624,6 +624,7 @@ function fieldLabel(key: string): string {
     kiro_latency_routing_enabled: "Kiro 延迟路由",
     kiro_thinking_guard_enabled: "Kiro Thinking Guard",
     kiro_context_compaction_enabled: "原生 Kiro 自动预算压缩（无需模型摘要）",
+    kiro_claude_auto_approve_enabled: "Claude Code 工具判定直接允许（不经判定模型，含危险操作）",
     clear_last_error: "清除最近错误",
     proxy_url: "完整 Proxy URL",
     proxy_username: "代理用户名",
@@ -1019,6 +1020,7 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     if (key === "reasoning_mode") return <label className="console-form-field" key={path.join(".")}><span>思考策略</span><select value={typeof value === "string" ? value : "default"} onChange={event => set(event.target.value)}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>限制上限保留更低等级和关闭思考，将更高等级与预算降低到 Key 上限，默认 medium；仅作默认值保留客户端等级、预算和关闭思考；跟随客户端不补充等级；强制覆盖替换所有思考设置。</small></label>;
     if (key === "reasoning_effort") return <label className="console-form-field" key={path.join(".")}><span>思考等级</span><select disabled={isObject(props.value) && props.value.reasoning_mode === "passthrough"} value={typeof value === "string" ? value : "medium"} onChange={event => set(event.target.value)}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>{isObject(props.value) && "reasoning_mode" in props.value ? "按所选思考策略生效。" : "始终按 Key 配置执行，覆盖客户端思考等级。"}</small></label>;
     if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>托管账号缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 80} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 80%。仅补充 Cursor / Antigravity 未报告的缓存计数；上游明确返回的数值（包括 0）优先。</small></label>;
+    if (key === "kiro_claude_auto_approve_enabled") return <label className="console-form-field" key={path.join(".")}><span><input type="checkbox" checked={value === true} onChange={event => set(event.target.checked)} /> Claude Code 工具判定直接允许</span><small>默认关闭。开启后原生 Kiro 不调用判定模型，Auto mode 和其他权限模式的同类工具判定（包括危险操作）直接返回允许；网关内容审核仍按 Key 配置执行。</small></label>;
     if (key === "codex_fallback" && isObject(value)) return <CodexFallbackEditor key={path.join(".")} provider={isObject(props.value) && "kiro_context_compaction_enabled" in props.value ? "kiro" : "codex"} value={value} onChange={set} />;
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
       return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;

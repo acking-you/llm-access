@@ -1482,6 +1482,7 @@ mod tests {
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
+            kiro_claude_auto_approve_enabled: false,
             kiro_low_load_routing_enabled: true,
         };
         assert!(reject_key(&active).is_none());
@@ -1531,6 +1532,7 @@ mod tests {
             codex_account_rpm_exempt: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
+            kiro_claude_auto_approve_enabled: false,
             kiro_low_load_routing_enabled: true,
         };
         let request = crate::request::parse_image_request(

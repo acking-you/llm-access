@@ -891,8 +891,10 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 
   const review = reviewPresentation(row, diagnostics);
   const safeguards = asObject(diagnostics.claude_code_safeguards);
+  const legacyAutoMode = asObject(diagnostics.claude_code_auto_mode);
   const decisionGroups = decisionRuns(safeguards);
   const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
+  if (safeguards.synthetic_response === true || legacyAutoMode.synthetic_response === true) badges.push({ label: "Claude Code 判定 · 直接允许", tone: "warning", title: "此 Key 配置为直接允许，未调用判定模型。" });
   if (decisionGroups.length) badges.push({ label: `Auto mode · ${decisionGroups.reduce((sum, run) => sum + run.calls.length, 0)} 次尝试${decisionSwitches ? ` · ${decisionSwitches} 次换号` : ""}`, tone: decisionSwitches ? "warning" : "info", title: "判定用量已合并到本请求，详情展示账号重试链、停止原因与每次消耗。" });
   if (review) {
     const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";

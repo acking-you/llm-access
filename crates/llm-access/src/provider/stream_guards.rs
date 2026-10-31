@@ -1700,6 +1700,7 @@ pub async fn stream_kiro_upstream_response(
             let review = super::kiro_safeguards::review(super::kiro_safeguards::ReviewInput {
                 body: &client_request_body, tools: &review_tools, route: &guard.route,
                 route_store: &route_store, pool: Some(&decision_pool),
+                auto_approve: guard.key.kiro_claude_auto_approve_enabled,
             }, &mut guard.usage_meta);
             tokio::pin!(review);
             let mut ping = tokio::time::interval(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
@@ -2498,6 +2499,7 @@ pub(super) async fn non_stream_kiro_turn(
             route: &ctx.route,
             route_store: &ctx.route_store,
             pool: Some(&ctx.decision_pool),
+            auto_approve: ctx.key.kiro_claude_auto_approve_enabled,
         },
         &mut usage_meta,
     )
