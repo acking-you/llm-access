@@ -46,6 +46,7 @@ mod kiro_credit_input_floor;
 mod kiro_images;
 mod kiro_low_load;
 mod kiro_safeguards;
+mod kiro_safeguards_live;
 
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
@@ -1631,6 +1632,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         activity_key_id: None,
         structured_review_context: None,
         kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     }
 }
@@ -20770,6 +20772,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         activity_key_id: None,
         structured_review_context: None,
         kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -20880,6 +20883,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         activity_key_id: None,
         structured_review_context: None,
         kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -21000,6 +21004,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         activity_key_id: None,
         structured_review_context: None,
         kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -21078,6 +21083,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         activity_key_id: None,
         structured_review_context: None,
         kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 

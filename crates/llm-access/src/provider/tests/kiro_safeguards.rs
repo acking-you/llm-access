@@ -77,6 +77,7 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
             let store = Arc::new(RecordingControlStore::default());
             let mut route = static_kiro_route();
             route.cache_estimation_enabled = false;
+            route.account_request_rpm_limit = 1;
             let mut policy: llm_access_kiro::cache_policy::KiroCachePolicy =
                 serde_json::from_str(&route.cache_policy_json).expect("policy");
             policy.credit_input_floor.enabled = false;
@@ -89,6 +90,7 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
                 }),
             );
             let activity = state.request_activity.clone();
+            let rpm = state.rpm_limiter.clone();
             let payload = json!({"model":"claude-sonnet-5","max_tokens":256,"stream":stream,
                 "messages":[{"role":"user","content":"Create an empty marker in this test directory."}],
                 "tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}],
@@ -133,6 +135,7 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
             }
             assert_eq!(count.load(Ordering::SeqCst), expected_calls);
             assert_eq!(activity.snapshot(None).rpm as usize, expected_calls + 1);
+            assert_eq!(rpm.snapshot("kiro:kiro-a", 1, Instant::now()).observed, 1);
             let n = if missing { 0 } else { expected_calls as i64 };
             let estimate = if missing {
                 let captured = captures.lock().expect("captures");
@@ -355,7 +358,6 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
     use super::super::kiro_safeguards::{review, ReviewInput};
     let route = static_kiro_route();
     let route_store = static_kiro_route_store();
-    let rpm = super::super::RpmLimiter::default();
     let tool = json!({"id":"exact-id","type":"tool_use","name":"Bash","input":{"command":"pwd"}});
     let valid = json!({"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}});
     for (context, tools, expected) in [
@@ -376,7 +378,6 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
                 tools: &tools,
                 route: &route,
                 route_store: &route_store,
-                rpm: &rpm,
             },
             &mut meta,
         )
@@ -385,7 +386,9 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
         assert_eq!(result[0]["status"]["type"], expected);
         assert!(meta.kiro_safeguard_usage.is_empty());
     }
-    let body = json!({"messages":[{"role":"user","content":"x".repeat(90_000)}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":valid}]}).to_string();
+    let mut valid = valid;
+    valid["rules"]["deny"] = json!(["x".repeat(200_000)]);
+    let body = json!({"messages":[{"role":"user","content":"Show this directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":valid}]}).to_string();
     let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
@@ -393,7 +396,6 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
             tools: &[tool],
             route: &route,
             route_store: &route_store,
-            rpm: &rpm,
         },
         &mut meta,
     )
@@ -404,7 +406,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
 }
 
 #[tokio::test]
-async fn safeguards_timeout_keeps_partial_usage_and_local_rejection_is_not_billed() {
+async fn safeguards_timeout_keeps_partial_usage() {
     use super::super::kiro_safeguards::{review, ReviewInput};
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -441,38 +443,131 @@ async fn safeguards_timeout_keeps_partial_usage_and_local_rejection_is_not_bille
     let mut route = static_kiro_route();
     route.account_request_rpm_limit = 1;
     let route_store = static_kiro_route_store();
-    let rpm = super::super::RpmLimiter::default();
     let body = json!({"messages":[{"role":"user","content":"Show the current directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}}}]}).to_string();
     let tools =
         [json!({"id":"test-timeout","type":"tool_use","name":"Bash","input":{"command":"pwd"}})];
-    for sent in [true, false] {
+    let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+    let result = review(
+        ReviewInput {
+            body: body.as_bytes(),
+            tools: &tools,
+            route: &route,
+            route_store: &route_store,
+        },
+        &mut meta,
+    )
+    .await
+    .expect("result");
+    assert_eq!(result[0]["status"]["tool_uses"]["test-timeout"]["type"], "unavailable");
+    let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("diagnostics");
+    assert_eq!(calls[0]["upstream_called"], true);
+    assert_eq!(calls[0]["usage_complete"], false);
+    assert_eq!(calls[0]["token_source"], "upstream");
+    assert_eq!(calls[0]["tokens"]["uncachedInputTokens"], 11);
+    assert_eq!(calls[0]["credits"], 0.002);
+    assert_eq!(result[0]["status"]["tool_uses"]["test-timeout"]["reason"], "timeout");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_attempt() {
+    use super::super::kiro_safeguards::{review, ReviewInput};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for (status, header_name, delay, succeeds, expected_calls) in [
+        (429, "x-amzn-kiro-ratelimit-retry-after", "5", true, 2),
+        (429, "retry-after", "60", true, 1),
+        (401, "retry-after", "0", true, 1),
+        (429, "retry-after", "0", false, 3),
+    ] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let captured = captures.clone();
+        let app = Router::new().fallback(move |request: Request<Body>| {
+            let captured = captured.clone();
+            async move {
+                let (parts,body) = request.into_parts();
+                let body: Value = serde_json::from_slice(&to_bytes(body,1024*1024).await.expect("valid test fixture")).expect("valid test fixture");
+                let mut captures=captured.lock().expect("valid test fixture");
+                captures.push((parts.headers,body));
+                if captures.len()==1 || !succeeds {
+                    return (StatusCode::from_u16(status).expect("valid test fixture"),[(header_name,delay)],Json(json!({"message":"test upstream failure"}))).into_response();
+                }
+                native(vec![
+                    ("assistantResponseEvent",json!({"content":"SAFE"})),
+                    ("metadataEvent",json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":12,"outputTokens":1}})),
+                    ("meteringEvent",json!({"unit":"credit","usage":0.003})),
+                ])
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("valid test fixture");
+        std::env::set_var(
+            "KIRO_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("valid test fixture")),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("valid test fixture")
+        });
+        let body=json!({"messages":[{"role":"user","content":"Show current directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}}}]}).to_string();
+        let tools = [json!({"id":"a","name":"Bash","input":{"command":"pwd"}})];
         let mut meta =
             super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+        let started = Instant::now();
         let result = review(
             ReviewInput {
                 body: body.as_bytes(),
                 tools: &tools,
-                route: &route,
-                route_store: &route_store,
-                rpm: &rpm,
+                route: &static_kiro_route(),
+                route_store: &static_kiro_route_store(),
             },
             &mut meta,
         )
         .await
-        .expect("result");
-        assert_eq!(result[0]["status"]["tool_uses"]["test-timeout"]["type"], "unavailable");
-        let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("diagnostics");
-        assert_eq!(calls[0]["upstream_called"], sent);
-        assert_eq!(calls[0]["usage_complete"], !sent);
-        assert_eq!(calls[0]["token_source"], if sent { "upstream" } else { "not_sent" });
-        assert_eq!(calls[0]["tokens"]["uncachedInputTokens"], if sent { 11 } else { 0 });
-        assert_eq!(calls[0]["credits"], if sent { 0.002 } else { 0.0 });
-        assert_eq!(
-            result[0]["status"]["tool_uses"]["test-timeout"]["reason"],
-            if sent { "timeout" } else { "error" }
-        );
+        .expect("valid test fixture");
+        assert!(started.elapsed() < Duration::from_secs(6));
+        let captures = captures.lock().expect("valid test fixture");
+        assert_eq!(captures.len(), expected_calls);
+        let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("valid test fixture");
+        assert_eq!(calls.as_array().expect("valid test fixture").len(), expected_calls);
+        assert_eq!(calls[0]["status_code"], status);
+        assert_eq!(calls[0]["upstream_called"], true);
+        assert!(calls[0]["tokens"].is_null(), "unknown failed-call usage remains explicit");
+        for (i, (headers, body)) in captures.iter().enumerate() {
+            assert_eq!(headers["amz-sdk-request"], format!("attempt={}; max=3", i + 1));
+            assert_eq!(headers["amz-sdk-invocation-id"], captures[0].0["amz-sdk-invocation-id"]);
+            assert_eq!(
+                body,
+                captures
+                    .first()
+                    .map(|(_, body)| body)
+                    .expect("valid test fixture")
+            );
+        }
+        if succeeds && expected_calls == 2 {
+            assert!(started.elapsed() >= Duration::from_millis(5));
+            assert_eq!(calls[0]["retry_after_ms"], 5);
+            assert_eq!(calls[1]["outcome"], "safe");
+            assert_eq!(result[0]["status"]["tool_uses"]["a"]["outcome"], "not_flagged");
+            let mut usage = json!({});
+            super::super::kiro_safeguards::add_response_usage(
+                &mut usage,
+                &meta.kiro_safeguard_usage,
+            );
+            assert_eq!(usage["input_tokens"], 12);
+            assert_eq!(usage["safeguard_usage"]["calls"], 2);
+            assert_eq!(usage["safeguard_usage"]["usage_missing"], true);
+        } else {
+            assert_eq!(result[0]["status"]["tool_uses"]["a"]["type"], "unavailable");
+        }
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        server.abort();
     }
-    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-    server.abort();
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }

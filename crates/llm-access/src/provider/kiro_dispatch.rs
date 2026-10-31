@@ -1098,6 +1098,7 @@ async fn dispatch_kiro_inner(
         },
     }
     if let Some(protocol) = claude_auto {
+        usage_meta.kiro_classifier_request = true;
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &serde_json::json!({
@@ -1629,7 +1630,7 @@ async fn dispatch_kiro_inner(
             scheduler: &kiro_request_scheduler,
             ranker: &kiro_latency_ranker,
             simulator: Some(&kiro_cache_simulator),
-            rpm: Some(&rpm_limiter),
+            rpm: (!usage_meta.kiro_classifier_request).then_some(&rpm_limiter),
         })
         .select(
             CacheRouteInput {
@@ -3493,23 +3494,21 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
 pub(super) async fn call_kiro_classifier_once(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
-    rpm_limiter: &RpmLimiter,
     request_body: &[u8],
     usage_meta: &mut ProviderUsageMetadata,
+    invocation_id: &str,
+    attempt: usize,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
-    runtime.max_attempts = 1;
+    runtime.invocation_id = invocation_id.to_owned();
+    runtime.attempt = attempt;
+    runtime.max_attempts = 3;
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
         .await
         .map_err(|error| kiro_auth_refresh_failure(&error))?;
-    let rpm = rpm_limiter
-        .try_reserve(
-            &kiro_rpm_scope(&route.routing_identity),
-            route.account_request_rpm_limit,
-            Instant::now(),
-        )
-        .map_err(|rejection| local_kiro_rpm_failure(route, rejection))?;
+    // Auxiliary safety reviews do not spend the user's main-model RPM budget.
+    // send_upstream_request still counts every real call in activity metrics.
     let url = format!(
         "{}/generateAssistantResponse",
         kiro_refresh::runtime_upstream_base_url(&route.api_region)
@@ -3520,7 +3519,7 @@ pub(super) async fn call_kiro_classifier_once(
         url,
         request_body.to_vec(),
         usage_meta,
-        rpm,
+        None,
         &runtime,
     )
     .await
@@ -3562,13 +3561,19 @@ async fn call_kiro_generate_for_route_inner(
                     return Err(kiro_auth_refresh_failure(&err));
                 },
             };
-        let rpm_reservation = match rpm_limiter.try_reserve(
-            &kiro_rpm_scope(&route.routing_identity),
-            route.account_request_rpm_limit,
-            Instant::now(),
-        ) {
-            Ok(reservation) => reservation,
-            Err(rejection) => return Err(local_kiro_rpm_failure(route, rejection)),
+        let rpm_reservation = if usage_meta.kiro_classifier_request {
+            None
+        } else {
+            Some(
+                match rpm_limiter.try_reserve(
+                    &kiro_rpm_scope(&route.routing_identity),
+                    route.account_request_rpm_limit,
+                    Instant::now(),
+                ) {
+                    Ok(reservation) => reservation,
+                    Err(rejection) => return Err(local_kiro_rpm_failure(route, rejection)),
+                },
+            )
         };
         let response = match send_kiro_generate_request(
             route,
@@ -3961,7 +3966,7 @@ async fn send_kiro_generate_request(
     mut upstream_url: String,
     request_body: Vec<u8>,
     usage_meta: &mut ProviderUsageMetadata,
-    rpm_reservation: super::RpmReservation,
+    rpm_reservation: Option<super::RpmReservation>,
     runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
     upstream_url = refreshed_runtime_url(&upstream_url, route, &call_ctx.auth)?;
@@ -4035,7 +4040,7 @@ async fn send_kiro_mcp_request(
         &client,
         request,
         usage_meta,
-        rpm_reservation,
+        Some(rpm_reservation),
     )
     .await
 }
@@ -4045,12 +4050,12 @@ async fn send_kiro_upstream_request_with_headers_timeout(
     client: &reqwest::Client,
     request: reqwest::RequestBuilder,
     usage_meta: &mut ProviderUsageMetadata,
-    rpm_reservation: super::RpmReservation,
+    rpm_reservation: Option<super::RpmReservation>,
 ) -> anyhow::Result<reqwest::Response> {
     let timeout_ms = route.upstream_headers_timeout_ms;
     match tokio::time::timeout(
         Duration::from_millis(timeout_ms),
-        send_upstream_request(client, request, usage_meta, Some(rpm_reservation)),
+        send_upstream_request(client, request, usage_meta, rpm_reservation),
     )
     .await
     {

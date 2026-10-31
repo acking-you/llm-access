@@ -121,6 +121,7 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
             let store = Arc::new(RecordingControlStore::default());
             let mut route = static_kiro_route();
             route.cache_estimation_enabled = false;
+            route.account_request_rpm_limit = 1;
             let mut policy: llm_access_kiro::cache_policy::KiroCachePolicy =
                 serde_json::from_str(&route.cache_policy_json).expect("policy");
             policy.credit_input_floor.enabled = false;
@@ -132,6 +133,12 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
                     kiro_route: route,
                 }),
             );
+            let rpm = state.rpm_limiter.clone();
+            let activity = state.request_activity.clone();
+            // Exhaust the main-model budget before the classifier arrives.
+            rpm.try_reserve("kiro:kiro-a", 1, Instant::now())
+                .expect("reserve")
+                .commit();
             let response = super::super::provider_entry(
                 state,
                 request(classifier_body(severity, stream), "valid-secret"),
@@ -145,6 +152,8 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
             assert_eq!(status, StatusCode::OK, "{text}");
             assert!(text.contains(verdict), "{text}");
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(rpm.snapshot("kiro:kiro-a", 1, Instant::now()).observed, 1);
+            assert_eq!(activity.snapshot(None).rpm, 1);
             wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("usage");
             assert_eq!(events.len(), 1);

@@ -1564,13 +1564,19 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       {review ? <ReviewDetail review={review} /> : null}
 
       {safeguardCalls.length > 0 ? <DetailSection title="Auto mode 真实判定">
-        <p>以下 token 和 credits 已合并到本请求总量；账号成本按主模型与判定模型分别记录。上游缺少 token 时复用本地估算，来源单独标注；未完成的用量标记为不完整。</p>
+        <p>以下 token 和 credits 已合并到本请求总量；账号成本按主模型与判定模型分别记录。上游缺少 token 时复用本地估算，来源单独标注；未完成的用量标记为不完整。判定调用不占本地 RPM 配额，实际调用次数仍计入监控。</p>
         {safeguardCalls.map((call, index) => {
           const tokens = asObject(call.tokens);
+          const transcript = asObject(call.transcript);
+          const trim = asObject(transcript.trim);
           const known = call.tokens !== null && call.tokens !== undefined;
           return <KeyValueGrid key={index} items={[
             { label: "工具 / 阶段", value: `${text(call.tool_use_id)} · ${numberValue(call.stage)}` },
             { label: "判定模型", value: text(call.model) },
+            { label: "阶段内尝试 / 上游状态", value: `${numberValue(call.attempt, 1)} / ${numberValue(call.status_code)}` },
+            { label: "审核上下文字符数", value: typeof transcript.chars === "number" ? String(transcript.chars) : "未记录" },
+            { label: "省略消息 / 工具调用", value: transcript.trim ? `${numberValue(trim.droppedUserMessages)} / ${numberValue(trim.droppedToolCalls)}` : "未记录" },
+            { label: "截短消息 / 工具调用", value: transcript.trim ? `${numberValue(trim.truncatedUserMessages)} / ${numberValue(trim.truncatedToolCalls)}` : "未记录" },
             { label: "上游已调用", value: call.upstream_called === true ? "是" : call.upstream_called === false ? "否" : "未确认" },
             { label: "Token 来源 / 完整性", value: `${call.token_source === "upstream" ? "上游真实" : call.token_source === "local_estimate" ? "本地估算" : call.token_source === "not_sent" ? "未发送，无消耗" : "未知"} · ${call.usage_complete ? "完整" : "不完整"}` },
             { label: "结果 / 耗时", value: `${text(call.outcome)} · ${numberValue(call.latency_ms)} ms` },
