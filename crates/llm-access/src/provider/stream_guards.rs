@@ -813,6 +813,7 @@ pub async fn stream_kiro_upstream_response(
     let status = response.status;
     let body_stream = stream! {
         let KiroResponseContext {
+            decision_pool,
             key,
             route,
             public_path,
@@ -1698,7 +1699,7 @@ pub async fn stream_kiro_upstream_response(
         let safeguards = {
             let review = super::kiro_safeguards::review(super::kiro_safeguards::ReviewInput {
                 body: &client_request_body, tools: &review_tools, route: &guard.route,
-                route_store: &route_store,
+                route_store: &route_store, pool: Some(&decision_pool),
             }, &mut guard.usage_meta);
             tokio::pin!(review);
             let mut ping = tokio::time::interval(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
@@ -2496,6 +2497,7 @@ pub(super) async fn non_stream_kiro_turn(
             tools: &review_tools,
             route: &ctx.route,
             route_store: &ctx.route_store,
+            pool: Some(&ctx.decision_pool),
         },
         &mut usage_meta,
     )

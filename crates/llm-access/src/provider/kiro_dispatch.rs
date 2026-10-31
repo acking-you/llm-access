@@ -2359,7 +2359,18 @@ async fn dispatch_kiro_inner(
                         root_conversation_id: session_id,
                     },
                 });
+        let decision_pool = super::kiro_decision::pool::DecisionPool {
+            routes: routes
+                .iter()
+                .filter(|candidate| !failed_accounts.contains(&candidate.account_name))
+                .cloned()
+                .collect(),
+            scheduler: kiro_request_scheduler.clone(),
+            ranker: kiro_latency_ranker.clone(),
+            account_attempt_limit,
+        };
         let response_ctx = KiroResponseContext {
+            decision_pool,
             key,
             route,
             public_path: public_path.to_string(),
@@ -3329,7 +3340,7 @@ async fn prepare_kiro_non_stream_response_for_route(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum KiroUpstreamFailureAction {
+pub(super) enum KiroUpstreamFailureAction {
     QuotaExhausted,
     RateLimited { cooldown: Duration, mark_proxy: bool },
     Fatal,
@@ -3338,7 +3349,7 @@ enum KiroUpstreamFailureAction {
     RetryableStatus { retry_after: Option<Duration> },
 }
 
-fn classify_kiro_upstream_failure(
+pub(super) fn classify_kiro_upstream_failure(
     status: StatusCode,
     headers: &HeaderMap,
     body: &str,
@@ -3504,8 +3515,29 @@ pub(super) async fn call_kiro_classifier_once(
     invocation_id: &str,
     attempt: usize,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
+    let hydrated = hydrate_kiro_route_for_dispatch(route.clone(), route_store)
+        .await
+        .map_err(|response| {
+            KiroRouteFailure::synthetic(
+                response.status(),
+                "decision account credentials unavailable".into(),
+                KiroRouteFailureKind::RetryNext,
+            )
+        })?;
+    let route = &hydrated;
+    let mut request: serde_json::Value = serde_json::from_slice(request_body).map_err(|_| {
+        KiroRouteFailure::synthetic(
+            StatusCode::BAD_REQUEST,
+            "invalid decision payload".into(),
+            KiroRouteFailureKind::Fatal,
+        )
+    })?;
+    if let Some(profile) = &route.profile_arn {
+        request["profileArn"] = serde_json::json!(profile);
+    }
+    let request_body = serde_json::to_vec(&request).expect("decision JSON");
     let features = resolve_kiro_runtime_features(route, route_store).await;
-    let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
+    let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, &request_body);
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
     runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;
@@ -3518,23 +3550,15 @@ pub(super) async fn call_kiro_classifier_once(
         "{}/generateAssistantResponse",
         kiro_refresh::runtime_upstream_base_url(&route.api_region)
     );
-    send_kiro_generate_request(
-        route,
-        &context,
-        url,
-        request_body.to_vec(),
-        usage_meta,
-        None,
-        &runtime,
-    )
-    .await
-    .map_err(|error| {
-        KiroRouteFailure::synthetic(
-            StatusCode::BAD_GATEWAY,
-            error.to_string(),
-            KiroRouteFailureKind::Fatal,
-        )
-    })
+    send_kiro_generate_request(route, &context, url, request_body, usage_meta, None, &runtime)
+        .await
+        .map_err(|_error| {
+            KiroRouteFailure::synthetic(
+                StatusCode::BAD_GATEWAY,
+                "decision upstream transport failed".into(),
+                KiroRouteFailureKind::RetryNext,
+            )
+        })
 }
 
 async fn call_kiro_generate_for_route_inner(
@@ -4206,7 +4230,7 @@ fn exclude_kiro_routing_identity(
         failed_accounts.insert(account_name);
     }
 }
-async fn should_failover_after_kiro_route_failure(
+pub(super) async fn should_failover_after_kiro_route_failure(
     failure: &KiroRouteFailure,
     route: &ProviderKiroRoute,
     routes: &[ProviderKiroRoute],

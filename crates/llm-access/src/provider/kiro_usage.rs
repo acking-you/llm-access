@@ -647,7 +647,6 @@ pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()
     super::kiro_safeguards::add_record_usage(
         &mut event,
         record.key,
-        record.route,
         record.cache_ctx,
         record.meta,
     )?;

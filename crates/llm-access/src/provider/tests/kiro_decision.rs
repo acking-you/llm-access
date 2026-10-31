@@ -1,5 +1,6 @@
-//! Decision policies share execution/accounting without sharing verdict
-//! semantics.
+use serde_json::Value;
+
+// Decision policies share execution/accounting without sharing verdict semantics.
 use super::{
     super::{
         kiro_decision::{
@@ -239,6 +240,16 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
     event.routing_diagnostics_json = Some(json!({"request_accounting":accounting}).to_string());
     let call = AttemptUsage {
         attempt: 1,
+        account_name: route.account_name.clone(),
+        account_group_id_at_event: route.account_group_id_at_event.clone(),
+        route_strategy_at_event: route.route_strategy_at_event,
+        account_attempt: 1,
+        account_request_attempt: 1,
+        next_action: None,
+        cooldown_ms: None,
+        route_failure: None,
+        runtime_failure_class: None,
+        retry_same_account: false,
         retry_after_ms: None,
         model: MODEL,
         status_code: 200,
@@ -257,7 +268,7 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
         usage_complete: true,
         upstream_called: Some(true),
     };
-    accounting::add_record_usage(&mut event, &key, &route, &BTreeMap::new(), &[&call])
+    accounting::add_record_usage(&mut event, &key, &BTreeMap::new(), &[&call])
         .expect("merge usage");
     let detail: serde_json::Value =
         serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("detail"))
@@ -320,4 +331,289 @@ async fn live_kiro_decision_supports_thinking_guard_four_way_policy() {
         );
         assert_eq!(result.expect("valid structured judgment").outcome, expected);
     }
+}
+
+#[tokio::test]
+async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() {
+    use super::super::kiro_decision::pool::DecisionPool;
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for (status, answer, limit, expected, stop) in [
+        (401, "", 2, 2, "completed"),
+        (402, "", 2, 2, "completed"),
+        (408, "", 2, 2, "completed"),
+        (429, "", 1, 1, "account_budget_exhausted"),
+        (413, "", 2, 1, "terminal_upstream_error"),
+        (400, "", 2, 1, "terminal_upstream_error"),
+        (200, "SAFE", 2, 1, "terminal_decision_error"),
+        (
+            200,
+            r#"{"outcome":"identity_probe","rationale":"Public identity request"}"#,
+            2,
+            1,
+            "completed",
+        ),
+    ] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let captures = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().fallback({
+            let captures = captures.clone();
+            move |request: Request<Body>| {
+                let captures = captures.clone();
+                async move {
+                    let auth = request.headers()[header::AUTHORIZATION]
+                        .to_str()
+                        .expect("auth")
+                        .to_owned();
+                    let body: Value = serde_json::from_slice(
+                        &to_bytes(request.into_body(), 1024 * 1024)
+                            .await
+                            .expect("body"),
+                    )
+                    .expect("JSON");
+                    captures
+                        .lock()
+                        .expect("captures")
+                        .push((auth.clone(), body.clone()));
+                    if auth == "Bearer decision-a" {
+                        if status != 200 {
+                            return (
+                                StatusCode::from_u16(status).expect("status"),
+                                [("retry-after", "60")],
+                                "fixture failure",
+                            )
+                                .into_response();
+                        }
+                        return kiro_safeguards::native(response_events(answer));
+                    }
+                    assert_eq!(body["profileArn"], "fixture-profile-b");
+                    kiro_safeguards::native(response_events(
+                        r#"{"outcome":"allow","rationale":"Authorized work"}"#,
+                    ))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        std::env::set_var(
+            "KIRO_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        let mut a = kiro_route_for_account("decision-a", "decision-a");
+        a.account_request_max_concurrency = Some(1);
+        let mut alias = a.clone();
+        alias.account_name = "same-upstream-alias".into();
+        let mut b = kiro_route_for_account("decision-b", "decision-b");
+        b.profile_arn = Some("fixture-profile-b".into());
+        let store = StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("unused", "unused"),
+            kiro_routes: vec![a.clone(), alias.clone(), b.clone()],
+        };
+        b.auth_json.clear();
+        b.profile_arn = None; // Exercise lazy account hydration.
+        let pool = DecisionPool {
+            routes: vec![a.clone(), alias, b],
+            scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
+            ranker: Arc::default(),
+            account_attempt_limit: limit,
+        };
+        let main_lease = pool
+            .scheduler
+            .try_acquire(&a.routing_identity, 1, 0, Instant::now())
+            .expect("main lease");
+        let meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+        let mut usage = DecisionUsage::default();
+        let result = DecisionClient::new(&a, &store, &meta)
+            .with_pool(&pool)
+            .decide(&KiroThinkingGuardReviewPolicy, "Fixture evidence", &mut usage)
+            .await;
+        assert_eq!(captures.lock().expect("captures").len(), expected, "status={status}");
+        assert_eq!(usage.attempts.len(), expected);
+        assert_eq!(usage.routing.stop_reason, Some(stop));
+        if stop == "completed" {
+            assert!(result.is_ok());
+        } else {
+            assert!(result.is_err());
+        }
+        assert!(!usage
+            .attempts
+            .iter()
+            .any(|attempt| attempt.account_name == "same-upstream-alias"));
+        assert_eq!(
+            pool.scheduler.load_snapshots(["decision-b"])[0].0,
+            0,
+            "fallback lease released"
+        );
+        if expected == 2 {
+            assert_eq!(usage.attempts[1].account_name, "decision-b");
+        }
+        drop(main_lease);
+        server.abort();
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn decision_pool_cancellation_retains_fallback_usage_and_releases_lease() {
+    use super::super::kiro_decision::pool::DecisionPool;
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let app = Router::new().fallback(|request: Request<Body>| async move {
+        if request.headers()[header::AUTHORIZATION] == "Bearer cancel-a" {
+            return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "fixture throttle")
+                .into_response();
+        }
+        let bytes = to_bytes(
+            kiro_safeguards::native(response_events(
+                r#"{"outcome":"allow","rationale":"Fixture"}"#,
+            ))
+            .into_body(),
+            64 * 1024,
+        )
+        .await
+        .expect("events");
+        let stream = futures_util::stream::once(async move { Ok::<Bytes, std::io::Error>(bytes) })
+            .chain(futures_util::stream::pending());
+        Response::new(Body::from_stream(stream))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    let a = kiro_route_for_account("cancel-a", "cancel-a");
+    let b = kiro_route_for_account("cancel-b", "cancel-b");
+    let store = StaticMultiKiroRouteStore {
+        codex_route: codex_route_for_account("unused", "unused"),
+        kiro_routes: vec![a.clone(), b.clone()],
+    };
+    let pool = DecisionPool {
+        routes: vec![a.clone(), b],
+        scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
+        ranker: Arc::default(),
+        account_attempt_limit: 2,
+    };
+    let _main = pool
+        .scheduler
+        .try_acquire("cancel-a", 1, 0, Instant::now())
+        .expect("main lease");
+    let meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+    let mut usage = DecisionUsage::default();
+    let client = DecisionClient::new(&a, &store, &meta).with_pool(&pool);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        client.decide(&KiroThinkingGuardReviewPolicy, "Fixture evidence", &mut usage)
+    )
+    .await
+    .is_err());
+    assert_eq!(usage.attempts.len(), 2);
+    assert_eq!(usage.attempts[1].credits, Some(0.002));
+    assert_eq!(
+        usage.attempts[1]
+            .tokens
+            .expect("partial tokens")
+            .output_tokens,
+        4
+    );
+    assert!(!usage.attempts[1].usage_complete);
+    assert_eq!(usage.routing.stop_reason, Some("interrupted"));
+    assert_eq!(pool.scheduler.load_snapshots(["cancel-b"])[0].0, 0);
+    // A later stage skips the cooling primary, instead of trying to acquire its
+    // held lease.
+    let mut next = DecisionUsage::default();
+    assert!(tokio::time::timeout(
+        Duration::from_secs(2),
+        client.decide(&KiroThinkingGuardReviewPolicy, "Next stage", &mut next)
+    )
+    .await
+    .is_err());
+    assert_eq!(next.attempts.len(), 1);
+    assert_eq!(next.attempts[0].account_name, "cancel-b");
+    assert_eq!(next.routing.skipped.len(), 1);
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    server.abort();
+}
+
+#[tokio::test]
+async fn decision_pool_cooling_exhaustion_sends_nothing_and_keeps_diagnostics() {
+    use super::super::{
+        kiro_decision::pool::DecisionPool,
+        kiro_safeguards::{review, ReviewInput},
+    };
+    let route = static_kiro_route();
+    let store = static_kiro_route_store();
+    let pool = DecisionPool {
+        routes: vec![route.clone()],
+        scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
+        ranker: Arc::default(),
+        account_attempt_limit: 3,
+    };
+    pool.scheduler.mark_account_cooldown(
+        &route.routing_identity,
+        Duration::from_secs(60),
+        "fixture throttle",
+    );
+    let body = json!({"messages":[{"role":"user","content":"Show directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"environment":[],"allow":[],"soft_deny":[],"hard_deny":[]}}}]}).to_string();
+    let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+    let result = review(
+        ReviewInput {
+            pool: Some(&pool),
+            body: body.as_bytes(),
+            tools: &[json!({"id":"unavailable-action","name":"Bash","input":{"command":"pwd"}})],
+            route: &route,
+            route_store: &store,
+        },
+        &mut meta,
+    )
+    .await
+    .expect("safeguards");
+    assert_eq!(result[0]["status"]["tool_uses"]["unavailable-action"]["type"], "unavailable");
+    assert!(super::super::kiro_safeguards::calls_json(&meta.kiro_safeguard_usage)
+        .as_array()
+        .expect("calls")
+        .is_empty());
+    let key = RecordingControlStore::default()
+        .authenticate_bearer_secret("valid-secret")
+        .await
+        .expect("authenticate")
+        .expect("key");
+    let mut event = kiro_usage_event_from_meta(
+        &key,
+        Some(&route),
+        "/v1/messages",
+        Some("claude-sonnet-5".into()),
+        StatusCode::OK,
+        &meta,
+    );
+    let conversation = llm_access_kiro::wire::ConversationState::new("no-call-fixture");
+    let simulator = llm_access_kiro::cache_sim::KiroCacheSimulator::default();
+    let cache =
+        super::super::kiro_model::build_kiro_cache_context(&route, &conversation, &simulator, None)
+            .expect("cache context");
+    super::super::kiro_safeguards::add_record_usage(&mut event, &key, &cache, &meta)
+        .expect("diagnostics");
+    let diagnostics: Value = serde_json::from_str(
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["claude_code_safeguards"]["calls"], json!([]));
+    assert_eq!(
+        diagnostics["claude_code_safeguards"]["runs"][0]["routing"]["stop_reason"],
+        "no_available_account"
+    );
+    assert_eq!(event.input_uncached_tokens, 0);
+    assert!(!event.usage_missing);
 }

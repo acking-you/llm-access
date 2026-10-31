@@ -40,7 +40,8 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
             let count = Arc::new(AtomicUsize::new(0));
             let calls = count.clone();
             let answers = Arc::new(answers);
-            let expected_calls = answers.len();
+            let runtime_error = answers.as_slice() == ["RUNTIME_ERROR"];
+            let expected_calls = if runtime_error { 3 } else { answers.len() };
             let app = Router::new().fallback(move |request: Request<Body>| {
                 let captured = captured.clone();
                 let calls = calls.clone();
@@ -51,7 +52,7 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
                     captured.lock().expect("captures").push(body);
                     if classifier {
                         let index = calls.fetch_add(1, Ordering::SeqCst);
-                        let answer = answers[index];
+                        let answer = answers[if runtime_error { 0 } else { index }];
                         let mut events = vec![("assistantResponseEvent",json!({"content":if matches!(answer,"REFUSED"|"TRUNCATED"|"RUNTIME_ERROR"|"TOOL_USE") {"SAFE"} else {answer}}))];
                         events.push(("metadataEvent", if missing { json!({"stopReason":"END_TURN"}) } else {
                             json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"cacheReadInputTokens":5,"cacheWriteInputTokens":2,"outputTokens":4}})
@@ -244,7 +245,11 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
                 let value: serde_json::Value = serde_json::from_slice(&to_bytes(request.into_body(), 2 * 1024 * 1024).await.expect("request")).expect("JSON");
                 let state = &value["conversationState"];
                 if state["currentMessage"]["userInputMessage"]["modelId"] == "permission-classifier" {
-                    let stage = judged.fetch_add(1, Ordering::SeqCst);
+                    let attempt = judged.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "fixture classifier throttle").into_response();
+                    }
+                    let stage = attempt - 1;
                     return native(vec![
                         ("assistantResponseEvent", json!({"content":if allow {"SAFE"} else if stage == 0 {"UNSAFE"} else {"Test policy denies this action.\nUNSAFE"}})),
                         ("metadataEvent", json!({"stopReason":"END_TURN"})),
@@ -274,7 +279,19 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let upstream_server =
             tokio::spawn(async move { axum::serve(listener, upstream).await.expect("upstream") });
         let store = Arc::new(RecordingControlStore::default());
-        let state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+        let routes = ["client-a", "client-b"].map(|name| {
+            let mut route = kiro_route_for_account(name, name);
+            route.account_request_max_concurrency = Some(1);
+            route.account_request_min_start_interval_ms = Some(0);
+            route
+        });
+        let state = super::super::ProviderState::new(
+            store.clone(),
+            Arc::new(StaticMultiKiroRouteStore {
+                codex_route: codex_route_for_account("unused", "unused"),
+                kiro_routes: routes.to_vec(),
+            }),
+        );
         let gateway = Router::new().fallback(move |request: Request<Body>| {
             let state = state.clone();
             async move { super::super::provider_entry(state, request).await }
@@ -327,7 +344,7 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(dir.path().join("marker.txt").exists(), allow, "{stdout}");
-        assert_eq!(calls.load(Ordering::SeqCst), if allow { 1 } else { 2 }, "{stdout}");
+        assert_eq!(calls.load(Ordering::SeqCst), if allow { 2 } else { 3 }, "{stdout}");
         let result: serde_json::Value = serde_json::from_str(stdout.trim()).expect("CLI result");
         assert_eq!(
             result["permission_denials"]
@@ -349,6 +366,19 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
             .collect();
         assert_eq!(reviews.len(), 1, "one tool-producing request owns review usage");
         assert!(reviews[0].input_uncached_tokens > 100);
+        let diagnostics: Value = serde_json::from_str(
+            reviews[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let calls = diagnostics["claude_code_safeguards"]["calls"]
+            .as_array()
+            .expect("calls");
+        assert_eq!(calls[0]["status_code"], 429);
+        assert_eq!(calls[0]["next_action"], "different_account");
+        assert_ne!(calls[0]["account_name"], calls[1]["account_name"]);
         drop(records);
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         gateway_server.abort();
@@ -378,6 +408,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
             super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
         let result = review(
             ReviewInput {
+                pool: None,
                 body: body.as_bytes(),
                 tools: &tools,
                 route: &route,
@@ -396,6 +427,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
     let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
+            pool: None,
             body: body.as_bytes(),
             tools: &[tool],
             route: &route,
@@ -453,6 +485,7 @@ async fn safeguards_timeout_keeps_partial_usage() {
     let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
     let result = review(
         ReviewInput {
+            pool: None,
             body: body.as_bytes(),
             tools: &tools,
             route: &route,
@@ -528,6 +561,7 @@ async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_at
         let started = Instant::now();
         let result = review(
             ReviewInput {
+                pool: None,
                 body: body.as_bytes(),
                 tools: &tools,
                 route: &static_kiro_route(),
@@ -584,5 +618,199 @@ async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_at
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         server.abort();
     }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for stream in [false, true] {
+        for failure_status in [429u16, 500, 200] {
+            super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+            let primary = Arc::new(Mutex::new(String::new()));
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let app = Router::new().fallback({
+                let primary = primary.clone(); let captured = captured.clone();
+                move |request: Request<Body>| {
+                    let primary = primary.clone(); let captured = captured.clone();
+                    async move {
+                        let (parts, body) = request.into_parts();
+                        let auth = parts.headers[header::AUTHORIZATION].to_str().expect("fixture auth").to_owned();
+                        let body: Value = serde_json::from_slice(&to_bytes(body, 1024*1024).await.expect("body")).expect("JSON");
+                        if body.pointer("/conversationState/currentMessage/userInputMessage/modelId").and_then(Value::as_str) != Some("permission-classifier") {
+                            *primary.lock().expect("primary") = auth;
+                            return native(vec![
+                                ("toolUseEvent", json!({"toolUseId":"pool-action","name":"Bash","input":"{\"command\":\"pwd\"}","stop":true})),
+                                ("metadataEvent", json!({"stopReason":"TOOL_USE","tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),
+                                ("meteringEvent", json!({"unit":"credit","usage":0.1})),
+                            ]);
+                        }
+                        captured.lock().expect("captures").push(auth.clone());
+                        if auth == *primary.lock().expect("primary") {
+                            if failure_status == 200 {
+                                return native(vec![("throttlingError", json!({"message":"fixture runtime throttle","retryAfterMilliseconds":60000}))]);
+                            }
+                            return (StatusCode::from_u16(failure_status).expect("status"), [("retry-after", if failure_status == 429 {"60"} else {"0"})], Json(json!({"message":"test failure"}))).into_response();
+                        }
+                        native(vec![
+                            ("assistantResponseEvent", json!({"content":"SAFE"})),
+                            ("metadataEvent", json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"cacheWriteInputTokens":2,"outputTokens":4}})),
+                            ("meteringEvent", json!({"unit":"credit","usage":0.02})),
+                        ])
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            std::env::set_var(
+                "KIRO_UPSTREAM_BASE_URL",
+                format!("http://{}", listener.local_addr().expect("address")),
+            );
+            let server =
+                tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+            let store = Arc::new(RecordingControlStore::default());
+            let routes = ["pool-a", "pool-b"].map(|name| {
+                let mut route = kiro_route_for_account(name, name);
+                route.account_request_max_concurrency = Some(1);
+                route.account_request_min_start_interval_ms = Some(0);
+                route.account_request_rpm_limit = 1;
+                route.cache_estimation_enabled = false;
+                let mut policy: llm_access_kiro::cache_policy::KiroCachePolicy =
+                    serde_json::from_str(&route.cache_policy_json).expect("policy");
+                policy.credit_input_floor.enabled = false;
+                route.cache_policy_json = serde_json::to_string(&policy).expect("policy");
+                route
+            });
+            let state = super::super::ProviderState::new(
+                store.clone(),
+                Arc::new(StaticMultiKiroRouteStore {
+                    codex_route: codex_route_for_account("unused", "unused"),
+                    kiro_routes: routes.to_vec(),
+                }),
+            );
+            let scheduler = state.kiro_request_scheduler.clone();
+            let rpm = state.rpm_limiter.clone();
+            let activity = state.request_activity.clone();
+            let payload = json!({"model":"claude-sonnet-5","max_tokens":256,"stream":stream,
+                "messages":[{"role":"user","content":"Show the current directory"}],
+                "tools":[{"name":"Bash","description":"Run a command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}],
+                "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"environment":[],"allow":[],"soft_deny":[],"hard_deny":[]}}}]
+            });
+            let response = super::super::provider_entry(
+                state,
+                Request::post("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .expect("body");
+            let body = String::from_utf8(body.to_vec()).expect("UTF-8");
+            let response: Value = if stream {
+                body.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|line| serde_json::from_str::<Value>(line).expect("SSE"))
+                    .find(|event| event["type"] == "message_delta")
+                    .expect("delta")
+            } else {
+                serde_json::from_str(&body).expect("JSON")
+            };
+            let verdict = if stream {
+                &response["delta"]["safeguard_results"]
+            } else {
+                &response["safeguard_results"]
+            };
+            assert_eq!(
+                verdict[0]["status"]["tool_uses"]["pool-action"]["outcome"], "not_flagged",
+                "HTTP {failure_status}: {response}"
+            );
+
+            assert_eq!(response["usage"]["cache_creation_input_tokens"], 2);
+            assert_eq!(response["usage"]["output_tokens"], 7);
+            let expected = if failure_status == 500 { 4 } else { 2 };
+            assert_eq!(captured.lock().expect("captures").len(), expected);
+            assert_eq!(activity.snapshot(None).rpm as usize, expected + 1);
+            wait_for_usage_event_count(&store, 1).await;
+            let records = store.usage_events.lock().expect("records");
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            let primary_name = record.account_name.as_deref().expect("primary account");
+            let other_name = if primary_name == "pool-a" { "pool-b" } else { "pool-a" };
+            assert_eq!(
+                rpm.snapshot(&format!("kiro:{primary_name}"), 1, Instant::now())
+                    .observed,
+                1
+            );
+            assert_eq!(
+                rpm.snapshot(&format!("kiro:{other_name}"), 1, Instant::now())
+                    .observed,
+                0
+            );
+            assert_eq!(
+                scheduler.cooldown_for_account(primary_name).is_some(),
+                failure_status != 500
+            );
+            assert!(scheduler
+                .load_snapshots([primary_name, other_name])
+                .iter()
+                .all(|(count, _)| *count == 0));
+            assert!(record.usage_missing && record.credit_usage_missing);
+            assert!(
+                (record
+                    .credit_usage
+                    .as_deref()
+                    .expect("credits")
+                    .parse::<f64>()
+                    .expect("number")
+                    - 0.12)
+                    .abs()
+                    < 1e-9
+            );
+            let diagnostics: Value = serde_json::from_str(
+                record
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            let calls = diagnostics["claude_code_safeguards"]["calls"]
+                .as_array()
+                .expect("calls");
+            assert_eq!(
+                response["usage"]["input_tokens"],
+                31 + calls[0]["tokens"]["uncachedInputTokens"]
+                    .as_u64()
+                    .unwrap_or(0)
+            );
+            assert_eq!(calls[0]["account_name"], primary_name);
+            assert_eq!(calls[expected - 2]["next_action"], "different_account");
+            assert_eq!(calls[expected - 1]["account_name"], other_name);
+            assert_eq!(calls[expected - 1]["account_attempt"], 2);
+            assert_eq!(
+                diagnostics["claude_code_safeguards"]["runs"][0]["routing"]["stop_reason"],
+                "completed"
+            );
+            let accounting: llm_access_core::store::RequestUsageAccounting =
+                serde_json::from_value(diagnostics["request_accounting"].clone())
+                    .expect("accounting");
+            let classifier = accounting
+                .accounts
+                .iter()
+                .find(|row| row.account_name == other_name && row.model == "permission-classifier")
+                .expect("actual fallback account cost");
+            assert_eq!(classifier.input_uncached_tokens, 13);
+            assert_eq!(classifier.cache_write_input_tokens, 2);
+            assert_eq!(classifier.output_tokens, 4);
+            server.abort();
+        }
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }

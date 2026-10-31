@@ -25,20 +25,39 @@ risk and ends with one of those exact verdicts. A real safe judgment becomes
 output, refusal, truncation, timeouts and exhausted upstream retries return
 an unavailable result, never a fabricated approval.
 
-Each stage has the IDE's six-second deadline and at most three attempts.
-Only transient failures before a usable response are retried. The gateway
-honors the modeled millisecond delay and `Retry-After` seconds/date; a delay
-that exceeds the remaining deadline is not shortened. Otherwise it uses the
-IDE's exponential backoff with 20% jitter, starting at one second for 429 and
-250 ms for transient server failures. Every actual attempt has its own usage
-entry. Partial generation is not replayed. Account credentials and the
-account-selected native/Responses transport are reused without entering the
-public routing chain recursively.
+Each stage starts on the admitted main-model account. Operational failures
+continue within the same key's already-filtered Kiro candidate pool and active
+routing stage. Account aliases sharing one upstream identity are excluded
+together. No external provider chain or session-affinity reassignment is entered.
+
+Each account has the IDE's six-second deadline and at most three physical
+attempts. The account limit is the existing `account_failure_retry_limit`, capped
+by the number of distinct eligible identities. The stage's total budget is six
+seconds times that effective limit, **including account-selection waits**. This
+bounded extension beyond the IDE's single-account deadline lets a timed-out
+account be replaced; it does not shorten an upstream retry hint. The console
+records the effective limits and the terminal reason for each stage.
+
+HTTP 429 and 402 rotate immediately, applying the same configurable cooldown or
+quota handling as main-model routing. Retryable 5xx errors exhaust the short
+same-account retry first. HTTP auth failures follow the existing failure
+classification; permanent account/feature errors and request errors such as
+400/413 stop. Typed Runtime errors use the shared Kiro error disposition and
+cooldown. Timeout and transport failure may rotate. Invalid decisions, refusal,
+truncation and valid SAFE/UNSAFE/ABSTAIN judgments never cause account shopping.
+The existing second-stage policy still applies to unsafe/uncertain judgments.
+
+Selection reuses account concurrency, pacing, cooldown and pool ordering, with
+RPM admission explicitly disabled. The initial account uses the main request's
+held lease; fallback accounts acquire cancellation-safe leases. Every attempt
+has its own account, usage and next-action record, including partial or unknown
+consumption. Lazy credentials and native/Responses transport remain account-local.
 
 ## Reusing the Kiro decision model
 
-`provider/kiro_decision.rs` owns account-bound execution, native/Responses
-transport selection, bounded retries, stream validation and per-attempt usage.
+`provider/kiro_decision.rs` owns typed execution, native/Responses transport,
+stream validation and per-attempt usage. Its `pool` module composes authorized
+account failover with the shared scheduler and failure handlers.
 `DecisionPolicy` owns the prompt, typed decision parser and outcome label.
 Safeguards keeps its two-stage SAFE/UNSAFE/ABSTAIN policy and Claude protocol
 mapping in `kiro_safeguards.rs`; neither is embedded in the transport.
@@ -50,9 +69,10 @@ schema instructions, typed deserialization and policy finalizer. In particular,
 validation. It never converts an invalid or binary SAFE response into a valid
 Thinking Guard decision.
 
-A caller must select/admit the account, retain its permit, choose and bound its
-evidence, and store `DecisionUsage` in the parent request before awaiting the
-client. The client records each attempt before sending; cancellation leaves
+A caller must select/admit the initial account, retain its permit, choose and
+bound its evidence, and store `DecisionUsage` in the parent request before
+awaiting the client. `with_pool` accepts the already-authorized candidate set,
+shared scheduler/ranker and account limit; omitting it keeps account-bound use. The client records each attempt before sending; cancellation leaves
 unknown or partially observed usage in that ledger. The caller is responsible
 for persisting that ledger on its success, rejection and cancellation paths.
 The shared `kiro_decision::accounting` helpers merge usage into the original
@@ -69,8 +89,9 @@ does not add an operator backend selector or silently change that route.
 
 Native runtime error events and unexpected tool events invalidate the decision
 even if the stream also contains SAFE text and a terminal meter. The client
-retains any known usage and reports a typed failure. Refusal, partial generation
-and malformed decisions are not retried as transient HTTP failures.
+retains any known usage and reports a typed failure. Refusal, truncation and malformed decisions are terminal. An explicit retryable
+Runtime failure or timeout can be replayed for a pool-backed judgment, retaining
+the partial consumption from the failed attempt.
 
 ## Context selection
 
@@ -127,8 +148,12 @@ records correctly use `token_source=local_estimate`.
 For an upstream failure or interruption with no usable usage, missing usage
 remains explicit. Failed-attempt usage is not erased by a later successful
 retry, and unknown credits are not relabeled as zero. A request that was
-never sent records zero usage. The console displays model, stages, attempts,
-credits and actual-versus-estimated token source.
+never sent records zero usage. The console groups attempts by tool and stage, showing the account chain,
+same-account retry versus account switch, failure/cooldown and retry hints,
+selection waits, exhausted budgets and final stage status. Expandable details
+retain evidence trimming and upstream request IDs. Tokens and credits retain
+their actual, estimated or unknown source; failed-attempt costs are attributed
+to their own account rather than the main account.
 
 ## Verification and code index
 
@@ -147,8 +172,8 @@ node scripts/kiro-protocol/generate-classifier-fixtures.cjs \
   crates/llm-access/src/provider/kiro_safeguards/fixtures/ide-1.4.62.json
 ```
 
-The ignored installed-client tests are separate: one checks allow and deny
-behavior against isolated upstream fixtures; the live test uses an inherited
+The ignored installed-client tests are separate: one injects a first-account classifier 429, then checks account failover and
+both allow and deny behavior against isolated upstream fixtures; the live test uses an inherited
 credential FD, an in-memory control store, a temporary Claude home, and three
 sequential file write/append/read operations. It cannot mutate production
 control configuration. A fixture pass alone does not establish live stability.
@@ -215,3 +240,26 @@ PostgreSQL; seven optional tests were ignored by the normal run. Three of those
 were then exercised explicitly: live Thinking Guard policy reuse, live Claude
 auto mode, and the installed-client allow/deny fixture. Workspace all-target
 Clippy passed with `-D warnings`. No frontend source changed in this review.
+
+### Pool failover verification on 2026-11-01
+
+The workspace passed 3,632 tests with isolated local PostgreSQL (zero failures;
+seven optional tests ignored). JSON and SSE fixtures exercise HTTP 429, bounded
+HTTP 500 retries, and HTTP-200 Runtime throttling followed by another account.
+They verify one parent usage record, per-account/model costs, partial/unknown
+failed-call usage, physical activity counts and exemption from main-model RPM.
+Additional coverage checks auth/quota/timeouts, terminal 400/413 and invalid
+verdicts, account limits, identity aliases, lazy credentials/profile hydration,
+cooldown-only exhaustion, and cancellation releasing the fallback lease.
+
+The installed Claude Code 2.1.316 allow/deny fixture was run explicitly: after a
+classifier 429, the client received the next account's real fixture verdict,
+created the requested marker only in the allow case, and preserved a permission
+denial in the deny case. This is isolated end-to-end client evidence; no live
+provider outage was induced and no production control configuration changed.
+
+Workspace all-target Clippy passed with `-D warnings`. The console passed
+42 usage tests and typecheck/build. Desktop (1280 px) and
+mobile (390 px) rendering were checked with expanded account and usage details,
+without horizontal overflow or browser errors. The rollout remains pending PR
+review; local validation does not imply deployment.

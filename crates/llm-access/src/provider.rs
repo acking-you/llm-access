@@ -570,6 +570,7 @@ struct PendingKiroRemoteMediaSource {
 }
 
 struct KiroResponseContext {
+    decision_pool: kiro_decision::pool::DecisionPool,
     key: AuthenticatedKey,
     route: ProviderKiroRoute,
     public_path: String,

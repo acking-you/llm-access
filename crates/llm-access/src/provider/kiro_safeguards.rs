@@ -90,6 +90,7 @@ fn verdict(text: &str, stage: u8) -> Option<Verdict> {
 }
 
 pub(super) struct ReviewInput<'a> {
+    pub pool: Option<&'a kiro_decision::pool::DecisionPool>,
     pub body: &'a [u8],
     pub tools: &'a [Value],
     pub route: &'a ProviderKiroRoute,
@@ -215,6 +216,10 @@ async fn call(
     meta: &mut ProviderUsageMetadata,
 ) -> Result<(Verdict, String), DecisionError> {
     let client = DecisionClient::new(input.route, input.route_store.as_ref(), meta);
+    let client = match input.pool {
+        Some(pool) => client.with_pool(pool),
+        None => client,
+    };
     // Parent owns the ledger before the first await, including on cancellation.
     meta.kiro_safeguard_usage.push(ReviewUsage {
         tool_use_id: id.to_owned(),
@@ -249,18 +254,16 @@ pub(super) fn add_response_usage(usage: &mut Value, runs: &[ReviewUsage]) {
 pub(super) fn add_record_usage(
     event: &mut UsageEvent,
     key: &AuthenticatedKey,
-    route: &ProviderKiroRoute,
     cache: &super::KiroCacheContext,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
     let calls = attempts(&meta.kiro_safeguard_usage);
-    if calls.is_empty() {
+    if meta.kiro_safeguard_usage.is_empty() {
         return Ok(());
     }
     kiro_decision::accounting::add_record_usage(
         event,
         key,
-        route,
         &cache.billable_model_multipliers,
         &calls,
     )?;
@@ -269,7 +272,19 @@ pub(super) fn add_record_usage(
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_else(|| json!({}));
-    diagnostics["claude_code_safeguards"] = json!({"model":MODEL,"calls":calls_json(&meta.kiro_safeguard_usage),"synthetic_response":false});
+    let runs: Vec<_> = meta
+        .kiro_safeguard_usage
+        .iter()
+        .map(|run| {
+            json!({
+                "tool_use_id": run.tool_use_id, "stage": run.stage, "routing": run.usage.routing,
+            })
+        })
+        .collect();
+    diagnostics["claude_code_safeguards"] = json!({
+        "model": MODEL, "calls": calls_json(&meta.kiro_safeguard_usage),
+        "runs": runs, "synthetic_response": false,
+    });
     event.routing_diagnostics_json = Some(diagnostics.to_string());
     Ok(())
 }

@@ -1,3 +1,5 @@
+import { UsageDecisions } from "../UsageDecisions";
+import { decisionRuns } from "../usage-decisions";
 import { KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
 import { CodexAttemptUsage } from "../codex-attempts";
@@ -889,7 +891,9 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 
   const review = reviewPresentation(row, diagnostics);
   const safeguards = asObject(diagnostics.claude_code_safeguards);
-  if (Array.isArray(safeguards.calls)) badges.push({ label: `Auto mode · ${safeguards.calls.length} 次判定尝试`, tone: "info", title: "判定用量已计入本请求；详情保留每次调用的 token 来源和真实 credits。" });
+  const decisionGroups = decisionRuns(safeguards);
+  const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
+  if (decisionGroups.length) badges.push({ label: `Auto mode · ${decisionGroups.reduce((sum, run) => sum + run.calls.length, 0)} 次尝试${decisionSwitches ? ` · ${decisionSwitches} 次换号` : ""}`, tone: decisionSwitches ? "warning" : "info", title: "判定用量已合并到本请求，详情展示账号重试链、停止原因与每次消耗。" });
   if (review) {
     const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
@@ -1508,7 +1512,6 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
   const safeguards = asObject(diagnostics.claude_code_safeguards);
-  const safeguardCalls = Array.isArray(safeguards.calls) ? safeguards.calls.map(asObject) : [];
   const webSearch = asObject(asObject(diagnostics.responses_adaptation).web_search);
   const reasoningAdaptation = asObject(asObject(diagnostics.responses_adaptation).reasoning_effort);
   const originalBudget = asObject(reasoningAdaptation.requested).budget_tokens;
@@ -1563,30 +1566,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       {review ? <ReviewDetail review={review} /> : null}
 
-      {safeguardCalls.length > 0 ? <DetailSection title="Auto mode 真实判定">
-        <p>以下 token 和 credits 已合并到本请求总量；账号成本按主模型与判定模型分别记录。上游缺少 token 时复用本地估算，来源单独标注；未完成的用量标记为不完整。判定调用不占本地 RPM 配额，实际调用次数仍计入监控。</p>
-        {safeguardCalls.map((call, index) => {
-          const tokens = asObject(call.tokens);
-          const transcript = asObject(call.transcript);
-          const trim = asObject(transcript.trim);
-          const known = call.tokens !== null && call.tokens !== undefined;
-          return <KeyValueGrid key={index} items={[
-            { label: "工具 / 阶段", value: `${text(call.tool_use_id)} · ${numberValue(call.stage)}` },
-            { label: "判定模型", value: text(call.model) },
-            { label: "阶段内尝试 / 上游状态", value: `${numberValue(call.attempt, 1)} / ${numberValue(call.status_code)}` },
-            { label: "审核上下文字符数", value: typeof transcript.chars === "number" ? String(transcript.chars) : "未记录" },
-            { label: "省略消息 / 工具调用", value: transcript.trim ? `${numberValue(trim.droppedUserMessages)} / ${numberValue(trim.droppedToolCalls)}` : "未记录" },
-            { label: "截短消息 / 工具调用", value: transcript.trim ? `${numberValue(trim.truncatedUserMessages)} / ${numberValue(trim.truncatedToolCalls)}` : "未记录" },
-            { label: "上游已调用", value: call.upstream_called === true ? "是" : call.upstream_called === false ? "否" : "未确认" },
-            { label: "Token 来源 / 完整性", value: `${call.token_source === "upstream" ? "上游真实" : call.token_source === "local_estimate" ? "本地估算" : call.token_source === "not_sent" ? "未发送，无消耗" : "未知"} · ${call.usage_complete ? "完整" : "不完整"}` },
-            { label: "结果 / 耗时", value: `${text(call.outcome)} · ${numberValue(call.latency_ms)} ms` },
-            { label: "输入 / 缓存读取 / 缓存写入", value: known ? `${numberValue(tokens.uncachedInputTokens)} / ${numberValue(tokens.cacheReadInputTokens)} / ${numberValue(tokens.cacheWriteInputTokens)}` : "未知" },
-            { label: "输出 tokens", value: known ? String(numberValue(tokens.outputTokens)) : "未知" },
-            { label: "Credits", value: typeof call.credits === "number" ? String(call.credits) : "未知" },
-            { label: "上游请求 ID", value: text(call.upstream_request_id) },
-          ]} />;
-        })}
-      </DetailSection> : null}
+      <UsageDecisions safeguards={safeguards} />
 
       {typeof originalBudget === "number" ? <DetailSection title="Grok 思考预算转换">
         <KeyValueGrid items={[

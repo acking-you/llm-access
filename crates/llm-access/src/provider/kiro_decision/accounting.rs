@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use axum::http::StatusCode;
 use llm_access_core::{
     store::{
-        AccountModelUsageRollupDelta, AuthenticatedKey, KeyUsageRollupDelta, ProviderKiroRoute,
+        AccountModelUsageRollupDelta, AuthenticatedKey, KeyUsageRollupDelta,
         RequestUsageAccounting, UsageRollupBatch,
     },
     usage::UsageEvent,
@@ -42,7 +42,6 @@ pub(in crate::provider) fn add_response_usage(usage: &mut Value, calls: &[&Attem
 pub(in crate::provider) fn add_record_usage(
     event: &mut UsageEvent,
     key: &AuthenticatedKey,
-    route: &ProviderKiroRoute,
     billable_model_multipliers: &BTreeMap<String, f64>,
     calls: &[&AttemptUsage],
 ) -> anyhow::Result<()> {
@@ -57,6 +56,9 @@ pub(in crate::provider) fn add_record_usage(
         let tokens = call.tokens.unwrap_or_default();
         let as_i64 = |tokens: u64| tokens.min(i64::MAX as u64) as i64;
         let mut auxiliary = UsageEvent {
+            account_name: Some(call.account_name.clone()),
+            account_group_id_at_event: call.account_group_id_at_event.clone(),
+            route_strategy_at_event: Some(call.route_strategy_at_event),
             input_uncached_tokens: as_i64(
                 tokens
                     .uncached_input_tokens
@@ -87,7 +89,7 @@ pub(in crate::provider) fn add_record_usage(
             }),
             ..kiro_usage_event_from_meta(
                 key,
-                Some(route),
+                None,
                 &event.endpoint,
                 Some(MODEL.into()),
                 StatusCode::from_u16(call.status_code).unwrap_or(StatusCode::BAD_GATEWAY),

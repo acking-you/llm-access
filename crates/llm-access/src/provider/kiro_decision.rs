@@ -1,7 +1,8 @@
 //! Native Kiro decision execution shared by policy adapters.
 //!
-//! The caller selects and admits an account and keeps its permit alive. This
-//! client never routes recursively, applies a business policy, or persists a
+//! The caller admits the initial account and keeps its permit alive. An
+//! optional authorized pool supplies bounded account failover. The client never
+//! enters public routing recursively, applies a business policy, or persists a
 //! new public request. Store `DecisionUsage` in the parent request before
 //! awaiting `decide` so cancellation cannot discard a possibly billable
 //! attempt.
@@ -19,6 +20,7 @@ use serde_json::{json, Value};
 use super::{kiro_dispatch::call_kiro_classifier_once, ProviderUsageMetadata};
 
 pub(super) mod accounting;
+pub(super) mod pool;
 
 pub(super) const MODEL: &str = "permission-classifier";
 pub(super) const MAX_ATTEMPTS: usize = 3;
@@ -77,10 +79,23 @@ impl<P: super::structured_review::StructuredReviewPolicy> DecisionPolicy for P {
 #[derive(Debug, Default, Clone)]
 pub(super) struct DecisionUsage {
     pub attempts: Vec<AttemptUsage>,
+    pub routing: pool::RoutingUsage,
 }
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct AttemptUsage {
     pub attempt: usize,
+    pub account_name: String,
+    pub account_group_id_at_event: Option<String>,
+    pub route_strategy_at_event: llm_access_core::provider::RouteStrategy,
+    pub account_attempt: usize,
+    pub account_request_attempt: usize,
+    pub next_action: Option<&'static str>,
+    pub cooldown_ms: Option<u64>,
+    #[serde(skip)]
+    pub route_failure: Option<super::kiro_error::KiroRouteFailureKind>,
+    pub runtime_failure_class: Option<&'static str>,
+    #[serde(skip)]
+    pub retry_same_account: bool,
     pub retry_after_ms: Option<u64>,
     pub model: &'static str,
     pub status_code: u16,
@@ -101,6 +116,7 @@ pub(super) struct DecisionClient<'a> {
     route: &'a ProviderKiroRoute,
     route_store: &'a dyn ProviderRouteStore,
     seed: ProviderUsageMetadata,
+    pool: Option<&'a pool::DecisionPool>,
 }
 
 impl<'a> DecisionClient<'a> {
@@ -119,7 +135,13 @@ impl<'a> DecisionClient<'a> {
             route,
             route_store,
             seed,
+            pool: None,
         }
+    }
+
+    pub(super) fn with_pool(mut self, pool: &'a pool::DecisionPool) -> Self {
+        self.pool = Some(pool);
+        self
     }
 
     pub(super) async fn decide<P: DecisionPolicy>(
@@ -128,27 +150,32 @@ impl<'a> DecisionClient<'a> {
         input: &str,
         usage: &mut DecisionUsage,
     ) -> Result<P::Decision, DecisionError> {
-        call(self, policy, input, usage).await
+        if let Some(pool) = self.pool {
+            pool::decide(self, pool, policy, input, usage).await
+        } else {
+            call(self, policy, input, usage, 1, tokio::time::Instant::now() + CALL_TIMEOUT).await
+        }
     }
 }
 
 struct Attempt<'a> {
     number: usize,
+    account_number: usize,
     invocation_id: &'a str,
     deadline: tokio::time::Instant,
 }
 
-// IDE PLs/dQ: three attempts for a new classifier conversation, all inside
-// YLp's six-second stage deadline. Retry only transient pre-response failures;
-// partial generation, refused/invalid decisions and auth errors are not
-// replayed.
+// IDE PLs/dQ: at most three attempts within the account's six-second deadline.
+// Pool execution also uses the main model's typed runtime-error disposition;
+// valid verdicts and deterministic protocol errors never trigger retries.
 async fn call<P: DecisionPolicy>(
     client: &DecisionClient<'_>,
     policy: &P,
     input: &str,
     usage: &mut DecisionUsage,
+    account_number: usize,
+    deadline: tokio::time::Instant,
 ) -> Result<P::Decision, DecisionError> {
-    let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
     let invocation_id = uuid::Uuid::new_v4().to_string();
     let mut number = 1;
     loop {
@@ -158,17 +185,32 @@ async fn call<P: DecisionPolicy>(
             input,
             Attempt {
                 number,
+                account_number,
                 invocation_id: &invocation_id,
                 deadline,
             },
             usage,
         )
         .await;
-        let entry = usage.attempts.last().expect("attempt recorded");
+        let entry = usage.attempts.last_mut().expect("attempt recorded");
+        if client.pool.is_some()
+            && !entry.retry_same_account
+            && matches!(
+                entry.route_failure,
+                Some(
+                    super::kiro_error::KiroRouteFailureKind::RateLimited { .. }
+                        | super::kiro_error::KiroRouteFailureKind::QuotaExhausted
+                        | super::kiro_error::KiroRouteFailureKind::RetryNextWithCooldown { .. }
+                )
+            )
+        {
+            return result;
+        }
         if number >= MAX_ATTEMPTS
             || entry.failure_kind != Some(DecisionError::Upstream)
             || entry.upstream_called != Some(true)
-            || !matches!(entry.status_code, 429 | 500 | 502 | 503 | 504)
+            || !(matches!(entry.status_code, 429 | 500 | 502 | 503 | 504)
+                || (client.pool.is_some() && entry.retry_same_account))
         {
             return result;
         }
@@ -185,6 +227,7 @@ async fn call<P: DecisionPolicy>(
         if delay >= deadline.saturating_duration_since(tokio::time::Instant::now()) {
             return result;
         }
+        entry.next_action = Some("same_account_retry");
         tokio::time::sleep(delay).await;
         number += 1;
     }
@@ -261,7 +304,17 @@ async fn call_attempt<P: DecisionPolicy>(
     // usage instead of silently dropping a possibly billable request.
     let index = usage.attempts.len();
     usage.attempts.push(AttemptUsage {
-        attempt: attempt.number,
+        attempt: index + 1,
+        account_name: client.route.account_name.clone(),
+        account_group_id_at_event: client.route.account_group_id_at_event.clone(),
+        route_strategy_at_event: client.route.route_strategy_at_event,
+        account_attempt: attempt.account_number,
+        account_request_attempt: attempt.number,
+        next_action: None,
+        cooldown_ms: None,
+        route_failure: None,
+        runtime_failure_class: None,
+        retry_same_account: false,
         retry_after_ms: None,
         model: MODEL,
         status_code: 499,
@@ -289,6 +342,7 @@ async fn call_attempt<P: DecisionPolicy>(
         .await
         .map_err(|failure| {
             entry.status_code = failure.status.as_u16();
+            entry.route_failure = Some(failure.kind);
             DecisionError::Upstream
         })?;
         entry.upstream_called = Some(true);
@@ -311,6 +365,12 @@ async fn call_attempt<P: DecisionPolicy>(
                 }
                 bytes.extend_from_slice(&chunk);
             }
+            entry.route_failure = Some(pool::classify_failure(
+                axum::http::StatusCode::from_u16(entry.status_code).expect("HTTP response status"),
+                &headers,
+                &String::from_utf8_lossy(&bytes),
+                client.route.rate_limit_cooldown_seconds,
+            ));
             entry.retry_after_ms =
                 retry_after(&headers, &serde_json::from_slice::<Value>(&bytes).unwrap_or_default());
             return Err(DecisionError::Upstream);
@@ -334,9 +394,30 @@ async fn call_attempt<P: DecisionPolicy>(
             }
             decoder.feed(&chunk).map_err(|_| DecisionError::Upstream)?;
             for frame in decoder.decode_iter() {
-                match Event::from_frame(frame.map_err(|_| DecisionError::Upstream)?)
-                    .map_err(|_| DecisionError::Upstream)?
+                let event = Event::from_frame(frame.map_err(|_| DecisionError::Upstream)?)
+                    .map_err(|_| DecisionError::Upstream)?;
+                if let Some(runtime) =
+                    llm_access_kiro::anthropic::stream::KiroRuntimeFailure::from_event(&event)
                 {
+                    let disposition =
+                        super::kiro_error_disposition::kiro_error_disposition(&runtime);
+                    entry.runtime_failure_class = Some(runtime.class.as_str());
+                    entry.retry_same_account = disposition.permits_same_account_retry();
+                    entry.retry_after_ms = runtime.retry_after_milliseconds;
+                    entry.route_failure = Some(
+                        match disposition
+                            .fallback_cooldown(client.route.rate_limit_cooldown_seconds)
+                        {
+                            Some(cooldown) => {
+                                super::kiro_error::KiroRouteFailureKind::RetryNextWithCooldown {
+                                    cooldown,
+                                }
+                            },
+                            None => super::kiro_error::KiroRouteFailureKind::Fatal,
+                        },
+                    );
+                }
+                match event {
                     Event::AssistantResponse(response) => {
                         text.push_str(&response.content);
                         if entry.token_source == "local_estimate" && !text.is_empty() {
@@ -391,7 +472,7 @@ async fn call_attempt<P: DecisionPolicy>(
                     | Event::Error {
                         ..
                     } => {
-                        failure = Some(DecisionError::Upstream);
+                        failure.get_or_insert(DecisionError::Upstream);
                     },
                     Event::ToolUse(_) | Event::ToolResult(_) => {
                         failure = Some(DecisionError::UnexpectedTool);
