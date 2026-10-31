@@ -9,7 +9,7 @@ const duration = (value: unknown) => typeof value === "number" ? value < 1000 ? 
 export function UsageDecisions({ safeguards }: { safeguards: JsonObject }) {
   if (safeguards.synthetic_response === true) return <section className="console-usage-section console-decisions" aria-label="Claude Code 工具判定直接允许">
     <h3>Claude Code 工具判定直接允许</h3>
-    <p>此 Key 启用了直接允许，对 {count(safeguards.tool_count)} 个工具调用返回允许；未调用判定模型，也没有新增判定用量。</p>
+    <p>此 Key 启用了直接允许，对 {count(safeguards.tool_count)} 个工具调用返回允许；未调用判定模型。本地估算输入 {count(safeguards.estimated_input_tokens)}、输出 {count(safeguards.estimated_output_tokens)} tokens，已计入请求用量，不增加计费 tokens 或 credits。</p>
   </section>;
   const runs = decisionRuns(safeguards);
   if (!runs.length) return null;

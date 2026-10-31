@@ -2,9 +2,13 @@
 use std::{borrow::Cow, sync::Arc};
 
 use llm_access_core::{
-    store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
+    store::{
+        AccountModelUsageRollupDelta, AuthenticatedKey, KeyUsageRollupDelta, ProviderKiroRoute,
+        ProviderRouteStore, RequestUsageAccounting,
+    },
     usage::UsageEvent,
 };
+use llm_access_kiro::token;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -41,6 +45,12 @@ pub(super) struct ReviewUsage {
     stage: u8,
     transcript: transcript::Evidence,
     usage: DecisionUsage,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SyntheticUsage {
+    input_tokens: u64,
+    output_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -92,6 +102,7 @@ fn verdict(text: &str, stage: u8) -> Option<Verdict> {
 pub(super) struct ReviewInput<'a> {
     pub pool: Option<&'a kiro_decision::pool::DecisionPool>,
     pub auto_approve: bool,
+    pub request_input_tokens: i32,
     pub body: &'a [u8],
     pub tools: &'a [Value],
     pub route: &'a ProviderKiroRoute,
@@ -137,17 +148,35 @@ pub(super) async fn review(
             .filter_map(|tool| tool["id"].as_str().filter(|id| !id.is_empty()))
             .map(|id| (id.to_owned(), evaluated(false, None)))
             .collect();
-        if !results.is_empty() {
+        let tool_count = results.len();
+        let result = json!([{ "type":KIND, "status":{"type":"available", "tool_uses":results}}]);
+        if tool_count > 0 {
+            let input_tokens = input
+                .tools
+                .iter()
+                .filter(|tool| tool["id"].as_str().is_some_and(|id| !id.is_empty()))
+                .fold(
+                    (input.request_input_tokens.max(0) as u64)
+                        .saturating_add(token::count_tokens(&context.to_string())),
+                    |total, tool| total.saturating_add(token::count_tokens(&tool.to_string())),
+                );
+            let output_tokens = token::count_tokens(&result.to_string());
+            meta.kiro_safeguard_synthetic_usage = Some(SyntheticUsage {
+                input_tokens,
+                output_tokens,
+            });
             super::usage_meta::merge_routing_diagnostics_json(
                 meta,
                 &json!({"claude_code_safeguards": {
                     "synthetic_response": true, "upstream_called": false,
-                    "action": "allow", "tool_count": results.len(), "calls": [], "runs": []
+                    "action": "allow", "tool_count": tool_count,
+                    "usage_source": "local_token_estimate", "estimated_input_tokens": input_tokens,
+                    "estimated_output_tokens": output_tokens, "calls": [], "runs": []
                 }})
                 .to_string(),
             );
         }
-        return Some(json!([{ "type":KIND, "status":{"type":"available", "tool_uses":results}}]));
+        return Some(result);
     }
     let mut results = serde_json::Map::new();
     for tool in input.tools {
@@ -262,12 +291,24 @@ async fn call(
         .await
 }
 
-pub(super) fn add_response_usage(usage: &mut Value, runs: &[ReviewUsage]) {
-    let calls = attempts(runs);
+pub(super) fn add_response_usage(usage: &mut Value, meta: &ProviderUsageMetadata) {
+    let calls = attempts(&meta.kiro_safeguard_usage);
     kiro_decision::accounting::add_response_usage(usage, &calls);
     if !calls.is_empty() {
         usage["safeguard_usage"] = json!({"model":MODEL, "calls":calls.len(), "usage_missing":calls.iter().any(|call| call.tokens.is_none() || !call.usage_complete),
             "estimated_calls":calls.iter().filter(|call| call.token_source == "local_estimate").count(), "credit_usage_missing":calls.iter().any(|call| call.credits.is_none())});
+    }
+    if let Some(local) = meta.kiro_safeguard_synthetic_usage {
+        for (name, tokens) in
+            [("input_tokens", local.input_tokens), ("output_tokens", local.output_tokens)]
+        {
+            usage[name] = json!(usage[name].as_u64().unwrap_or(0).saturating_add(tokens));
+        }
+        usage["safeguard_usage"] = json!({
+            "calls": 0, "synthetic_response": true, "usage_missing": false,
+            "estimated_input_tokens": local.input_tokens, "estimated_output_tokens": local.output_tokens,
+            "credit_usage": 0,
+        });
     }
 }
 
@@ -277,6 +318,27 @@ pub(super) fn add_record_usage(
     cache: &super::KiroCacheContext,
     meta: &ProviderUsageMetadata,
 ) -> anyhow::Result<()> {
+    if let Some(local) = meta.kiro_safeguard_synthetic_usage {
+        let mut key_delta = KeyUsageRollupDelta::from_usage_event(event)?;
+        let accounts = AccountModelUsageRollupDelta::all_from_usage_event(event)?;
+        let input = local.input_tokens.min(i64::MAX as u64) as i64;
+        let output = local.output_tokens.min(i64::MAX as u64) as i64;
+        event.input_uncached_tokens = event.input_uncached_tokens.saturating_add(input);
+        event.output_tokens = event.output_tokens.saturating_add(output);
+        key_delta.input_uncached_tokens = key_delta.input_uncached_tokens.saturating_add(input);
+        key_delta.output_tokens = key_delta.output_tokens.saturating_add(output);
+        let mut diagnostics: Value = event
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        diagnostics["request_accounting"] = serde_json::to_value(RequestUsageAccounting {
+            key: key_delta,
+            accounts,
+        })?;
+        event.routing_diagnostics_json = Some(diagnostics.to_string());
+    }
     let calls = attempts(&meta.kiro_safeguard_usage);
     if meta.kiro_safeguard_usage.is_empty() {
         return Ok(());

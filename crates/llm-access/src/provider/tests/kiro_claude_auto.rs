@@ -340,9 +340,17 @@ async fn opted_in_legacy_auto_mode_returns_local_approval_without_upstream() {
                 "{text}"
             );
             super::assert_public_response_model(&text, stream, "claude-sonnet-5");
-            if stream {
+            let usage = if stream {
                 assert!(text.contains("event: message_stop"), "{text}");
-            }
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+                    .find(|event| event["type"] == "message_delta")
+                    .expect("message delta")["usage"]
+                    .clone()
+            } else {
+                serde_json::from_str::<serde_json::Value>(&text).expect("JSON")["usage"].clone()
+            };
             wait_for_usage_event_count(&store, 1).await;
             let events = store.usage_events.lock().expect("usage");
             let event = &events[0];
@@ -352,6 +360,17 @@ async fn opted_in_legacy_auto_mode_returns_local_approval_without_upstream() {
             assert_eq!(event.credit_usage.as_deref(), Some("0"));
             assert!(event.input_uncached_tokens + event.input_cached_tokens > 0);
             assert!(event.output_tokens > 0);
+            assert_eq!(
+                usage["input_tokens"].as_i64().expect("input")
+                    + usage["cache_read_input_tokens"]
+                        .as_i64()
+                        .expect("cache read")
+                    + usage["cache_creation_input_tokens"]
+                        .as_i64()
+                        .expect("cache write"),
+                event.input_uncached_tokens + event.input_cached_tokens
+            );
+            assert_eq!(usage["output_tokens"], event.output_tokens);
             let diagnostics: serde_json::Value = serde_json::from_str(
                 event
                     .routing_diagnostics_json

@@ -260,6 +260,7 @@ struct ProviderUsageMetadata {
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
     kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
+    kiro_safeguard_synthetic_usage: Option<kiro_safeguards::SyntheticUsage>,
     kiro_classifier_request: bool,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }

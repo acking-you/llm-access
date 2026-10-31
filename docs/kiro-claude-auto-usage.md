@@ -21,8 +21,11 @@ authentication, per-key limits and configured gateway moderation still apply.
 It applies to the native Kiro adapter; a direct Anthropic channel handles its
 own protocol. Usage diagnostics mark synthetic responses and zero decision
 calls. Legacy standalone classifier requests retain their local estimated
-token counters and zero billable tokens/credits; embedded safeguards add no
-decision usage to the main request.
+token counters and zero billable tokens/credits. Embedded safeguards add a
+local estimate to response and request token totals: the existing local main
+request input estimate, plus the serialized classifier context and proposed
+tool uses, and the serialized local result for output. The estimate is not
+attributed to an upstream account and adds no billable tokens or credits.
 
 ```mermaid
 flowchart LR

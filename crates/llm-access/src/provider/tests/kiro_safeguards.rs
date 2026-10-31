@@ -477,6 +477,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
             let result = review(
                 ReviewInput {
                     auto_approve,
+                    request_input_tokens: 1,
                     pool: None,
                     body: body.as_bytes(),
                     tools: &tools,
@@ -499,6 +500,7 @@ async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approv
     let result = review(
         ReviewInput {
             auto_approve: false,
+            request_input_tokens: 1,
             pool: None,
             body: body.as_bytes(),
             tools: &[tool],
@@ -558,6 +560,7 @@ async fn safeguards_timeout_keeps_partial_usage() {
     let result = review(
         ReviewInput {
             auto_approve: false,
+            request_input_tokens: 1,
             pool: None,
             body: body.as_bytes(),
             tools: &tools,
@@ -886,16 +889,24 @@ async fn opted_in_auto_mode_approves_each_tool_without_decision_calls() {
                 "{text}"
             );
         }
-        assert_eq!(usage["input_tokens"], 20);
-        assert_eq!(usage["output_tokens"], 3);
-        assert!(usage.get("safeguard_usage").is_none());
+        let estimate_in = usage["safeguard_usage"]["estimated_input_tokens"]
+            .as_i64()
+            .expect("estimated input");
+        let estimate_out = usage["safeguard_usage"]["estimated_output_tokens"]
+            .as_i64()
+            .expect("estimated output");
+        assert!(estimate_in > 0 && estimate_out > 0);
+        assert_eq!(usage["input_tokens"], 20 + estimate_in);
+        assert_eq!(usage["output_tokens"], 3 + estimate_out);
+        assert_eq!(usage["safeguard_usage"]["synthetic_response"], true);
+        assert_eq!(usage["safeguard_usage"]["calls"], 0);
         assert_eq!(main_calls.load(Ordering::SeqCst), 1);
         assert_eq!(classifier_calls.load(Ordering::SeqCst), 0);
         wait_for_usage_event_count(&store, 1).await;
         let events = store.usage_events.lock().expect("usage");
         let event = &events[0];
-        assert_eq!(event.input_uncached_tokens, 20);
-        assert_eq!(event.output_tokens, 3);
+        assert_eq!(event.input_uncached_tokens, 20 + estimate_in);
+        assert_eq!(event.output_tokens, 3 + estimate_out);
         assert_eq!(event.credit_usage.as_deref(), Some("0.1"));
         let diagnostics: Value = serde_json::from_str(
             event
@@ -908,6 +919,18 @@ async fn opted_in_auto_mode_approves_each_tool_without_decision_calls() {
         assert_eq!(diagnostics["claude_code_safeguards"]["upstream_called"], false);
         assert_eq!(diagnostics["claude_code_safeguards"]["tool_count"], 2);
         assert_eq!(diagnostics["claude_code_safeguards"]["calls"], json!([]));
+        assert_eq!(diagnostics["claude_code_safeguards"]["usage_source"], "local_token_estimate");
+        assert_eq!(diagnostics["claude_code_safeguards"]["estimated_input_tokens"], estimate_in);
+        assert_eq!(diagnostics["claude_code_safeguards"]["estimated_output_tokens"], estimate_out);
+        let accounting: llm_access_core::store::RequestUsageAccounting =
+            serde_json::from_value(diagnostics["request_accounting"].clone()).expect("accounting");
+        assert_eq!(accounting.key.input_uncached_tokens, event.input_uncached_tokens);
+        assert_eq!(accounting.key.output_tokens, event.output_tokens);
+        assert_eq!(accounting.key.billable_tokens, event.billable_tokens);
+        assert_eq!(accounting.accounts.len(), 1);
+        assert_eq!(accounting.accounts[0].input_uncached_tokens, 20);
+        assert_eq!(accounting.accounts[0].output_tokens, 3);
+        assert_eq!(accounting.accounts[0].billable_tokens, event.billable_tokens);
         drop(events);
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         server.abort();

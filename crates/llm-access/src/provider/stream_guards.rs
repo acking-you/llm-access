@@ -1701,6 +1701,7 @@ pub async fn stream_kiro_upstream_response(
                 body: &client_request_body, tools: &review_tools, route: &guard.route,
                 route_store: &route_store, pool: Some(&decision_pool),
                 auto_approve: guard.key.kiro_claude_auto_approve_enabled,
+                request_input_tokens: guard.stream_ctx.request_input_tokens(),
             }, &mut guard.usage_meta);
             tokio::pin!(review);
             let mut ping = tokio::time::interval(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
@@ -1713,7 +1714,7 @@ pub async fn stream_kiro_upstream_response(
             }
         };
         let mut anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
-        super::kiro_safeguards::add_response_usage(&mut anthropic_usage, &guard.usage_meta.kiro_safeguard_usage);
+        super::kiro_safeguards::add_response_usage(&mut anthropic_usage, &guard.usage_meta);
         for event in &mut final_events {
             if event.event == "message_delta" {
                 if let Some(safeguards) = &safeguards {
@@ -1793,6 +1794,7 @@ pub(super) async fn non_stream_kiro_turn(
     let mut usage_meta = ctx.usage_meta.clone();
     // Previous hosted turns have already been recorded by their collector.
     usage_meta.kiro_safeguard_usage.clear();
+    usage_meta.kiro_safeguard_synthetic_usage = None;
     let mut response = response;
     let mut retry_request_body = ctx.upstream_request_body.to_vec();
     let mut retry_budget = KiroStreamRetryBudget::default();
@@ -2500,6 +2502,7 @@ pub(super) async fn non_stream_kiro_turn(
             route_store: &ctx.route_store,
             pool: Some(&ctx.decision_pool),
             auto_approve: ctx.key.kiro_claude_auto_approve_enabled,
+            request_input_tokens: ctx.request_input_tokens,
         },
         &mut usage_meta,
     )
@@ -2557,10 +2560,7 @@ pub(super) async fn non_stream_kiro_turn(
     }
     ctx.usage_meta = usage_meta;
     let mut response_usage = anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx);
-    super::kiro_safeguards::add_response_usage(
-        &mut response_usage,
-        &ctx.usage_meta.kiro_safeguard_usage,
-    );
+    super::kiro_safeguards::add_response_usage(&mut response_usage, &ctx.usage_meta);
     let mut body = serde_json::json!({
         "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
         "type": "message",
