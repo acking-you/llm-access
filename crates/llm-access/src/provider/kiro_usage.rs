@@ -239,39 +239,6 @@ fn build_kiro_usage_before_credit_floor(
     }
 }
 
-/// Apply the key's cache policy to local estimates without claiming an upstream
-/// cache hit or using zero-cost local work as provider credit evidence.
-pub(super) fn build_local_kiro_usage(
-    route: &llm_access_core::store::ProviderKiroRoute,
-    model: &str,
-    input_tokens: i32,
-    output_tokens: i32,
-) -> anyhow::Result<(KiroUsageSummary, serde_json::Value)> {
-    let policy = super::kiro_model::cache_policy_for_route(route)?;
-    let (uncached, cached) = if route.cache_estimation_enabled {
-        apply_minimum_cache_hit_rate(&policy, get_context_window_size(model), input_tokens, 0, None)
-    } else {
-        (input_tokens.max(0), 0)
-    };
-    let summary = KiroUsageSummary {
-        input_uncached_tokens: uncached,
-        input_cached_tokens: cached,
-        output_tokens: output_tokens.max(0),
-        credit_usage: Some(0.0),
-        credit_usage_missing: false,
-        credit_input_floor_adjustment: None,
-        cache_adjustment: None,
-        upstream_token_usage: None,
-    };
-    let usage = anthropic_usage_json_with_policy(
-        &policy,
-        uncached.saturating_add(cached),
-        summary.output_tokens,
-        cached,
-    );
-    Ok((summary, usage))
-}
-
 fn clamp_u64_to_i32(tokens: u64) -> i32 {
     tokens.min(i32::MAX as u64) as i32
 }
@@ -653,7 +620,7 @@ pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()
             .as_ref()
             .and_then(|request| request.observation()),
     );
-    let event = UsageEvent {
+    let mut event = UsageEvent {
         routing_diagnostics_json,
         input_uncached_tokens: i64::from(record.usage.input_uncached_tokens.max(0)),
         input_cached_tokens: i64::from(record.usage.input_cached_tokens.max(0)),
@@ -677,6 +644,13 @@ pub async fn record_kiro_usage(record: KiroUsageRecord<'_>) -> anyhow::Result<()
             record.meta,
         )
     };
+    super::kiro_safeguards::add_record_usage(
+        &mut event,
+        record.key,
+        record.route,
+        record.cache_ctx,
+        record.meta,
+    )?;
     record.control_store.apply_usage_rollup_owned(event).await
 }
 pub async fn record_kiro_selection_failure(

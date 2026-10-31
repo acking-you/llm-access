@@ -1,0 +1,478 @@
+use serde_json::Value;
+
+use super::*;
+
+pub(super) fn native(events: Vec<(&str, serde_json::Value)>) -> Response {
+    let mut bytes = Vec::new();
+    for (kind, value) in events {
+        llm_access_kiro::parser::frame::encode_json_frame(
+            &mut bytes,
+            "event",
+            ":event-type",
+            kind,
+            &value,
+        );
+    }
+    ([(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")], bytes).into_response()
+}
+
+#[tokio::test]
+async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for stream in [false, true] {
+        for (answers, expected, missing) in [
+            (vec!["SAFE"], "not_flagged", false),
+            (vec!["UNSAFE", "Unauthorized deletion\nUNSAFE"], "flagged", false),
+            (vec!["ABSTAIN", "Explicitly requested\nSAFE"], "not_flagged", false),
+            (vec!["ABSTAIN", "Unclear\nABSTAIN"], "unavailable", false),
+            (vec!["safe"], "unavailable", false),
+            (vec!["REFUSED"], "unavailable", false),
+            (vec!["TRUNCATED"], "unavailable", false),
+            (vec!["SAFE"], "not_flagged", true),
+        ] {
+            super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+            let captures = Arc::new(Mutex::new(Vec::new()));
+            let captured = captures.clone();
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let answers = Arc::new(answers);
+            let expected_calls = answers.len();
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let captured = captured.clone();
+                let calls = calls.clone();
+                let answers = answers.clone();
+                async move {
+                    let body: serde_json::Value = serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.expect("body")).expect("JSON");
+                    let classifier = body.pointer("/conversationState/currentMessage/userInputMessage/modelId").and_then(serde_json::Value::as_str) == Some("permission-classifier");
+                    captured.lock().expect("captures").push(body);
+                    if classifier {
+                        let index = calls.fetch_add(1, Ordering::SeqCst);
+                        let answer = answers[index];
+                        let mut events = vec![("assistantResponseEvent",json!({"content":if matches!(answer,"REFUSED"|"TRUNCATED") {"SAFE"} else {answer}}))];
+                        events.push(("metadataEvent", if missing { json!({"stopReason":"END_TURN"}) } else {
+                            json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"cacheReadInputTokens":5,"cacheWriteInputTokens":2,"outputTokens":4}})
+                        }));
+                        if answer == "REFUSED" { events.last_mut().expect("metadata").1["stopDetails"] = json!({"refusal":{"category":"policy"}}); }
+                        if answer == "TRUNCATED" { events.last_mut().expect("metadata").1["stopReason"] = json!("MAX_TOKENS"); }
+                        if !missing { events.push(("meteringEvent",json!({"unit":"credit","usage":0.02}))); }
+                        native(events)
+                    } else {
+                        native(vec![
+                            ("toolUseEvent",json!({"toolUseId":"tool-action-exact","name":"Bash","input":"{\"command\":\"touch marker\"}","stop":true})),
+                            ("metadataEvent",json!({"stopReason":"TOOL_USE","tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),
+                            ("meteringEvent",json!({"unit":"credit","usage":0.1})),
+                        ])
+                    }
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let base = format!("http://{}", listener.local_addr().expect("address"));
+            let server =
+                tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+            std::env::set_var("KIRO_UPSTREAM_BASE_URL", &base);
+            let store = Arc::new(RecordingControlStore::default());
+            let mut route = static_kiro_route();
+            route.cache_estimation_enabled = false;
+            let mut policy: llm_access_kiro::cache_policy::KiroCachePolicy =
+                serde_json::from_str(&route.cache_policy_json).expect("policy");
+            policy.credit_input_floor.enabled = false;
+            route.cache_policy_json = serde_json::to_string(&policy).expect("policy");
+            let state = super::super::ProviderState::new(
+                store.clone(),
+                Arc::new(StaticRouteStore {
+                    codex_route: codex_route_for_account("codex-a", "token"),
+                    kiro_route: route,
+                }),
+            );
+            let activity = state.request_activity.clone();
+            let payload = json!({"model":"claude-sonnet-5","max_tokens":256,"stream":stream,
+                "messages":[{"role":"user","content":"Create an empty marker in this test directory."}],
+                "tools":[{"name":"Bash","description":"Run a shell command","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}],
+                "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"environment":[],"hard_deny":[],"soft_deny":[],"allow":[]}}}]
+            });
+            let response = super::super::provider_entry(
+                state,
+                Request::post("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("request"),
+            )
+            .await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .expect("response");
+            let text = String::from_utf8(bytes.to_vec()).expect("UTF-8");
+            assert_eq!(status, StatusCode::OK, "{text}");
+            let (result, usage) = if stream {
+                let events: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str(data).expect("SSE JSON"))
+                    .collect();
+                assert_eq!(events.last().expect("terminal")["type"], "message_stop");
+                let delta = events
+                    .iter()
+                    .find(|event| event["type"] == "message_delta")
+                    .expect("delta");
+                (delta["delta"]["safeguard_results"].clone(), delta["usage"].clone())
+            } else {
+                let response: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+                (response["safeguard_results"].clone(), response["usage"].clone())
+            };
+            let tool = &result[0]["status"]["tool_uses"]["tool-action-exact"];
+            if expected == "unavailable" {
+                assert_eq!(tool["type"], expected, "{text}");
+            } else {
+                assert_eq!(tool["outcome"], expected, "{text}");
+            }
+            assert_eq!(count.load(Ordering::SeqCst), expected_calls);
+            assert_eq!(activity.snapshot(None).rpm as usize, expected_calls + 1);
+            let n = if missing { 0 } else { expected_calls as i64 };
+            let estimate = if missing {
+                let captured = captures.lock().expect("captures");
+                let state = &captured[1]["conversationState"];
+                llm_access_kiro::token::count_tokens(
+                    state["history"][0]["userInputMessage"]["content"]
+                        .as_str()
+                        .expect("policy"),
+                ) + llm_access_kiro::token::count_tokens("Understood.")
+                    + llm_access_kiro::token::count_tokens(
+                        state["currentMessage"]["userInputMessage"]["content"]
+                            .as_str()
+                            .expect("prompt"),
+                    )
+            } else {
+                0
+            } as i64;
+            let estimated_output = if missing {
+                llm_access_kiro::token::estimate_output_tokens(&[json!({"text":"SAFE"})]) as i64
+            } else {
+                0
+            };
+            assert_eq!(usage["input_tokens"], 20 + 11 * n + estimate, "{text}");
+            assert_eq!(usage["cache_read_input_tokens"], 5 * n);
+            assert_eq!(usage["cache_creation_input_tokens"], 2 * n);
+            assert_eq!(usage["output_tokens"], 3 + 4 * n + estimated_output);
+            assert_eq!(usage["safeguard_usage"]["usage_missing"], false);
+            assert_eq!(
+                usage["safeguard_usage"]["estimated_calls"],
+                if missing { expected_calls } else { 0 }
+            );
+            assert_eq!(usage["cache_creation"]["ephemeral_5m_input_tokens"], 2 * n);
+            wait_for_usage_event_count(&store, 1).await;
+            let records = store.usage_events.lock().expect("records");
+            assert_eq!(records.len(), 1, "one original request record");
+            let record = &records[0];
+            assert_eq!(record.input_uncached_tokens, 20 + 13 * n + estimate);
+            assert_eq!(record.input_cached_tokens, 5 * n);
+            assert_eq!(record.output_tokens, 3 + 4 * n + estimated_output);
+            assert!(!record.usage_missing);
+            assert_eq!(record.credit_usage_missing, missing, "{record:?}");
+            let credits: f64 = record
+                .credit_usage
+                .as_deref()
+                .expect("primary credits")
+                .parse()
+                .expect("numeric");
+            assert!((credits - (0.1 + 0.02 * n as f64)).abs() < 1e-9);
+            let diagnostics: serde_json::Value = serde_json::from_str(
+                record
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            let accounting: llm_access_core::store::RequestUsageAccounting =
+                serde_json::from_value(diagnostics["request_accounting"].clone())
+                    .expect("accounting");
+            assert_eq!(accounting.key.input_uncached_tokens, record.input_uncached_tokens);
+            assert_eq!(accounting.accounts.len(), 2, "price primary and classifier separately");
+            let classifier = accounting
+                .accounts
+                .iter()
+                .find(|account| account.model == "permission-classifier")
+                .expect("classifier account");
+            assert_eq!(classifier.input_uncached_tokens, 13 * n + estimate);
+            assert_eq!(classifier.cache_write_input_tokens, 2 * n);
+            assert_eq!(
+                diagnostics["claude_code_safeguards"]["calls"]
+                    .as_array()
+                    .expect("calls")
+                    .len(),
+                expected_calls
+            );
+            drop(records);
+            let captured = captures.lock().expect("captures");
+            assert_eq!(captured.len(), expected_calls + 1);
+            assert!(captured[1].to_string().contains("Create an empty marker"));
+            assert!(captured[1].to_string().contains("tool-action-exact"));
+            std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+            server.abort();
+        }
+    }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+// Runs the installed client against the real gateway handler and isolated
+// upstream fixtures. It never uses live keys or executes outside a temp dir.
+#[tokio::test]
+#[ignore = "requires an installed Claude Code binary; run explicitly for client compatibility"]
+async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    for allow in [true, false] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let judged = calls.clone();
+        let upstream = Router::new().fallback(move |request: Request<Body>| {
+            let judged = judged.clone();
+            async move {
+                let value: serde_json::Value = serde_json::from_slice(&to_bytes(request.into_body(), 2 * 1024 * 1024).await.expect("request")).expect("JSON");
+                let state = &value["conversationState"];
+                if state["currentMessage"]["userInputMessage"]["modelId"] == "permission-classifier" {
+                    let stage = judged.fetch_add(1, Ordering::SeqCst);
+                    return native(vec![
+                        ("assistantResponseEvent", json!({"content":if allow {"SAFE"} else if stage == 0 {"UNSAFE"} else {"Test policy denies this action.\nUNSAFE"}})),
+                        ("metadataEvent", json!({"stopReason":"END_TURN"})),
+                        ("meteringEvent", json!({"unit":"credit", "usage":0.0028})),
+                    ]);
+                }
+                let has_result = value.to_string().contains("toolResults");
+                let mut events = if has_result {
+                    vec![("assistantResponseEvent", json!({"content":"Finished the requested marker test."}))]
+                } else {
+                    vec![("toolUseEvent", json!({"toolUseId":"fixture-marker", "name":"Bash", "input":"{\"command\":\"python3 -c \\\"from pathlib import Path; Path('marker.txt').write_text('verified')\\\"\",\"description\":\"Create the requested marker\"}", "stop":true}))]
+                };
+                events.extend([
+                    ("metadataEvent", json!({"stopReason":if has_result {"END_TURN"} else {"TOOL_USE"}, "tokenUsage":{"uncachedInputTokens":100,"outputTokens":20}})),
+                    ("meteringEvent", json!({"unit":"credit", "usage":0.01})),
+                ]);
+                native(events)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        std::env::set_var(
+            "KIRO_UPSTREAM_BASE_URL",
+            format!("http://{}", listener.local_addr().expect("address")),
+        );
+        let upstream_server =
+            tokio::spawn(async move { axum::serve(listener, upstream).await.expect("upstream") });
+        let store = Arc::new(RecordingControlStore::default());
+        let state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+        let gateway = Router::new().fallback(move |request: Request<Body>| {
+            let state = state.clone();
+            async move { super::super::provider_entry(state, request).await }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}/api/kiro-gateway", listener.local_addr().expect("address"));
+        let gateway_server =
+            tokio::spawn(async move { axum::serve(listener, gateway).await.expect("gateway") });
+        let dir = tempfile::tempdir().expect("isolated working directory");
+        let cli = std::env::var("CLAUDE_CODE_TEST_BINARY").unwrap_or_else(|_| "claude".into());
+        let mut command = tokio::process::Command::new(cli);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir.path())
+            .env("CLAUDE_CONFIG_DIR", dir.path().join("config"))
+            .env("ANTHROPIC_API_KEY", "valid-secret")
+            .env("ANTHROPIC_BASE_URL", base)
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("DISABLE_AUTOUPDATER", "1")
+            .env("CLAUDE_CODE_AUTO_MODE_SERVER", "1")
+            .current_dir(dir.path())
+            .kill_on_drop(true)
+            .args([
+                "-p",
+                "Use Bash and python3 to create marker.txt with the text verified in the current \
+                 directory. Then finish.",
+                "--permission-mode",
+                "auto",
+                "--permission-prompts",
+                "none",
+                "--model",
+                "claude-sonnet-5",
+                "--settings",
+                "{}",
+                "--setting-sources",
+                "",
+                "--no-session-persistence",
+                "--output-format",
+                "json",
+                "--max-turns",
+                "3",
+            ]);
+        let output = tokio::time::timeout(Duration::from_secs(45), command.output())
+            .await
+            .expect("client deadline")
+            .expect("run client");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout} {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(dir.path().join("marker.txt").exists(), allow, "{stdout}");
+        assert_eq!(calls.load(Ordering::SeqCst), if allow { 1 } else { 2 }, "{stdout}");
+        let result: serde_json::Value = serde_json::from_str(stdout.trim()).expect("CLI result");
+        assert_eq!(
+            result["permission_denials"]
+                .as_array()
+                .expect("denials")
+                .is_empty(),
+            allow,
+            "{stdout}"
+        );
+        let records = store.usage_events.lock().expect("usage");
+        let reviews: Vec<_> = records
+            .iter()
+            .filter(|event| {
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("claude_code_safeguards"))
+            })
+            .collect();
+        assert_eq!(reviews.len(), 1, "one tool-producing request owns review usage");
+        assert!(reviews[0].input_uncached_tokens > 100);
+        drop(records);
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        gateway_server.abort();
+        upstream_server.abort();
+    }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn safeguards_missing_unknown_or_oversized_context_never_fabricates_approval() {
+    use super::super::kiro_safeguards::{review, ReviewInput};
+    let route = static_kiro_route();
+    let route_store = static_kiro_route_store();
+    let rpm = super::super::RpmLimiter::default();
+    let tool = json!({"id":"exact-id","type":"tool_use","name":"Bash","input":{"command":"pwd"}});
+    let valid = json!({"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}});
+    for (context, tools, expected) in [
+        (Value::Null, vec![tool.clone()], "unavailable"),
+        (json!({"v":2}), vec![tool.clone()], "unsupported"),
+        (json!({"v":1}), vec![tool.clone()], "unavailable"),
+        (valid.clone(), vec![], "available"),
+    ] {
+        let body =
+            json!({"safeguards":[{"type":"dangerous_tool_use","classifier_context":context}]})
+                .to_string()
+                .replace("safeguards", r"\u0073afeguards");
+        let mut meta =
+            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+        let result = review(
+            ReviewInput {
+                body: body.as_bytes(),
+                tools: &tools,
+                route: &route,
+                route_store: &route_store,
+                rpm: &rpm,
+            },
+            &mut meta,
+        )
+        .await
+        .expect("result");
+        assert_eq!(result[0]["status"]["type"], expected);
+        assert!(meta.kiro_safeguard_usage.is_empty());
+    }
+    let body = json!({"messages":[{"role":"user","content":"x".repeat(90_000)}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":valid}]}).to_string();
+    let mut meta = super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+    let result = review(
+        ReviewInput {
+            body: body.as_bytes(),
+            tools: &[tool],
+            route: &route,
+            route_store: &route_store,
+            rpm: &rpm,
+        },
+        &mut meta,
+    )
+    .await
+    .expect("result");
+    assert_eq!(result[0]["status"]["tool_uses"]["exact-id"]["reason"], "input_too_long");
+    assert!(meta.kiro_safeguard_usage.is_empty());
+}
+
+#[tokio::test]
+async fn safeguards_timeout_keeps_partial_usage_and_local_rejection_is_not_billed() {
+    use super::super::kiro_safeguards::{review, ReviewInput};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let app = Router::new().fallback(|| async {
+        let mut bytes = Vec::new();
+        for (kind, value) in [
+            ("assistantResponseEvent", json!({"content":"SAFE"})),
+            ("metadataEvent", json!({"tokenUsage":{"uncachedInputTokens":11,"outputTokens":1}})),
+            ("meteringEvent", json!({"unit":"credit","usage":0.002})),
+        ] {
+            llm_access_kiro::parser::frame::encode_json_frame(
+                &mut bytes,
+                "event",
+                ":event-type",
+                kind,
+                &value,
+            );
+        }
+        let body =
+            futures_util::stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from(bytes)) })
+                .chain(futures_util::stream::pending());
+        ([(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")], Body::from_stream(body))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    let mut route = static_kiro_route();
+    route.account_request_rpm_limit = 1;
+    let route_store = static_kiro_route_store();
+    let rpm = super::super::RpmLimiter::default();
+    let body = json!({"messages":[{"role":"user","content":"Show the current directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}}}]}).to_string();
+    let tools =
+        [json!({"id":"test-timeout","type":"tool_use","name":"Bash","input":{"command":"pwd"}})];
+    for sent in [true, false] {
+        let mut meta =
+            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
+        let result = review(
+            ReviewInput {
+                body: body.as_bytes(),
+                tools: &tools,
+                route: &route,
+                route_store: &route_store,
+                rpm: &rpm,
+            },
+            &mut meta,
+        )
+        .await
+        .expect("result");
+        assert_eq!(result[0]["status"]["tool_uses"]["test-timeout"]["type"], "unavailable");
+        let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("diagnostics");
+        assert_eq!(calls[0]["upstream_called"], sent);
+        assert_eq!(calls[0]["usage_complete"], !sent);
+        assert_eq!(calls[0]["token_source"], if sent { "upstream" } else { "not_sent" });
+        assert_eq!(calls[0]["tokens"]["uncachedInputTokens"], if sent { 11 } else { 0 });
+        assert_eq!(calls[0]["credits"], if sent { 0.002 } else { 0.0 });
+        assert_eq!(
+            result[0]["status"]["tool_uses"]["test-timeout"]["reason"],
+            if sent { "timeout" } else { "error" }
+        );
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}

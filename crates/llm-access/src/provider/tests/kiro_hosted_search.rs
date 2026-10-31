@@ -15,9 +15,38 @@ struct Fixture {
     stall_mcp: bool,
     stall_generation: bool,
     no_search: bool,
+    review_after_search: bool,
+    reviews: AtomicUsize,
 }
 async fn generate(
     State(fixture): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    request: Request<Body>,
+) -> Response {
+    if fixture.review_after_search {
+        let (parts, body) = request.into_parts();
+        let body = to_bytes(body, 2 * 1024 * 1024).await.expect("body");
+        let value: Value = serde_json::from_slice(&body).expect("JSON");
+        if value["conversationState"]["currentMessage"]["userInputMessage"]["modelId"]
+            == "permission-classifier"
+        {
+            fixture.reviews.fetch_add(1, Ordering::SeqCst);
+            return super::kiro_safeguards::native(vec![
+                ("assistantResponseEvent", json!({"content":"SAFE"})),
+                (
+                    "metadataEvent",
+                    json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"outputTokens":1}}),
+                ),
+                ("meteringEvent", json!({"unit":"credit","usage":0.002})),
+            ]);
+        }
+        return generate_model(fixture, headers, Request::from_parts(parts, Body::from(body)))
+            .await;
+    }
+    generate_model(fixture, headers, request).await
+}
+async fn generate_model(
+    fixture: Arc<Fixture>,
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Response {
@@ -44,7 +73,7 @@ async fn generate(
             &json!({"content":"Kiro documentation confirms the answer: https://kiro.dev/docs/"}),
         )]
     };
-    if fixture.client_tool && turn == 0 {
+    if (fixture.client_tool && turn == 0) || (fixture.review_after_search && turn == 1) {
         events.push(kiro_event_frame("toolUseEvent", &json!({"name":"read_file","toolUseId":"client-1","input":"{\"path\":\"README.md\"}","stop":true})));
     }
     events.push(kiro_event_frame("metadataEvent", &json!({"stopReason":if turn==0 {"TOOL_USE"} else {"END_TURN"},"tokenUsage":{"uncachedInputTokens":100,"outputTokens":10}})));
@@ -341,4 +370,76 @@ async fn hosted_search_auto_can_answer_without_executing_search() {
         server.abort();
     }
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
+async fn hosted_search_reviews_only_client_tools_and_retains_all_model_costs() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    for stream in [false, true] {
+        let fixture = Arc::new(Fixture {
+            review_after_search: true,
+            ..Fixture::default()
+        });
+        let (state, store, server) = setup(fixture.clone()).await;
+        let (parts, body) = request(stream, 3).into_parts();
+        let mut body: Value =
+            serde_json::from_slice(&to_bytes(body, 1024 * 1024).await.expect("body"))
+                .expect("JSON");
+        body["safeguards"] = json!([{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}}}]);
+        let response = gateway::provider_entry(
+            state,
+            Request::from_parts(parts, Body::from(body.to_string())),
+        )
+        .await;
+        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("response");
+        let text = String::from_utf8(bytes.to_vec()).expect("UTF8");
+        let body: Value = if stream {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str::<Value>(data).expect("event"))
+                .find(|event| event["type"] == "message_delta")
+                .expect("final delta")
+        } else {
+            serde_json::from_str(&text).expect("JSON")
+        };
+        let verdicts =
+            if stream { &body["delta"]["safeguard_results"] } else { &body["safeguard_results"] };
+        assert_eq!(
+            verdicts[0]["status"]["tool_uses"]["client-1"]["outcome"], "not_flagged",
+            "{text}"
+        );
+        assert_eq!(body["usage"]["input_tokens"], 211);
+        assert_eq!(body["usage"]["output_tokens"], 21);
+        assert_eq!(fixture.turns.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.searches.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.reviews.load(Ordering::SeqCst), 1);
+        wait_for_usage_event_count(&store, 1).await;
+        let records = store.usage_events.lock().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].input_uncached_tokens, 211);
+        let diagnostics: Value = serde_json::from_str(
+            records[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let accounting: llm_access_core::store::RequestUsageAccounting =
+            serde_json::from_value(diagnostics["request_accounting"].clone()).expect("accounting");
+        assert_eq!(accounting.key.input_uncached_tokens, 211);
+        assert_eq!(
+            accounting
+                .accounts
+                .iter()
+                .map(|cost| cost.input_uncached_tokens)
+                .sum::<i64>(),
+            211
+        );
+        assert_eq!(accounting.accounts.len(), 2);
+        drop(records);
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        server.abort();
+    }
 }

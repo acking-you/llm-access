@@ -29,7 +29,7 @@ use llm_access_kiro::{
             validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
-        types::{CountTokensRequest, MessagesRequest, SystemMessage},
+        types::{MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
     },
     cache_sim::AnchorTokenCounts,
@@ -639,7 +639,7 @@ pub async fn dispatch_kiro_proxy(
     };
     let claude_auto = request
         .extensions()
-        .get::<super::kiro_claude_auto::AutoModeReply>()
+        .get::<super::kiro_claude_auto::AutoModeProtocol>()
         .is_some();
     // Direct channels can invoke nested moderation. Keep their futures outside
     // the native preprocessing state, as with the admitted graph handoff below.
@@ -681,7 +681,7 @@ async fn dispatch_kiro_inner(
         .cloned();
     let claude_auto = request
         .extensions()
-        .get::<super::kiro_claude_auto::AutoModeReply>()
+        .get::<super::kiro_claude_auto::AutoModeProtocol>()
         .copied();
     if let Some(automatic) = &automatic {
         automatic
@@ -1097,89 +1097,18 @@ async fn dispatch_kiro_inner(
             ));
         },
     }
-    if let Some(reply) = claude_auto {
-        let _permit = match super::request_fallback::kiro::acquire_permit(
-            &key,
-            &routes[0],
-            automatic.as_ref(),
-            &guard_deps,
-        ) {
-            Ok(permit) => permit,
-            Err(response) => return KiroDispatchOutcome::Response(response),
-        };
-        let input_tokens =
-            match crate::kiro::count_request_tokens(&kiro_model_registry, CountTokensRequest {
-                model: requested_model.clone(),
-                messages: payload.messages.clone(),
-                system: payload.system.clone(),
-                tools: payload.tools.clone(),
-            }) {
-                Ok(tokens) => tokens,
-                Err(message) => {
-                    return KiroDispatchOutcome::Response(kiro_json_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        &message,
-                    ));
-                },
-            };
-        let output_tokens = token::count_tokens(reply.text()).min(i32::MAX as u64) as i32;
-        let (usage, response_usage) = match super::kiro_usage::build_local_kiro_usage(
-            &routes[0],
-            &effective_model,
-            input_tokens,
-            output_tokens,
-        ) {
-            Ok(usage) => usage,
-            Err(_) => {
-                return KiroDispatchOutcome::Response(kiro_json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "api_error",
-                    "Kiro cache policy configuration is invalid",
-                ));
-            },
-        };
+    if let Some(protocol) = claude_auto {
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &serde_json::json!({
                 "special_request_type":"claude_code_auto_mode",
                 "claude_code_auto_mode":{
-                    "action":"allow", "protocol":reply.protocol(),
-                    "synthetic_response":true, "upstream_called":false,
-                    "usage_source":"local_token_estimate",
-                    "estimated_input_tokens":input_tokens,
-                    "estimated_output_tokens":output_tokens,
-                    "cache_estimation_enabled":routes[0].cache_estimation_enabled,
-                    "cache_hit_source":"key_policy"
+                    "protocol":protocol.protocol(), "synthetic_response":false,
+                    "usage_source":"upstream_or_local_estimate", "action":"request_real_judgment"
                 }
             })
             .to_string(),
         );
-        let event = llm_access_core::usage::UsageEvent {
-            input_uncached_tokens: i64::from(usage.input_uncached_tokens),
-            input_cached_tokens: i64::from(usage.input_cached_tokens),
-            output_tokens: i64::from(usage.output_tokens),
-            credit_usage: Some("0".into()),
-            usage_missing: false,
-            credit_usage_missing: false,
-            ..super::kiro_usage::kiro_usage_event_from_meta(
-                &key,
-                None,
-                public_path,
-                Some(requested_model.clone()),
-                StatusCode::OK,
-                &usage_meta,
-            )
-        };
-        if let Err(err) = control_store.apply_usage_rollup_owned(event).await {
-            tracing::warn!(key_id = %key.key_id, error = %err,
-                "failed to record local Claude Code auto-mode usage");
-        }
-        return KiroDispatchOutcome::Response(reply.response(
-            &requested_model,
-            payload.stream,
-            response_usage,
-        ));
     }
     let hosted_search =
         match super::kiro_hosted_search::prepare(&mut payload, &body, route_mcp_web_search) {
@@ -3559,6 +3488,49 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
         usage_meta,
     )
     .await
+}
+
+pub(super) async fn call_kiro_classifier_once(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+    rpm_limiter: &RpmLimiter,
+    request_body: &[u8],
+    usage_meta: &mut ProviderUsageMetadata,
+) -> Result<reqwest::Response, KiroRouteFailure> {
+    let features = resolve_kiro_runtime_features(route, route_store).await;
+    let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
+    runtime.max_attempts = 1;
+    let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
+        .await
+        .map_err(|error| kiro_auth_refresh_failure(&error))?;
+    let rpm = rpm_limiter
+        .try_reserve(
+            &kiro_rpm_scope(&route.routing_identity),
+            route.account_request_rpm_limit,
+            Instant::now(),
+        )
+        .map_err(|rejection| local_kiro_rpm_failure(route, rejection))?;
+    let url = format!(
+        "{}/generateAssistantResponse",
+        kiro_refresh::runtime_upstream_base_url(&route.api_region)
+    );
+    send_kiro_generate_request(
+        route,
+        &context,
+        url,
+        request_body.to_vec(),
+        usage_meta,
+        rpm,
+        &runtime,
+    )
+    .await
+    .map_err(|error| {
+        KiroRouteFailure::synthetic(
+            StatusCode::BAD_GATEWAY,
+            error.to_string(),
+            KiroRouteFailureKind::Fatal,
+        )
+    })
 }
 
 async fn call_kiro_generate_for_route_inner(

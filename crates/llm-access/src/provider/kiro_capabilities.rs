@@ -153,6 +153,20 @@ impl KiroRuntimeCapabilities {
             fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] =
                 serde_json::json!({"type": thinking.thinking_type});
         }
+        // The Responses adapter has an explicit summary control. Keep this
+        // out of the native API's model-specific thinking schema.
+        if let Some(display) = request
+            .thinking
+            .as_ref()
+            .and_then(|thinking| thinking.display.as_deref())
+            .filter(|display| self.create_response_enabled && !display.is_empty())
+        {
+            let fields = fields.get_or_insert_with(|| serde_json::json!({}));
+            if fields.get("thinking").is_none() {
+                fields["thinking"] = serde_json::json!({});
+            }
+            fields["thinking"]["display"] = serde_json::json!(display);
+        }
         fields
     }
 }
@@ -992,6 +1006,29 @@ mod tests {
             capabilities.additional_model_request_fields(&request, None),
             Some(serde_json::json!({"thinking": {"type": "adaptive"}}))
         );
+    }
+
+    #[test]
+    fn thinking_display_is_forwarded_only_to_responses() {
+        for responses in [false, true] {
+            for display in [None, Some(""), Some("omitted"), Some("summarized")] {
+                let capabilities = KiroRuntimeCapabilities {
+                    create_response_enabled: responses,
+                    thinking_toggleable: true,
+                    ..KiroRuntimeCapabilities::latest_defaults()
+                };
+                let mut request = adaptive_request(None);
+                request.thinking.as_mut().expect("thinking").display = display.map(str::to_owned);
+                let mut expected = serde_json::json!({"thinking":{"type":"adaptive"}});
+                if let Some(display) = display.filter(|display| responses && !display.is_empty()) {
+                    expected["thinking"]["display"] = serde_json::json!(display);
+                }
+                assert_eq!(
+                    capabilities.additional_model_request_fields(&request, None),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

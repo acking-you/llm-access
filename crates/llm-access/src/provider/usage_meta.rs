@@ -79,6 +79,7 @@ impl ProviderUsageMetadata {
             request_activity: None,
             activity_key_id: None,
             structured_review_context: None,
+            kiro_safeguard_usage: Vec::new(),
             session_lease: None,
         }
     }
@@ -133,6 +134,7 @@ impl ProviderUsageMetadata {
             request_activity: None,
             activity_key_id: None,
             structured_review_context: None,
+            kiro_safeguard_usage: Vec::new(),
             session_lease: None,
         }
     }

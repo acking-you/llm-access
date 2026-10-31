@@ -69,6 +69,30 @@ impl ControlStore for UsageCollector {
         let mut state = self.state.lock().expect("hosted usage lock");
         if state.1 > 0 {
             let previous = &state.0;
+            if [&event, previous].iter().any(|event| {
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("\"request_accounting\""))
+            }) {
+                let mut batch = llm_access_core::store::UsageRollupBatch::from_usage_events(
+                    event.event_id.clone(),
+                    None,
+                    event.created_at_ms,
+                    &[previous.clone(), event.clone()],
+                )?;
+                let mut diagnostics: Value = event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                diagnostics["request_accounting"] =
+                    serde_json::to_value(llm_access_core::store::RequestUsageAccounting {
+                        key: batch.deltas.pop().expect("source key"),
+                        accounts: batch.account_model_deltas,
+                    })?;
+                event.routing_diagnostics_json = Some(diagnostics.to_string());
+            }
             event.input_uncached_tokens = event
                 .input_uncached_tokens
                 .saturating_add(previous.input_uncached_tokens);

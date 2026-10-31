@@ -46,6 +46,7 @@ mod kiro_policy;
 mod kiro_progress;
 mod kiro_protocol;
 mod kiro_responses;
+mod kiro_safeguards;
 mod kiro_session_affinity;
 mod kiro_stream_retry;
 mod kiro_summary;
@@ -257,6 +258,7 @@ struct ProviderUsageMetadata {
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
+    kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
