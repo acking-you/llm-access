@@ -3503,7 +3503,7 @@ pub(super) async fn call_kiro_classifier_once(
     let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
-    runtime.max_attempts = 3;
+    runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
         .await
         .map_err(|error| kiro_auth_refresh_failure(&error))?;

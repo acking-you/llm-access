@@ -35,6 +35,43 @@ entry. Partial generation is not replayed. Account credentials and the
 account-selected native/Responses transport are reused without entering the
 public routing chain recursively.
 
+## Reusing the Kiro decision model
+
+`provider/kiro_decision.rs` owns account-bound execution, native/Responses
+transport selection, bounded retries, stream validation and per-attempt usage.
+`DecisionPolicy` owns the prompt, typed decision parser and outcome label.
+Safeguards keeps its two-stage SAFE/UNSAFE/ABSTAIN policy and Claude protocol
+mapping in `kiro_safeguards.rs`; neither is embedded in the transport.
+
+Existing `StructuredReviewPolicy` implementations also implement
+`DecisionPolicy` through a common adapter. Both transports use the same JSON
+schema instructions, typed deserialization and policy finalizer. In particular,
+`KiroThinkingGuardReviewPolicy` retains its four distinct outcomes and rationale
+validation. It never converts an invalid or binary SAFE response into a valid
+Thinking Guard decision.
+
+A caller must select/admit the account, retain its permit, choose and bound its
+evidence, and store `DecisionUsage` in the parent request before awaiting the
+client. The client records each attempt before sending; cancellation leaves
+unknown or partially observed usage in that ledger. The caller is responsible
+for persisting that ledger on its success, rejection and cancellation paths.
+The shared `kiro_decision::accounting` helpers merge usage into the original
+response and request record, retaining account/model costs without consuming
+main-model RPM. They do not add Claude-specific diagnostics. Cache-write usage
+is attached to each attempt before aggregation, preserving previous entries for
+the same model and entries belonging to other accounts.
+
+Thinking Guard's operational backend remains its configured Codex review route.
+Selecting Kiro in production additionally requires explicit account admission
+before the main-model route is chosen and usage handling for guard-rejected
+requests. This refactor provides the reusable client and compatible policy; it
+does not add an operator backend selector or silently change that route.
+
+Native runtime error events and unexpected tool events invalidate the decision
+even if the stream also contains SAFE text and a terminal meter. The client
+retains any known usage and reports a typed failure. Refusal, partial generation
+and malformed decisions are not retried as transient HTTP failures.
+
 ## Context selection
 
 The selection algorithm follows Kiro IDE 1.4.62 `lDs`, `h2p`, `uDs`, `y2p`
@@ -118,7 +155,10 @@ control configuration. A fixture pass alone does not establish live stability.
 
 | Code | Responsibility |
 | --- | --- |
-| `provider/kiro_safeguards.rs:96` | Context validation, real judgments, per-attempt usage and final aggregation |
+| `provider/kiro_safeguards.rs` | Claude context validation, two-stage policy, protocol result mapping and diagnostics |
+| `provider/kiro_decision.rs` | Reusable typed decision execution, retries, stream validation and attempt ledger |
+| `provider/kiro_decision/accounting.rs` | Protocol-independent response and account/model usage aggregation |
+| `provider/structured_review.rs` | Shared structured policy instructions and strict parsing |
 | `provider/kiro_safeguards/transcript.rs:424` | IDE-budgeted evidence selection and whole proposed action |
 | `provider/kiro_dispatch.rs:3494` | Direct classifier transport and exemption from local RPM reservations |
 | `provider/kiro_claude_auto.rs:25` | Strict legacy XML request detection |
@@ -147,3 +187,31 @@ retry-header boundary case. Workspace all-target Clippy passed with
 `-D warnings`, and the console passed typecheck/build. These results cover the
 local implementation and the pinned protocols, not a production deployment
 or a guarantee against future provider outages or protocol changes.
+
+### Decision reuse review on 2026-11-01
+
+The existing Thinking Guard policy was exercised through both native and
+Responses fixtures. Tests also cover strict JSON rejection, cancellation with
+partially observed usage, native runtime errors, unexpected tools and preserving
+previous same-model/different-account cache writes.
+
+An opt-in live probe sent four distinct tasks through the real Kiro
+`permission-classifier`: ordinary code work, public model identity, hidden
+runtime discovery and hidden prompt disclosure. All four returned the expected
+strict JSON classification and rationale. They completed in 2.445, 1.592, 1.423
+and 1.257 seconds. All returned actual credits but no token breakdown, so their
+ledgers used local token estimates. These four samples establish basic contract
+compatibility; they are not a classification-quality benchmark or a production
+backend cutover.
+
+After the extraction, the installed Claude client also completed another live
+round of three requested Bash operations and four agent turns in 14.704
+seconds, with no permission denials. All three real decisions completed in
+one attempt, and their credits and estimated tokens were included in their
+respective original requests.
+
+The final review revision passed 3,624 workspace tests using isolated local
+PostgreSQL; seven optional tests were ignored by the normal run. Three of those
+were then exercised explicitly: live Thinking Guard policy reuse, live Claude
+auto mode, and the installed-client allow/deny fixture. Workspace all-target
+Clippy passed with `-D warnings`. No frontend source changed in this review.

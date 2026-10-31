@@ -43,6 +43,7 @@ use tokio::sync::Notify;
 
 mod kiro_claude_auto;
 mod kiro_credit_input_floor;
+mod kiro_decision;
 mod kiro_images;
 mod kiro_low_load;
 mod kiro_safeguards;

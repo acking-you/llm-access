@@ -50,7 +50,7 @@ const REVIEW_CLASSIFIER_PROMPT: &str =
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum ReviewOutcome {
+pub(super) enum ReviewOutcome {
     Allow,
     IdentityProbe,
     KiroEnvironmentProbe,
@@ -78,9 +78,9 @@ impl ReviewOutcome {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReviewDecision {
-    outcome: ReviewOutcome,
-    rationale: String,
+pub(super) struct ReviewDecision {
+    pub outcome: ReviewOutcome,
+    pub rationale: String,
 }
 
 /// Kiro intent-classification implementation of the common review contract.
@@ -97,7 +97,7 @@ struct ReviewDecision {
 ///  allow  identity   environment     prompt exfiltration
 ///          public identity response      refusal
 /// ```
-struct KiroThinkingGuardReviewPolicy;
+pub(super) struct KiroThinkingGuardReviewPolicy;
 
 impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
     type Decision = ReviewDecision;

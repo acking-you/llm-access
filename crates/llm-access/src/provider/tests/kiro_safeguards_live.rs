@@ -10,36 +10,7 @@ async fn installed_claude_auto_mode_continues_with_live_kiro() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("environment lock");
-    let descriptor: u32 = std::env::var("KIRO_LIVE_TEST_CONFIG_FD")
-        .expect("explicit live configuration FD required")
-        .parse()
-        .expect("FD number");
-    let config: Value = serde_json::from_slice(
-        &std::fs::read(format!("/proc/self/fd/{descriptor}")).expect("read inherited config"),
-    )
-    .expect("valid live configuration");
-    for variable in ["KIRO_UPSTREAM_BASE_URL", "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL"] {
-        assert!(std::env::var_os(variable).is_none(), "live test cannot use fixture endpoints");
-    }
-    let mut route = static_kiro_route();
-    route.account_name = config["account_name"]
-        .as_str()
-        .expect("account name")
-        .into();
-    route.routing_identity.clone_from(&route.account_name);
-    route.auth_json = config["auth"].to_string();
-    route.profile_arn = config["profile_arn"].as_str().map(str::to_owned);
-    route.api_region = config["api_region"].as_str().expect("API region").into();
-    route.proxy = Some(ProviderProxyConfig {
-        proxy_url: config["proxy_url"].as_str().expect("explicit proxy").into(),
-        proxy_username: config["proxy_username"].as_str().map(str::to_owned),
-        proxy_password: config["proxy_password"].as_str().map(str::to_owned),
-    });
-    route.account_request_max_concurrency = config["max_concurrency"].as_u64();
-    route.account_request_rpm_limit = config["rpm_limit"]
-        .as_u64()
-        .expect("actual account RPM limit");
-    route.account_request_min_start_interval_ms = config["min_start_interval_ms"].as_u64();
+    let (route, config) = live_route();
     let store = Arc::new(RecordingControlStore::default());
     let state = super::super::ProviderState::new(
         store.clone(),
@@ -202,4 +173,42 @@ async fn installed_claude_auto_mode_continues_with_live_kiro() {
         }
     }
     server.abort();
+}
+
+pub(super) fn live_route() -> (ProviderKiroRoute, Value) {
+    let descriptor: u32 = std::env::var("KIRO_LIVE_TEST_CONFIG_FD")
+        .expect("explicit live configuration FD required")
+        .parse()
+        .expect("FD number");
+    let config: Value = serde_json::from_slice(
+        &std::fs::read(format!("/proc/self/fd/{descriptor}")).expect("read inherited config"),
+    )
+    .expect("valid live configuration");
+    for variable in [
+        "KIRO_UPSTREAM_BASE_URL",
+        "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+        "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+    ] {
+        assert!(std::env::var_os(variable).is_none(), "live test cannot use fixture endpoints");
+    }
+    let mut route = static_kiro_route();
+    route.account_name = config["account_name"]
+        .as_str()
+        .expect("account name")
+        .into();
+    route.routing_identity.clone_from(&route.account_name);
+    route.auth_json = config["auth"].to_string();
+    route.profile_arn = config["profile_arn"].as_str().map(str::to_owned);
+    route.api_region = config["api_region"].as_str().expect("API region").into();
+    route.proxy = Some(ProviderProxyConfig {
+        proxy_url: config["proxy_url"].as_str().expect("explicit proxy").into(),
+        proxy_username: config["proxy_username"].as_str().map(str::to_owned),
+        proxy_password: config["proxy_password"].as_str().map(str::to_owned),
+    });
+    route.account_request_max_concurrency = config["max_concurrency"].as_u64();
+    route.account_request_rpm_limit = config["rpm_limit"]
+        .as_u64()
+        .expect("actual account RPM limit");
+    route.account_request_min_start_interval_ms = config["min_start_interval_ms"].as_u64();
+    (route, config)
 }

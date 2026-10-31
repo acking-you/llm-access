@@ -35,6 +35,7 @@ mod kiro_cache_routing;
 mod kiro_capabilities;
 mod kiro_claude_auto;
 mod kiro_credit_floor_burst;
+mod kiro_decision;
 mod kiro_dispatch;
 mod kiro_error;
 mod kiro_error_disposition;

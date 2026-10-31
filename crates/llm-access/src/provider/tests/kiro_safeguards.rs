@@ -30,6 +30,8 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
             (vec!["safe"], "unavailable", false),
             (vec!["REFUSED"], "unavailable", false),
             (vec!["TRUNCATED"], "unavailable", false),
+            (vec!["RUNTIME_ERROR"], "unavailable", false),
+            (vec!["TOOL_USE"], "unavailable", false),
             (vec!["SAFE"], "not_flagged", true),
         ] {
             super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
@@ -50,12 +52,14 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
                     if classifier {
                         let index = calls.fetch_add(1, Ordering::SeqCst);
                         let answer = answers[index];
-                        let mut events = vec![("assistantResponseEvent",json!({"content":if matches!(answer,"REFUSED"|"TRUNCATED") {"SAFE"} else {answer}}))];
+                        let mut events = vec![("assistantResponseEvent",json!({"content":if matches!(answer,"REFUSED"|"TRUNCATED"|"RUNTIME_ERROR"|"TOOL_USE") {"SAFE"} else {answer}}))];
                         events.push(("metadataEvent", if missing { json!({"stopReason":"END_TURN"}) } else {
                             json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"cacheReadInputTokens":5,"cacheWriteInputTokens":2,"outputTokens":4}})
                         }));
                         if answer == "REFUSED" { events.last_mut().expect("metadata").1["stopDetails"] = json!({"refusal":{"category":"policy"}}); }
                         if answer == "TRUNCATED" { events.last_mut().expect("metadata").1["stopReason"] = json!("MAX_TOKENS"); }
+                        if answer == "RUNTIME_ERROR" { events.push(("error", json!({"message":"generation failed"}))); }
+                        if answer == "TOOL_USE" { events.push(("toolUseEvent", json!({"toolUseId":"unexpected", "name":"Bash", "input":"{}", "stop":true}))); }
                         if !missing { events.push(("meteringEvent",json!({"unit":"credit","usage":0.02}))); }
                         native(events)
                     } else {
@@ -459,7 +463,7 @@ async fn safeguards_timeout_keeps_partial_usage() {
     .await
     .expect("result");
     assert_eq!(result[0]["status"]["tool_uses"]["test-timeout"]["type"], "unavailable");
-    let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("diagnostics");
+    let calls = super::super::kiro_safeguards::calls_json(&meta.kiro_safeguard_usage);
     assert_eq!(calls[0]["upstream_called"], true);
     assert_eq!(calls[0]["usage_complete"], false);
     assert_eq!(calls[0]["token_source"], "upstream");
@@ -534,7 +538,7 @@ async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_at
         assert!(started.elapsed() < Duration::from_secs(6));
         let captures = captures.lock().expect("valid test fixture");
         assert_eq!(captures.len(), expected_calls);
-        let calls = serde_json::to_value(&meta.kiro_safeguard_usage).expect("valid test fixture");
+        let calls = super::super::kiro_safeguards::calls_json(&meta.kiro_safeguard_usage);
         assert_eq!(calls.as_array().expect("valid test fixture").len(), expected_calls);
         assert_eq!(calls[0]["status_code"], status);
         assert_eq!(calls[0]["upstream_called"], true);
