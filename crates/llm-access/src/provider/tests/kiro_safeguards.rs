@@ -509,119 +509,6 @@ async fn safeguards_timeout_keeps_partial_usage() {
 }
 
 #[tokio::test]
-async fn safeguards_retries_transient_errors_within_deadline_and_retains_each_attempt() {
-    use super::super::kiro_safeguards::{review, ReviewInput};
-    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
-        .lock()
-        .expect("environment lock");
-    for (status, header_name, delay, succeeds, expected_calls) in [
-        (429, "x-amzn-kiro-ratelimit-retry-after", "5", true, 2),
-        (429, "retry-after", "60", true, 1),
-        (401, "retry-after", "0", true, 1),
-        (429, "retry-after", "0", false, 3),
-        (500, "retry-after", "0", false, 3),
-        (503, "retry-after", "0", false, 3),
-    ] {
-        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-        let captures = Arc::new(Mutex::new(Vec::new()));
-        let captured = captures.clone();
-        let app = Router::new().fallback(move |request: Request<Body>| {
-            let captured = captured.clone();
-            async move {
-                let (parts,body) = request.into_parts();
-                let body: Value = serde_json::from_slice(&to_bytes(body,1024*1024).await.expect("valid test fixture")).expect("valid test fixture");
-                let mut captures=captured.lock().expect("valid test fixture");
-                captures.push((parts.headers,body));
-                if captures.len()==1 || !succeeds {
-                    return (StatusCode::from_u16(status).expect("valid test fixture"),[(header_name,delay)],Json(json!({"message":"test upstream failure"}))).into_response();
-                }
-                native(vec![
-                    ("assistantResponseEvent",json!({"content":"SAFE"})),
-                    ("metadataEvent",json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":12,"outputTokens":1}})),
-                    ("meteringEvent",json!({"unit":"credit","usage":0.003})),
-                ])
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("valid test fixture");
-        std::env::set_var(
-            "KIRO_UPSTREAM_BASE_URL",
-            format!("http://{}", listener.local_addr().expect("valid test fixture")),
-        );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("valid test fixture")
-        });
-        let body=json!({"messages":[{"role":"user","content":"Show current directory"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"rules":{"allow":[],"deny":[],"ask":[]},"auto_mode":{"allow":[],"soft_deny":[],"hard_deny":[],"environment":[]}}}]}).to_string();
-        let tools = [json!({"id":"a","name":"Bash","input":{"command":"pwd"}})];
-        let mut meta =
-            super::super::ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
-        let started = Instant::now();
-        let result = review(
-            ReviewInput {
-                pool: None,
-                body: body.as_bytes(),
-                tools: &tools,
-                route: &static_kiro_route(),
-                route_store: &static_kiro_route_store(),
-            },
-            &mut meta,
-        )
-        .await
-        .expect("valid test fixture");
-        assert!(started.elapsed() < Duration::from_secs(6));
-        let captures = captures.lock().expect("valid test fixture");
-        assert_eq!(captures.len(), expected_calls);
-        let calls = super::super::kiro_safeguards::calls_json(&meta.kiro_safeguard_usage);
-        assert_eq!(calls.as_array().expect("valid test fixture").len(), expected_calls);
-        assert_eq!(calls[0]["status_code"], status);
-        assert_eq!(calls[0]["upstream_called"], true);
-        assert!(calls[0]["tokens"].is_null(), "unknown failed-call usage remains explicit");
-        for (i, (headers, body)) in captures.iter().enumerate() {
-            assert_eq!(headers["amz-sdk-request"], format!("attempt={}; max=3", i + 1));
-            assert_eq!(headers["amz-sdk-invocation-id"], captures[0].0["amz-sdk-invocation-id"]);
-            assert_eq!(
-                body,
-                captures
-                    .first()
-                    .map(|(_, body)| body)
-                    .expect("valid test fixture")
-            );
-        }
-        if succeeds && expected_calls == 2 {
-            assert!(started.elapsed() >= Duration::from_millis(5));
-            assert_eq!(calls[0]["retry_after_ms"], 5);
-            assert_eq!(calls[1]["outcome"], "safe");
-            assert_eq!(result[0]["status"]["tool_uses"]["a"]["outcome"], "not_flagged");
-            let mut usage = json!({});
-            super::super::kiro_safeguards::add_response_usage(
-                &mut usage,
-                &meta.kiro_safeguard_usage,
-            );
-            assert_eq!(usage["input_tokens"], 12);
-            assert_eq!(usage["safeguard_usage"]["calls"], 2);
-            assert_eq!(usage["safeguard_usage"]["usage_missing"], true);
-        } else {
-            assert_eq!(result[0]["status"]["tool_uses"]["a"]["type"], "unavailable");
-            assert_eq!(result[0]["status"]["tool_uses"]["a"]["reason"], "error");
-            let last = calls
-                .as_array()
-                .expect("attempt ledger")
-                .last()
-                .expect("attempt");
-            assert_eq!(last["status_code"], status);
-            assert_eq!(last["attempt"], expected_calls);
-            assert_eq!(last["outcome"], "error");
-        }
-        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-        server.abort();
-    }
-    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-}
-
-#[tokio::test]
 async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
@@ -647,7 +534,7 @@ async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
                                 ("meteringEvent", json!({"unit":"credit","usage":0.1})),
                             ]);
                         }
-                        captured.lock().expect("captures").push(auth.clone());
+                        captured.lock().expect("captures").push(parts.headers.clone());
                         if auth == *primary.lock().expect("primary") {
                             if failure_status == 200 {
                                 return native(vec![("throttlingError", json!({"message":"fixture runtime throttle","retryAfterMilliseconds":60000}))]);
@@ -735,7 +622,25 @@ async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
             assert_eq!(response["usage"]["cache_creation_input_tokens"], 2);
             assert_eq!(response["usage"]["output_tokens"], 7);
             let expected = if failure_status == 500 { 4 } else { 2 };
-            assert_eq!(captured.lock().expect("captures").len(), expected);
+            {
+                let captures = captured.lock().expect("captures");
+                assert_eq!(captures.len(), expected);
+                for (i, headers) in captures.iter().enumerate() {
+                    let attempt = if i == expected - 1 { 1 } else { i + 1 };
+                    assert_eq!(headers["amz-sdk-request"], format!("attempt={attempt}; max=3"));
+                    if i < expected - 1 {
+                        assert_eq!(
+                            headers["amz-sdk-invocation-id"],
+                            captures[0]["amz-sdk-invocation-id"]
+                        );
+                    } else {
+                        assert_ne!(
+                            headers["amz-sdk-invocation-id"],
+                            captures[0]["amz-sdk-invocation-id"]
+                        );
+                    }
+                }
+            }
             assert_eq!(activity.snapshot(None).rpm as usize, expected + 1);
             wait_for_usage_event_count(&store, 1).await;
             let records = store.usage_events.lock().expect("records");

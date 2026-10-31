@@ -435,39 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_result_locations_return_errors_without_changing_request() {
-        let mut state = fixture("original tool result");
-        let before = serde_json::to_vec(&state).expect("wire");
-        for location in [
-            Location {
-                history: Some(1),
-                result: 0,
-            }, // assistant message
-            Location {
-                history: Some(99),
-                result: 0,
-            }, // absent history
-            Location {
-                history: Some(0),
-                result: 0,
-            }, // user without results
-            Location {
-                history: None,
-                result: 99,
-            }, // absent current result
-        ] {
-            assert!(result_mut(&mut state, location).is_err());
-            assert_eq!(serde_json::to_vec(&state).expect("wire"), before);
-        }
-        let result = result_mut(&mut state, Location {
-            history: None,
-            result: 0,
-        })
-        .expect("current result");
-        assert_eq!(result.tool_use_id, "call");
-    }
-
-    #[test]
     fn within_budget_is_byte_for_byte_unchanged() {
         let mut state = fixture("normal result");
         let original = serde_json::to_vec(&state).expect("wire");

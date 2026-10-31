@@ -210,10 +210,9 @@ pub(super) async fn decide<P: DecisionPolicy>(
             .last_mut()
             .expect("decision attempt recorded");
         let kind = match error {
-            DecisionError::Upstream => entry
+            DecisionError::Upstream | DecisionError::Timeout => entry
                 .route_failure
                 .unwrap_or(KiroRouteFailureKind::RetryNext),
-            DecisionError::Timeout => KiroRouteFailureKind::RetryNext,
             _ => {
                 usage.routing.stop_reason = Some("terminal_decision_error");
                 return Err(error);

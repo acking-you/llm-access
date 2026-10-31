@@ -15,7 +15,7 @@ use llm_access_kiro::{
     wire::{Event, TokenUsage},
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::{kiro_dispatch::call_kiro_classifier_once, ProviderUsageMetadata};
 
@@ -193,24 +193,10 @@ async fn call<P: DecisionPolicy>(
         )
         .await;
         let entry = usage.attempts.last_mut().expect("attempt recorded");
-        if client.pool.is_some()
-            && !entry.retry_same_account
-            && matches!(
-                entry.route_failure,
-                Some(
-                    super::kiro_error::KiroRouteFailureKind::RateLimited { .. }
-                        | super::kiro_error::KiroRouteFailureKind::QuotaExhausted
-                        | super::kiro_error::KiroRouteFailureKind::RetryNextWithCooldown { .. }
-                )
-            )
-        {
-            return result;
-        }
         if number >= MAX_ATTEMPTS
             || entry.failure_kind != Some(DecisionError::Upstream)
             || entry.upstream_called != Some(true)
-            || !(matches!(entry.status_code, 429 | 500 | 502 | 503 | 504)
-                || (client.pool.is_some() && entry.retry_same_account))
+            || !entry.retry_same_account
         {
             return result;
         }
@@ -218,9 +204,8 @@ async fn call<P: DecisionPolicy>(
             .retry_after_ms
             .map(Duration::from_millis)
             .unwrap_or_else(|| {
-                let base = if entry.status_code == 429 { 1000.0 } else { 250.0 };
                 let ms =
-                    base * 2.0f64.powi(number as i32 - 1) * (0.8 + rand::random::<f64>() * 0.4);
+                    250.0 * 2.0f64.powi(number as i32 - 1) * (0.8 + rand::random::<f64>() * 0.4);
                 Duration::from_millis(ms.round() as u64)
             });
         // Never shorten the upstream's requested delay to fit our deadline.
@@ -231,45 +216,6 @@ async fn call<P: DecisionPolicy>(
         tokio::time::sleep(delay).await;
         number += 1;
     }
-}
-
-fn retry_after(headers: &reqwest::header::HeaderMap, body: &Value) -> Option<u64> {
-    let number = |value: &str| {
-        value
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0.0)
-    };
-    // KRS Kad: modeled milliseconds header precedes JSON field; Smithy
-    // Retry-After seconds/date is the remaining source. Preserve the full hint.
-    let modeled = match headers.get("x-amzn-kiro-ratelimit-retry-after") {
-        Some(value) => value.to_str().ok().and_then(number),
-        None => body["retryAfterMilliseconds"]
-            .as_f64()
-            .or_else(|| body["retryAfterMilliseconds"].as_str().and_then(number)),
-    }
-    .filter(|n| n.is_finite() && *n >= 0.0);
-    if let Some(ms) = modeled {
-        return Some(ms.ceil().min(u64::MAX as f64) as u64);
-    }
-    for name in ["retry-after", "x-amz-retry-after"] {
-        let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) else {
-            continue;
-        };
-        if let Some(seconds) = number(value) {
-            return Some((seconds * 1000.0).ceil().min(u64::MAX as f64) as u64);
-        }
-        if let Ok(date) = httpdate::parse_http_date(value) {
-            return Some(
-                date.duration_since(std::time::SystemTime::now())
-                    .unwrap_or_default()
-                    .as_millis()
-                    .min(u128::from(u64::MAX)) as u64,
-            );
-        }
-    }
-    None
 }
 
 async fn call_attempt<P: DecisionPolicy>(
@@ -283,22 +229,18 @@ async fn call_attempt<P: DecisionPolicy>(
     let output = policy.output_instruction();
     let conversation_id = attempt.invocation_id;
     let prompt = format!("{input}\n\n{output}");
-    let mut body = json!({"conversationState":{
+    let body = json!({"conversationState":{
         "conversationId":conversation_id,"rootConversationId":conversation_id,
         "agentTaskType":"vibe","chatTriggerType":"MANUAL",
         "history":[{"userInputMessage":{"content":instructions,"modelId":MODEL,"origin":"AI_EDITOR"}},
                    {"assistantResponseMessage":{"content":"Understood."}}],
         "currentMessage":{"userInputMessage":{"content":prompt,"modelId":MODEL,"origin":"AI_EDITOR"}}
     }});
-    if let Some(profile) = &client.route.profile_arn {
-        body["profileArn"] = json!(profile);
-    }
     // Same text counter used by count_all_tokens for the three actual messages.
     // This model has no calibrated cache coefficient; never invent cache hits.
     let estimated_input = token::count_tokens(&instructions)
         .saturating_add(token::count_tokens("Understood."))
         .saturating_add(token::count_tokens(&prompt));
-    let bytes = serde_json::to_vec(&body).expect("JSON request");
     let mut call_meta = client.seed.clone();
     // Record an in-flight call before awaiting it. Cancellation retains unknown
     // usage instead of silently dropping a possibly billable request.
@@ -330,11 +272,12 @@ async fn call_attempt<P: DecisionPolicy>(
     });
     let started = std::time::Instant::now();
     let entry = &mut usage.attempts[index];
+    let mut failure = None;
     let result = tokio::time::timeout_at(attempt.deadline, async {
         let response = call_kiro_classifier_once(
             client.route,
             client.route_store,
-            &bytes,
+            body,
             &mut call_meta,
             attempt.invocation_id,
             attempt.number,
@@ -343,6 +286,7 @@ async fn call_attempt<P: DecisionPolicy>(
         .map_err(|failure| {
             entry.status_code = failure.status.as_u16();
             entry.route_failure = Some(failure.kind);
+            entry.retry_same_account = failure.status.is_server_error();
             DecisionError::Upstream
         })?;
         entry.upstream_called = Some(true);
@@ -353,7 +297,20 @@ async fn call_attempt<P: DecisionPolicy>(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         if !response.status().is_success() {
+            let status = response.status();
             let headers = response.headers().clone();
+            // Preserve terminal status and retry headers even when the error
+            // body is interrupted. A failed 413 body must not trigger failover.
+            entry.route_failure = Some(pool::classify_failure(
+                status,
+                &headers,
+                "",
+                client.route.rate_limit_cooldown_seconds,
+            ));
+            entry.retry_same_account =
+                status == axum::http::StatusCode::REQUEST_TIMEOUT || status.is_server_error();
+            entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(&headers, "")
+                .map(|delay| delay.as_millis() as u64);
             // Error bodies can carry the modeled retry delay. Bound the read,
             // and never persist raw provider error bodies or request content.
             let mut chunks = response.bytes_stream();
@@ -366,13 +323,16 @@ async fn call_attempt<P: DecisionPolicy>(
                 bytes.extend_from_slice(&chunk);
             }
             entry.route_failure = Some(pool::classify_failure(
-                axum::http::StatusCode::from_u16(entry.status_code).expect("HTTP response status"),
+                status,
                 &headers,
                 &String::from_utf8_lossy(&bytes),
                 client.route.rate_limit_cooldown_seconds,
             ));
-            entry.retry_after_ms =
-                retry_after(&headers, &serde_json::from_slice::<Value>(&bytes).unwrap_or_default());
+            entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(
+                &headers,
+                &String::from_utf8_lossy(&bytes),
+            )
+            .map(|delay| delay.as_millis() as u64);
             return Err(DecisionError::Upstream);
         }
         entry.token_source = "local_estimate";
@@ -385,7 +345,6 @@ async fn call_attempt<P: DecisionPolicy>(
         let mut text = String::new();
         let mut count = 0usize;
         let mut terminal = false;
-        let mut failure = None;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| DecisionError::Upstream)?;
             count = count.saturating_add(chunk.len());
@@ -482,9 +441,6 @@ async fn call_attempt<P: DecisionPolicy>(
             }
         }
         entry.usage_complete = terminal && decoder.pending_bytes() == 0;
-        if let Some(reason) = failure {
-            return Err(reason);
-        }
         if !entry.usage_complete {
             return Err(DecisionError::Truncated);
         }
@@ -492,6 +448,9 @@ async fn call_attempt<P: DecisionPolicy>(
     })
     .await
     .unwrap_or(Err(DecisionError::Timeout));
+    // A later transport failure must not discard an observed refusal or other
+    // terminal decision failure and turn it into account failover.
+    let result = failure.map_or(result, Err);
     let sent = call_meta.upstream_request.method.is_some();
     entry.upstream_called = Some(sent);
     if !sent {
@@ -511,40 +470,4 @@ async fn call_attempt<P: DecisionPolicy>(
     }
     .to_owned();
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_hints_preserve_modeled_precedence_and_units() {
-        let body = json!({"retryAfterMilliseconds": 750});
-        let mut headers = reqwest::header::HeaderMap::new();
-        assert_eq!(retry_after(&headers, &body), Some(750));
-        headers.insert("retry-after", "2".parse().expect("valid test fixture"));
-        assert_eq!(retry_after(&headers, &Value::Null), Some(2000));
-        headers.insert(
-            "x-amzn-kiro-ratelimit-retry-after",
-            "25.2".parse().expect("valid test fixture"),
-        );
-        assert_eq!(retry_after(&headers, &body), Some(26));
-        headers.insert(
-            "x-amzn-kiro-ratelimit-retry-after",
-            "invalid".parse().expect("valid test fixture"),
-        );
-        assert_eq!(retry_after(&headers, &body), Some(2000));
-        headers.insert(
-            "retry-after",
-            "Thu, 01 Jan 1970 00:00:00 GMT"
-                .parse()
-                .expect("valid test fixture"),
-        );
-        assert_eq!(retry_after(&headers, &body), Some(0));
-        headers.insert(
-            "x-amzn-kiro-ratelimit-retry-after",
-            "1e99".parse().expect("valid test fixture"),
-        );
-        assert_eq!(retry_after(&headers, &body), Some(u64::MAX));
-    }
 }

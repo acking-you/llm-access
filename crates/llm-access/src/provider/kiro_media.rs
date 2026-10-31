@@ -607,54 +607,6 @@ mod tests {
     }
 
     #[test]
-    fn document_sources_preserve_encoding_and_reject_unsupported_or_invalid_text() {
-        let binary = build_kiro_remote_document_source(
-            Some("text/plain"),
-            Some("application/pdf"),
-            "https://example.test/file.txt",
-            &[0xff, 0x00],
-        )
-        .expect("response MIME takes precedence and allows binary bytes");
-        assert_eq!(binary["type"], "base64");
-        assert_eq!(binary["media_type"], "application/pdf");
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(binary["data"].as_str().expect("base64"))
-                .expect("bytes"),
-            vec![0xff, 0]
-        );
-        let text = build_kiro_remote_document_source(
-            Some("text/x-markdown"),
-            None,
-            "https://example.test/file",
-            "正文".as_bytes(),
-        )
-        .expect("MIME alias");
-        assert_eq!(text["type"], "text");
-        assert_eq!(text["media_type"], "text/markdown");
-        assert_eq!(text["data"], "正文");
-        let csv =
-            build_kiro_remote_document_source(None, None, "https://example.test/file.CSV", b"a,b")
-                .expect("URL extension");
-        assert_eq!(csv["type"], "text");
-        assert_eq!(csv["media_type"], "text/csv");
-        assert!(build_kiro_remote_document_source(
-            None,
-            Some("application/unknown"),
-            "https://example.test/file",
-            b"content"
-        )
-        .is_err());
-        assert!(build_kiro_remote_document_source(
-            None,
-            Some("text/plain"),
-            "https://example.test/file.txt",
-            &[0xff]
-        )
-        .is_err());
-    }
-
-    #[test]
     fn filter_public_addrs_keeps_public_drops_private() {
         let out = filter_public_kiro_remote_media_addrs("example.test", vec![
             sa("8.8.8.8"),

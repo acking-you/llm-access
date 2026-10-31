@@ -2361,9 +2361,8 @@ async fn dispatch_kiro_inner(
                 });
         let decision_pool = super::kiro_decision::pool::DecisionPool {
             routes: routes
-                .iter()
+                .into_iter()
                 .filter(|candidate| !failed_accounts.contains(&candidate.account_name))
-                .cloned()
                 .collect(),
             scheduler: kiro_request_scheduler.clone(),
             ranker: kiro_latency_ranker.clone(),
@@ -3510,7 +3509,7 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
 pub(super) async fn call_kiro_classifier_once(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
-    request_body: &[u8],
+    mut request: serde_json::Value,
     usage_meta: &mut ProviderUsageMetadata,
     invocation_id: &str,
     attempt: usize,
@@ -3525,13 +3524,6 @@ pub(super) async fn call_kiro_classifier_once(
             )
         })?;
     let route = &hydrated;
-    let mut request: serde_json::Value = serde_json::from_slice(request_body).map_err(|_| {
-        KiroRouteFailure::synthetic(
-            StatusCode::BAD_REQUEST,
-            "invalid decision payload".into(),
-            KiroRouteFailureKind::Fatal,
-        )
-    })?;
     if let Some(profile) = &route.profile_arn {
         request["profileArn"] = serde_json::json!(profile);
     }

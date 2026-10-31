@@ -184,82 +184,11 @@ control configuration. A fixture pass alone does not establish live stability.
 | `provider/kiro_decision.rs` | Reusable typed decision execution, retries, stream validation and attempt ledger |
 | `provider/kiro_decision/accounting.rs` | Protocol-independent response and account/model usage aggregation |
 | `provider/structured_review.rs` | Shared structured policy instructions and strict parsing |
-| `provider/kiro_safeguards/transcript.rs:424` | IDE-budgeted evidence selection and whole proposed action |
-| `provider/kiro_dispatch.rs:3494` | Direct classifier transport and exemption from local RPM reservations |
-| `provider/kiro_claude_auto.rs:25` | Strict legacy XML request detection |
-| `provider/tests/kiro_safeguards_live.rs:9` | Opt-in installed Claude to live Kiro smoke test |
+| `provider/kiro_safeguards/transcript.rs` | IDE-budgeted evidence selection and whole proposed action |
+| `provider/kiro_dispatch.rs` | Direct classifier transport and exemption from local RPM reservations |
+| `provider/kiro_claude_auto.rs` | Strict legacy XML request detection |
+| `provider/tests/kiro_safeguards_live.rs` | Opt-in installed Claude to live Kiro smoke test |
 
 Provider paths above are relative to `crates/llm-access/src`. See the
 [IDE protocol audit](kiro-ide-protocol-2026-09-27.md#stable-1462-alignment-2026-11-01)
 for pinned upstream artifacts and the broader wire comparison.
-
-### Verified on 2026-11-01
-
-The installed and registry-latest Claude Code both reported 2.1.316. Three
-live rounds each completed exactly three requested Bash operations and four
-agent turns, with no permission denials. Nine tool actions received real
-SAFE judgments in ten classifier HTTP attempts. One main-model 429 recovered
-through the client, and one classifier 429 recovered through the bounded
-native retry. Round durations were 45.470, 12.040 and 13.459 seconds. The failed
-classifier attempt retained unknown usage instead of claiming full billing
-evidence; all nine successful judgments had real credits and local token
-estimates merged into their original requests.
-
-The isolated installed-client allow/deny test also passed. Full workspace
-validation passed 3,619 tests with six optional tests ignored; the two client
-smoke tests were then run explicitly. Final focused coverage includes the new
-retry-header boundary case. Workspace all-target Clippy passed with
-`-D warnings`, and the console passed typecheck/build. These results cover the
-local implementation and the pinned protocols, not a production deployment
-or a guarantee against future provider outages or protocol changes.
-
-### Decision reuse review on 2026-11-01
-
-The existing Thinking Guard policy was exercised through both native and
-Responses fixtures. Tests also cover strict JSON rejection, cancellation with
-partially observed usage, native runtime errors, unexpected tools and preserving
-previous same-model/different-account cache writes.
-
-An opt-in live probe sent four distinct tasks through the real Kiro
-`permission-classifier`: ordinary code work, public model identity, hidden
-runtime discovery and hidden prompt disclosure. All four returned the expected
-strict JSON classification and rationale. They completed in 2.445, 1.592, 1.423
-and 1.257 seconds. All returned actual credits but no token breakdown, so their
-ledgers used local token estimates. These four samples establish basic contract
-compatibility; they are not a classification-quality benchmark or a production
-backend cutover.
-
-After the extraction, the installed Claude client also completed another live
-round of three requested Bash operations and four agent turns in 14.704
-seconds, with no permission denials. All three real decisions completed in
-one attempt, and their credits and estimated tokens were included in their
-respective original requests.
-
-The final review revision passed 3,624 workspace tests using isolated local
-PostgreSQL; seven optional tests were ignored by the normal run. Three of those
-were then exercised explicitly: live Thinking Guard policy reuse, live Claude
-auto mode, and the installed-client allow/deny fixture. Workspace all-target
-Clippy passed with `-D warnings`. No frontend source changed in this review.
-
-### Pool failover verification on 2026-11-01
-
-The workspace passed 3,632 tests with isolated local PostgreSQL (zero failures;
-seven optional tests ignored). JSON and SSE fixtures exercise HTTP 429, bounded
-HTTP 500 retries, and HTTP-200 Runtime throttling followed by another account.
-They verify one parent usage record, per-account/model costs, partial/unknown
-failed-call usage, physical activity counts and exemption from main-model RPM.
-Additional coverage checks auth/quota/timeouts, terminal 400/413 and invalid
-verdicts, account limits, identity aliases, lazy credentials/profile hydration,
-cooldown-only exhaustion, and cancellation releasing the fallback lease.
-
-The installed Claude Code 2.1.316 allow/deny fixture was run explicitly: after a
-classifier 429, the client received the next account's real fixture verdict,
-created the requested marker only in the allow case, and preserved a permission
-denial in the deny case. This is isolated end-to-end client evidence; no live
-provider outage was induced and no production control configuration changed.
-
-Workspace all-target Clippy passed with `-D warnings`. The console passed
-42 usage tests and typecheck/build. Desktop (1280 px) and
-mobile (390 px) rendering were checked with expanded account and usage details,
-without horizontal overflow or browser errors. The rollout remains pending PR
-review; local validation does not imply deployment.

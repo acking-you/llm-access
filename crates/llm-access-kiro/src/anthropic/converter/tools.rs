@@ -151,32 +151,3 @@ pub fn append_structured_output_tool(
     });
     Some(tool_name)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn structured_tool_name_preserves_case_insensitive_collision_and_first_free_suffix() {
-        let tool = |name: String| Tool {
-            tool_specification: ToolSpecification {
-                name,
-                description: "fixture".into(),
-                input_schema: InputSchema::from_json(serde_json::json!({"type":"object"})),
-            },
-        };
-        assert_eq!(make_structured_output_tool_name(&[]), STRUCTURED_OUTPUT_TOOL_NAME_BASE);
-        let mut tools = vec![
-            tool(STRUCTURED_OUTPUT_TOOL_NAME_BASE.to_uppercase()),
-            tool(format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_1")),
-            tool(format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_3")),
-        ];
-        let first_free = make_structured_output_tool_name(&tools);
-        assert_eq!(first_free, format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_2"));
-        tools.push(tool(first_free));
-        assert_eq!(
-            make_structured_output_tool_name(&tools),
-            format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_4")
-        );
-    }
-}
