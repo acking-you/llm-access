@@ -555,6 +555,7 @@ fn stamp_runtime_policy(
 pub(crate) fn stamp_key_runtime_policy(policy: &mut KeyRoutePolicy, runtime: &RuntimeConfigRecord) {
     policy.upstream_headers_timeout_ms = runtime.kiro_upstream_headers_timeout_ms.max(0) as u64;
     policy.stream_idle_timeout_ms = runtime.kiro_stream_idle_timeout_ms.max(0) as u64;
+    policy.rate_limit_cooldown_seconds = runtime.kiro_rate_limit_cooldown_seconds as u64;
     policy.cache_kmodels_json = runtime.kiro_cache_kmodels_json.clone();
     policy.cache_policy_json = crate::postgres::effective_kiro_cache_policy_json(
         &runtime.kiro_cache_policy_json,

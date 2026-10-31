@@ -1875,6 +1875,7 @@ mod tests {
             super::core_store::DEFAULT_CODEX_CLIENT_VERSION
         );
         assert_eq!(config.global_request_rpm_limit, 240);
+        assert_eq!(config.kiro_rate_limit_cooldown_seconds, 30);
 
         let key = repo
             .authenticate_bearer_secret("secret")
@@ -1887,6 +1888,7 @@ mod tests {
         // Seed that row before exercising an upgrade of existing configuration.
         let mut config = config;
         config.global_request_rpm_limit = 317;
+        config.kiro_rate_limit_cooldown_seconds = 61;
         let fallback_targets = vec![super::core_store::ModerationFallbackTarget {
             provider_type: "antigravity".into(),
             base_url: "http://127.0.0.1:19095".into(),
@@ -1907,6 +1909,14 @@ mod tests {
         let reconnected = super::PostgresControlRepository::connect(&database_url, None)
             .await
             .expect("reconnect config repository");
+        assert_eq!(
+            reconnected
+                .get_admin_runtime_config()
+                .await
+                .expect("reload cooldown")
+                .kiro_rate_limit_cooldown_seconds,
+            61
+        );
         assert_eq!(
             reconnected
                 .get_admin_runtime_config()

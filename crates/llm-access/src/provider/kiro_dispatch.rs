@@ -3010,9 +3010,10 @@ async fn retry_kiro_pre_response_for_route(
 fn retryable_kiro_runtime_route_failure(
     failure: &KiroRuntimeFailure,
     disposition: KiroErrorDisposition,
+    rate_limit_cooldown_seconds: u64,
 ) -> KiroRouteFailure {
     let cooldown = disposition
-        .fallback_cooldown()
+        .fallback_cooldown(rate_limit_cooldown_seconds)
         .expect("retryable Kiro Runtime dispositions include a fallback cooldown");
     let message = kiro_runtime_failure_message(&failure.code, &failure.message);
     KiroRouteFailure::retryable_runtime(
@@ -3094,6 +3095,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                             return Err(retryable_kiro_runtime_route_failure(
                                 &failure,
                                 disposition,
+                                route.rate_limit_cooldown_seconds,
                             ));
                         },
                     }
@@ -3366,7 +3368,11 @@ async fn prepare_kiro_non_stream_response_for_route(
                 | KiroErrorDisposition::FailoverWithCooldown {
                     ..
                 } => {
-                    return Err(retryable_kiro_runtime_route_failure(&failure, disposition));
+                    return Err(retryable_kiro_runtime_route_failure(
+                        &failure,
+                        disposition,
+                        route.rate_limit_cooldown_seconds,
+                    ));
                 },
             }
         }
@@ -3402,6 +3408,7 @@ fn classify_kiro_upstream_failure(
     headers: &HeaderMap,
     body: &str,
     force_refresh: bool,
+    rate_limit_cooldown_seconds: u64,
 ) -> KiroUpstreamFailureAction {
     // Kiro Runtime uses HTTP 402 for account credit/quota exhaustion. The
     // response is not always the structured MONTHLY_REQUEST_COUNT payload;
@@ -3412,7 +3419,8 @@ fn classify_kiro_upstream_failure(
         return KiroUpstreamFailureAction::QuotaExhausted;
     }
     if status == StatusCode::TOO_MANY_REQUESTS {
-        if let Some(cooldown) = kiro_rate_limit_cooldown(headers, body) {
+        if let Some(cooldown) = kiro_rate_limit_cooldown(headers, body, rate_limit_cooldown_seconds)
+        {
             return KiroUpstreamFailureAction::RateLimited {
                 cooldown,
                 mark_proxy: false,
@@ -3662,7 +3670,13 @@ async fn call_kiro_generate_for_route_inner(
                 .same_account_retry_reasons
                 .iter()
                 .any(|reason| reason == "auth_refresh");
-        match classify_kiro_upstream_failure(status, &headers, &body, auth_retry_used) {
+        match classify_kiro_upstream_failure(
+            status,
+            &headers,
+            &body,
+            auth_retry_used,
+            route.rate_limit_cooldown_seconds,
+        ) {
             KiroUpstreamFailureAction::QuotaExhausted => {
                 return Err(failure.with_kind(KiroRouteFailureKind::QuotaExhausted));
             },
@@ -3862,7 +3876,13 @@ pub async fn call_kiro_mcp_for_route(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
-        match classify_kiro_upstream_failure(status, &headers, &body, force_refresh) {
+        match classify_kiro_upstream_failure(
+            status,
+            &headers,
+            &body,
+            force_refresh,
+            route.rate_limit_cooldown_seconds,
+        ) {
             KiroUpstreamFailureAction::QuotaExhausted => {
                 break Err(failure.with_kind(KiroRouteFailureKind::QuotaExhausted));
             },

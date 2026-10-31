@@ -226,7 +226,12 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         );
         if kiro {
             state.route_store = Arc::new(StaticRouteStore {
-                kiro_route: static_kiro_route(),
+                // Keep the native account unavailable beyond the affinity wait
+                // budget so every replay turn exercises the fallback protocol.
+                kiro_route: ProviderKiroRoute {
+                    rate_limit_cooldown_seconds: 300,
+                    ..static_kiro_route()
+                },
                 codex_route: codex_route_for_account("unused", "unused"),
             });
         }

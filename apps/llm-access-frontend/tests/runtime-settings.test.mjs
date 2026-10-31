@@ -64,3 +64,12 @@ test("ordered fallback targets preserve credentials on unrelated edits and valid
     assert.ok(fieldError(key, [{ ...targets[0], ...patch }], targets));
   }
 });
+
+test("Kiro account cooldown is editable in seconds with bounded sparse updates", () => {
+  const key = "kiro_rate_limit_cooldown_seconds";
+  const source = { [key]: 30, kiro_stream_idle_timeout_ms: 300000 };
+  assert.equal(matchesSearch(key, "冷却"), true);
+  for (const value of [1, 30, 61, 900]) assert.equal(fieldError(key, value, 30), null);
+  for (const value of [0, 901, 1.5, "", Number.NaN]) assert.ok(fieldError(key, value, 30));
+  assert.deepEqual(settingsPatch(source, { ...source, [key]: 61 }), { [key]: 61 });
+});

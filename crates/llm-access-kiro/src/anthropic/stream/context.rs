@@ -90,6 +90,9 @@ impl KiroRuntimeFailureClass {
         kind: crate::wire::RuntimeErrorKind,
         reason: Option<&str>,
     ) -> Self {
+        if reason.is_some_and(|reason| reason.eq_ignore_ascii_case("DAILY_REQUEST_COUNT")) {
+            return Self::QuotaExceeded;
+        }
         if reason
             .is_some_and(|reason| reason.eq_ignore_ascii_case(MODEL_TEMPORARILY_UNAVAILABLE_REASON))
         {
@@ -117,7 +120,7 @@ impl KiroRuntimeFailureClass {
             if reason.eq_ignore_ascii_case("MODEL_NOT_READY") {
                 return Self::ModelNotReady;
             }
-            if ["QUOTA_EXCEEDED", "SERVICE_QUOTA_EXCEEDED"]
+            if ["QUOTA_EXCEEDED", "SERVICE_QUOTA_EXCEEDED", "DAILY_REQUEST_COUNT"]
                 .iter()
                 .any(|candidate| reason.eq_ignore_ascii_case(candidate))
             {
@@ -1978,6 +1981,24 @@ mod tests {
     }
 
     #[test]
+    fn modeled_daily_quota_is_not_generic_request_throttling() {
+        assert_eq!(
+            KiroRuntimeFailureClass::from_runtime_kind_and_reason(
+                crate::wire::RuntimeErrorKind::Throttling,
+                Some("DAILY_REQUEST_COUNT"),
+            ),
+            KiroRuntimeFailureClass::QuotaExceeded,
+        );
+        assert_eq!(
+            KiroRuntimeFailureClass::from_runtime_kind_and_reason(
+                crate::wire::RuntimeErrorKind::Throttling,
+                Some("USER_REQUEST_RATE_EXCEEDED"),
+            ),
+            KiroRuntimeFailureClass::Throttling,
+        );
+    }
+
+    #[test]
     fn generic_error_reasons_are_classified_without_message_matching() {
         for (reason, class) in [
             ("rate_limit", KiroRuntimeFailureClass::Throttling),
@@ -1988,6 +2009,7 @@ mod tests {
             ("MODEL_NOT_READY", KiroRuntimeFailureClass::ModelNotReady),
             ("QUOTA_EXCEEDED", KiroRuntimeFailureClass::QuotaExceeded),
             ("SERVICE_QUOTA_EXCEEDED", KiroRuntimeFailureClass::QuotaExceeded),
+            ("DAILY_REQUEST_COUNT", KiroRuntimeFailureClass::QuotaExceeded),
             ("SERVICE_UNAVAILABLE", KiroRuntimeFailureClass::ServiceUnavailable),
             ("OVERLOADED", KiroRuntimeFailureClass::ServiceUnavailable),
             ("INTERNAL_SERVER_ERROR", KiroRuntimeFailureClass::InternalServer),

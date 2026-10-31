@@ -2538,6 +2538,7 @@ fn static_kiro_route() -> ProviderKiroRoute {
         upstream_headers_timeout_ms:
             llm_access_core::store::DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
         stream_idle_timeout_ms: llm_access_core::store::DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+        rate_limit_cooldown_seconds: llm_access_core::store::default_kiro_rate_limit_cooldown_seconds(),
         moderation_enabled: true,
         request_validation_enabled: true,
         cache_estimation_enabled: true,
@@ -3802,26 +3803,48 @@ fn kiro_upstream_error_classifiers_match_legacy_cooldowns() {
 }
 
 #[test]
+fn kiro_rate_limit_cooldown_keeps_explicit_quota_windows() {
+    for seconds in [1, 30, 61, 900] {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            super::kiro_rate_limit_cooldown(
+                &headers,
+                r#"{"reason":"USER_REQUEST_RATE_EXCEEDED"}"#,
+                seconds
+            ),
+            Some(Duration::from_secs(seconds))
+        );
+        for body in [r#"{"reason":"DAILY_REQUEST_COUNT"}"#, "5-minute credit limit exceeded"] {
+            assert_eq!(
+                super::kiro_rate_limit_cooldown(&headers, body, seconds),
+                Some(Duration::from_secs(300))
+            );
+        }
+    }
+}
+
+#[test]
 fn kiro_rate_limit_cooldown_defaults_unknown_429_and_respects_retry_after() {
     let headers = HeaderMap::new();
     assert_eq!(
         super::kiro_rate_limit_cooldown(
             &headers,
-            r#"{"detail":"Too many requests, please wait before trying again."}"#
+            r#"{"detail":"Too many requests, please wait before trying again."}"#,
+            30,
         ),
-        Some(Duration::from_secs(5 * 60))
+        Some(Duration::from_secs(30))
     );
 
     let mut headers = HeaderMap::new();
     headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("45"));
     assert_eq!(
-        super::kiro_rate_limit_cooldown(&headers, r#"{"detail":"Too many requests"}"#),
+        super::kiro_rate_limit_cooldown(&headers, r#"{"detail":"Too many requests"}"#, 30),
         Some(Duration::from_secs(45))
     );
 
     headers.insert("x-amzn-kiro-ratelimit-retry-after", header::HeaderValue::from_static("1250"));
     assert_eq!(
-        super::kiro_rate_limit_cooldown(&headers, r#"{"retryAfterMilliseconds":2500}"#),
+        super::kiro_rate_limit_cooldown(&headers, r#"{"retryAfterMilliseconds":2500}"#, 30),
         Some(Duration::from_millis(1250))
     );
 
@@ -7401,6 +7424,21 @@ async fn fake_kiro_generate_rate_limit_route_then_success(
             body,
         });
     match authorization.as_deref() {
+        Some("Bearer kiro-no-hint-limited-token") => Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"__type":"ThrottlingException","reason":"USER_REQUEST_RATE_EXCEEDED","message":"Too many requests"}"#))
+            .expect("unhinted throttling"),
+        Some("Bearer kiro-stream-limited-token") => {
+            let mut bytes = Vec::new();
+            llm_access_kiro::parser::frame::encode_json_frame(
+                &mut bytes, "exception", ":exception-type", "ThrottlingException",
+                &json!({"message":"Too many requests","reason":"USER_REQUEST_RATE_EXCEEDED"}),
+            );
+            Response::builder().status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+                .body(Body::from(bytes)).expect("stream throttling")
+        },
         Some("Bearer kiro-rate-limited-token") => Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
             .header(header::CONTENT_TYPE, "application/json")
@@ -20423,59 +20461,80 @@ async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_acc
         spawn_fake_kiro_rate_limit_route_then_success_upstream(captured.clone()).await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
-    let store = Arc::new(RecordingControlStore::default());
-    let state = super::ProviderState::new(
-        store.clone(),
-        Arc::new(StaticMultiKiroRouteStore {
-            codex_route: codex_route_for_account("codex-a", "upstream-token"),
-            kiro_routes: vec![
-                kiro_route_for_account("kiro-limited", "kiro-rate-limited-token"),
-                kiro_route_for_account("kiro-success", "kiro-success-token"),
-            ],
-        }),
-    );
-    let response = super::provider_entry(
-        state,
-        Request::builder()
-            .method("POST")
-            .uri("/api/kiro-gateway/v1/messages")
-            .header("x-api-key", "valid-secret")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{
-                        "model": "claude-sonnet-4-6",
-                        "max_tokens": 128,
-                        "messages": [{"role": "user", "content": "hello"}],
-                        "stream": false
-                    }"#,
-            ))
-            .expect("request"),
-    )
-    .await;
+    for stream in [false, true] {
+        for (token, configured_seconds, expected_seconds) in [
+            ("kiro-rate-limited-token", 7, 30),
+            ("kiro-no-hint-limited-token", 7, 7),
+            ("kiro-no-hint-limited-token", 61, 61),
+            ("kiro-stream-limited-token", 61, 61),
+        ] {
+            captured.requests.lock().expect("clear requests").clear();
+            let store = Arc::new(RecordingControlStore::default());
+            let state = super::ProviderState::new(
+                store.clone(),
+                Arc::new(StaticMultiKiroRouteStore {
+                    codex_route: codex_route_for_account("codex-a", "upstream-token"),
+                    kiro_routes: vec![
+                        ProviderKiroRoute {
+                            rate_limit_cooldown_seconds: configured_seconds,
+                            ..kiro_route_for_account("kiro-limited", token)
+                        },
+                        kiro_route_for_account("kiro-success", "kiro-success-token"),
+                    ],
+                }),
+            );
+            let scheduler = state.kiro_request_scheduler.clone();
+            let response = super::provider_entry(
+                state,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model":"claude-sonnet-4-6", "max_tokens":128,
+                            "messages":[{"role":"user","content":"hello"}], "stream":stream
+                        })
+                        .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await;
 
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+            let cooldown = scheduler
+                .cooldown_for_account("kiro-limited")
+                .expect("upstream cooldown");
+            assert!(cooldown.remaining <= Duration::from_secs(expected_seconds));
+            assert!(cooldown.remaining >= Duration::from_secs(expected_seconds - 5));
+            let requests = captured.requests.lock().expect("captured requests");
+            let auths = requests
+                .iter()
+                .filter(|request| request.path == "/generateAssistantResponse")
+                .filter_map(|request| request.authorization.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(auths, vec![
+                format!("Bearer {token}"),
+                "Bearer kiro-success-token".to_string(),
+            ]);
+            drop(requests);
+
+            wait_for_usage_event_count(&store, 1).await;
+            let events = store.usage_events.lock().expect("usage events");
+            assert_eq!(events.len(), 1);
+            let event = &events[0];
+            assert_eq!(event.account_name.as_deref(), Some("kiro-success"));
+            assert_eq!(event.quota_failover_count, 1);
+            assert_eq!(event.retry.same_account_retry_count, 0);
+            assert_eq!(event.retry.same_account_retry_delay_ms, 0);
+            assert!(event.retry.same_account_retry_reasons.is_empty());
+        }
+    }
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let requests = captured.requests.lock().expect("captured requests");
-    let auths = requests
-        .iter()
-        .filter(|request| request.path == "/generateAssistantResponse")
-        .filter_map(|request| request.authorization.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(auths, vec![
-        "Bearer kiro-rate-limited-token".to_string(),
-        "Bearer kiro-success-token".to_string(),
-    ]);
-    drop(requests);
-
-    let events = store.usage_events.lock().expect("usage events");
-    assert_eq!(events.len(), 1);
-    let event = &events[0];
-    assert_eq!(event.account_name.as_deref(), Some("kiro-success"));
-    assert_eq!(event.quota_failover_count, 1);
-    assert_eq!(event.retry.same_account_retry_count, 0);
-    assert_eq!(event.retry.same_account_retry_delay_ms, 0);
-    assert!(event.retry.same_account_retry_reasons.is_empty());
 }
 
 #[tokio::test]

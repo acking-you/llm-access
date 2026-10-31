@@ -15,7 +15,6 @@ use super::{kiro_error::rebrand_kiro_for_user, ProviderUsageMetadata};
 const MODEL_CAPACITY_COOLDOWN: Duration = Duration::from_secs(30);
 const MODEL_TRANSIENT_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
 const QUOTA_EXCEEDED_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-const THROTTLING_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const SERVICE_UNAVAILABLE_FALLBACK_COOLDOWN: Duration = Duration::from_secs(30);
 const INTERNAL_SERVER_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
 const MAX_RUNTIME_FAILURE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
@@ -30,7 +29,8 @@ pub(super) enum KiroErrorDisposition {
     RetrySameAccountThenFailover { cooldown: Duration },
     /// Do not spend same-account retry budget. Immediately select a different
     /// routing identity and cool the failed identity for subsequent requests.
-    FailoverWithCooldown { cooldown: Duration },
+    /// A missing duration uses the runtime-configured throttling cooldown.
+    FailoverWithCooldown { cooldown: Option<Duration> },
 }
 
 impl KiroErrorDisposition {
@@ -46,15 +46,15 @@ impl KiroErrorDisposition {
         }
     }
 
-    pub(super) fn fallback_cooldown(self) -> Option<Duration> {
+    pub(super) fn fallback_cooldown(self, rate_limit_default_seconds: u64) -> Option<Duration> {
         match self {
             Self::ReturnToClient => None,
             Self::RetrySameAccountThenFailover {
                 cooldown,
-            }
-            | Self::FailoverWithCooldown {
-                cooldown,
             } => Some(cooldown),
+            Self::FailoverWithCooldown {
+                cooldown,
+            } => Some(cooldown.unwrap_or(Duration::from_secs(rate_limit_default_seconds))),
         }
     }
 
@@ -97,7 +97,7 @@ pub(super) fn kiro_error_disposition(failure: &KiroRuntimeFailure) -> KiroErrorD
         .map(|duration| duration.min(MAX_RUNTIME_FAILURE_COOLDOWN));
     match failure.class {
         KiroRuntimeFailureClass::ModelCapacity => KiroErrorDisposition::FailoverWithCooldown {
-            cooldown: hinted_cooldown.unwrap_or(MODEL_CAPACITY_COOLDOWN),
+            cooldown: Some(hinted_cooldown.unwrap_or(MODEL_CAPACITY_COOLDOWN)),
         },
         KiroRuntimeFailureClass::ModelStream
         | KiroRuntimeFailureClass::ModelTimeout
@@ -107,10 +107,11 @@ pub(super) fn kiro_error_disposition(failure: &KiroRuntimeFailure) -> KiroErrorD
             }
         },
         KiroRuntimeFailureClass::QuotaExceeded => KiroErrorDisposition::FailoverWithCooldown {
-            cooldown: hinted_cooldown.unwrap_or(QUOTA_EXCEEDED_COOLDOWN),
+            cooldown: Some(hinted_cooldown.unwrap_or(QUOTA_EXCEEDED_COOLDOWN)),
         },
         KiroRuntimeFailureClass::Throttling => KiroErrorDisposition::FailoverWithCooldown {
-            cooldown: hinted_cooldown.unwrap_or(THROTTLING_COOLDOWN),
+            cooldown: hinted_cooldown
+                .or_else(|| super::errors::daily_request_limit_cooldown(&failure.message)),
         },
         KiroRuntimeFailureClass::ServiceUnavailable => {
             KiroErrorDisposition::RetrySameAccountThenFailover {
@@ -337,16 +338,44 @@ mod tests {
     }
 
     #[test]
+    fn runtime_throttling_uses_configured_cooldown_without_changing_other_failures() {
+        let failure = failure(KiroRuntimeFailureClass::Throttling);
+        for seconds in [1, 30, 61, 900] {
+            assert_eq!(
+                kiro_error_disposition(&failure).fallback_cooldown(seconds),
+                Some(Duration::from_secs(seconds))
+            );
+        }
+        let mut quota = failure.clone();
+        quota.class = KiroRuntimeFailureClass::QuotaExceeded;
+        assert_eq!(
+            kiro_error_disposition(&quota).fallback_cooldown(7),
+            Some(QUOTA_EXCEEDED_COOLDOWN)
+        );
+        quota.class = KiroRuntimeFailureClass::Throttling;
+        quota.message = "5-minute credit limit exceeded".into();
+        assert_eq!(
+            kiro_error_disposition(&quota).fallback_cooldown(7),
+            Some(Duration::from_secs(300))
+        );
+        quota.retry_after_milliseconds = Some(2_500);
+        assert_eq!(
+            kiro_error_disposition(&quota).fallback_cooldown(7),
+            Some(Duration::from_millis(2_500))
+        );
+    }
+
+    #[test]
     fn provider_retry_hint_controls_bounded_failover_cooldown() {
         let mut failure = failure(KiroRuntimeFailureClass::Throttling);
         failure.retry_after_milliseconds = Some(1_250);
         assert_eq!(kiro_error_disposition(&failure), KiroErrorDisposition::FailoverWithCooldown {
-            cooldown: Duration::from_millis(1_250),
+            cooldown: Some(Duration::from_millis(1_250)),
         });
 
         failure.retry_after_milliseconds = Some(60 * 60 * 1_000);
         assert_eq!(kiro_error_disposition(&failure), KiroErrorDisposition::FailoverWithCooldown {
-            cooldown: MAX_RUNTIME_FAILURE_COOLDOWN,
+            cooldown: Some(MAX_RUNTIME_FAILURE_COOLDOWN),
         });
     }
 }

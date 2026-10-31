@@ -1064,6 +1064,34 @@ fn runtime_config_update_accepts_kiro_compact_trigger_tokens() {
 }
 
 #[test]
+fn runtime_config_validates_and_preserves_kiro_rate_limit_cooldown() {
+    let mut current = AdminRuntimeConfig::default();
+    assert_eq!(current.kiro_rate_limit_cooldown_seconds, 30);
+    for seconds in [1, 61, 900] {
+        current = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
+            kiro_rate_limit_cooldown_seconds: Some(seconds),
+            ..Default::default()
+        })
+        .expect("valid cooldown");
+        current = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
+            kiro_upstream_headers_timeout_ms: Some(45_000),
+            ..Default::default()
+        })
+        .expect("unrelated sparse edit");
+        assert_eq!(current.kiro_rate_limit_cooldown_seconds, seconds);
+    }
+    for seconds in [0, 901, u64::MAX] {
+        let error = apply_runtime_config_update(current.clone(), UpdateAdminRuntimeConfig {
+            kiro_rate_limit_cooldown_seconds: Some(seconds),
+            ..Default::default()
+        })
+        .expect_err("invalid cooldown");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.contains("kiro_rate_limit_cooldown_seconds"));
+    }
+}
+
+#[test]
 fn runtime_config_update_accepts_kiro_upstream_headers_timeout() {
     let updated =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {

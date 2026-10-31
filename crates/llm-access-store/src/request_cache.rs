@@ -277,6 +277,8 @@ pub(crate) struct CachedKiroRequestSnapshot {
     pub upstream_headers_timeout_ms: u64,
     #[serde(default = "default_kiro_stream_idle_timeout_ms")]
     pub stream_idle_timeout_ms: u64,
+    #[serde(default = "llm_access_core::store::default_kiro_rate_limit_cooldown_seconds")]
+    pub rate_limit_cooldown_seconds: u64,
     pub prefix_cache_mode: String,
     pub prefix_cache_max_tokens: u64,
     pub prefix_cache_entry_ttl_seconds: u64,

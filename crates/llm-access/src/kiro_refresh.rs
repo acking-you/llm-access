@@ -1456,6 +1456,8 @@ mod tests {
             upstream_headers_timeout_ms:
                 llm_access_core::store::DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
             stream_idle_timeout_ms: llm_access_core::store::DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+            rate_limit_cooldown_seconds:
+                llm_access_core::store::default_kiro_rate_limit_cooldown_seconds(),
             moderation_enabled: true,
             request_validation_enabled: true,
             cache_estimation_enabled: true,

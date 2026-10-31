@@ -117,6 +117,9 @@ pub struct AdminRuntimeConfig {
     /// Maximum silence between token-bearing Kiro response-stream events.
     #[serde(default = "default_kiro_stream_idle_timeout_ms")]
     pub kiro_stream_idle_timeout_ms: u64,
+    /// Account cooldown for throttling without an upstream retry hint.
+    #[serde(default = "default_kiro_rate_limit_cooldown_seconds")]
+    pub kiro_rate_limit_cooldown_seconds: u64,
     /// Flush when this many usage events accumulate (default 256). Count,
     /// elapsed time and total bytes are independent OR triggers.
     pub usage_event_flush_batch_size: u64,
@@ -284,6 +287,7 @@ impl Default for AdminRuntimeConfig {
                 default_kiro_auth_refresh_per_proxy_max_concurrency(),
             kiro_upstream_headers_timeout_ms: default_kiro_upstream_headers_timeout_ms(),
             kiro_stream_idle_timeout_ms: default_kiro_stream_idle_timeout_ms(),
+            kiro_rate_limit_cooldown_seconds: default_kiro_rate_limit_cooldown_seconds(),
             usage_event_flush_batch_size: DEFAULT_USAGE_EVENT_FLUSH_BATCH_SIZE,
             usage_event_flush_interval_seconds: DEFAULT_USAGE_EVENT_FLUSH_INTERVAL_SECONDS,
             usage_event_flush_max_buffer_bytes: DEFAULT_USAGE_EVENT_FLUSH_MAX_BUFFER_BYTES,
@@ -430,6 +434,9 @@ pub struct UpdateAdminRuntimeConfig {
     /// Maximum silence between token-bearing Kiro response-stream events.
     #[serde(default)]
     pub kiro_stream_idle_timeout_ms: Option<u64>,
+    /// Account cooldown for throttling without an upstream retry hint.
+    #[serde(default)]
+    pub kiro_rate_limit_cooldown_seconds: Option<u64>,
     /// Flush when this many usage events accumulate (default 256). Count,
     /// elapsed time and total bytes are independent OR triggers.
     #[serde(default)]
@@ -618,6 +625,11 @@ pub const fn default_kiro_upstream_headers_timeout_ms() -> u64 {
 /// Default maximum silence between token-bearing Kiro response-stream events.
 pub const fn default_kiro_stream_idle_timeout_ms() -> u64 {
     DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS
+}
+
+/// Default cooldown for Kiro throttling without an upstream retry hint.
+pub const fn default_kiro_rate_limit_cooldown_seconds() -> u64 {
+    30
 }
 
 /// Default process-wide AWS Bedrock authentication refresh concurrency.
@@ -993,6 +1005,7 @@ mod tests {
         assert_eq!(config.kiro_compact_trigger_tokens, 780_000);
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
         assert_eq!(config.kiro_stream_idle_timeout_ms, 300_000);
+        assert_eq!(config.kiro_rate_limit_cooldown_seconds, 30);
         assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
         assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }
@@ -1071,6 +1084,7 @@ mod tests {
         let mut object = value.as_object().cloned().expect("runtime config object");
         object.remove("kiro_upstream_headers_timeout_ms");
         object.remove("kiro_stream_idle_timeout_ms");
+        object.remove("kiro_rate_limit_cooldown_seconds");
         object.remove("kiro_auth_refresh_max_concurrency");
         object.remove("kiro_auth_refresh_per_proxy_max_concurrency");
 
@@ -1079,6 +1093,7 @@ mod tests {
 
         assert_eq!(config.kiro_upstream_headers_timeout_ms, 30_000);
         assert_eq!(config.kiro_stream_idle_timeout_ms, 300_000);
+        assert_eq!(config.kiro_rate_limit_cooldown_seconds, 30);
         assert_eq!(config.kiro_auth_refresh_max_concurrency, 8);
         assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }

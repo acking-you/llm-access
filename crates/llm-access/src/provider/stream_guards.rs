@@ -1398,7 +1398,7 @@ pub async fn stream_kiro_upstream_response(
                     let content_length_exceeded =
                         failure.code == "ContentLengthExceededException";
                     if disposition.retryable() {
-                        if let Some(cooldown) = disposition.fallback_cooldown() {
+                        if let Some(cooldown) = disposition.fallback_cooldown(guard.route.rate_limit_cooldown_seconds) {
                             kiro_request_scheduler.mark_account_cooldown(
                                 &guard.route.routing_identity,
                                 cooldown,
@@ -2279,21 +2279,23 @@ pub(super) async fn non_stream_kiro_turn(
         }
         let message = kiro_runtime_failure_message(&failure.code, &failure.message);
         let disposition = kiro_error_disposition(failure);
-        let retry_response = disposition.fallback_cooldown().map(|cooldown| {
-            ctx.kiro_request_scheduler.mark_account_cooldown(
-                &ctx.route.routing_identity,
-                cooldown,
-                message.clone(),
-            );
-            KiroRouteFailure::retryable_runtime(
-                failure,
-                &message,
-                KiroRouteFailureKind::RetryNextWithCooldown {
+        let retry_response = disposition
+            .fallback_cooldown(ctx.route.rate_limit_cooldown_seconds)
+            .map(|cooldown| {
+                ctx.kiro_request_scheduler.mark_account_cooldown(
+                    &ctx.route.routing_identity,
                     cooldown,
-                },
-                cooldown,
-            )
-        });
+                    message.clone(),
+                );
+                KiroRouteFailure::retryable_runtime(
+                    failure,
+                    &message,
+                    KiroRouteFailureKind::RetryNextWithCooldown {
+                        cooldown,
+                    },
+                    cooldown,
+                )
+            });
         capture_error_message(&mut usage_meta, &message);
         if let Some(retry_response) = retry_response.as_ref() {
             capture_error_bytes(&mut usage_meta, &retry_response.body);

@@ -832,6 +832,8 @@ pub struct ProviderKiroRoute {
     pub upstream_headers_timeout_ms: u64,
     /// Maximum silence between token-bearing Kiro response-stream events.
     pub stream_idle_timeout_ms: u64,
+    /// Account cooldown for throttling without an upstream retry hint.
+    pub rate_limit_cooldown_seconds: u64,
     /// Whether keyword moderation blocks requests for this key route.
     pub moderation_enabled: bool,
     /// Whether public request validation is enabled for this key.

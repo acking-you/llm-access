@@ -15,7 +15,6 @@ use llm_access_kiro::{
 use rand::Rng;
 use serde_json::{json, Value};
 
-const KIRO_DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const KIRO_MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 const KIRO_RETRY_AFTER_HINT_MAX_DELAY: Duration = Duration::from_secs(5 * 60);
 const SAME_ACCOUNT_RETRY_MAX_DELAY: Duration = KIRO_RETRY_AFTER_HINT_MAX_DELAY;
@@ -81,11 +80,15 @@ pub fn daily_request_limit_cooldown(body: &str) -> Option<Duration> {
     }
     None
 }
-pub fn kiro_rate_limit_cooldown(headers: &HeaderMap, body: &str) -> Option<Duration> {
+pub fn kiro_rate_limit_cooldown(
+    headers: &HeaderMap,
+    body: &str,
+    default_seconds: u64,
+) -> Option<Duration> {
     kiro_retry_after_hint_duration(headers, body)
         .map(|duration| duration.min(KIRO_MAX_RATE_LIMIT_COOLDOWN))
         .or_else(|| daily_request_limit_cooldown(body))
-        .or(Some(KIRO_DEFAULT_RATE_LIMIT_COOLDOWN))
+        .or(Some(Duration::from_secs(default_seconds)))
 }
 
 /// Resolves the Kiro Runtime retry hint. The modeled Kiro header and response

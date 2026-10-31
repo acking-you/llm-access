@@ -631,6 +631,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "codex_identity_ledger",
         sql: include_str!("../migrations/postgres/0121_codex_identity_ledger.sql"),
     },
+    SqlMigration {
+        version: 122,
+        name: "kiro_rate_limit_cooldown",
+        sql: include_str!("../migrations/postgres/0122_kiro_rate_limit_cooldown.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

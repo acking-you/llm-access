@@ -225,6 +225,7 @@ pub(super) fn key_entry_from_kiro_snapshot(
         policy: KeyRoutePolicy {
             upstream_headers_timeout_ms: snapshot.upstream_headers_timeout_ms,
             stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
+            rate_limit_cooldown_seconds: snapshot.rate_limit_cooldown_seconds,
             moderation_enabled: snapshot.moderation_enabled,
             request_validation_enabled: snapshot.request_validation_enabled,
             cache_estimation_enabled: snapshot.cache_estimation_enabled,
@@ -510,6 +511,7 @@ pub(super) fn kiro_snapshot_from_entry(
         compact_trigger_tokens: key.policy.compact_trigger_tokens,
         upstream_headers_timeout_ms: key.policy.upstream_headers_timeout_ms,
         stream_idle_timeout_ms: key.policy.stream_idle_timeout_ms,
+        rate_limit_cooldown_seconds: key.policy.rate_limit_cooldown_seconds,
         prefix_cache_mode: key.policy.prefix_cache_mode.clone(),
         prefix_cache_max_tokens: key.policy.prefix_cache_max_tokens,
         prefix_cache_entry_ttl_seconds: key.policy.prefix_cache_entry_ttl_seconds,

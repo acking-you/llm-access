@@ -99,7 +99,8 @@ impl PostgresControlRepository {
                     moderation_fallback_model,
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
-                    fallback_services_json
+                    fallback_services_json,
+                    kiro_rate_limit_cooldown_seconds
                  FROM llm_runtime_config
                  WHERE id = 'default'",
                 &[],
@@ -259,7 +260,8 @@ impl PostgresControlRepository {
                     moderation_fallback_model,
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
-                    fallback_services_json
+                    fallback_services_json,
+                    kiro_rate_limit_cooldown_seconds
                 ) VALUES (
                     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
                     $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
@@ -268,7 +270,7 @@ impl PostgresControlRepository {
                     $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
                     $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
                     $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76,
-                    $77, $78, $79, $80, $81, $82
+                    $77, $78, $79, $80, $81, $82, $83
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -407,8 +409,9 @@ impl PostgresControlRepository {
                     global_request_rpm_limit = EXCLUDED.global_request_rpm_limit,
                     moderation_fallback_additional_targets_json = \
                  EXCLUDED.moderation_fallback_additional_targets_json,
-                    fallback_services_json = EXCLUDED.fallback_services_json
-                WHERE NOT $83::boolean",
+                    fallback_services_json = EXCLUDED.fallback_services_json,
+                    kiro_rate_limit_cooldown_seconds = EXCLUDED.kiro_rate_limit_cooldown_seconds
+                WHERE NOT $84::boolean",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -492,6 +495,7 @@ impl PostgresControlRepository {
                     &record.global_request_rpm_limit,
                     &fallback_targets_json,
                     &fallback_services_json,
+                    &record.kiro_rate_limit_cooldown_seconds,
                     &insert_only,
                 ],
             )

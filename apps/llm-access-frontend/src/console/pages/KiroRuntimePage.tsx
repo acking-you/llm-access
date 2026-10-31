@@ -92,6 +92,7 @@ export function KiroRuntimePage(props: { onNavigate: (route: string) => void }) 
           { label: "Context usage min request tokens", value: compactNumber(kiroConfig.kiro_context_usage_min_request_tokens) },
           { label: "Compact trigger tokens", value: compactNumber(kiroConfig.kiro_compact_trigger_tokens) },
           { label: "Auth refresh concurrency", value: compactNumber(kiroConfig.kiro_auth_refresh_max_concurrency) },
+          { label: "账号限流冷却", value: `${compactNumber(kiroConfig.kiro_rate_limit_cooldown_seconds)} 秒` },
           { label: "Upstream headers timeout", value: `${compactNumber(kiroConfig.kiro_upstream_headers_timeout_ms)} ms` },
         ]} />
       </Panel>

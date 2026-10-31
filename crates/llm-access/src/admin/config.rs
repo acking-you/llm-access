@@ -353,6 +353,10 @@ pub(crate) fn apply_runtime_config_update(
         MIN_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
         MAX_RUNTIME_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
     )?;
+    let kiro_rate_limit_cooldown_seconds = request
+        .kiro_rate_limit_cooldown_seconds
+        .unwrap_or(current.kiro_rate_limit_cooldown_seconds);
+    validate_range("kiro_rate_limit_cooldown_seconds", kiro_rate_limit_cooldown_seconds, 1, 900)?;
     let kiro_stream_idle_timeout_ms = request
         .kiro_stream_idle_timeout_ms
         .unwrap_or(current.kiro_stream_idle_timeout_ms);
@@ -732,6 +736,7 @@ pub(crate) fn apply_runtime_config_update(
         dispatch_cache_max_bytes,
         kiro_upstream_headers_timeout_ms,
         kiro_stream_idle_timeout_ms,
+        kiro_rate_limit_cooldown_seconds,
         usage_event_flush_batch_size,
         usage_event_flush_interval_seconds,
         usage_event_flush_max_buffer_bytes,

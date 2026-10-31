@@ -212,6 +212,8 @@ pub struct KeyRoutePolicy {
     pub upstream_headers_timeout_ms: u64,
     /// Stream idle timeout.
     pub stream_idle_timeout_ms: u64,
+    /// Account cooldown for throttling without an upstream retry hint.
+    pub rate_limit_cooldown_seconds: u64,
     /// Moderation enabled.
     pub moderation_enabled: bool,
     /// Reviewed moderation fallback enabled.
@@ -305,6 +307,8 @@ impl Default for KeyRoutePolicy {
         Self {
             upstream_headers_timeout_ms: DEFAULT_KIRO_UPSTREAM_HEADERS_TIMEOUT_MS,
             stream_idle_timeout_ms: DEFAULT_KIRO_STREAM_IDLE_TIMEOUT_MS,
+            rate_limit_cooldown_seconds:
+                llm_access_core::store::default_kiro_rate_limit_cooldown_seconds(),
             moderation_enabled: true,
             moderation_fallback_enabled: false,
             codex_fallback: Default::default(),

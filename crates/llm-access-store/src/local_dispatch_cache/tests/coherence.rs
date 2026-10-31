@@ -448,9 +448,16 @@ fn runtime_update_refreshes_global_policy_but_preserves_key_override() {
     let first = crate::records::RuntimeConfigRecord {
         updated_at_ms: first_updated_at_ms,
         kiro_billable_model_multipliers_json: r#"{"global":2}"#.to_string(),
+        kiro_rate_limit_cooldown_seconds: 7,
         ..crate::records::RuntimeConfigRecord::default()
     };
     cache.apply_runtime_config(first);
+    assert_eq!(
+        cache.replica.load().routing.keys_by_id["key-1"]
+            .policy
+            .rate_limit_cooldown_seconds,
+        7
+    );
     assert_eq!(
         cache.replica.load().routing.keys_by_id["key-1"]
             .policy
@@ -470,9 +477,21 @@ fn runtime_update_refreshes_global_policy_but_preserves_key_override() {
     let second = crate::records::RuntimeConfigRecord {
         updated_at_ms: first_updated_at_ms.saturating_add(1),
         kiro_billable_model_multipliers_json: r#"{"global":4}"#.to_string(),
+        kiro_rate_limit_cooldown_seconds: 61,
         ..crate::records::RuntimeConfigRecord::default()
     };
     cache.apply_runtime_config(second);
+    let key = cache
+        .authenticate("hash-1")
+        .expect("key after runtime update");
+    assert_eq!(cache.resolve_kiro(&key).routes[0].rate_limit_cooldown_seconds, 61);
+
+    assert_eq!(
+        cache.replica.load().routing.keys_by_id["key-1"]
+            .policy
+            .rate_limit_cooldown_seconds,
+        61
+    );
     assert_eq!(
         cache.replica.load().routing.keys_by_id["key-1"]
             .policy

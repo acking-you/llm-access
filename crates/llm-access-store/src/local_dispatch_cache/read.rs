@@ -607,6 +607,7 @@ fn build_kiro_route_with_policy(
         api_region: view.api_region.clone(),
         upstream_headers_timeout_ms: policy.upstream_headers_timeout_ms,
         stream_idle_timeout_ms: policy.stream_idle_timeout_ms,
+        rate_limit_cooldown_seconds: policy.rate_limit_cooldown_seconds,
         moderation_enabled: policy.moderation_enabled,
         request_validation_enabled: policy.request_validation_enabled,
         cache_estimation_enabled: policy.cache_estimation_enabled,
