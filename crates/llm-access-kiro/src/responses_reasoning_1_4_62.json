@@ -1,0 +1,147 @@
+[
+  {
+    "input": null,
+    "expected": {}
+  },
+  {
+    "input": {},
+    "expected": {}
+  },
+  {
+    "input": {
+      "thinking": {
+        "type": "adaptive"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "type": "adaptive"
+      }
+    }
+  },
+  {
+    "input": {
+      "thinking": {
+        "type": "disabled"
+      },
+      "output_config": {
+        "effort": "high"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "type": "disabled",
+        "effort": "high"
+      }
+    }
+  },
+  {
+    "input": {
+      "thinking": {
+        "type": "adaptive",
+        "display": "omitted"
+      },
+      "output_config": {
+        "effort": "max"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "type": "adaptive",
+        "effort": "max",
+        "summary": "omitted"
+      }
+    }
+  },
+  {
+    "input": {
+      "thinking": {
+        "display": "summarized"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "summary": "summarized"
+      }
+    }
+  },
+  {
+    "input": {
+      "output_config": {
+        "effort": ""
+      },
+      "reasoning": {
+        "effort": "low"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "effort": "low"
+      }
+    }
+  },
+  {
+    "input": {
+      "output_config": {
+        "effort": 42
+      },
+      "reasoning": {
+        "effort": "medium"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "effort": "medium"
+      }
+    }
+  },
+  {
+    "input": {
+      "output_config": {
+        "effort": "high"
+      },
+      "reasoning": {
+        "effort": "low"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "effort": "high"
+      }
+    }
+  },
+  {
+    "input": {
+      "thinking": {
+        "type": "",
+        "display": ""
+      },
+      "reasoning": {
+        "effort": ""
+      }
+    },
+    "expected": {}
+  },
+  {
+    "input": {
+      "thinking": {
+        "type": 3,
+        "display": false
+      }
+    },
+    "expected": {}
+  },
+  {
+    "input": {
+      "thinking": "adaptive",
+      "reasoning": {
+        "effort": "low"
+      }
+    },
+    "expected": {
+      "reasoning": {
+        "effort": "low"
+      }
+    }
+  }
+]

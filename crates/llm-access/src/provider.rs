@@ -35,6 +35,7 @@ mod kiro_cache_routing;
 mod kiro_capabilities;
 mod kiro_claude_auto;
 mod kiro_credit_floor_burst;
+mod kiro_decision;
 mod kiro_dispatch;
 mod kiro_error;
 mod kiro_error_disposition;
@@ -46,6 +47,7 @@ mod kiro_policy;
 mod kiro_progress;
 mod kiro_protocol;
 mod kiro_responses;
+mod kiro_safeguards;
 mod kiro_session_affinity;
 mod kiro_stream_retry;
 mod kiro_summary;
@@ -257,6 +259,8 @@ struct ProviderUsageMetadata {
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
     structured_review_context: Option<StructuredReviewContext>,
+    kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
+    kiro_classifier_request: bool,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
@@ -566,6 +570,7 @@ struct PendingKiroRemoteMediaSource {
 }
 
 struct KiroResponseContext {
+    decision_pool: kiro_decision::pool::DecisionPool,
     key: AuthenticatedKey,
     route: ProviderKiroRoute,
     public_path: String,

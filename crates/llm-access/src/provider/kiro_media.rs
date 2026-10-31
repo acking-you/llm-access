@@ -331,6 +331,11 @@ fn build_kiro_remote_image_source(
         "data": base64::engine::general_purpose::STANDARD.encode(bytes)
     }))
 }
+enum DocumentMediaType {
+    Binary(&'static str),
+    Text(&'static str),
+}
+
 fn build_kiro_remote_document_source(
     source_media_type: Option<&str>,
     response_media_type: Option<&str>,
@@ -350,18 +355,12 @@ fn build_kiro_remote_document_source(
             )
         })?;
     match media_type {
-        "application/pdf"
-        | "application/msword"
-        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        | "application/vnd.ms-excel"
-        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
-            Ok(serde_json::json!({
-                "type": "base64",
-                "media_type": media_type,
-                "data": base64::engine::general_purpose::STANDARD.encode(bytes)
-            }))
-        },
-        "text/plain" | "text/markdown" | "text/html" | "text/csv" => {
+        DocumentMediaType::Binary(media_type) => Ok(serde_json::json!({
+            "type": "base64",
+            "media_type": media_type,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes)
+        })),
+        DocumentMediaType::Text(media_type) => {
             let text = std::str::from_utf8(bytes).map_err(|err| {
                 KiroRemoteMediaResolutionError::new(format!(
                     "URL text document source is not valid UTF-8: {err}"
@@ -373,7 +372,6 @@ fn build_kiro_remote_document_source(
                 "data": text
             }))
         },
-        _ => unreachable!("document media type is normalized to the supported set"),
     }
 }
 fn normalize_media_type(value: &str) -> Option<String> {
@@ -393,21 +391,22 @@ fn canonical_image_media_type(media_type: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn canonical_document_media_type(media_type: &str) -> Option<&'static str> {
+fn canonical_document_media_type(media_type: &str) -> Option<DocumentMediaType> {
+    use DocumentMediaType::{Binary, Text};
     match media_type {
-        "application/pdf" => Some("application/pdf"),
-        "text/csv" => Some("text/csv"),
-        "application/msword" => Some("application/msword"),
+        "application/pdf" => Some(Binary("application/pdf")),
+        "application/msword" => Some(Binary("application/msword")),
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => {
-            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            Some(Binary("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
         },
-        "application/vnd.ms-excel" => Some("application/vnd.ms-excel"),
+        "application/vnd.ms-excel" => Some(Binary("application/vnd.ms-excel")),
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => {
-            Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            Some(Binary("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
         },
-        "text/html" => Some("text/html"),
-        "text/plain" => Some("text/plain"),
-        "text/markdown" | "text/md" | "text/x-markdown" => Some("text/markdown"),
+        "text/csv" => Some(Text("text/csv")),
+        "text/html" => Some(Text("text/html")),
+        "text/plain" => Some(Text("text/plain")),
+        "text/markdown" | "text/md" | "text/x-markdown" => Some(Text("text/markdown")),
         _ => None,
     }
 }
@@ -420,8 +419,8 @@ fn image_media_type_from_url(url: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn document_media_type_from_url(url: &str) -> Option<&'static str> {
-    match lower_url_path_extension(url).as_deref() {
+fn document_media_type_from_url(url: &str) -> Option<DocumentMediaType> {
+    let media_type = match lower_url_path_extension(url).as_deref() {
         Some("pdf") => Some("application/pdf"),
         Some("csv") => Some("text/csv"),
         Some("doc") => Some("application/msword"),
@@ -434,7 +433,8 @@ fn document_media_type_from_url(url: &str) -> Option<&'static str> {
         Some("txt") => Some("text/plain"),
         Some("md" | "markdown") => Some("text/markdown"),
         _ => None,
-    }
+    }?;
+    canonical_document_media_type(media_type)
 }
 fn lower_url_path_extension(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;

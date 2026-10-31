@@ -813,6 +813,7 @@ pub async fn stream_kiro_upstream_response(
     let status = response.status;
     let body_stream = stream! {
         let KiroResponseContext {
+            decision_pool,
             key,
             route,
             public_path,
@@ -1691,15 +1692,37 @@ pub async fn stream_kiro_upstream_response(
             },
             &guard.cache_ctx,
         );
-        let anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
+        let assistant_message = guard.stream_ctx.final_assistant_message();
+        let review_tools: Vec<_> = assistant_message.tool_uses.iter().flatten().map(|tool| serde_json::json!({
+            "type":"tool_use","id":tool.tool_use_id,"name":tool.name,"input":tool.input,
+        })).collect();
+        let safeguards = {
+            let review = super::kiro_safeguards::review(super::kiro_safeguards::ReviewInput {
+                body: &client_request_body, tools: &review_tools, route: &guard.route,
+                route_store: &route_store, pool: Some(&decision_pool),
+            }, &mut guard.usage_meta);
+            tokio::pin!(review);
+            let mut ping = tokio::time::interval(KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL);
+            ping.tick().await;
+            loop {
+                tokio::select! {
+                    result = &mut review => break result,
+                    _ = ping.tick() => yield Ok::<Bytes, std::io::Error>(Bytes::from_static(KIRO_DOWNSTREAM_KEEPALIVE_COMMENT)),
+                }
+            }
+        };
+        let mut anthropic_usage = anthropic_usage_json_from_summary_with_policy(usage, &guard.cache_ctx);
+        super::kiro_safeguards::add_response_usage(&mut anthropic_usage, &guard.usage_meta.kiro_safeguard_usage);
         for event in &mut final_events {
             if event.event == "message_delta" {
+                if let Some(safeguards) = &safeguards {
+                    event.data["delta"]["safeguard_results"] = safeguards.clone();
+                }
                 if let Some(value) = event.data.get_mut("usage") {
                     *value = anthropic_usage.clone();
                 }
             }
         }
-        let assistant_message = guard.stream_ctx.final_assistant_message();
         let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
             request_input_tokens,
             guard.stream_ctx.context_input_tokens(),
@@ -1751,7 +1774,7 @@ pub async fn non_stream_kiro_response(
     response: reqwest::Response,
     mut ctx: KiroResponseContext,
 ) -> Response {
-    non_stream_kiro_turn(response, &mut ctx, &mut None).await
+    non_stream_kiro_turn(response, &mut ctx, &mut None, false).await
 }
 
 // Keep account/key permits with the caller across hosted-tool continuations.
@@ -1759,6 +1782,7 @@ pub(super) async fn non_stream_kiro_turn(
     response: reqwest::Response,
     ctx: &mut KiroResponseContext,
     assistant: &mut Option<Vec<llm_access_kiro::wire::AssistantMessage>>,
+    hosted_search: bool,
 ) -> Response {
     let recovery_features = super::kiro_capabilities::resolve_kiro_runtime_features(
         &ctx.route,
@@ -1766,6 +1790,8 @@ pub(super) async fn non_stream_kiro_turn(
     )
     .await;
     let mut usage_meta = ctx.usage_meta.clone();
+    // Previous hosted turns have already been recorded by their collector.
+    usage_meta.kiro_safeguard_usage.clear();
     let mut response = response;
     let mut retry_request_body = ctx.upstream_request_body.to_vec();
     let mut retry_budget = KiroStreamRetryBudget::default();
@@ -2458,6 +2484,25 @@ pub(super) async fn non_stream_kiro_turn(
             })
         }));
     }
+    let review_tools: Vec<_> = content
+        .iter()
+        .filter(|block| {
+            block["type"] == "tool_use" && !(hosted_search && block["name"] == "web_search")
+        })
+        .cloned()
+        .collect();
+    let safeguards = super::kiro_safeguards::review(
+        super::kiro_safeguards::ReviewInput {
+            body: &ctx.client_request_body,
+            tools: &review_tools,
+            route: &ctx.route,
+            route_store: &ctx.route_store,
+            pool: Some(&ctx.decision_pool),
+        },
+        &mut usage_meta,
+    )
+    .await;
+    usage_meta.mark_stream_finish();
     let stop_reason = stream_ctx.state_manager.get_stop_reason();
     let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
         ctx.request_input_tokens,
@@ -2509,7 +2554,12 @@ pub(super) async fn non_stream_kiro_turn(
         );
     }
     ctx.usage_meta = usage_meta;
-    let body = serde_json::json!({
+    let mut response_usage = anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx);
+    super::kiro_safeguards::add_response_usage(
+        &mut response_usage,
+        &ctx.usage_meta.kiro_safeguard_usage,
+    );
+    let mut body = serde_json::json!({
         "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
         "type": "message",
         "role": "assistant",
@@ -2517,8 +2567,11 @@ pub(super) async fn non_stream_kiro_turn(
         "model": ctx.response_model,
         "stop_reason": stop_reason,
         "stop_sequence": null,
-        "usage": anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx),
+        "usage": response_usage,
     });
+    if let Some(safeguards) = safeguards {
+        body["safeguard_results"] = safeguards;
+    }
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")

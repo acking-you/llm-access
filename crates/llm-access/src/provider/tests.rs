@@ -43,8 +43,11 @@ use tokio::sync::Notify;
 
 mod kiro_claude_auto;
 mod kiro_credit_input_floor;
+mod kiro_decision;
 mod kiro_images;
 mod kiro_low_load;
+mod kiro_safeguards;
+mod kiro_safeguards_live;
 
 use super::{
     build_codex_affinity_id, select_codex_route_with_account_permit, CodexAccountCooldowns,
@@ -1629,6 +1632,8 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     }
 }
@@ -15244,7 +15249,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE-1.2.56-")));
+        .is_some_and(|value| value.contains("KiroIDE-1.4.62-")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -17670,7 +17675,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.2.56");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.4.62");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent
@@ -20767,6 +20772,8 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -20876,6 +20883,8 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -20995,6 +21004,8 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 
@@ -21072,6 +21083,8 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         request_activity: None,
         activity_key_id: None,
         structured_review_context: None,
+        kiro_safeguard_usage: Vec::new(),
+        kiro_classifier_request: false,
         session_lease: None,
     };
 

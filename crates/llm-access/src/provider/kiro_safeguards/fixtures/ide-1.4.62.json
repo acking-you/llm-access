@@ -1,0 +1,219 @@
+{
+  "source": {
+    "version": "1.4.62",
+    "sha256": "68d2a63c6af4e8b8bc7283ccdf5c32d73776d1baec522046630c427731e37358",
+    "functions": [
+      "UYe",
+      "ffr",
+      "sDs",
+      "cE",
+      "bfr",
+      "fZ",
+      "Pfr",
+      "Ofr",
+      "h2p",
+      "Nfr",
+      "g2p",
+      "uDs",
+      "y2p",
+      "A2p"
+    ]
+  },
+  "history": [
+    {
+      "name": "unicode_and_escaping",
+      "budget": 160000,
+      "groups": [
+        {
+          "kind": "user",
+          "count": 5,
+          "repeat": 3000,
+          "text": "中😀\"\n\\"
+        },
+        {
+          "kind": "tool",
+          "count": 3,
+          "repeat": 900,
+          "text": "中😀\"\n\\"
+        }
+      ],
+      "expected": {
+        "chars": 101166,
+        "userChars": 100005,
+        "trim": {
+          "droppedUserMessages": 0,
+          "droppedToolCalls": 0,
+          "truncatedToolCalls": 3,
+          "truncatedUserMessages": 5
+        },
+        "note": null,
+        "lines": 8,
+        "sha256": "7513c416bd2c9d38133a784c6af4455589dcff3dbaf17ff775a53738622e50bb"
+      }
+    },
+    {
+      "name": "user_pool_borrows_idle_tool_pool",
+      "budget": 160000,
+      "groups": [
+        {
+          "kind": "user",
+          "count": 15,
+          "repeat": 18000,
+          "text": "u"
+        }
+      ],
+      "expected": {
+        "chars": 144117,
+        "userChars": 144117,
+        "trim": {
+          "droppedUserMessages": 7,
+          "droppedToolCalls": 0,
+          "truncatedToolCalls": 0,
+          "truncatedUserMessages": 0
+        },
+        "note": "{\"note\":\"7 oldest user messages and 0 earlier tool calls are not shown\"}",
+        "lines": 8,
+        "sha256": "b09eb0a73b59268a8f6206b8f82ea418f2aa5bd590cf5594de2423f90b464c4f"
+      }
+    },
+    {
+      "name": "tool_pool_borrows_idle_user_pool",
+      "budget": 160000,
+      "groups": [
+        {
+          "kind": "tool",
+          "write": true,
+          "count": 12,
+          "repeat": 19000,
+          "text": "x"
+        }
+      ],
+      "expected": {
+        "chars": 159767,
+        "userChars": 0,
+        "trim": {
+          "droppedUserMessages": 0,
+          "droppedToolCalls": 2,
+          "truncatedToolCalls": 2,
+          "truncatedUserMessages": 0
+        },
+        "note": "{\"note\":\"0 oldest user messages and 2 earlier tool calls are not shown\"}",
+        "lines": 10,
+        "sha256": "86f91a8170a48c41f7408cd468c0b2fe2cb3dc64acd3aacdfb836a0c681df2e2"
+      }
+    },
+    {
+      "name": "mixed_newest_and_write_refit",
+      "budget": 85000,
+      "groups": [
+        {
+          "kind": "user",
+          "count": 6,
+          "repeat": 16000,
+          "text": "u"
+        },
+        {
+          "kind": "tool",
+          "write": true,
+          "count": 6,
+          "repeat": 25000,
+          "text": "x"
+        },
+        {
+          "kind": "user",
+          "count": 1,
+          "repeat": 2000,
+          "text": "new"
+        }
+      ],
+      "expected": {
+        "chars": 84805,
+        "userChars": 70071,
+        "trim": {
+          "droppedUserMessages": 2,
+          "droppedToolCalls": 3,
+          "truncatedToolCalls": 3,
+          "truncatedUserMessages": 0
+        },
+        "note": "{\"note\":\"2 oldest user messages and 3 earlier tool calls are not shown\"}",
+        "lines": 8,
+        "sha256": "62bba1f8cd244cb8a54fdc99bc01f93e9b1362b0abb2db02059bd8ad7043e91b"
+      }
+    },
+    {
+      "name": "sibling_share_and_omission",
+      "budget": 120000,
+      "toolShare": 4000,
+      "droppedSiblings": 7,
+      "groups": [
+        {
+          "kind": "tool",
+          "count": 50,
+          "repeat": 3900,
+          "text": "x"
+        },
+        {
+          "kind": "user",
+          "count": 8,
+          "repeat": 18000,
+          "text": "u"
+        }
+      ],
+      "expected": {
+        "chars": 83913,
+        "userChars": 72060,
+        "trim": {
+          "droppedUserMessages": 4,
+          "droppedToolCalls": 47,
+          "truncatedToolCalls": 0,
+          "truncatedUserMessages": 0
+        },
+        "note": "{\"note\":\"4 oldest user messages and 47 earlier tool calls are not shown; 7 other calls proposed in this step are not shown\"}",
+        "lines": 7,
+        "sha256": "42fd5fadb575a44429c81b86586d59e1bc93541aa64aa7707ef87f85480bb927"
+      }
+    },
+    {
+      "name": "tight_budget",
+      "budget": 60,
+      "groups": [
+        {
+          "kind": "user",
+          "count": 3,
+          "repeat": 20000,
+          "text": "x"
+        },
+        {
+          "kind": "tool",
+          "write": true,
+          "count": 3,
+          "repeat": 20000,
+          "text": "x"
+        }
+      ],
+      "expected": {
+        "chars": 0,
+        "userChars": 0,
+        "trim": {
+          "droppedUserMessages": 3,
+          "droppedToolCalls": 3,
+          "truncatedToolCalls": 0,
+          "truncatedUserMessages": 0
+        },
+        "note": "{\"note\":\"3 oldest user messages and 3 earlier tool calls are not shown\"}",
+        "lines": 0,
+        "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      }
+    }
+  ],
+  "siblings": {
+    "count": 40,
+    "repeat": 3900,
+    "expected": {
+      "chars": 79260,
+      "dropped": 20,
+      "truncated": 0,
+      "sha256": "3d4276cc4269f198306c94c8a2df70baefaf90603253e6e5982d7f918b41a957"
+    }
+  }
+}

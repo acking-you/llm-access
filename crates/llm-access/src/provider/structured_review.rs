@@ -272,6 +272,35 @@ pub(super) trait StructuredReviewPolicy {
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure>;
 }
 
+/// One in-band contract for Codex and native Kiro decision transports.
+pub(super) fn structured_instructions<P: StructuredReviewPolicy>(policy: &P) -> String {
+    format!(
+        "{}\n\nReturn exactly one JSON object matching the JSON Schema below. Use its exact \
+         property names and allowed values, include every required property, and do not add \
+         properties. Return only that object: no Markdown fences, explanation, or surrounding \
+         text.\nReview output JSON Schema:\n{}",
+        policy.developer_prompt(),
+        policy.output_schema()
+    )
+}
+
+/// Policies own both the typed schema and semantic validation. Transport
+/// changes must not silently loosen parsing or reinterpret a four-way decision
+/// as SAFE.
+pub(super) fn parse_structured_decision<P: StructuredReviewPolicy>(
+    policy: &P,
+    text: &str,
+) -> Result<P::Decision, ReviewFailure> {
+    let decision =
+        serde_json::from_str::<P::Decision>(text.trim()).map_err(|err| ReviewFailure {
+            kind: "review_invalid_decision",
+            message: err.to_string(),
+            should_record_synthetic_usage: false,
+            terminal_response: None,
+        })?;
+    policy.finalize_decision(decision)
+}
+
 impl ReviewFailure {
     pub(super) fn status(&self) -> StatusCode {
         self.terminal_response
@@ -303,17 +332,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     let review_key = resolve_review_key(config, deps).await?;
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
-    // Some fallback providers do not enforce the out-of-band output schema.
-    // Give every reviewer the same explicit wire contract in its instructions
-    // while retaining strict schema validation after generation.
-    let developer_prompt = format!(
-        "{}\n\nReturn exactly one JSON object matching the JSON Schema below. Use its exact \
-         property names and allowed values, include every required property, and do not add \
-         properties. Return only that object: no Markdown fences, explanation, or surrounding \
-         text.\nReview output JSON Schema:\n{}",
-        policy.developer_prompt(),
-        schema
-    );
+    let developer_prompt = structured_instructions(policy);
     let policy_fingerprint =
         review_policy_fingerprint(kind, &developer_prompt, schema_name, &schema);
     let prompt_cache_key = guardian_prompt_cache_key(review.source_identity.parent_thread_id);
@@ -508,14 +527,10 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 &review_context,
             )
         })?;
-        let decision = serde_json::from_str::<P::Decision>(text.trim()).map_err(|err| {
-            ReviewFailure::with_usage_state(
-                "review_invalid_decision",
-                err.to_string(),
-                &review_context,
-            )
-        })?;
-        policy.finalize_decision(decision)
+        parse_structured_decision(policy, &text).map_err(|mut failure| {
+            failure.should_record_synthetic_usage = !review_context.usage_recorded();
+            failure
+        })
     })();
     if result.is_err() {
         deps.structured_review_sessions

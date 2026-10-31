@@ -103,7 +103,10 @@ struct Location {
     result: usize,
 }
 
-fn result_mut(state: &mut ConversationState, location: Location) -> &mut ToolResult {
+fn result_mut(
+    state: &mut ConversationState,
+    location: Location,
+) -> Result<&mut ToolResult, String> {
     let context = match location.history {
         None => {
             &mut state
@@ -111,12 +114,17 @@ fn result_mut(state: &mut ConversationState, location: Location) -> &mut ToolRes
                 .user_input_message
                 .user_input_message_context
         },
-        Some(index) => match &mut state.history[index] {
-            Message::User(message) => &mut message.user_input_message.user_input_message_context,
-            Message::Assistant(_) => unreachable!("locations only reference user results"),
+        Some(index) => {
+            let Some(Message::User(message)) = state.history.get_mut(index) else {
+                return Err("compaction result location does not refer to a user message".into());
+            };
+            &mut message.user_input_message.user_input_message_context
         },
     };
-    &mut context.tool_results[location.result]
+    context
+        .tool_results
+        .get_mut(location.result)
+        .ok_or_else(|| "compaction result location is out of bounds".into())
 }
 
 fn protected_tool(name: &str) -> bool {
@@ -278,7 +286,7 @@ pub fn compact(
             if report.after.fits(budget) {
                 break;
             }
-            let result = result_mut(state, location);
+            let result = result_mut(state, location)?;
             let previous_tokens = json_tokens(result);
             let previous_chars = result_chars(result);
             let mut changed = false;

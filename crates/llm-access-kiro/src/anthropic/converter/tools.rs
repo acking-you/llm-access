@@ -119,16 +119,14 @@ fn make_structured_output_tool_name(existing_tools: &[Tool]) -> String {
         .iter()
         .map(|tool| tool.tool_specification.name.to_lowercase())
         .collect::<HashSet<_>>();
-    if !existing.contains(STRUCTURED_OUTPUT_TOOL_NAME_BASE) {
-        return STRUCTURED_OUTPUT_TOOL_NAME_BASE.to_string();
+    let mut candidate = STRUCTURED_OUTPUT_TOOL_NAME_BASE.to_string();
+    let mut suffix = 0usize;
+    // Each collision consumes a distinct name in the finite existing set.
+    while existing.contains(&candidate) {
+        suffix += 1;
+        candidate = format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_{suffix}");
     }
-    for suffix in 1.. {
-        let candidate = format!("{STRUCTURED_OUTPUT_TOOL_NAME_BASE}_{suffix}");
-        if !existing.contains(&candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("finite tool name search should always terminate")
+    candidate
 }
 
 pub fn structured_output_instruction(tool_name: &str) -> String {

@@ -54,7 +54,7 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             let response = super::super::provider_entry(state,Request::builder().method("POST")
                 .uri("/api/kiro-gateway/v1/messages").header("x-api-key","valid-secret")
                 .header(header::CONTENT_TYPE,"application/json")
-                .body(Body::from(json!({"model":"claude-opus-4-7","max_tokens":128,"system":"Answer concisely.","messages":[{"role":"user","content":"Hello"}],"stream":stream}).to_string())).expect("client request")).await;
+                .body(Body::from(json!({"model":"claude-opus-4-7","max_tokens":128,"system":"Answer concisely.","thinking":{"type":"adaptive","display":"omitted"},"metadata":{"agent_task_type":"spectask"},"messages":[{"role":"user","content":"Hello"}],"stream":stream}).to_string())).expect("client request")).await;
             let status = response.status();
             let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                 .await
@@ -76,11 +76,16 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 assert_eq!(path, "/v1/responses");
                 assert_eq!(body["instructions"], "Answer concisely.");
                 assert_eq!(body["model"], "claude-opus-4.7");
+                assert_eq!(body["reasoning"]["summary"], "omitted");
+                assert_eq!(body["metadata"]["kiro:agent_task_type"], "spectask");
                 assert_eq!(headers["x-amzn-kiro-origin"], "AI_EDITOR");
                 assert_eq!(headers["x-amzn-kiro-profile"], "arn:aws:kiro:test");
             } else {
                 assert_eq!(path, "/generateAssistantResponse");
                 assert_eq!(body["systemPrompt"], "Answer concisely.");
+                assert!(body
+                    .pointer("/additionalModelRequestFields/thinking/display")
+                    .is_none());
             }
         }
     }

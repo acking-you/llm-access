@@ -1,3 +1,5 @@
+import { UsageDecisions } from "../UsageDecisions";
+import { decisionRuns } from "../usage-decisions";
 import { KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
 import { CodexAttemptUsage } from "../codex-attempts";
@@ -888,6 +890,10 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
   const review = reviewPresentation(row, diagnostics);
+  const safeguards = asObject(diagnostics.claude_code_safeguards);
+  const decisionGroups = decisionRuns(safeguards);
+  const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
+  if (decisionGroups.length) badges.push({ label: `Auto mode · ${decisionGroups.reduce((sum, run) => sum + run.calls.length, 0)} 次尝试${decisionSwitches ? ` · ${decisionSwitches} 次换号` : ""}`, tone: decisionSwitches ? "warning" : "info", title: "判定用量已合并到本请求，详情展示账号重试链、停止原因与每次消耗。" });
   if (review) {
     const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
@@ -1505,6 +1511,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
+  const safeguards = asObject(diagnostics.claude_code_safeguards);
   const webSearch = asObject(asObject(diagnostics.responses_adaptation).web_search);
   const reasoningAdaptation = asObject(asObject(diagnostics.responses_adaptation).reasoning_effort);
   const originalBudget = asObject(reasoningAdaptation.requested).budget_tokens;
@@ -1558,6 +1565,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </DetailSection>
 
       {review ? <ReviewDetail review={review} /> : null}
+
+      <UsageDecisions safeguards={safeguards} />
 
       {typeof originalBudget === "number" ? <DetailSection title="Grok 思考预算转换">
         <KeyValueGrid items={[

@@ -156,7 +156,9 @@ pub(super) async fn respond(
         if !status.is_success() {
             yield Ok(Bytes::from(SseEvent::new("error", json!({"type":"error","error":value["error"]})).to_sse_string()));
         } else {
-            yield Ok(Bytes::from(SseEvent::new("message_delta", json!({"type":"message_delta","delta":{"stop_reason":value["stop_reason"],"stop_sequence":null},"usage":value["usage"]})).to_sse_string()));
+            let mut delta = json!({"stop_reason":value["stop_reason"],"stop_sequence":null});
+            if let Some(results) = value.get("safeguard_results") { delta["safeguard_results"] = results.clone(); }
+            yield Ok(Bytes::from(SseEvent::new("message_delta", json!({"type":"message_delta","delta":delta,"usage":value["usage"]})).to_sse_string()));
             yield Ok(Bytes::from(SseEvent::new("message_stop", json!({"type":"message_stop"})).to_sse_string()));
         }
     };
@@ -202,7 +204,7 @@ async fn run(
     loop {
         round += 1;
         let mut assistant = None;
-        let turn = non_stream_kiro_turn(response, &mut ctx, &mut assistant).await;
+        let turn = non_stream_kiro_turn(response, &mut ctx, &mut assistant, true).await;
         let status = turn.status();
         let bytes = match to_bytes(turn.into_body(), MAX_TURN_BODY).await {
             Ok(bytes) => bytes,
@@ -359,7 +361,14 @@ async fn run(
                     "Failed to record hosted-search usage",
                 );
             }
-            return Json(json!({"id":id,"type":"message","role":"assistant","model":ctx.response_model,"content":content,"stop_reason":stop,"stop_sequence":null,"usage":usage})).into_response();
+            if let Some(review_usage) = turn["usage"].get("safeguard_usage") {
+                usage["safeguard_usage"] = review_usage.clone();
+            }
+            let mut result = json!({"id":id,"type":"message","role":"assistant","model":ctx.response_model,"content":content,"stop_reason":stop,"stop_sequence":null,"usage":usage});
+            if let Some(results) = turn.get("safeguard_results") {
+                result["safeguard_results"] = results.clone();
+            }
+            return Json(result).into_response();
         }
         let Some(assistant) = assistant else {
             return finish_error(

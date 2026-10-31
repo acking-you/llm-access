@@ -1,0 +1,10 @@
+.console-decision-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0; font-size: 12px; }
+.console-decision-run { border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 14px 0; min-width: 0; }
+.console-decision-run > header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.console-decision-run > header > div { display: grid; gap: 6px; min-width: 0; }
+.console-decision-run code { overflow-wrap: anywhere; font-size: 12px; }
+.console-decisions details { margin-top: 10px; font-size: 12px; overflow-wrap: anywhere; }
+.console-decisions summary { cursor: pointer; color: var(--muted-foreground); padding: 4px 0; }
+.console-decisions .console-fallback-route-body > header { flex-wrap: wrap; }
+.console-decisions .console-fallback-route-body strong { overflow-wrap: anywhere; }
+@media (max-width: 600px) { .console-decision-run { padding: 12px; } .console-decisions .console-kv-grid { grid-template-columns: 1fr; } }
