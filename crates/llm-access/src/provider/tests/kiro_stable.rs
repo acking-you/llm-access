@@ -3,6 +3,139 @@ use serde_json::Value;
 use super::*;
 
 #[tokio::test]
+async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
+    use sha2::{Digest, Sha256};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    let mut outcomes = Vec::new();
+    for model in ["claude-opus-4-6", "claude-opus-4-8"] {
+        for available in [false, true] {
+            for stream in [false, true] {
+                super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+                let native_model =
+                    llm_access_kiro::anthropic::converter::map_model(model).expect("bundled model");
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let captured = calls.clone();
+                let upstream = Router::new().fallback(move |request: Request<Body>| {
+                    let calls = captured.clone();
+                    let native_model = native_model.clone();
+                    async move {
+                        let path = request.uri().path().to_string();
+                        let auth = request.headers().get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
+                        if path == "/featureConfiguration" {
+                            let key = format!("{:x}", Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api"));
+                            return Json(json!({"configuration":{key:"create_response"}})).into_response();
+                        }
+                        let supported = available && auth == "Bearer supported-token";
+                        if path == "/List-Available-Models" {
+                            return Json(json!({"models":if supported {
+                                vec![json!({"modelId":native_model})]
+                            } else { vec![json!({"modelId":"claude-opus-5.5"})] }})).into_response();
+                        }
+                        calls.lock().expect("calls").push(auth);
+                        if !supported {
+                            return (StatusCode::NOT_FOUND, Json(json!({"message":format!("Invalid model ID: {native_model}")}))).into_response();
+                        }
+                        let body: Value = serde_json::from_slice(&to_bytes(request.into_body(), 1024 * 1024).await.expect("body")).expect("JSON");
+                        assert_eq!(body["model"], native_model);
+                        let events = format!("data: {}\n\ndata: {}\n\n",
+                            json!({"type":"response.output_text.delta","delta":"same model answer"}),
+                            json!({"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":3}}}));
+                        ([(header::CONTENT_TYPE,"text/event-stream")],events).into_response()
+                    }
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let base = format!("http://{}", listener.local_addr().expect("address"));
+                let server =
+                    tokio::spawn(
+                        async move { axum::serve(listener, upstream).await.expect("serve") },
+                    );
+                for name in [
+                    "KIRO_UPSTREAM_BASE_URL",
+                    "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+                    "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+                ] {
+                    std::env::set_var(name, &base);
+                }
+                let preferred =
+                    BTreeMap::from([(model.to_string(), vec!["unsupported".to_string()])]);
+                let routes =
+                    [("unsupported", "unsupported-token"), ("supported", "supported-token")].map(
+                        |(name, token)| {
+                            let mut route = kiro_route_for_account(name, token);
+                            route.model_group_preferred_account_names = preferred.clone();
+                            route
+                        },
+                    );
+                let store = Arc::new(RecordingControlStore::default());
+                let state = super::super::ProviderState::new(
+                    store.clone(),
+                    Arc::new(StaticMultiKiroRouteStore {
+                        codex_route: codex_route_for_account("codex-a", "upstream-token"),
+                        kiro_routes: routes.to_vec(),
+                    }),
+                );
+                let response = super::super::provider_entry(state, Request::builder().method("POST")
+                    .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE,"application/json")
+                    .body(Body::from(json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"Hello"}],"stream":stream}).to_string())).expect("request")).await;
+                let status = response.status();
+                let body = String::from_utf8(
+                    to_bytes(response.into_body(), 1024 * 1024)
+                        .await
+                        .expect("response")
+                        .to_vec(),
+                )
+                .expect("UTF-8");
+                for name in [
+                    "KIRO_UPSTREAM_BASE_URL",
+                    "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+                    "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+                ] {
+                    std::env::remove_var(name);
+                }
+                server.abort();
+                let calls = calls.lock().expect("calls").clone();
+                let accounts = store
+                    .usage_events
+                    .lock()
+                    .expect("usage")
+                    .iter()
+                    .filter_map(|event| event.account_name.clone())
+                    .collect::<Vec<_>>();
+                outcomes.push((model, available, stream, status, body, calls, accounts));
+            }
+        }
+    }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    for (model, available, stream, status, body, calls, accounts) in outcomes {
+        assert_eq!(
+            status,
+            if available { StatusCode::OK } else { StatusCode::BAD_REQUEST },
+            "{model} available={available} stream={stream}: {body}"
+        );
+        assert_eq!(
+            calls,
+            if available { vec!["Bearer supported-token"] } else { vec![] },
+            "unsupported accounts must never receive inference"
+        );
+        if available {
+            assert!(body.contains("same model answer"), "{body}");
+            assert!(accounts.iter().all(|account| account == "supported"), "{accounts:?}");
+            if stream {
+                assert!(body.contains("message_stop"), "{body}");
+            }
+        } else {
+            assert!(body.contains("model is not available for the routed accounts"), "{body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_modes() {
     use sha2::{Digest, Sha256};
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK

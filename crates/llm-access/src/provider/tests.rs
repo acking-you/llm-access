@@ -7976,6 +7976,8 @@ async fn fake_kiro_available_models(
         });
     Json(json!({
         "models": [
+            {"modelId": "claude-opus-5"},
+            {"modelId": "claude-opus-4.8"},
             {
                 "modelId": "claude-opus-4.7",
                 "additionalModelRequestFieldsSchema": {
@@ -16465,7 +16467,7 @@ async fn kiro_policy_fallback_cannot_negotiate_above_key_effort_ceiling() {
     let app = Router::new()
         .route("/generateAssistantResponse", post(fake_kiro_generate_refusal_then_model_success))
         .route("/List-Available-Models", get(|| async {
-            Json(json!({"models": [{"modelId":"claude-opus-4.6",
+            Json(json!({"models": [{"modelId":"claude-opus-5"}, {"modelId":"claude-opus-4.6",
                 "additionalModelRequestFieldsSchema":{"properties":{
                     "output_config":{"properties":{"effort":{"enum":["high","max"],"default":"high"}}}
                 }}

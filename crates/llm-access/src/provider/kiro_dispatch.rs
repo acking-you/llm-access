@@ -1851,7 +1851,9 @@ async fn dispatch_kiro_inner(
                 },
             }
         };
-        if native_model && capabilities.catalog_available && capabilities.model.is_none() {
+        // Bundled aliases also resolve to an exact upstream ID. The selected
+        // account must advertise it before inference, just like a synced model.
+        if capabilities.catalog_available && capabilities.model.is_none() {
             exclude_kiro_routing_identity(
                 &routes,
                 &mut failed_accounts,

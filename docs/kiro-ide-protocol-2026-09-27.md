@@ -378,3 +378,20 @@ fallback-exhaustion, disconnect and admission regressions cover those paths.
 They are not evidence of another malformed reasoning conversion. Local test
 success does not establish production recovery; deployment and live Usage
 verification remain separate steps.
+
+### Account model availability for bundled aliases (2026-11-01)
+
+Post-release Usage exposed another unnecessary model fallback: a bundled Opus
+4.6/4.8 alias could be sent to an account whose current catalog did not contain
+the resolved upstream ID, producing `Invalid model ID` HTTP 404. The native
+dispatch catalog check previously covered synced/unknown models only. It now
+also covers bundled aliases, so an unavailable account is skipped within the
+existing account retry budget before any inference call. If no routed account
+advertises the model, the existing explicit model-unavailable error and Key
+routing policy apply. The gateway does not substitute a different model or
+change account health for a catalog mismatch.
+
+The local HTTP regression covers both affected aliases, buffered and streaming
+clients, a preferred account missing the model followed by a supporting account,
+and an exhausted pool. It verifies that unsupported accounts receive no
+inference request and that the supported account retains the original model.
