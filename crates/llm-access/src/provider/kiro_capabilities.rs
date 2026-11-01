@@ -150,22 +150,18 @@ impl KiroRuntimeCapabilities {
             self.thinking_toggleable
                 && matches!(thinking.thinking_type.as_str(), "disabled" | "adaptive")
         }) {
-            fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] =
-                serde_json::json!({"type": thinking.thinking_type});
-        }
-        // The Responses adapter has an explicit summary control. Keep this
-        // out of the native API's model-specific thinking schema.
-        if let Some(display) = request
-            .thinking
-            .as_ref()
-            .and_then(|thinking| thinking.display.as_deref())
-            .filter(|display| self.create_response_enabled && !display.is_empty())
-        {
-            let fields = fields.get_or_insert_with(|| serde_json::json!({}));
-            if fields.get("thinking").is_none() {
-                fields["thinking"] = serde_json::json!({});
+            let mut native_thinking = serde_json::json!({"type": thinking.thinking_type});
+            // Responses summary requires an explicit reasoning type. Like the
+            // IDE, only emit a type supported by the model's thinking schema;
+            // models without a toggle retain their effort-only request.
+            if let Some(display) = thinking
+                .display
+                .as_deref()
+                .filter(|display| self.create_response_enabled && !display.is_empty())
+            {
+                native_thinking["display"] = serde_json::json!(display);
             }
-            fields["thinking"]["display"] = serde_json::json!(display);
+            fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] = native_thinking;
         }
         fields
     }
@@ -1061,24 +1057,52 @@ mod tests {
     }
 
     #[test]
-    fn thinking_display_is_forwarded_only_to_responses() {
+    fn thinking_display_requires_a_supported_type_and_responses() {
         for responses in [false, true] {
-            for display in [None, Some(""), Some("omitted"), Some("summarized")] {
-                let capabilities = KiroRuntimeCapabilities {
-                    create_response_enabled: responses,
-                    thinking_toggleable: true,
-                    ..KiroRuntimeCapabilities::latest_defaults()
-                };
-                let mut request = adaptive_request(None);
-                request.thinking.as_mut().expect("thinking").display = display.map(str::to_owned);
-                let mut expected = serde_json::json!({"thinking":{"type":"adaptive"}});
-                if let Some(display) = display.filter(|display| responses && !display.is_empty()) {
-                    expected["thinking"]["display"] = serde_json::json!(display);
+            for toggleable in [false, true] {
+                for kind in ["adaptive", "disabled", "enabled"] {
+                    for display in
+                        [None, Some(""), Some("omitted"), Some("summarized"), Some("updates")]
+                    {
+                        let capabilities = KiroRuntimeCapabilities {
+                            create_response_enabled: responses,
+                            thinking_toggleable: toggleable,
+                            effort_schema_path: Some(EffortSchemaPath::OutputConfig),
+                            effort_levels: vec!["medium".into()],
+                            ..KiroRuntimeCapabilities::latest_defaults()
+                        };
+                        let mut request = adaptive_request(Some("medium"));
+                        let thinking = request.thinking.as_mut().expect("thinking");
+                        thinking.thinking_type = kind.into();
+                        thinking.display = display.map(str::to_owned);
+                        let effort = capabilities.request_effort(&request, None).expect("effort");
+                        let fields = capabilities
+                            .additional_model_request_fields(&request, effort.as_deref());
+                        let wire = llm_access_kiro::responses::request(&serde_json::json!({
+                            "conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5","content":"Hello"}}},
+                            "additionalModelRequestFields":fields
+                        }), "vibe").expect("Responses request");
+                        let mut expected = serde_json::Map::new();
+                        if kind == "adaptive" || (kind == "disabled" && toggleable) {
+                            expected.insert("effort".into(), serde_json::json!("medium"));
+                        }
+                        if toggleable && kind != "enabled" {
+                            expected.insert("type".into(), serde_json::json!(kind));
+                            if let Some(display) =
+                                display.filter(|display| responses && !display.is_empty())
+                            {
+                                expected.insert("summary".into(), serde_json::json!(display));
+                            }
+                        }
+                        let expected = (!expected.is_empty()).then_some(Value::Object(expected));
+                        assert_eq!(
+                            wire.get("reasoning"),
+                            expected.as_ref(),
+                            "responses={responses} toggleable={toggleable} kind={kind} \
+                             display={display:?}"
+                        );
+                    }
                 }
-                assert_eq!(
-                    capabilities.additional_model_request_fields(&request, None),
-                    Some(expected)
-                );
             }
         }
     }

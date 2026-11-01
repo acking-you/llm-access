@@ -308,7 +308,7 @@ stored fallback preference does not re-enable a disabled Key fallback chain.
 | --- | --- |
 | Native envelope | `buildRequestCommand` and `buildConversationState`: conversation/root/continuation IDs, profile, agent mode, additional model fields and feature-gated system prompt retain their roles. No native `safeguards` field exists. |
 | Responses conversion | `Fhd`, `Lhd`, `Bhd`, `y5o`: ordered user/assistant/tool output, image/document data URLs, function schemas, sealed reasoning and conversation metadata. `spectask` now emits `kiro:agent_task_type`. |
-| Reasoning controls | `Uhd`, `N2o`, `O2o`, `M2o`: independent `reasoning.type`, `effort`, `summary`. Disabled thinking no longer rewrites effort to `none`; output-config effort takes precedence. Nonempty summary/display forwarding is gated to Responses. |
+| Reasoning controls | `fZl`, `HGe`, `iOt` select model-supported thinking fields before `Uhd`, `N2o`, `O2o`, `M2o` map them to `reasoning.type`, `effort`, `summary`. Disabled thinking no longer rewrites effort to `none`; output-config effort takes precedence. Nonempty summary/display forwarding requires Responses and an emitted, schema-supported type. |
 | Errors and stream termination | Responses refusal details are preserved. Unknown incomplete responses remain incomplete; they cannot become successful end-of-turn or a safe judgment. Existing context-limit conversion still yields the client compaction error. |
 | Endpoint and headers | Runtime vs Responses remains account-feature-selected. Bearer/token type, profile, origin, invocation ID, attempt count, opt-out, client attribution and refactored UA retain separate client roles. Test-only IDE execution/presentation headers are not fabricated. |
 | Other API paths | Model catalog/schema gating, feature discovery, MCP, region resolution and social/IdC refresh retain their existing wire shapes. New organization preferences and telemetry configuration are outside the generation adapter. |
@@ -341,3 +341,40 @@ The script reports both bundle hashes, definition counts and exact changed
 shapes; it uses the console's pinned TypeScript parser. Classifier evidence
 fixtures use a separate allowlisted VM execution script linked in the usage
 guide.
+
+### Responses summary capability regression (2026-11-01)
+
+The official [Linux stable metadata](https://prod.download.desktop.kiro.dev/stable/metadata-linux-x64-stable.json)
+was rechecked and reports `currentRelease=1.4.62`. Its `HGe` helper omits a
+thinking type when the model does not advertise the adaptive/disabled toggle;
+`iOt` then builds the supported effort-only fields. Checking `Uhd` alone is
+insufficient: that serializer will also serialize a caller-supplied summary
+without a type, which the live Runtime rejects with HTTP 400.
+
+The gateway now forwards display only inside the supported thinking object.
+For a model without the toggle, `adaptive` plus `summarized`, `updates`, or
+`omitted` retains the previously working effort-only wire shape. Models with
+the toggle retain explicit type and display on Responses. Native EventStream
+requests never gain a display field. Budget-based thinking and downstream
+visibility rules remain unchanged; the gateway does not invent an upstream
+type or alter a Key's reasoning ceiling to repair a rejected request.
+
+The regression test first reproduced the malformed summary-without-type
+request. Coverage now spans native/Responses, both toggle capabilities,
+adaptive/disabled/budget-based thinking, absent/empty display, `omitted`, and
+the observed `summarized` and `updates` values. The dispatcher test sends the
+production model `claude-opus-5.5` through real local HTTP in buffered and
+streaming modes,
+applies the Key's medium ceiling to a high-effort request, and checks the
+complete upstream reasoning object. Its Responses fixture rejects an orphaned
+summary with the production error message.
+
+The same incident window also contained upstream capacity failure after
+visible output, provider RPM/quota exhaustion, client disconnects, and
+rejections before provider dispatch. Those require their existing error
+boundaries: do not switch models after committed output, bypass a rate limit,
+replay a cancelled request, or bypass authentication. The existing capacity,
+fallback-exhaustion, disconnect and admission regressions cover those paths.
+They are not evidence of another malformed reasoning conversion. Local test
+success does not establish production recovery; deployment and live Usage
+verification remain separate steps.
