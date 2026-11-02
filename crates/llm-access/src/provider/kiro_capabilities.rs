@@ -158,12 +158,43 @@ impl KiroRuntimeCapabilities {
                 .display
                 .as_deref()
                 .filter(|display| self.create_response_enabled && !display.is_empty())
+                .and_then(|display| self.thinking_display(display))
             {
                 native_thinking["display"] = serde_json::json!(display);
             }
             fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] = native_thinking;
         }
         fields
+    }
+
+    fn thinking_display<'a>(&self, requested: &'a str) -> Option<&'a str> {
+        let schema = self
+            .model
+            .as_ref()
+            .and_then(|model| model.additional_model_request_fields_schema.as_ref());
+        let parsed = schema
+            .and_then(Value::as_str)
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let levels = parsed
+            .as_ref()
+            .or(schema)
+            .and_then(|schema| schema.pointer("/properties/thinking/properties/display/enum"))
+            .and_then(Value::as_array);
+        let supported = |value: &str| {
+            levels.map_or_else(
+                || matches!(value, "summarized" | "omitted"),
+                |levels| levels.iter().any(|level| level.as_str() == Some(value)),
+            )
+        };
+        if supported(requested) {
+            Some(requested)
+        } else if requested == "updates" && supported("summarized") {
+            // The Anthropic client requests visible thinking updates. Kiro's
+            // Responses schema represents that visibility as a summary.
+            Some("summarized")
+        } else {
+            None
+        }
     }
 }
 
@@ -1057,6 +1088,43 @@ mod tests {
     }
 
     #[test]
+    fn thinking_display_obeys_object_and_string_model_schemas() {
+        for levels in [
+            serde_json::json!(["summarized", "omitted"]),
+            serde_json::json!(["updates", "omitted"]),
+            serde_json::json!(["omitted"]),
+        ] {
+            let schema = serde_json::json!({"properties":{"thinking":{"properties":{"display":{"enum":levels}}}}});
+            for schema in [schema.clone(), Value::String(schema.to_string())] {
+                let capabilities = KiroRuntimeCapabilities {
+                    model: Some(serde_json::from_value(serde_json::json!({"modelId":"test", "additionalModelRequestFieldsSchema":schema})).expect("model")),
+                    ..KiroRuntimeCapabilities::latest_defaults()
+                };
+                assert_eq!(capabilities.thinking_display("omitted"), Some("omitted"));
+                assert_eq!(capabilities.thinking_display("unknown"), None);
+                assert_eq!(
+                    capabilities.thinking_display("updates"),
+                    if levels
+                        .as_array()
+                        .expect("levels")
+                        .contains(&serde_json::json!("updates"))
+                    {
+                        Some("updates")
+                    } else if levels
+                        .as_array()
+                        .expect("levels")
+                        .contains(&serde_json::json!("summarized"))
+                    {
+                        Some("summarized")
+                    } else {
+                        None
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn thinking_display_requires_a_supported_type_and_responses() {
         for responses in [false, true] {
             for toggleable in [false, true] {
@@ -1091,6 +1159,8 @@ mod tests {
                             if let Some(display) =
                                 display.filter(|display| responses && !display.is_empty())
                             {
+                                let display =
+                                    if display == "updates" { "summarized" } else { display };
                                 expected.insert("summary".into(), serde_json::json!(display));
                             }
                         }

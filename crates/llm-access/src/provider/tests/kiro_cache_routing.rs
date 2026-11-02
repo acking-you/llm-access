@@ -7,6 +7,58 @@ use crate::provider::{
 };
 
 #[tokio::test]
+async fn cache_first_skips_upstream_cooldown_without_waiting_for_its_expiry() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
+    let affinity = KiroSessionAffinity::from_env();
+    let key = KiroSessionAffinity::binding_key("key", "cooldown-root", "opus");
+    affinity.bind(&key, None, "beta").await.expect("binding");
+    let routes = vec![
+        kiro_route_for_selection("alpha", "alpha", 90.0, None),
+        kiro_route_for_selection("beta", "beta", 10.0, None),
+    ];
+    scheduler.mark_account_cooldown("beta", Duration::from_secs(1), "429");
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let mut meta = usage_meta_for_retry_test();
+    let (route, _permit) = tokio::time::timeout(
+        Duration::from_millis(500),
+        CacheRouter {
+            affinity: &affinity,
+            scheduler: &scheduler,
+            ranker: &ranker,
+            simulator: None,
+            rpm: None,
+        }
+        .select_with_budget(
+            CacheRouteInput {
+                low_load: true,
+                key_id: "key",
+                root: "cooldown-root",
+                model: "opus",
+                routes: &routes,
+                failed: &HashSet::new(),
+                groups: None,
+                conversion: None,
+                auxiliary: false,
+            },
+            &mut meta,
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("healthy alternative must not wait for upstream cooldown")
+    .expect("eligible alternative");
+    assert_eq!(route.account_name, "alpha");
+    assert!(scheduler.cooldown_for_account("beta").is_some(), "keep upstream cooldown");
+    let diagnostics: Value = serde_json::from_str(
+        meta.routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(diagnostics["kiro_cache_routing"]["fallback_reason"], "account_cooldown");
+}
+
+#[tokio::test]
 async fn cache_first_waits_for_bound_account_even_inside_model_group() {
     let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
     let affinity = KiroSessionAffinity::from_env();

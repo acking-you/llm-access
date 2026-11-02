@@ -200,7 +200,11 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         post(move |Json(body): Json<Value>| {
             capture.lock().expect("valid replay fixture").push(body);
             async {
-                (StatusCode::TOO_MANY_REQUESTS, Json(json!({"message":"rate limit exceeded"})))
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "300")],
+                    Json(json!({"message":"rate limit exceeded"})),
+                )
             }
         }),
     ))

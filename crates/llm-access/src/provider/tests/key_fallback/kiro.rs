@@ -32,11 +32,20 @@ async fn fixture_response(fault: Fault) -> Response {
             ]),
         )
             .into_response(),
-        Fault::Http(status, message) => (
-            StatusCode::from_u16(status).expect("status"),
-            Json(json!({"error":{"message":message}})),
-        )
-            .into_response(),
+        Fault::Http(status, message) => {
+            let mut response = (
+                StatusCode::from_u16(status).expect("status"),
+                Json(json!({"error":{"message":message}})),
+            )
+                .into_response();
+            if status == 429 {
+                response.headers_mut().insert(
+                    "x-amzn-kiro-ratelimit-retry-after",
+                    header::HeaderValue::from_static("1"),
+                );
+            }
+            response
+        },
         Fault::HeadersTimeout => {
             tokio::time::sleep(Duration::from_secs(1)).await;
             StatusCode::GATEWAY_TIMEOUT.into_response()
@@ -245,7 +254,9 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         );
         assert_eq!(
             primary_count,
-            if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) {
+            if matches!(fault, Fault::Http(429, _)) {
+                4
+            } else if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) {
                 3
             } else if matches!(fault, Fault::StreamTimeout) {
                 2
@@ -1211,7 +1222,13 @@ async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
         },
     )
     .await;
-    assert_eq!(native, ["Bearer token-0", "Bearer token-1"]);
+    assert_eq!(native, [
+        "Bearer token-0",
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-1"
+    ]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
     assert_eq!(attempts.len(), 3);
@@ -1237,7 +1254,7 @@ async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
         .await;
         assert_eq!(native[0], "Bearer token-0");
         assert!(native[1..].iter().all(|auth| auth == "Bearer token-1"));
-        assert!(native.len() <= 4);
+        assert!(native.len() <= if status == 429 { 5 } else { 4 });
         assert!(managed.is_empty());
         assert_eq!(request_attempts(&usage).len(), 2);
     }
@@ -1329,6 +1346,27 @@ async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
         assert!(managed.is_empty());
         assert_eq!(usage.retry.same_account_retry_count, 1);
 
+        let (native, managed, usage) = exercise_native_pool(
+            vec![
+                Fault::Http(429, "throttled"),
+                Fault::Http(429, "throttled"),
+                Fault::Http(503, "temporary"),
+                Fault::Success,
+            ],
+            0,
+            kiro_request(stream),
+        )
+        .await;
+        assert_eq!(native, [
+            "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-0"
+        ]);
+        assert!(managed.is_empty());
+        assert_eq!(usage.retry.same_account_retry_count, 3);
+        assert_eq!(usage.retry.same_account_retry_reasons, ["rate_limited", "retryable_status"]);
+
         let (native, managed, usage) =
             exercise_native_pool(vec![Fault::Http(503, "temporary")], 0, kiro_request(stream))
                 .await;
@@ -1351,10 +1389,14 @@ async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
         .await;
         assert_eq!(native, [
             "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-0",
+            "Bearer token-0",
             "Bearer token-1",
             "Bearer token-2",
             "Bearer token-3"
         ]);
+        assert_eq!(request_attempts(&usage)[0]["retry"]["same_account_retry_count"], 3);
         assert_eq!(managed.len(), 1);
         assert_eq!(request_attempts(&usage)[0]["quota_failover_count"], 3);
     }

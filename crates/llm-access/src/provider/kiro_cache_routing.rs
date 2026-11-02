@@ -199,18 +199,15 @@ impl CacheRouter<'_> {
                             break;
                         }
                     }
-                    if let Some(cooldown) =
-                        self.scheduler.cooldown_for_account(&route.routing_identity)
+                    if self
+                        .scheduler
+                        .cooldown_for_account(&route.routing_identity)
+                        .is_some()
                     {
-                        if cooldown.remaining <= remaining && !remaining.is_zero() {
-                            self.scheduler
-                                .wait_for_available(Some(
-                                    cooldown.remaining.min(Duration::from_millis(250)),
-                                ))
-                                .await;
-                            continue;
-                        }
-                        fallback_reason = Some("account_cooldown_exceeds_wait_budget");
+                        // Upstream throttling is not local contention. Keep
+                        // its cooldown intact and try another eligible account
+                        // instead of waiting to send the next burst to this one.
+                        fallback_reason = Some("account_cooldown");
                         break;
                     }
                     if let Some(rpm) = self.rpm {

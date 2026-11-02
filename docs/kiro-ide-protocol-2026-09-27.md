@@ -395,3 +395,48 @@ The local HTTP regression covers both affected aliases, buffered and streaming
 clients, a preferred account missing the model followed by a supporting account,
 and an exhausted pool. It verifies that unsupported accounts receive no
 inference request and that the supported account retains the original model.
+
+
+### Runtime request validation and short throttling (2026-11-02)
+
+Stable metadata still reports **1.4.62**. Two live request conversions were
+reproduced against the public gateway: Opus 4.8 rejects `thinking.display=updates`
+with an enum containing `summarized` and `omitted`; Opus 5 rejects an inline root
+`oneOf` in a tool schema. These are distinct from model availability and account
+quota failures.
+
+Display now follows the selected model's `additionalModelRequestFieldsSchema`
+(object or serialized JSON). A supported value passes through; `updates` maps
+to the supported `summarized` value, and unsupported values are omitted. Missing
+schema metadata uses the Runtime's known `summarized`/`omitted` values. Existing
+thinking-type and Responses capability gates still apply.
+
+After the IDE schema normalization, the gateway places root `allOf`, `anyOf`
+and `oneOf` constraints in a collision-free `$defs` entry and references it from
+the root. Existing root references join that entry, and local pointers into
+moved constraints are relocated. Properties, required fields and branch
+exclusivity are preserved. This is a gateway adaptation for the observed Runtime
+validator, not a claim that the IDE performs this extra transformation. A public
+request with the referenced constraints returned the requested tool call; local
+JSON Schema validation tests compare valid and invalid instances before/after.
+
+Native generation, Responses and MCP retry short HTTP 429s on the same account
+up to three times before rotating accounts. Modeled millisecond hints and HTTP
+`Retry-After` are respected; absent hints use exponential jitter. Hints over ten
+seconds and explicit daily/five-minute credit limits skip same-account retry.
+The three retries are shared across the entire native level, including stream
+redispatch and metadata clones, and do not reset on account rotation. They have
+a separate budget from the existing transport/account retries. Usage records
+`rate_limited`, retry count and accumulated delay. Local admission, 402, client
+cancellation and errors after committed output retain their existing boundaries.
+
+Cache affinity no longer waits for an upstream-cooled account when another
+eligible account can serve the request. It keeps the cooldown and proceeds to
+warm/cold alternatives; local concurrency/RPM waiting is unchanged. This avoids
+concentrating the next burst on the same upstream-throttled account.
+
+Validation: full-workspace tests passed 3,640 cases with six existing ignores,
+using an isolated local PostgreSQL database. Workspace all-target Clippy passed
+with `-D warnings`; the existing Redis future-incompatibility notice remains.
+The console typecheck/build passed. Public post-deployment request and Usage
+verification remain separate from these local gates.

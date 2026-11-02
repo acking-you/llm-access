@@ -36,6 +36,7 @@ pub enum SameAccountRetryReason {
     UpstreamHeadersTimeout,
     AuthRefresh,
     RetryableStatus,
+    RateLimited,
     EmptyStream,
     TruncatedResponse,
     StreamError,
@@ -53,6 +54,7 @@ impl SameAccountRetryReason {
             Self::UpstreamHeadersTimeout => "upstream_headers_timeout",
             Self::AuthRefresh => "auth_refresh",
             Self::RetryableStatus => "retryable_status",
+            Self::RateLimited => "rate_limited",
             Self::EmptyStream => "empty_stream",
             Self::TruncatedResponse => "truncated_response",
             Self::StreamError => "stream_error",
@@ -140,7 +142,7 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         SameAccountRetryReason::AuthRefresh => {
             (AUTH_REFRESH_RETRY_MIN_DELAY_MS, AUTH_REFRESH_RETRY_MAX_DELAY_MS)
         },
-        SameAccountRetryReason::RetryableStatus => {
+        SameAccountRetryReason::RetryableStatus | SameAccountRetryReason::RateLimited => {
             (RETRYABLE_STATUS_MIN_DELAY_MS, RETRYABLE_STATUS_MAX_DELAY_MS)
         },
         SameAccountRetryReason::EmptyStream => {

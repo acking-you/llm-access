@@ -1,5 +1,6 @@
 //! Stable IDE 1.2.56 tool-schema transformation. References are relocated only
-//! when a nullable-array collapse preserves every referenced target.
+//! when a nullable-array collapse preserves every referenced target. Runtime
+//! tool schemas represent root combinators through a referenced definition.
 
 use serde_json::{json, Map, Value};
 
@@ -45,17 +46,60 @@ pub(super) fn sanitize(schema: Value) -> Value {
     }
     let mut result = Value::Object(object);
     relocate_refs(&mut result, &context.relocations);
-    result
+    reference_root_combinators(result)
+}
+
+/// Runtime rejects inline root combinators but accepts referenced constraints.
+/// Keep every constraint, tool argument and definition intact: flattening
+/// unions into optional properties would discard exclusivity and branch
+/// requirements.
+fn reference_root_combinators(mut schema: Value) -> Value {
+    let object = schema.as_object_mut().expect("sanitized schema object");
+    const COMBINATORS: [&str; 3] = ["allOf", "anyOf", "oneOf"];
+    if !COMBINATORS.iter().any(|key| object.contains_key(*key)) {
+        return schema;
+    }
+    if object.get("$defs").is_some_and(|defs| !defs.is_object()) {
+        return schema;
+    }
+    let mut name = "__kiro_root_constraints".to_string();
+    let mut suffix = 0;
+    while object
+        .get("$defs")
+        .is_some_and(|defs| defs.get(&name).is_some())
+    {
+        suffix += 1;
+        name = format!("__kiro_root_constraints_{suffix}");
+    }
+    let mut constraints = Map::new();
+    let mut relocations = Vec::new();
+    for key in COMBINATORS.into_iter().chain(["$ref"]) {
+        if let Some(value) = object.remove(key) {
+            constraints.insert(key.into(), value);
+            relocations.push((vec![key.into()], vec!["$defs".into(), name.clone(), key.into()]));
+        }
+    }
+    object
+        .entry("$defs")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("checked definitions")
+        .insert(name.clone(), Value::Object(constraints));
+    object.insert("$ref".into(), json!(encode_pointer(&["$defs".into(), name])));
+    relocate_refs(&mut schema, &relocations);
+    schema
 }
 
 fn collect_refs(value: &Value, context: &mut Context) {
     match value {
         Value::Array(items) => items.iter().for_each(|item| collect_refs(item, context)),
         Value::Object(object) => {
-            if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-                context.saw_ref = true;
-                if let Some(path) = decode_pointer(reference) {
-                    context.targets.push(path);
+            for key in ["$ref", "$dynamicRef", "$recursiveRef"] {
+                if let Some(reference) = object.get(key).and_then(Value::as_str) {
+                    context.saw_ref = true;
+                    if let Some(path) = decode_pointer(reference) {
+                        context.targets.push(path);
+                    }
                 }
             }
             object.values().for_each(|item| collect_refs(item, context));
@@ -260,7 +304,7 @@ fn relocate_refs(value: &mut Value, relocations: &[(Path, Path)]) {
             .for_each(|item| relocate_refs(item, relocations)),
         Value::Object(object) => {
             for (key, value) in object {
-                if key == "$ref" {
+                if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") {
                     if let Some(path) = value.as_str().and_then(decode_pointer) {
                         if let Some((source, destination)) = relocations
                             .iter()
@@ -310,13 +354,112 @@ mod tests {
     fn references_definitions_and_root_unions_keep_their_semantics() {
         let input = json!({"$defs":{"a":{"type":"string"}},"properties":{"a":{"$ref":"#/$defs/a"}},"oneOf":[{"required":["a"]},{"required":["b"]}]});
         let result = sanitize(input.clone());
-        assert_eq!(result["$defs"], input["$defs"]);
-        assert_eq!(result["oneOf"], input["oneOf"]);
+        assert_eq!(result["$defs"]["a"], input["$defs"]["a"]);
+        assert_eq!(result["$defs"]["__kiro_root_constraints"]["oneOf"], input["oneOf"]);
+        assert_eq!(result["$ref"], "#/$defs/__kiro_root_constraints");
         assert!(sanitize(json!({"$defs":{"unused":{}}}))
             .get("$defs")
             .is_none());
         let pointer = "#/properties/a~1b/%E4%B8%AD/anyOf/0";
         assert_eq!(encode_pointer(&decode_pointer(pointer).expect("valid fixture")), pointer);
         assert!(decode_pointer("#/%ZZ").is_none());
+    }
+
+    #[test]
+    fn root_combinators_preserve_validation_and_are_idempotent() {
+        for combinator in ["allOf", "anyOf", "oneOf"] {
+            let mut input = json!({
+                "type":"object", "properties":{"id":{"type":"integer"},"name":{"type":"string"}},
+                "additionalProperties":false
+            });
+            input[combinator] = json!([{"required":["id"]},{"required":["name"]}]);
+            let output = sanitize(input.clone());
+            assert!(output.get(combinator).is_none());
+            assert_eq!(sanitize(output.clone()), output);
+            let before = jsonschema::validator_for(&input).expect("original schema");
+            let after = jsonschema::validator_for(&output).expect("referenced schema");
+            for instance in [
+                json!({}),
+                json!({"id":42}),
+                json!({"name":"test"}),
+                json!({"id":42,"name":"test"}),
+                json!({"id":"42"}),
+                json!({"id":42,"extra":true}),
+                json!(null),
+            ] {
+                assert_eq!(
+                    before.is_valid(&instance),
+                    after.is_valid(&instance),
+                    "{combinator}: {instance}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn root_combinator_references_survive_hoisting_and_definition_collisions() {
+        let input = json!({
+            "type":"object",
+            "$defs":{"__kiro_root_constraints":{"required":["id"]}},
+            "$ref":"#/$defs/__kiro_root_constraints",
+            "properties":{"id":{"type":"integer"},"copy":{"$ref":"#/oneOf/0/properties/id"}},
+            "oneOf":[{"properties":{"id":{"const":1}},"required":["id"]},
+                     {"properties":{"id":{"const":2}},"required":["id"]}]
+        });
+        let output = sanitize(input.clone());
+        assert_eq!(output["$ref"], "#/$defs/__kiro_root_constraints_1");
+        assert_eq!(
+            output["$defs"]["__kiro_root_constraints"],
+            input["$defs"]["__kiro_root_constraints"]
+        );
+        assert_eq!(output["$defs"]["__kiro_root_constraints_1"]["$ref"], input["$ref"]);
+        assert_eq!(
+            output["properties"]["copy"]["$ref"],
+            "#/$defs/__kiro_root_constraints_1/oneOf/0/properties/id"
+        );
+        let before = jsonschema::validator_for(&input).expect("original schema");
+        let after = jsonschema::validator_for(&output).expect("referenced schema");
+        for instance in [
+            json!({}),
+            json!({"id":1}),
+            json!({"id":2}),
+            json!({"id":3}),
+            json!({"id":1,"copy":1}),
+            json!({"id":1,"copy":2}),
+        ] {
+            assert_eq!(before.is_valid(&instance), after.is_valid(&instance), "{instance}");
+        }
+    }
+    #[test]
+    fn combined_root_constraints_preserve_evaluated_properties_and_dynamic_pointers() {
+        let input = json!({
+            "type":"object",
+            "allOf":[{"properties":{"id":{"type":"integer"}},"required":["id"]}],
+            "anyOf":[{"properties":{"id":{"minimum":1}}},{"required":["name"]}],
+            "oneOf":[{"properties":{"id":{"const":1}}},{"properties":{"id":{"const":2}}}],
+            "unevaluatedProperties":false
+        });
+        let output = sanitize(input.clone());
+        let before = jsonschema::validator_for(&input).expect("original schema");
+        let after = jsonschema::validator_for(&output).expect("referenced schema");
+        for instance in [
+            json!({}),
+            json!({"id":1}),
+            json!({"id":2}),
+            json!({"id":3}),
+            json!({"id":1,"extra":true}),
+            json!({"id":"1"}),
+        ] {
+            assert_eq!(before.is_valid(&instance), after.is_valid(&instance), "{instance}");
+        }
+        for reference in ["$dynamicRef", "$recursiveRef"] {
+            let mut input = json!({"allOf":[{"type":"object"}], "properties":{"child":{}}});
+            input["properties"]["child"][reference] = json!("#/allOf/0");
+            let output = sanitize(input);
+            assert_eq!(
+                output["properties"]["child"][reference],
+                "#/$defs/__kiro_root_constraints/allOf/0"
+            );
+        }
     }
 }

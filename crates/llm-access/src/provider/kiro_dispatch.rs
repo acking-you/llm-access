@@ -116,16 +116,32 @@ use crate::{
     },
 };
 
-/// Initial attempt plus three retries across all accounts in one native level.
-/// Shared with stream recovery so restarting dispatch cannot replenish retries.
+/// One native level shares three transport/account retries and an independent
+/// budget of three short HTTP 429 retries. Stream recovery and metadata clones
+/// cannot replenish either budget.
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
     credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
+    rate_limit_retries: AtomicU64,
 }
 
 impl KiroLevelRetries {
+    pub fn rate_limit_retry_count(&self) -> u64 {
+        self.rate_limit_retries.load(Ordering::Relaxed)
+    }
+
+    fn try_rate_limit_retry(&self) -> Option<u64> {
+        // A separate, shared budget lets a transient 429 recover on the same
+        // account without consuming the account-rotation budget. Re-dispatch
+        // and metadata clones cannot replenish these three retries.
+        self.rate_limit_retries
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| (used < 3).then_some(used + 1))
+            .ok()
+            .map(|used| used + 1)
+    }
+
     pub fn available(&self) -> bool {
         self.used.load(Ordering::Relaxed) < 3
     }
@@ -158,7 +174,7 @@ impl KiroLevelRetries {
     }
 }
 
-const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 3;
+const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 4;
 const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
 
 enum PreparedKiroMessagesResponse {
@@ -3554,6 +3570,35 @@ async fn record_same_account_retry_and_sleep(
     true
 }
 
+async fn retry_short_kiro_rate_limit(
+    usage_meta: &mut ProviderUsageMetadata,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) -> bool {
+    if status != StatusCode::TOO_MANY_REQUESTS
+        || super::errors::daily_request_limit_cooldown(body).is_some()
+    {
+        return false;
+    }
+    let hint = kiro_retry_after_hint_duration(headers, body);
+    // Long upstream cooldowns should release this account to the route loop.
+    // Never truncate a hint into an earlier retry.
+    if hint.is_some_and(|delay| delay > Duration::from_secs(10)) {
+        return false;
+    }
+    let Some(retry) = usage_meta.kiro_level_retries.try_rate_limit_retry() else {
+        return false;
+    };
+    let delay = hint.unwrap_or_else(|| {
+        randomized_same_account_retry_delay(SameAccountRetryReason::RateLimited)
+            * (1 << (retry - 1))
+    });
+    usage_meta.record_same_account_retry(SameAccountRetryReason::RateLimited, delay);
+    tokio::time::sleep(delay).await;
+    true
+}
+
 pub(crate) async fn call_kiro_generate_for_route(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
@@ -3650,6 +3695,7 @@ async fn call_kiro_generate_for_route_inner(
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
+    runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
     let mut force_refresh = false;
     let mut last_failure: Option<KiroRouteFailure> = None;
     let mut request_body = request_body.to_vec();
@@ -3768,10 +3814,17 @@ async fn call_kiro_generate_for_route_inner(
                 cooldown,
                 mark_proxy,
             } => {
-                return Err(failure.with_kind(KiroRouteFailureKind::RateLimited {
-                    cooldown,
-                    mark_proxy,
-                }));
+                if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && retry_short_kiro_rate_limit(usage_meta, status, &headers, &body).await
+                {
+                    continue;
+                }
+                return Err(failure
+                    .with_kind(KiroRouteFailureKind::RateLimited {
+                        cooldown,
+                        mark_proxy,
+                    })
+                    .with_retry_after(Some(cooldown)));
             },
             KiroUpstreamFailureAction::Fatal
                 if !invalid_signature_retried
@@ -3850,6 +3903,7 @@ pub async fn call_kiro_mcp_for_route(
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body.as_bytes());
+    runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
     let upstream_url = format!(
         "{}{}",
         kiro_refresh::runtime_upstream_base_url(&route.api_region),
@@ -3974,10 +4028,17 @@ pub async fn call_kiro_mcp_for_route(
                 cooldown,
                 mark_proxy,
             } => {
-                break Err(failure.with_kind(KiroRouteFailureKind::RateLimited {
-                    cooldown,
-                    mark_proxy,
-                }));
+                if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    && retry_short_kiro_rate_limit(usage_meta, status, &headers, &body).await
+                {
+                    continue;
+                }
+                break Err(failure
+                    .with_kind(KiroRouteFailureKind::RateLimited {
+                        cooldown,
+                        mark_proxy,
+                    })
+                    .with_retry_after(Some(cooldown)));
             },
             KiroUpstreamFailureAction::Fatal => {
                 break Err(failure.with_kind(KiroRouteFailureKind::Fatal));
@@ -4710,5 +4771,83 @@ mod compaction_gate_tests {
             local_input_tokens: 790_000,
         });
         assert_eq!(estimate_effective_input_tokens(500_000, recovered), 800_000);
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_retry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn short_429_retries_share_three_attempts_without_spending_account_rotation() {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-amzn-kiro-ratelimit-retry-after", "1".parse().expect("header"));
+        for retry in 1..=3 {
+            assert!(
+                retry_short_kiro_rate_limit(
+                    &mut meta,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &headers,
+                    "temporary throttle"
+                )
+                .await
+            );
+            assert_eq!(meta.retry.same_account_retry_count, retry);
+        }
+        let mut cloned = meta.clone();
+        assert!(
+            !retry_short_kiro_rate_limit(
+                &mut cloned,
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                "temporary throttle"
+            )
+            .await
+        );
+        assert_eq!(meta.retry.same_account_retry_reasons, ["rate_limited"]);
+        assert_eq!(meta.retry.same_account_retry_delay_ms, 3);
+        assert!(meta.kiro_level_retries.try_retry(), "account failover remains available");
+    }
+
+    #[tokio::test]
+    async fn long_or_explicit_quota_cooldowns_do_not_retry_the_same_account() {
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, "30".parse().expect("header"));
+        assert!(
+            !retry_short_kiro_rate_limit(
+                &mut meta,
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                "temporary throttle"
+            )
+            .await
+        );
+        assert!(
+            !retry_short_kiro_rate_limit(
+                &mut meta,
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+                r#"{"reason":"DAILY_REQUEST_COUNT"}"#
+            )
+            .await
+        );
+        assert!(
+            !retry_short_kiro_rate_limit(
+                &mut meta,
+                StatusCode::PAYMENT_REQUIRED,
+                &HeaderMap::new(),
+                "quota exhausted"
+            )
+            .await
+        );
+        assert_eq!(meta.retry.same_account_retry_count, 0);
+        assert_eq!(
+            meta.kiro_level_retries
+                .rate_limit_retries
+                .load(Ordering::Relaxed),
+            0
+        );
     }
 }

@@ -31,4 +31,5 @@ uuid = { version = "1.24", features = ["v4", "v7"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+jsonschema = { version = "0.58", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }

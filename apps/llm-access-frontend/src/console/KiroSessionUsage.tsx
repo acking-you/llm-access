@@ -13,6 +13,7 @@ const reasons: Record<string, string> = {
   account_failed: "原账号请求失败", account_ineligible_for_model_or_group: "原账号不符合当前模型或账号组策略",
   account_rpm_exceeds_wait_budget: "账号 RPM 恢复时间超过等待上限",
   proxy_cooldown: "代理冷却中", account_cooldown_exceeds_wait_budget: "账号冷却超过等待上限",
+  account_cooldown: "原账号上游限流冷却中，改选其他可用账号",
   affinity_busy_timeout: "原账号持续繁忙，等待已达上限",
 };
 

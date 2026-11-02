@@ -2818,7 +2818,7 @@ mod tests {
                 .tool_specification
                 .input_schema
                 .json,
-            serde_json::json!({"type":"object","anyOf":[{"type":"object"},{"type":"string"}]})
+            serde_json::json!({"type":"object","$ref":"#/$defs/__kiro_root_constraints","$defs":{"__kiro_root_constraints":{"anyOf":[{"type":"object"},{"type":"string"}]}}})
         );
         let history_user_with_image = result
             .conversation_state

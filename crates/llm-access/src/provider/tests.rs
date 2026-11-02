@@ -7436,7 +7436,22 @@ async fn fake_kiro_generate_rate_limit_route_then_success(
             opt_out: super::header_value(&headers, "x-amzn-codewhisperer-optout"),
             body,
         });
+    let recovering_attempts = captured
+        .requests
+        .lock()
+        .expect("requests")
+        .iter()
+        .filter(|request| {
+            request.authorization.as_deref() == Some("Bearer kiro-rate-recover-token")
+        })
+        .count();
     match authorization.as_deref() {
+        Some("Bearer kiro-rate-recover-token") if recovering_attempts <= 3 => Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-amzn-kiro-ratelimit-retry-after", "2")
+            .body(Body::from(r#"{"message":"Too many requests"}"#))
+            .expect("temporary throttling"),
         Some("Bearer kiro-no-hint-limited-token") => Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
             .header(header::CONTENT_TYPE, "application/json")
@@ -7463,7 +7478,7 @@ async fn fake_kiro_generate_rate_limit_route_then_success(
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"message":"You have reached the limit."}"#))
             .expect("quota exhausted upstream response"),
-        Some("Bearer kiro-success-token") => {
+        Some("Bearer kiro-success-token" | "Bearer kiro-rate-recover-token") => {
             let body = kiro_eventstream_body(vec![
                 kiro_event_frame("assistantResponseEvent", &json!({"content":"hello "})),
                 kiro_event_frame("assistantResponseEvent", &json!({"content":"back"})),
@@ -20467,7 +20482,7 @@ async fn kiro_dispatch_records_usage_rollup_from_eventstream() {
 }
 
 #[tokio::test]
-async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_account_retry() {
+async fn kiro_dispatch_rate_limit_retries_briefly_then_marks_cooldown_and_fails_over() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -20477,11 +20492,11 @@ async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_acc
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
 
     for stream in [false, true] {
-        for (token, configured_seconds, expected_seconds) in [
-            ("kiro-rate-limited-token", 7, 30),
-            ("kiro-no-hint-limited-token", 7, 7),
-            ("kiro-no-hint-limited-token", 61, 61),
-            ("kiro-stream-limited-token", 61, 61),
+        for (token, configured_seconds, expected_seconds, expected_retries) in [
+            ("kiro-rate-limited-token", 7, 30, 0),
+            ("kiro-no-hint-limited-token", 7, 7, 3),
+            ("kiro-no-hint-limited-token", 61, 61, 3),
+            ("kiro-stream-limited-token", 61, 61, 0),
         ] {
             captured.requests.lock().expect("clear requests").clear();
             let store = Arc::new(RecordingControlStore::default());
@@ -20532,10 +20547,9 @@ async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_acc
                 .filter(|request| request.path == "/generateAssistantResponse")
                 .filter_map(|request| request.authorization.clone())
                 .collect::<Vec<_>>();
-            assert_eq!(auths, vec![
-                format!("Bearer {token}"),
-                "Bearer kiro-success-token".to_string(),
-            ]);
+            let mut expected_auths = vec![format!("Bearer {token}"); expected_retries + 1];
+            expected_auths.push("Bearer kiro-success-token".into());
+            assert_eq!(auths, expected_auths);
             drop(requests);
 
             wait_for_usage_event_count(&store, 1).await;
@@ -20544,9 +20558,14 @@ async fn kiro_dispatch_rate_limit_marks_cooldown_and_fails_over_without_same_acc
             let event = &events[0];
             assert_eq!(event.account_name.as_deref(), Some("kiro-success"));
             assert_eq!(event.quota_failover_count, 1);
-            assert_eq!(event.retry.same_account_retry_count, 0);
-            assert_eq!(event.retry.same_account_retry_delay_ms, 0);
-            assert!(event.retry.same_account_retry_reasons.is_empty());
+            assert_eq!(event.retry.same_account_retry_count, expected_retries as u64);
+            if expected_retries == 0 {
+                assert_eq!(event.retry.same_account_retry_delay_ms, 0);
+                assert!(event.retry.same_account_retry_reasons.is_empty());
+            } else {
+                assert!(event.retry.same_account_retry_delay_ms >= 500);
+                assert_eq!(event.retry.same_account_retry_reasons, ["rate_limited"]);
+            }
         }
     }
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");

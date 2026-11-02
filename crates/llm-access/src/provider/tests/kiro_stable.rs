@@ -259,7 +259,7 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 assert_eq!(
                     body["reasoning"],
                     if toggleable {
-                        json!({"type":"adaptive","effort":"medium","summary":display})
+                        json!({"type":"adaptive","effort":"medium","summary":if display == "updates" { "summarized" } else { display }})
                     } else {
                         json!({"effort":"medium"})
                     }
@@ -285,4 +285,42 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
         }
     }
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+}
+
+#[tokio::test]
+async fn kiro_short_429_recovers_on_fourth_call_without_changing_account() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream = spawn_fake_kiro_rate_limit_route_then_success_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream);
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::super::ProviderState::new(
+        store.clone(),
+        Arc::new(StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_routes: vec![kiro_route_for_account("recover", "kiro-rate-recover-token")],
+        }),
+    );
+    let response = super::super::provider_entry(state, Request::builder().method("POST")
+        .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}).to_string())).expect("request")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert!(String::from_utf8_lossy(&body).contains("hello"));
+    let calls = captured.requests.lock().expect("calls");
+    assert_eq!(calls.len(), 4);
+    assert!(calls
+        .iter()
+        .all(|call| call.authorization.as_deref() == Some("Bearer kiro-rate-recover-token")));
+    drop(calls);
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("events");
+    assert_eq!(events[0].account_name.as_deref(), Some("recover"));
+    assert_eq!(events[0].retry.same_account_retry_count, 3);
+    assert_eq!(events[0].retry.same_account_retry_delay_ms, 6);
+    assert_eq!(events[0].quota_failover_count, 0);
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }

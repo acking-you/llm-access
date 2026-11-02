@@ -267,7 +267,10 @@ impl ProviderUsageMetadata {
     /// Remaining budget for timeout/transport same-account retries.
     /// Cyber/policy model fallback does not consult this helper.
     pub(super) fn kiro_same_account_retry_available(&self) -> bool {
-        self.retry.same_account_retry_count < super::KIRO_SAME_ACCOUNT_RETRY_LIMIT
+        self.retry
+            .same_account_retry_count
+            .saturating_sub(self.kiro_level_retries.rate_limit_retry_count())
+            < super::KIRO_SAME_ACCOUNT_RETRY_LIMIT
             && self.kiro_level_retries.available()
     }
 

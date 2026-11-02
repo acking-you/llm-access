@@ -5062,6 +5062,7 @@ dependencies = [
  "flate2",
  "hex",
  "image",
+ "jsonschema",
  "llm-access-core",
  "llm-access-support",
  "lru",
