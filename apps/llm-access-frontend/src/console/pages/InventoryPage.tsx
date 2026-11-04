@@ -37,6 +37,7 @@ import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   compactNumber,
+  formatCredit,
   formatDuration,
   formatPercent,
   formatTime,
@@ -255,7 +256,10 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       { key: "cache.status", label: "状态", render: (row) => <StatusCell value={pathValue(row, "cache.status")} /> },
       { key: "subscription_title", label: "订阅", render: (row) => <Pill tone="info">{text(row.subscription_title, text(pathValue(row, "balance.subscription_title")))}</Pill> },
-      { key: "balance.remaining", label: "余额", render: (row) => numberValue(pathValue(row, "balance.remaining")).toFixed(2) },
+      { key: "balance.remaining", label: "余额", render: (row) => {
+        const incomplete = typeof row.manual_usage_limit === "number" && (numberValue(pathValue(row, "balance.local_credit_missing_events")) > 0 || pathValue(row, "balance.local_credit_history_complete") === false);
+        return `${incomplete ? "≤ " : ""}${formatCredit(pathValue(row, "balance.remaining"), incomplete ? "upper" : undefined)}`;
+      } },
       { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.kiro_channel_max_concurrency)} / {text(row.kiro_channel_rpm_limit)} / {formatDuration(row.kiro_channel_min_start_interval_ms)}</span> },
       { key: "pool_strategy", label: "池策略", render: (row) => text(row.pool_strategy) },
       { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },

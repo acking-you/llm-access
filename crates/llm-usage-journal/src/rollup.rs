@@ -16,9 +16,10 @@ use crate::{
     config::JournalConfig,
     reader::{JournalFileSummary, JournalStreamReport},
     wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FORMAT_VERSION_V1, ROLLUP_FILE_MAGIC_V1},
-    wire_rollup_v2::{
-        decode_rollup_batches, JournalRollupBatchBlockV2, JournalRollupBatchV2,
-        ROLLUP_FILE_MAGIC_V2, ROLLUP_SCHEMA_VERSION_V2,
+    wire_rollup_v2::{ROLLUP_FILE_MAGIC_V2, ROLLUP_SCHEMA_VERSION_V2},
+    wire_rollup_v3::{
+        decode_rollup_batches, JournalRollupBatchBlockV3, JournalRollupBatchV3,
+        ROLLUP_FILE_MAGIC_V3, ROLLUP_SCHEMA_VERSION_V3,
     },
     writer::{block_crc32c, write_file_header, write_record, BLOCK_TAG, FOOTER_TAG},
 };
@@ -43,7 +44,7 @@ pub struct RollupJournalWriter {
     file_sequence: u64,
     created_at_ms: i64,
     block_sequence: u64,
-    pending_batches: Vec<JournalRollupBatchV2>,
+    pending_batches: Vec<JournalRollupBatchV3>,
     pending_uncompressed_bytes: usize,
     batch_count: u64,
     min_created_at_ms: Option<i64>,
@@ -66,9 +67,9 @@ impl RollupJournalWriter {
         })?;
         let created_at_ms = now_ms();
         let header = FileHeaderV1 {
-            magic: *ROLLUP_FILE_MAGIC_V2,
+            magic: *ROLLUP_FILE_MAGIC_V3,
             format_version: FORMAT_VERSION_V1,
-            schema_version: ROLLUP_SCHEMA_VERSION_V2,
+            schema_version: ROLLUP_SCHEMA_VERSION_V3,
             file_sequence,
             created_at_ms,
             writer_id: format!("pid-{}", std::process::id()),
@@ -100,7 +101,7 @@ impl RollupJournalWriter {
             if self.pending_batches.len() >= self.config.block_max_events.max(1) {
                 self.flush_pending_block()?;
             }
-            let batch = JournalRollupBatchV2::from_rollup_batch(batch);
+            let batch = JournalRollupBatchV3::from_rollup_batch(batch);
             self.pending_uncompressed_bytes = self
                 .pending_uncompressed_bytes
                 .saturating_add(postcard::to_allocvec(&batch)?.len());
@@ -187,7 +188,7 @@ impl RollupJournalWriter {
         if self.pending_batches.is_empty() {
             return Ok(());
         }
-        let block = JournalRollupBatchBlockV2 {
+        let block = JournalRollupBatchBlockV3 {
             batches: std::mem::take(&mut self.pending_batches),
         };
         self.pending_uncompressed_bytes = 0;
@@ -199,13 +200,13 @@ impl RollupJournalWriter {
         let min_created_at_ms = block
             .batches
             .iter()
-            .map(JournalRollupBatchV2::created_at_ms)
+            .map(JournalRollupBatchV3::created_at_ms)
             .min()
             .ok_or_else(|| anyhow!("rollup journal block unexpectedly has no batches"))?;
         let max_created_at_ms = block
             .batches
             .iter()
-            .map(JournalRollupBatchV2::created_at_ms)
+            .map(JournalRollupBatchV3::created_at_ms)
             .max()
             .ok_or_else(|| anyhow!("rollup journal block unexpectedly has no batches"))?;
         let mut header = BlockHeaderV1 {
@@ -329,7 +330,10 @@ impl RollupJournalReader {
         let header = read_file_header_hashed(&mut stream)?;
         stream.schema_version = header.schema_version;
         anyhow::ensure!(
-            matches!(header.schema_version, 1 | ROLLUP_SCHEMA_VERSION_V2),
+            matches!(
+                header.schema_version,
+                1 | ROLLUP_SCHEMA_VERSION_V2 | ROLLUP_SCHEMA_VERSION_V3
+            ),
             "unsupported rollup schema version {}",
             header.schema_version
         );
@@ -622,7 +626,10 @@ fn scan_active_rollup_bytes(bytes: &[u8]) -> Result<Option<ActiveRollupScan>> {
         return Ok(None);
     }
     let magic = &bytes[..ROLLUP_FILE_MAGIC_V1.len()];
-    if magic != ROLLUP_FILE_MAGIC_V1 && magic != ROLLUP_FILE_MAGIC_V2 {
+    if magic != ROLLUP_FILE_MAGIC_V1
+        && magic != ROLLUP_FILE_MAGIC_V2
+        && magic != ROLLUP_FILE_MAGIC_V3
+    {
         anyhow::bail!("invalid active rollup journal magic");
     }
     offset += ROLLUP_FILE_MAGIC_V1.len();
@@ -759,7 +766,10 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read rollup journal magic")?;
-    if &magic != ROLLUP_FILE_MAGIC_V1 && &magic != ROLLUP_FILE_MAGIC_V2 {
+    if &magic != ROLLUP_FILE_MAGIC_V1
+        && &magic != ROLLUP_FILE_MAGIC_V2
+        && &magic != ROLLUP_FILE_MAGIC_V3
+    {
         return Err(anyhow!("invalid rollup journal magic"));
     }
     let header: FileHeaderV1 = postcard::from_bytes(&read_len_prefixed_payload(file)?)?;
@@ -770,7 +780,10 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
 fn read_file_header_hashed(stream: &mut RollupJournalBatchStream) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     stream.read_exact_tracked(&mut magic, "failed to read rollup journal magic")?;
-    if &magic != ROLLUP_FILE_MAGIC_V1 && &magic != ROLLUP_FILE_MAGIC_V2 {
+    if &magic != ROLLUP_FILE_MAGIC_V1
+        && &magic != ROLLUP_FILE_MAGIC_V2
+        && &magic != ROLLUP_FILE_MAGIC_V3
+    {
         return Err(anyhow!("invalid rollup journal magic"));
     }
     let header: FileHeaderV1 = postcard::from_bytes(&read_len_prefixed_payload_hashed(stream)?)?;
@@ -785,7 +798,8 @@ fn validate_rollup_header(header: &FileHeaderV1, magic: &[u8]) -> Result<()> {
     );
     anyhow::ensure!(
         (magic == ROLLUP_FILE_MAGIC_V1 && header.schema_version == 1)
-            || (magic == ROLLUP_FILE_MAGIC_V2 && header.schema_version == ROLLUP_SCHEMA_VERSION_V2),
+            || (magic == ROLLUP_FILE_MAGIC_V2 && header.schema_version == ROLLUP_SCHEMA_VERSION_V2)
+            || (magic == ROLLUP_FILE_MAGIC_V3 && header.schema_version == ROLLUP_SCHEMA_VERSION_V3),
         "unsupported rollup journal schema {}",
         header.schema_version
     );

@@ -1099,6 +1099,9 @@ impl JournalAccountModelRollupDeltaV1 {
             output_tokens: self.output_tokens,
             billable_tokens: self.billable_tokens,
             usage_missing_events: self.usage_missing_events,
+            credit_total: 0.0,
+            credit_missing_events: 0,
+            credit_accounting_recorded: false,
             last_used_at_ms: self.last_used_at_ms,
         }
     }
@@ -1637,6 +1640,9 @@ mod tests {
                 output_tokens: 2,
                 billable_tokens: 12,
                 usage_missing_events: 0,
+                credit_total: 0.0,
+                credit_missing_events: 0,
+                credit_accounting_recorded: false,
                 last_used_at_ms: Some(1_700_000_000_200),
             }],
         };

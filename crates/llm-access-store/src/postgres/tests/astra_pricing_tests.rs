@@ -72,6 +72,9 @@ async fn astra_pricing_buckets_merge_replay_and_reprice_without_double_counting(
         output_tokens: 10_000,
         billable_tokens: 255_000,
         usage_missing_events: 0,
+        credit_total: 0.0,
+        credit_missing_events: 0,
+        credit_accounting_recorded: false,
         last_used_at_ms: Some(1),
     };
     let mut long_priority = standard.clone();

@@ -11,7 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FILE_MAGIC_V1},
-    wire_usage_v2::{decode_usage_batch, JournalUsageBatch, USAGE_FILE_MAGIC_V2},
+    wire_usage_v2::{JournalUsageBatch, USAGE_FILE_MAGIC_V2},
+    wire_usage_v3::{decode_usage_batch, USAGE_FILE_MAGIC_V3},
     writer::{block_crc32c, BLOCK_TAG, FOOTER_TAG},
 };
 
@@ -231,7 +232,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read journal magic")?;
-    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 && &magic != USAGE_FILE_MAGIC_V3 {
         return Err(anyhow!("invalid usage journal magic"));
     }
     read_len_prefixed_payload(file)
@@ -241,7 +242,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
 fn read_file_header_hashed(stream: &mut JournalBatchStream) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     stream.read_exact_tracked(&mut magic, "failed to read journal magic")?;
-    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 && &magic != USAGE_FILE_MAGIC_V3 {
         return Err(anyhow!("invalid usage journal magic"));
     }
     read_len_prefixed_payload_hashed(stream)

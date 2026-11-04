@@ -58,6 +58,7 @@ mod groups;
 mod json;
 mod keys;
 mod kiro_account;
+mod kiro_credit_usage;
 mod kiro_model;
 mod model_catalog;
 mod moderation;
@@ -1104,6 +1105,7 @@ mod tests {
     mod key_fallback_tests;
     mod key_fast_mode_tests;
     mod key_low_load_tests;
+    mod kiro_credit_usage_tests;
     mod model_catalog_tests;
     mod protocol_alignment_tests;
     mod rpm_exemption_tests;
@@ -2272,6 +2274,9 @@ mod tests {
                 output_tokens: 7,
                 billable_tokens: 12,
                 usage_missing_events: 1,
+                credit_total: 0.0,
+                credit_missing_events: 0,
+                credit_accounting_recorded: false,
                 last_used_at_ms: Some(1_700_000_000_020),
             }],
         };

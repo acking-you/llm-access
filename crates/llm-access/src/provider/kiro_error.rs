@@ -28,6 +28,9 @@ pub(crate) struct KiroRouteFailure {
     pub(super) kind: KiroRouteFailureKind,
     pub(super) retry_after: Option<Duration>,
     pub(super) runtime_failure: Option<KiroRuntimeFailure>,
+    /// Marks the actual credential-refresh operation, independently of the
+    /// retry policy or the upstream response status.
+    pub(super) auth_refresh_failure: bool,
 }
 
 impl KiroRouteFailure {
@@ -50,6 +53,7 @@ impl KiroRouteFailure {
             kind,
             retry_after: None,
             runtime_failure: None,
+            auth_refresh_failure: false,
         }
     }
 
@@ -81,6 +85,7 @@ impl KiroRouteFailure {
             kind,
             retry_after: Some(retry_after),
             runtime_failure: Some(failure.clone()),
+            auth_refresh_failure: false,
         }
     }
 
@@ -96,6 +101,7 @@ impl KiroRouteFailure {
             kind,
             retry_after: None,
             runtime_failure: None,
+            auth_refresh_failure: false,
         }
     }
 

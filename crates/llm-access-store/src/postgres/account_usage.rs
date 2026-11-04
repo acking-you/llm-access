@@ -62,6 +62,9 @@ impl PostgresControlRepository {
                 r.output_tokens,
                 r.billable_tokens,
                 r.usage_missing_events,
+                r.credit_total::text AS credit_total,
+                r.credit_missing_events,
+                r.credit_history_complete,
                 r.last_used_at_ms,
                 p.input_price_per_million_usd::text AS input_price,
                 p.cached_input_price_per_million_usd::text AS cached_input_price,
@@ -88,11 +91,21 @@ impl PostgresControlRepository {
         let mut output_tokens = 0_i64;
         let mut billable_tokens = 0_i64;
         let mut usage_missing_events = 0_i64;
+        let mut credit_total = 0.0;
+        let mut credit_missing_events = 0_i64;
+        let mut credit_history_complete = true;
         let mut priced_cost_usd = AdminUsageCost::default();
         let mut unpriced_model_count = 0_usize;
         let mut last_used_at_ms: Option<i64> = None;
 
         for row in rows {
+            let model_credit: String = row.try_get("credit_total")?;
+            let model_credit: f64 = model_credit.parse().context("decode account credits")?;
+            let model_credit_missing: i64 = row.try_get("credit_missing_events")?;
+            credit_total += model_credit;
+            credit_missing_events = credit_missing_events.saturating_add(model_credit_missing);
+            let model_credit_complete: bool = row.try_get("credit_history_complete")?;
+            credit_history_complete &= model_credit_complete;
             let model: String = row.try_get("model").context("decode account usage model")?;
             let model_input_uncached_tokens: i64 = row
                 .try_get("input_uncached_tokens")
@@ -167,6 +180,9 @@ impl PostgresControlRepository {
                 (current, None) => current,
             };
             models.push(AdminAccountModelUsage {
+                credit_history_complete: model_credit_complete,
+                credit_total: model_credit,
+                credit_missing_events: model_credit_missing,
                 model,
                 cache_write_input_tokens: covered.cache_write_input_tokens,
                 input_uncached_tokens: model_input_uncached_tokens,
@@ -181,6 +197,9 @@ impl PostgresControlRepository {
         }
 
         Ok(Some(AdminAccountUsageSummary {
+            credit_history_complete,
+            credit_total,
+            credit_missing_events,
             provider_type,
             account_name: account_name.to_string(),
             cache_write_input_tokens,

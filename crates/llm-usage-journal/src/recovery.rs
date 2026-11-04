@@ -14,6 +14,7 @@ use crate::{
     config::JournalConfig,
     wire::{BlockHeaderV1, FileFooterV1, FileHeaderV1, FILE_MAGIC_V1},
     wire_usage_v2::USAGE_FILE_MAGIC_V2,
+    wire_usage_v3::USAGE_FILE_MAGIC_V3,
     writer::{
         block_crc32c, parse_sequence_from_file_name, write_file_header, write_record, BLOCK_TAG,
         FOOTER_TAG,
@@ -487,7 +488,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read orphan active journal magic")?;
-    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 && &magic != USAGE_FILE_MAGIC_V3 {
         return Err(anyhow!("invalid orphan active journal magic"));
     }
     let bytes = read_len_prefixed_payload(file, "failed to read orphan active header")?;

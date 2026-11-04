@@ -209,6 +209,10 @@ fn admin_kiro_balance_from_usage(usage: &UsageLimitsResponse) -> AdminKiroBalanc
         usage_limit,
         remaining: (usage_limit - current_usage).max(0.0),
         upstream_usage_limit: None,
+        upstream_current_usage: None,
+        local_credit_usage: None,
+        local_credit_missing_events: None,
+        local_credit_history_complete: None,
         manual_usage_limit: None,
         next_reset_at: usage
             .usage_breakdown_list
@@ -331,6 +335,10 @@ mod tests {
                 usage_limit: 100.0,
                 remaining: 42.0,
                 upstream_usage_limit: None,
+                upstream_current_usage: None,
+                local_credit_usage: None,
+                local_credit_missing_events: None,
+                local_credit_history_complete: None,
                 manual_usage_limit: None,
                 next_reset_at: Some(999),
                 subscription_title: Some("Pro".to_string()),

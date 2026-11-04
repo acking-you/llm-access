@@ -863,8 +863,24 @@ pub(crate) async fn refresh_admin_kiro_account_balance(
                 .await
             {
                 tracing::warn!(account_name = %name, "failed to persist kiro balance cache: {err:#}");
+                if route.manual_usage_limit.is_some() {
+                    return internal_error("Failed to reconcile Kiro credit balance")
+                        .into_response();
+                }
             }
-            Json(balance).into_response()
+            if route.manual_usage_limit.is_some() {
+                match state
+                    .admin_kiro_account_store
+                    .get_admin_kiro_balance(&name)
+                    .await
+                {
+                    Ok(Some(persisted)) => Json(persisted).into_response(),
+                    _ => internal_error("Failed to load reconciled Kiro credit balance")
+                        .into_response(),
+                }
+            } else {
+                Json(balance).into_response()
+            }
         },
         Err(err) => {
             let cache = core_store::AdminKiroCacheView {
@@ -1960,6 +1976,10 @@ pub(crate) fn admin_kiro_balance_from_usage(
         usage_limit,
         remaining: (usage_limit - current_usage).max(0.0),
         upstream_usage_limit: None,
+        upstream_current_usage: None,
+        local_credit_usage: None,
+        local_credit_missing_events: None,
+        local_credit_history_complete: None,
         manual_usage_limit: None,
         next_reset_at: usage
             .usage_breakdown_list

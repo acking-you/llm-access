@@ -10,7 +10,8 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::{
     wire::{BlockHeaderV1, FileHeaderV1, JournalUsageEventV1, FILE_MAGIC_V1},
-    wire_usage_v2::{decode_usage_batch, USAGE_FILE_MAGIC_V2},
+    wire_usage_v2::USAGE_FILE_MAGIC_V2,
+    wire_usage_v3::{decode_usage_batch, USAGE_FILE_MAGIC_V3},
     writer::{block_crc32c, BLOCK_TAG, FOOTER_TAG},
 };
 
@@ -178,7 +179,7 @@ fn read_file_header(file: &mut File) -> Result<FileHeaderV1> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)
         .context("failed to read journal preview magic")?;
-    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 {
+    if &magic != FILE_MAGIC_V1 && &magic != USAGE_FILE_MAGIC_V2 && &magic != USAGE_FILE_MAGIC_V3 {
         return Err(anyhow!("invalid usage journal preview magic"));
     }
     let payload = read_len_prefixed_payload_preview(file)?

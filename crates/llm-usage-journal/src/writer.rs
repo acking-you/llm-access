@@ -17,8 +17,8 @@ use crate::{
         BlockHeaderV1, FileFooterV1, FileHeaderV1, JournalUsageBatchV1, JournalUsageEventV1,
         FILE_MAGIC_V1, FORMAT_VERSION_V1, SCHEMA_VERSION_V1,
     },
-    wire_rollup_v2::JournalRollupBatchV2,
-    wire_usage_v2::{JournalUsageBatchV2, USAGE_FILE_MAGIC_V2},
+    wire_rollup_v3::JournalRollupBatchV3,
+    wire_usage_v3::{JournalUsageBatchV3, USAGE_FILE_MAGIC_V3},
     writer_state::JournalWriterState,
 };
 
@@ -51,7 +51,8 @@ impl JournalWriter {
         Self::open_version(config, false)
     }
 
-    /// Open V2 blocks capable of committing an event batch and quota together.
+    /// Open V3 blocks committing diagnostics and complete account-credit
+    /// recovery together.
     pub fn open_accounted(config: JournalConfig) -> Result<Self> {
         Self::open_version(config, true)
     }
@@ -105,9 +106,9 @@ impl JournalWriter {
         }
         let created_at_ms = now_ms();
         let header = FileHeaderV1 {
-            magic: if accounted { *USAGE_FILE_MAGIC_V2 } else { *FILE_MAGIC_V1 },
+            magic: if accounted { *USAGE_FILE_MAGIC_V3 } else { *FILE_MAGIC_V1 },
             format_version: FORMAT_VERSION_V1,
-            schema_version: if accounted { 2 } else { SCHEMA_VERSION_V1 },
+            schema_version: if accounted { 3 } else { SCHEMA_VERSION_V1 },
             file_sequence,
             created_at_ms,
             writer_id: format!("pid-{}", std::process::id()),
@@ -353,9 +354,9 @@ impl JournalWriter {
         let encoder = zstd::stream::write::Encoder::new(Vec::new(), self.config.zstd_level)
             .context("failed to create usage journal compressor")?;
         let (batch, uncompressed_len, encoder) = if self.accounted {
-            let current = JournalUsageBatchV2 {
+            let current = JournalUsageBatchV3 {
                 events: batch.events,
-                rollup: rollup.map(JournalRollupBatchV2::from_rollup_batch),
+                rollup: rollup.map(JournalRollupBatchV3::from_rollup_batch),
             };
             let len = postcard::experimental::serialized_size(&current)?;
             let encoder = postcard::to_io(&current, encoder)?;

@@ -13,6 +13,7 @@ import type { JsonObject, JsonValue, Tone } from "./model";
 import {
   boolValue,
   compactNumber,
+  formatCredit,
   formatPercent,
   formatTime,
   isEmptyObject,
@@ -705,6 +706,8 @@ export function AccountEditor(props: AccountEditorProps) {
   };
 
   const statusDisabled = props.provider === "kiro" ? boolValue(current.disabled) : text(current.status) === "disabled";
+  const localKiroCredits = props.provider === "kiro" && typeof current.manual_usage_limit === "number" && typeof pathValue(current, "balance.local_credit_usage") === "number";
+  const incompleteKiroCredits = localKiroCredits && (numberValue(pathValue(current, "balance.local_credit_missing_events")) > 0 || pathValue(current, "balance.local_credit_history_complete") === false);
   const accountBase = `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`;
   const busy = pending !== null;
 
@@ -839,9 +842,15 @@ export function AccountEditor(props: AccountEditorProps) {
           <section className="console-account-section">
             <div className="console-section-head"><h3>Credits 与缓存</h3></div>
             <div className="console-quota-grid single">
-              <div><span><b>{text(current.subscription_title, text(pathValue(current, "balance.subscription_title"), "Kiro"))}</b><strong>{numberValue(pathValue(current, "balance.remaining")).toFixed(2)} / {numberValue(pathValue(current, "balance.usage_limit")).toFixed(2)}</strong></span><ProgressBar value={numberValue(pathValue(current, "balance.usage_limit")) > 0 ? (numberValue(pathValue(current, "balance.remaining")) / numberValue(pathValue(current, "balance.usage_limit"))) * 100 : 0} /></div>
+              <div><span><b>{text(current.subscription_title, text(pathValue(current, "balance.subscription_title"), "Kiro"))}</b><strong>{incompleteKiroCredits ? "≤ " : ""}{formatCredit(pathValue(current, "balance.remaining"), incompleteKiroCredits ? "upper" : undefined)} / {numberValue(pathValue(current, "balance.usage_limit")).toFixed(2)}</strong></span><ProgressBar value={numberValue(pathValue(current, "balance.usage_limit")) > 0 ? (numberValue(pathValue(current, "balance.remaining")) / numberValue(pathValue(current, "balance.usage_limit"))) * 100 : 0} /></div>
             </div>
-            <div className="console-inline-metrics"><span>当前用量 <strong>{numberValue(pathValue(current, "balance.current_usage")).toFixed(2)}</strong></span><span>下次重置 <strong>{formatTime(pathValue(current, "balance.next_reset_at"))}</strong></span><span>缓存检查 <strong>{formatTime(pathValue(current, "cache.last_checked_at"))}</strong></span></div>
+            <div className="console-inline-metrics"><span>当前用量 <strong>{incompleteKiroCredits ? "≥ " : ""}{formatCredit(pathValue(current, "balance.current_usage"), incompleteKiroCredits ? "lower" : undefined)}</strong></span><span>上游下次重置 <strong>{formatTime(pathValue(current, "balance.next_reset_at"))}</strong></span><span>缓存检查 <strong>{formatTime(pathValue(current, "cache.last_checked_at"))}</strong></span></div>
+            {localKiroCredits && (
+              <p className="console-muted">手动额度按网关累计积分扣减；上游报告已用 {numberValue(pathValue(current, "balance.upstream_current_usage")).toFixed(2)}。
+                {numberValue(pathValue(current, "balance.local_credit_missing_events")) > 0 && ` 有 ${numberValue(pathValue(current, "balance.local_credit_missing_events"))} 条请求缺少积分计量，已用为已知消耗，剩余为上限。`}
+                {pathValue(current, "balance.local_credit_history_complete") === false && " 历史积分尚未回填，已用为已知消耗，剩余为上限。"}
+              </p>
+            )}
           </section>
 
           <form className="console-account-section" onSubmit={(event) => void saveKiro(event)}>
@@ -851,7 +860,7 @@ export function AccountEditor(props: AccountEditorProps) {
               <label className="console-form-field"><span>RPM</span><input type="number" min="1" required value={kiro.requestRpm} onChange={(event) => setKiro({ ...kiro, requestRpm: event.target.value })} /><small>必须大于 0。</small></label>
               <label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" required value={kiro.requestMin} onChange={(event) => setKiro({ ...kiro, requestMin: event.target.value })} /><small>相邻请求启动之间的最短间隔。</small></label>
               <label className="console-form-field"><span>最低剩余 Credits</span><input type="number" min="0" step="0.0001" required value={kiro.creditFloor} onChange={(event) => setKiro({ ...kiro, creditFloor: event.target.value })} /><small>低于该值时停止路由；0 保持旧行为。</small></label>
-              <label className="console-form-field"><span>手工 Usage 上限</span><input type="number" min="0" step="0.0001" value={kiro.manualUsageLimit} placeholder="使用上游额度" onChange={(event) => setKiro({ ...kiro, manualUsageLimit: event.target.value })} /><small>留空恢复上游 Usage Limit。</small></label>
+              <label className="console-form-field"><span>手工 Usage 上限</span><input type="number" min="0" step="0.0001" value={kiro.manualUsageLimit} placeholder="使用上游额度" onChange={(event) => setKiro({ ...kiro, manualUsageLimit: event.target.value })} /><small>按网关累计积分扣减；留空恢复上游额度与用量。</small></label>
               <label className="console-form-field"><span>账号池策略</span><select value={kiro.poolStrategy} onChange={(event) => setKiro({ ...kiro, poolStrategy: event.target.value })}><option value="balanced">Balanced · 均衡健康与余额</option><option value="credit_first">Credit First · 优先消耗高余额账号</option></select><small>{kiro.poolStrategy === "credit_first" ? "优先使用剩余 Credits 更多的账号。" : "综合可用性、并发和余额选择账号。"}</small></label>
               <ProxySelect value={kiro.proxy} proxies={props.proxies} onChange={(proxy) => setKiro({ ...kiro, proxy })} />
             </div>

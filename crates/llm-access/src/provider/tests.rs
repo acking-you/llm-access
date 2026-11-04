@@ -2538,7 +2538,7 @@ fn policy_fallback_kiro_route_store_for_model(model: &str) -> Arc<dyn ProviderRo
     })
 }
 
-fn static_kiro_route() -> ProviderKiroRoute {
+pub(super) fn static_kiro_route() -> ProviderKiroRoute {
     ProviderKiroRoute {
         account_name: "kiro-a".to_string(),
         account_group_id_at_event: None,
@@ -2590,6 +2590,10 @@ fn static_kiro_route() -> ProviderKiroRoute {
             usage_limit: 100.0,
             remaining: 100.0,
             upstream_usage_limit: None,
+            upstream_current_usage: None,
+            local_credit_usage: None,
+            local_credit_missing_events: None,
+local_credit_history_complete: None,
             manual_usage_limit: None,
             next_reset_at: None,
             subscription_title: None,

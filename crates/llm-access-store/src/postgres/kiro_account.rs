@@ -1400,29 +1400,9 @@ impl PostgresControlRepository {
     async fn recalibrate_kiro_status_cache_for_account(
         &self,
         account_name: &str,
-        manual_usage_limit: Option<f64>,
+        _manual_usage_limit: Option<f64>,
     ) -> anyhow::Result<()> {
-        let Some((Some(balance), _cache)) =
-            self.get_kiro_cached_status_parts_row(account_name).await?
-        else {
-            return Ok(());
-        };
-        let balance = Some(balance.with_manual_usage_limit(manual_usage_limit));
-        self.ensure_connection_alive()?;
-        self.client
-            .execute(
-                "UPDATE llm_kiro_status_cache
-                 SET balance_json = $2::jsonb
-                 WHERE account_name = $1",
-                &[
-                    &account_name,
-                    &serde_json::to_string(&balance)
-                        .context("encode recalibrated postgres kiro balance cache")?,
-                ],
-            )
-            .await
-            .context("recalibrate postgres kiro status cache")?;
-        Ok(())
+        self.sync_kiro_credit_balance(account_name).await
     }
 }
 #[async_trait]
@@ -1840,12 +1820,37 @@ impl AdminKiroAccountStore for PostgresControlRepository {
 
     async fn save_admin_kiro_status_cache(
         &self,
-        update: AdminKiroStatusCacheUpdate,
+        mut update: AdminKiroStatusCacheUpdate,
     ) -> anyhow::Result<()> {
         self.ensure_connection_alive()?;
-        self.client
-            .execute(
-                "INSERT INTO llm_kiro_status_cache (
+        let tx = self.client.transaction().await?;
+        let account = tx
+            .query_opt(
+                "SELECT COALESCE(auth_json ->> 'manualUsageLimit', auth_json ->> \
+                 'manual_usage_limit')
+             FROM llm_kiro_accounts WHERE account_name = $1 FOR UPDATE",
+                &[&update.account_name],
+            )
+            .await?;
+        let limit = account
+            .and_then(|row| row.get::<_, Option<String>>(0))
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .and_then(normalize_manual_usage_limit);
+        update.balance = update
+            .balance
+            .map(|balance| balance.with_manual_usage_limit(limit));
+        if limit.is_some() {
+            let (total, missing, complete) =
+                super::kiro_credit_usage::local_credits(&tx, &update.account_name).await?;
+            update.balance = update
+                .balance
+                .map(|balance| balance.with_local_credit_usage(total, missing, complete));
+        }
+        let balance_json =
+            serde_json::to_string(&update.balance).context("encode postgres kiro balance cache")?;
+        let cache_json =
+            serde_json::to_string(&update.cache).context("encode postgres kiro cache view")?;
+        let sql = "INSERT INTO llm_kiro_status_cache (
                     account_name, status, balance_json, cache_json, refreshed_at_ms,
                     expires_at_ms, last_error
                 ) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7)
@@ -1855,23 +1860,20 @@ impl AdminKiroAccountStore for PostgresControlRepository {
                     cache_json = EXCLUDED.cache_json,
                     refreshed_at_ms = EXCLUDED.refreshed_at_ms,
                     expires_at_ms = EXCLUDED.expires_at_ms,
-                    last_error = EXCLUDED.last_error",
-                &[
-                    &update.account_name,
-                    &update.cache.status,
-                    &serde_json::to_string(&update.balance)
-                        .context("encode postgres kiro balance cache")?,
-                    &serde_json::to_string(&update.cache)
-                        .context("encode postgres kiro cache view")?,
-                    &update.refreshed_at_ms,
-                    &update.expires_at_ms,
-                    &update.last_error,
-                ],
-            )
+                    last_error = EXCLUDED.last_error";
+        let params: &[&(dyn super::SqlxBindParam + Sync)] = &[
+            &update.account_name,
+            &update.cache.status,
+            &balance_json,
+            &cache_json,
+            &update.refreshed_at_ms,
+            &update.expires_at_ms,
+            &update.last_error,
+        ];
+        tx.execute(sql, params)
             .await
             .context("upsert postgres kiro status cache")?;
-        self.apply_local_kiro_status(&update);
-        self.write_through_kiro_account_status_cache(&update).await;
-        Ok(())
+        tx.commit().await?;
+        self.publish_current_kiro_status(&update.account_name).await
     }
 }

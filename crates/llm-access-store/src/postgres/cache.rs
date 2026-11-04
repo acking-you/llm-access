@@ -29,8 +29,8 @@ use llm_access_core::store::{
 };
 
 use super::{
-    CODEX_STATUS_CACHE_TTL, CachedCodexRateLimitStatus, PostgresControlRepository,
     cache_convert::{authenticated_key_from_cached, cached_authenticated_key_from_value},
+    CachedCodexRateLimitStatus, PostgresControlRepository, CODEX_STATUS_CACHE_TTL,
 };
 
 impl PostgresControlRepository {
@@ -670,6 +670,10 @@ mod tests {
             usage_limit: 100.0,
             remaining: 80.0,
             upstream_usage_limit: None,
+            upstream_current_usage: None,
+            local_credit_usage: None,
+            local_credit_missing_events: None,
+            local_credit_history_complete: None,
             manual_usage_limit: None,
             next_reset_at: None,
             subscription_title: None,

@@ -641,6 +641,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_claude_auto_approve",
         sql: include_str!("../migrations/postgres/0123_kiro_claude_auto_approve.sql"),
     },
+    SqlMigration {
+        version: 124,
+        name: "account_credit_usage",
+        sql: include_str!("../migrations/postgres/0124_account_credit_usage.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

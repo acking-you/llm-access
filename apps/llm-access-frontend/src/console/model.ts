@@ -29,6 +29,14 @@ export function numberValue(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+export function formatCredit(value: unknown, bound?: "upper" | "lower"): string {
+  const amount = numberValue(value);
+  if (!bound) return amount.toFixed(2);
+  const cents = amount * 100;
+  if (!Number.isFinite(cents)) return amount.toFixed(2);
+  return ((bound === "upper" ? Math.ceil(cents) : Math.floor(cents)) / 100).toFixed(2);
+}
+
 export function boolValue(value: unknown, fallback = false): boolean {
   return typeof value === "boolean" ? value : fallback;
 }

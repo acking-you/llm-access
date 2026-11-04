@@ -148,6 +148,9 @@ mod tests {
                 output_tokens: 20_000,
                 billable_tokens: 410_000,
                 usage_missing_events: 0,
+                credit_total: 0.0,
+                credit_missing_events: 0,
+                credit_accounting_recorded: false,
                 last_used_at_ms: Some(1),
             }],
         }
@@ -179,7 +182,7 @@ mod tests {
             .expect("valid rollup journal fixture");
         assert_eq!(
             &std::fs::read(&path).expect("valid rollup journal fixture")[..8],
-            ROLLUP_FILE_MAGIC_V2
+            crate::wire_rollup_v3::ROLLUP_FILE_MAGIC_V3
         );
         assert_eq!(
             RollupJournalReader::open(&path)

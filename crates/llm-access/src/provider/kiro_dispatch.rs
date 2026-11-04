@@ -2192,7 +2192,7 @@ async fn dispatch_kiro_inner(
                 response
             },
             Err(failure) => {
-                record_kiro_auth_refresh_failure_diagnostics(&mut usage_meta, &route, &failure);
+                record_kiro_failure_diagnostics(&mut usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
                     usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
                 }
@@ -2757,11 +2757,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 .await;
             },
             Err(failure) => {
-                record_kiro_auth_refresh_failure_diagnostics(
-                    &mut route_usage_meta,
-                    &route,
-                    &failure,
-                );
+                record_kiro_failure_diagnostics(&mut route_usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
                     usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
                 }
@@ -4308,27 +4304,31 @@ fn kiro_saved_upstream_rate_limit_failure(body: Bytes) -> KiroRouteFailure {
         kind: KiroRouteFailureKind::Fatal,
         retry_after: None,
         runtime_failure: None,
+        auth_refresh_failure: false,
     }
 }
 
 fn kiro_auth_refresh_failure(error: &anyhow::Error) -> KiroRouteFailure {
     let retry_after = kiro_refresh::transient_refresh_retry_after(error);
-    if retry_after.is_some() {
-        return KiroRouteFailure::synthetic(
+    let mut failure = if retry_after.is_some() {
+        KiroRouteFailure::synthetic(
             StatusCode::SERVICE_UNAVAILABLE,
             error.to_string(),
             KiroRouteFailureKind::RetryNext,
         )
-        .with_retry_after(retry_after);
-    }
-    KiroRouteFailure::synthetic(
-        StatusCode::BAD_GATEWAY,
-        "upstream authentication refresh failed".to_string(),
-        KiroRouteFailureKind::RetryNext,
-    )
+        .with_retry_after(retry_after)
+    } else {
+        KiroRouteFailure::synthetic(
+            StatusCode::BAD_GATEWAY,
+            "upstream authentication refresh failed".to_string(),
+            KiroRouteFailureKind::RetryNext,
+        )
+    };
+    failure.auth_refresh_failure = true;
+    failure
 }
 
-fn record_kiro_auth_refresh_failure_diagnostics(
+fn record_kiro_failure_diagnostics(
     usage_meta: &mut ProviderUsageMetadata,
     route: &ProviderKiroRoute,
     failure: &KiroRouteFailure,
@@ -4336,18 +4336,22 @@ fn record_kiro_auth_refresh_failure_diagnostics(
     let Some(retry_after) = failure.retry_after else {
         return;
     };
-    merge_routing_diagnostics_json(
-        usage_meta,
-        &serde_json::json!({
-            "aws_bedrock_auth_refresh_failure": {
-                "account_name": &route.account_name,
-                "egress": kiro_refresh::refresh_egress_diagnostic(route),
-                "reason": rebrand_kiro_for_user(&super::summarize_error_bytes(&failure.body)),
-                "retry_after_ms": retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
-            }
-        })
-        .to_string(),
-    );
+    let field = if failure.auth_refresh_failure {
+        "aws_bedrock_auth_refresh_failure"
+    } else if matches!(failure.kind, KiroRouteFailureKind::RateLimited { .. }) {
+        "aws_bedrock_upstream_rate_limit"
+    } else {
+        return;
+    };
+    let mut diagnostics = serde_json::json!({});
+    diagnostics[field] = serde_json::json!({
+        "account_name": &route.account_name,
+        "egress": kiro_refresh::refresh_egress_diagnostic(route),
+        "reason": rebrand_kiro_for_user(&super::summarize_error_bytes(&failure.body)),
+        "retry_after_ms": retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+        "status_code": failure.status.as_u16(),
+    });
+    merge_routing_diagnostics_json(usage_meta, &diagnostics.to_string());
 }
 
 fn prefer_saved_kiro_rate_limit(
@@ -4777,6 +4781,57 @@ mod compaction_gate_tests {
 #[cfg(test)]
 mod rate_limit_retry_tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_and_auth_refresh_have_distinct_diagnostics() {
+        let route = super::super::tests::static_kiro_route();
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        let rate_limit = KiroRouteFailure::synthetic(
+            StatusCode::TOO_MANY_REQUESTS,
+            "USER_REQUEST_RATE_EXCEEDED".into(),
+            KiroRouteFailureKind::RateLimited {
+                cooldown: Duration::from_secs(30),
+                mark_proxy: false,
+            },
+        )
+        .with_retry_after(Some(Duration::from_secs(30)));
+        record_kiro_failure_diagnostics(&mut meta, &route, &rate_limit);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("rate limit diagnostics"),
+        )
+        .expect("valid routing diagnostics");
+        assert_eq!(diagnostics["aws_bedrock_upstream_rate_limit"]["status_code"], 429);
+        assert_eq!(diagnostics["aws_bedrock_upstream_rate_limit"]["retry_after_ms"], 30_000);
+        assert!(diagnostics
+            .get("aws_bedrock_auth_refresh_failure")
+            .is_none());
+
+        let mut auth = kiro_auth_refresh_failure(&anyhow::anyhow!("authentication failed"));
+        assert!(auth.auth_refresh_failure);
+        auth.retry_after = Some(Duration::from_secs(5));
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        record_kiro_failure_diagnostics(&mut meta, &route, &auth);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            meta.routing_diagnostics_json
+                .as_deref()
+                .expect("refresh diagnostics"),
+        )
+        .expect("valid routing diagnostics");
+        assert_eq!(diagnostics["aws_bedrock_auth_refresh_failure"]["retry_after_ms"], 5_000);
+        assert!(diagnostics.get("aws_bedrock_upstream_rate_limit").is_none());
+
+        let generic = KiroRouteFailure::synthetic(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstream temporarily unavailable".into(),
+            KiroRouteFailureKind::RetryNext,
+        )
+        .with_retry_after(Some(Duration::from_secs(5)));
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        record_kiro_failure_diagnostics(&mut meta, &route, &generic);
+        assert!(meta.routing_diagnostics_json.is_none());
+    }
 
     #[tokio::test]
     async fn short_429_retries_share_three_attempts_without_spending_account_rotation() {

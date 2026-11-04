@@ -31,7 +31,7 @@ pub struct KeyUsageRollupDelta {
 }
 
 /// Aggregated durable usage delta for one upstream account and effective model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountModelUsageRollupDelta {
     /// Provider namespace owning the account.
     pub provider_type: String,
@@ -55,6 +55,17 @@ pub struct AccountModelUsageRollupDelta {
     pub billable_tokens: i64,
     /// Count of events whose upstream token usage was unavailable.
     pub usage_missing_events: i64,
+    /// Credits explicitly reported for this upstream account, never estimated
+    /// from token counts or copied from another account's request-chain total.
+    #[serde(default)]
+    pub credit_total: f64,
+    /// Events for which the upstream did not supply reliable credit metering.
+    #[serde(default)]
+    pub credit_missing_events: i64,
+    /// False for legacy payloads that did not retain account credit
+    /// attribution.
+    #[serde(default)]
+    pub credit_accounting_recorded: bool,
     /// Latest usage timestamp represented by this delta.
     pub last_used_at_ms: Option<i64>,
 }
@@ -91,6 +102,11 @@ impl AccountModelUsageRollupDelta {
             .trim();
         let (input_uncached_tokens, input_cached_tokens, cache_write_input_tokens) =
             account_input_tokens(event);
+        let credit = event.credit_usage.as_deref().and_then(|raw| {
+            raw.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+        });
         Some(Self {
             provider_type: event.provider_type.as_storage_str().to_string(),
             account_name: account_name.to_string(),
@@ -102,6 +118,11 @@ impl AccountModelUsageRollupDelta {
             output_tokens: event.output_tokens.max(0),
             billable_tokens: event.billable_tokens.max(0),
             usage_missing_events: i64::from(event.usage_missing),
+            credit_total: if event.credit_usage_missing { 0.0 } else { credit.unwrap_or(0.0) },
+            credit_missing_events: i64::from(
+                event.credit_usage_missing || (event.credit_usage.is_some() && credit.is_none()),
+            ),
+            credit_accounting_recorded: true,
             last_used_at_ms: Some(event.created_at_ms),
         })
     }
@@ -122,6 +143,11 @@ impl AccountModelUsageRollupDelta {
         self.usage_missing_events = self
             .usage_missing_events
             .saturating_add(other.usage_missing_events);
+        self.credit_total += other.credit_total;
+        self.credit_missing_events = self
+            .credit_missing_events
+            .saturating_add(other.credit_missing_events);
+        self.credit_accounting_recorded &= other.credit_accounting_recorded;
         self.last_used_at_ms = match (self.last_used_at_ms, other.last_used_at_ms) {
             (Some(current), Some(next)) => Some(current.max(next)),
             (None, next) => next,

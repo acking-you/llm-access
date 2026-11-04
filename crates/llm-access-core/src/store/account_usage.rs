@@ -92,6 +92,12 @@ pub struct AdminUsageCost {
 /// Durable usage totals for one account and one effective model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminAccountModelUsage {
+    /// Whether pre-migration credit history was reconciled.
+    pub credit_history_complete: bool,
+    /// Explicit upstream credit charges, retained independently of analytics.
+    pub credit_total: f64,
+    /// Requests lacking reliable credit metering.
+    pub credit_missing_events: i64,
     /// Effective model id used for pricing.
     pub model: String,
     /// Cache writes, included in the historical non-read input counter.
@@ -117,6 +123,12 @@ pub struct AdminAccountModelUsage {
 /// Durable usage totals displayed on one Codex or Kiro account detail page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminAccountUsageSummary {
+    /// False when a model still has unreconciled pre-migration credit history.
+    pub credit_history_complete: bool,
+    /// Sum of known per-account credit charges; a lower bound when incomplete.
+    pub credit_total: f64,
+    /// Requests lacking reliable credit metering across models.
+    pub credit_missing_events: i64,
     /// Provider namespace owning the account.
     pub provider_type: ProviderType,
     /// Exact account name.

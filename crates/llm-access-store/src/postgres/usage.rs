@@ -13,6 +13,7 @@ use llm_access_core::{
 use llm_usage_journal::{
     wire::{encode_rollup_batch_before_account_model_v1, encode_rollup_batch_v1},
     wire_rollup_v2::encode_rollup_batch_v2,
+    wire_rollup_v3::encode_rollup_batch_v3,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -318,6 +319,12 @@ impl PostgresControlRepository {
             affected_rows =
                 affected_rows.saturating_add(usize::try_from(changed).unwrap_or(usize::MAX));
         }
+        // The legacy raw-event sink has already committed its counters. Do
+        // not invite a non-idempotent retry solely because cache publication
+        // failed; status refresh also reloads the durable credit counter.
+        if let Err(error) = self.sync_manual_kiro_credit_balances(deltas.iter()).await {
+            tracing::warn!(%error, "failed to publish committed manual Kiro credit balances");
+        }
         Ok(expected_rows.saturating_sub(affected_rows))
     }
 
@@ -486,14 +493,22 @@ impl PostgresControlRepository {
                     .try_get("digest")
                     .context("decode usage rollup applied batch digest")?;
                 if existing_digest != digest {
+                    let v2_digest = sha256_hex(&encode_rollup_batch_v2(batch)?);
                     let previous_wire_digest = previous_wire_usage_rollup_batch_digest(batch)?;
                     let v1_digest = sha256_hex(&encode_rollup_batch_v1(batch)?);
                     let legacy_json_digest = legacy_json_usage_rollup_batch_digest(batch)?;
-                    if batch.account_model_deltas.iter().all(|delta| {
-                        delta.cache_write_input_tokens == 0 && delta.pricing_tier == "standard"
-                    }) && (existing_digest == v1_digest
-                        || existing_digest == previous_wire_digest
-                        || existing_digest == legacy_json_digest)
+                    let no_account_credits = batch
+                        .account_model_deltas
+                        .iter()
+                        .all(|delta| delta.credit_total == 0.0 && delta.credit_missing_events == 0);
+                    if no_account_credits
+                        && (existing_digest == v2_digest
+                            || (batch.account_model_deltas.iter().all(|delta| {
+                                delta.cache_write_input_tokens == 0
+                                    && delta.pricing_tier == "standard"
+                            }) && (existing_digest == v1_digest
+                                || existing_digest == previous_wire_digest
+                                || existing_digest == legacy_json_digest)))
                     {
                         let upgraded = query(
                             "UPDATE llm_key_usage_rollup_applied_batches
@@ -700,6 +715,12 @@ impl PostgresControlRepository {
             .collect::<Vec<_>>();
         self.invalidate_authenticated_key_cache_by_ids(&key_ids)
             .await;
+        self.sync_manual_kiro_credit_balances(
+            batches
+                .iter()
+                .flat_map(|batch| batch.account_model_deltas.iter()),
+        )
+        .await?;
         Ok(report)
     }
 }
@@ -747,6 +768,9 @@ fn account_model_usage_upsert_builder(
             total.output_tokens = 0;
             total.billable_tokens = 0;
             total.usage_missing_events = 0;
+            total.credit_total = 0.0;
+            total.credit_missing_events = 0;
+            total.credit_accounting_recorded = true;
             (total, std::collections::BTreeMap::<String, core_store::AccountPricingTokens>::new())
         });
         total.add_assign(delta);
@@ -771,6 +795,9 @@ fn account_model_usage_upsert_builder(
             output_tokens,
             billable_tokens,
             usage_missing_events,
+            credit_total,
+            credit_missing_events,
+            credit_history_complete,
             last_used_at_ms,
             updated_at_ms
          ) SELECT
@@ -783,6 +810,9 @@ fn account_model_usage_upsert_builder(
             v.output_tokens,
             v.billable_tokens,
             v.usage_missing_events,
+            v.credit_total::numeric,
+            v.credit_missing_events,
+            v.credit_accounting_recorded,
             v.last_used_at_ms,
             v.updated_at_ms
          FROM (",
@@ -797,6 +827,9 @@ fn account_model_usage_upsert_builder(
             .push_bind(delta.output_tokens)
             .push_bind(delta.billable_tokens)
             .push_bind(delta.usage_missing_events)
+            .push_bind(delta.credit_total.to_string())
+            .push_bind(delta.credit_missing_events)
+            .push_bind(delta.credit_accounting_recorded)
             .push_bind(delta.last_used_at_ms)
             .push_bind(updated_at_ms);
     });
@@ -811,6 +844,9 @@ fn account_model_usage_upsert_builder(
             output_tokens,
             billable_tokens,
             usage_missing_events,
+            credit_total,
+            credit_missing_events,
+            credit_accounting_recorded,
             last_used_at_ms,
             updated_at_ms
          )
@@ -849,6 +885,11 @@ fn account_model_usage_upsert_builder(
             usage_missing_events =
                 llm_account_model_usage_rollups.usage_missing_events
                 + EXCLUDED.usage_missing_events,
+            credit_total = llm_account_model_usage_rollups.credit_total + EXCLUDED.credit_total,
+            credit_missing_events = llm_account_model_usage_rollups.credit_missing_events
+                + EXCLUDED.credit_missing_events,
+            credit_history_complete = llm_account_model_usage_rollups.credit_history_complete
+                AND EXCLUDED.credit_history_complete,
             last_used_at_ms = CASE
                 WHEN EXCLUDED.last_used_at_ms IS NULL THEN
                     llm_account_model_usage_rollups.last_used_at_ms
@@ -868,7 +909,7 @@ fn account_model_usage_upsert_builder(
 }
 
 fn usage_rollup_batch_digest(batch: &UsageRollupBatch) -> anyhow::Result<String> {
-    let bytes = encode_rollup_batch_v2(batch).context("encode usage rollup batch v2 digest")?;
+    let bytes = encode_rollup_batch_v3(batch).context("encode usage rollup batch v3 digest")?;
     Ok(sha256_hex(&bytes))
 }
 
@@ -961,6 +1002,9 @@ mod tests {
             output_tokens: 3,
             billable_tokens: 6,
             usage_missing_events: 0,
+            credit_total: 0.0,
+            credit_missing_events: 0,
+            credit_accounting_recorded: false,
             last_used_at_ms: Some(1),
         };
 

@@ -101,11 +101,11 @@ pub fn kiro_error_is_auth_401(message: &str) -> bool {
 /// Admin-facing Kiro account balance snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdminKiroBalanceView {
-    /// Current upstream credit usage.
+    /// Effective usage: upstream usage or durable credits for a manual budget.
     pub current_usage: f64,
-    /// Current upstream credit limit.
+    /// Effective upstream or manually allocated credit limit.
     pub usage_limit: f64,
-    /// Remaining upstream credits.
+    /// Remaining credits; an upper bound when local metering is incomplete.
     pub remaining: f64,
     /// Original upstream credit limit before any admin manual calibration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +113,20 @@ pub struct AdminKiroBalanceView {
     /// Admin-calibrated credit limit used for routing and display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_usage_limit: Option<f64>,
+    /// Original upstream usage, retained when a manual budget uses gateway
+    /// credit metering instead of the provider's balance endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_current_usage: Option<f64>,
+    /// Cumulative explicitly metered gateway credits for this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credit_usage: Option<f64>,
+    /// Requests lacking credit metering; remaining is an upper bound if
+    /// nonzero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credit_missing_events: Option<i64>,
+    /// Whether historical charges before the counter migration were reconciled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_credit_history_complete: Option<bool>,
     /// Next reset timestamp in Unix milliseconds.
     pub next_reset_at: Option<i64>,
     /// Upstream subscription title.
@@ -123,14 +137,16 @@ pub struct AdminKiroBalanceView {
 }
 
 impl AdminKiroBalanceView {
-    /// Apply an optional admin-calibrated limit while preserving trusted
-    /// upstream usage. Passing `None` restores a previously calibrated balance
-    /// when the original upstream limit is known.
+    /// Apply an admin budget using the durable gateway credit counter when
+    /// available. Clearing the budget restores the original provider snapshot.
     pub fn with_manual_usage_limit(mut self, manual_usage_limit: Option<f64>) -> Self {
         let Some(limit) = manual_usage_limit
             .filter(|value| value.is_finite())
             .map(|value| value.max(0.0))
         else {
+            if let Some(upstream_usage) = self.upstream_current_usage.take() {
+                self.current_usage = upstream_usage;
+            }
             if let Some(upstream_limit) = self.upstream_usage_limit.take() {
                 self.usage_limit = upstream_limit;
                 self.remaining = (upstream_limit - self.current_usage).max(0.0);
@@ -140,9 +156,33 @@ impl AdminKiroBalanceView {
         };
         let upstream_limit = self.upstream_usage_limit.unwrap_or(self.usage_limit);
         self.upstream_usage_limit = Some(upstream_limit);
+        self.upstream_current_usage
+            .get_or_insert(self.current_usage);
+        if let Some(local_usage) = self.local_credit_usage {
+            self.current_usage = local_usage;
+        }
         self.manual_usage_limit = Some(limit);
         self.usage_limit = limit;
         self.remaining = (limit - self.current_usage).max(0.0);
+        self
+    }
+
+    /// Attach durable metering without changing ordinary upstream balances.
+    /// This counter is cumulative and does not reset when upstream status is
+    /// refreshed; missing charges are disclosed rather than guessed.
+    pub fn with_local_credit_usage(
+        mut self,
+        credit_total: f64,
+        missing_events: i64,
+        history_complete: bool,
+    ) -> Self {
+        self.local_credit_usage = Some(credit_total.max(0.0));
+        self.local_credit_missing_events = Some(missing_events.max(0));
+        self.local_credit_history_complete = Some(history_complete);
+        let limit = self.manual_usage_limit;
+        if limit.is_some() {
+            self = self.with_manual_usage_limit(limit);
+        }
         self
     }
 }
@@ -374,8 +414,36 @@ mod tests {
             subscription_title: Some("KIRO PRO".to_string()),
             user_id: Some("user-1".to_string()),
             upstream_usage_limit: None,
+            upstream_current_usage: None,
+            local_credit_usage: None,
+            local_credit_missing_events: None,
+            local_credit_history_complete: None,
             manual_usage_limit: None,
         }
+    }
+
+    #[test]
+    fn manual_budget_uses_durable_credits_and_restores_upstream_on_clear() {
+        let local = balance(50.0, 550.0)
+            .with_manual_usage_limit(Some(20_000.0))
+            .with_local_credit_usage(452.25, 3, true);
+        assert_eq!(local.current_usage, 452.25);
+        assert_eq!(local.remaining, 19_547.75);
+        assert_eq!(local.upstream_current_usage, Some(50.0));
+        assert_eq!(local.local_credit_missing_events, Some(3));
+        // Reapplying a manual limit must not capture local charges as upstream.
+        let local = local.with_manual_usage_limit(Some(21_000.0));
+        let restored = local.with_manual_usage_limit(None);
+        assert_eq!(restored.current_usage, 50.0);
+        assert_eq!(restored.usage_limit, 550.0);
+        assert_eq!(restored.remaining, 500.0);
+    }
+
+    #[test]
+    fn local_metering_does_not_replace_an_ordinary_upstream_balance() {
+        let local = balance(50.0, 550.0).with_local_credit_usage(452.25, 3, true);
+        assert_eq!(local.current_usage, 50.0);
+        assert_eq!(local.remaining, 500.0);
     }
 
     #[test]
