@@ -187,6 +187,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
             route_store: client.route_store,
             seed: client.seed.clone(),
             pool: Some(pool),
+            native_transport: client.native_transport,
         };
         let result = call(
             &account_client,

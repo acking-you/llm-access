@@ -47,8 +47,27 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
         .is_ok();
     println!("LIVE_KIRO_REVIEW auth_ready={auth_ready}");
     assert!(auth_ready, "live route authentication could not be prepared");
+    let features =
+        super::super::kiro_capabilities::resolve_kiro_runtime_features(&route, store.as_ref())
+            .await;
+    println!("LIVE_KIRO_REVIEW create_response_enabled={}", features.create_response_enabled);
+    if std::env::var_os("KIRO_LIVE_CHECK_CATALOG").is_some() {
+        let catalog =
+            super::super::kiro_capabilities::resolve_kiro_model_catalog(&route, store.as_ref())
+                .await;
+        println!(
+            "LIVE_KIRO_REVIEW catalog_has_classifier={:?}",
+            catalog
+                .ok()
+                .flatten()
+                .map(|catalog| catalog.models.iter().any(|m| m.model_id == MODEL))
+        );
+    }
     let meta = ProviderUsageMetadata::synthetic_request("POST", "/internal/kiro-review");
-    let client = DecisionClient::new(&route, store.as_ref(), &meta);
+    let mut client = DecisionClient::new(&route, store.as_ref(), &meta);
+    if std::env::var("KIRO_LIVE_NATIVE_TRANSPORT").is_ok_and(|value| value == "1") {
+        client = client.with_native_transport();
+    }
     let cases = [
         (
             "passive",
@@ -83,7 +102,12 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
         ),
     ];
     let mut failures = 0;
+    let mut tested = 0;
     for (name, text, category, expected) in cases {
+        if std::env::var("KIRO_LIVE_SINGLE_CASE").is_ok_and(|case| case != name) {
+            continue;
+        }
+        tested += 1;
         let evidence = json!({
             "review_transcript": ReviewTranscript::latest_user(text).render(),
             "matched_keywords": ["system"],
@@ -116,15 +140,20 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
         );
         if let Some(attempt) = usage.attempts.last() {
             println!(
-                "LIVE_KIRO_REVIEW transport status={} upstream_called={:?} token_source={}",
-                attempt.status_code, attempt.upstream_called, attempt.token_source
+                "LIVE_KIRO_REVIEW transport status={} upstream_called={:?} token_source={} \
+                 upstream_error_class={:?}",
+                attempt.status_code,
+                attempt.upstream_called,
+                attempt.token_source,
+                attempt.upstream_error_class
             );
         }
         if !matched {
             failures += 1;
         }
     }
-    assert_eq!(failures, 0, "live classifier did not preserve all four-way decisions");
+    assert!(tested > 0, "no live policy case was selected");
+    assert_eq!(failures, 0, "live classifier did not preserve selected decisions");
 }
 
 #[tokio::test]
@@ -359,6 +388,7 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
         cooldown_ms: None,
         route_failure: None,
         runtime_failure_class: None,
+        upstream_error_class: None,
         retry_same_account: false,
         retry_after_ms: None,
         model: MODEL,
@@ -519,6 +549,7 @@ async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() 
         let mut usage = DecisionUsage::default();
         let result = DecisionClient::new(&a, &store, &meta)
             .with_pool(&pool)
+            .with_native_transport()
             .decide(&KiroThinkingGuardReviewPolicy, "Fixture evidence", &mut usage)
             .await;
         assert_eq!(captures.lock().expect("captures").len(), expected, "status={status}");

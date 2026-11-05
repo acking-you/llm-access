@@ -278,8 +278,9 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         ranker: input.deps.kiro_latency_ranker.clone(),
         account_attempt_limit: input.account_attempt_limit,
     };
-    let client =
-        DecisionClient::new(&route, input.deps.route_store.as_ref(), &meta).with_pool(&pool);
+    let client = DecisionClient::new(&route, input.deps.route_store.as_ref(), &meta)
+        .with_pool(&pool)
+        .with_native_transport();
     let decision = match tokio::time::timeout_at(
         deadline,
         client.decide(&input.policy, &input.evidence, &mut usage),

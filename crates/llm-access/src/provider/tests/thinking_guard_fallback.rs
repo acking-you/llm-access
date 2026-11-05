@@ -351,8 +351,11 @@ async fn kiro_review_is_first_and_falls_back_on_invalid_decision() {
             let calls = calls.clone();
             async move {
                 if request.uri().path() == "/featureConfiguration" {
-                    return Json(json!({"configuration":{}})).into_response();
+                    use sha2::{Digest, Sha256};
+                    let feature = format!("{:x}", Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api"));
+                    return Json(json!({"configuration":{feature:"create_response"}})).into_response();
                 }
+                assert_eq!(request.uri().path(), "/generateAssistantResponse");
                 let bytes = to_bytes(request.into_body(), 1024 * 1024).await.expect("valid test fixture");
                 let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid test fixture");
                 assert_eq!(body.pointer("/conversationState/currentMessage/userInputMessage/modelId"), Some(&json!("permission-classifier")));
@@ -470,18 +473,19 @@ async fn unavailable_kiro_review_continues_with_existing_chain() {
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn kiro_review_account_failover_attributes_each_attempt_once() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-    let mut setup = setup(&[("fallback", Reply::Decision("prompt_exfiltration"))], 2_000).await;
-    enable_kiro_review(&mut setup, true).await;
-    setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
-        kiro_routes: vec![
-            kiro_route_for_account("pool-a", "pool-a"),
-            kiro_route_for_account("pool-b", "pool-b"),
-        ],
-    });
-    let calls = Arc::new(AtomicUsize::new(0));
-    let app = Router::new().fallback({
+    for unavailable_model in [false, true] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let mut setup = setup(&[("fallback", Reply::Decision("prompt_exfiltration"))], 2_000).await;
+        enable_kiro_review(&mut setup, true).await;
+        setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("unused", "unused"),
+            kiro_routes: vec![
+                kiro_route_for_account("pool-a", "pool-a"),
+                kiro_route_for_account("pool-b", "pool-b"),
+            ],
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
         let calls = calls.clone();
         move |request: Request<Body>| {
             let calls = calls.clone();
@@ -490,6 +494,9 @@ async fn kiro_review_account_failover_attributes_each_attempt_once() {
                     return Json(json!({"configuration":{}})).into_response();
                 }
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if unavailable_model {
+                        return (StatusCode::BAD_REQUEST, Json(json!({"reason":"INVALID_MODEL_ID","message":"Invalid model"}))).into_response();
+                    }
                     return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")], Json(json!({"error":"busy"}))).into_response();
                 }
                 super::kiro_safeguards::native(vec![
@@ -500,52 +507,65 @@ async fn kiro_review_account_failover_attributes_each_attempt_once() {
             }
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let base = format!("http://{}", listener.local_addr().expect("address"));
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
-    std::env::set_var("KIRO_UPSTREAM_BASE_URL", &base);
-    std::env::set_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL", &base);
-    let response = invoke(&setup).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response");
-    wait_for_usage_event_count(&setup.store, 3).await;
-    {
-        let events = setup.store.usage_events.lock().expect("events");
-        let kiro = events
-            .iter()
-            .find(|event| event.key_id == "key-kiro-review")
-            .expect("Kiro usage");
-        let review = events
-            .iter()
-            .find(|event| event.key_id == "review-key")
-            .expect("review usage");
-        let diagnostics: serde_json::Value = serde_json::from_str(
-            kiro.routing_diagnostics_json
-                .as_deref()
-                .expect("valid test fixture"),
-        )
-        .expect("valid test fixture");
-        let attempts = diagnostics["review_kiro_attempts"]
-            .as_array()
-            .expect("attempts");
-        let accounts = diagnostics["request_accounting"]["accounts"]
-            .as_array()
-            .expect("accounts");
-        assert_eq!((calls.load(Ordering::SeqCst), attempts.len(), accounts.len()), (2, 2, 2));
-        assert_ne!(attempts[0]["account_name"], attempts[1]["account_name"]);
-        assert_eq!(kiro.account_name.as_deref(), attempts[1]["account_name"].as_str());
-        assert_eq!(kiro.credit_usage.as_deref(), Some("0.002"));
-        assert!(kiro.credit_usage_missing);
-        assert_eq!(review.billable_tokens, 0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        std::env::set_var("KIRO_UPSTREAM_BASE_URL", &base);
+        std::env::set_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL", &base);
+        let response = invoke(&setup).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        wait_for_usage_event_count(&setup.store, 3).await;
+        {
+            let events = setup.store.usage_events.lock().expect("events");
+            let kiro = events
+                .iter()
+                .find(|event| event.key_id == "key-kiro-review")
+                .expect("Kiro usage");
+            let review = events
+                .iter()
+                .find(|event| event.key_id == "review-key")
+                .expect("review usage");
+            let diagnostics: serde_json::Value = serde_json::from_str(
+                kiro.routing_diagnostics_json
+                    .as_deref()
+                    .expect("valid test fixture"),
+            )
+            .expect("valid test fixture");
+            let attempts = diagnostics["review_kiro_attempts"]
+                .as_array()
+                .expect("attempts");
+            let accounts = diagnostics["request_accounting"]["accounts"]
+                .as_array()
+                .expect("accounts");
+            assert_eq!((calls.load(Ordering::SeqCst), attempts.len(), accounts.len()), (2, 2, 2));
+            assert_ne!(attempts[0]["account_name"], attempts[1]["account_name"]);
+            assert_eq!(kiro.account_name.as_deref(), attempts[1]["account_name"].as_str());
+            assert_eq!(kiro.credit_usage.as_deref(), Some("0.002"));
+            assert!(kiro.credit_usage_missing);
+            assert_eq!(review.billable_tokens, 0);
+            if unavailable_model {
+                assert_eq!(attempts[0]["status_code"], 400);
+                assert_eq!(attempts[0]["upstream_error_class"], "classifier_model_unavailable");
+                let failed = attempts[0]["account_name"]
+                    .as_str()
+                    .expect("failed account");
+                assert!(setup
+                    .state
+                    .kiro_request_scheduler
+                    .cooldown_for_account(failed)
+                    .is_none());
+            }
+        }
+        server.abort();
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
     }
-    server.abort();
-    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-    std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
-    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
 
 #[tokio::test]

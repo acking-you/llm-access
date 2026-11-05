@@ -108,6 +108,13 @@ The configured Codex review key may opt into a native first node by setting
 selection uses that key's authorized Kiro pool. The key must have moderation,
 Thinking Guard, and synthetic Claude approvals disabled. `permission-classifier`
 remains an internal model and is not accepted as a public model name. The
+structured-review node calls `generateAssistantResponse` even when the
+account's general-model feature config enables `create_response`: two live
+pool accounts returned HTTP 404 for this classifier through the latter path.
+Existing Claude Code decision calls retain their own transport selection. The
+native endpoint can also report `INVALID_MODEL_ID` for a specific account; in
+that case the review tries another eligible account within its existing limit
+without cooling or disabling the account's regular traffic. The
 selector affects only internal structured reviews, not regular requests made
 with the Codex key. It applies the existing four-way Thinking Guard policy and
 the existing Codex content policy, including its hard decision invariant.
@@ -138,6 +145,14 @@ decisions (including precedence) and three Codex content decisions, after one
 content probe encountered a transient upstream failure. These probes used an
 in-memory test ledger and did not write production Usage; deployed accounting
 must be checked separately with real reviewed traffic.
+
+The first deployed trial reached the previous review chain after two native
+HTTP 404 responses. A pinned comparison showed that the Responses endpoint
+was selected by the account's feature flag; the native endpoint instead
+returned an explicit invalid-model response for one account and produced valid
+identity decisions on three other active accounts. The comparison probes used
+an in-memory ledger; the original chain remained active while the transport
+and account-specific retry were corrected.
 
 The intended production pairing is the existing private Codex review key
 `kiro-thinking-guard-review` (`llm-key-70291ccd3cd2481d947298f2e3a921eb`)

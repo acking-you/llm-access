@@ -3648,6 +3648,7 @@ pub(super) async fn call_kiro_classifier_once(
     usage_meta: &mut ProviderUsageMetadata,
     invocation_id: &str,
     attempt: usize,
+    native_transport: bool,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let hydrated = hydrate_kiro_route_for_dispatch(route.clone(), route_store)
         .await
@@ -3665,6 +3666,9 @@ pub(super) async fn call_kiro_classifier_once(
     let request_body = serde_json::to_vec(&request).expect("decision JSON");
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, &request_body);
+    if native_transport {
+        runtime.create_response = false;
+    }
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
     runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;

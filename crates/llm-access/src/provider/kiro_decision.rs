@@ -94,6 +94,8 @@ pub(super) struct AttemptUsage {
     #[serde(skip)]
     pub route_failure: Option<super::kiro_error::KiroRouteFailureKind>,
     pub runtime_failure_class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_error_class: Option<&'static str>,
     #[serde(skip)]
     pub retry_same_account: bool,
     pub retry_after_ms: Option<u64>,
@@ -117,6 +119,7 @@ pub(super) struct DecisionClient<'a> {
     route_store: &'a dyn ProviderRouteStore,
     seed: ProviderUsageMetadata,
     pool: Option<&'a pool::DecisionPool>,
+    native_transport: bool,
 }
 
 impl<'a> DecisionClient<'a> {
@@ -136,11 +139,19 @@ impl<'a> DecisionClient<'a> {
             route_store,
             seed,
             pool: None,
+            native_transport: false,
         }
     }
 
     pub(super) fn with_pool(mut self, pool: &'a pool::DecisionPool) -> Self {
         self.pool = Some(pool);
+        self
+    }
+
+    /// Structured reviews require the native decision endpoint even when a
+    /// general-model feature flag selects the Responses API.
+    pub(super) fn with_native_transport(mut self) -> Self {
+        self.native_transport = true;
         self
     }
 
@@ -256,6 +267,7 @@ async fn call_attempt<P: DecisionPolicy>(
         cooldown_ms: None,
         route_failure: None,
         runtime_failure_class: None,
+        upstream_error_class: None,
         retry_same_account: false,
         retry_after_ms: None,
         model: MODEL,
@@ -281,6 +293,7 @@ async fn call_attempt<P: DecisionPolicy>(
             &mut call_meta,
             attempt.invocation_id,
             attempt.number,
+            client.native_transport,
         )
         .await
         .map_err(|failure| {
@@ -328,6 +341,16 @@ async fn call_attempt<P: DecisionPolicy>(
                 &String::from_utf8_lossy(&bytes),
                 client.route.rate_limit_cooldown_seconds,
             ));
+            if client.native_transport
+                && status == axum::http::StatusCode::BAD_REQUEST
+                && super::errors::transient_invalid_model_cooldown(&String::from_utf8_lossy(&bytes))
+                    .is_some()
+            {
+                // This account cannot serve the internal model. Try another
+                // eligible account without cooling its ordinary Kiro traffic.
+                entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::RetryNext);
+                entry.upstream_error_class = Some("classifier_model_unavailable");
+            }
             entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(
                 &headers,
                 &String::from_utf8_lossy(&bytes),
