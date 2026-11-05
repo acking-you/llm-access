@@ -162,6 +162,21 @@ verify that the pool key is active and its moderation, Thinking Guard, and
 Claude auto approval settings are all disabled. Preserve the review key's
 existing fallback graph and limits when adding the selector.
 
+On 2026-11-05 the API was deployed at child revision
+`08f24151dd683146a104c028a059594c35b9b6cc`. The dedicated pool key was set to
+auto-select three individually verified active accounts with distinct routing
+identities; this selection affects only that key. Full request logging and the
+three nested review/approval settings were disabled. The existing review key
+retained its concurrency limit of 16 and its prior fallback targets.
+
+Two controlled requests through the production API returned HTTP 200 and
+recorded the expected `identity_probe` and `prompt_exfiltration` outcomes on
+the native first node. Their linked native Usage events recorded 1,089 and
+1,094 billable tokens, with observed credits; the review-key events recorded
+zero billable tokens. The dedicated key and the actual account rollups both
+reflected the charges. The temporary source key was removed after the probes.
+This small sample verifies the route and accounting, not a long-term 504 rate.
+
 Native runtime error events and unexpected tool events invalidate the decision
 even if the stream also contains SAFE text and a terminal meter. The client
 retains any known usage and reports a typed failure. Refusal, truncation and malformed decisions are terminal. An explicit retryable
