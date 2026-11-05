@@ -708,6 +708,7 @@ async fn dispatch_kiro_inner(
     let ProviderDispatchDeps {
         route_store,
         control_store,
+        independent_control_store,
         geoip,
         admin_config_store,
         kiro_cache_simulator,
@@ -1094,7 +1095,7 @@ async fn dispatch_kiro_inner(
             capture_error_message(&mut usage_meta, &message);
             usage_meta.capture_error_class(failure.kind);
             if let Some(response) = &failure.terminal_response {
-                capture_response_body(&mut usage_meta, &String::from_utf8_lossy(&response.body));
+                capture_response_body(&mut usage_meta, &response.public_body());
             }
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
@@ -1108,7 +1109,13 @@ async fn dispatch_kiro_inner(
             })
             .await;
             return KiroDispatchOutcome::Response(failure.terminal_response.map_or_else(
-                || kiro_json_error(status, "api_error", &message),
+                || {
+                    kiro_json_error(
+                        status,
+                        "api_error",
+                        super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE,
+                    )
+                },
                 |response| response.into_response(),
             ));
         },
@@ -1610,6 +1617,7 @@ async fn dispatch_kiro_inner(
                     ProviderDispatchDeps {
                         route_store: route_store.clone(),
                         control_store: control_store.clone(),
+                        independent_control_store,
                         geoip,
                         admin_config_store,
                         kiro_cache_simulator: kiro_cache_simulator.clone(),

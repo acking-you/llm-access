@@ -50,7 +50,21 @@ export function CodexFallbackEditor({
         </button>
       </div>
       <p className="fb-muted">配置可用服务后自动启用回退；请求校验、审核、额度和并发限制仍在入口执行。</p>
+      {provider === "codex" && (
+        <label className="console-form-field">
+          <span>结构化审核优先使用的 Kiro Key ID</span>
+          <input
+            value={typeof value.review_kiro_key_id === "string" ? value.review_kiro_key_id : ""}
+            onChange={(event) => onChange({ ...value, review_kiro_key_id: event.target.value || null })}
+            placeholder="留空则直接使用原有审核链"
+          />
+          <small>仅影响此 Key 用于内部结构化审核时的首个节点；普通推理请求仍使用下方路由。</small>
+        </label>
+      )}
       <div className="fb-summary-chain">
+        {provider === "codex" && typeof value.review_kiro_key_id === "string" && value.review_kiro_key_id && (
+          <><span>Kiro / permission-classifier</span><ArrowDown size={15} /></>
+        )}
         <span>
           {`${provider === "kiro" ? "Kiro" : "Codex"} ${graph?.start_from_graph ? "API 入口" : "主账号池"}`}
         </span>

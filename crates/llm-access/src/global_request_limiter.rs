@@ -8,14 +8,14 @@ use std::{
 
 use anyhow::Context;
 use axum::{
-    Json,
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use llm_access_core::{rpm_limiter::RpmLimiter, store::AdminConfigStore};
 use llm_access_store::request_cache::RequestCacheConfig;
 use redis::aio::ConnectionManager;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
 const DEADLINE: Duration = Duration::from_secs(2);
@@ -74,7 +74,7 @@ impl AdmissionRejection {
         }
     }
 
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "global_request_limiter_unavailable",

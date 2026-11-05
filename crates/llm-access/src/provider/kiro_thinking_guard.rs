@@ -97,6 +97,7 @@ pub(super) struct ReviewDecision {
 ///  allow  identity   environment     prompt exfiltration
 ///          public identity response      refusal
 /// ```
+#[derive(Clone, Copy)]
 pub(super) struct KiroThinkingGuardReviewPolicy;
 
 impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
@@ -139,6 +140,14 @@ impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
             });
         }
         Ok(decision)
+    }
+
+    fn decision_diagnostics(&self, decision: &Self::Decision) -> Value {
+        json!({
+            "review_outcome": decision.outcome.as_str(),
+            "review_action": decision.outcome.action(),
+            "review_rationale": decision.rationale.chars().take(512).collect::<String>(),
+        })
     }
 }
 
@@ -512,11 +521,12 @@ async fn block_for_failure(
     if let Some(response) = failure.terminal_response {
         response.annotate_diagnostics(&mut diagnostics["kiro_thinking_guard"]);
         diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(false);
+        let public_body = response.public_body();
         record_guard_response(
             context,
             diagnostics,
             Some(failure.kind),
-            &String::from_utf8_lossy(&response.body),
+            &public_body,
             response.status,
         )
         .await;

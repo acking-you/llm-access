@@ -502,6 +502,17 @@ impl ChainStore {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        if let Some(attempt) = self
+            .base
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|value| value.get("review_kiro_attempt").cloned())
+        {
+            // The preceding Kiro node has a separate key and separately billed
+            // Usage event, so it must not be folded into this key's totals.
+            diagnostics["review_kiro_attempt"] = attempt;
+        }
         if let Some(failure) = &outcome.compaction_failure {
             diagnostics["client_compaction_error"] = json!({
                 "source_usage_event_id":failure.source_usage_event_id,

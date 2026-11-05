@@ -224,6 +224,7 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             enabled,
             ..Default::default()
         };
+        expected.review_kiro_key_id = enabled.then(|| "kiro-key-review".to_string());
         expected.first_output_timeout_seconds = if enabled { Some(7) } else { None };
         let effort = if enabled {
             llm_access_core::store::KeyReasoningEffort::Low
@@ -246,6 +247,37 @@ async fn codex_key_fallback_round_trips_through_admin_auth_and_restart() {
             .expect("patch")
             .expect("key");
         assert_eq!(patched.codex_fallback, expected);
+        // Existing independently deployed binaries still deserialize the
+        // fallback JSON with deny_unknown_fields; the selector must be stored
+        // separately and never appear in their input.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct PreviousFallback {
+            graph: Option<serde_json::Value>,
+            enabled: bool,
+            first_output_timeout_seconds: Option<u64>,
+            targets: Vec<serde_json::Value>,
+        }
+        let raw_client = SqlxClient::connect(&database_url)
+            .await
+            .expect("test database");
+        let row = raw_client
+            .query_one(
+                "SELECT codex_fallback::text, review_kiro_key_id FROM llm_key_route_config WHERE \
+                 key_id = $1",
+                &[&"key-1"],
+            )
+            .await
+            .expect("raw policy");
+        let raw: String = row.get(0);
+        let selector: Option<String> = row.get(1);
+        let previous: PreviousFallback =
+            serde_json::from_str(&raw).expect("old reader accepts policy");
+        assert_eq!(previous.enabled, enabled);
+        assert_eq!(previous.graph.is_some(), expected.graph.is_some());
+        assert_eq!(previous.first_output_timeout_seconds, expected.first_output_timeout_seconds);
+        assert_eq!(previous.targets.len(), expected.targets.len());
+        assert_eq!(selector, expected.review_kiro_key_id);
         assert_eq!(patched.reasoning_effort, effort);
         let rate = if enabled { 7500 } else { 0 };
         assert_eq!(patched.cursor_cache_hit_rate_bps, rate);

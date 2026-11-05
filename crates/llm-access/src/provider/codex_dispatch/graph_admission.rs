@@ -97,7 +97,7 @@ pub(in crate::provider) async fn check(
                 .as_ref()
                 .and_then(|failure| failure.terminal_response.as_ref())
             {
-                capture_response_body(&mut meta, &String::from_utf8_lossy(&response.body));
+                capture_response_body(&mut meta, &response.public_body());
             }
             meta.client_request_body_json = Some(body.clone());
             record_codex_preflight_failure(CodexPreflightFailureRecord {
@@ -313,30 +313,37 @@ async fn check_inner(
                 return Err((StatusCode::FORBIDDEN, moderation_blocked_message(&review_id)).into());
             },
             CodexContentGate::ReviewFailed {
-                review_id,
+                review_id: _,
                 failure,
                 diagnostics: review,
             } => {
                 merge_routing_diagnostics_json(meta, &review.to_string());
                 return Err(AdmissionFailure {
                     status: failure.status(),
-                    message: format!(
-                        "Content review is temporarily unavailable. Review id: {review_id}."
-                    ),
+                    message: super::super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE.into(),
                     review: Some(Box::new(failure)),
                 });
             },
         }
     }
-    let permit = try_acquire_key_permit(
-        &deps.request_limiter,
-        key,
-        key.request_max_concurrency,
-        key.request_min_start_interval_ms,
-    )
-    .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, codex_key_limit_message(&e)))?;
+    let permit = if let Some(held) = parts
+        .extensions
+        .get::<super::super::structured_review_kiro::ReviewKeyPermit>()
+    {
+        held.0.clone()
+    } else {
+        Arc::new(
+            try_acquire_key_permit(
+                &deps.request_limiter,
+                key,
+                key.request_max_concurrency,
+                key.request_min_start_interval_ms,
+            )
+            .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, codex_key_limit_message(&e)))?,
+        )
+    };
     Ok(GraphAdmitted {
-        permit: Arc::new(permit),
+        permit,
         diagnostics,
     })
 }

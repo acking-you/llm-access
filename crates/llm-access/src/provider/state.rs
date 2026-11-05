@@ -258,6 +258,7 @@ impl ProviderState {
         ProviderDispatchDeps {
             route_store: Arc::clone(&self.route_store),
             control_store: Arc::clone(&self.control_store),
+            independent_control_store: Arc::clone(&self.control_store),
             geoip: self.geoip.clone(),
             admin_config_store: Arc::clone(&self.admin_config_store),
             kiro_cache_simulator: Arc::clone(&self.kiro_cache_simulator),

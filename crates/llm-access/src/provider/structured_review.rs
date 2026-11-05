@@ -29,7 +29,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 use axum::{
     body::{to_bytes, Body, Bytes},
     http::{header, HeaderMap, Method, Request, StatusCode},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use llm_access_codex::request::{CodexGuardianRole, CODEX_GUARDIAN_HEADER};
 use llm_access_core::{
@@ -56,6 +56,8 @@ const REVIEW_MODEL: &str = "codex-auto-review";
 const MAX_REVIEW_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REVIEW_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_KIRO_REVIEW_INPUT_BYTES: usize = 64 * 1024;
+pub(super) const PUBLIC_REVIEW_ERROR_MESSAGE: &str =
+    "The request could not be processed. Please try again later.";
 
 // These mirror Codex Guardian's deliberately separate message/tool budgets:
 // large tool results must not evict the user's intent, while recent tool
@@ -217,10 +219,30 @@ impl ReviewErrorResponse {
         }
     }
 
+    pub(super) fn public_body(&self) -> String {
+        let limited = self.status == StatusCode::TOO_MANY_REQUESTS;
+        json!({
+            "type": "error",
+            "error": {
+                "type": if limited { "rate_limit_error" } else { "api_error" },
+                "code": if limited { "rate_limit_exceeded" } else { "service_unavailable" },
+                "message": PUBLIC_REVIEW_ERROR_MESSAGE,
+            }
+        })
+        .to_string()
+    }
+
     pub(super) fn into_response(self) -> Response {
-        let mut response = Response::new(Body::from(self.body));
+        let mut response = Response::new(Body::from(self.public_body()));
         *response.status_mut() = self.status;
-        *response.headers_mut() = self.headers;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+        if let Some(retry_after) = self.headers.get(header::RETRY_AFTER) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry_after.clone());
+        }
         response
     }
 
@@ -258,8 +280,8 @@ enum StructuredReviewResponse {
 /// This trait intentionally has an associated decision type. Returning an
 /// untyped JSON value here would move policy parsing back into the transport
 /// and recreate the coupling this boundary is meant to remove.
-pub(super) trait StructuredReviewPolicy {
-    type Decision: DeserializeOwned;
+pub(super) trait StructuredReviewPolicy: Clone + Send + Sync + 'static {
+    type Decision: DeserializeOwned + Send + 'static;
 
     fn kind(&self) -> StructuredReviewKind;
 
@@ -270,6 +292,9 @@ pub(super) trait StructuredReviewPolicy {
     fn output_schema(&self) -> Value;
 
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure>;
+
+    /// Report the effective decision without persisting the review evidence.
+    fn decision_diagnostics(&self, decision: &Self::Decision) -> Value;
 }
 
 /// One in-band contract for Codex and native Kiro decision transports.
@@ -330,6 +355,64 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
 ) -> Result<P::Decision, ReviewFailure> {
     let kind = policy.kind();
     let review_key = resolve_review_key(config, deps).await?;
+    let review_evidence = json!({
+        "review_transcript": review.transcript.render(),
+        "matched_keywords": review.signals.keywords,
+        "matched_categories": review.signals.categories,
+        "category_definitions": review.signals.category_definitions,
+        "matched_context": review.signals.matched_context
+    })
+    .to_string();
+    let mut kiro_attempt = None;
+    let mut review_permit = None;
+    if let Some(key_id) = review_key.codex_fallback.review_kiro_key_id.as_ref() {
+        let (outcome, permit) = super::structured_review_kiro::try_first(
+            key_id.clone(),
+            &review,
+            review_key.clone(),
+            review_evidence.clone(),
+            policy.clone(),
+            config,
+            deps.clone(),
+        )
+        .await;
+        review_permit = permit;
+        match outcome {
+            super::structured_review_kiro::KiroReviewOutcome::Success(decision) => {
+                return Ok(decision)
+            },
+            super::structured_review_kiro::KiroReviewOutcome::Failed(attempt) => {
+                kiro_attempt = Some(attempt);
+            },
+            super::structured_review_kiro::KiroReviewOutcome::AccountingFailed => {
+                return Err(ReviewFailure {
+                    kind: "review_usage_record_failed",
+                    message: "Failed to record the Kiro structured-review usage".into(),
+                    should_record_synthetic_usage: true,
+                    terminal_response: None,
+                });
+            },
+            super::structured_review_kiro::KiroReviewOutcome::AdmissionFailed(rejection) => {
+                let response = rejection.into_response();
+                let kind = if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                    "global_request_rpm_exceeded"
+                } else {
+                    "global_request_limiter_unavailable"
+                };
+                let response = ReviewErrorResponse::from_response(
+                    response,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                )
+                .await;
+                return Err(ReviewFailure {
+                    kind,
+                    message: "Global structured-review admission failed".into(),
+                    should_record_synthetic_usage: true,
+                    terminal_response: Some(Box::new(response)),
+                });
+            },
+        }
+    }
     let schema_name = policy.schema_name();
     let schema = policy.output_schema();
     let developer_prompt = structured_instructions(policy);
@@ -380,13 +463,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 "role": "user",
                 "content": [{
                     "type": "input_text",
-                    "text": json!({
-                        "review_transcript": review.transcript.render(),
-                        "matched_keywords": review.signals.keywords,
-                        "matched_categories": review.signals.categories,
-                        "category_definitions": review.signals.category_definitions,
-                        "matched_context": review.signals.matched_context
-                    }).to_string()
+                    "text": review_evidence
                 }]
             }
         ],
@@ -439,6 +516,12 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                     terminal_response: None,
                 })?;
         request.extensions_mut().insert(review_context.clone());
+        if let Some(attempt) = kiro_attempt {
+            request.extensions_mut().insert(attempt);
+        }
+        if let Some(permit) = review_permit.as_ref() {
+            request.extensions_mut().insert(permit.clone());
+        }
 
         // Internal review is a separate request. Its automatic Codex chain
         // must not claim the public request's Usage ID or recording state.
@@ -539,6 +622,7 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     // Hold the trunk permit through response validation. A simultaneous
     // review for the same parent receives an ephemeral reviewer thread.
     drop(reviewer_session);
+    drop(review_permit);
     result
 }
 
@@ -1133,7 +1217,11 @@ pub(super) async fn record_synthetic_review_failure(
         error_class: Some(failure.kind.to_string()),
         ..UsageEvent::default()
     };
-    if let Err(err) = deps.control_store.apply_usage_rollup_owned(event).await {
+    if let Err(err) = deps
+        .independent_control_store
+        .apply_usage_rollup_owned(event)
+        .await
+    {
         tracing::warn!(
             review_kind = kind.as_str(),
             error = %err,
@@ -1147,8 +1235,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn terminal_review_response_preserves_body_and_only_public_retry_headers() {
-        let body = r#"{"error":{"code":"session_roots_full","message":"no eligible capacity"}}"#;
+    async fn terminal_review_response_hides_internal_detail_and_preserves_retry_headers() {
+        let body =
+            r#"{"error":{"code":"kiro_internal_route","message":"kiro backend unavailable"}}"#;
         let response = Response::builder()
             .status(429)
             .header(header::CONTENT_TYPE, "application/json")
@@ -1165,12 +1254,13 @@ mod tests {
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(response.headers()[header::RETRY_AFTER], "123");
         assert!(!response.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(
-            to_bytes(response.into_body(), 1024)
-                .await
-                .expect("valid terminal review response fixture"),
-            body
-        );
+        let public = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("public response");
+        let public: Value = serde_json::from_slice(&public).expect("public JSON");
+        assert_eq!(public["error"]["code"], "rate_limit_exceeded");
+        assert_eq!(public["error"]["message"], PUBLIC_REVIEW_ERROR_MESSAGE);
+        assert!(!public.to_string().contains("kiro"));
     }
 
     #[tokio::test]

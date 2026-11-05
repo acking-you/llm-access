@@ -106,7 +106,16 @@ async fn assert_terminal_review_error(
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("valid review rate-limit fixture");
-    assert!(String::from_utf8_lossy(&body).contains(error_code));
+    let public: serde_json::Value = serde_json::from_slice(&body).expect("public error JSON");
+    assert_eq!(public["error"]["code"], "rate_limit_exceeded");
+    assert!(public["error"]["message"]
+        .as_str()
+        .expect("public message")
+        .starts_with(super::super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE));
+    assert!(!public.to_string().to_ascii_lowercase().contains("kiro"));
+    if error_code != "rate_limit_exceeded" {
+        assert!(!public.to_string().contains(error_code));
+    }
     assert!(
         store
             .moderation_records
@@ -144,11 +153,11 @@ async fn assert_terminal_review_error(
             .error_message
             .as_deref()
             .expect("review failure reason");
-        if diagnostic_key == "kiro_thinking_guard" {
-            assert!(reason.contains(error_code));
-        } else {
+        if diagnostic_key != "kiro_thinking_guard" {
             assert_eq!(source.error_class.as_deref(), Some("review_non_success_status"));
             assert!(reason.contains("Codex review returned HTTP 429"));
+        } else {
+            assert!(!reason.is_empty());
         }
         assert!(source.full_request_json.is_none());
         assert!(source.error_body.is_none());

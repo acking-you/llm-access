@@ -15,6 +15,10 @@ pub struct CodexFallbackTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CodexFallbackConfig {
+    /// Optional Kiro API key for a native permission-classifier review before
+    /// this Codex key's ordinary review chain. This never affects inference.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_kiro_key_id: Option<String>,
     /// Explicit graph mode. Legacy targets must be empty when a graph is set.
     pub graph: Option<super::FallbackGraph>,
     /// Legacy explicit fallback opt-in. This never bypasses Codex account
@@ -32,6 +36,7 @@ pub struct CodexFallbackConfig {
 impl Default for CodexFallbackConfig {
     fn default() -> Self {
         Self {
+            review_kiro_key_id: None,
             graph: None,
             enabled: false,
             first_output_timeout_seconds: Some(10),
@@ -61,6 +66,21 @@ impl CodexFallbackConfig {
     }
 
     fn normalize_for_provider(mut self, provider: &str) -> Result<Self, &'static str> {
+        self.review_kiro_key_id = self
+            .review_kiro_key_id
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(id) = &self.review_kiro_key_id {
+            if provider != "codex"
+                || id.len() > 200
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err("review_kiro_key_id requires a valid Kiro key id on a Codex key");
+            }
+        }
         if self
             .first_output_timeout_seconds
             .is_some_and(|seconds| seconds == 0 || seconds > 300)
@@ -154,5 +174,26 @@ mod tests {
             serde_json::from_str(r#"{"first_output_timeout_seconds":null}"#)
                 .expect("valid test fixture");
         assert_eq!(disabled.first_output_timeout_seconds, None);
+    }
+
+    #[test]
+    fn review_kiro_key_is_optional_and_only_valid_on_codex_keys() {
+        let old: CodexFallbackConfig =
+            serde_json::from_str(r#"{"enabled":true}"#).expect("old policy");
+        assert!(old.review_kiro_key_id.is_none());
+        let mut policy = old.clone();
+        policy.review_kiro_key_id = Some("  kiro-key-review_1  ".into());
+        let policy = policy.normalize().expect("valid review key");
+        assert_eq!(policy.review_kiro_key_id.as_deref(), Some("kiro-key-review_1"));
+        assert!(policy.clone().normalize_for_kiro().is_err());
+        let encoded = serde_json::to_string(&policy).expect("serialize review policy");
+        let restored = serde_json::from_str::<CodexFallbackConfig>(&encoded)
+            .expect("deserialize review policy");
+        assert_eq!(restored, policy);
+        for bad in ["key with spaces", "../key", "key?x"] {
+            let mut invalid = old.clone();
+            invalid.review_kiro_key_id = Some(bad.into());
+            assert!(invalid.normalize().is_err());
+        }
     }
 }

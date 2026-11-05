@@ -426,6 +426,10 @@ async fn dispatch_proxy(
             model: serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|value| value["model"].as_str().map(str::to_owned)),
+            routing_diagnostics_json: parts
+                .extensions
+                .get::<super::structured_review_kiro::KiroReviewAttempt>()
+                .map(|attempt| json!({"review_kiro_attempt": attempt}).to_string()),
             ..Default::default()
         },
     });
@@ -466,6 +470,16 @@ async fn dispatch_proxy(
     if let Some(admitted) = parts.extensions.get::<kiro::GraphAdmitted>() {
         automatic.diagnostics = admitted.diagnostics.clone();
         *automatic.kiro_session.lock() = Some(admitted.session.clone());
+    }
+    if parts
+        .extensions
+        .get::<super::structured_review_kiro::KiroReviewAttempt>()
+        .is_some_and(|attempt| attempt.global_admitted)
+    {
+        automatic
+            .pool
+            .global_admitted
+            .store(true, std::sync::atomic::Ordering::Release);
     }
     if explicit {
         automatic.trigger = "graph_entry";

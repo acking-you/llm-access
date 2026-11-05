@@ -104,6 +104,14 @@ pub async fn dispatch_codex_proxy(
         .extensions()
         .get::<super::super::StructuredReviewContext>()
         .cloned();
+    let review_key_permit = request
+        .extensions()
+        .get::<super::super::structured_review_kiro::ReviewKeyPermit>()
+        .cloned();
+    let review_kiro_attempt = request
+        .extensions()
+        .get::<super::super::structured_review_kiro::KiroReviewAttempt>()
+        .cloned();
     let cpa_caller_credential = request
         .extensions()
         .get::<super::super::CodexCallerCredential>()
@@ -137,6 +145,12 @@ pub async fn dispatch_codex_proxy(
     if let Some(context) = structured_review_context.as_ref() {
         usage_meta.routing_diagnostics_json =
             Some(structured_review_routing_diagnostics(context).to_string());
+    }
+    if let Some(attempt) = &review_kiro_attempt {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &json!({"review_kiro_attempt":attempt}).to_string(),
+        );
     }
     if let Some(automatic) = request
         .extensions()
@@ -848,7 +862,7 @@ pub async fn dispatch_codex_proxy(
         Ok(method) => method,
         Err(_) => return (StatusCode::METHOD_NOT_ALLOWED, "unsupported method").into_response(),
     };
-    let key_permit = match if graph_admitted.is_some() {
+    let key_permit = match if graph_admitted.is_some() || review_key_permit.is_some() {
         // The request-wide graph permit is held across every segment and stream.
         // Native lifecycle code still owns a separate, unlimited local permit.
         request_limiter.try_acquire(format!("graph-native:{}", key.key_id), None, None)
@@ -917,7 +931,11 @@ pub async fn dispatch_codex_proxy(
     let mut recovered_request = prepared.clone();
     let mut required_retry_route = None::<(String, String)>;
     let mut attempt_count = 0_usize;
-    let local_global_admitted = AtomicBool::new(false);
+    let local_global_admitted = AtomicBool::new(
+        review_kiro_attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.global_admitted),
+    );
     let global_admitted = automatic
         .as_ref()
         .map(|request| &request.pool.global_admitted)

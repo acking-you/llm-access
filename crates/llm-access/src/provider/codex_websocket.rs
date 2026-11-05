@@ -2082,9 +2082,9 @@ impl WebsocketReviewDenied {
             Self::ReviewError(response) => {
                 // The HTTP upgrade has completed: carry the terminal HTTP
                 // status and retry hint in a Responses websocket error event.
-                let body = serde_json::from_slice::<Value>(&response.body).ok();
-                let error = body.as_ref().and_then(|body| body.get("error")).cloned()
-                    .unwrap_or_else(|| json!({"type":"rate_limit_error", "message":String::from_utf8_lossy(&response.body)}));
+                let body = serde_json::from_str::<Value>(&response.public_body())
+                    .expect("public review error JSON");
+                let error = body["error"].clone();
                 let mut event =
                     json!({"type":"error", "status":response.status.as_u16(), "error":error});
                 if let Some(value) = response
@@ -2170,16 +2170,13 @@ async fn enforce_websocket_content_review(
             })
         },
         CodexContentGate::ReviewFailed {
-            review_id,
+            review_id: _,
             failure,
             diagnostics,
         } => {
             capture_websocket_review_diagnostics(meta, Some(diagnostics));
             if let Some(response) = &failure.terminal_response {
-                super::usage_meta::capture_response_body(
-                    meta,
-                    &String::from_utf8_lossy(&response.body),
-                );
+                super::usage_meta::capture_response_body(meta, &response.public_body());
             }
             record_websocket_review_rejection(
                 control_store,
@@ -2195,9 +2192,7 @@ async fn enforce_websocket_content_review(
                 return Some(WebsocketReviewDenied::ReviewError(response));
             }
             Some(WebsocketReviewDenied::Local {
-                message: format!(
-                    "Content review is temporarily unavailable. Review id: {review_id}."
-                ),
+                message: super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE.into(),
                 error_type: "gateway_error",
             })
         },
@@ -2547,6 +2542,27 @@ fn prepare_websocket_account_retry(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn websocket_review_error_hides_internal_detail_and_keeps_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, "17".parse().expect("retry header"));
+        let error = super::super::structured_review::ReviewErrorResponse {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers,
+            body: Bytes::from_static(br#"{"error":{"message":"kiro internal route"}}"#),
+        };
+        let DownstreamMessage::Text(text) =
+            WebsocketReviewDenied::ReviewError(Box::new(error)).into_message()
+        else {
+            panic!("expected websocket error");
+        };
+        let event: Value = serde_json::from_str(text.as_str()).expect("websocket JSON");
+        assert_eq!(event["status"], 429);
+        assert_eq!(event["headers"]["retry-after"], "17");
+        assert_eq!(event["error"]["code"], "rate_limit_exceeded");
+        assert!(!event.to_string().to_ascii_lowercase().contains("kiro"));
+    }
+
     #[test]
     fn websocket_instruction_cleanup_precedes_request_preparation() {
         let billing = "x-anthropic-billing-header: cc_version=2.1.153; cch=test;";

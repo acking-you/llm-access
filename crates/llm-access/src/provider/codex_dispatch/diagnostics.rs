@@ -528,17 +528,16 @@ pub(super) async fn reject_codex_content_review_failure(
         diagnostics = %failure.diagnostics,
         "Codex content review failed closed"
     );
-    let public_message =
-        format!("Content review is temporarily unavailable. Review id: {}.", failure.review_id);
+    let public_message = super::super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE;
     let status = failure.failure.status();
     merge_routing_diagnostics_json(meta, &failure.diagnostics.to_string());
     capture_client_request_body_json(meta, body);
     capture_error_message(meta, &failure.failure.message);
     meta.capture_error_class(failure.failure.kind);
     if let Some(response) = &failure.failure.terminal_response {
-        capture_response_body(meta, &String::from_utf8_lossy(&response.body));
+        capture_response_body(meta, &response.public_body());
     } else {
-        capture_error_body(meta, &codex_surface_error_body(endpoint, status, &public_message));
+        capture_error_body(meta, &codex_surface_error_body(endpoint, status, public_message));
     }
     record_codex_preflight_failure(CodexPreflightFailureRecord {
         control_store,
@@ -553,7 +552,7 @@ pub(super) async fn reject_codex_content_review_failure(
     })
     .await;
     failure.failure.terminal_response.map_or_else(
-        || codex_surface_error_response(endpoint, status, &public_message),
+        || codex_surface_error_response(endpoint, status, public_message),
         |response| response.into_response(),
     )
 }

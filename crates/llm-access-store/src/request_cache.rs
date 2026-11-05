@@ -619,9 +619,10 @@ mod codex_image_cache_tests {
 }
 
 impl RequestCache {
-    // v5: migration 0113 assigns provider-specific reasoning modes.
-    // Reload policy instead of guessing the mode from old auth entries.
-    const AUTH_CACHE_NAMESPACE: &str = "auth:v5";
+    // v6: review selectors extend the strict fallback object. Older binaries
+    // must neither read these auth entries nor overwrite them without the
+    // selector; reload from the authoritative control store instead.
+    const AUTH_CACHE_NAMESPACE: &str = "auth:v6";
     #[cfg(feature = "duckdb-runtime")]
     // v3: segment totals gained credit_total / credit_missing_events.
     const USAGE_CATALOG_CACHE_NAMESPACE: &str = "usage:catalog:v3";
@@ -629,8 +630,8 @@ impl RequestCache {
     // Older independently deployed services can still mirror pre-migration
     // runtime records; never reuse those entries after the migration.
     const RUNTIME_CONFIG_CACHE_NAMESPACE: &str = "runtime:config:v14";
-    // v7: request snapshots must include the migrated reasoning mode.
-    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v7";
+    // v8: snapshots embed the same strict fallback object as auth entries.
+    const REQUEST_SNAPSHOT_CACHE_NAMESPACE: &str = "req:v8";
 
     pub(crate) fn new(config: RequestCacheConfig) -> anyhow::Result<Self> {
         let connection = RequestCacheConnection::new(&config.url)?;
@@ -1369,10 +1370,10 @@ mod tests {
         })
         .expect("build request cache");
 
-        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v5:secret-hash".to_string());
+        assert_eq!(cache.auth_key("secret-hash"), "llma:test:auth:v6:secret-hash".to_string());
         assert_eq!(
             cache.request_snapshot_key("codex", "key-1"),
-            "llma:test:req:v7:codex:key-1".to_string()
+            "llma:test:req:v8:codex:key-1".to_string()
         );
         assert_eq!(
             cache.account_view_key("kiro", "acct-1", "core"),
@@ -1446,7 +1447,10 @@ mod tests {
             quota_billable_limit: 1234,
             billable_tokens_used: 321,
             moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
+            codex_fallback: llm_access_core::store::CodexFallbackConfig {
+                review_kiro_key_id: Some("kiro-key-review".into()),
+                ..Default::default()
+            },
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),

@@ -62,6 +62,7 @@ mod route_selection;
 mod state;
 mod stream_guards;
 mod structured_review;
+mod structured_review_kiro;
 mod structured_review_session;
 mod usage_meta;
 mod util;
@@ -355,6 +356,9 @@ pub struct ProviderState {
 pub struct ProviderDispatchDeps {
     route_store: Arc<dyn ProviderRouteStore>,
     control_store: Arc<dyn ControlStore>,
+    // Nested review usage belongs to its own key and must not consume the
+    // outer request's usage reservation or overwrite its terminal record.
+    independent_control_store: Arc<dyn ControlStore>,
     geoip: GeoIpResolver,
     admin_config_store: Arc<dyn AdminConfigStore>,
     kiro_cache_simulator: Arc<KiroCacheSimulator>,

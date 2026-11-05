@@ -103,11 +103,49 @@ main-model RPM. They do not add Claude-specific diagnostics. Cache-write usage
 is attached to each attempt before aggregation, preserving previous entries for
 the same model and entries belonging to other accounts.
 
-Thinking Guard's operational backend remains its configured Codex review route.
-Selecting Kiro in production additionally requires explicit account admission
-before the main-model route is chosen and usage handling for guard-rejected
-requests. This refactor provides the reusable client and compatible policy; it
-does not add an operator backend selector or silently change that route.
+The configured Codex review key may opt into a native first node by setting
+`codex_fallback.review_kiro_key_id` to an active, private Kiro key. Its account
+selection uses that key's authorized Kiro pool. The key must have moderation,
+Thinking Guard, and synthetic Claude approvals disabled. `permission-classifier`
+remains an internal model and is not accepted as a public model name. The
+selector affects only internal structured reviews, not regular requests made
+with the Codex key. It applies the existing four-way Thinking Guard policy and
+the existing Codex content policy, including its hard decision invariant.
+
+The review key's concurrency and pacing permit spans the native attempt and
+its existing Codex/managed fallback chain. The native attempt is subject to
+the dedicated Kiro key and account permits, the shared global request limit,
+and a per-node deadline of at most ten seconds. An unavailable account, invalid
+decision, refusal, or timeout advances to the previous review chain; none is
+treated as an allow. A global admission rejection remains terminal. The
+admission already consumed by a native attempt is reused by a subsequent
+Codex node. Public review errors contain a generic message; statuses and retry
+headers remain intact, while internal attempt details stay in Usage.
+
+The native review has one Usage record charged to the Kiro key and its actual
+account. Its diagnostics identify the source and review key; the separate
+review-key record links to that event and does not charge the same tokens or
+credits again. Failed, partially observed, and cancelled attempts retain their
+observed or explicitly missing usage. A bounded detached task completes the
+accounting if the source client disconnects. The selector is persisted in a
+separate control column, leaving the older fallback JSON readable by the
+independently deployed provider services. Versioned auth and request-snapshot
+cache keys keep older processes from overwriting the new selector with an older
+payload. Removing the selector restores the previous chain.
+
+An isolated live probe on 2026-11-05 returned the expected five Thinking Guard
+decisions (including precedence) and three Codex content decisions, after one
+content probe encountered a transient upstream failure. These probes used an
+in-memory test ledger and did not write production Usage; deployed accounting
+must be checked separately with real reviewed traffic.
+
+The intended production pairing is the existing private Codex review key
+`kiro-thinking-guard-review` (`llm-key-70291ccd3cd2481d947298f2e3a921eb`)
+and the dedicated private Kiro pool key `kiro-thinking-guard-review-pool`
+(`kiro-key-fead81ecaab94a6f8713fcd06edb5941`). Before enabling the selector,
+verify that the pool key is active and its moderation, Thinking Guard, and
+Claude auto approval settings are all disabled. Preserve the review key's
+existing fallback graph and limits when adding the selector.
 
 Native runtime error events and unexpected tool events invalidate the decision
 even if the stream also contains SAFE text and a terminal meter. The client
@@ -206,6 +244,7 @@ control configuration. A fixture pass alone does not establish live stability.
 | `provider/kiro_decision.rs` | Reusable typed decision execution, retries, stream validation and attempt ledger |
 | `provider/kiro_decision/accounting.rs` | Protocol-independent response and account/model usage aggregation |
 | `provider/structured_review.rs` | Shared structured policy instructions and strict parsing |
+| `provider/structured_review_kiro.rs` | Optional native first node, admission, accounting, and fallback correlation |
 | `provider/kiro_safeguards/transcript.rs` | IDE-budgeted evidence selection and whole proposed action |
 | `provider/kiro_dispatch.rs` | Direct classifier transport and exemption from local RPM reservations |
 | `provider/kiro_claude_auto.rs` | Strict legacy XML request detection |

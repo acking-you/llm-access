@@ -101,7 +101,7 @@ impl CodexContentRisk {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CodexContentDecision {
+pub(super) struct CodexContentDecision {
     outcome: CodexContentOutcome,
     risk_level: CodexContentRisk,
     policy_relevant_action: bool,
@@ -129,7 +129,8 @@ struct CodexContentDecision {
 ///        low-risk passive text       action / context / framing
 ///              allow                  hard invariant → block
 /// ```
-struct CodexContentReviewPolicy;
+#[derive(Clone, Copy)]
+pub(super) struct CodexContentReviewPolicy;
 
 impl StructuredReviewPolicy for CodexContentReviewPolicy {
     type Decision = CodexContentDecision;
@@ -183,6 +184,19 @@ impl StructuredReviewPolicy for CodexContentReviewPolicy {
 
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
         enforce_policy_invariants(decision)
+    }
+
+    fn decision_diagnostics(&self, decision: &Self::Decision) -> Value {
+        json!({
+            "review_outcome": decision.outcome.as_str(),
+            "review_action": decision.outcome.as_str(),
+            "review_risk_level": decision.risk_level.as_str(),
+            "review_policy_relevant_action": decision.policy_relevant_action,
+            "review_suspicious_operational_context": decision.suspicious_operational_context,
+            "review_self_declared_safe_context": decision.self_declared_safe_context,
+            "review_policy_override": decision.policy_override_applied,
+            "review_rationale": decision.rationale.chars().take(512).collect::<String>(),
+        })
     }
 }
 

@@ -1228,6 +1228,7 @@ pub(super) struct RecordingControlStore {
     codex_fallback: Mutex<llm_access_core::store::CodexFallbackConfig>,
     review_codex_fallback_enabled: AtomicBool,
     review_codex_fallback: Mutex<Option<llm_access_core::store::CodexFallbackConfig>>,
+    review_key_min_start_interval_ms: AtomicUsize,
     codex_account_rpm_exempt: AtomicBool,
     kiro_thinking_guard_enabled: AtomicBool,
     kiro_context_compaction_enabled: AtomicBool,
@@ -1284,6 +1285,7 @@ impl ControlStore for RecordingControlStore {
             "codex-secret" => ("key-usage", "usage-key", "codex", "openai"),
             "codex-logging-secret" => ("key-usage-logging", "usage-logging-key", "codex", "openai"),
             "valid-secret" => ("key-kiro-usage", "kiro-usage-key", "kiro", "anthropic"),
+            "kiro-review-secret" => ("key-kiro-review", "kiro-review-key", "kiro", "anthropic"),
             "review-secret" => ("review-key", "review-key", "codex", "openai"),
             _ => return Ok(None),
         };
@@ -1303,7 +1305,9 @@ impl ControlStore for RecordingControlStore {
         }
         Ok(Some(AuthenticatedKey {
             request_max_concurrency: Some(1),
-            request_min_start_interval_ms: None,
+            request_min_start_interval_ms: (secret == "review-secret")
+                .then(|| self.review_key_min_start_interval_ms.load(Ordering::SeqCst) as u64)
+                .filter(|interval| *interval > 0),
             key_id: key_id.to_string(),
             key_name: key_name.to_string(),
             provider_type: provider_type.to_string(),
@@ -1323,7 +1327,8 @@ impl ControlStore for RecordingControlStore {
             codex_full_request_logging_enabled: secret == "codex-logging-secret",
             codex_account_rpm_exempt: self.codex_account_rpm_exempt.load(Ordering::SeqCst),
             kiro_low_load_routing_enabled: true,
-            kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
+            kiro_thinking_guard_enabled: secret != "kiro-review-secret"
+                && self.kiro_thinking_guard_enabled.load(Ordering::SeqCst),
             kiro_context_compaction_enabled: self
                 .kiro_context_compaction_enabled
                 .load(Ordering::SeqCst),

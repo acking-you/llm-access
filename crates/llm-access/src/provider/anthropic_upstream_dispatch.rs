@@ -959,7 +959,7 @@ async fn enforce_direct_anthropic_moderation(
             usage_meta.capture_error_class(failure.kind);
             capture_error_message(&mut usage_meta, &message);
             if let Some(response) = &failure.terminal_response {
-                capture_response_body(&mut usage_meta, &String::from_utf8_lossy(&response.body));
+                capture_response_body(&mut usage_meta, &response.public_body());
             }
             if let Err(error) = record_kiro_selection_failure(KiroSelectionFailureRecord {
                 control_store: deps.control_store.as_ref(),
@@ -974,7 +974,13 @@ async fn enforce_direct_anthropic_moderation(
                 tracing::warn!(%error, "failed to record direct Anthropic review rejection");
             }
             DirectAnthropicModerationOutcome::Handled(failure.terminal_response.map_or_else(
-                || kiro_json_error(status, "api_error", &message),
+                || {
+                    kiro_json_error(
+                        status,
+                        "api_error",
+                        super::structured_review::PUBLIC_REVIEW_ERROR_MESSAGE,
+                    )
+                },
                 |response| response.into_response(),
             ))
         },
