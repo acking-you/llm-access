@@ -177,6 +177,52 @@ zero billable tokens. The dedicated key and the actual account rollups both
 reflected the charges. The temporary source key was removed after the probes.
 This small sample verifies the route and accounting, not a long-term 504 rate.
 
+On 2026-11-07 the three previously selected accounts were disabled, so the
+native first node had no route. The dedicated review pool key's explicit
+account list was cleared; its automatic selection now uses the ordinary active
+Kiro pool, subject to the existing account and key limits. The review-key
+selector and previous fallback targets were preserved.
+
+Four isolated production smoke requests after this change exercised the four
+Thinking Guard outcomes. All returned HTTP 200 with the expected outcomes, but
+all four reached the previous review chain: the native node timed out once and
+returned an upstream error three times. Its recorded attempts include multiple
+HTTP 400 responses with `INVALID_MODEL_ID`; the ten-second node deadline and
+five-account budget remain in effect. For example, account `laohan34` had a
+successful `claude-opus-5.5` request while the classifier request returned this
+error. Ordinary model availability therefore does not establish availability
+of the distinct internal classifier. The temporary source key used for the
+smoke requests was deleted. These checks do not establish that the native
+first node has recovered or that future reviews will avoid fallback.
+
+The locally inspected IDE 1.4.62 bundle constructs the classifier with model
+ID `permission-classifier`, uses the native Runtime request when its classifier
+client has no feature registry, and classifies `INVALID_MODEL_ID` as model not
+found. Its classifier mode defaults to off unless enabled. The current official
+stable IDE 1.4.121, published 2026-11-06, retains that model ID and error
+classification. Its Auto Mode setup can enable the classifier, and its
+transport selector has a separate `create_response_api_auxiliary` gate: both
+that gate and `create_response_api` must select `create_response` for an
+auxiliary call to take that path. The classifier call shown in the bundle
+passes no feature registry explicitly, so the existence of this gate alone does
+not prove that this call uses Responses. A normalized comparison of all 88
+Runtime Smithy definitions found no changes from 1.4.62 to 1.4.121. The client
+source does not establish why the upstream rejects a particular account's
+classifier request; account entitlement, upstream rollout, and request-specific
+behavior require separate evidence.
+
+Isolated upstream probes of `laohan34` returned `INVALID_MODEL_ID` with the
+1.4.62 user agent, the 1.4.121 user agent, and the 1.4.121 user agent plus the
+new mode-identifier header. A separate sample of 15 active accounts returned
+eight `INVALID_MODEL_ID` responses and seven HTTP 429 responses; none succeeded.
+These direct probes did not pass through the production Usage ledger. They are
+a bounded sample, not a conclusion about every account or the cause of each
+429. The sole active Free account was tested separately and also returned
+`INVALID_MODEL_ID`, so the available evidence does not isolate the issue to
+the Student tier. The 1.4.121 archive was retrieved from the official
+distribution endpoint; its detached signature verified against the downloaded
+signing certificate.
+
 Native runtime error events and unexpected tool events invalidate the decision
 even if the stream also contains SAFE text and a terminal meter. The client
 retains any known usage and reports a typed failure. Refusal, truncation and malformed decisions are terminal. An explicit retryable
