@@ -99,6 +99,26 @@ pub(super) async fn validate_graph_services(
     state: &HttpState,
     policy: &core_store::CodexFallbackConfig,
 ) -> Result<(), AdminHttpError> {
+    if let Some(key_id) = policy.review_opencode_key_id.as_deref() {
+        let key = state
+            .admin_key_store
+            .get_admin_key(key_id)
+            .await
+            .map_err(|_| internal_error("Failed to validate OpenCode review key"))?
+            .ok_or_else(|| bad_request("OpenCode review key does not exist"))?;
+        if key.provider_type != core_store::PROVIDER_OPENCODE
+            || key.status != KEY_STATUS_ACTIVE
+            || key.public_visible
+            || key.moderation_enabled
+            || key.codex_full_request_logging_enabled
+            || key.kiro_full_request_logging_enabled
+        {
+            return Err(bad_request(
+                "OpenCode review key must be active and private, with moderation and request \
+                 logging disabled",
+            ));
+        }
+    }
     if let Some(key_id) = policy.review_kiro_key_id.as_deref() {
         let key = state
             .admin_key_store

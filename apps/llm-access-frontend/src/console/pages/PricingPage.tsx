@@ -14,7 +14,7 @@ import type { JsonObject } from "../model";
 import { listAt, numberValue, text } from "../model";
 
 interface PriceDraft {
-  provider: "codex" | "kiro" | "cursor" | "antigravity";
+  provider: "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
   model: string;
   input: string;
   cachedInput: string;
@@ -101,7 +101,7 @@ export function PricingPage() {
   const edit = (row: JsonObject) => {
     setEditingKey(`${text(row.provider_type)}:${text(row.model)}`);
     setDraft({
-      provider: text(row.provider_type, "codex") === "kiro" ? "kiro" : text(row.provider_type, "codex") === "cursor" ? "cursor" : text(row.provider_type) === "antigravity" ? "antigravity" : "codex",
+      provider: text(row.provider_type, "codex") === "kiro" ? "kiro" : text(row.provider_type, "codex") === "cursor" ? "cursor" : text(row.provider_type) === "antigravity" ? "antigravity" : text(row.provider_type) === "opencode" ? "opencode" : "codex",
       model: text(row.model, ""),
       input: priceText(row.input_price_per_million_usd),
       cachedInput: priceText(row.cached_input_price_per_million_usd),
@@ -185,7 +185,7 @@ export function PricingPage() {
 
       <Panel title={editingKey ? `编辑 ${draft.model}` : "新增模型价格"}>
         <form className="console-pricing-form" onSubmit={(event) => void save(event)}>
-          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as "codex" | "kiro" | "cursor" | "antigravity" })}><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></label>
+          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as "codex" | "kiro" | "cursor" | "antigravity" | "opencode" })}><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></label>
           <label className="console-form-field"><span>模型 ID</span><input required disabled={editingKey !== null} value={draft.model} placeholder="gpt-5.6-sol" onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
           <label className="console-form-field"><span>非缓存输入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.input} onChange={(event) => setDraft({ ...draft, input: event.target.value })} /></label>
           <label className="console-form-field"><span>缓存读取 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cachedInput} onChange={(event) => setDraft({ ...draft, cachedInput: event.target.value })} /></label>

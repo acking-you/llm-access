@@ -62,6 +62,12 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         )
         .await
         .expect("usage");
+    // The fixture replays the older migration on an already-current test
+    // schema. Remove the later provider's seeded row to reproduce its input.
+    client
+        .batch_execute("DELETE FROM llm_model_token_prices WHERE provider_type='opencode';")
+        .await
+        .expect("restore pre-OpenCode price fixture");
     client
         .batch_execute(include_str!(
             "../../../../llm-access-migrations/migrations/postgres/0092_antigravity_control_plane.\
@@ -69,6 +75,13 @@ async fn antigravity_migration_keeps_secrets_totals_and_disjoint_routes() {
         ))
         .await
         .expect("migration");
+    // Restore the current provider constraints and seed for subsequent tests.
+    client
+        .batch_execute(include_str!(
+            "../../../../llm-access-migrations/migrations/postgres/0126_opencode_control_plane.sql"
+        ))
+        .await
+        .expect("restore current provider migration");
     let key = repo
         .get_admin_key("ag-owned")
         .await

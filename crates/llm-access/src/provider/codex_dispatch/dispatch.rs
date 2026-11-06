@@ -112,6 +112,10 @@ pub async fn dispatch_codex_proxy(
         .extensions()
         .get::<super::super::structured_review_kiro::KiroReviewAttempt>()
         .cloned();
+    let review_opencode_attempt = request
+        .extensions()
+        .get::<super::super::structured_review_opencode::OpenCodeReviewAttempt>()
+        .cloned();
     let cpa_caller_credential = request
         .extensions()
         .get::<super::super::CodexCallerCredential>()
@@ -150,6 +154,12 @@ pub async fn dispatch_codex_proxy(
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &json!({"review_kiro_attempt":attempt}).to_string(),
+        );
+    }
+    if let Some(attempt) = &review_opencode_attempt {
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &json!({"review_opencode_attempt":attempt}).to_string(),
         );
     }
     if let Some(automatic) = request
@@ -934,7 +944,10 @@ pub async fn dispatch_codex_proxy(
     let local_global_admitted = AtomicBool::new(
         review_kiro_attempt
             .as_ref()
-            .is_some_and(|attempt| attempt.global_admitted),
+            .is_some_and(|attempt| attempt.global_admitted)
+            || review_opencode_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.global_admitted),
     );
     let global_admitted = automatic
         .as_ref()

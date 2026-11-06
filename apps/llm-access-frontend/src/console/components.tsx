@@ -1015,6 +1015,9 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     const set = (next: JsonValue) => props.onChange(updateNested(props.value, path, next));
     const initial = valueAtPath(props.initialValue, path);
     if (key === "auth_json") {
+      if (isObject(props.value) && props.value.upstream_provider === "opencode" && isObject(value)) {
+        return <label className="console-form-field" key={path.join(".")}><span>OpenCode personal key</span><input type="password" autoComplete="off" value={text(value.access_token, "")} onChange={(event) => set({ ...value, access_token: event.target.value })} /><small>凭据不会显示在账号列表中。</small></label>;
+      }
       return <StructuredJsonField key={path.join(".")} label="完整 auth.json" value={value} onChange={set} />;
     }
     if (key === "reasoning_mode") return <label className="console-form-field" key={path.join(".")}><span>思考策略</span><select value={typeof value === "string" ? value : "default"} onChange={event => set(event.target.value)}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>限制上限保留更低等级和关闭思考，将更高等级与预算降低到 Key 上限，默认 medium；仅作默认值保留客户端等级、预算和关闭思考；跟随客户端不补充等级；强制覆盖替换所有思考设置。</small></label>;

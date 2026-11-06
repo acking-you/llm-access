@@ -1423,15 +1423,17 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
             let mut last_prune_at = None;
             loop {
                 let config = usage_flush_config(&replay_config.read().expect("usage config"));
-                tokio::select! {
-                    _ = replay_ready.notified() => {},
-                    _ = time::sleep(config.flush_interval) => {},
-                    _ = writer_done_rx.changed() => {},
+                if !*writer_done_rx.borrow() {
+                    tokio::select! {
+                        _ = replay_ready.notified() => {},
+                        _ = time::sleep(config.flush_interval) => {},
+                        _ = writer_done_rx.changed() => {},
+                    }
                 }
                 retry.reenable_if_ready(Instant::now());
-                loop {
-                    let before = replay_backlog.sealed_file_count().unwrap_or(0);
-                    if before == 0 || retry.retry_suspended(Instant::now()) {
+                let mut stalled = false;
+                while let Some(before) = replay_backlog.oldest_sealed_path().ok().flatten() {
+                    if retry.retry_suspended(Instant::now()) {
                         break;
                     }
                     flush_rollup_backlog(
@@ -1452,7 +1454,12 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
                         "shared usage rollup replay failed",
                     )
                     .await;
-                    if replay_backlog.sealed_file_count().unwrap_or(before) >= before {
+                    // A producer can seal another batch while this one is
+                    // applied, leaving the file count unchanged despite
+                    // successful progress. Compare the actual oldest file.
+                    if replay_backlog.oldest_sealed_path().ok().flatten().as_ref() == Some(&before)
+                    {
+                        stalled = true;
                         break;
                     }
                 }
@@ -1464,7 +1471,14 @@ fn spawn_usage_event_flusher(parts: UsageEventFlusherParts) -> Arc<UsageEventFlu
                 )
                 .await;
                 if *writer_done_rx.borrow() {
-                    break;
+                    // The writer may have sealed its final batch between our
+                    // previous scan and its completion notification.
+                    if stalled
+                        || retry.retry_suspended(Instant::now())
+                        || replay_backlog.sealed_file_count().unwrap_or(0) == 0
+                    {
+                        break;
+                    }
                 }
             }
         })

@@ -1,0 +1,35 @@
+[package]
+name = "llm-access-opencode-gateway"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "llm-access-opencode-gateway"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+llm-access = { path = "../llm-access", default-features = false }
+llm-access-core = { path = "../llm-access-core" }
+llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
+llm-access-opencode = { path = "../llm-access-opencode" }
+llm-access-support = { path = "../llm-access-support" }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+llm-access-store = { path = "../llm-access-store" }
+llm-usage-journal = { path = "../llm-usage-journal" }
+sha2 = { workspace = true }
+tempfile = "3"

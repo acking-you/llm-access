@@ -1204,5 +1204,9 @@ pub(crate) fn antigravity_admin_router(state: ManagedAccountAdminState) -> axum:
     managed_accounts::antigravity_router(state)
 }
 
+pub(crate) fn opencode_admin_router(state: ManagedAccountAdminState) -> axum::Router {
+    managed_accounts::opencode_router(state)
+}
+
 #[cfg(test)]
 mod tests;

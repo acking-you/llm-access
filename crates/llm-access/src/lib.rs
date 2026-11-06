@@ -236,6 +236,11 @@ pub fn antigravity_admin_router(state: ManagedAccountAdminState) -> Router {
     admin::antigravity_admin_router(state)
 }
 
+/// Build the scoped OpenCode key, account, group and usage admin surface.
+pub fn opencode_admin_router(state: ManagedAccountAdminState) -> Router {
+    admin::opencode_admin_router(state)
+}
+
 /// Run `llm-access` from process arguments.
 pub fn run_from_env() -> anyhow::Result<()> {
     match CliCommand::parse(std::env::args_os())? {

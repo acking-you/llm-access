@@ -32,7 +32,11 @@ impl PostgresControlRepository {
             },
             ProviderType::Cursor => {
                 "SELECT EXISTS(SELECT 1 FROM llm_managed_accounts WHERE account_id = $1 AND \
-                 upstream_provider <> 'antigravity') AS exists"
+                 upstream_provider IN ('cursor', 'grok', 'grok_bot')) AS exists"
+            },
+            ProviderType::Opencode => {
+                "SELECT EXISTS(SELECT 1 FROM llm_managed_accounts WHERE account_id = $1 AND \
+                 upstream_provider = 'opencode') AS exists"
             },
         };
         let row = query(sql)

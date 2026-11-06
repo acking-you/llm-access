@@ -812,6 +812,7 @@ impl AdminProxyStore for EmptyAdminProxyStore {
             latest_codex_check: None,
             latest_kiro_check: None,
             latest_cursor_check: None,
+            latest_opencode_check: None,
             traffic_snapshot: None,
         })
     }

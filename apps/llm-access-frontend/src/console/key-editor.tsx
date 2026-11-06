@@ -160,7 +160,7 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
     fixed_account_name: draft.fixedAccountName || null,
     auto_account_names: draft.autoAccountNames,
     moderation_enabled: draft.moderationEnabled,
-    ...(provider !== "cursor" && provider !== "antigravity" ? {
+    ...(provider !== "cursor" && provider !== "antigravity" && provider !== "opencode" ? {
       moderation_fallback_enabled: draft.moderationFallbackEnabled,
     } : {}),
     ...(provider === "codex" ? {
@@ -451,7 +451,7 @@ export function KeyEditor(props: KeyEditorProps) {
         {draft.routeStrategy === "auto" && !draft.accountGroupId ? <AccountPicker accounts={props.accounts} value={draft.autoAccountNames} onChange={(autoAccountNames) => update({ autoAccountNames })} /> : null}
       </section>
 
-      {props.provider !== "cursor" && props.provider !== "antigravity" ? <section className="console-key-section">
+      {props.provider !== "cursor" && props.provider !== "antigravity" && props.provider !== "opencode" ? <section className="console-key-section">
         <div className="console-section-head"><div><h3>模型映射与偏好</h3><p>每条规则独立编辑，目标模型、账号组和直连通道均可从现有资源选择。</p></div></div>
         <div className="console-key-mapping-stack">
           <MappingEditor title="模型名称映射" description="将客户端模型名映射到实际模型。" value={draft.modelNameMap} valueOptions={modelOptions} onChange={(modelNameMap) => update({ modelNameMap })} />
@@ -474,7 +474,7 @@ export function KeyEditor(props: KeyEditorProps) {
             description={props.provider === "codex" ? "对命中审核规则的请求进行 AI 复核。关闭后跳过请求内容审核；已有会话封禁需单独解除。" : "对该 Key 启用正式审核策略。"}
             onChange={(moderationEnabled) => update({ moderationEnabled })}
           />
-          {props.provider !== "cursor" && props.provider !== "antigravity" ? (
+          {props.provider !== "cursor" && props.provider !== "antigravity" && props.provider !== "opencode" ? (
             <ToggleField
               checked={draft.moderationFallbackEnabled}
               label="审核拒绝后按顺序回退"

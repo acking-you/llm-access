@@ -19,6 +19,9 @@ pub struct CodexFallbackConfig {
     /// this Codex key's ordinary review chain. This never affects inference.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_kiro_key_id: Option<String>,
+    /// Optional OpenCode key for the first Kiro Thinking Guard review node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_opencode_key_id: Option<String>,
     /// Explicit graph mode. Legacy targets must be empty when a graph is set.
     pub graph: Option<super::FallbackGraph>,
     /// Legacy explicit fallback opt-in. This never bypasses Codex account
@@ -37,6 +40,7 @@ impl Default for CodexFallbackConfig {
     fn default() -> Self {
         Self {
             review_kiro_key_id: None,
+            review_opencode_key_id: None,
             graph: None,
             enabled: false,
             first_output_timeout_seconds: Some(10),
@@ -79,6 +83,23 @@ impl CodexFallbackConfig {
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
             {
                 return Err("review_kiro_key_id requires a valid Kiro key id on a Codex key");
+            }
+        }
+        self.review_opencode_key_id = self
+            .review_opencode_key_id
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(id) = &self.review_opencode_key_id {
+            if provider != "codex"
+                || id.len() > 200
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            {
+                return Err(
+                    "review_opencode_key_id requires a valid OpenCode key id on a Codex key"
+                );
             }
         }
         if self

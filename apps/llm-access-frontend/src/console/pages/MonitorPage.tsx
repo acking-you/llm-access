@@ -170,7 +170,7 @@ export function MonitorPage() {
 
       <Toolbar>
         <label className="console-compact-field"><span>时间范围</span><select value={windowKey} onChange={(event) => setWindowKey(event.target.value)}>{Object.keys(WINDOWS).map((key) => <option key={key}>{key}</option>)}</select></label>
-        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option></select></label>
+        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></label>
         <label className="console-compact-field"><span>Source</span><select value={source} onChange={(event) => setSource(event.target.value)}><option value="all">全部</option><option value="journal">Journal</option><option value="analytics">Analytics</option></select></label>
         <label className="console-compact-field"><span>Proxy ID</span><input value={proxyConfigId} onChange={(event) => setProxyConfigId(event.target.value)} placeholder="全部出口" /></label>
       </Toolbar>
@@ -180,8 +180,8 @@ export function MonitorPage() {
       <StatStrip
         loading={loading}
         items={[
-          { label: "总请求", value: compactNumber(total), hint: `${compactNumber(summary?.distinct_accounts)} 个账号`, tone: "info" },
-          { label: "成功率", value: `${successRate.toFixed(2)}%`, hint: `${compactNumber(summary?.non_ok_requests)} 非 2xx`, tone: successRate >= 99 ? "success" : "warning" },
+          { label: "Usage 记录", value: compactNumber(total), hint: "含审核及上游节点，并非来源请求数", tone: "info" },
+          { label: "记录成功率", value: `${successRate.toFixed(2)}%`, hint: `${compactNumber(summary?.non_ok_requests)} 条非 2xx 记录`, tone: successRate >= 99 ? "success" : "warning" },
           { label: "平均首字", value: <LatencyValue value={summary?.avg_first_token_ms} kind="first" variant="plain" />, hint: <><span>max</span><LatencyValue value={summary?.max_first_token_ms} kind="first" variant="plain" /></> },
           { label: "平均延迟", value: <LatencyValue value={summary?.avg_latency_ms} kind="total" variant="plain" />, hint: <><span>路由</span><LatencyValue value={summary?.avg_routing_wait_ms} kind="phase" variant="plain" /></> },
           { label: "Failover", value: compactNumber(summary?.failover_request_count), hint: `${compactNumber(summary?.total_quota_failovers)} quota hops`, tone: numberValue(summary?.failover_request_count) > 0 ? "warning" : "neutral" },

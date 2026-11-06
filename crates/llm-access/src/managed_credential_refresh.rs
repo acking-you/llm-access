@@ -29,6 +29,9 @@ impl CredentialRefreshBackend for ProviderCredentialRefreshBackend {
         credential: ManagedCredential,
         original_auth_json: &str,
     ) -> anyhow::Result<Option<ManagedCredential>> {
+        if credential.upstream == llm_access_core::store::ManagedAccountProvider::Opencode {
+            return Ok(None);
+        }
         if credential.upstream == llm_access_core::store::ManagedAccountProvider::Antigravity {
             return llm_access_antigravity_protocol::managed_auth::refresh_credential(credential)
                 .await;
@@ -190,6 +193,9 @@ fn now_ms() -> i64 {
 }
 
 fn credential_needs_refresh(credential: &ManagedCredential) -> bool {
+    if credential.upstream == llm_access_core::store::ManagedAccountProvider::Opencode {
+        return false;
+    }
     if credential.upstream == llm_access_core::store::ManagedAccountProvider::Antigravity {
         return llm_access_antigravity_protocol::managed_auth::credential_needs_refresh(credential);
     }

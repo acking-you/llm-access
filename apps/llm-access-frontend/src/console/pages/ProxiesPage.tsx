@@ -35,6 +35,7 @@ const COLUMNS: Column[] = [
   { key: "codex", label: "Codex check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_codex_check.status_code"))}<LatencyValue value={pathValue(row, "latest_codex_check.latency_ms")} kind="total" /></span> },
   { key: "kiro", label: "Kiro check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_kiro_check.status_code"))}<LatencyValue value={pathValue(row, "latest_kiro_check.latency_ms")} kind="total" /></span> },
   { key: "cursor", label: "Cursor check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_cursor_check.status_code"))}<LatencyValue value={pathValue(row, "latest_cursor_check.latency_ms")} kind="total" /></span> },
+  { key: "opencode", label: "OpenCode check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_opencode_check.status_code"))}<LatencyValue value={pathValue(row, "latest_opencode_check.latency_ms")} kind="total" /></span> },
   { key: "traffic", label: "流量", render: (row) => pathValue(row, "traffic_snapshot.totals.total_bytes") === undefined ? "not calculated" : formatBytes(pathValue(row, "traffic_snapshot.totals.total_bytes")) },
 ];
 
@@ -113,6 +114,7 @@ export function ProxiesPage() {
       <button type="button" className="icon-btn ghost" title="连通性检查" aria-label="连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)}`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/codex`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>
       <button type="button" className="icon-btn ghost" title="Kiro 连通性检查" aria-label="Kiro 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / Kiro`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/kiro`, method: "POST", template: { mode: "connectivity" } })}><Bot size={15} /></button>
       <button type="button" className="icon-btn ghost" title="Cursor/Grok 连通性检查" aria-label="Cursor/Grok 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / Cursor`, description: "Cursor/Grok 账号复用该共享代理槽位；当前检查只验证代理连通性。", path: `${mutationPath(row)}/check/cursor`, method: "POST", template: { mode: "connectivity" } })}><Cable size={15} /></button>
+      <button type="button" className="icon-btn ghost" title="OpenCode 连通性检查" aria-label="OpenCode 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / OpenCode`, description: "验证代理是否可以连接 OpenCode；不使用账号凭据。", path: `${mutationPath(row)}/check/opencode`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>
       <button type="button" className="icon-btn ghost" title="刷新流量" aria-label="刷新流量" onClick={() => setDialog({ title: `刷新 ${text(row.name)} 流量`, description: "从日志分段重算该代理的保留窗口流量快照。", path: `${mutationPath(row)}/traffic-refresh`, method: "POST", template: {} })}><RefreshCw size={15} /></button>
       <button type="button" className="icon-btn ghost" title="编辑" aria-label="编辑" onClick={() => setDialog({ title: `编辑 ${text(row.name)}`, description: "只提交改过的字段。密码留空表示不修改。", path: mutationPath(row), method: "PATCH", template: { name: row.name ?? "", proxy_url: row.proxy_url ?? "", proxy_username: row.proxy_username ?? null, proxy_password: row.proxy_password ?? null, status: row.status ?? "active" } })}><Pencil size={15} /></button>
       <button type="button" className="icon-btn danger" title="删除" aria-label="删除" disabled={!canEdit} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button>
@@ -124,7 +126,7 @@ export function ProxiesPage() {
       <PageHeader
         eyebrow="NETWORK EGRESS"
         title="代理与 Provider 绑定"
-        description="管理可复用代理槽位、Codex/Kiro/Cursor Provider 绑定、节点覆盖、连通性证据和实际传输流量。"
+        description="管理可复用代理槽位、Provider 绑定、节点覆盖、连通性证据和实际传输流量。"
         meta={<><Pill tone={canEdit ? "success" : "warning"}>{canEdit ? "core editable" : "edge override only"}</Pill><span>node: {text(pathValue(snapshot, "proxy_config_scope.node_id"))}</span></>}
         actions={<><RefreshButton loading={loading} onClick={() => void load()} /><button type="button" className="ghost" disabled={!canEdit} onClick={() => setDialog({ title: "迁移旧 Kiro 代理", description: "将运行时配置中的旧 Kiro 代理迁移为共享代理槽位；服务端会返回迁移与跳过统计。", path: "/admin/llm-gateway/proxy-configs/import-legacy-kiro", method: "POST", template: {} })}><RotateCcw size={15} />迁移旧配置</button><button type="button" className="primary" disabled={!canEdit} onClick={() => setDialog({ title: "创建代理", description: "SOCKS5 建议明确使用 socks5h:// 让 DNS 也经代理解析。", path: "/admin/llm-gateway/proxy-configs", method: "POST", template: { name: "", proxy_url: "socks5h://", proxy_username: null, proxy_password: null } })}><Plus size={15} />创建代理</button></>}
       />
@@ -133,7 +135,7 @@ export function ProxiesPage() {
 
       <StatStrip loading={loading} items={[
         { label: "代理槽位", value: compactNumber(rows.length), hint: `${active} active`, tone: "info" },
-        { label: "Provider 绑定", value: compactNumber(bindingRows.length), hint: "Codex + Kiro + Cursor" },
+        { label: "Provider 绑定", value: compactNumber(bindingRows.length), hint: "各 Provider 的默认出口" },
         { label: "窗口流量", value: formatBytes(traffic), hint: "all configured proxies" },
         { label: "编辑范围", value: canEdit ? "Core" : "Edge", hint: canEdit ? "metadata + overrides" : "node overrides", tone: canEdit ? "success" : "warning" },
       ]} />

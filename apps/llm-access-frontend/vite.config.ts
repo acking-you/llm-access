@@ -14,6 +14,8 @@ const cursorAdminTarget =
 // the main Codex service, which returns a misleading 404.
 const antigravityAdminTarget =
   process.env.LLM_ACCESS_ANTIGRAVITY_ADMIN_TARGET || "http://127.0.0.1:19195";
+const opencodeAdminTarget =
+  process.env.LLM_ACCESS_OPENCODE_ADMIN_TARGET || "http://127.0.0.1:19196";
 const aiReviewTarget = process.env.AI_REVIEW_TARGET || "http://127.0.0.1:19190";
 const monitorTarget = process.env.LLM_ACCESS_MONITOR_TARGET || "http://127.0.0.1:19092";
 const MIN_GZIP_BYTES = 1_024;
@@ -109,6 +111,7 @@ const proxy = {
   "/admin/host-monitor": streamingProxy(monitorTarget),
   "/admin/cursor-gateway": streamingProxy(cursorAdminTarget),
   "/admin/antigravity-gateway": streamingProxy(antigravityAdminTarget),
+  "/admin/opencode-gateway": streamingProxy(opencodeAdminTarget),
   "/admin": streamingProxy(llmAccessAdminTarget),
   "/healthz": llmAccessTarget,
   "/version": llmAccessTarget,

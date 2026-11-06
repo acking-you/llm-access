@@ -47,6 +47,7 @@ impl PostgresControlRepository {
             llm_access_core::store::AccountScope::All => "codex,cursor,grok,grok_bot,antigravity",
             llm_access_core::store::AccountScope::Cursor => "cursor,grok,grok_bot",
             llm_access_core::store::AccountScope::Antigravity => "antigravity",
+            llm_access_core::store::AccountScope::Opencode => "",
         }
     }
     fn ensure_oauth_scope(&self, provider: OAuthProvider) -> anyhow::Result<()> {

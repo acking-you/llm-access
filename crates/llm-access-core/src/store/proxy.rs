@@ -4,7 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    usage::ProxyTrafficTotals, PROVIDER_ANTIGRAVITY, PROVIDER_CODEX, PROVIDER_CURSOR, PROVIDER_KIRO,
+    usage::ProxyTrafficTotals, PROVIDER_ANTIGRAVITY, PROVIDER_CODEX, PROVIDER_CURSOR,
+    PROVIDER_KIRO, PROVIDER_OPENCODE,
 };
 
 /// Admin-facing projection of one reusable upstream proxy config.
@@ -47,6 +48,9 @@ pub struct AdminProxyConfig {
     /// Latest Cursor endpoint check observed from this node scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_cursor_check: Option<AdminProxyEndpointCheck>,
+    /// Latest OpenCode endpoint check observed from this node scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_opencode_check: Option<AdminProxyEndpointCheck>,
     /// Last manually refreshed traffic snapshot for this proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_snapshot: Option<AdminProxyTrafficSnapshot>,
@@ -164,7 +168,7 @@ pub struct AdminProxyBinding {
 
 /// Return the default unbound proxy binding views for supported providers.
 pub fn default_proxy_bindings() -> Vec<AdminProxyBinding> {
-    [PROVIDER_CODEX, PROVIDER_KIRO, PROVIDER_CURSOR, PROVIDER_ANTIGRAVITY]
+    [PROVIDER_CODEX, PROVIDER_KIRO, PROVIDER_CURSOR, PROVIDER_ANTIGRAVITY, PROVIDER_OPENCODE]
         .into_iter()
         .map(default_proxy_binding)
         .collect()
@@ -207,6 +211,7 @@ mod tests {
             latest_codex_check: None,
             latest_kiro_check: None,
             latest_cursor_check: None,
+            latest_opencode_check: None,
             traffic_snapshot: Some(AdminProxyTrafficSnapshot {
                 refreshed_at_ms: 1_700_000_000_000,
                 window_start_ms: 1_699_395_200_000,

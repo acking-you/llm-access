@@ -398,6 +398,8 @@ pub const PROVIDER_KIRO: &str = "kiro";
 pub const PROVIDER_CURSOR: &str = "cursor";
 /// Google Antigravity control-plane provider.
 pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
+/// OpenCode Console control-plane provider.
+pub const PROVIDER_OPENCODE: &str = "opencode";
 /// OpenAI-compatible protocol family.
 pub const PROTOCOL_OPENAI: &str = "openai";
 /// Anthropic-compatible protocol family.

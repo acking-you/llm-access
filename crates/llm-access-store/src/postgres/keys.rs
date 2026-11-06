@@ -39,8 +39,10 @@ impl PostgresControlRepository {
                     COALESCE(r.codex_account_rpm_exempt, FALSE),
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
-                 codex_fallback,
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
+                 END)::text AS codex_fallback,
                     r.request_max_concurrency, r.request_min_start_interval_ms,
                     COALESCE(r.cursor_cache_hit_rate_bps, 8000),
                     COALESCE(r.reasoning_effort, 'medium'), \
@@ -171,8 +173,10 @@ impl PostgresControlRepository {
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
-                 codex_fallback,
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
+                 END)::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
                     r.reasoning_mode::text AS reasoning_mode,
@@ -243,8 +247,10 @@ impl PostgresControlRepository {
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
-                 codex_fallback,
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
+                 END)::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
                     r.reasoning_mode::text AS reasoning_mode,
@@ -391,8 +397,10 @@ impl PostgresControlRepository {
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
-                 codex_fallback,
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
+                 END)::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
                     r.reasoning_mode::text AS reasoning_mode,
@@ -498,7 +506,9 @@ impl PostgresControlRepository {
                         r.moderation_fallback_enabled,
                         (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END) AS \
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) END) AS \
                  codex_fallback, r.cursor_cache_hit_rate_bps, r.reasoning_effort, \
                  r.reasoning_mode,
                         g.account_names_json AS group_account_names_json,
@@ -797,8 +807,10 @@ impl PostgresControlRepository {
                     r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
                  r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
-                 codex_fallback,
+                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
+                 END)::text AS codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,
                     r.reasoning_mode::text AS reasoning_mode,
@@ -848,6 +860,7 @@ impl PostgresControlRepository {
         // fields in codex_fallback. Store this new selector in its own column.
         let mut stored_fallback = route.codex_fallback.clone();
         let review_kiro_key_id = stored_fallback.review_kiro_key_id.take();
+        let review_opencode_key_id = stored_fallback.review_opencode_key_id.take();
         let stored_fallback_json = serde_json::to_string(&stored_fallback)?;
         client
             .execute(
@@ -910,13 +923,13 @@ impl PostgresControlRepository {
                  cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode, \
                  codex_strip_encrypted_content, reasoning_mode, kiro_context_compaction_enabled, \
                  kiro_low_load_routing_enabled, kiro_claude_auto_approve_enabled, \
-                 review_kiro_key_id
+                 review_kiro_key_id, review_opencode_key_id
                  ) VALUES (
                     $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
                     $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
                     $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
                     COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
-                 $36, $37, $38, $39, $40, $41, $42
+                 $36, $37, $38, $39, $40, $41, $42, $43
                  )
                  ON CONFLICT(key_id) DO UPDATE SET
                     route_strategy = EXCLUDED.route_strategy,
@@ -974,7 +987,8 @@ impl PostgresControlRepository {
                     kiro_context_compaction_enabled = EXCLUDED.kiro_context_compaction_enabled,
                     kiro_low_load_routing_enabled = EXCLUDED.kiro_low_load_routing_enabled,
                     kiro_claude_auto_approve_enabled = EXCLUDED.kiro_claude_auto_approve_enabled,
-                    review_kiro_key_id = EXCLUDED.review_kiro_key_id",
+                    review_kiro_key_id = EXCLUDED.review_kiro_key_id,
+                    review_opencode_key_id = EXCLUDED.review_opencode_key_id",
                 &[
                     &route.key_id,
                     &route.route_strategy,
@@ -1018,6 +1032,7 @@ impl PostgresControlRepository {
                     &route.kiro_low_load_routing_enabled,
                     &route.kiro_claude_auto_approve_enabled,
                     &review_kiro_key_id,
+                    &review_opencode_key_id,
                 ],
             )
             .await
@@ -1206,7 +1221,9 @@ impl AdminKeyStore for PostgresControlRepository {
                 r.moderation_fallback_enabled AS moderation_fallback_enabled,
                     (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
              r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-             jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END)::text AS \
+             jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
+             r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
+             jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) END)::text AS \
              codex_fallback,
                     r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
                     r.reasoning_effort::text AS reasoning_effort,

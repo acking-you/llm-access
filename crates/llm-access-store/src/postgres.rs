@@ -1107,6 +1107,7 @@ mod tests {
     mod key_low_load_tests;
     mod kiro_credit_usage_tests;
     mod model_catalog_tests;
+    mod opencode_control_tests;
     mod protocol_alignment_tests;
     mod rpm_exemption_tests;
     mod session_capacity_tests;

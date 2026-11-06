@@ -65,7 +65,10 @@ export type InventoryKind =
   | "cursor-groups"
   | "antigravity-keys"
   | "antigravity-groups"
-  | "antigravity-accounts";
+  | "antigravity-accounts"
+  | "opencode-keys"
+  | "opencode-accounts"
+  | "opencode-groups";
 
 interface RowAction {
   label: string;
@@ -481,6 +484,37 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       template: { name: "", upstream_provider: "antigravity", label: null, email: null, user_id: null, auth_json: { access_token: "", refresh_token: "", expires_at_ms: null, project_id: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     }],
   },
+  "opencode-keys": {
+    eyebrow: "OPENCODE ACCESS", title: "OpenCode Keys",
+    description: "管理决策请求的 Key、额度、账号绑定和并发。",
+    basePath: "/admin/opencode-gateway/keys", listKey: "keys", idField: "id",
+    columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
+    create: { label: "创建 Key", path: "/admin/opencode-gateway/keys",
+      description: "服务端生成专用 Key；创建后可配置账号组和限额。",
+      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 0, request_max_concurrency: null, request_min_start_interval_ms: null } },
+  },
+  "opencode-groups": {
+    eyebrow: "OPENCODE ROUTING", title: "OpenCode 账号组",
+    description: "选择可供 Key 使用的 OpenCode 账号。",
+    basePath: "/admin/opencode-gateway/account-groups", listKey: "groups", idField: "id",
+    patchable: true, deletable: true, columns: configsPlaceholderGroups(),
+    create: { label: "创建账号组", path: "/admin/opencode-gateway/account-groups",
+      description: "选择 OpenCode 账号池中的账号。", template: { name: "", account_names: [] } },
+  },
+  "opencode-accounts": {
+    eyebrow: "OPENCODE POOL", title: "OpenCode 账号池",
+    description: "管理 personal API key、并发、RPM 和代理。",
+    basePath: "/admin/opencode-gateway/accounts", listKey: "accounts", idField: "name",
+    supportsServerSearch: true, patchable: true, deletable: true,
+    columns: [nameColumn, statusColumn,
+      { key: "has_access_token", label: "凭据", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "已配置" : "缺失"}</Pill> },
+      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
+      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
+      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> }],
+    create: { label: "导入 personal key", path: "/admin/opencode-gateway/accounts",
+      description: "导入 OpenCode Console 的 API key；列表不会回显凭据。",
+      template: { name: "", upstream_provider: "opencode", label: null, email: null, user_id: null, auth_json: { access_token: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null } },
+  },
   "cursor-groups": {
     eyebrow: "CURSOR ROUTING",
     title: "Cursor 账号组",
@@ -505,7 +539,7 @@ function configsPlaceholderGroups(): Column[] {
 }
 
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
-  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys" || kind === "antigravity-keys") {
+  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys" || kind === "antigravity-keys" || kind === "opencode-keys") {
     return {
       name: row.name ?? "",
       status: row.status ?? "active",
@@ -528,7 +562,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
       reasoning_effort: row.reasoning_effort ?? "medium",
       reasoning_mode: row.reasoning_mode ?? "default",
-      ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
+      ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" || kind === "opencode-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
       ...(kind === "codex-keys" || kind === "kiro-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
       ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),
       codex_strip_encrypted_content: row.codex_strip_encrypted_content ?? false,
@@ -555,10 +589,10 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
     };
   }
-  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups" || kind === "antigravity-groups") {
+  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups" || kind === "antigravity-groups" || kind === "opencode-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
-  if (kind === "cursor-accounts" || kind === "antigravity-accounts") {
+  if (kind === "cursor-accounts" || kind === "antigravity-accounts" || kind === "opencode-accounts") {
     return {
       label: row.label ?? null,
       email: row.email ?? null,
@@ -650,7 +684,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
   const [search, setSearch] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts") ? linkedAccount.current ?? "" : "");
+    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts") ? linkedAccount.current ?? "" : "");
   });
   const [offset, setOffset] = useState(() => {
     const value = Number(new URLSearchParams(window.location.search).get("offset"));
@@ -720,14 +754,14 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       }
       if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
       if (props.kind === "kiro-status" && issue) query.set("issue", issue);
-      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
+      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
       const resourceRequest = keyProvider
         ? gatewayApi.keys(keyProvider, query.toString())
         : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
       // Key editor options are loaded only after an editor is opened. The list
       // itself only needs the paged Key response and remains fast on large pools.
-      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups") {
-        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : props.kind === "antigravity-groups" ? "antigravity" : "cursor";
+      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" || props.kind === "opencode-groups") {
+        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : props.kind === "antigravity-groups" ? "antigravity" : props.kind === "opencode-groups" ? "opencode" : "cursor";
         try {
           const accountInventory = await fetchAllAccountOptions(provider);
           setKeyAccountOptions(accountInventory.accounts);
@@ -739,7 +773,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setError(`账号组已加载，但账号选项暂时不可用：${detail}`);
         }
       }
-      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams") {
+      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams") {
         try {
           setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
         } catch (proxyError) {
@@ -815,7 +849,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, []);
 
   useEffect(() => {
-    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
+    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
     if (provider && selected) void loadEditorOptions(provider);
   }, [loadEditorOptions, props.kind, selected]);
 
@@ -830,7 +864,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const displayRows = props.kind === "codex-accounts" ? rows.map((row) => ({ ...row, runtime: capacityRuntime.accounts[text(row.name)] ?? null })) : rows;
   const total = numberValue(snapshot.total, rows.length);
   useEffect(() => {
-    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts")) return;
+    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" && props.kind !== "opencode-accounts")) return;
     const account = rows.find((row) => text(row.name) === linkedAccount.current);
     if (account) {
       linkedAccount.current = null;
@@ -874,8 +908,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }), [keyAccountOptions]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
-  const accountProvider: InventoryProvider | null = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "antigravity-accounts" ? "antigravity" : null;
-  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : null;
+  const accountProvider: InventoryProvider | null = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "antigravity-accounts" ? "antigravity" : props.kind === "opencode-accounts" ? "opencode" : null;
+  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
@@ -1024,7 +1058,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" ? (
+      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => openSelected(row)}>
           <Pencil size={15} />
         </button>
@@ -1040,7 +1074,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" ? (
+      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" && props.kind !== "opencode-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>
@@ -1204,7 +1238,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 ))}
               </div>
             ) : null}
-            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" ? (
+            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "opencode-keys" ? (
               <section className="console-account-section">
                 <div className="console-section-head">
                   <h3>完整 Key</h3>
@@ -1292,9 +1326,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
-        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" ? dialogFieldMultiOptions : undefined}
-        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "antigravity-groups"}
+        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "opencode-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" || props.kind === "opencode-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "antigravity-groups" && props.kind !== "opencode-groups"}
         sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}

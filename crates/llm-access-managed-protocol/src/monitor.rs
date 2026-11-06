@@ -30,6 +30,8 @@ pub enum EndpointKind {
     Responses,
     /// Anthropic token counting.
     CountTokens,
+    /// Typed decision-model evaluation.
+    Decisions,
 }
 
 impl EndpointKind {
@@ -39,6 +41,7 @@ impl EndpointKind {
             Self::Messages => "messages",
             Self::Responses => "responses",
             Self::CountTokens => "count_tokens",
+            Self::Decisions => "decisions",
         }
     }
 }
@@ -623,10 +626,24 @@ impl MonitorHandle {
 
     /// Record one retry that stays on the current account.
     pub fn same_account_retry(&self, request_id: impl AsRef<str>, reason: impl Into<String>) {
+        self.same_account_retry_with_delay(request_id, reason, 0);
+    }
+
+    /// Record one retry and its planned delay for operational diagnostics.
+    pub fn same_account_retry_with_delay(
+        &self,
+        request_id: impl AsRef<str>,
+        reason: impl Into<String>,
+        delay_ms: i64,
+    ) {
         let reason = reason.into();
         self.update_active(request_id.as_ref(), |request| {
             request.retry.same_account_retry_count =
                 request.retry.same_account_retry_count.saturating_add(1);
+            request.retry.same_account_retry_delay_ms = request
+                .retry
+                .same_account_retry_delay_ms
+                .saturating_add(delay_ms.max(0));
             if !request.retry.same_account_retry_reasons.contains(&reason) {
                 request.retry.same_account_retry_reasons.push(reason);
             }

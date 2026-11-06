@@ -553,6 +553,7 @@ export function AccountEditor(props: AccountEditorProps) {
   const [codex, setCodex] = useState(() => codexDraft(props.account));
   const [kiro, setKiro] = useState(() => kiroDraft(props.account));
   const [cursor, setCursor] = useState(() => cursorDraft(props.account));
+  const [opencodeSecret, setOpencodeSecret] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -585,7 +586,7 @@ export function AccountEditor(props: AccountEditorProps) {
     setOAuth(null);
     setOAuthError(null);
     setOAuthLoading(true);
-    if (props.provider === "kiro") return;
+    if (props.provider === "kiro" || props.provider === "opencode") return;
     void gatewayApi.request<JsonObject>(`/admin/${providerAdminRoot(props.provider)}-gateway/oauth/bindings/${encodeURIComponent(accountName)}`)
       .then((response) => { if (!cancelled) setOAuth(isObject(response.session) ? response.session : null); })
       .catch(() => { if (!cancelled) setOAuthError("OAuth 管理接口暂不可用"); })
@@ -698,7 +699,7 @@ export function AccountEditor(props: AccountEditorProps) {
         setSuccess("没有修改任何字段，未向服务端提交。");
         return;
       }
-      const providerLabel = props.provider === "antigravity" ? "Antigravity" : "Cursor/Grok";
+      const providerLabel = props.provider === "antigravity" ? "Antigravity" : props.provider === "opencode" ? "OpenCode" : "Cursor/Grok";
       await mutate(`保存 ${providerLabel} 账号设置`, `/admin/${providerAdminRoot(props.provider)}-gateway/accounts/${encodeURIComponent(accountName)}`, "PATCH", body, body);
     } catch (validationError) {
       setError(validationError instanceof Error ? validationError.message : String(validationError));
@@ -724,7 +725,7 @@ export function AccountEditor(props: AccountEditorProps) {
   const overview = (<>
       <AccountIdentity provider={props.provider} account={current} />
       {props.provider === "codex" ? <CodexCapacityDetail runtime={props.runtime} /> : null}
-      {props.provider !== "kiro" ? (
+      {props.provider !== "kiro" && props.provider !== "opencode" ? (
         <section className="console-account-section">
           <div className="console-section-head">
             <h3>OAuth 登录</h3>
@@ -867,6 +868,7 @@ export function AccountEditor(props: AccountEditorProps) {
             <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === "保存 Kiro 账号设置" ? "保存中…" : "保存账号设置"}</button></div>
           </form>
 
+
           <section className="console-account-section">
             <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-probe-row"><label className="console-form-field"><span>模型探测</span><input value={kiro.probeModel} onChange={(event) => setKiro({ ...kiro, probeModel: event.target.value })} /></label><button type="button" className="ghost" disabled={busy || !kiro.probeModel.trim()} onClick={() => void mutate("模型探测", `${accountBase}/probe-model`, "POST", { model: kiro.probeModel.trim() })}><ScanSearch size={15} />执行探测</button></div>
@@ -890,14 +892,24 @@ export function AccountEditor(props: AccountEditorProps) {
               <label><input type="checkbox" checked={cursor.autoResetEnabled} onChange={(event) => setCursor({ ...cursor, autoResetEnabled: event.target.checked })} /><span><b>自动使用 Reset Credit</b><small>定期检查 Grok Build 周额度，优先使用最早过期的可用重置卡。</small></span></label>
               <label className="threshold"><span><b>自动 Reset 阈值</b><small>剩余额度低于此百分比时触发。</small></span><input type="number" min="1" max="100" required value={cursor.autoResetThreshold} onChange={(event) => setCursor({ ...cursor, autoResetThreshold: event.target.value })} /><em>%</em></label>
             </div> : null}
-            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === `保存 ${props.provider === "antigravity" ? "Antigravity" : "Cursor/Grok"} 账号设置` ? "保存中…" : "保存账号设置"}</button></div>
+            <div className="console-form-actions"><button type="submit" className="primary" disabled={busy}><Save size={15} />{pending === `保存 ${props.provider === "antigravity" ? "Antigravity" : props.provider === "opencode" ? "OpenCode" : "Cursor/Grok"} 账号设置` ? "保存中…" : "保存账号设置"}</button></div>
           </form>
+
+          {props.provider === "opencode" ? <form className="console-account-section" onSubmit={(event) => {
+            event.preventDefault();
+            if (!opencodeSecret.trim()) return;
+            void mutate("更新 OpenCode 凭据", accountBase, "PATCH", { auth_json: { access_token: opencodeSecret.trim() } }).then((saved) => { if (saved) setOpencodeSecret(""); });
+          }}>
+            <div className="console-section-head"><h3>更新 personal key</h3></div>
+            <label className="console-form-field"><span>新的 API key</span><input type="password" autoComplete="off" value={opencodeSecret} onChange={(event) => setOpencodeSecret(event.target.value)} /><small>保存后不会回显。</small></label>
+            <div className="console-form-actions"><button className="primary" disabled={busy || !opencodeSecret.trim()} type="submit">更新凭据</button></div>
+          </form> : null}
 
           <section className="console-account-section">
             <div className="console-section-head"><h3>账号操作</h3></div>
             <div className="console-operation-grid">
               {cursor.grok ? <button type="button" className="ghost" disabled={busy} onClick={() => props.onOpenResetCredits?.(current)}><RotateCcw size={15} />查看 / 使用 Reset Credit</button> : null}
-              <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新上游信息", `${accountBase}/refresh-upstream`, "POST")}><RefreshCw size={15} />刷新上游信息</button>
+              {props.provider !== "opencode" ? <button type="button" className="ghost" disabled={busy} onClick={() => void mutate("刷新上游信息", `${accountBase}/refresh-upstream`, "POST")}><RefreshCw size={15} />刷新上游信息</button> : null}
               <button type="button" className={statusDisabled ? "primary subtle" : "danger"} disabled={busy} onClick={() => void mutate(statusDisabled ? "启用账号" : "禁用账号", accountBase, "PATCH", { status: statusDisabled ? "active" : "disabled" }, { status: statusDisabled ? "active" : "disabled" })}><ShieldCheck size={15} />{statusDisabled ? "启用账号" : "禁用账号"}</button>
             </div>
           </section>

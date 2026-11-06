@@ -44,6 +44,7 @@ impl ManagedAccountPool for Pool {
             ManagedAccountProvider::Grok => "grok-a",
             ManagedAccountProvider::GrokBot => "grok-bot-a",
             ManagedAccountProvider::Antigravity => "antigravity-a",
+            ManagedAccountProvider::Opencode => "opencode-a",
         };
         vec![ManagedCredential {
             selected_team_id: None,

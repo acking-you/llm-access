@@ -15,6 +15,8 @@ pub enum ProviderType {
     Cursor,
     /// Google Antigravity managed gateway.
     Antigravity,
+    /// OpenCode Console inference gateway.
+    Opencode,
 }
 
 impl ProviderType {
@@ -25,6 +27,7 @@ impl ProviderType {
             "kiro" => Some(Self::Kiro),
             "cursor" => Some(Self::Cursor),
             "antigravity" => Some(Self::Antigravity),
+            "opencode" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -36,6 +39,7 @@ impl ProviderType {
             Self::Kiro => "kiro",
             Self::Cursor => "cursor",
             Self::Antigravity => "antigravity",
+            Self::Opencode => "opencode",
         }
     }
 }

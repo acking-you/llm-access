@@ -364,7 +364,62 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     })
     .to_string();
     let mut kiro_attempt = None;
+    let mut opencode_attempt = None;
     let mut review_permit = None;
+    let mut global_admitted = false;
+    if kind == StructuredReviewKind::KiroThinkingGuard {
+        if let Some(key_id) = review_key.codex_fallback.review_opencode_key_id.as_ref() {
+            let (outcome, permit) = super::structured_review_opencode::try_first(
+                key_id.clone(),
+                &review,
+                review_key.clone(),
+                review_evidence.clone(),
+                policy.clone(),
+                config,
+                deps.clone(),
+            )
+            .await;
+            review_permit = permit;
+            match outcome {
+                super::structured_review_opencode::OpenCodeReviewOutcome::Success(decision) => {
+                    return Ok(decision)
+                },
+                super::structured_review_opencode::OpenCodeReviewOutcome::Failed(attempt) => {
+                    global_admitted = attempt.global_admitted;
+                    opencode_attempt = Some(attempt);
+                },
+                super::structured_review_opencode::OpenCodeReviewOutcome::AccountingFailed => {
+                    return Err(ReviewFailure {
+                        kind: "review_usage_record_failed",
+                        message: "Failed to record structured-review usage".into(),
+                        should_record_synthetic_usage: true,
+                        terminal_response: None,
+                    })
+                },
+                super::structured_review_opencode::OpenCodeReviewOutcome::AdmissionFailed(
+                    rejection,
+                ) => {
+                    let response = rejection.into_response();
+                    let kind = if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                        "global_request_rpm_exceeded"
+                    } else {
+                        "global_request_limiter_unavailable"
+                    };
+                    let response = ReviewErrorResponse::from_response(
+                        response,
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    )
+                    .await;
+                    return Err(ReviewFailure {
+                        kind,
+                        message: "Global structured-review admission failed".into(),
+                        should_record_synthetic_usage: true,
+                        terminal_response: Some(Box::new(response)),
+                    });
+                },
+            }
+        }
+    }
     if let Some(key_id) = review_key.codex_fallback.review_kiro_key_id.as_ref() {
         let (outcome, permit) = super::structured_review_kiro::try_first(
             key_id.clone(),
@@ -372,8 +427,13 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             review_key.clone(),
             review_evidence.clone(),
             policy.clone(),
-            config,
-            deps.clone(),
+            super::structured_review_kiro::KiroReviewRouting {
+                config,
+                deps: deps.clone(),
+                existing_permit: review_permit.clone(),
+                global_admitted,
+                opencode_attempt: opencode_attempt.clone(),
+            },
         )
         .await;
         review_permit = permit;
@@ -517,6 +577,9 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
                 })?;
         request.extensions_mut().insert(review_context.clone());
         if let Some(attempt) = kiro_attempt {
+            request.extensions_mut().insert(attempt);
+        }
+        if let Some(attempt) = opencode_attempt {
             request.extensions_mut().insert(attempt);
         }
         if let Some(permit) = review_permit.as_ref() {

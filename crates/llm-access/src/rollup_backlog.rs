@@ -244,6 +244,10 @@ impl UsageRollupBacklog {
         Ok(self.pending_sealed_paths()?.len())
     }
 
+    pub(crate) fn oldest_sealed_path(&self) -> anyhow::Result<Option<PathBuf>> {
+        Ok(self.pending_sealed_paths()?.into_iter().next())
+    }
+
     fn quarantine_sealed_path(&self, path: &Path) -> anyhow::Result<PathBuf> {
         self.quarantine_path(path)
     }

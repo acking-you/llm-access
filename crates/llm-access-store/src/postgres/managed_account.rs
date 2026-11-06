@@ -395,8 +395,12 @@ impl PostgresControlRepository {
         &self,
         key: &AuthenticatedKey,
     ) -> anyhow::Result<Vec<ManagedAccountRoute>> {
-        if ![core_store::PROVIDER_CURSOR, core_store::PROVIDER_ANTIGRAVITY]
-            .contains(&key.provider_type.as_str())
+        if ![
+            core_store::PROVIDER_CURSOR,
+            core_store::PROVIDER_ANTIGRAVITY,
+            core_store::PROVIDER_OPENCODE,
+        ]
+        .contains(&key.provider_type.as_str())
             || (self.managed_account_scope != core_store::AccountScope::All
                 && key.provider_type != self.managed_account_scope.provider_type().as_storage_str())
         {
@@ -411,9 +415,23 @@ impl PostgresControlRepository {
             .into_iter()
             .filter(|account| {
                 account.status == core_store::KEY_STATUS_ACTIVE
-                    && (account.upstream_provider
-                        == core_store::ManagedAccountProvider::Antigravity)
-                        == (key.provider_type == core_store::PROVIDER_ANTIGRAVITY)
+                    && match key.provider_type.as_str() {
+                        core_store::PROVIDER_CURSOR => matches!(
+                            account.upstream_provider,
+                            core_store::ManagedAccountProvider::Cursor
+                                | core_store::ManagedAccountProvider::Grok
+                                | core_store::ManagedAccountProvider::GrokBot
+                        ),
+                        core_store::PROVIDER_ANTIGRAVITY => {
+                            account.upstream_provider
+                                == core_store::ManagedAccountProvider::Antigravity
+                        },
+                        core_store::PROVIDER_OPENCODE => {
+                            account.upstream_provider
+                                == core_store::ManagedAccountProvider::Opencode
+                        },
+                        _ => false,
+                    }
             })
             .collect::<Vec<_>>();
         let defaults = records

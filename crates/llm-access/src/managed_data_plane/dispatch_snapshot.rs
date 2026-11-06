@@ -153,6 +153,7 @@ impl ManagedDispatchSource {
                 ManagedAccountProvider::Grok => "grok",
                 ManagedAccountProvider::GrokBot => "grok_bot",
                 ManagedAccountProvider::Antigravity => "antigravity",
+                ManagedAccountProvider::Opencode => "opencode",
             };
             if let Some(upstream) = account.upstream_snapshot {
                 #[cfg(feature = "cursor-providers")]
@@ -193,7 +194,8 @@ impl ManagedDispatchSource {
                                 }
                             },
                             ManagedAccountProvider::GrokBot => None,
-                            ManagedAccountProvider::Antigravity => None,
+                            ManagedAccountProvider::Antigravity
+                            | ManagedAccountProvider::Opencode => None,
                         };
                         if let Some(used) = used.filter(|value| value.is_finite() && *value >= 0.0)
                         {
@@ -487,6 +489,8 @@ fn authenticate_snapshot(
 
 fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
     let quota_billable_limit = i64::try_from(key.quota_billable_limit).unwrap_or(i64::MAX);
+    let protocol_family =
+        if key.provider_type == "opencode" { "openai" } else { PROTOCOL_ANTHROPIC };
     // Cursor keys share the existing protocol-specific diagnostic switches.
     // Enabling either switch opts the standalone Cursor/Grok process into
     // full payload capture for both of its public protocols.
@@ -498,7 +502,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         key_id: key.id,
         key_name: key.name,
         provider_type: key.provider_type,
-        protocol_family: PROTOCOL_ANTHROPIC.to_string(),
+        protocol_family: protocol_family.to_string(),
         status: key.status,
         quota_billable_limit,
         billable_tokens_used: quota_billable_limit.saturating_sub(key.remaining_billable),

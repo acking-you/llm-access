@@ -861,12 +861,17 @@ fn account_model_usage_upsert_builder(
             OR
             (v.provider_type = 'cursor' AND EXISTS (
                 SELECT 1 FROM llm_managed_accounts a WHERE a.account_id = v.account_name
-                    AND a.upstream_provider <> 'antigravity'
+                    AND a.upstream_provider IN ('cursor', 'grok', 'grok_bot')
             ))
             OR
             (v.provider_type = 'antigravity' AND EXISTS (
                 SELECT 1 FROM llm_managed_accounts a WHERE a.account_id = v.account_name
                     AND a.upstream_provider = 'antigravity'
+            ))
+            OR
+            (v.provider_type = 'opencode' AND EXISTS (
+                SELECT 1 FROM llm_managed_accounts a WHERE a.account_id = v.account_name
+                    AND a.upstream_provider = 'opencode'
             ))
          ON CONFLICT (provider_type, account_name, model) DO UPDATE SET
             pricing_usage = \

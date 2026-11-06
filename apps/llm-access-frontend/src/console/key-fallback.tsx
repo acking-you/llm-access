@@ -52,6 +52,17 @@ export function CodexFallbackEditor({
       <p className="fb-muted">配置可用服务后自动启用回退；请求校验、审核、额度和并发限制仍在入口执行。</p>
       {provider === "codex" && (
         <label className="console-form-field">
+          <span>Kiro Thinking Guard 首选的 OpenCode Key ID</span>
+          <input
+            value={typeof value.review_opencode_key_id === "string" ? value.review_opencode_key_id : ""}
+            onChange={(event) => onChange({ ...value, review_opencode_key_id: event.target.value || null })}
+            placeholder="留空则使用现有审核链"
+          />
+          <small>用于 Kiro 请求审核；该节点失败时继续下方的审核链。</small>
+        </label>
+      )}
+      {provider === "codex" && (
+        <label className="console-form-field">
           <span>结构化审核优先使用的 Kiro Key ID</span>
           <input
             value={typeof value.review_kiro_key_id === "string" ? value.review_kiro_key_id : ""}
@@ -62,6 +73,9 @@ export function CodexFallbackEditor({
         </label>
       )}
       <div className="fb-summary-chain">
+        {provider === "codex" && typeof value.review_opencode_key_id === "string" && value.review_opencode_key_id && (
+          <><span>OpenCode / Jev</span><ArrowDown size={15} /></>
+        )}
         {provider === "codex" && typeof value.review_kiro_key_id === "string" && value.review_kiro_key_id && (
           <><span>Kiro / permission-classifier</span><ArrowDown size={15} /></>
         )}

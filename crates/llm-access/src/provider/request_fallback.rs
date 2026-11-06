@@ -426,10 +426,22 @@ async fn dispatch_proxy(
             model: serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|value| value["model"].as_str().map(str::to_owned)),
-            routing_diagnostics_json: parts
-                .extensions
-                .get::<super::structured_review_kiro::KiroReviewAttempt>()
-                .map(|attempt| json!({"review_kiro_attempt": attempt}).to_string()),
+            routing_diagnostics_json: {
+                let mut details = serde_json::Map::new();
+                if let Some(attempt) = parts
+                    .extensions
+                    .get::<super::structured_review_kiro::KiroReviewAttempt>()
+                {
+                    details.insert("review_kiro_attempt".into(), json!(attempt));
+                }
+                if let Some(attempt) = parts
+                    .extensions
+                    .get::<super::structured_review_opencode::OpenCodeReviewAttempt>(
+                ) {
+                    details.insert("review_opencode_attempt".into(), json!(attempt));
+                }
+                (!details.is_empty()).then(|| Value::Object(details).to_string())
+            },
             ..Default::default()
         },
     });
@@ -475,6 +487,10 @@ async fn dispatch_proxy(
         .extensions
         .get::<super::structured_review_kiro::KiroReviewAttempt>()
         .is_some_and(|attempt| attempt.global_admitted)
+        || parts
+            .extensions
+            .get::<super::structured_review_opencode::OpenCodeReviewAttempt>()
+            .is_some_and(|attempt| attempt.global_admitted)
     {
         automatic
             .pool

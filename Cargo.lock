@@ -5158,6 +5158,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-access-opencode"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "llm-access-opencode-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "llm-access",
+ "llm-access-core",
+ "llm-access-managed-protocol",
+ "llm-access-opencode",
+ "llm-access-store",
+ "llm-access-support",
+ "llm-usage-journal",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "llm-access-store"
 version = "0.1.0"
 dependencies = [
@@ -8398,6 +8438,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

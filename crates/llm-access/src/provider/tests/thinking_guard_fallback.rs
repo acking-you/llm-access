@@ -260,12 +260,15 @@ fn kiro_source_request(stream: bool) -> Request<Body> {
 struct ReviewWithKiroKeys {
     review: AdminKey,
     kiro: AdminKey,
+    opencode: Option<AdminKey>,
 }
 
 #[async_trait]
 impl AdminKeyStore for ReviewWithKiroKeys {
     async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
-        Ok(vec![self.review.clone(), self.kiro.clone()])
+        let mut keys = vec![self.review.clone(), self.kiro.clone()];
+        keys.extend(self.opencode.clone());
+        Ok(keys)
     }
     async fn get_admin_key(&self, id: &str) -> anyhow::Result<Option<AdminKey>> {
         if id == "key-usage" {
@@ -275,8 +278,9 @@ impl AdminKeyStore for ReviewWithKiroKeys {
             source.moderation_enabled = true;
             return Ok(Some(source));
         }
-        Ok([&self.review, &self.kiro]
+        Ok([Some(&self.review), Some(&self.kiro), self.opencode.as_ref()]
             .into_iter()
+            .flatten()
             .find(|key| key.id == id)
             .cloned())
     }
@@ -329,7 +333,288 @@ async fn enable_kiro_review(setup: &mut Setup, active: bool) {
         .set_admin_key_store(Arc::new(ReviewWithKiroKeys {
             review,
             kiro,
+            opencode: None,
         }));
+}
+
+async fn enable_opencode_review(setup: &mut Setup) {
+    setup
+        .store
+        .review_codex_fallback
+        .lock()
+        .expect("review policy")
+        .as_mut()
+        .expect("policy")
+        .review_opencode_key_id = Some("key-opencode-review".into());
+    let review = test_review_admin_key().await;
+    let mut opencode = review.clone();
+    opencode.id = "key-opencode-review".into();
+    opencode.name = "opencode-review-key".into();
+    opencode.secret = "opencode-test-secret".into();
+    opencode.provider_type = "opencode".into();
+    opencode.status = "active".into();
+    opencode.public_visible = false;
+    opencode.moderation_enabled = false;
+    opencode.codex_full_request_logging_enabled = false;
+    setup
+        .state
+        .set_admin_key_store(Arc::new(ReviewWithKiroKeys {
+            review,
+            kiro: opencode,
+            opencode: None,
+        }));
+}
+
+async fn enable_both_reviews(setup: &mut Setup) {
+    enable_kiro_review(setup, true).await;
+    setup
+        .store
+        .review_codex_fallback
+        .lock()
+        .expect("review policy")
+        .as_mut()
+        .expect("policy")
+        .review_opencode_key_id = Some("key-opencode-review".into());
+    let review = test_review_admin_key().await;
+    let mut kiro = review.clone();
+    kiro.id = "key-kiro-review".into();
+    kiro.provider_type = "kiro".into();
+    kiro.secret = "kiro-review-secret".into();
+    kiro.moderation_enabled = false;
+    kiro.kiro_thinking_guard_enabled = false;
+    let mut opencode = review.clone();
+    opencode.id = "key-opencode-review".into();
+    opencode.provider_type = "opencode".into();
+    opencode.secret = "opencode-review-secret".into();
+    opencode.public_visible = false;
+    opencode.moderation_enabled = false;
+    opencode.codex_full_request_logging_enabled = false;
+    setup
+        .state
+        .set_admin_key_store(Arc::new(ReviewWithKiroKeys {
+            review,
+            kiro,
+            opencode: Some(opencode),
+        }));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize review fixture environment")]
+async fn opencode_review_is_first_and_invalid_or_unavailable_uses_previous_chain() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("fixture environment");
+    for scenario in ["success", "invalid", "unavailable", "timeout"] {
+        let mut setup = setup(&[("fallback", Reply::Decision("prompt_exfiltration"))], 2_000).await;
+        enable_opencode_review(&mut setup).await;
+        setup
+            .store
+            .review_key_min_start_interval_ms
+            .store(5_000, Ordering::SeqCst);
+        setup.state.set_global_request_limiter(
+            crate::global_request_limiter::GlobalRequestLimiter::local(Arc::new(
+                StaticAdminConfigStore {
+                    config: AdminRuntimeConfig {
+                        global_request_rpm_limit: 2,
+                        ..Default::default()
+                    },
+                },
+            )),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/v1/decisions", post({
+            let calls = calls.clone();
+            move |headers: axum::http::HeaderMap| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if scenario == "timeout" { tokio::time::sleep(std::time::Duration::from_millis(2_200)).await; }
+                    let status = if scenario == "unavailable" { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+                    let choice = if scenario == "invalid" { "unknown" } else { "prompt_exfiltration" };
+                    let usage_id = headers.get("x-llm-review-usage-id").expect("planned usage id").clone();
+                    (status, [("x-usage-id", usage_id)], Json(json!({"data":{"answers":[{"name":"outcome","type":"choice","choice":choice}]}})))
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        std::env::set_var("OPENCODE_REVIEW_ORIGIN", base);
+        let response = invoke(&setup).await;
+        assert_eq!(response.status(), StatusCode::OK, "{scenario}");
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        wait_for_usage_event_count(&setup.store, 2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{scenario}");
+        assert_eq!(
+            setup.fixture.calls.lock().expect("calls").len(),
+            usize::from(scenario != "success"),
+            "{scenario}"
+        );
+        let events = setup.store.usage_events.lock().expect("events");
+        let review = events
+            .iter()
+            .find(|event| event.key_id == "review-key")
+            .expect("review usage");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            review
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        let attempt = &diagnostics["review_opencode_attempt"];
+        assert!(
+            attempt["planned_usage_event_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("llm-usage-")),
+            "scenario={scenario}; diagnostic keys={:?}",
+            diagnostics
+                .as_object()
+                .map(|value| value.keys().collect::<Vec<_>>())
+        );
+        if scenario == "timeout" {
+            assert!(attempt["usage_event_id"].is_null());
+        } else {
+            assert_eq!(attempt["usage_event_id"], attempt["planned_usage_event_id"]);
+        }
+        assert_eq!(diagnostics["review_opencode_attempt"]["global_admitted"], true);
+        if scenario == "success" {
+            assert_eq!(diagnostics["review_outcome"], "prompt_exfiltration");
+            assert_eq!(review.mapped_model.as_deref(), Some("jev-1.13-free"));
+        } else {
+            assert_eq!(diagnostics["review_opencode_attempt"]["status_code"], match scenario {
+                "invalid" => 502,
+                "timeout" => 504,
+                _ => 503,
+            });
+        }
+        drop(events);
+        server.abort();
+        std::env::remove_var("OPENCODE_REVIEW_ORIGIN");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize review fixture environment")]
+async fn opencode_failure_runs_kiro_then_existing_review_chain_in_order() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("fixture environment");
+    for kiro_valid in [true, false] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let mut setup = setup(&[("fallback", Reply::Decision("prompt_exfiltration"))], 2_000).await;
+        enable_both_reviews(&mut setup).await;
+        setup
+            .store
+            .review_key_min_start_interval_ms
+            .store(5_000, Ordering::SeqCst);
+        setup.state.set_global_request_limiter(
+            crate::global_request_limiter::GlobalRequestLimiter::local(Arc::new(
+                StaticAdminConfigStore {
+                    config: AdminRuntimeConfig {
+                        global_request_rpm_limit: 2,
+                        ..Default::default()
+                    },
+                },
+            )),
+        );
+        let opencode_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/v1/decisions",
+            post({
+                let calls = opencode_calls.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let id = headers
+                            .get("x-llm-review-usage-id")
+                            .expect("planned id")
+                            .clone();
+                        (StatusCode::SERVICE_UNAVAILABLE, [("x-usage-id", id)])
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let opencode_base = format!("http://{}", listener.local_addr().expect("address"));
+        let opencode_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        let kiro_calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let calls = kiro_calls.clone();
+            move |request: Request<Body>| { let calls = calls.clone(); async move {
+                if request.uri().path() == "/featureConfiguration" {
+                    use sha2::{Digest, Sha256};
+                    let feature = format!("{:x}", Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api"));
+                    return Json(json!({"configuration":{feature:"create_response"}})).into_response();
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                let decision = if kiro_valid { r#"{"outcome":"prompt_exfiltration","rationale":"fixture"}"# } else { "invalid" };
+                super::kiro_safeguards::native(vec![
+                    ("assistantResponseEvent", json!({"content":decision})),
+                    ("metadataEvent", json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":11,"outputTokens":4}})),
+                    ("meteringEvent", json!({"unit":"credit","usage":0.002})),
+                ])
+            }}
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let kiro_base = format!("http://{}", listener.local_addr().expect("address"));
+        let kiro_server =
+            tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        std::env::set_var("OPENCODE_REVIEW_ORIGIN", opencode_base);
+        std::env::set_var("KIRO_UPSTREAM_BASE_URL", &kiro_base);
+        std::env::set_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL", &kiro_base);
+        let response = invoke(&setup).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        wait_for_usage_event_count(&setup.store, 3).await;
+        let events = setup.store.usage_events.lock().expect("events");
+        let review = events
+            .iter()
+            .find(|event| event.key_id == "review-key")
+            .expect("review");
+        let kiro = events
+            .iter()
+            .find(|event| event.key_id == "key-kiro-review")
+            .expect("kiro");
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            review
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        assert_eq!(diagnostics["review_opencode_attempt"]["status_code"], 503);
+        assert_eq!(diagnostics["review_kiro_attempt"]["usage_event_id"], kiro.event_id);
+        assert_eq!(
+            diagnostics["review_kiro_attempt"]["status_code"],
+            if kiro_valid { 200 } else { 502 }
+        );
+        assert_eq!(opencode_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kiro_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            setup.fixture.calls.lock().expect("fallback calls").len(),
+            usize::from(!kiro_valid)
+        );
+        drop(events);
+        opencode_server.abort();
+        kiro_server.abort();
+        std::env::remove_var("OPENCODE_REVIEW_ORIGIN");
+        std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+        std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
+    }
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
 
 #[tokio::test]
@@ -676,6 +961,93 @@ async fn kiro_review_reuses_global_admission_for_codex_fallback() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn cancelled_client_keeps_opencode_review_usage_and_review_key_permit() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("review env");
+    let mut setup = setup(&[("fallback", Reply::Decision("prompt_exfiltration"))], 2_000).await;
+    enable_opencode_review(&mut setup).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = Router::new().route("/v1/decisions", post({
+        let started = started.clone();
+        let release = release.clone();
+        move |headers: axum::http::HeaderMap| {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                let usage_id = headers.get("x-llm-review-usage-id").expect("planned usage").clone();
+                started.notify_one();
+                release.notified().await;
+                ([ ("x-usage-id", usage_id) ], Json(json!({"data":{"answers":[{"name":"outcome","type":"choice","choice":"prompt_exfiltration"}]}})))
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    std::env::set_var("OPENCODE_REVIEW_ORIGIN", base);
+    let request =
+        tokio::spawn(super::super::provider_entry(setup.state.clone(), kiro_source_request(false)));
+    tokio::time::timeout(Duration::from_secs(1), started.notified())
+        .await
+        .expect("review started");
+    request.abort();
+    assert!(setup
+        .state
+        .request_limiter
+        .try_acquire("key:review-key".into(), Some(1), None)
+        .is_err());
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if setup
+                .store
+                .usage_events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|event| event.key_id == "review-key")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached review usage persisted");
+    {
+        let events = setup.store.usage_events.lock().expect("events");
+        let review: Vec<_> = events
+            .iter()
+            .filter(|event| event.key_id == "review-key")
+            .collect();
+        assert_eq!(review.len(), 1);
+        assert_eq!(review[0].billable_tokens, 0);
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            review[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(
+            diagnostics["review_opencode_attempt"]["usage_event_id"],
+            diagnostics["review_opencode_attempt"]["planned_usage_event_id"]
+        );
+    }
+    assert!(setup
+        .fixture
+        .calls
+        .lock()
+        .expect("fallback calls")
+        .is_empty());
+    server.abort();
+    std::env::remove_var("OPENCODE_REVIEW_ORIGIN");
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn cancelled_client_keeps_native_review_usage_and_review_key_permit() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
@@ -1010,7 +1382,8 @@ async fn kiro_review_applies_codex_content_invariant_before_recording_decision()
         .lock()
         .expect("source fallback")
         .enabled = false;
-    enable_kiro_review(&mut setup, true).await;
+    enable_both_reviews(&mut setup).await;
+    std::env::set_var("OPENCODE_REVIEW_ORIGIN", "http://127.0.0.1:1");
     let app = Router::new().fallback(|request: Request<Body>| async move {
         if request.uri().path() == "/featureConfiguration" {
             return Json(json!({"configuration":{}})).into_response();
@@ -1066,6 +1439,7 @@ async fn kiro_review_applies_codex_content_invariant_before_recording_decision()
         assert_eq!(diagnostics["review_policy_override"], true);
         assert_eq!(diagnostics["review_policy_relevant_action"], true);
         assert_eq!(diagnostics["review_kiro_attempt"]["usage_event_id"], kiro.event_id);
+        assert!(diagnostics["review_opencode_attempt"].is_null());
         assert_eq!(review.billable_tokens, 0);
         assert_eq!(kiro.credit_usage.as_deref(), Some("0.002"));
     }
@@ -1079,6 +1453,7 @@ async fn kiro_review_applies_codex_content_invariant_before_recording_decision()
     server.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
+    std::env::remove_var("OPENCODE_REVIEW_ORIGIN");
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
 

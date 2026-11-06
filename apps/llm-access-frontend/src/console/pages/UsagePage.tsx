@@ -46,7 +46,7 @@ import {
 } from "../model";
 
 interface UsageFilters {
-  provider: "" | "codex" | "kiro" | "cursor" | "antigravity";
+  provider: "" | "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
   keyId: string;
   model: string;
   account: string;
@@ -1137,7 +1137,7 @@ const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
 const CURSOR_REQUEST_PHASE_ORDER = Object.keys(CURSOR_REQUEST_PHASE_LABELS);
 
 function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
-  if (!["cursor-agent-run", "grok-build-responses", "grok-bot-inference", "antigravity-cloud-code"].includes(text(props.diagnostics.protocol, ""))) return null;
+  if (!["cursor-agent-run", "grok-build-responses", "grok-bot-inference", "antigravity-cloud-code", "opencode-system-one"].includes(text(props.diagnostics.protocol, ""))) return null;
   const phases = asObject(props.diagnostics.timing_phases_ms);
   const keys = [
     ...CURSOR_REQUEST_PHASE_ORDER.filter((key) => typeof phases[key] === "number" && Number.isFinite(phases[key])),
@@ -1149,8 +1149,8 @@ function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: J
   const total = Math.max(1, numberValue(props.detail.latency_ms));
   return (
     <section className="console-usage-section">
-      <div className="console-section-head"><h3>{props.detail.provider_type === "antigravity" ? "Antigravity 请求链路" : "Cursor / Grok 请求链路"}</h3></div>
-      <p className="console-muted">从本地鉴权、Snapshot 路由、账号准入到上游首包和下游完成的逐段耗时；全程不查询请求路径上的 PostgreSQL 或 Valkey。</p>
+      <div className="console-section-head"><h3>{props.detail.provider_type === "antigravity" ? "Antigravity 请求链路" : props.detail.provider_type === "opencode" ? "OpenCode 请求链路" : "Cursor / Grok 请求链路"}</h3></div>
+      <p className="console-muted">{props.detail.provider_type === "opencode" ? "展示鉴权、路由、账号准入及响应阶段的已记录耗时；审核关联校验可能查询共享配置。" : "从本地鉴权、Snapshot 路由、账号准入到上游首包和下游完成的逐段耗时；全程不查询请求路径上的 PostgreSQL 或 Valkey。"}</p>
       <div className="console-timing-list">
         {keys.map((key) => {
           const value = Math.max(0, numberValue(phases[key]));
@@ -1513,6 +1513,11 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
+  const reviewAttempts = [asObject(diagnostics.review_opencode_attempt), asObject(diagnostics.review_kiro_attempt)]
+    .filter((attempt) => Object.keys(attempt).length > 0);
+  const transportAttempts = asArray(diagnostics.transport_attempts).filter(isObject);
+  const reviewLink = transportAttempts.find((attempt) => attempt.kind === "review_link");
+  const accountAttempts = transportAttempts.filter((attempt) => attempt.kind !== "review_link");
   const safeguards = asObject(diagnostics.claude_code_safeguards);
   const webSearch = asObject(asObject(diagnostics.responses_adaptation).web_search);
   const reasoningAdaptation = asObject(asObject(diagnostics.responses_adaptation).reasoning_effort);
@@ -1568,6 +1573,36 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       {review ? <ReviewDetail review={review} /> : null}
 
+      {reviewLink ? <DetailSection title="关联审核">
+        <KeyValueGrid items={[
+          { label: "Review ID", value: text(reviewLink.review_id) },
+          { label: "Review Key", value: text(reviewLink.review_key_id) },
+        ]} />
+      </DetailSection> : null}
+
+      {detail.provider_type === "opencode" && accountAttempts.length ? <DetailSection title="账号尝试顺序">
+        <ol className="console-fallback-route-list">{accountAttempts.map((attempt, index) => <li className="console-fallback-route-step" key={`${text(attempt.account_name)}-${index}`}>
+          <div className="console-fallback-route-marker">{index + 1}</div>
+          <div className="console-fallback-route-body"><strong>{text(attempt.account_name)} · HTTP {text(attempt.status_code)}</strong>
+            <p>{text(attempt.kind, "账号选择")} · {text(attempt.reason, "完成")} · 耗时 {formatDuration(attempt.latency_ms)}</p>
+          </div>
+        </li>)}</ol>
+      </DetailSection> : null}
+
+      {reviewAttempts.length ? <DetailSection title="审核节点顺序">
+        <ol className="console-fallback-route-list">{reviewAttempts.map((attempt, index) => {
+          const usageId = text(attempt.usage_event_id, "");
+          const plannedUsageId = text(attempt.planned_usage_event_id, "");
+          return <li className="console-fallback-route-step" key={`${text(attempt.provider_type)}-${index}`}>
+            <div className="console-fallback-route-marker">{index + 1}</div>
+            <div className="console-fallback-route-body"><strong>{text(attempt.provider_type)} · {text(attempt.model)} · HTTP {text(attempt.status_code)}</strong>
+              <p>耗时 {formatDuration(attempt.latency_ms)} · {text(attempt.error_class, "完成")}</p>
+              {usageId ? <button type="button" onClick={() => props.onOpenEvent(usageId)}>查看节点 Usage</button> : plannedUsageId ? <button type="button" onClick={() => props.onOpenEvent(plannedUsageId)}>查看预留 Usage（可能尚未生成）</button> : <span>无独立 Usage</span>}
+            </div>
+          </li>;
+        })}</ol>
+      </DetailSection> : null}
+
       <UsageDecisions safeguards={safeguards} />
 
       {typeof originalBudget === "number" ? <DetailSection title="Grok 思考预算转换">
@@ -1609,6 +1644,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           {cursorTokens ? <><div><span>计数来源</span><strong>{cursorTokens.source}</strong></div><div><span>估算 Input / Output（不计入真实用量）</span><strong>{cursorTokens.estimatedInput === null ? "—" : compactNumber(cursorTokens.estimatedInput)} / {cursorTokens.estimatedOutput === null ? "—" : compactNumber(cursorTokens.estimatedOutput)}</strong></div></> : null}
           <div><span>Usage 预减</span><strong>{usageAdjustment.applied > 0 ? `−${compactNumber(usageAdjustment.applied)}` : "—"}</strong></div>
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
+          {detail.provider_type === "opencode" ? <div><span>上游费用（USD）</span><strong>{typeof asObject(diagnostics.provider_usage_body).cost === "number" ? `$${numberValue(asObject(diagnostics.provider_usage_body).cost).toFixed(6)}` : "未报告"}</strong></div> : null}
           <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
         </div>
         <KeyValueGrid items={[
@@ -1660,7 +1696,7 @@ function initialUsageFilters(): UsageFilters {
   const provider = params.get("provider") ?? window.location.pathname.split("/")[3];
   return {
     ...DEFAULT_FILTERS,
-    provider: provider === "codex" || provider === "kiro" || provider === "cursor" || provider === "antigravity" ? provider : "",
+    provider: provider === "codex" || provider === "kiro" || provider === "cursor" || provider === "antigravity" || provider === "opencode" ? provider : "",
     keyId: params.get("key") ?? "",
     model: params.get("model") ?? "",
     account: params.get("account") ?? "",
@@ -1740,7 +1776,7 @@ export function UsagePage() {
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
   }, [applied, offset, selected?.id]);
 
-  const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor" | "antigravity">) => {
+  const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor" | "antigravity" | "opencode">) => {
     const missing = providers.filter((provider) => !keyCache.current[provider]);
     if (!missing.length) return;
     const snapshots = await Promise.all(missing.map(async (provider) => [provider, await gatewayApi.keys(provider, "?limit=200&offset=0").catch(() => ({}))] as const));
@@ -1775,7 +1811,7 @@ export function UsagePage() {
     setDetailLoading(true);
     try {
       const next = await gatewayApi.usageDetail(
-        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "antigravity" | "",
+        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "",
         text(row.id, ""),
       );
       if (detailRequest.current === requestId) setDetail(next);
@@ -1938,8 +1974,8 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
-            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option></select></div>
-            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(["codex", "kiro", "cursor", "antigravity"]); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></div>
+            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(["codex", "kiro", "cursor", "antigravity", "opencode"]); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
             <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>

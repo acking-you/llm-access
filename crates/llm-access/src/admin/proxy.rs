@@ -244,8 +244,12 @@ pub(crate) async fn check_llm_gateway_proxy_config(
         AdminProxyCheckMode::Connectivity => run_proxy_connectivity_check(&proxy, &provider_type)
             .await
             .map_err(|_| internal_error("Failed to check upstream proxy config")),
-        AdminProxyCheckMode::FullChain if provider_type == PROVIDER_CURSOR => {
-            Err(bad_request("Cursor proxy checks currently support connectivity mode only"))
+        AdminProxyCheckMode::FullChain
+            if !matches!(provider_type.as_str(), PROVIDER_CODEX | PROVIDER_KIRO) =>
+        {
+            Err(bad_request(
+                "Managed-provider proxy checks currently support connectivity mode only",
+            ))
         },
         AdminProxyCheckMode::FullChain => {
             run_proxy_full_chain_check(&state, &proxy, &provider_type).await
@@ -379,6 +383,10 @@ pub(crate) async fn run_proxy_connectivity_check(
             crate::kiro_refresh::management_upstream_base_url("us-east-1")
         ),
         PROVIDER_CURSOR => "https://api2.cursor.sh".to_string(),
+        core_store::PROVIDER_ANTIGRAVITY => {
+            "https://cloudcode-pa.googleapis.com/v1internal".to_string()
+        },
+        core_store::PROVIDER_OPENCODE => "https://opencode.ai/inference/v1/models".to_string(),
         _ => unreachable!("provider type must be validated before proxy check"),
     };
     let client = build_proxy_client(proxy)?;

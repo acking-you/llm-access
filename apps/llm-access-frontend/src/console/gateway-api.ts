@@ -73,7 +73,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
-  provider?: "codex" | "kiro" | "cursor" | "antigravity" | "";
+  provider?: "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "";
   limit?: number;
   offset?: number;
   key_id?: string;
@@ -87,7 +87,7 @@ export interface UsageQuery {
   end_ms?: number;
 }
 
-export type InventoryProvider = "codex" | "kiro" | "cursor" | "antigravity";
+export type InventoryProvider = "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
 
 export function providerAdminRoot(provider: InventoryProvider): string {
   if (provider === "codex") return "llm";
@@ -164,7 +164,7 @@ export const gatewayApi = {
       })}`,
     );
   },
-  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "antigravity" | "" | undefined, id: string) =>
+  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "" | undefined, id: string) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),

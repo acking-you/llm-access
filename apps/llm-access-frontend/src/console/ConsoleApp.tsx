@@ -67,6 +67,9 @@ type RouteId =
   | "antigravity-keys"
   | "antigravity-groups"
   | "antigravity-accounts"
+  | "opencode-keys"
+  | "opencode-accounts"
+  | "opencode-groups"
   | "moderation"
   | "ai-review"
   | "runtime-settings"
@@ -79,7 +82,7 @@ interface RouteDefinition {
   label: string;
   description: string;
   icon: LucideIcon;
-  group: "概览" | "可观测性" | "Codex" | "Kiro" | "Cursor" | "Antigravity" | "策略" | "系统";
+  group: "概览" | "可观测性" | "Codex" | "Kiro" | "Cursor" | "Antigravity" | "OpenCode" | "策略" | "系统";
 }
 
 const ROUTES: RouteDefinition[] = [
@@ -106,6 +109,9 @@ const ROUTES: RouteDefinition[] = [
   { id: "antigravity-keys", path: "/console/antigravity/keys", label: "Antigravity Keys", description: "额度、账号绑定和日志开关", icon: KeyRound, group: "Antigravity" },
   { id: "antigravity-groups", path: "/console/antigravity/groups", label: "Antigravity 账号组", description: "Antigravity 路由候选集合", icon: Boxes, group: "Antigravity" },
   { id: "antigravity-accounts", path: "/console/antigravity/accounts", label: "Antigravity 账号池", description: "Google OAuth、额度与自动路由", icon: Bot, group: "Antigravity" },
+  { id: "opencode-keys", path: "/console/opencode/keys", label: "OpenCode Keys", description: "额度、路由和审核入口", icon: KeyRound, group: "OpenCode" },
+  { id: "opencode-accounts", path: "/console/opencode/accounts", label: "OpenCode 账号池", description: "个人密钥、并发和代理", icon: Bot, group: "OpenCode" },
+  { id: "opencode-groups", path: "/console/opencode/groups", label: "OpenCode 账号组", description: "Key 可用账号集合", icon: Boxes, group: "OpenCode" },
   { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
@@ -113,11 +119,11 @@ const ROUTES: RouteDefinition[] = [
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
-const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "Cursor", "Antigravity", "策略", "系统"];
+const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "Cursor", "Antigravity", "OpenCode", "策略", "系统"];
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
-  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/antigravity") return "usage";
+  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/antigravity" || normalized === "/console/usage/opencode") return "usage";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -129,7 +135,7 @@ function inventoryKind(route: RouteId): InventoryKind | null {
   const inventoryRoutes: InventoryKind[] = [
     "codex-keys", "codex-accounts", "codex-groups", "kiro-keys", "kiro-accounts",
     "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams", "cursor-keys",
-    "cursor-accounts", "cursor-groups", "antigravity-keys", "antigravity-groups", "antigravity-accounts",
+    "cursor-accounts", "cursor-groups", "antigravity-keys", "antigravity-groups", "antigravity-accounts", "opencode-keys", "opencode-accounts", "opencode-groups",
   ];
   return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
 }

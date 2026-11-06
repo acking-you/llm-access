@@ -57,6 +57,16 @@ struct ReviewInput<P> {
     account_attempt_limit: usize,
     deps: ProviderDispatchDeps,
     _review_permit: Arc<LimitPermit>,
+    global_admitted: bool,
+    opencode_attempt: Option<super::structured_review_opencode::OpenCodeReviewAttempt>,
+}
+
+pub(super) struct KiroReviewRouting<'a> {
+    pub config: &'a AdminRuntimeConfig,
+    pub deps: ProviderDispatchDeps,
+    pub existing_permit: Option<ReviewKeyPermit>,
+    pub global_admitted: bool,
+    pub opencode_attempt: Option<super::structured_review_opencode::OpenCodeReviewAttempt>,
 }
 
 /// A detached, bounded task retains the usage ledger if the client disconnects
@@ -67,9 +77,15 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
     review_key: AuthenticatedKey,
     evidence: String,
     policy: P,
-    config: &AdminRuntimeConfig,
-    deps: ProviderDispatchDeps,
+    routing: KiroReviewRouting<'_>,
 ) -> (KiroReviewOutcome<P::Decision>, Option<ReviewKeyPermit>) {
+    let KiroReviewRouting {
+        config,
+        deps,
+        existing_permit,
+        global_admitted,
+        opencode_attempt,
+    } = routing;
     let kind = policy.kind();
     let timeout =
         Duration::from_millis(config.kiro_thinking_guard_timeout_ms).min(Duration::from_secs(10));
@@ -77,28 +93,32 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
         .unwrap_or(usize::MAX)
         .max(1);
     let fallback_key_id = key_id.clone();
-    let review_permit = match try_acquire_key_permit(
-        &deps.request_limiter,
-        &review_key,
-        review_key.request_max_concurrency,
-        review_key.request_min_start_interval_ms,
-    ) {
-        Ok(permit) => ReviewKeyPermit(Arc::new(permit)),
-        Err(_) => {
-            return (
-                KiroReviewOutcome::Failed(KiroReviewAttempt {
-                    provider_type: "kiro",
-                    key_id,
-                    model: kiro_decision::MODEL,
-                    status_code: 429,
-                    error_class: Some("review_key_limit"),
-                    usage_event_id: None,
-                    latency_ms: 0,
-                    global_admitted: false,
-                }),
-                None,
-            )
-        },
+    let review_permit = if let Some(permit) = existing_permit {
+        permit
+    } else {
+        match try_acquire_key_permit(
+            &deps.request_limiter,
+            &review_key,
+            review_key.request_max_concurrency,
+            review_key.request_min_start_interval_ms,
+        ) {
+            Ok(permit) => ReviewKeyPermit(Arc::new(permit)),
+            Err(_) => {
+                return (
+                    KiroReviewOutcome::Failed(KiroReviewAttempt {
+                        provider_type: "kiro",
+                        key_id,
+                        model: kiro_decision::MODEL,
+                        status_code: 429,
+                        error_class: Some("review_key_limit"),
+                        usage_event_id: None,
+                        latency_ms: 0,
+                        global_admitted,
+                    }),
+                    None,
+                )
+            },
+        }
     };
     let input = ReviewInput {
         key_id,
@@ -112,6 +132,8 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
         account_attempt_limit,
         deps,
         _review_permit: review_permit.0.clone(),
+        global_admitted,
+        opencode_attempt,
     };
     let outcome = match tokio::spawn(run(input)).await {
         Ok(outcome) => outcome,
@@ -123,7 +145,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
             error_class: Some("review_kiro_task_failed"),
             usage_event_id: None,
             latency_ms: 0,
-            global_admitted: false,
+            global_admitted,
         }),
     };
     (outcome, Some(review_permit))
@@ -140,7 +162,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         error_class: Some("review_kiro_unavailable"),
         usage_event_id: None,
         latency_ms: 0,
-        global_admitted: false,
+        global_admitted: input.global_admitted,
     };
 
     let setup = tokio::time::timeout_at(deadline, async {
@@ -261,11 +283,16 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     // A structured review is an independent internal request. Keep the
     // shared admission fail-closed and carry its slot into the old chain if
     // the native node needs to fall back.
-    let admission = tokio::time::timeout_at(deadline, input.deps.global_request_limiter.admit())
-        .await
-        .unwrap_or_else(|_| Err(crate::global_request_limiter::AdmissionRejection::unavailable()));
-    if let Err(rejection) = admission {
-        return KiroReviewOutcome::AdmissionFailed(rejection);
+    if !input.global_admitted {
+        let admission =
+            tokio::time::timeout_at(deadline, input.deps.global_request_limiter.admit())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::global_request_limiter::AdmissionRejection::unavailable())
+                });
+        if let Err(rejection) = admission {
+            return KiroReviewOutcome::AdmissionFailed(rejection);
+        }
     }
     attempt.global_admitted = true;
 
@@ -312,6 +339,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
             "review_id": input.review_id,
             "source_key_id": input.source_key_id,
             "review_key_id": input.review_key.key_id,
+            "review_opencode_attempt": input.opencode_attempt,
             "review_kiro_attempts": usage.attempts,
             "review_kiro_routing": usage.routing,
         })
@@ -371,6 +399,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
                 "review_id": input.review_id,
                 "source_key_id": input.source_key_id,
                 "review_kiro_attempt": attempt,
+                "review_opencode_attempt": input.opencode_attempt,
                 "usage_accounted_on_kiro_key": true,
                 "billing_scope": "request",
             });

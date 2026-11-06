@@ -31,6 +31,8 @@ pub enum ManagedAccountProvider {
     GrokBot,
     /// Google Antigravity Cloud Code / Gemini transport.
     Antigravity,
+    /// OpenCode Console inference API.
+    Opencode,
 }
 
 impl ManagedAccountProvider {
@@ -41,6 +43,7 @@ impl ManagedAccountProvider {
             Self::Grok => "grok",
             Self::GrokBot => "grok_bot",
             Self::Antigravity => "antigravity",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -51,6 +54,7 @@ impl ManagedAccountProvider {
             "grok" => Some(Self::Grok),
             "grok_bot" => Some(Self::GrokBot),
             "antigravity" => Some(Self::Antigravity),
+            "opencode" => Some(Self::Opencode),
             _ => None,
         }
     }
@@ -386,6 +390,8 @@ pub enum AccountScope {
     Cursor,
     /// Google Antigravity account namespace.
     Antigravity,
+    /// OpenCode Console account namespace.
+    Opencode,
 }
 
 impl AccountScope {
@@ -394,6 +400,7 @@ impl AccountScope {
         match self {
             Self::All | Self::Cursor => crate::provider::ProviderType::Cursor,
             Self::Antigravity => crate::provider::ProviderType::Antigravity,
+            Self::Opencode => crate::provider::ProviderType::Opencode,
         }
     }
 
@@ -406,6 +413,7 @@ impl AccountScope {
                 ManagedAccountProvider::Grok,
                 ManagedAccountProvider::GrokBot,
                 ManagedAccountProvider::Antigravity,
+                ManagedAccountProvider::Opencode,
             ],
             Self::Cursor => &[
                 ManagedAccountProvider::Cursor,
@@ -413,6 +421,7 @@ impl AccountScope {
                 ManagedAccountProvider::GrokBot,
             ],
             Self::Antigravity => &[ManagedAccountProvider::Antigravity],
+            Self::Opencode => &[ManagedAccountProvider::Opencode],
         }
     }
 
@@ -429,6 +438,7 @@ impl AccountScope {
             Self::Antigravity => {
                 matches!(upstream, crate::store::ManagedAccountProvider::Antigravity)
             },
+            Self::Opencode => matches!(upstream, crate::store::ManagedAccountProvider::Opencode),
         }
     }
 
@@ -437,6 +447,7 @@ impl AccountScope {
         match self {
             Self::All | Self::Cursor => crate::store::ManagedAccountProvider::Cursor,
             Self::Antigravity => crate::store::ManagedAccountProvider::Antigravity,
+            Self::Opencode => crate::store::ManagedAccountProvider::Opencode,
         }
     }
 }

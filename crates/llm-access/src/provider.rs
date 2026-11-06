@@ -63,6 +63,7 @@ mod state;
 mod stream_guards;
 mod structured_review;
 mod structured_review_kiro;
+mod structured_review_opencode;
 mod structured_review_session;
 mod usage_meta;
 mod util;

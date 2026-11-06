@@ -59,11 +59,21 @@ const REQUEST_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Wrap a provider-owned protocol router in shared policy and usage handling.
 pub fn router(state: AppState, admin: Router, registry: Arc<dyn ProviderRegistry>) -> Router {
-    let admin = admin.layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     let protocol = llm_access_managed_protocol::server::app_with_monitor(
         registry.clone(),
         Some(state.monitor.clone()),
     );
+    router_with_protocol(state, admin, registry, protocol)
+}
+
+/// Apply shared key, account, admission and usage policy to a custom protocol.
+pub fn router_with_protocol(
+    state: AppState,
+    admin: Router,
+    registry: Arc<dyn ProviderRegistry>,
+    protocol: Router,
+) -> Router {
+    let admin = admin.layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     protocol
         .layer(from_fn_with_state((state, registry), shared_policy_gate))
         .merge(admin)
@@ -143,6 +153,13 @@ async fn shared_policy_gate(
     let shared_chain = moderation_fallback
         .as_ref()
         .is_some_and(|trace| trace.request_chain.is_some());
+    let review_global_admitted = trusted_opencode_review_admission(
+        &state,
+        &key,
+        policy.moderation_enabled,
+        request.headers(),
+    )
+    .await;
     let usage_admit_started_at = Instant::now();
     let reservation_result = state
         .usage
@@ -208,7 +225,7 @@ async fn shared_policy_gate(
             .await;
         },
     };
-    if request.method() == Method::POST && !shared_chain {
+    if request.method() == Method::POST && !shared_chain && !review_global_admitted {
         if let Err(rejection) = state.global_request_limiter.admit().await {
             return rejection.into_response();
         }
@@ -362,7 +379,8 @@ async fn shared_policy_gate(
         phase_ms,
         // A trusted request chain retains its payload at the source usage ID.
         // Ordinary managed requests keep their own key logging policy.
-        full_request_logging_enabled: key.codex_full_request_logging_enabled
+        full_request_logging_enabled: state.admin.scope() != crate::AccountScope::Opencode
+            && key.codex_full_request_logging_enabled
             && !moderation_fallback
                 .as_ref()
                 .is_some_and(|trace| trace.request_chain.is_some()),
@@ -393,6 +411,56 @@ async fn shared_policy_gate(
         };
     request.extensions_mut().insert(context.clone());
     attach_context(next.run(request).await, context)
+}
+
+async fn trusted_opencode_review_admission(
+    state: &AppState,
+    key: &AuthenticatedKey,
+    moderation_enabled: bool,
+    headers: &HeaderMap,
+) -> bool {
+    if state.admin.scope() != crate::AccountScope::Opencode
+        || header_text(headers, "x-llm-review-global-admitted") != Some("1")
+        || moderation_enabled
+        || key.codex_full_request_logging_enabled
+    {
+        return false;
+    }
+    let Some(review_key_id) = bounded_trace_header(headers, "x-llm-review-key-id") else {
+        return false;
+    };
+    let Ok(config) = state
+        .admin
+        .admin_config_store
+        .get_admin_runtime_config()
+        .await
+    else {
+        return false;
+    };
+    if config.kiro_thinking_guard_codex_key_id.as_deref() != Some(review_key_id.as_str()) {
+        return false;
+    }
+    let Ok(Some(review_key)) = state
+        .admin
+        .admin_key_store
+        .get_admin_key(&review_key_id)
+        .await
+    else {
+        return false;
+    };
+    let Ok(Some(provider_key)) = state.admin.admin_key_store.get_admin_key(&key.key_id).await
+    else {
+        return false;
+    };
+    review_key.status == "active"
+        && review_key.provider_type == "codex"
+        && review_key.codex_fallback.review_opencode_key_id.as_deref() == Some(key.key_id.as_str())
+        && provider_key.provider_type == "opencode"
+        && provider_key.status == "active"
+        && !provider_key.public_visible
+        && !provider_key.moderation_enabled
+        && !provider_key.codex_full_request_logging_enabled
+        && !provider_key.kiro_full_request_logging_enabled
 }
 
 // Read the shared current config only for a complete internal trace, after key
@@ -554,7 +622,11 @@ async fn prepare_request(
     let path = request.uri().path().to_string();
     if !matches!(
         path.as_str(),
-        "/v1/messages" | "/v1/messages/count_tokens" | "/v1/responses" | "/v1/responses/compact"
+        "/v1/messages"
+            | "/v1/messages/count_tokens"
+            | "/v1/responses"
+            | "/v1/responses/compact"
+            | "/v1/decisions"
     ) {
         return Ok((request, context));
     }
@@ -576,8 +648,10 @@ async fn prepare_request(
     let json_parse_started_at = Instant::now();
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body"))?;
-    context.request_metadata.client_instruction_normalization =
-        llm_access_core::client_instructions::normalize(&mut value);
+    if path != "/v1/decisions" {
+        context.request_metadata.client_instruction_normalization =
+            llm_access_core::client_instructions::normalize(&mut value);
+    }
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
         (path.starts_with("/v1/responses"))
@@ -590,7 +664,9 @@ async fn prepare_request(
         .request_metadata
         .phase_ms
         .insert("request_json_parse".to_string(), json_parse_ms);
-    context.request_metadata.last_message_content = last_user_message_content(&value);
+    if path != "/v1/decisions" {
+        context.request_metadata.last_message_content = last_user_message_content(&value);
+    }
     if context.request_metadata.full_request_logging_enabled {
         let body_json = llm_access_core::usage::UsageBody::from_bytes(bytes.clone());
         context.request_metadata.client_request_body_json = Some(body_json.clone());
@@ -616,7 +692,11 @@ async fn prepare_request(
         context.route.moderation_enabled,
         &state.moderation,
         ModerationRequest {
-            provider: "cursor",
+            provider: if state.admin.scope() == crate::AccountScope::Opencode {
+                "opencode"
+            } else {
+                "cursor"
+            },
             key: &key,
             session_id: session_id.as_deref(),
             endpoint: &path,
@@ -640,16 +720,18 @@ async fn prepare_request(
             return Err(ManagedGatewayError::permission(moderation_blocked_message(&review_id)));
         },
     }
-    apply_reasoning_policy(
-        registry,
-        context.request_metadata.key_reasoning_mode,
-        context
-            .request_metadata
-            .key_reasoning_effort
-            .unwrap_or(key.reasoning_effort),
-        &mut value,
-        path.starts_with("/v1/messages"),
-    );
+    if path != "/v1/decisions" {
+        apply_reasoning_policy(
+            registry,
+            context.request_metadata.key_reasoning_mode,
+            context
+                .request_metadata
+                .key_reasoning_effort
+                .unwrap_or(key.reasoning_effort),
+            &mut value,
+            path.starts_with("/v1/messages"),
+        );
+    }
     let bytes = Bytes::from(
         serde_json::to_vec(&value)
             .map_err(|_| ManagedGatewayError::invalid_request("invalid inference body"))?,
@@ -701,8 +783,12 @@ fn apply_reasoning_policy(
 fn managed_access_requirement(provider: ProviderType) -> ProviderAccessRequirement {
     ProviderAccessRequirement {
         provider_type: Some(provider),
-        protocol_family: Some(ProtocolFamily::Anthropic),
-        allow_x_api_key: true,
+        protocol_family: Some(if provider == ProviderType::Opencode {
+            ProtocolFamily::OpenAi
+        } else {
+            ProtocolFamily::Anthropic
+        }),
+        allow_x_api_key: provider != ProviderType::Opencode,
     }
 }
 

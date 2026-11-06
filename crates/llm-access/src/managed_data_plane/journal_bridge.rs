@@ -135,6 +135,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         EndpointKind::Messages => "/v1/messages",
         EndpointKind::Responses => "/v1/responses",
         EndpointKind::CountTokens => "/v1/messages/count_tokens",
+        EndpointKind::Decisions => "/v1/decisions",
     };
     let request_url = if request.request_metadata.request_url.is_empty() {
         endpoint.to_string()
@@ -161,7 +162,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     timing.stream_finish_ms.get_or_insert(latency_ms);
 
     let mut routing_diagnostics = serde_json::json!({
-        "protocol": match request.provider.as_deref() { Some("antigravity") => "antigravity-cloud-code", Some("grok_bot") => "grok-bot-inference", Some("grok") => "grok-build-responses", _ => "cursor-agent-run" },
+        "protocol": match request.provider.as_deref() { Some("antigravity") => "antigravity-cloud-code", Some("grok_bot") => "grok-bot-inference", Some("grok") => "grok-build-responses", Some("opencode") => "opencode-system-one", _ => "cursor-agent-run" },
         "session_id": request.session_id,
         "client_type": request.client_type,
         "effort": request.effort,
@@ -183,6 +184,17 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "responses_adaptation": request.responses_adaptation,
         "client_instruction_normalization": request.request_metadata.client_instruction_normalization,
     });
+    if let Some(link) = request
+        .transport_attempts
+        .iter()
+        .find(|attempt| attempt["kind"] == "review_link")
+    {
+        routing_diagnostics["special_request_type"] =
+            serde_json::json!("kiro_thinking_guard_review_provider");
+        routing_diagnostics["review_id"] = link["review_id"].clone();
+        routing_diagnostics["review_key_id"] = link["review_key_id"].clone();
+        routing_diagnostics["billing_scope"] = serde_json::json!("provider_cost");
+    }
     if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
         routing_diagnostics["special_request_type"] = serde_json::Value::String(
             if trace.trigger == "moderation" {
@@ -226,13 +238,13 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
             .unwrap_or(0),
-        provider_type: if request.provider.as_deref() == Some("antigravity") {
-            ProviderType::Antigravity
-        } else {
-            ProviderType::Cursor
+        provider_type: match request.provider.as_deref() {
+            Some("antigravity") => ProviderType::Antigravity,
+            Some("opencode") => ProviderType::Opencode,
+            _ => ProviderType::Cursor,
         },
         protocol_family: match request.endpoint {
-            EndpointKind::Responses => ProtocolFamily::OpenAi,
+            EndpointKind::Responses | EndpointKind::Decisions => ProtocolFamily::OpenAi,
             EndpointKind::Messages | EndpointKind::CountTokens => ProtocolFamily::Anthropic,
         },
         key_id,
@@ -277,6 +289,10 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             .flatten(),
         routing_diagnostics_json: Some(routing_diagnostics.to_string()),
         error_message: request.error.clone(),
+        error_class: (request.provider.as_deref() == Some("opencode")
+            && request.status != RequestStatus::Completed)
+            .then(|| request.error.clone())
+            .flatten(),
         response_body: request.response_body.clone(),
         timing,
         stream: UsageStreamDetails {
@@ -765,6 +781,43 @@ mod tests {
             responses_adaptation: None,
             final_event_type: None,
         }
+    }
+
+    #[test]
+    fn opencode_review_usage_keeps_correlation_cost_and_account_once() {
+        let mut request = completed_request();
+        request.request_id = "llm-usage-fixture".into();
+        request.provider = Some("opencode".into());
+        request.endpoint = EndpointKind::Decisions;
+        request.model = Some("jev-1.13-free".into());
+        request.account_name = Some("opencode-account".into());
+        request.input_tokens = Some(20);
+        request.output_tokens = Some(4);
+        request.transport_attempts = vec![
+            serde_json::json!({"kind":"review_link","review_id":"review-1","review_key_id":"review-key"}),
+            serde_json::json!({"kind":"upstream_attempt","account_name":"opencode-account","status_code":200,"latency_ms":12}),
+        ];
+        request.provider_usage_details =
+            Some(serde_json::json!({"input_tokens":20,"output_tokens":4,"cost":0.0}));
+        let event = event_from_completed(&request).expect("event");
+        assert_eq!(event.provider_type, llm_access_core::provider::ProviderType::Opencode);
+        assert_eq!(
+            (event.input_uncached_tokens, event.output_tokens, event.billable_tokens),
+            (20, 4, 24)
+        );
+        assert_eq!(event.account_name.as_deref(), Some("opencode-account"));
+        assert!(event.full_request_json.is_none());
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        assert_eq!(diagnostics["review_id"], "review-1");
+        assert_eq!(diagnostics["review_key_id"], "review-key");
+        assert_eq!(diagnostics["provider_usage_body"]["cost"], 0.0);
+        assert_eq!(diagnostics["transport_attempts"][1]["latency_ms"], 12);
     }
 
     #[test]

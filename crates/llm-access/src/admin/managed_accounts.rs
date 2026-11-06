@@ -174,6 +174,41 @@ pub(super) fn antigravity_router(state: ManagedAccountAdminState) -> axum::Route
         .with_state(state)
 }
 
+/// OpenCode uses the shared key, account, group, proxy and usage controls.
+pub(super) fn opencode_router(state: ManagedAccountAdminState) -> axum::Router {
+    axum::Router::new()
+        .route("/admin/opencode-gateway/keys", axum::routing::get(list_keys).post(create_key))
+        .route(
+            "/admin/opencode-gateway/keys/{key_id}",
+            axum::routing::patch(patch_key).delete(delete_key),
+        )
+        .route(
+            "/admin/opencode-gateway/account-groups",
+            axum::routing::get(list_account_groups).post(create_account_group),
+        )
+        .route(
+            "/admin/opencode-gateway/account-group-options",
+            axum::routing::get(list_account_group_options),
+        )
+        .route(
+            "/admin/opencode-gateway/account-groups/{group_id}",
+            axum::routing::patch(patch_account_group).delete(delete_account_group),
+        )
+        .route(
+            "/admin/opencode-gateway/accounts",
+            axum::routing::get(list_accounts).post(create_account),
+        )
+        .route(
+            "/admin/opencode-gateway/accounts/{name}",
+            axum::routing::patch(patch_account).delete(delete_account),
+        )
+        .route(
+            "/admin/opencode-gateway/accounts/{name}/usage-rollup",
+            axum::routing::get(get_account_usage),
+        )
+        .with_state(state)
+}
+
 async fn list_keys(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -258,7 +293,12 @@ async fn create_key(
         key_hash: sha256_hex(secret.as_bytes()),
         secret,
         provider_type: state.scope().provider_type().as_storage_str().to_string(),
-        protocol_family: PROTOCOL_ANTHROPIC.to_string(),
+        protocol_family: if state.scope() == crate::AccountScope::Opencode {
+            PROTOCOL_OPENAI
+        } else {
+            PROTOCOL_ANTHROPIC
+        }
+        .to_string(),
         public_visible: false,
         quota_billable_limit: request.quota_billable_limit,
         request_max_concurrency: request.request_max_concurrency,
@@ -514,6 +554,9 @@ async fn create_account(
     if state.scope() == crate::AccountScope::Antigravity {
         request.upstream_provider = Some("antigravity".into());
     }
+    if state.scope() == crate::AccountScope::Opencode {
+        request.upstream_provider = Some("opencode".into());
+    }
     let account = match normalize_new_account(request) {
         Ok(account) => account,
         Err(response) => return response.into_response(),
@@ -581,6 +624,9 @@ async fn refresh_changed_account(
     state: &ManagedAccountAdminState,
     account: core_store::ManagedAccount,
 ) -> Response {
+    if account.upstream_provider == core_store::ManagedAccountProvider::Opencode {
+        return Json(account).into_response();
+    }
     match refresh_with_auto_reset(state, &account.name).await {
         Ok(account) => Json(account).into_response(),
         Err(error) => {
@@ -926,7 +972,9 @@ fn validate_account_limits(
 
 fn normalize_upstream(value: &str) -> Result<core_store::ManagedAccountProvider, AdminHttpError> {
     core_store::ManagedAccountProvider::from_storage_str(value).ok_or_else(|| {
-        bad_request("upstream_provider must be one of: cursor, grok, grok_bot, antigravity")
+        bad_request(
+            "upstream_provider must be one of: cursor, grok, grok_bot, antigravity, opencode",
+        )
     })
 }
 
