@@ -4037,13 +4037,13 @@ fn kiro_same_account_retry_budget_is_shared_across_reasons() {
     let mut meta = usage_meta_for_retry_test();
     assert!(meta.kiro_same_account_retry_available());
 
-    meta.record_same_account_retry(
+    meta.record_kiro_same_account_retry(
         super::SameAccountRetryReason::UpstreamHeadersTimeout,
         Duration::ZERO,
     );
     assert!(meta.kiro_same_account_retry_available());
 
-    meta.record_same_account_retry(
+    meta.record_kiro_same_account_retry(
         super::SameAccountRetryReason::StreamTokenIdleTimeout,
         Duration::ZERO,
     );
@@ -7479,7 +7479,7 @@ async fn fake_kiro_generate_rate_limit_route_then_success(
         Some("Bearer kiro-rate-limited-token") => Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
             .header(header::CONTENT_TYPE, "application/json")
-            .header(header::RETRY_AFTER, "30")
+            .header(header::RETRY_AFTER, "301")
             .body(Body::from(r#"{"detail":"Too many requests, please wait before trying again."}"#))
             .expect("rate limited upstream response"),
         Some("Bearer kiro-quota-limited-token") => Response::builder()
@@ -19781,7 +19781,7 @@ async fn kiro_dispatch_retries_modeled_stream_error_before_stream_completion() {
 }
 
 #[tokio::test]
-async fn kiro_dispatch_fails_over_generic_temporary_model_exception() {
+async fn kiro_dispatch_retries_generic_temporary_model_exception_on_same_account() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -19837,7 +19837,7 @@ async fn kiro_dispatch_fails_over_generic_temporary_model_exception() {
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer kiro-capacity-token".to_string(),
-        "Bearer kiro-success-token".to_string(),
+        "Bearer kiro-capacity-token".to_string(),
     ]);
     drop(requests);
 
@@ -19845,10 +19845,10 @@ async fn kiro_dispatch_fails_over_generic_temporary_model_exception() {
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 200);
-    assert_eq!(events[0].account_name.as_deref(), Some("kiro-success"));
-    assert_eq!(events[0].quota_failover_count, 1);
-    assert_eq!(events[0].retry.same_account_retry_count, 0);
-    assert!(events[0].retry.same_account_retry_reasons.is_empty());
+    assert_eq!(events[0].account_name.as_deref(), Some("kiro-capacity"));
+    assert_eq!(events[0].quota_failover_count, 0);
+    assert_eq!(events[0].retry.same_account_retry_count, 1);
+    assert_eq!(events[0].retry.same_account_retry_reasons, ["stream_error"]);
     let diagnostics = serde_json::from_str::<serde_json::Value>(
         events[0]
             .routing_diagnostics_json
@@ -19866,8 +19866,8 @@ async fn kiro_dispatch_fails_over_generic_temporary_model_exception() {
     assert_eq!(error["retryable"], true);
     assert_eq!(error["retried"], true);
     assert_eq!(error["failure_class"], "model_capacity");
-    assert_eq!(error["disposition"], "failover_with_cooldown");
-    assert_eq!(error["retry_action"], "different_account");
+    assert_eq!(error["disposition"], "same_account_then_failover");
+    assert_eq!(error["retry_action"], "same_account");
 }
 
 #[tokio::test]
@@ -19930,7 +19930,7 @@ async fn kiro_non_stream_retries_modeled_stream_error() {
 }
 
 #[tokio::test]
-async fn kiro_non_stream_fails_over_generic_temporary_model_exception() {
+async fn kiro_non_stream_retries_generic_temporary_model_exception_on_same_account() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -19982,16 +19982,16 @@ async fn kiro_non_stream_fails_over_generic_temporary_model_exception() {
         .collect::<Vec<_>>();
     assert_eq!(auths, vec![
         "Bearer kiro-capacity-token".to_string(),
-        "Bearer kiro-success-token".to_string(),
+        "Bearer kiro-capacity-token".to_string(),
     ]);
     drop(requests);
 
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].account_name.as_deref(), Some("kiro-success"));
-    assert_eq!(events[0].quota_failover_count, 1);
-    assert_eq!(events[0].retry.same_account_retry_count, 0);
-    assert!(events[0].retry.same_account_retry_reasons.is_empty());
+    assert_eq!(events[0].account_name.as_deref(), Some("kiro-capacity"));
+    assert_eq!(events[0].quota_failover_count, 0);
+    assert_eq!(events[0].retry.same_account_retry_count, 1);
+    assert_eq!(events[0].retry.same_account_retry_reasons, ["stream_error"]);
     let diagnostics = serde_json::from_str::<serde_json::Value>(
         events[0]
             .routing_diagnostics_json
@@ -20005,8 +20005,8 @@ async fn kiro_non_stream_fails_over_generic_temporary_model_exception() {
     assert_eq!(error["retryable"], true);
     assert_eq!(error["retried"], true);
     assert_eq!(error["failure_class"], "model_capacity");
-    assert_eq!(error["disposition"], "failover_with_cooldown");
-    assert_eq!(error["retry_action"], "different_account");
+    assert_eq!(error["disposition"], "same_account_then_failover");
+    assert_eq!(error["retry_action"], "same_account");
 }
 
 #[tokio::test]
@@ -20053,7 +20053,7 @@ async fn kiro_dispatch_surfaces_classified_retry_when_no_fallback_account_exists
     assert_eq!(body["error"]["retry_scope"], "whole_request");
     assert_eq!(body["error"]["retry_target"], "different_account");
     assert_eq!(body["error"]["retry_class"], "model_capacity");
-    assert_eq!(captured.requests.lock().expect("requests").len(), 1);
+    assert_eq!(captured.requests.lock().expect("requests").len(), 3);
     let cooldown = state
         .kiro_request_scheduler
         .cooldown_for_account("kiro-a")
@@ -20066,8 +20066,8 @@ async fn kiro_dispatch_surfaces_classified_retry_when_no_fallback_account_exists
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 502);
     assert_eq!(events[0].quota_failover_count, 0);
-    assert_eq!(events[0].retry.same_account_retry_count, 0);
-    assert!(events[0].retry.same_account_retry_reasons.is_empty());
+    assert_eq!(events[0].retry.same_account_retry_count, 2);
+    assert_eq!(events[0].retry.same_account_retry_reasons, ["stream_error"]);
     let diagnostics = serde_json::from_str::<serde_json::Value>(
         events[0]
             .routing_diagnostics_json
@@ -20078,11 +20078,12 @@ async fn kiro_dispatch_surfaces_classified_retry_when_no_fallback_account_exists
     let errors = diagnostics["kiro_runtime_response"]["errors"]
         .as_array()
         .expect("runtime errors");
-    assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["retried"], false);
-    assert_eq!(errors[0]["failure_class"], "model_capacity");
-    assert_eq!(errors[0]["disposition"], "failover_with_cooldown");
-    assert_eq!(errors[0]["retry_action"], "downstream_whole_request");
+    assert_eq!(errors.len(), 3);
+    assert!(errors[..2].iter().all(|error| error["retried"] == true));
+    assert_eq!(errors[2]["retried"], false);
+    assert_eq!(errors[2]["failure_class"], "model_capacity");
+    assert_eq!(errors[2]["disposition"], "same_account_then_failover");
+    assert_eq!(errors[2]["retry_action"], "downstream_whole_request");
 }
 
 #[tokio::test]
@@ -20502,10 +20503,10 @@ async fn kiro_dispatch_rate_limit_retries_briefly_then_marks_cooldown_and_fails_
 
     for stream in [false, true] {
         for (token, configured_seconds, expected_seconds, expected_retries) in [
-            ("kiro-rate-limited-token", 7, 30, 0),
+            ("kiro-rate-limited-token", 7, 300, 0),
             ("kiro-no-hint-limited-token", 7, 7, 3),
             ("kiro-no-hint-limited-token", 61, 61, 3),
-            ("kiro-stream-limited-token", 61, 61, 0),
+            ("kiro-stream-limited-token", 61, 61, 2),
         ] {
             captured.requests.lock().expect("clear requests").clear();
             let store = Arc::new(RecordingControlStore::default());
@@ -20573,7 +20574,13 @@ async fn kiro_dispatch_rate_limit_retries_briefly_then_marks_cooldown_and_fails_
                 assert!(event.retry.same_account_retry_reasons.is_empty());
             } else {
                 assert!(event.retry.same_account_retry_delay_ms >= 500);
-                assert_eq!(event.retry.same_account_retry_reasons, ["rate_limited"]);
+                assert_eq!(event.retry.same_account_retry_reasons, [
+                    if token == "kiro-stream-limited-token" {
+                        "stream_error"
+                    } else {
+                        "rate_limited"
+                    }
+                ]);
             }
         }
     }

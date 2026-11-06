@@ -420,14 +420,21 @@ validator, not a claim that the IDE performs this extra transformation. A public
 request with the referenced constraints returned the requested tool call; local
 JSON Schema validation tests compare valid and invalid instances before/after.
 
-Native generation, Responses and MCP retry short HTTP 429s on the same account
-up to three times before rotating accounts. Modeled millisecond hints and HTTP
-`Retry-After` are respected; absent hints use exponential jitter. Hints over ten
-seconds and explicit daily/five-minute credit limits skip same-account retry.
-The three retries are shared across the entire native level, including stream
-redispatch and metadata clones, and do not reset on account rotation. They have
-a separate budget from the existing transport/account retries. Usage records
-`rate_limited`, retry count and accumulated delay. Local admission, 402, client
+Native generation, Responses and MCP can retry an HTTP 429 three times on each
+account before rotating. Retryable transport errors allow two retries on each
+account; with stream-error recovery enabled, pre-output EventStream errors,
+including temporary capacity and throttling failures, do too. Account rotation
+resets the per-account allowance. Nine shared retry slots cover same-account
+retries and account changes within a native level:
+for a simple generation this permits up to ten attempts including the first.
+The configured account-attempt limit and the number of eligible accounts can
+stop the chain sooner.
+
+Modeled millisecond hints and HTTP `Retry-After` are respected; absent hints use
+jitter. A hint above five minutes, an explicit daily/five-minute credit limit,
+and a 402 switch accounts within that request without retrying early. The native
+review classifier keeps its separate retry policy and deadline. Usage records
+the retry reason, count and accumulated delay. Local admission, client
 cancellation and errors after committed output retain their existing boundaries.
 
 Cache affinity no longer waits for an upstream-cooled account when another

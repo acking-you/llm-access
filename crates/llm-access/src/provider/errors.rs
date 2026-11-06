@@ -97,6 +97,16 @@ pub fn kiro_rate_limit_cooldown(
 /// field are milliseconds; standard HTTP `Retry-After` remains seconds. Kiro's
 /// current Node client clamps either source to five minutes.
 pub fn kiro_retry_after_hint_duration(headers: &HeaderMap, body: &str) -> Option<Duration> {
+    kiro_retry_after_unclamped_duration(headers, body)
+        .map(|duration| duration.min(KIRO_RETRY_AFTER_HINT_MAX_DELAY))
+}
+
+/// Retain the provider's full hint when deciding whether a same-account retry
+/// can wait for it; never retry sooner just because a cooldown is capped.
+pub(super) fn kiro_retry_after_unclamped_duration(
+    headers: &HeaderMap,
+    body: &str,
+) -> Option<Duration> {
     let modeled_milliseconds = headers
         .get(KIRO_RETRY_AFTER_MILLISECONDS_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -110,7 +120,6 @@ pub fn kiro_retry_after_hint_duration(headers: &HeaderMap, body: &str) -> Option
     modeled_milliseconds
         .map(Duration::from_millis)
         .or_else(|| retry_after_header_duration(headers))
-        .map(|duration| duration.min(KIRO_RETRY_AFTER_HINT_MAX_DELAY))
 }
 pub fn retry_after_header_duration(headers: &HeaderMap) -> Option<Duration> {
     if let Some(value) = headers

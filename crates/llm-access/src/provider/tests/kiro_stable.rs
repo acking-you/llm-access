@@ -324,3 +324,199 @@ async fn kiro_short_429_recovers_on_fourth_call_without_changing_account() {
     assert_eq!(events[0].quota_failover_count, 0);
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }
+
+async fn retry_across_accounts(success_on: Option<usize>) -> (StatusCode, String, Vec<String>) {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = calls.clone();
+    let upstream = Router::new().route(
+        "/generateAssistantResponse",
+        post(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            async move {
+                let account = request
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                let attempt = {
+                    let mut calls = recorded.lock().expect("calls");
+                    calls.push(account);
+                    calls.len()
+                };
+                if success_on == Some(attempt) {
+                    let body = kiro_eventstream_body(vec![
+                        kiro_event_frame("assistantResponseEvent", &json!({"content":"recovered"})),
+                        kiro_event_frame(
+                            "contextUsageEvent",
+                            &json!({"contextUsagePercentage":0.01}),
+                        ),
+                        kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+                    ]);
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+                        .body(Body::from(body))
+                        .expect("success response");
+                }
+                Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-amzn-kiro-ratelimit-retry-after", "1")
+                    .body(Body::from(r#"{"message":"Too many requests"}"#))
+                    .expect("throttle response")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", base);
+    let routes = [("retry-a", "token-a"), ("retry-b", "token-b"), ("retry-c", "token-c")]
+        .map(|(name, token)| kiro_route_for_account(name, token));
+    let state = super::super::ProviderState::new(
+        Arc::new(RecordingControlStore::default()),
+        Arc::new(StaticMultiKiroRouteStore {
+            codex_route: codex_route_for_account("codex-a", "upstream-token"),
+            kiro_routes: routes.to_vec(),
+        }),
+    );
+    let response = super::super::provider_entry(state, Request::builder().method("POST")
+        .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}).to_string())).expect("request")).await;
+    let status = response.status();
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("response")
+            .to_vec(),
+    )
+    .expect("UTF-8");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+    let calls = calls.lock().expect("calls").clone();
+    (status, body, calls)
+}
+
+#[tokio::test]
+async fn kiro_retries_each_account_before_recovering_on_a_later_account() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, body, calls) = retry_across_accounts(Some(9)).await;
+    assert_eq!(status, StatusCode::OK, "{body}; calls={calls:?}");
+    assert!(body.contains("recovered"));
+    assert_eq!(calls.len(), 9);
+    assert!(calls[..4].iter().all(|account| account == &calls[0]));
+    assert!(calls[4..8].iter().all(|account| account == &calls[4]));
+    assert_ne!(calls[0], calls[4]);
+    assert_ne!(calls[8], calls[0]);
+    assert_ne!(calls[8], calls[4]);
+}
+
+#[tokio::test]
+async fn kiro_total_attempt_budget_includes_retries_and_account_changes() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, _, calls) = retry_across_accounts(None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(calls.len(), 10);
+    assert!(calls[..4].iter().all(|account| account == &calls[0]));
+    assert!(calls[4..8].iter().all(|account| account == &calls[4]));
+    assert!(calls[8..].iter().all(|account| account == &calls[8]));
+    assert_ne!(calls[0], calls[4]);
+    assert_ne!(calls[8], calls[0]);
+    assert_ne!(calls[8], calls[4]);
+}
+
+#[tokio::test]
+async fn kiro_stream_keeps_connection_alive_during_runtime_retry_hint() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let upstream = Router::new().route(
+        "/generateAssistantResponse",
+        post(move || {
+            let attempts = seen.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let body = if attempt == 0 {
+                    let first = kiro_event_frame(
+                        "contextUsageEvent",
+                        &json!({"contextUsagePercentage":0.01}),
+                    );
+                    let error = kiro_exception_frame(
+                        "ThrottlingException",
+                        &json!({"message":"busy","retryAfterMilliseconds":15_000}).to_string(),
+                    );
+                    Body::from_stream(async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(Bytes::from(first));
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        yield Ok(Bytes::from(error));
+                    })
+                } else {
+                    Body::from(kiro_eventstream_body(vec![
+                        kiro_event_frame("assistantResponseEvent", &json!({"content":"recovered"})),
+                        kiro_event_frame(
+                            "contextUsageEvent",
+                            &json!({"contextUsagePercentage":0.01}),
+                        ),
+                        kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+                    ]))
+                };
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")
+                    .body(body)
+                    .expect("upstream response")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", base);
+    let state = super::super::ProviderState::new(
+        Arc::new(RecordingControlStore::default()),
+        static_kiro_route_store(),
+    );
+    let response = super::super::provider_entry(state, Request::builder().method("POST")
+        .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"hello"}],"stream":true}).to_string())).expect("request")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut chunks = response.into_body().into_data_stream();
+    let first = chunks
+        .next()
+        .await
+        .expect("initial comment")
+        .expect("chunk");
+    assert_eq!(&first[..], b": keep-alive\n\n");
+
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let heartbeat = chunks
+        .next()
+        .await
+        .expect("retry heartbeat")
+        .expect("chunk");
+    assert!(
+        heartbeat == Bytes::from_static(b": keep-alive\n\n")
+            || heartbeat == Bytes::from_static(b": keepalive\n\n")
+    );
+    assert!(start.elapsed() >= Duration::from_secs(9));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        body.extend_from_slice(&chunk.expect("stream chunk"));
+    }
+    assert!(String::from_utf8_lossy(&body).contains("recovered"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+}

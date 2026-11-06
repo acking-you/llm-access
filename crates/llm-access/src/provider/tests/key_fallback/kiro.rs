@@ -38,7 +38,7 @@ async fn fixture_response(fault: Fault) -> Response {
                 Json(json!({"error":{"message":message}})),
             )
                 .into_response();
-            if status == 429 {
+            if matches!(status, 429 | 503 | 504) {
                 response.headers_mut().insert(
                     "x-amzn-kiro-ratelimit-retry-after",
                     header::HeaderValue::from_static("1"),
@@ -256,10 +256,11 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
             primary_count,
             if matches!(fault, Fault::Http(429, _)) {
                 4
-            } else if matches!(fault, Fault::HeadersTimeout | Fault::Http(502 | 503, _)) {
+            } else if matches!(
+                fault,
+                Fault::HeadersTimeout | Fault::StreamTimeout | Fault::Http(502 | 503, _)
+            ) {
                 3
-            } else if matches!(fault, Fault::StreamTimeout) {
-                2
             } else {
                 1
             },
@@ -1159,7 +1160,7 @@ async fn kiro_preoutput_stream_failure_rotates_without_model_fallback_config() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for fault in [Fault::PreludeTimeout, Fault::PreludeCapacityError, Fault::PreludeServiceError] {
         let mut faults = vec![fault];
-        if matches!(fault, Fault::PreludeServiceError) {
+        if matches!(fault, Fault::PreludeServiceError | Fault::PreludeCapacityError) {
             faults.extend([fault, fault]);
         }
         faults.push(Fault::Success);
@@ -1173,7 +1174,8 @@ async fn kiro_preoutput_stream_failure_rotates_without_model_fallback_config() {
                 ..Default::default()
             })
             .await;
-        let expected = if matches!(fault, Fault::PreludeServiceError) {
+        let expected = if matches!(fault, Fault::PreludeServiceError | Fault::PreludeCapacityError)
+        {
             vec!["Bearer token-0", "Bearer token-0", "Bearer token-0", "Bearer token-1"]
         } else {
             vec!["Bearer token-0", "Bearer token-1"]
@@ -1204,7 +1206,7 @@ async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
             },
         )
         .await;
-        let expected: Vec<_> = (0..account_limit.min(4))
+        let expected: Vec<_> = (0..account_limit.min(5))
             .map(|index| format!("Bearer token-{index}"))
             .collect();
         assert_eq!(native, expected);
@@ -1279,14 +1281,20 @@ async fn kiro_preoutput_account_rotation_precedes_external_model_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let (native, managed, usage) =
         exercise_native_pool(vec![Fault::PreludeTimeout], 0, kiro_request(true)).await;
-    assert_eq!(native, ["Bearer token-0", "Bearer token-1", "Bearer token-2", "Bearer token-3"]);
+    assert_eq!(native, [
+        "Bearer token-0",
+        "Bearer token-1",
+        "Bearer token-2",
+        "Bearer token-3",
+        "Bearer token-4"
+    ]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
-    assert_eq!(attempts.len(), 5);
-    for attempt in &attempts[..4] {
+    assert_eq!(attempts.len(), 6);
+    for attempt in &attempts[..5] {
         assert_eq!(attempt["status_code"], 504);
     }
-    assert_eq!(attempts[4]["status_code"], 200);
+    assert_eq!(attempts[5]["status_code"], 200);
 }
 
 #[tokio::test]
@@ -1333,7 +1341,7 @@ async fn kiro_local_rpm_full_accounts_are_skipped_without_spending_retry_budget(
 }
 
 #[tokio::test]
-async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
+async fn kiro_same_account_recovery_and_account_rotation_share_ten_attempts() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for stream in [false, true] {
         let (native, managed, usage) = exercise_native_pool(
@@ -1374,12 +1382,18 @@ async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
             "Bearer token-0",
             "Bearer token-0",
             "Bearer token-0",
-            "Bearer token-1"
+            "Bearer token-1",
+            "Bearer token-1",
+            "Bearer token-1",
+            "Bearer token-2",
+            "Bearer token-2",
+            "Bearer token-2",
+            "Bearer token-3"
         ]);
         assert_eq!(managed.len(), 1);
         let attempts = request_attempts(&usage);
-        assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
-        assert_eq!(attempts[0]["quota_failover_count"], 1);
+        assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 6);
+        assert_eq!(attempts[0]["quota_failover_count"], 3);
 
         let (native, managed, usage) = exercise_native_pool(
             vec![Fault::Http(429, "rate limit exceeded")],
@@ -1393,12 +1407,15 @@ async fn kiro_same_account_recovery_and_account_rotation_share_three_retries() {
             "Bearer token-0",
             "Bearer token-0",
             "Bearer token-1",
+            "Bearer token-1",
+            "Bearer token-1",
+            "Bearer token-1",
             "Bearer token-2",
-            "Bearer token-3"
+            "Bearer token-2"
         ]);
-        assert_eq!(request_attempts(&usage)[0]["retry"]["same_account_retry_count"], 3);
+        assert_eq!(request_attempts(&usage)[0]["retry"]["same_account_retry_count"], 7);
         assert_eq!(managed.len(), 1);
-        assert_eq!(request_attempts(&usage)[0]["quota_failover_count"], 3);
+        assert_eq!(request_attempts(&usage)[0]["quota_failover_count"], 2);
     }
 }
 
@@ -1411,13 +1428,24 @@ async fn kiro_preoutput_timeouts_do_not_reset_native_retry_budget() {
         kiro_request(true),
     )
     .await;
-    assert_eq!(native, ["Bearer token-0", "Bearer token-0", "Bearer token-0", "Bearer token-1"]);
+    assert_eq!(native, [
+        "Bearer token-0",
+        "Bearer token-0",
+        "Bearer token-0",
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-2",
+        "Bearer token-2",
+        "Bearer token-2",
+        "Bearer token-3"
+    ]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
     assert_eq!(attempts.len(), 2, "one native pool observation and one fallback: {attempts:?}");
-    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
+    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 6);
     assert_eq!(attempts[0]["status_code"], 504);
-    assert_eq!(attempts[0]["quota_failover_count"], 1);
+    assert_eq!(attempts[0]["quota_failover_count"], 3);
     assert_eq!(attempts[1]["status_code"], 200);
 }
 
@@ -1441,9 +1469,20 @@ async fn kiro_mcp_cloned_metadata_shares_account_and_same_account_retry_budget()
         .expect("request");
     let (native, managed, usage) =
         exercise_native_pool(vec![Fault::Http(503, "temporary")], 1, request).await;
-    assert_eq!(native, ["Bearer token-1", "Bearer token-1", "Bearer token-1", "Bearer token-2"]);
+    assert_eq!(native, [
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-1",
+        "Bearer token-2",
+        "Bearer token-2",
+        "Bearer token-2",
+        "Bearer token-3",
+        "Bearer token-3",
+        "Bearer token-3",
+        "Bearer token-4"
+    ]);
     assert_eq!(managed.len(), 1);
     let attempts = request_attempts(&usage);
-    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 2);
-    assert_eq!(attempts[0]["quota_failover_count"], 1);
+    assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 6);
+    assert_eq!(attempts[0]["quota_failover_count"], 3);
 }

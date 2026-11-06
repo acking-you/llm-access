@@ -55,7 +55,7 @@ use super::{
         kiro_input_content_too_long_message, kiro_proactive_compact_message,
         kiro_proactive_compact_response, kiro_prompt_too_long_message,
         kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
-        kiro_retry_after_hint_duration, proxy_cooldown_key_for_route,
+        kiro_retry_after_unclamped_duration, proxy_cooldown_key_for_route,
         randomized_same_account_retry_delay, same_account_retry_delay,
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
@@ -67,8 +67,9 @@ use super::{
         AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE, AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE,
     },
     kiro_error_disposition::{
-        capture_kiro_runtime_failure_diagnostic, kiro_error_disposition,
-        kiro_runtime_failure_message, KiroErrorDisposition, KiroRetryAction,
+        capture_kiro_runtime_failure_diagnostic, kiro_generation_error_disposition,
+        kiro_runtime_failure_message, kiro_runtime_failure_retry_delay, KiroErrorDisposition,
+        KiroRetryAction,
     },
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
@@ -116,39 +117,48 @@ use crate::{
     },
 };
 
-/// One native level shares three transport/account retries and an independent
-/// budget of three short HTTP 429 retries. Stream recovery and metadata clones
-/// cannot replenish either budget.
+/// A native level shares nine retry slots across same-account retries and
+/// account changes. Per-account allowances reset when another account is
+/// selected; stream recovery and metadata clones share the request ceiling.
+const KIRO_LEVEL_RETRY_LIMIT: u64 = 9;
+
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
     credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
-    rate_limit_retries: AtomicU64,
+    account_rate_limit_retries: AtomicU64,
+    account_same_retries: AtomicU64,
 }
 
 impl KiroLevelRetries {
-    pub fn rate_limit_retry_count(&self) -> u64 {
-        self.rate_limit_retries.load(Ordering::Relaxed)
-    }
-
     fn try_rate_limit_retry(&self) -> Option<u64> {
-        // A separate, shared budget lets a transient 429 recover on the same
-        // account without consuming the account-rotation budget. Re-dispatch
-        // and metadata clones cannot replenish these three retries.
-        self.rate_limit_retries
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| (used < 3).then_some(used + 1))
-            .ok()
-            .map(|used| used + 1)
+        // Retry decisions are sequential on the Kiro request path. Preserve
+        // three 429 retries per account while charging each actual retry
+        // against the shared request-wide ceiling.
+        let used = self.account_rate_limit_retries.load(Ordering::Relaxed);
+        if used >= 3 || !self.try_retry() {
+            return None;
+        }
+        self.account_rate_limit_retries
+            .fetch_add(1, Ordering::Relaxed);
+        Some(used + 1)
     }
 
     pub fn available(&self) -> bool {
-        self.used.load(Ordering::Relaxed) < 3
+        self.used.load(Ordering::Relaxed) < KIRO_LEVEL_RETRY_LIMIT
+    }
+
+    pub fn same_account_retry_available(&self) -> bool {
+        self.account_same_retries.load(Ordering::Relaxed) < super::KIRO_SAME_ACCOUNT_RETRY_LIMIT
+            && self.available()
     }
 
     pub fn try_retry(&self) -> bool {
         self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| (used < 3).then_some(used + 1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used < KIRO_LEVEL_RETRY_LIMIT).then_some(used + 1)
+            })
             .is_ok()
     }
 
@@ -158,6 +168,8 @@ impl KiroLevelRetries {
 
     fn record_account_attempt(&self) {
         self.accounts_attempted.fetch_add(1, Ordering::Relaxed);
+        self.account_rate_limit_retries.store(0, Ordering::Relaxed);
+        self.account_same_retries.store(0, Ordering::Relaxed);
     }
 
     fn ignore_local_rpm_attempt(&self) {
@@ -170,12 +182,13 @@ impl KiroLevelRetries {
         // Same-account decisions and execution are sequential, including MCP.
         // Metadata clones share this counter with native stream re-dispatch.
         let used = self.used.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(used < 3, "Kiro same-level retry budget exhausted");
+        debug_assert!(used < KIRO_LEVEL_RETRY_LIMIT, "Kiro same-level retry budget exhausted");
+        self.account_same_retries.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 4;
-const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 1;
+const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 2;
 
 enum PreparedKiroMessagesResponse {
     Stream(KiroPeekedStream),
@@ -2408,6 +2421,10 @@ async fn dispatch_kiro_inner(
                         } else {
                             KiroRetryAction::DownstreamWholeRequest
                         },
+                        kiro_generation_error_disposition(
+                            runtime_failure,
+                            route.rate_limit_cooldown_seconds,
+                        ),
                     );
                 }
                 if will_failover {
@@ -3037,9 +3054,10 @@ async fn retry_kiro_pre_response_for_route(
     upstream_url: &str,
     request_body: &[u8],
     usage_meta: &mut ProviderUsageMetadata,
-    reason: SameAccountRetryReason,
+    retry: (SameAccountRetryReason, Option<Duration>),
 ) -> Result<reqwest::Response, KiroRouteFailure> {
-    let delay = randomized_same_account_retry_delay(reason);
+    let (reason, retry_delay) = retry;
+    let delay = retry_delay.unwrap_or_else(|| randomized_same_account_retry_delay(reason));
     usage_meta.record_kiro_same_account_retry(reason, delay);
     tokio::time::sleep(delay).await;
     call_kiro_generate_for_route_with_usage(
@@ -3102,7 +3120,11 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                     },
                 )?;
                 if let Some(failure) = failure {
-                    let disposition = kiro_error_disposition(&failure);
+                    let disposition = kiro_generation_error_disposition(
+                        &failure,
+                        route.rate_limit_cooldown_seconds,
+                    );
+                    let retry_delay = kiro_runtime_failure_retry_delay(&failure);
                     match disposition {
                         // Deterministic errors stay on the normal response
                         // path. In particular, invalid thinking signatures
@@ -3113,6 +3135,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                             ..
                         } if ctx.stream_error_retry_enabled
                             && retry < max_retries
+                            && retry_delay.is_some()
                             && ctx.usage_meta.kiro_same_account_retry_available() =>
                         {
                             capture_kiro_runtime_failure_diagnostic(
@@ -3122,6 +3145,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                                 &failure,
                                 true,
                                 KiroRetryAction::SameAccount,
+                                disposition,
                             );
                             response = retry_kiro_pre_response_for_route(
                                 route,
@@ -3130,7 +3154,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                                 ctx.upstream_url,
                                 ctx.request_body,
                                 ctx.usage_meta,
-                                SameAccountRetryReason::StreamError,
+                                (SameAccountRetryReason::StreamError, retry_delay),
                             )
                             .await?;
                             continue;
@@ -3175,7 +3199,7 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                     ctx.upstream_url,
                     ctx.request_body,
                     ctx.usage_meta,
-                    SameAccountRetryReason::EmptyStream,
+                    (SameAccountRetryReason::EmptyStream, None),
                 )
                 .await?;
             },
@@ -3336,7 +3360,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                     ctx.upstream_url,
                     ctx.request_body,
                     ctx.usage_meta,
-                    SameAccountRetryReason::StreamError,
+                    (SameAccountRetryReason::StreamError, None),
                 )
                 .await?;
                 continue;
@@ -3369,7 +3393,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                     ctx.upstream_url,
                     ctx.request_body,
                     ctx.usage_meta,
-                    SameAccountRetryReason::StreamError,
+                    (SameAccountRetryReason::StreamError, None),
                 )
                 .await?;
                 continue;
@@ -3383,7 +3407,9 @@ async fn prepare_kiro_non_stream_response_for_route(
             },
         };
         if let Some(failure) = failure {
-            let disposition = kiro_error_disposition(&failure);
+            let disposition =
+                kiro_generation_error_disposition(&failure, route.rate_limit_cooldown_seconds);
+            let retry_delay = kiro_runtime_failure_retry_delay(&failure);
             match disposition {
                 // Let the established non-stream translator preserve its
                 // request-repair and user-facing error behavior.
@@ -3392,6 +3418,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                     ..
                 } if ctx.stream_error_retry_enabled
                     && retry < max_retries
+                    && retry_delay.is_some()
                     && ctx.usage_meta.kiro_same_account_retry_available() =>
                 {
                     capture_kiro_runtime_failure_diagnostic(
@@ -3401,6 +3428,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                         &failure,
                         true,
                         KiroRetryAction::SameAccount,
+                        disposition,
                     );
                     response = retry_kiro_pre_response_for_route(
                         route,
@@ -3409,7 +3437,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                         ctx.upstream_url,
                         ctx.request_body,
                         ctx.usage_meta,
-                        SameAccountRetryReason::StreamError,
+                        (SameAccountRetryReason::StreamError, retry_delay),
                     )
                     .await?;
                     continue;
@@ -3512,7 +3540,7 @@ pub(super) fn classify_kiro_upstream_failure(
     }
     if status == StatusCode::REQUEST_TIMEOUT || status.is_server_error() {
         return KiroUpstreamFailureAction::RetryableStatus {
-            retry_after: kiro_retry_after_hint_duration(headers, body),
+            retry_after: kiro_retry_after_unclamped_duration(headers, body),
         };
     }
     KiroUpstreamFailureAction::Fatal
@@ -3574,7 +3602,7 @@ async fn record_same_account_retry_and_sleep(
     true
 }
 
-async fn retry_short_kiro_rate_limit(
+async fn retry_kiro_rate_limit(
     usage_meta: &mut ProviderUsageMetadata,
     status: StatusCode,
     headers: &HeaderMap,
@@ -3585,19 +3613,14 @@ async fn retry_short_kiro_rate_limit(
     {
         return false;
     }
-    let hint = kiro_retry_after_hint_duration(headers, body);
-    // Long upstream cooldowns should release this account to the route loop.
-    // Never truncate a hint into an earlier retry.
-    if hint.is_some_and(|delay| delay > Duration::from_secs(10)) {
+    let hint = kiro_retry_after_unclamped_duration(headers, body);
+    let Some(delay) = same_account_retry_delay(SameAccountRetryReason::RateLimited, hint) else {
         return false;
-    }
+    };
     let Some(retry) = usage_meta.kiro_level_retries.try_rate_limit_retry() else {
         return false;
     };
-    let delay = hint.unwrap_or_else(|| {
-        randomized_same_account_retry_delay(SameAccountRetryReason::RateLimited)
-            * (1 << (retry - 1))
-    });
+    let delay = if hint.is_some() { delay } else { delay * (1 << (retry - 1)) };
     usage_meta.record_same_account_retry(SameAccountRetryReason::RateLimited, delay);
     tokio::time::sleep(delay).await;
     true
@@ -3823,7 +3846,7 @@ async fn call_kiro_generate_for_route_inner(
                 mark_proxy,
             } => {
                 if attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
-                    && retry_short_kiro_rate_limit(usage_meta, status, &headers, &body).await
+                    && retry_kiro_rate_limit(usage_meta, status, &headers, &body).await
                 {
                     continue;
                 }
@@ -4037,7 +4060,7 @@ pub async fn call_kiro_mcp_for_route(
                 mark_proxy,
             } => {
                 if attempt < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
-                    && retry_short_kiro_rate_limit(usage_meta, status, &headers, &body).await
+                    && retry_kiro_rate_limit(usage_meta, status, &headers, &body).await
                 {
                     continue;
                 }
@@ -4795,6 +4818,24 @@ mod rate_limit_retry_tests {
     use super::*;
 
     #[test]
+    fn retryable_status_keeps_the_full_upstream_hint() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, "301".parse().expect("header"));
+        assert!(matches!(
+            classify_kiro_upstream_failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &headers,
+                "temporary",
+                false,
+                30,
+            ),
+            KiroUpstreamFailureAction::RetryableStatus {
+                retry_after: Some(delay),
+            } if delay == Duration::from_secs(301)
+        ));
+    }
+
+    #[test]
     fn rate_limit_and_auth_refresh_have_distinct_diagnostics() {
         let route = super::super::tests::static_kiro_route();
         let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
@@ -4846,13 +4887,13 @@ mod rate_limit_retry_tests {
     }
 
     #[tokio::test]
-    async fn short_429_retries_share_three_attempts_without_spending_account_rotation() {
+    async fn rate_limit_retries_share_the_account_budget_and_leave_room_for_rotation() {
         let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
         let mut headers = HeaderMap::new();
         headers.insert("x-amzn-kiro-ratelimit-retry-after", "1".parse().expect("header"));
         for retry in 1..=3 {
             assert!(
-                retry_short_kiro_rate_limit(
+                retry_kiro_rate_limit(
                     &mut meta,
                     StatusCode::TOO_MANY_REQUESTS,
                     &headers,
@@ -4864,7 +4905,7 @@ mod rate_limit_retry_tests {
         }
         let mut cloned = meta.clone();
         assert!(
-            !retry_short_kiro_rate_limit(
+            !retry_kiro_rate_limit(
                 &mut cloned,
                 StatusCode::TOO_MANY_REQUESTS,
                 &headers,
@@ -4877,13 +4918,14 @@ mod rate_limit_retry_tests {
         assert!(meta.kiro_level_retries.try_retry(), "account failover remains available");
     }
 
-    #[tokio::test]
-    async fn long_or_explicit_quota_cooldowns_do_not_retry_the_same_account() {
+    #[tokio::test(start_paused = true)]
+    async fn long_429_waits_for_the_hint_but_explicit_quota_does_not_retry() {
         let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
         let mut headers = HeaderMap::new();
         headers.insert(header::RETRY_AFTER, "30".parse().expect("header"));
+        let start = tokio::time::Instant::now();
         assert!(
-            !retry_short_kiro_rate_limit(
+            retry_kiro_rate_limit(
                 &mut meta,
                 StatusCode::TOO_MANY_REQUESTS,
                 &headers,
@@ -4891,8 +4933,19 @@ mod rate_limit_retry_tests {
             )
             .await
         );
+        assert_eq!(start.elapsed(), Duration::from_secs(30));
+        headers.insert(header::RETRY_AFTER, "301".parse().expect("header"));
         assert!(
-            !retry_short_kiro_rate_limit(
+            !retry_kiro_rate_limit(
+                &mut meta,
+                StatusCode::TOO_MANY_REQUESTS,
+                &headers,
+                "temporary",
+            )
+            .await
+        );
+        assert!(
+            !retry_kiro_rate_limit(
                 &mut meta,
                 StatusCode::TOO_MANY_REQUESTS,
                 &HeaderMap::new(),
@@ -4901,7 +4954,7 @@ mod rate_limit_retry_tests {
             .await
         );
         assert!(
-            !retry_short_kiro_rate_limit(
+            !retry_kiro_rate_limit(
                 &mut meta,
                 StatusCode::PAYMENT_REQUIRED,
                 &HeaderMap::new(),
@@ -4909,12 +4962,12 @@ mod rate_limit_retry_tests {
             )
             .await
         );
-        assert_eq!(meta.retry.same_account_retry_count, 0);
+        assert_eq!(meta.retry.same_account_retry_count, 1);
         assert_eq!(
             meta.kiro_level_retries
-                .rate_limit_retries
+                .account_rate_limit_retries
                 .load(Ordering::Relaxed),
-            0
+            1
         );
     }
 }

@@ -38,8 +38,9 @@ use super::{
     },
     kiro_error_disposition::{
         capture_kiro_runtime_error_diagnostic, capture_kiro_runtime_failure_diagnostic,
-        capture_kiro_runtime_response_diagnostics, kiro_error_disposition,
-        kiro_runtime_failure_message, KiroRetryAction, KiroRuntimeErrorDiagnostic,
+        capture_kiro_runtime_response_diagnostics, kiro_generation_error_disposition,
+        kiro_runtime_failure_message, kiro_runtime_failure_retry_delay, KiroRetryAction,
+        KiroRuntimeErrorDiagnostic,
     },
     kiro_model::decode_kiro_events_from_bytes,
     kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
@@ -243,6 +244,7 @@ fn capture_deferred_kiro_runtime_failover<'a>(
         runtime_failure,
         false,
         KiroRetryAction::DownstreamWholeRequest,
+        kiro_generation_error_disposition(runtime_failure, route.rate_limit_cooldown_seconds),
     );
     Some(runtime_failure)
 }
@@ -251,17 +253,19 @@ fn try_kiro_runtime_failure_retry(
     budget: &mut KiroStreamRetryBudget,
     failure: &KiroRuntimeFailure,
     input: StreamErrorRetryInput,
-) -> Option<SameAccountRetryReason> {
-    let disposition = kiro_error_disposition(failure);
+    rate_limit_cooldown_seconds: u64,
+) -> Option<Duration> {
+    let disposition = kiro_generation_error_disposition(failure, rate_limit_cooldown_seconds);
     if !disposition.permits_same_account_retry() {
         return None;
     }
+    let delay = kiro_runtime_failure_retry_delay(failure)?;
     budget
         .try_stream_error_retry(StreamErrorRetryInput {
             retryable_error: disposition.retryable(),
             ..input
         })
-        .then_some(SameAccountRetryReason::StreamError)
+        .then_some(delay)
 }
 
 impl CodexStreamRecordGuard {
@@ -1295,6 +1299,7 @@ pub async fn stream_kiro_upstream_response(
                 stop_emitted: guard.stream_ctx.upstream_stop_reason_observed(),
             };
             let mut retry_reason = None;
+            let mut runtime_retry_delay = None;
             let mut terminal_failure = None::<(StatusCode, &'static str, String)>;
             let mut terminal_retryable_failure = None::<KiroRuntimeFailure>;
             if let Some(reason) = progress.completion(stream_token_idle_timeout,
@@ -1369,7 +1374,10 @@ pub async fn stream_kiro_upstream_response(
                     },
                 );
             } else if let Some(failure) = guard.stream_ctx.upstream_failure().cloned() {
-                let disposition = kiro_error_disposition(&failure);
+                let disposition = kiro_generation_error_disposition(
+                    &failure,
+                    guard.route.rate_limit_cooldown_seconds,
+                );
                 let failure_text = kiro_runtime_failure_message(&failure.code, &failure.message);
                 if !invalid_signature_retried
                     && !initial_events_sent
@@ -1381,10 +1389,11 @@ pub async fn stream_kiro_upstream_response(
                     invalid_signature_retried = true;
                     guard.stream_ctx.clear_upstream_failure();
                     retry_reason = Some(SameAccountRetryReason::InvalidThinkingSignature);
-                } else if let Some(reason) = try_kiro_runtime_failure_retry(
+                } else if let Some(delay) = try_kiro_runtime_failure_retry(
                     &mut retry_budget,
                     &failure,
                     stream_retry_input,
+                    guard.route.rate_limit_cooldown_seconds,
                 ) {
                     guard.stream_ctx.clear_upstream_failure();
                     tracing::warn!(
@@ -1394,7 +1403,8 @@ pub async fn stream_kiro_upstream_response(
                         stream_error_retries = retry_budget.stream_error_retries_used(),
                         "retrying Kiro request after retryable event-stream error"
                     );
-                    retry_reason = Some(reason);
+                    retry_reason = Some(SameAccountRetryReason::StreamError);
+                    runtime_retry_delay = Some(delay);
                 } else {
                     let content_length_exceeded =
                         failure.code == "ContentLengthExceededException";
@@ -1575,9 +1585,23 @@ pub async fn stream_kiro_upstream_response(
                 return;
             }
             if let Some(reason) = retry_reason {
-                let delay = randomized_same_account_retry_delay(reason);
+                let delay = runtime_retry_delay
+                    .unwrap_or_else(|| randomized_same_account_retry_delay(reason));
                 guard.usage_meta.record_kiro_same_account_retry(reason, delay);
-                tokio::time::sleep(delay).await;
+                let retry_wait = tokio::time::sleep(delay);
+                tokio::pin!(retry_wait);
+                loop {
+                    tokio::select! {
+                        _ = &mut retry_wait => break,
+                        _ = &mut keepalive_timer => {
+                            guard.observe_keepalive(&keepalive_comment);
+                            yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
+                            keepalive_timer.as_mut().reset(
+                                tokio::time::Instant::now() + KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL,
+                            );
+                        }
+                    }
+                }
             }
             let retry_response = match call_kiro_generate_for_route_with_usage(
                 &guard.route,
@@ -2139,6 +2163,7 @@ pub(super) async fn non_stream_kiro_turn(
         let reference_seen = events
             .iter()
             .any(|event| matches!(event, Event::CodeReference(_)));
+        let mut runtime_retry_delay = None;
         let retry_reason = if !invalid_signature_retried
             && content_chars == 0
             && tool_use_events == 0
@@ -2168,21 +2193,29 @@ pub(super) async fn non_stream_kiro_turn(
             Some(SameAccountRetryReason::TruncatedResponse)
         } else {
             failure.as_ref().and_then(|failure| {
-                try_kiro_runtime_failure_retry(&mut retry_budget, failure, StreamErrorRetryInput {
-                    feature_enabled: ctx.stream_error_retry_enabled
-                        && usage_meta.kiro_same_account_retry_available(),
-                    retryable_error: false,
-                    attempt_number: attempt,
-                    text_emitted: total_content_chars > 0,
-                    reasoning_emitted: reasoning_seen,
-                    tool_emitted: total_tool_use_events > 0,
-                    reference_emitted: reference_seen,
-                    stop_emitted: terminal_event_observed,
-                })
+                let delay = try_kiro_runtime_failure_retry(
+                    &mut retry_budget,
+                    failure,
+                    StreamErrorRetryInput {
+                        feature_enabled: ctx.stream_error_retry_enabled
+                            && usage_meta.kiro_same_account_retry_available(),
+                        retryable_error: false,
+                        attempt_number: attempt,
+                        text_emitted: total_content_chars > 0,
+                        reasoning_emitted: reasoning_seen,
+                        tool_emitted: total_tool_use_events > 0,
+                        reference_emitted: reference_seen,
+                        stop_emitted: terminal_event_observed,
+                    },
+                    ctx.route.rate_limit_cooldown_seconds,
+                )?;
+                runtime_retry_delay = Some(delay);
+                Some(SameAccountRetryReason::StreamError)
             })
         };
         if let Some(failure) = failure.as_ref() {
-            let disposition = kiro_error_disposition(failure);
+            let disposition =
+                kiro_generation_error_disposition(failure, ctx.route.rate_limit_cooldown_seconds);
             capture_kiro_runtime_error_diagnostic(&mut usage_meta, KiroRuntimeErrorDiagnostic {
                 attempt,
                 model: &ctx.model,
@@ -2210,7 +2243,8 @@ pub(super) async fn non_stream_kiro_turn(
         let Some(retry_reason) = retry_reason else {
             break (status, events);
         };
-        let delay = randomized_same_account_retry_delay(retry_reason);
+        let delay = runtime_retry_delay
+            .unwrap_or_else(|| randomized_same_account_retry_delay(retry_reason));
         usage_meta.record_kiro_same_account_retry(retry_reason, delay);
         tokio::time::sleep(delay).await;
         response = match call_kiro_generate_for_route_with_usage(
@@ -2307,7 +2341,8 @@ pub(super) async fn non_stream_kiro_turn(
             finish_kiro_policy_fallback_diagnostics(&mut usage_meta, "failed", Some(status));
         }
         let message = kiro_runtime_failure_message(&failure.code, &failure.message);
-        let disposition = kiro_error_disposition(failure);
+        let disposition =
+            kiro_generation_error_disposition(failure, ctx.route.rate_limit_cooldown_seconds);
         let retry_response = disposition
             .fallback_cooldown(ctx.route.rate_limit_cooldown_seconds)
             .map(|cooldown| {

@@ -202,7 +202,7 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
             async {
                 (
                     StatusCode::TOO_MANY_REQUESTS,
-                    [("retry-after", "300")],
+                    [("retry-after", "301")],
                     Json(json!({"message":"rate limit exceeded"})),
                 )
             }

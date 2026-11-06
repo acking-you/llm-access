@@ -10,7 +10,11 @@ use llm_access_kiro::anthropic::stream::{
     KiroRuntimeFailure, KiroRuntimeFailureClass, StreamContext,
 };
 
-use super::{kiro_error::rebrand_kiro_for_user, ProviderUsageMetadata};
+use super::{
+    errors::{same_account_retry_delay, SameAccountRetryReason},
+    kiro_error::rebrand_kiro_for_user,
+    ProviderUsageMetadata,
+};
 
 const MODEL_CAPACITY_COOLDOWN: Duration = Duration::from_secs(30);
 const MODEL_TRANSIENT_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5);
@@ -129,6 +133,35 @@ pub(super) fn kiro_error_disposition(failure: &KiroRuntimeFailure) -> KiroErrorD
     }
 }
 
+/// Generation retries transient capacity and throttling on the same account.
+/// Keep the classifier's separate review deadline and policy unchanged.
+pub(super) fn kiro_generation_error_disposition(
+    failure: &KiroRuntimeFailure,
+    rate_limit_default_seconds: u64,
+) -> KiroErrorDisposition {
+    let disposition = kiro_error_disposition(failure);
+    if failure.class == KiroRuntimeFailureClass::ModelCapacity
+        || (failure.class == KiroRuntimeFailureClass::Throttling
+            && super::errors::daily_request_limit_cooldown(&failure.message).is_none())
+    {
+        KiroErrorDisposition::RetrySameAccountThenFailover {
+            cooldown: disposition
+                .fallback_cooldown(rate_limit_default_seconds)
+                .expect("capacity and throttling failures have a fallback cooldown"),
+        }
+    } else {
+        disposition
+    }
+}
+
+pub(super) fn kiro_runtime_failure_retry_delay(failure: &KiroRuntimeFailure) -> Option<Duration> {
+    let hint = failure
+        .retry_after_milliseconds
+        .filter(|milliseconds| *milliseconds > 0)
+        .map(Duration::from_millis);
+    same_account_retry_delay(SameAccountRetryReason::StreamError, hint)
+}
+
 pub(super) fn kiro_runtime_failure_message(code: &str, message: &str) -> String {
     let message = rebrand_kiro_for_user(message.trim());
     if message.is_empty() {
@@ -232,8 +265,8 @@ pub(super) fn capture_kiro_runtime_failure_diagnostic(
     failure: &KiroRuntimeFailure,
     retried: bool,
     retry_action: KiroRetryAction,
+    disposition: KiroErrorDisposition,
 ) {
-    let disposition = kiro_error_disposition(failure);
     capture_kiro_runtime_error_diagnostic(meta, KiroRuntimeErrorDiagnostic {
         attempt,
         model,
@@ -377,5 +410,28 @@ mod tests {
         assert_eq!(kiro_error_disposition(&failure), KiroErrorDisposition::FailoverWithCooldown {
             cooldown: Some(MAX_RUNTIME_FAILURE_COOLDOWN),
         });
+    }
+
+    #[test]
+    fn generation_retries_transient_capacity_and_throttling_but_not_quota() {
+        for class in [KiroRuntimeFailureClass::ModelCapacity, KiroRuntimeFailureClass::Throttling] {
+            let failure = failure(class);
+            assert!(kiro_generation_error_disposition(&failure, 61).permits_same_account_retry());
+            assert!(!kiro_error_disposition(&failure).permits_same_account_retry());
+        }
+        let mut quota = failure(KiroRuntimeFailureClass::Throttling);
+        quota.message = "5-minute credit limit exceeded".into();
+        assert!(!kiro_generation_error_disposition(&quota, 61).permits_same_account_retry());
+        quota.class = KiroRuntimeFailureClass::QuotaExceeded;
+        assert!(!kiro_generation_error_disposition(&quota, 61).permits_same_account_retry());
+    }
+
+    #[test]
+    fn generation_honors_runtime_retry_hints_without_truncating_them() {
+        let mut failure = failure(KiroRuntimeFailureClass::Throttling);
+        failure.retry_after_milliseconds = Some(30_000);
+        assert_eq!(kiro_runtime_failure_retry_delay(&failure), Some(Duration::from_secs(30)));
+        failure.retry_after_milliseconds = Some(301_000);
+        assert_eq!(kiro_runtime_failure_retry_delay(&failure), None);
     }
 }
