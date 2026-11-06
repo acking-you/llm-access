@@ -910,6 +910,7 @@ mod tests {
     fn sample_admin_usage_event() -> AdminUsageEventView {
         AdminUsageEventView {
             id: "evt-public-stream".to_string(),
+            provider_type: "kiro".to_string(),
             key_id: "key-public".to_string(),
             key_name: "Public key".to_string(),
             account_name: Some("kiro-a".to_string()),
@@ -978,6 +979,10 @@ mod tests {
         assert!(!serde_json::to_string(&public)
             .expect("public JSON")
             .contains("admin-only-detail"));
+        assert!(serde_json::to_value(&public)
+            .expect("public JSON")
+            .get("provider_type")
+            .is_none());
     }
 
     #[test]

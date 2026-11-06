@@ -146,6 +146,9 @@ fn default_usage_analytics_retention_days() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AdminUsageEventView {
     pub(crate) id: String,
+    /// Provider for the event, used by the operator console's scoped views.
+    #[serde(default)]
+    pub(crate) provider_type: String,
     pub(crate) key_id: String,
     pub(crate) key_name: String,
     pub(crate) account_name: Option<String>,
@@ -569,7 +572,7 @@ fn normalize_usage_query(
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if provider_type.is_some_and(|value| ProviderType::from_storage_str(value).is_none()) {
-        return Err("provider_type must be `codex`, `kiro`, `cursor`, or `antigravity`");
+        return Err("provider_type must be `codex`, `kiro`, `cursor`, `antigravity`, or `opencode`");
     }
     let (start_ms, end_ms) = normalize_usage_time_range(request.start_ms, request.end_ms);
     let source = match request
@@ -779,6 +782,7 @@ impl From<&UsageEvent> for AdminUsageEventView {
             .and_then(|_| diagnostics_string(value, &["downstream_disconnect_reason"]));
         Self {
             id: value.event_id.clone(),
+            provider_type: value.provider_type.as_storage_str().to_string(),
             key_id: value.key_id.clone(),
             key_name: value.key_name.clone(),
             account_name: value.account_name.clone(),
@@ -931,6 +935,19 @@ mod tests {
         normalize_proxy_traffic_query, normalize_usage_metrics_query, normalize_usage_query,
         response_from_page, ListUsageEventsRequest, ProxyTrafficRequest, UsageMetricsRequest,
     };
+
+    #[test]
+    fn admin_usage_list_and_detail_identify_the_provider() {
+        let event = llm_access_core::usage::UsageEvent {
+            provider_type: llm_access_core::provider::ProviderType::Opencode,
+            ..Default::default()
+        };
+        let summary =
+            serde_json::to_value(super::AdminUsageEventView::from(&event)).expect("summary");
+        let detail = serde_json::to_value(super::detail_from_event(&event)).expect("detail");
+        assert_eq!(summary["provider_type"], "opencode");
+        assert_eq!(detail["provider_type"], "opencode");
+    }
 
     #[test]
     fn normalize_usage_query_accepts_explicit_archive_source() {
