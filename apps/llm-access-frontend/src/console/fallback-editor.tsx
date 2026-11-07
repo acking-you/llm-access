@@ -36,6 +36,7 @@ import {
 } from "./fallback-graph";
 import { ManagedRoutesFields } from "./fallback-managed-routes";
 import { FallbackCanvas } from "./fallback-canvas";
+import { ReviewChain, type ReviewChainState } from "./review-chain";
 import {
   Field,
   NumberField,
@@ -48,12 +49,16 @@ const json = (value: unknown) => value as JsonObject;
 export default function GraphEditor({
   initial,
   provider = "codex",
+  review,
+  onRetryReview,
   legacy,
   onClose,
   onApply,
 }: {
   initial: RouteGraph;
   provider?: "codex" | "kiro";
+  review: ReviewChainState;
+  onRetryReview?: () => void;
   legacy: boolean;
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
@@ -375,7 +380,7 @@ export default function GraphEditor({
           </span>
           <div>
             <div className="fb-eyebrow">MODEL ROUTING</div>
-            <h2 id="fb-title">Fallback 编排</h2>
+            <h2 id="fb-title">推理 Fallback 编排</h2>
           </div>
           <span className="fb-counter">
             {graph.stages.length} 层 /{" "}
@@ -391,6 +396,7 @@ export default function GraphEditor({
             <X size={20} />
           </button>
         </header>
+        <ReviewChain state={review} onRetry={onRetryReview} />
         <div className="fb-toolbar">
           <label>
             <span>请求模型预览</span>

@@ -28,6 +28,15 @@ that fact instead of inventing one. Failure, timeout, missing usage correlation,
 or invalid output proceeds to `review_kiro_key_id`, then the previous Codex
 review graph. Codex content review remains on its existing policy path.
 
+The operator console displays the Thinking Guard review chain separately from
+the source Key's inference fallback graph, both in the Key editor and in its
+route canvas. For a Kiro Key, it reads the currently configured shared Codex
+review Key and its review selectors; disabling Thinking Guard on that source
+Key disables the review chain. The display represents configuration, not a
+live availability check, and the reviewer is called only when the guard's rules
+match. The Codex review Key's canvas shows the same chain as a conditional
+preview; editing its inference graph does not change the review selectors.
+
 The gateway makes up to three attempts on the same account for transient
 upstream failures before switching accounts, with at most ten upstream
 attempts and a 25-second total deadline. Authentication failures move to the

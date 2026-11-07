@@ -1,8 +1,10 @@
 import { ArrowDown, GitBranch, Maximize2 } from "lucide-react";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { asArray, asObject, text, type JsonObject } from "./model";
+import { gatewayApi } from "./gateway-api";
+import { asArray, asObject, isObject, text, type JsonObject } from "./model";
 import { graphFromConfig, orderedStages } from "./fallback-graph";
+import { ReviewChain, type ReviewChainState } from "./review-chain";
 import "./fallback-graph.css";
 
 // Key forms show only a summary; load canvas code when the operator opens it.
@@ -25,15 +27,66 @@ export function CodexFallbackEditor({
   value,
   onChange,
   provider = "codex",
+  guardEnabled = false,
+  guardSavedEnabled = false,
 }: {
   provider?: "codex" | "kiro";
   value: JsonObject;
   onChange: (value: JsonObject) => void;
+  guardEnabled?: boolean;
+  guardSavedEnabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [reviewState, setReviewState] = useState<ReviewChainState>({ status: "loading" });
+  const [reviewRevision, setReviewRevision] = useState(0);
   const initial = useMemo(() => graphFromConfig(value), [value]);
   const graph = value.graph ? initial : null;
   const stages = graph ? orderedStages(graph) : [];
+  useEffect(() => {
+    if (provider !== "kiro" || !guardEnabled) return;
+    let active = true;
+    setReviewState({ status: "loading" });
+    void (async () => {
+      try {
+        const config = await gatewayApi.config();
+        const reviewerId = text(config.kiro_thinking_guard_codex_key_id, "").trim();
+        if (!reviewerId) {
+          if (active) setReviewState({ status: "missing" });
+          return;
+        }
+        let offset = 0;
+        let reviewer: JsonObject | undefined;
+        do {
+          const query = new URLSearchParams({ q: reviewerId, limit: "200", offset: String(offset) });
+          const page = await gatewayApi.keys("codex", query.toString());
+          const keys = asArray(page.keys).filter(isObject);
+          reviewer = keys.find((key) => key.id === reviewerId);
+          if (reviewer || !page.has_more || !keys.length) break;
+          offset += keys.length;
+        } while (active);
+        if (!active) return;
+        if (!reviewer) {
+          setReviewState({ status: "missing" });
+          return;
+        }
+        setReviewState({
+          status: "ready",
+          reviewerId,
+          reviewerName: text(reviewer.name, ""),
+          reviewerStatus: text(reviewer.status, ""),
+          fallback: asObject(reviewer.codex_fallback),
+        });
+      } catch {
+        if (active) setReviewState({ status: "error" });
+      }
+    })();
+    return () => { active = false; };
+  }, [provider, guardEnabled, reviewRevision]);
+  const review: ReviewChainState = provider === "codex"
+    ? { status: "ready", fallback: value, conditional: true }
+    : !guardEnabled ? { status: "disabled", unsaved: guardSavedEnabled }
+    : reviewState.status === "ready" ? { ...reviewState, unsaved: !guardSavedEnabled } : reviewState;
+  const retryReview = provider === "kiro" ? () => setReviewRevision((revision) => revision + 1) : undefined;
   return (
     <section className="fb-summary">
       <div className="fb-summary-head">
@@ -69,16 +122,12 @@ export function CodexFallbackEditor({
             onChange={(event) => onChange({ ...value, review_kiro_key_id: event.target.value || null })}
             placeholder="留空则直接使用原有审核链"
           />
-          <small>仅影响此 Key 用于内部结构化审核时的首个节点；普通推理请求仍使用下方路由。</small>
+          <small>用于内部结构化审核；若配置了 Jev，则在 Jev 失败后尝试此节点。普通推理请求仍使用下方路由。</small>
         </label>
       )}
+      <ReviewChain state={review} onRetry={retryReview} />
+      <h4>推理回退链</h4>
       <div className="fb-summary-chain">
-        {provider === "codex" && typeof value.review_opencode_key_id === "string" && value.review_opencode_key_id && (
-          <><span>OpenCode / Jev</span><ArrowDown size={15} /></>
-        )}
-        {provider === "codex" && typeof value.review_kiro_key_id === "string" && value.review_kiro_key_id && (
-          <><span>Kiro / permission-classifier</span><ArrowDown size={15} /></>
-        )}
         <span>
           {`${provider === "kiro" ? "Kiro" : "Codex"} ${graph?.start_from_graph ? "API 入口" : "主账号池"}`}
         </span>
@@ -112,6 +161,8 @@ export function CodexFallbackEditor({
           >
             <GraphEditor
               provider={provider}
+              review={review}
+              onRetryReview={retryReview}
               initial={initial}
               legacy={!graph}
               onClose={() => setOpen(false)}

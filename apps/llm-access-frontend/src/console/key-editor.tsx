@@ -485,7 +485,7 @@ export function KeyEditor(props: KeyEditorProps) {
         </div>
       </section>
 
-      {props.provider === "codex" || props.provider === "kiro" ? <CodexFallbackEditor provider={props.provider} value={draft.codexFallback} onChange={codexFallback => update({ codexFallback })} /> : null}
+      {props.provider === "codex" || props.provider === "kiro" ? <CodexFallbackEditor provider={props.provider} value={draft.codexFallback} guardEnabled={draft.kiroThinkingGuardEnabled} guardSavedEnabled={boolValue(current.kiro_thinking_guard_enabled)} onChange={codexFallback => update({ codexFallback })} /> : null}
 
       <section className="console-key-section">
         <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>配置当前 Key 的其他功能与诊断选项。</p></div></div>

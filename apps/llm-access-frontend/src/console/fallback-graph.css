@@ -7,6 +7,14 @@
 .fb-summary-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 18px 0 10px; }
 .fb-summary-chain > span { padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 12px; overflow-wrap: anywhere; }
 .fb-summary-chain > svg { transform: rotate(-90deg); color: var(--muted-foreground); }
+.fb-review { margin: 16px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px; background: color-mix(in srgb, #2b9a87 6%, var(--background, #fff)); overflow-wrap: anywhere; }
+.fb-review h4 { margin: 0 0 5px; font-size: 13px; }
+.fb-review p { margin: 5px 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+.fb-review-flow { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin: 9px 0 0; padding: 0; list-style: none; }
+.fb-review-flow li { display: flex; align-items: center; gap: 7px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--background, #fff); font-size: 12px; }
+.fb-review-flow li + li::before { content: "→"; color: var(--muted-foreground); }
+.fb-review-refresh { margin-top: 10px; }
+.fb-workspace > .fb-review { flex-shrink: 0; max-height: 26vh; overflow: auto; margin: 10px 22px; }
 .fb-muted { color: var(--muted-foreground); font-size: 12px; line-height: 1.7; margin: 0; }
 .fb-dialog { position: fixed; inset: 18px; width: calc(100vw - 36px); height: calc(100dvh - 36px); max-width: 1800px; max-height: none; padding: 0; margin: auto; border: 1px solid var(--border); border-radius: 18px; background: var(--background, #f7f8fa); color: var(--foreground, #142b36); box-shadow: 0 30px 100px #07131d50; }
 .fb-dialog::backdrop { background: #07131dab; backdrop-filter: blur(5px); }
