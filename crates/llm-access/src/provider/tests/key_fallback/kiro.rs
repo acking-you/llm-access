@@ -20,6 +20,8 @@ enum Fault {
     PreludeServiceError,
     PreludeCapacityError,
     PreludeContextError,
+    Refusal,
+    LateRefusal,
 }
 
 async fn fixture_response(fault: Fault) -> Response {
@@ -45,6 +47,25 @@ async fn fixture_response(fault: Fault) -> Response {
                 );
             }
             response
+        },
+        Fault::Refusal | Fault::LateRefusal => {
+            let stream = async_stream::stream! {
+                if matches!(fault, Fault::LateRefusal) {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
+                        "assistantResponseEvent", &json!({"content":"discarded native answer"}),
+                    )));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                yield Ok(Bytes::from(kiro_event_frame("metadataEvent", &json!({
+                    "stopReason":"REFUSAL",
+                    "stopDetails":{"refusal":{"category":"content_filter"}},
+                }))));
+            };
+            (
+                [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
         },
         Fault::HeadersTimeout => {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -186,21 +207,24 @@ async fn exercise_with_targets(
         kiro_route: route,
         codex_route: codex_route_for_account("unused", "unused"),
     });
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/kiro-gateway/v1/messages")
-        .header(header::AUTHORIZATION, "Bearer valid-secret")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({"model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header(header::AUTHORIZATION, "Bearer valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-session-id", "refusal-chain-session")
+            .body(Body::from(
+                json!({"model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
             "system":"x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.",
             "thinking":{"type":"adaptive"}, "messages":[{"role":"user","content":"hello"}]})
-            .to_string(),
-        ))
-        .expect("request");
+                .to_string(),
+            ))
+            .expect("request")
+    };
     let response = tokio::time::timeout(
         Duration::from_secs(10),
-        super::super::super::provider_entry(state, request),
+        super::super::super::provider_entry(state.clone(), request()),
     )
     .await
     .expect("bounded request");
@@ -218,6 +242,28 @@ async fn exercise_with_targets(
         .map(|(_, body)| body.clone())
         .collect();
     let events = store.usage_events.lock().expect("usage").clone();
+    if matches!(fault, Fault::Refusal | Fault::LateRefusal) {
+        if events[0].status_code >= 400 {
+            wait_for_moderation_record_count(&store, 1).await;
+            let native_count = count.load(Ordering::SeqCst);
+            let managed_count = managed.lock().expect("managed calls").len();
+            let repeat = super::super::super::provider_entry(state, request()).await;
+            assert_eq!(repeat.status(), StatusCode::FORBIDDEN);
+            let repeat = to_bytes(repeat.into_body(), usize::MAX)
+                .await
+                .expect("repeat body");
+            assert!(String::from_utf8_lossy(&repeat).contains("gateway content policy"));
+            assert_eq!(count.load(Ordering::SeqCst), native_count);
+            assert_eq!(managed.lock().expect("managed calls").len(), managed_count);
+        } else {
+            assert!(store
+                .moderation_records
+                .lock()
+                .expect("moderation records")
+                .is_empty());
+            assert!(!events[0].session_blocked);
+        }
+    }
     primary.abort();
     fallback.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
@@ -228,6 +274,128 @@ async fn exercise_with_targets(
         count.load(Ordering::SeqCst),
         events,
     )
+}
+
+#[tokio::test]
+async fn kiro_upstream_refusal_advances_the_chain_without_banning_on_success() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for stream in [false, true] {
+        for fault in [Fault::Refusal, Fault::LateRefusal] {
+            let (status, body, calls, count, events) = exercise(fault, true, stream).await;
+            assert_eq!(status, 200, "{fault:?}: {body}");
+            assert_eq!(count, 1, "a content refusal must not rotate native accounts");
+            assert_eq!(calls.len(), 2, "both configured fallback targets must run");
+            assert!(!body.contains("discarded native answer"), "{body}");
+            assert!(!body.contains("permission_error"), "{body}");
+            assert_eq!(events[0].status_code, 200);
+            assert!(!events[0].session_blocked);
+            let attempts = request_attempts(&events[0]);
+            assert_eq!(attempts.len(), 3);
+            assert_eq!(attempts[0]["status_code"], 403);
+            assert_eq!(attempts[1]["status_code"], 503);
+            assert_eq!(attempts[2]["status_code"], 200);
+            if stream {
+                assert_eq!(body.matches("event: message_start").count(), 1);
+                assert_eq!(body.matches("event: message_stop").count(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn kiro_upstream_refusal_bans_only_after_the_fallback_chain_fails() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for stream in [false, true] {
+        for fault in [Fault::Refusal, Fault::LateRefusal] {
+            let (_, body, calls, count, events) =
+                exercise_with_targets(fault, true, stream, TargetFixture {
+                    first_status: 503,
+                    second_status: 502,
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(count, 1);
+            assert_eq!(calls.len(), 2, "the native refusal must not stop the chain: {body}");
+            assert!(!body.contains("discarded native answer"));
+            assert!(events[0].status_code >= 400);
+            assert!(events[0].session_blocked);
+            let diagnostics: Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(
+                diagnostics["kiro_upstream_refusal_ban"]["committed_after_chain_failure"],
+                true
+            );
+            assert_eq!(request_attempts(&events[0]).len(), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn kiro_upstream_refusal_discards_success_and_cancellation_evidence() {
+    use crate::provider::kiro_policy::{
+        record_kiro_upstream_refusal, KiroRefusalAttempt, KiroRefusalRecord, KiroRefusals,
+    };
+    for recording in [false, true] {
+        for status in [200, 499, 502] {
+            let store = Arc::new(RecordingControlStore::default());
+            let gate = if recording {
+                let gate = crate::moderation::ModerationGate::new(store.clone());
+                gate.reload().await.expect("load moderation");
+                gate
+            } else {
+                crate::moderation::ModerationGate::disabled()
+            };
+            let key = store
+                .authenticate_bearer_secret("valid-secret")
+                .await
+                .expect("authenticate")
+                .expect("key");
+            let refusals = Arc::new(KiroRefusals::default());
+            let attempt = KiroRefusalAttempt {
+                id: "native-attempt".into(),
+                refusals: refusals.clone(),
+            };
+            let mut meta = super::super::usage_meta_for_retry_test();
+            record_kiro_upstream_refusal(&gate, KiroRefusalRecord {
+                key: &key,
+                session_id: Some("deferred-session"),
+                endpoint: "/v1/messages",
+                model: "claude-opus-5.5",
+                meta: &mut meta,
+                request_body: b"request",
+                refusal: &llm_access_kiro::wire::RefusalDetails {
+                    category: Some("content_filter".into()),
+                    ..Default::default()
+                },
+                attempt: Some(&attempt),
+            });
+            let session_key =
+                crate::moderation::moderation_session_key("kiro", &key.key_id, "deferred-session");
+            let blocked = || {
+                matches!(
+                    gate.precheck(Some(&session_key)),
+                    crate::moderation::ModerationPrecheck::Blocked { .. }
+                )
+            };
+            assert!(refusals.contains("native-attempt"));
+            assert!(!blocked(), "an individual upstream refusal cannot ban the session");
+            assert!(!meta.session_blocked);
+            let ids = refusals.finish(status);
+            assert_eq!(!ids.is_empty(), recording && status == 502);
+            assert_eq!(blocked(), recording && status == 502);
+            if recording && status == 502 {
+                wait_for_moderation_record_count(&store, 1).await;
+            } else {
+                assert!(store.moderation_records.lock().expect("records").is_empty());
+            }
+            assert!(refusals.finish(status).is_empty(), "finalization must be idempotent");
+        }
+    }
 }
 
 #[tokio::test]

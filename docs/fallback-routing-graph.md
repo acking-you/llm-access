@@ -67,8 +67,14 @@ Thinking Guard boundary before entering an explicit graph. Configuring an eligib
 model chain activates fallback without a separate enable switch. Its account and
 node retries follow the same layer policy as Codex, including account retry for
 eligible 504 failures. A classified account/service 403 follows the node's retry
-and fallback status lists; content-policy denials remain terminal. Existing
-provider-specific billing rules are unchanged.
+and fallback status lists. Local content-policy decisions and existing session
+bans retain their existing enforcement and review-fallback behavior. A typed
+native Kiro upstream refusal instead advances to
+the configured successor without rotating native accounts. Its ban evidence
+stays request-local until the entire request fails: success or client
+cancellation discards it, while terminal failure commits the session ban before
+returning the final error. The ban remains scoped to provider, Key and resolved
+conversation ID. Existing provider-specific billing rules are unchanged.
 
 Thinking Guard and Codex content review send `codex-auto-review` through the dedicated Codex
 review Key (`kiro_thinking_guard_codex_key_id`), using that Key's configured
@@ -137,6 +143,13 @@ Compaction requires a node whose protocol actually supports the compact endpoint
   The first output commits the node: later failures terminate that stream and
   never start another account, transport, or graph node. Heartbeats and empty
   lifecycle frames do not commit the node.
+- Native Kiro can report a content refusal after generating text or thinking.
+  With a successor configured and `continue_after_stream_failure` enabled, its
+  output is buffered within the shared relay's 32 MiB response limit until the
+  attempt succeeds. Heartbeats continue, but the first content is delayed. A
+  refused attempt's buffered output is discarded before the successor runs;
+  message IDs, signatures and tool calls from different attempts are never mixed.
+  Other failures retain their existing retry/commit boundaries.
 
 ## Managed routes inside a node
 
@@ -242,7 +255,8 @@ Model discovery reads the service's model listing, without enabling any models.
 Unsupported discovery endpoints can be configured with manually entered model IDs.
 The graph supports HTTP Responses, Messages and Chat Completions; compact requests
 require a Responses service. WebSocket clients retain the existing HTTP fallback
-requirement. Thinking and tool frames are forwarded as they arrive, preserving
+requirement. Except for the native Kiro refusal buffer described above, thinking
+and tool frames are forwarded as they arrive, preserving
 upstream IDs, indices and signatures. Only the empty prelude is buffered (at most
 1 MiB / 1,024 events in the shared relay), then released on the first output.
 The relay retains no response snapshots or tool queues for cross-node stitching.

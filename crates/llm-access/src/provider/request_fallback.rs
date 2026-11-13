@@ -43,6 +43,7 @@ pub(crate) struct AutomaticRequest {
     pub kiro_session: Arc<Mutex<Option<KiroRequestSession>>>,
     pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
     pub kiro_thinking_guard: Arc<Mutex<Option<super::KiroThinkingGuardDiagnostics>>>,
+    pub kiro_refusals: Arc<super::kiro_policy::KiroRefusals>,
 }
 
 #[derive(Clone)]
@@ -398,6 +399,7 @@ async fn dispatch_proxy(
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
     let endpoint = endpoint(&key, parts.uri.path());
+    let kiro_refusals = Arc::default();
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -410,6 +412,7 @@ async fn dispatch_proxy(
         progress: progress.clone(),
         events: Mutex::new(BTreeMap::new()),
         outcome: Mutex::new(usage::Outcome::default()),
+        kiro_refusals: Arc::clone(&kiro_refusals),
         started: Instant::now(),
         base: UsageEvent {
             event_id: chain.request_usage_event_id.clone(),
@@ -472,6 +475,7 @@ async fn dispatch_proxy(
         kiro_level_retries: Arc::default(),
         kiro_session: Arc::default(),
         kiro_thinking_guard: Arc::default(),
+        kiro_refusals,
         kiro_permit: Arc::new(Mutex::new(
             parts
                 .extensions
@@ -554,7 +558,7 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
                     .automatic
                     .stopped
                     .load(std::sync::atomic::Ordering::Acquire)
-                    || !kiro::allows_failure(status.as_u16(), parts.extensions
+                    || !pending.allows_failure(status.as_u16(), parts.extensions
                         .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
                         .map(|details| details.message.as_str())
                         .unwrap_or(&String::from_utf8_lossy(&bytes))))
@@ -658,6 +662,17 @@ struct PendingFallback {
 }
 
 impl PendingFallback {
+    fn upstream_refusal(&self) -> bool {
+        self.segment.is_native() && self.automatic.kiro_refusals.contains(&self.current_id())
+    }
+
+    fn allows_failure(&self, status: u16, message: &str) -> bool {
+        // Only a typed refusal from this exact native attempt may advance.
+        // Local moderation, existing session bans and unclassified 403s keep
+        // their terminal semantics.
+        (status == 403 && self.upstream_refusal()) || kiro::allows_failure(status, message)
+    }
+
     fn current_id(&self) -> String {
         self.automatic.planned_ids.lock()[*self.automatic.progress.lock()].clone()
     }
@@ -678,6 +693,7 @@ impl PendingFallback {
         error: String,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
         Box::pin(async move {
+            let allows_failure = self.allows_failure(status.as_u16(), &error);
             let Self {
                 key,
                 parts,
@@ -751,7 +767,7 @@ impl PendingFallback {
             automatic.diagnostics["request_chain_previous_failure"] = failure;
             if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 || status.as_u16() == 499
-                || (key.provider_type == "kiro" && !kiro::allows_failure(status.as_u16(), &error))
+                || (key.provider_type == "kiro" && !allows_failure)
                 || (segment.is_native()
                     && matches!(
                         automatic.diagnostics["codex_primary_error_class"].as_str(),
@@ -857,13 +873,26 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
         let (status, message) = loop {
             let mut chunks = body.into_data_stream();
             let mut attempt = super::fallback_stream::Attempt::default();
+            // Kiro may report its policy refusal only after producing text or
+            // thinking. Keep that native attempt replaceable while a successor
+            // exists; never splice two message identities into one stream.
+            // Attempt already bounds the complete response to 32 MiB.
+            let buffer_refusal = pending.key.provider_type == "kiro"
+                && pending.segment.is_native()
+                && !pending.segments.is_empty()
+                && pending.key.codex_fallback.graph.as_ref()
+                    .is_none_or(|graph| graph.continue_after_stream_failure);
+            let mut buffered_output = Vec::new();
             let failure = loop {
                 let item = tokio::select! {
                     item = chunks.next() => item,
                     _ = heartbeat.tick() => { yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n")); continue; }
                 };
                 let Some(item) = item else {
-                    if attempt.completed() { return; }
+                    if attempt.completed() {
+                        for event in buffered_output { yield Ok(event); }
+                        return;
+                    }
                     break (502, "Upstream stream ended before completion".into());
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
@@ -876,12 +905,19 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                     prelude_keepalive_sent = true;
                     yield Ok(Bytes::from_static(b": keep-alive\n\n"));
                 }
-                for event in events { yield Ok(super::fallback_stream::encode_event(event)); }
+                for event in events {
+                    let event = super::fallback_stream::encode_event(event);
+                    if buffer_refusal { buffered_output.push(event); }
+                    else { yield Ok(event); }
+                }
                 if let Some(failure) = failure { break failure; }
-                if attempt.completed() && pending.segment.is_native() { return; }
+                if attempt.completed() && pending.segment.is_native() {
+                    for event in buffered_output { yield Ok(event); }
+                    return;
+                }
             };
             if failure.0 == 499 { return; }
-            if attempt.committed() {
+            if attempt.committed() && (!buffer_refusal || !pending.upstream_refusal()) {
                 // Do not wait for asynchronous Usage finalization before returning
                 // the failure, and release the upstream/lease before yielding it.
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
@@ -893,10 +929,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                         llm_access_support::sse::encode_sse(Some("error"), &value.to_string())
                     });
                 drop(pending);
+                for event in buffered_output { yield Ok(event); }
                 yield Ok(frame);
                 return;
             }
-            if pending.key.provider_type == "kiro" && !kiro::allows_failure(failure.0, &failure.1) {
+            if pending.key.provider_type == "kiro" && !pending.allows_failure(failure.0, &failure.1) {
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(event) = attempt.take_failure_event() {
                     yield Ok(super::fallback_stream::encode_event(event));
@@ -923,6 +960,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
+                && !pending.upstream_refusal()
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 && (pending.key.provider_type == "kiro" || !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0)))
                 && stream_account_retryable(failure.0, &failure.1)
@@ -1022,6 +1060,7 @@ struct ChainStore {
     progress: Arc<Mutex<usize>>,
     events: Mutex<BTreeMap<usize, UsageEvent>>,
     outcome: Mutex<usage::Outcome>,
+    kiro_refusals: Arc<super::kiro_policy::KiroRefusals>,
     started: Instant,
     base: UsageEvent,
 }

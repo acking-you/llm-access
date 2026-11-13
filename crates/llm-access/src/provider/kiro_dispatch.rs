@@ -2512,6 +2512,12 @@ async fn dispatch_kiro_inner(
             stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
             moderation_gate,
             moderation_session_id: Some(moderation_session_id),
+            refusal_attempt: automatic.as_ref().map(|request| {
+                super::kiro_policy::KiroRefusalAttempt {
+                    id: request.planned_ids.lock()[request.chain.attempt].clone(),
+                    refusals: request.kiro_refusals.clone(),
+                }
+            }),
             client_request_body: body,
             route_store,
             rpm_limiter,

@@ -793,13 +793,13 @@ pub async fn stream_kiro_upstream_response(
             session_id: ctx.moderation_session_id.as_deref(),
             endpoint: &ctx.public_path,
             model: &ctx.model,
-            meta: &ctx.usage_meta,
+            meta: &mut ctx.usage_meta,
             request_body: &ctx.client_request_body,
             refusal: &refusal,
+            attempt: ctx.refusal_attempt.as_ref(),
         });
         let message = kiro_refusal_message(&refusal, review_id.as_deref());
         let status = StatusCode::FORBIDDEN;
-        ctx.usage_meta.mark_session_blocked();
         capture_error_message(&mut ctx.usage_meta, &message);
         capture_error_body(
             &mut ctx.usage_meta,
@@ -833,6 +833,7 @@ pub async fn stream_kiro_upstream_response(
             stream_error_retry_enabled,
             moderation_gate,
             moderation_session_id,
+            refusal_attempt,
             client_request_body,
             route_store,
             rpm_limiter,
@@ -1245,14 +1246,14 @@ pub async fn stream_kiro_upstream_response(
                                 session_id: moderation_session_id.as_deref(),
                                 endpoint: &guard.endpoint,
                                 model: &guard.model,
-                                meta: &guard.usage_meta,
+                                meta: &mut guard.usage_meta,
                                 request_body: &client_request_body,
                                 refusal: &refusal,
+                                attempt: refusal_attempt.as_ref(),
                             },
                         );
                         let message = kiro_refusal_message(&refusal, review_id.as_deref());
                         guard.status = StatusCode::FORBIDDEN;
-                        guard.usage_meta.mark_session_blocked();
                         capture_error_message(&mut guard.usage_meta, &message);
                         capture_error_body(
                             &mut guard.usage_meta,
@@ -2405,12 +2406,12 @@ pub(super) async fn non_stream_kiro_turn(
             session_id: ctx.moderation_session_id.as_deref(),
             endpoint: &ctx.public_path,
             model: &ctx.model,
-            meta: &usage_meta,
+            meta: &mut usage_meta,
             request_body: &ctx.client_request_body,
             refusal: &refusal,
+            attempt: ctx.refusal_attempt.as_ref(),
         });
         let message = kiro_refusal_message(&refusal, review_id.as_deref());
-        usage_meta.mark_session_blocked();
         capture_error_message(&mut usage_meta, &message);
         capture_error_body(
             &mut usage_meta,

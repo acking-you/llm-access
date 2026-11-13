@@ -1,10 +1,13 @@
-//! Persist Kiro Runtime refusals in the shared moderation session-ban path.
+//! Commit upstream-refusal bans only after the owning request has failed.
+
+use std::{collections::BTreeMap, sync::Arc};
 
 use llm_access_core::{
     moderation::normalize_moderation_text,
     store::{AuthenticatedKey, NewModerationBannedSession},
 };
 use llm_access_kiro::wire::RefusalDetails;
+use parking_lot::Mutex;
 
 use super::{kiro_error::rebrand_kiro_for_user, util::now_millis, ProviderUsageMetadata};
 use crate::moderation::{
@@ -15,18 +18,61 @@ use crate::moderation::{
 
 const KIRO_UPSTREAM_REFUSAL_POLICY_HASH_PREFIX: &str = "upstream-kiro-refusal-v1:";
 
+#[derive(Default)]
+pub(super) struct KiroRefusals {
+    attempts: Mutex<BTreeMap<String, Option<PendingRefusal>>>,
+}
+
+struct PendingRefusal {
+    gate: Arc<ModerationGate>,
+    record: NewModerationBannedSession,
+}
+
+impl KiroRefusals {
+    pub fn contains(&self, attempt_id: &str) -> bool {
+        self.attempts.lock().contains_key(attempt_id)
+    }
+
+    /// Success and cancellation discard refusal evidence without banning.
+    /// A failed request commits the evidence before its terminal error leaves
+    /// the gateway, so a subsequent request sees the ban immediately.
+    pub fn finish(&self, status: u16) -> Vec<String> {
+        let attempts = std::mem::take(&mut *self.attempts.lock());
+        if !(400..=599).contains(&status) || status == 499 {
+            return Vec::new();
+        }
+        let mut committed = BTreeMap::new();
+        for mut pending in attempts.into_values().flatten() {
+            if committed.contains_key(&pending.record.session_key) {
+                continue;
+            }
+            committed.insert(pending.record.session_key.clone(), pending.record.hit_key.clone());
+            pending.record.banned_at_ms = now_millis();
+            pending.gate.note_blocked_request();
+            pending.gate.ban_session(pending.record);
+        }
+        committed.into_values().collect()
+    }
+}
+
+pub(super) struct KiroRefusalAttempt {
+    pub id: String,
+    pub refusals: Arc<KiroRefusals>,
+}
+
 pub(super) struct KiroRefusalRecord<'a> {
     pub key: &'a AuthenticatedKey,
     pub session_id: Option<&'a str>,
     pub endpoint: &'a str,
     pub model: &'a str,
-    pub meta: &'a ProviderUsageMetadata,
+    pub meta: &'a mut ProviderUsageMetadata,
     pub request_body: &'a [u8],
     pub refusal: &'a RefusalDetails,
+    pub attempt: Option<&'a KiroRefusalAttempt>,
 }
 
 pub(super) fn record_kiro_upstream_refusal(
-    gate: &ModerationGate,
+    gate: &Arc<ModerationGate>,
     record: KiroRefusalRecord<'_>,
 ) -> Option<String> {
     let KiroRefusalRecord {
@@ -37,8 +83,17 @@ pub(super) fn record_kiro_upstream_refusal(
         meta,
         request_body,
         refusal,
+        attempt,
     } = record;
     if !gate.recording_enabled() {
+        // Routing does not depend on whether moderation captures are enabled.
+        if let Some(attempt) = attempt {
+            attempt
+                .refusals
+                .attempts
+                .lock()
+                .insert(attempt.id.clone(), None);
+        }
         return None;
     }
     let session_id = session_id.map(str::trim).filter(|value| !value.is_empty());
@@ -51,6 +106,7 @@ pub(super) fn record_kiro_upstream_refusal(
         review_id,
     } = gate.precheck(Some(&session_key))
     {
+        meta.mark_session_blocked();
         return Some(review_id);
     }
 
@@ -91,8 +147,7 @@ pub(super) fn record_kiro_upstream_refusal(
         .filter(|value| !value.is_empty())
         .unwrap_or("");
 
-    gate.note_blocked_request();
-    gate.ban_session(NewModerationBannedSession {
+    let record = NewModerationBannedSession {
         review_confirmed: false,
         hit_key: hit_key.clone(),
         session_key,
@@ -115,7 +170,20 @@ pub(super) fn record_kiro_upstream_refusal(
         request_headers_json: meta.request_headers_json.clone(),
         request_body_json: moderation_body_text(request_body),
         banned_at_ms: now_millis(),
-    });
+    };
+    if let Some(attempt) = attempt {
+        attempt.refusals.attempts.lock().insert(
+            attempt.id.clone(),
+            Some(PendingRefusal {
+                gate: gate.clone(),
+                record,
+            }),
+        );
+    } else {
+        gate.note_blocked_request();
+        gate.ban_session(record);
+        meta.mark_session_blocked();
+    }
     Some(hit_key)
 }
 

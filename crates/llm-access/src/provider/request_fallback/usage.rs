@@ -15,6 +15,7 @@ pub(super) struct Outcome {
     bytes_streamed: i64,
     compaction_failure: Option<CompactionFailure>,
     compatibility_failure: Option<(String, Option<String>)>,
+    refusal_review_ids: Vec<String>,
 }
 
 struct CompactionFailure {
@@ -66,6 +67,7 @@ impl Default for Outcome {
             bytes_streamed: 0,
             compaction_failure: None,
             compatibility_failure: None,
+            refusal_review_ids: Vec::new(),
         }
     }
 }
@@ -83,6 +85,7 @@ impl Completion {
     }
 
     fn finish(&self, status: u16, mut error: Option<String>) {
+        let refusal_review_ids = self.store.kiro_refusals.finish(status);
         let compatibility_failure = if (400..600).contains(&status) && status != 499 {
             let events = self.store.events.lock();
             events
@@ -115,6 +118,7 @@ impl Completion {
         outcome.error = error;
         outcome.compatibility_failure = compatibility_failure;
         outcome.finished_at = Some(Instant::now());
+        outcome.refusal_review_ids.extend(refusal_review_ids);
     }
 
     fn compaction_failure(&self, status: u16) -> Option<CompactionFailure> {
@@ -436,6 +440,7 @@ impl ChainStore {
             event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
         }
         event.status_code = i64::from(outcome.status);
+        event.session_blocked |= !outcome.refusal_review_ids.is_empty();
         event.timing.latency_ms = Some(
             outcome
                 .finished_at
@@ -551,6 +556,12 @@ impl ChainStore {
             accounts: accounting.account_model_deltas,
         })?;
         diagnostics["billing_scope"] = json!("request");
+        if !outcome.refusal_review_ids.is_empty() {
+            diagnostics["kiro_upstream_refusal_ban"] = json!({
+                "committed_after_chain_failure": true,
+                "review_ids": outcome.refusal_review_ids,
+            });
+        }
         diagnostics["codex_request_chain"] = json!({
             "chain_id": self.root.chain_id,
             "request_usage_event_id": self.root.request_usage_event_id,

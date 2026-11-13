@@ -593,6 +593,7 @@ struct KiroResponseContext {
     stream_error_retry_enabled: bool,
     moderation_gate: Arc<crate::moderation::ModerationGate>,
     moderation_session_id: Option<String>,
+    refusal_attempt: Option<kiro_policy::KiroRefusalAttempt>,
     client_request_body: Bytes,
     route_store: Arc<dyn ProviderRouteStore>,
     rpm_limiter: Arc<RpmLimiter>,

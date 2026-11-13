@@ -79,6 +79,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         progress: Arc::default(),
         events: Mutex::default(),
         outcome: Mutex::default(),
+        kiro_refusals: Arc::default(),
         started: Instant::now(),
         base: UsageEvent {
             event_id: context.id.clone(),
