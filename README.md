@@ -1,15 +1,20 @@
 # llm-access
 
-Private workspace for StaticFlow's managed LLM gateway services. It owns the
-Codex, Kiro, Anthropic-pool, image, moderation, persistence, migration, usage
-journal, and AI-review implementations.
+Private workspace for StaticFlow's managed LLM gateway services (20 Rust crates
++ standalone React/Vite console). It owns the Codex, Kiro, Anthropic-pool,
+Cursor/Grok, Antigravity, OpenCode decision, Codex image, OAuth manager,
+host/process monitor, moderation, Neon Postgres persistence, Valkey request
+cache, SQL migrations, usage journal / tiered DuckDB analytics, and AI-review
+implementations.
 
 The public StaticFlow repository consumes this repository as the
 `deps/llm-access` submodule. Build this workspace directly.
 
-The live operator console (Codex/Kiro keys, accounts, usage, moderation) is
-`apps/llm-access-frontend`, not StaticFlow's Yew admin. See that app's README
-and this repository's `AGENTS.md`.
+The live operator console (Codex, Kiro, Cursor/Grok, Antigravity, and OpenCode
+keys/accounts/groups, fallback routing graphs, usage, host resources, model
+pricing, proxies, moderation, and AI review) is `apps/llm-access-frontend`, not
+StaticFlow's Yew admin. See that app's [README](apps/llm-access-frontend/README.md)
+and this repository's [AGENTS.md](AGENTS.md).
 
 ```bash
 export CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access
@@ -18,6 +23,20 @@ cargo clippy --workspace --all-targets --jobs 8 -- -D warnings
 ```
 
 Runtime credentials and production configuration are never committed.
+
+## Cloud Service Topology
+
+| Binary / Unit | Default Bind | Responsibility |
+|---|---|---|
+| `llm-access` (`llm-access.service`) | `127.0.0.1:19080` | Main Codex/Kiro gateway, shared `/admin/llm-gateway*` & `/admin/kiro-gateway*`, Neon control plane, Valkey request cache, background status refreshers, hot usage journal producer |
+| `llm-access-usage-worker` (`llm-access-usage-worker.service`) | `127.0.0.1:19081` | Sealed journal consumer, local active DuckDB + JuiceFS archived DuckDB segments, packed detail blobs, usage query endpoints |
+| `llm-access-codex-image` (`llm-access-codex-image.service`) | `127.0.0.1:19082` | Independent Codex image-generation gateway |
+| `llm-access-opencode-gateway` (`llm-access-opencode.service`) | `127.0.0.1:19085` | Typed OpenCode decision gateway (`jev-1.13-free`) for Kiro Thinking Guard review + `/admin/opencode-gateway*` (see [docs/opencode-decision-gateway.md](docs/opencode-decision-gateway.md)) |
+| `llm-access-cursor` (`llm-access-cursor.service`) | `127.0.0.1:19090` | Cursor & Grok Build/Bot data plane (`/api/cursor-gateway/v1/*`) + `/admin/cursor-gateway*` |
+| `llm-access-monitor` (`llm-access-monitor.service`) | `127.0.0.1:19092` | Standalone Linux `/proc` + cgroup v2 + PSI + JuiceFS sampler backed by SQLite WAL |
+| `llm-access-antigravity` (`llm-access-antigravity.service`) | `127.0.0.1:19095` | Antigravity data plane (`/api/antigravity-gateway/v1/*`) + `/admin/antigravity-gateway*` |
+| `llm-access-oauth` (`llm-access-oauth.service`) | `127.0.0.1:19194` | Loopback OAuth manager for Codex, Grok, Cursor, and Antigravity credentials + console handoff |
+| `llm-access-ai-review` (`sf-ai-review`, local tmux) | `127.0.0.1:19190` | Local AI review workspace backend proxied through `apps/llm-access-frontend` |
 
 ### Kiro session identity and cache routing
 

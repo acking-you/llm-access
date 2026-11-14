@@ -3,10 +3,13 @@
 ## Repository Role and Boundary
 
 This is the standalone private Rust workspace for StaticFlow's managed LLM
-services. It owns provider integrations, request conversion, routing, account
-and key policy, moderation, persistence, migrations, usage collection, image
-generation, AI review, and the standalone `apps/llm-access-frontend`
-operational console.
+services (`nightly-2026-08-21` toolchain, 20 workspace crates + React operator
+console). It owns provider integrations (Codex, Kiro, Cursor/Grok, Antigravity,
+OpenCode), request conversion, fallback graph routing, account and key policy,
+moderation, Neon Postgres persistence and migrations, Valkey request caching,
+usage journal and tiered DuckDB analytics, Codex image generation, standalone
+OAuth account management, Linux host/process resource monitoring, AI review, and
+the standalone `apps/llm-access-frontend` operational console.
 
 The public StaticFlow repository may check this repository out at
 `deps/llm-access`, but the checkout remains a separate Git repository with its
@@ -16,37 +19,95 @@ implementation into the public repository.
 
 Current ownership boundary:
 
-- This repository owns all `llm-access*` and `llm-usage-journal` Rust crates,
-  including the API, usage-worker, image-gateway, migration, and AI-review
+- This repository owns all 20 `llm-access*` and `llm-usage-journal` Rust crates,
+  producing the main API (`llm-access`), usage worker
+  (`llm-access-usage-worker`), Codex image gateway (`llm-access-codex-image`),
+  Cursor/Grok gateway (`llm-access-cursor`), Antigravity gateway
+  (`llm-access-antigravity`), OpenCode decision gateway
+  (`llm-access-opencode-gateway`), standalone OAuth manager
+  (`llm-access-oauth`), host/process resource monitor (`llm-access-monitor`),
+  migration runner (`llm-access-migrations`), and AI review (`llm-access-ai-review`)
   binaries.
 - This repository owns the standalone llm-access administration frontend under
-  `apps/llm-access-frontend`, including its API client, visualizations, and AI
-  review workspace.
+  `apps/llm-access-frontend`, including its API client, fallback-graph canvas,
+  observability/resource charts, pricing/proxy editors, and AI review workspace.
 - StaticFlow owns the public-site consumers, the legacy admin handoff, mirrored
   public HTTP contract types, Caddy and systemd integration, cloud release
-  orchestration, and the production operations runbook.
+  orchestration, and the production operations runbook (`docs/ops-runbook.md`).
 - Preserve the HTTP contracts consumed by StaticFlow unless the task includes a
   coordinated consumer change. For a contract change, update and verify both
   repositories rather than adding a compatibility shim in either one.
 
+## Workspace Crates Overview
+
+- `crates/llm-access`: Main HTTP/WebSocket gateway (`127.0.0.1:19080`), shared
+  admin plane, usage worker (`127.0.0.1:19081`), background status refreshers,
+  fallback routing orchestrator, and request admission.
+- `crates/llm-access-codex` / `crates/llm-access-codex-image`: Codex Responses,
+  Chat Completions, Guardian, WebSocket, session/subagent affinity, and Codex
+  image gateway (`127.0.0.1:19082`).
+- `crates/llm-access-kiro` / `crates/llm-access-anthropic-pool`: Kiro native IDE
+  protocol (`1.2.56`), Anthropic Messages & Claude Code auto-mode compatibility,
+  session/warm-prefix affinity, Thinking Guard review routing, and direct
+  Anthropic upstream channels.
+- `crates/llm-access-cursor` / `crates/llm-access-cursor-protocol`: Standalone
+  Cursor & Grok Build/Bot data plane and scoped `/admin/cursor-gateway/*` API
+  (`127.0.0.1:19090`), plus optional FlareSolverr-backed Grok reset credits.
+- `crates/llm-access-antigravity` / `crates/llm-access-antigravity-protocol`:
+  Standalone Antigravity data plane and scoped `/admin/antigravity-gateway/*`
+  API (`127.0.0.1:19095`).
+- `crates/llm-access-opencode` / `crates/llm-access-opencode-gateway`: Typed
+  OpenCode decision client and standalone gateway (`127.0.0.1:19085`) with
+  `/admin/opencode-gateway/*`, used as the primary Kiro Thinking Guard decision
+  tier (`jev-1.13-free`).
+- `crates/llm-access-managed-protocol`: Shared protocol/account abstractions for
+  managed provider accounts (`llm_managed_accounts`).
+- `crates/llm-access-oauth`: Loopback OAuth manager (`127.0.0.1:19194`) for
+  remote Codex/Grok device login, Antigravity/Cursor link flows, quota checks,
+  and console single-use grant handoff.
+- `crates/llm-access-monitor`: Standalone Linux `/proc` + cgroup v2 + PSI +
+  JuiceFS/process sampler (`127.0.0.1:19092`) backed by local SQLite WAL.
+- `crates/llm-access-ai-review`: Background/interactive AI review service
+  (local `127.0.0.1:19190`).
+- `crates/llm-access-core` / `crates/llm-access-store` /
+  `crates/llm-access-migrations` / `crates/llm-access-support` /
+  `crates/llm-usage-journal`: Core domain/policy models, Neon Postgres + Valkey
+  request cache + tiered DuckDB repositories, SQL migrations, shared utilities,
+  and compact hot usage/rollup journals.
+
 ## Live Administration Console (Hard Rule)
 
-Operators create and edit Codex/Kiro keys in `apps/llm-access-frontend`, not in
+Operators manage all provider keys, accounts, groups, models, pricing, proxies,
+moderation, and runtime settings in `apps/llm-access-frontend`, not in
 StaticFlow's Yew admin.
 
-- Kiro keys: `/console/kiro/keys` → `InventoryPage` kind `kiro-keys`
-  (`apps/llm-access-frontend/src/console/pages/InventoryPage.tsx`). Create uses
-  `TypedActionDialog` / `TypedValueFields` in
-  `apps/llm-access-frontend/src/console/components.tsx`. Existing-key edits use
-  `apps/llm-access-frontend/src/console/key-editor.tsx`.
-- Codex keys: `/console/codex/keys`, same InventoryPage + dialog + key-editor
-  path.
+- Provider key/account/group inventories (`apps/llm-access-frontend/src/console/pages/InventoryPage.tsx`):
+  - Codex: `/console/codex/{keys,accounts,groups,models,requests}`
+  - Kiro: `/console/kiro/{runtime,accounts,health,keys,groups,models,upstreams}`
+  - Cursor / Grok: `/console/cursor/{keys,accounts,groups}`
+  - Antigravity: `/console/antigravity/{keys,accounts,groups}`
+  - OpenCode: `/console/opencode/{keys,accounts,groups}`
+  - Create dialogs use `TypedActionDialog` / `TypedValueFields` in
+    `apps/llm-access-frontend/src/console/components.tsx`; existing-key edits
+    use `apps/llm-access-frontend/src/console/key-editor.tsx` (and fallback
+    graph editing in `fallback-editor.tsx` / `fallback-canvas.tsx`); account
+    edits use `account-editor.tsx`.
+- Observability, policy, and system pages:
+  `/console` (Overview), `/console/observability` (Traffic & Failures),
+  `/console/system/resources` (Host & Process Monitor), `/console/usage` (Usage
+  Logs), `/console/journal` (Usage Journal), `/console/policy/moderation`,
+  `/console/policy/ai-review`, `/console/system/runtime`,
+  `/console/system/model-pricing`, `/console/system/proxies`.
 - Local preview: `127.0.0.1:19191` (`pnpm --dir apps/llm-access-frontend
-  preview`). The Vite proxy sends `/admin/cursor-gateway/*` to the dedicated
-  local Cursor subscription on `:19183`; other `/admin/*` paths use the main
-  llm-access subscription on `:19182`.
+  preview`). The Vite streaming proxy routes:
+  - `/admin/cursor-gateway/*` → `127.0.0.1:19183` (pb-mapper subscription to `:19090`)
+  - `/admin/antigravity-gateway/*` → `127.0.0.1:19195` (SSH tunnel to `:19095`)
+  - `/admin/opencode-gateway/*` → `127.0.0.1:19196` (SSH tunnel to `:19085`)
+  - `/admin/host-monitor/*` → `127.0.0.1:19092` (SSH tunnel to `:19092`)
+  - `/api/ai-review/*` → `127.0.0.1:19190` (local `sf-ai-review`)
+  - other `/admin/*`, `/healthz`, `/version` → `127.0.0.1:19182` (pb-mapper subscription to `:19080`)
 
-A StaticFlow `/admin/kiro-gateway/keys` or `/admin/llm-gateway/keys` URL is a
+A StaticFlow `/admin/kiro-gateway/*` or `/admin/llm-gateway/*` URL is a
 handoff into this console unless the parent frontend was built with
 `STATICFLOW_ENABLE_LEGACY_LLM_ADMIN=1`. Do not start a key-create or key-edit
 bug by editing `crates/frontend/src/pages/admin_kiro_gateway*.rs` or
@@ -90,7 +151,8 @@ bug by editing `crates/frontend/src/pages/admin_kiro_gateway*.rs` or
   control database. State explicitly when those tests were skipped because the
   variable was unavailable.
 - If `apps/llm-access-frontend` changes, run `pnpm install --frozen-lockfile`
-  as needed and `pnpm typecheck && pnpm build` in that directory.
+  as needed and `pnpm typecheck && pnpm test:runtime && pnpm build` in that
+  directory.
 - Before a commit, enumerate changed Rust files and run
   `rustfmt <exact changed files...>`. Never run `cargo fmt`, `cargo fmt --all`,
   or another workspace-wide formatter entry point.
@@ -158,10 +220,27 @@ GitHub-hosted CI:
   repository and consume this checkout through `LLM_ACCESS_DIR` (default
   `deps/llm-access`). Run those scripts from the StaticFlow root, not from this
   workspace.
-- The API (`llm-access.service`), usage worker
-  (`llm-access-usage-worker.service`), and image gateway
-  (`llm-access-codex-image.service`) are independently deployable. Do not
-  restart an unaffected service.
+- Cloud services are independently deployable. Use the targeted release script
+  from StaticFlow root and do not restart unaffected units:
+  - Main API (`llm-access.service`, `127.0.0.1:19080`):
+    `scripts/release_llm_access_cloud_api_only.sh`
+  - Usage worker (`llm-access-usage-worker.service`, `127.0.0.1:19081`):
+    `scripts/release_llm_access_cloud_worker_only.sh`
+  - Codex image gateway (`llm-access-codex-image.service`, `127.0.0.1:19082`):
+    `scripts/release_llm_access_cloud_codex_image_only.sh`
+  - OpenCode decision gateway (`llm-access-opencode.service`, `127.0.0.1:19085`):
+    `scripts/release_llm_access_cloud_opencode_only.sh`
+  - Cursor / Grok gateway (`llm-access-cursor.service`, `127.0.0.1:19090`):
+    `scripts/release_llm_access_cloud_cursor_only.sh`
+  - Antigravity gateway (`llm-access-antigravity.service`, `127.0.0.1:19095`)
+    and standalone OAuth manager (`llm-access-oauth.service`, `127.0.0.1:19194`):
+    `scripts/release_llm_access_cloud_antigravity_only.sh` (when OAuth is
+    unaffected, replace only `llm-access-antigravity` without bouncing OAuth)
+  - Host & process monitor (`llm-access-monitor.service`, `127.0.0.1:19092`):
+    independent binary reading `/proc` and cgroup v2 into local SQLite WAL
+- Never expose provider `/admin/*` or `:19194` OAuth endpoints on public Caddy
+  routes; operators reach them exclusively through local pb-mapper subscriptions
+  or authenticated SSH loopback tunnels.
 - A release is complete only after the targeted service is active, its deployed
   binary matches the intended child-repository revision, restart counters are
   stable, and a focused health or real gateway request succeeds. A transient
