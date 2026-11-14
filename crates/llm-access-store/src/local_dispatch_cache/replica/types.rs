@@ -155,6 +155,8 @@ pub struct KeyDispatchEntry {
     /// Return synthetic approvals for Claude Code safeguard and legacy
     /// classifier requests.
     pub kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
     /// Route strategy storage string.
@@ -192,6 +194,7 @@ impl KeyDispatchEntry {
             kiro_thinking_guard_enabled: self.kiro_thinking_guard_enabled,
             kiro_context_compaction_enabled: self.kiro_context_compaction_enabled,
             kiro_claude_auto_approve_enabled: self.kiro_claude_auto_approve_enabled,
+            kiro_image_pruning_enabled: self.kiro_image_pruning_enabled,
             kiro_low_load_routing_enabled: self.kiro_low_load_routing_enabled,
             moderation_fallback_enabled: self.policy.moderation_fallback_enabled,
             codex_fallback: self.policy.codex_fallback.clone(),

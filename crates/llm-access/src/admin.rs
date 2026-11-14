@@ -707,6 +707,9 @@ pub(crate) struct CreateLlmGatewayKeyRequest {
     kiro_context_compaction_enabled: bool,
     #[serde(default)]
     kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    #[serde(default)]
+    kiro_image_pruning_enabled: bool,
     #[serde(default = "default_true")]
     kiro_low_load_routing_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
@@ -825,6 +828,9 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     kiro_context_compaction_enabled: Option<bool>,
     #[serde(default)]
     kiro_claude_auto_approve_enabled: Option<bool>,
+    /// Prune older images across the complete Kiro request when enabled.
+    #[serde(default)]
+    kiro_image_pruning_enabled: Option<bool>,
     #[serde(default)]
     kiro_low_load_routing_enabled: Option<bool>,
     #[serde(default)]

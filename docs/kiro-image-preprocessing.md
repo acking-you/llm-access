@@ -1,5 +1,34 @@
 # Kiro image preprocessing
 
+## Per-Key image pruning
+
+Kiro keys expose `kiro_image_pruning_enabled` in the create and patch APIs and
+the console's **自动裁剪旧图片** switch. It defaults to `false` for existing
+and new keys; migration 0127 persists the policy. Disabled keys retain the
+existing attachment-count and request-size behavior described below.
+
+When enabled, the gateway keeps at most the newest ten images across user
+messages in the complete conversation, including historical and current
+tool-result content and recognized stringified tool results. If the serialized
+request still exceeds the smaller of the configured body limit and 32 MiB, it
+removes more images, oldest first. Text, system instructions, documents, tool
+arguments, message order and tool-result identities are preserved. An otherwise
+empty image-only content block receives a short omission notice.
+
+Pruning runs at ingress before provider selection and fallback body capture.
+Every subsequent attempt receives the same pruned request. The opt-in ingress
+read is bounded at 64 MiB; larger requests retain the existing rejection path.
+If protected non-image content alone exceeds the forwarding limit, the request
+is still rejected. This policy cannot recover requests rejected by a client or
+proxy before reaching this gateway.
+
+Usage `routing_diagnostics_json.kiro_image_pruning` records image counts,
+before/after byte counts, limits and whether the resulting request fits the
+budget. Original request bodies follow the existing Usage retention policy;
+the switch does not enable full request logging.
+
+## Native image fitting
+
 Native Kiro now fits inline images to the resolved model's Kiro IDE 1.2.56
 limits. Direct Anthropic dispatch retains its existing fixed 2000-pixel policy.
 Native Kiro resolves permitted remote image URLs through its existing media

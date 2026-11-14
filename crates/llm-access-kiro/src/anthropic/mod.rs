@@ -2,6 +2,7 @@
 
 pub mod converter;
 pub mod image_preprocessing;
+pub mod image_pruning;
 pub mod preflight;
 pub mod stream;
 pub mod types;

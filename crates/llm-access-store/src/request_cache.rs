@@ -123,6 +123,9 @@ pub(crate) struct CachedAuthenticatedKey {
     /// classifier requests.
     #[serde(default)]
     pub kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    #[serde(default)]
+    pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     #[serde(default = "default_true")]
     pub kiro_low_load_routing_enabled: bool,
@@ -1217,6 +1220,7 @@ mod tests {
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
         }
     }
@@ -1461,6 +1465,7 @@ mod tests {
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
         };
 
@@ -1489,6 +1494,7 @@ mod tests {
         assert!(!decoded.codex_account_rpm_exempt);
         assert!(!decoded.kiro_context_compaction_enabled);
         assert!(!decoded.kiro_claude_auto_approve_enabled);
+        assert!(!decoded.kiro_image_pruning_enabled);
         assert!(decoded.kiro_low_load_routing_enabled);
     }
 

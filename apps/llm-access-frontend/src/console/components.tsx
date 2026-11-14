@@ -623,6 +623,7 @@ function fieldLabel(key: string): string {
     kiro_low_load_routing_enabled: "低负载优先（亲和性优先，其次并发 / RPM / 最久未使用；默认开启）",
     kiro_latency_routing_enabled: "Kiro 延迟路由",
     kiro_thinking_guard_enabled: "Kiro Thinking Guard",
+    kiro_image_pruning_enabled: "自动裁剪旧图片（整段对话保留最近 10 张，按体积继续裁剪；默认关闭）",
     kiro_context_compaction_enabled: "原生 Kiro 自动预算压缩（无需模型摘要）",
     kiro_claude_auto_approve_enabled: "Claude Code 工具判定直接允许（不经判定模型，含危险操作）",
     clear_last_error: "清除最近错误",

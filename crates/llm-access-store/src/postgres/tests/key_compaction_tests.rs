@@ -33,6 +33,7 @@ async fn kiro_budget_compaction_defaults_off_and_round_trips_key_caches() {
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: true,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             id: "compaction-key".into(),
@@ -130,6 +131,7 @@ async fn claude_auto_approval_migrates_default_off_and_round_trips_key_caches() 
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: true,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             id: "auto-approve-key".into(),

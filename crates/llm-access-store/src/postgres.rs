@@ -1104,6 +1104,7 @@ mod tests {
     mod key_compaction_tests;
     mod key_fallback_tests;
     mod key_fast_mode_tests;
+    mod key_image_pruning_tests;
     mod key_low_load_tests;
     mod kiro_credit_usage_tests;
     mod model_catalog_tests;

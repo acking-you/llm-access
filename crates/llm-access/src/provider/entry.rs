@@ -119,12 +119,21 @@ async fn provider_entry_inner(
         let (prepared, audit) = super::instructions::prepare(
             request,
             super::resolve_max_request_body_bytes(config.max_request_body_bytes),
+            (key.provider_type == "kiro" && key.kiro_image_pruning_enabled).then(|| {
+                super::resolve_max_request_body_bytes(config.max_request_body_bytes)
+                    .min(super::MAX_PROVIDER_PROXY_BODY_BYTES)
+            }),
         )
         .await;
+        let image_pruning = prepared
+            .extensions()
+            .get::<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>()
+            .cloned();
         let (original, normalization) = audit.unwrap_or_default();
         context.set_instruction_normalization(
             original,
             normalization,
+            image_pruning,
             normalization_started
                 .elapsed()
                 .as_millis()

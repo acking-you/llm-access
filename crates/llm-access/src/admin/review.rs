@@ -128,6 +128,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_token_request(
         Some(NewAdminKey {
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
@@ -395,6 +396,7 @@ pub(crate) async fn approve_and_issue_llm_gateway_account_contribution_request(
             Some(NewAdminKey {
                 kiro_context_compaction_enabled: false,
                 kiro_claude_auto_approve_enabled: false,
+                kiro_image_pruning_enabled: false,
                 kiro_low_load_routing_enabled: true,
                 codex_strip_encrypted_content: false,
                 codex_fallback: Default::default(),

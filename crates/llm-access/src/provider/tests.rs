@@ -536,6 +536,7 @@ impl ControlStore for TestStore {
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
         }))
     }
@@ -684,6 +685,7 @@ async fn test_review_admin_key() -> AdminKey {
         .create_admin_key(NewAdminKey {
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
             codex_strip_encrypted_content: false,
             codex_fallback: Default::default(),
@@ -1233,6 +1235,7 @@ pub(super) struct RecordingControlStore {
     kiro_thinking_guard_enabled: AtomicBool,
     kiro_context_compaction_enabled: AtomicBool,
     kiro_claude_auto_approve_enabled: AtomicBool,
+    kiro_image_pruning_enabled: AtomicBool,
 }
 
 #[async_trait]
@@ -1335,6 +1338,7 @@ impl ControlStore for RecordingControlStore {
             kiro_claude_auto_approve_enabled: self
                 .kiro_claude_auto_approve_enabled
                 .load(Ordering::SeqCst),
+            kiro_image_pruning_enabled: self.kiro_image_pruning_enabled.load(Ordering::SeqCst),
         }))
     }
 
@@ -2774,6 +2778,7 @@ async fn forced_proxy_route_store_overrides_candidates_and_hydrated_routes() {
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
     };
 
@@ -20768,6 +20773,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
     };
     let meta = super::ProviderUsageMetadata {
@@ -20881,6 +20887,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
     };
     let meta = super::ProviderUsageMetadata {
@@ -21002,6 +21009,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
     };
     let mut route = static_kiro_route();

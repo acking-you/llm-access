@@ -32,11 +32,15 @@ pub(super) fn supports(request: &Request<Body>) -> bool {
 pub(super) async fn prepare(
     request: Request<Body>,
     limit: usize,
+    image_pruning_limit: Option<usize>,
 ) -> (Request<Body>, Option<(Bytes, Normalization)>) {
+    // Opt-in image pruning runs before the forwarding limit, but keeps a
+    // bounded ingress read matching the producer admission reservation cap.
+    let read_limit = if image_pruning_limit.is_some() { 64 * 1024 * 1024 } else { limit };
     // The existing dispatcher owns size/transport errors and their Usage
     // records. Do not read a declared oversize body or turn its 400 into a 413.
     if super::declared_http_content_length(request.headers())
-        .is_some_and(|length| length > limit as u64)
+        .is_some_and(|length| length > read_limit as u64)
     {
         return (request, None);
     }
@@ -53,10 +57,10 @@ pub(super) async fn prepare(
             Err(_) => true,
         };
         chunks.push(chunk);
-        if failed || length > limit {
+        if failed || length > read_limit {
             // Replay the bounded prefix and unread remainder to the original
-            // validator, including any body error. Never normalize an oversize
-            // payload into one that could bypass the original limit.
+            // validator, including any body error. Payloads beyond the bounded
+            // ingress allowance must never become transformable requests.
             let body = Body::from_stream(futures_util::stream::iter(chunks).chain(stream));
             return (Request::from_parts(parts, body), None);
         }
@@ -79,7 +83,20 @@ pub(super) async fn prepare(
         .as_mut()
         .map(client_instructions::normalize)
         .unwrap_or_default();
-    let body = if normalization.changed() {
+    let pruning = image_pruning_limit.and_then(|budget| {
+        let value = value.as_mut()?;
+        let before_bytes = if normalization.changed() {
+            serde_json::to_vec(value).expect("JSON request").len()
+        } else {
+            original.len()
+        };
+        Some(llm_access_kiro::anthropic::image_pruning::prune_request(value, before_bytes, budget))
+    });
+    let image_pruning_changed = pruning.as_ref().is_some_and(|report| report.changed());
+    if let Some(report) = pruning {
+        parts.extensions.insert(report);
+    }
+    let body = if normalization.changed() || image_pruning_changed {
         let body = Bytes::from(
             serde_json::to_vec(value.as_ref().expect("parsed JSON")).expect("JSON value"),
         );
@@ -101,6 +118,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn image_pruning_rewrites_length_and_all_replayed_hops_keep_the_same_body() {
+        let input = serde_json::json!({"messages":[{"role":"user","content":(0..12).map(|id| serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":id.to_string()}})).collect::<Vec<_>>()}]});
+        let original = Bytes::from(input.to_string());
+        let request = Request::builder()
+            .header(header::CONTENT_LENGTH, original.len())
+            .body(Body::from(original.clone()))
+            .expect("request");
+        let (request, audit) = prepare(request, 8192, Some(8192)).await;
+        assert_eq!(audit.expect("audit").0, original);
+        let (parts, body) = request.into_parts();
+        let body = to_bytes(body, 8192).await.expect("body");
+        assert_eq!(parts.headers[header::CONTENT_LENGTH], body.len().to_string());
+        assert_eq!(
+            parts
+                .extensions
+                .get::<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>()
+                .expect("report")
+                .removed_images,
+            2
+        );
+        for _ in 0..3 {
+            let (replay, _) = prepare(
+                Request::from_parts(parts.clone(), Body::from(body.clone())),
+                8192,
+                Some(8192),
+            )
+            .await;
+            assert_eq!(to_bytes(replay.into_body(), 8192).await.expect("body"), body);
+        }
+    }
+
+    #[tokio::test]
     async fn retry_and_fallback_replay_the_normalized_body_while_audit_keeps_original() {
         let input = json!({"model":"claude-opus-4-6","system":"x-anthropic-billing-header: cch=volatile;\nKeep.","messages":[{"role":"user","content":"Hello"}]});
         let raw = Bytes::from(serde_json::to_vec(&input).expect("valid ingress fixture"));
@@ -117,7 +166,7 @@ mod tests {
                 .body(Body::from(raw.clone()))
                 .expect("valid ingress fixture");
             assert!(supports(&request), "{path}");
-            let (request, audit) = prepare(request, 8192).await;
+            let (request, audit) = prepare(request, 8192, None).await;
             let (audit, report) = audit.expect("valid ingress fixture");
             assert_eq!(audit, raw);
             assert_eq!(report.stripped_client_billing_metadata_lines, 1);
@@ -130,9 +179,12 @@ mod tests {
                 "Keep."
             );
             for _ in 0..3 {
-                let (replay, audit) =
-                    prepare(Request::from_parts(parts.clone(), Body::from(body.clone())), 8192)
-                        .await;
+                let (replay, audit) = prepare(
+                    Request::from_parts(parts.clone(), Body::from(body.clone())),
+                    8192,
+                    None,
+                )
+                .await;
                 assert!(!audit.expect("valid ingress fixture").1.changed());
                 assert_eq!(
                     to_bytes(replay.into_body(), 8192)
@@ -147,7 +199,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_invalid_and_non_inference_bodies_keep_existing_contracts() {
         for raw in ["{ broken", "{ \"messages\": [] }", "null"] {
-            let (request, audit) = prepare(Request::new(Body::from(raw)), 8192).await;
+            let (request, audit) = prepare(Request::new(Body::from(raw)), 8192, None).await;
             assert!(!audit.expect("valid ingress fixture").1.changed());
             assert_eq!(
                 to_bytes(request.into_body(), 8192)
@@ -165,7 +217,7 @@ mod tests {
                     .expect("valid ingress fixture")
             ));
         }
-        let (request, audit) = prepare(Request::new(Body::from("12345")), 4).await;
+        let (request, audit) = prepare(Request::new(Body::from("12345")), 4, None).await;
         assert!(audit.is_none());
         assert!(to_bytes(request.into_body(), 4).await.is_err());
         let unread = Body::from_stream(futures_util::stream::once(async {
@@ -177,13 +229,13 @@ mod tests {
             .header(header::CONTENT_LENGTH, "50")
             .body(unread)
             .expect("valid ingress fixture");
-        let (_, audit) = prepare(request, 4).await;
+        let (_, audit) = prepare(request, 4, None).await;
         assert!(audit.is_none());
         let body = Body::from_stream(futures_util::stream::iter([
             Ok(Bytes::from_static(b"prefix")),
             Err(std::io::Error::other("fixture reset")),
         ]));
-        let (request, audit) = prepare(Request::new(body), 1024).await;
+        let (request, audit) = prepare(Request::new(body), 1024, None).await;
         assert!(audit.is_none());
         assert!(to_bytes(request.into_body(), 1024).await.is_err());
     }

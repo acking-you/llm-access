@@ -518,6 +518,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
     }
 }
@@ -570,6 +571,7 @@ mod tests {
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
         };
         let entry = Arc::new(DispatchEntry {

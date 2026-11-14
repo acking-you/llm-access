@@ -164,6 +164,9 @@ pub struct AdminKey {
     /// classifier requests.
     #[serde(default)]
     pub kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    #[serde(default)]
+    pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     #[serde(default = "default_true")]
     pub kiro_low_load_routing_enabled: bool,
@@ -403,6 +406,8 @@ pub struct NewAdminKey {
     /// Return synthetic approvals for Claude Code safeguard and legacy
     /// classifier requests.
     pub kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
@@ -529,6 +534,8 @@ pub struct AdminKeyPatch {
     /// Return synthetic approvals for Claude Code safeguard and legacy
     /// classifier requests.
     pub kiro_claude_auto_approve_enabled: Option<bool>,
+    /// Prune older images across the complete Kiro request when enabled.
+    pub kiro_image_pruning_enabled: Option<bool>,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: Option<bool>,
     /// New Kiro cache policy override JSON.
@@ -604,6 +611,7 @@ mod tests {
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: false,
             kiro_low_load_routing_enabled: true,
             kiro_cache_policy_override_json: None,
             kiro_billable_model_multipliers_override_json: None,

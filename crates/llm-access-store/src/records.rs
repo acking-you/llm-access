@@ -124,6 +124,8 @@ pub struct KeyRouteConfig {
     /// Return synthetic approvals for Claude Code safeguard and legacy
     /// classifier requests.
     pub kiro_claude_auto_approve_enabled: bool,
+    /// Prune older images across the complete Kiro request when enabled.
+    pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
     /// Optional Kiro cache policy override JSON.

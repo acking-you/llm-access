@@ -32,6 +32,7 @@ pub(super) struct RequestUsage {
     instruction_normalization: std::sync::OnceLock<(
         Option<Bytes>,
         llm_access_core::client_instructions::Normalization,
+        Option<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>,
         i64,
     )>,
 }
@@ -53,16 +54,24 @@ impl RequestUsage {
         &self,
         original: Bytes,
         report: llm_access_core::client_instructions::Normalization,
+        image_pruning: Option<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>,
         elapsed_ms: i64,
     ) {
         let _ = self.instruction_normalization.set((
-            report.changed().then_some(original),
+            (report.changed()
+                || image_pruning
+                    .as_ref()
+                    .is_some_and(|pruning| pruning.changed()))
+            .then_some(original),
             report,
+            image_pruning,
             elapsed_ms,
         ));
     }
     fn annotate_instructions(&self, event: &mut UsageEvent) {
-        let Some((original, report, elapsed_ms)) = self.instruction_normalization.get() else {
+        let Some((original, report, image_pruning, elapsed_ms)) =
+            self.instruction_normalization.get()
+        else {
             return;
         };
         let mut diagnostics = event
@@ -72,6 +81,9 @@ impl RequestUsage {
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         diagnostics["client_instruction_normalization"] = json!(report);
+        if let Some(pruning) = image_pruning {
+            diagnostics["kiro_image_pruning"] = json!(pruning);
+        }
         if !diagnostics["timing_phases_ms"].is_object() {
             diagnostics["timing_phases_ms"] = json!({});
         }
@@ -477,6 +489,45 @@ mod tests {
 
     use super::*;
     #[test]
+    fn image_pruning_audit_respects_body_retention_without_instruction_changes() {
+        let original =
+            Bytes::from_static(br#"{"messages":[{"role":"user","content":[{"type":"image"}]}]}"#);
+        let mut body: Value = serde_json::from_slice(&original).expect("request");
+        let pruning =
+            llm_access_kiro::anthropic::image_pruning::prune_request(&mut body, original.len(), 1);
+        assert!(pruning.changed());
+        let context = RequestUsage::new(Method::POST, "/v1/messages".parse().expect("URI"));
+        context.set_instruction_normalization(
+            original.clone(),
+            Default::default(),
+            Some(pruning),
+            0,
+        );
+        for capture in [false, true] {
+            let mut event = UsageEvent {
+                client_request_body_json: capture.then(|| "pruned".into()),
+                full_request_json: capture.then(|| "pruned".into()),
+                ..Default::default()
+            };
+            context.annotate_instructions(&mut event);
+            let diagnostics: Value = serde_json::from_str(
+                event
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("diagnostics"),
+            )
+            .expect("JSON");
+            assert_eq!(diagnostics["kiro_image_pruning"]["removed_images"], 1);
+            assert_eq!(event.request_body_bytes, Some(original.len() as i64));
+            assert_eq!(
+                event.client_request_body_json.as_deref(),
+                capture.then(|| std::str::from_utf8(&original).expect("UTF-8"))
+            );
+            assert_eq!(event.full_request_json, event.client_request_body_json);
+        }
+    }
+
+    #[test]
     fn instruction_audit_preserves_original_without_restoring_omitted_payloads() {
         let context =
             RequestUsage::new(Method::POST, "/v1/messages".parse().expect("valid Usage fixture"));
@@ -486,6 +537,7 @@ mod tests {
             llm_access_core::client_instructions::Normalization {
                 stripped_client_billing_metadata_lines: 1,
             },
+            None,
             7,
         );
         for capture in [false, true] {

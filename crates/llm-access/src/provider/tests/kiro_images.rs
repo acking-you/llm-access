@@ -18,6 +18,100 @@ fn assert_sized_png(data: &str) {
 }
 
 #[tokio::test]
+async fn per_key_image_pruning_runs_before_size_limits_and_bounds_real_upstream_images() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("upstream env lock");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream_base = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream_base);
+    let store = Arc::new(RecordingControlStore::default());
+    let state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+    let mut messages = Vec::new();
+    for index in 0..22 {
+        let mut image = image_block();
+        if index == 0 {
+            // This old image must be discarded before codec work or the
+            // native 32 MiB ingress check. The kept images remain valid PNGs.
+            image["source"]["data"] = json!("A".repeat(33 * 1024 * 1024));
+        }
+        messages.push(json!({"role":"user","content":[image,{"type":"text","text":format!("Keep history {index}")}]}));
+        if index < 21 {
+            messages.push(json!({"role":"assistant","content":"ok"}));
+        }
+    }
+    for stream in [false, true] {
+        let body = Bytes::from(json!({"model":"claude-sonnet-4-6","max_tokens":128,"stream":stream,"messages":messages}).to_string());
+        for enabled in [false, true] {
+            store
+                .kiro_image_pruning_enabled
+                .store(enabled, Ordering::SeqCst);
+            let response = super::super::provider_entry(
+                state.clone(),
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kiro-gateway/v1/messages")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_LENGTH, body.len())
+                    .body(Body::from(body.clone()))
+                    .expect("request"),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                if enabled { StatusCode::OK } else { StatusCode::PAYLOAD_TOO_LARGE }
+            );
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("response body");
+        }
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    wait_for_usage_event_count(&store, 4).await;
+    let requests = captured.requests.lock().expect("requests");
+    assert_eq!(requests.len(), 2, "disabled oversized requests never reach upstream");
+    for request in requests.iter() {
+        let state = &request.body["conversationState"];
+        let history = state["history"].as_array().expect("history");
+        let history_images: usize = history
+            .iter()
+            .map(|message| {
+                message["userInputMessage"]["images"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+            })
+            .sum();
+        let current_images = state["currentMessage"]["userInputMessage"]["images"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(history_images + current_images, 10);
+        assert!(history
+            .iter()
+            .any(|message| message["userInputMessage"]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Keep history 0"))));
+    }
+    let events = store.usage_events.lock().expect("usage");
+    for event in events.iter().filter(|event| event.status_code == 200) {
+        let diagnostics: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diagnostics["kiro_image_pruning"]["input_images"], 22);
+        assert_eq!(diagnostics["kiro_image_pruning"]["retained_images"], 10);
+        assert_eq!(diagnostics["kiro_image_pruning"]["removed_images"], 12);
+        assert_eq!(diagnostics["kiro_image_pruning"]["within_budget"], true);
+        assert!(event
+            .request_body_bytes
+            .is_some_and(|bytes| bytes > 32 * 1024 * 1024));
+    }
+}
+
+#[tokio::test]
 async fn kiro_upstream_gets_sized_history_and_tool_images_and_usage_keeps_diagnostics() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()

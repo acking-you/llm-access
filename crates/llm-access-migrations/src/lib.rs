@@ -656,6 +656,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "opencode_control_plane",
         sql: include_str!("../migrations/postgres/0126_opencode_control_plane.sql"),
     },
+    SqlMigration {
+        version: 127,
+        name: "kiro_image_pruning",
+        sql: include_str!("../migrations/postgres/0127_kiro_image_pruning.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

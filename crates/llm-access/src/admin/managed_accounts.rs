@@ -282,6 +282,7 @@ async fn create_key(
     let key = NewAdminKey {
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
         codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
@@ -840,6 +841,7 @@ fn normalize_key_patch_for_managed(
     request.kiro_thinking_guard_enabled = None;
     request.kiro_context_compaction_enabled = None;
     request.kiro_claude_auto_approve_enabled = None;
+    request.kiro_image_pruning_enabled = None;
     request.kiro_low_load_routing_enabled = None;
     request.kiro_cache_policy_override_json = None;
     request.kiro_billable_model_multipliers_override_json = None;
