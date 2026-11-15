@@ -131,3 +131,32 @@ foreign-state removal from native Kiro requests, portable compaction and one
 source Usage record per turn. Focused boundary regressions additionally cover
 native Codex HTTP/WebSocket replay, JSON/SSE provenance, malformed/oversized
 markers, capability errors, source-owned history rejection and retry vetoes.
+
+## 2026-11-16 production parameter audit
+
+A fresh fetch of official `upstream/main` still resolves to the reference above.
+The current request defaults, encrypted reasoning replay, streamed tool controls,
+and request identity match that source; no CLI version bump is warranted.
+
+The complete hot + archive query for 2026-11-14 22:00 through
+2026-11-15 21:51 UTC returned 26 Cursor/Grok failures: 19 schema 400s,
+four upstream refusals, two upstream-header timeouts, and one client disconnect.
+Example schema failure: `llm-usage-251628c8-76f3-42cb-9a03-513a6ac6fcd4`,
+Grok Build account, resolved model `grok-4.7`.
+
+The failing tool schema used `^[^\uD800-\uDFFF]*$` below
+`properties.expected_server_path.allOf`. A fixed-account minimal Messages
+request reproduced the rejection. This excludes UTF-16 surrogates, which cannot
+occur in the gateway's Unicode scalar strings; Grok's regex validator rejects
+the surrogate escapes themselves. The selected Grok boundary now lowers the
+complete negated surrogate class to `[\s\S]`, preserving anchors, quantifiers,
+newlines, and every other schema constraint. It does not remove arbitrary
+patterns, double-unescape caller input, or weaken other invalid schemas.
+
+The same lowering applies to nested function schemas and structured-output
+schemas on both Messages and Responses. Traversal follows schema positions,
+including definitions and union branches, never example/default/enum data.
+Regression coverage checks Unicode and newline matching, bounds, escaped
+literals, idempotence, preservation of non-schema data and transport parity.
+Upstream refusals, deadlines, and client disconnects remain distinct failures;
+this parameter change does not turn them into success or extend their deadlines.

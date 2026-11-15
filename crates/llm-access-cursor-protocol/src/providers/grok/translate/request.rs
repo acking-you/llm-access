@@ -265,9 +265,11 @@ fn structured_output(config: Option<&Value>) -> anyhow::Result<Option<Value>> {
     if format["type"] != "json_schema" || !format["schema"].is_object() {
         anyhow::bail!("Grok output_config.format requires a json_schema object");
     }
+    let mut schema = format["schema"].clone();
+    super::schema::normalize_patterns(&mut schema);
     Ok(Some(serde_json::json!({"format": {
         "type": "json_schema", "name": "structured_output", "strict": true,
-        "schema": format["schema"]
+        "schema": schema
     }})))
 }
 
@@ -309,10 +311,11 @@ pub fn normalize_responses_reasoning(body: &mut Value, model: &str) -> bool {
 /// definitions, and every constraint intact. No properties are flattened or
 /// discarded, and the tool's argument wire format remains unchanged.
 fn normalize_function_schema(schema: &mut Value) -> anyhow::Result<bool> {
+    let changed = super::schema::normalize_patterns(schema);
     if schema["type"] != "object"
         || (schema.get("anyOf").is_none() && schema.get("oneOf").is_none())
     {
-        return Ok(false);
+        return Ok(changed);
     }
     fn references_union(value: &Value) -> bool {
         match value {
@@ -354,6 +357,11 @@ fn normalize_function_schema(schema: &mut Value) -> anyhow::Result<bool> {
 
 pub fn normalize_responses_function_schemas(body: &mut Value) -> anyhow::Result<bool> {
     let mut changed = false;
+    if body.pointer("/text/format/type").and_then(Value::as_str) == Some("json_schema")
+        && let Some(schema) = body.pointer_mut("/text/format/schema")
+    {
+        changed |= super::schema::normalize_patterns(schema);
+    }
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
             if tool["type"] == "function"
@@ -1181,6 +1189,37 @@ mod tests {
         let translated =
             serde_json::to_value(translate_request(&request, "grok-4.6".into()).unwrap()).unwrap();
         assert_eq!(responses["tools"][0]["parameters"], translated["tools"][0]["parameters"]);
+    }
+
+    #[test]
+    fn foreign_unicode_schemas_work_on_both_transports_and_structured_output() {
+        let schema = serde_json::json!({"type":"object","properties":{
+            "expected_server_path":{"type":"string","allOf":[
+                {"minLength":1},{"pattern":r"^[^\uD800-\uDFFF]*$"}
+            ]}
+        }});
+        let mut responses = serde_json::json!({
+            "tools":[{"type":"function","name":"check","parameters":schema,"strict":true}],
+            "text":{"format":{"type":"json_schema","name":"result","schema":schema,"strict":true}}
+        });
+        let messages: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model":"grok-4.7","max_tokens":128,"messages":[{"role":"user","content":"hello"}],
+            "tools":[{"name":"check","input_schema":schema,"strict":true}],
+            "output_config":{"format":{"type":"json_schema","schema":schema}}
+        }))
+        .unwrap();
+        let wire =
+            serde_json::to_value(translate_request(&messages, "grok-4.7".into()).unwrap()).unwrap();
+        assert!(normalize_responses_function_schemas(&mut responses).unwrap());
+        assert_eq!(responses["tools"][0]["parameters"], wire["tools"][0]["parameters"]);
+        assert_eq!(responses["text"]["format"]["schema"], wire["text"]["format"]["schema"]);
+        assert_eq!(
+            wire["tools"][0]["parameters"]["properties"]["expected_server_path"]["allOf"][1]
+                ["pattern"],
+            r"^[\s\S]*$"
+        );
+        assert_eq!(wire["tools"][0]["strict"], true);
+        assert!(!normalize_responses_function_schemas(&mut responses).unwrap());
     }
 
     #[test]
