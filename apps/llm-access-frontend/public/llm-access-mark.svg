@@ -1,15 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="llm-access">
-  <g transform="rotate(-7 16 16)">
-    <rect x="2.5" y="2.5" width="27" height="27" rx="8" fill="#111214" />
-  </g>
-  <circle
-    cx="16"
-    cy="16"
-    r="5"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="StaticFlow llm-access">
+  <path
+    d="M16 2.5 29.5 16 16 29.5 2.5 16Z"
+    fill="#c96442"
+  />
+  <path
+    d="M16 7.4 24.6 16 16 24.6 7.4 16Z"
     fill="none"
-    stroke="#ffffff"
-    stroke-width="2"
-    stroke-dasharray="23.56 7.85"
-    transform="rotate(-135 16 16)"
+    stroke="#faf9f5"
+    stroke-opacity="0.42"
+    stroke-width="1.15"
   />
 </svg>

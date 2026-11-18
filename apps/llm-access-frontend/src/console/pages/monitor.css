@@ -1,0 +1,403 @@
+.console-monitor-page,
+.console-journal-page,
+.console-requests-page {
+  min-width: 0;
+}
+
+.console-monitor-page .console-dashboard-grid > *,
+.console-journal-page .console-dashboard-grid > * {
+  min-width: 0;
+}
+
+.console-monitor-page .console-table-wrap,
+.console-journal-page .console-table-wrap,
+.console-requests-page .console-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.console-monitor-page .console-table th.num,
+.console-monitor-page .console-table td.num,
+.console-journal-page .console-table th.num,
+.console-journal-page .console-table td.num,
+.console-requests-page .console-table th.num,
+.console-requests-page .console-table td.num {
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.console-monitor-page .console-table th.num,
+.console-journal-page .console-table th.num,
+.console-requests-page .console-table th.num {
+  font-family: var(--font-sans);
+}
+
+/* Segmented controls — editorial sunken track + hairline active tab */
+.console-monitor-page .console-segments,
+.console-requests-page .console-segments {
+  background: var(--surface-sunk, var(--muted));
+  border: 1px solid var(--border);
+  border-radius: var(--r-field, 6px);
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 3px;
+}
+
+.console-monitor-page .console-segments button,
+.console-requests-page .console-segments button {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  box-shadow: none;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 11px;
+  transition: background 150ms var(--ease-out, ease), color 150ms var(--ease-out, ease), border-color 150ms var(--ease-out, ease);
+}
+
+.console-monitor-page .console-segments button:hover,
+.console-requests-page .console-segments button:hover {
+  color: var(--foreground);
+}
+
+.console-monitor-page .console-segments button.active,
+.console-monitor-page .console-segments button[aria-pressed="true"],
+.console-requests-page .console-segments button.active,
+.console-requests-page .console-segments button[aria-selected="true"] {
+  background: var(--card);
+  border-color: var(--border-strong, var(--border));
+  box-shadow: none;
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.monitor-window-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.monitor-window-field > span {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.monitor-window-segments button {
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+}
+
+/* LineChart overrides for editorial palette, hairline grid, mono 11px faint axis/legend & popover tooltip */
+.console-monitor-page .console-chart-legend {
+  align-items: center;
+  color: var(--faint);
+  display: flex;
+  flex-wrap: wrap;
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  gap: 8px;
+}
+
+.console-monitor-page .console-chart-legend button {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill, 999px);
+  box-shadow: none;
+  color: var(--foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  min-height: 28px;
+  padding: 3px 10px;
+}
+
+.console-monitor-page .console-chart-legend button.muted {
+  color: var(--faint);
+  opacity: 0.65;
+}
+
+.console-monitor-page .console-chart-legend-hint,
+.console-monitor-page .console-chart-axis {
+  color: var(--faint);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-monitor-page .console-chart-stage svg .grid {
+  stroke: var(--border);
+  stroke-dasharray: none;
+  stroke-width: 1px;
+}
+
+.console-monitor-page .console-chart-stage svg path {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2px;
+}
+
+.console-monitor-page .console-chart-tooltip {
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: var(--r-field, 6px);
+  box-shadow: var(--shadow-md);
+  color: var(--foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-monitor-page .console-chart-tooltip strong {
+  color: var(--faint);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.console-monitor-page .console-chart-tooltip b {
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  text-align: right;
+}
+
+/* Horizontal distribution bars */
+.console-monitor-page .console-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.console-monitor-page .console-bar-list > div {
+  align-items: center;
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(64px, auto) minmax(72px, 1fr) auto;
+  min-width: 0;
+}
+
+.console-monitor-page .console-bar-list > div > span {
+  max-width: 200px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.console-monitor-page .console-bar-list i {
+  background: var(--surface-sunk, var(--muted));
+  border-radius: 3px;
+  height: 6px;
+  overflow: hidden;
+}
+
+.console-monitor-page .console-bar-list i b {
+  background: var(--chart-1);
+  border-radius: inherit;
+  display: block;
+  height: 100%;
+}
+
+.console-monitor-page .console-bar-list.tone-warning i b {
+  background: var(--chart-3);
+}
+
+.console-monitor-page .console-bar-list.tone-taupe i b {
+  background: var(--chart-6);
+}
+
+.console-monitor-page .console-bar-list.tone-info i b {
+  background: var(--chart-4);
+}
+
+.console-monitor-page .console-bar-list strong {
+  color: var(--foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Dispatch cache disclosure & budget form */
+.console-monitor-page .console-disclosure {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card, 10px);
+  box-shadow: none;
+}
+
+.console-monitor-page .console-disclosure > summary {
+  align-items: center;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 16px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  gap: 10px;
+  letter-spacing: -0.015em;
+  min-height: 46px;
+}
+
+.console-monitor-page .console-disclosure > summary > span {
+  color: var(--muted-foreground);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.monitor-progress-stack {
+  margin-top: 14px;
+}
+
+.monitor-cache-grid {
+  margin-top: 16px;
+}
+
+.monitor-budget-form {
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+  max-width: 340px;
+  padding-top: 14px;
+}
+
+.monitor-budget-form > label {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.monitor-budget-row {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.monitor-budget-row input {
+  flex: 1;
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+/* Journal file groups */
+.console-journal-page .console-file-group-head {
+  align-items: center;
+  background: var(--card-2, var(--secondary));
+  border-bottom: 1px solid var(--border);
+  border-top: 1px solid var(--border);
+  color: var(--faint);
+  display: flex;
+  font-size: 11px;
+  font-weight: 600;
+  justify-content: space-between;
+  letter-spacing: 0.08em;
+  padding: 8px 14px;
+  text-transform: uppercase;
+}
+
+.console-journal-page .console-file-groups > div:first-child .console-file-group-head {
+  border-top: 0;
+}
+
+.console-journal-page .console-file-row {
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  display: grid;
+  font-size: 12px;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 40px;
+  padding: 8px 14px;
+}
+
+.console-journal-page .console-file-row > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-journal-page .console-file-row > small {
+  color: var(--faint);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.console-journal-page .console-file-empty {
+  border-bottom: 1px solid var(--border);
+  color: var(--faint);
+  display: block;
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  padding: 14px;
+  text-align: center;
+}
+
+.console-journal-page .console-file-groups > div:last-child > :last-child {
+  border-bottom: 0;
+}
+
+@media (max-width: 640px) {
+  .console-monitor-page :is(button, select, input),
+  .console-journal-page :is(button, select, input),
+  .console-requests-page :is(button, select, input),
+  .console-monitor-page .console-compact-field :is(select, input),
+  .console-requests-page .console-compact-field :is(select, input),
+  .console-monitor-page .console-chart-legend button {
+    height: auto;
+    min-height: 40px;
+  }
+
+  .console-monitor-page .icon-btn,
+  .console-journal-page .icon-btn,
+  .console-requests-page .icon-btn {
+    min-height: 40px;
+    min-width: 40px;
+  }
+
+  .monitor-window-field {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .console-monitor-page .monitor-window-segments,
+  .console-requests-page .console-segments {
+    display: flex;
+    width: 100%;
+  }
+
+  .console-monitor-page .console-segments button,
+  .console-requests-page .console-segments button {
+    flex: 1 1 0;
+    justify-content: center;
+    min-height: 40px;
+    min-width: 0;
+    padding-inline: 6px;
+  }
+
+  .console-monitor-page .console-bar-list > div {
+    gap: 6px 10px;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .console-monitor-page .console-bar-list > div > i {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+
+  .monitor-budget-form {
+    max-width: none;
+  }
+}

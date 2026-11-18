@@ -379,19 +379,19 @@ function AccountUsageSection(props: {
       </div>
       <div className="console-table-wrap">
         <table className="console-table console-account-usage-table">
-          <thead><tr><th>模型</th><th>普通输入</th><th>缓存读取</th><th>缓存写入</th><th>输出</th><th>标准价格（输入 / 读 / 写 / 输出）</th><th>成本</th></tr></thead>
+          <thead><tr><th>模型</th><th className="num">普通输入</th><th className="num">缓存读取</th><th className="num">缓存写入</th><th className="num">输出</th><th className="num">标准价格（输入 / 读 / 写 / 输出）</th><th className="num">成本</th></tr></thead>
           <tbody>
             {models.map((row) => {
               const priced = isObject(row.price);
               return (
                 <tr key={text(row.model)}>
                   <td className="strong mono">{text(row.model)}</td>
-                  <td className="tabular">{compactNumber(Math.max(0, numberValue(row.input_uncached_tokens) - numberValue(row.cache_write_input_tokens)))}</td>
-                  <td className="tabular">{compactNumber(row.input_cached_tokens)}</td>
-                  <td className="tabular">{compactNumber(row.cache_write_input_tokens)}</td>
-                  <td className="tabular">{compactNumber(row.output_tokens)}</td>
-                  <td className="tabular small">{priced ? `$${numberValue(pathValue(row, "price.input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.cached_input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.cache_write_input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.output_price_per_million_usd"))}` : <Pill tone="warning">未定价</Pill>}</td>
-                  <td className="tabular strong">{formatUsd(pathValue(row, "cost.total_usd"))}</td>
+                  <td className="num tabular">{compactNumber(Math.max(0, numberValue(row.input_uncached_tokens) - numberValue(row.cache_write_input_tokens)))}</td>
+                  <td className="num tabular">{compactNumber(row.input_cached_tokens)}</td>
+                  <td className="num tabular">{compactNumber(row.cache_write_input_tokens)}</td>
+                  <td className="num tabular">{compactNumber(row.output_tokens)}</td>
+                  <td className="num tabular small">{priced ? `$${numberValue(pathValue(row, "price.input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.cached_input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.cache_write_input_price_per_million_usd"))} / $${numberValue(pathValue(row, "price.output_price_per_million_usd"))}` : <Pill tone="warning">未定价</Pill>}</td>
+                  <td className="num tabular strong">{formatUsd(pathValue(row, "cost.total_usd"))}</td>
                 </tr>
               );
             })}
@@ -441,8 +441,8 @@ function AntigravityUpstreamSection({ account }: { account: JsonObject }) {
     {warnings.map((warning) => <InlineNotice key={warning} tone="warning">{warning}</InlineNotice>)}
     <details className="console-usage-raw" open><summary>当前账号可用模型（{models.length}）</summary>
       <div className="console-table-wrap"><table className="console-table console-account-usage-table">
-        <thead><tr><th>模型 ID</th><th>显示名称</th><th>Context</th><th>最大输出</th><th>剩余额度</th><th>重置时间</th></tr></thead>
-        <tbody>{models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td className="tabular">{row.context_window == null ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens == null ? "—" : compactNumber(row.max_completion_tokens)}</td><td><AntigravityModelQuota model={row} /></td><td>{antigravityQuotaReset(row)}</td></tr>)}
+        <thead><tr><th>模型 ID</th><th>显示名称</th><th className="num">Context</th><th className="num">最大输出</th><th>剩余额度</th><th>重置时间</th></tr></thead>
+        <tbody>{models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td className="num tabular">{row.context_window == null ? "—" : compactNumber(row.context_window)}</td><td className="num tabular">{row.max_completion_tokens == null ? "—" : compactNumber(row.max_completion_tokens)}</td><td><AntigravityModelQuota model={row} /></td><td>{antigravityQuotaReset(row)}</td></tr>)}
         {models.length === 0 ? <tr><td colSpan={6}>上游未返回模型目录。</td></tr> : null}</tbody>
       </table></div>
     </details>
@@ -525,8 +525,8 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
           <summary>Cursor 账期内按模型实际扣费（{billed.length}）</summary>
           <div className="console-table-wrap">
             <table className="console-table console-account-usage-table">
-              <thead><tr><th>模型</th><th>输入</th><th>缓存写入</th><th>缓存读取</th><th>输出</th><th>实际扣费</th></tr></thead>
-              <tbody>{billed.map((row) => <tr key={text(row.model)}><td className="strong mono">{text(row.model)}</td><td className="tabular">{compactNumber(row.input_tokens)}</td><td className="tabular">{compactNumber(row.cache_write_tokens)}</td><td className="tabular">{compactNumber(row.cache_read_tokens)}</td><td className="tabular">{compactNumber(row.output_tokens)}</td><td className="tabular strong">{formatCents(row.total_cost_cents)}</td></tr>)}</tbody>
+              <thead><tr><th>模型</th><th className="num">输入</th><th className="num">缓存写入</th><th className="num">缓存读取</th><th className="num">输出</th><th className="num">实际扣费</th></tr></thead>
+              <tbody>{billed.map((row) => <tr key={text(row.model)}><td className="strong mono">{text(row.model)}</td><td className="num tabular">{compactNumber(row.input_tokens)}</td><td className="num tabular">{compactNumber(row.cache_write_tokens)}</td><td className="num tabular">{compactNumber(row.cache_read_tokens)}</td><td className="num tabular">{compactNumber(row.output_tokens)}</td><td className="num tabular strong">{formatCents(row.total_cost_cents)}</td></tr>)}</tbody>
             </table>
           </div>
         </details>
@@ -535,9 +535,9 @@ function CursorUpstreamSection(props: { account: JsonObject }) {
         <summary>{provider === "grok_bot" ? "参考模型目录" : "当前账号可用模型"}（{models.length}）</summary>
         <div className="console-table-wrap">
           <table className="console-table console-account-usage-table">
-            <thead><tr><th>模型 ID</th><th>显示名称</th><th>Max</th><th>Context</th><th>最大输出</th></tr></thead>
+            <thead><tr><th>模型 ID</th><th>显示名称</th><th>Max</th><th className="num">Context</th><th className="num">最大输出</th></tr></thead>
             <tbody>
-              {models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td>{row.max_mode === true ? "yes" : row.max_mode === false ? "no" : "—"}</td><td className="tabular">{row.context_window === null || row.context_window === undefined ? "—" : compactNumber(row.context_window)}</td><td className="tabular">{row.max_completion_tokens === null || row.max_completion_tokens === undefined ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
+              {models.map((row) => <tr key={text(row.model_id)}><td className="strong mono">{text(row.model_id)}</td><td>{text(row.display_name, text(row.display_model_id))}</td><td>{row.max_mode === true ? "yes" : row.max_mode === false ? "no" : "—"}</td><td className="num tabular">{row.context_window === null || row.context_window === undefined ? "—" : compactNumber(row.context_window)}</td><td className="num tabular">{row.max_completion_tokens === null || row.max_completion_tokens === undefined ? "—" : compactNumber(row.max_completion_tokens)}</td></tr>)}
               {models.length === 0 ? <tr><td colSpan={5}>上游未返回模型目录。</td></tr> : null}
             </tbody>
           </table>

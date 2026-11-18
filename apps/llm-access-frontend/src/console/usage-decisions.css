@@ -1,10 +1,158 @@
-.console-decision-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0; font-size: 12px; }
-.console-decision-run { border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 14px 0; min-width: 0; }
-.console-decision-run > header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
-.console-decision-run > header > div { display: grid; gap: 6px; min-width: 0; }
-.console-decision-run code { overflow-wrap: anywhere; font-size: 12px; }
-.console-decisions details { margin-top: 10px; font-size: 12px; overflow-wrap: anywhere; }
-.console-decisions summary { cursor: pointer; color: var(--muted-foreground); padding: 4px 0; }
-.console-decisions .console-fallback-route-body > header { flex-wrap: wrap; }
-.console-decisions .console-fallback-route-body strong { overflow-wrap: anywhere; }
-@media (max-width: 600px) { .console-decision-run { padding: 12px; } .console-decisions .console-kv-grid { grid-template-columns: 1fr; } }
+.console-decision-summary {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.console-decision-run {
+  background: var(--card-2, var(--secondary));
+  border: 1px solid var(--border);
+  border-radius: var(--r-card, 10px);
+  margin: 14px 0;
+  min-width: 0;
+  padding: 14px 16px;
+}
+
+.console-decision-run > header {
+  align-items: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.console-decision-run > header > div {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.console-decision-run > header strong {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 15px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+.console-decision-run code {
+  color: var(--muted-foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.console-decisions details {
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+  padding-top: 6px;
+}
+
+.console-decisions summary {
+  color: var(--muted-foreground);
+  cursor: pointer;
+  min-height: 32px;
+  padding: 4px 0;
+}
+
+.console-decisions .console-fallback-route-body > header {
+  flex-wrap: wrap;
+}
+
+.console-decisions .console-fallback-route-body strong {
+  overflow-wrap: anywhere;
+}
+
+.console-decisions .console-decision-tokens {
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ReviewChain shared editorial component (used in fallback editor & key fallback) */
+.fb-review.console-review-chain {
+  background: var(--card-2, var(--secondary));
+  border: 1px solid var(--border);
+  border-radius: var(--r-card, 10px);
+  box-shadow: none;
+  padding: 13px 16px;
+}
+
+.fb-review.console-review-chain.status-missing,
+.fb-review.console-review-chain.status-error {
+  background: var(--warning-soft, color-mix(in oklab, var(--warning) 14%, var(--card)));
+  border-color: color-mix(in oklab, var(--warning) 28%, var(--border));
+}
+
+.console-review-chain-head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.fb-review.console-review-chain h4 {
+  color: var(--foreground);
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 15px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+
+.fb-review.console-review-chain .fb-review-flow {
+  border-top: 1px solid var(--border);
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.fb-review.console-review-chain .fb-review-flow li {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--r-field, 6px);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 11px;
+  gap: 7px;
+  padding: 5px 10px;
+}
+
+.console-review-chain-index {
+  align-items: center;
+  background: var(--primary-soft, color-mix(in oklab, var(--primary) 14%, var(--card)));
+  border-radius: 999px;
+  color: var(--primary);
+  display: inline-flex;
+  font-family: var(--font-mono, var(--mono));
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  height: 18px;
+  justify-content: center;
+  width: 18px;
+}
+
+@media (max-width: 640px) {
+  .console-decision-run {
+    padding: 12px;
+  }
+
+  .console-decisions .console-kv-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .console-decisions summary,
+  .fb-review.console-review-chain button {
+    min-height: 40px;
+  }
+}

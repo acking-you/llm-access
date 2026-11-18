@@ -1,3 +1,4 @@
+import "./editorial-pages.css";
 import { Pencil, Plus, Save, Trash2 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import {
@@ -180,7 +181,7 @@ export function PricingPage() {
       <InlineNotice tone="info">Antigravity 金额按公开 Token 参考价估算，不代表订阅实际扣款。Gemini Pro 输入超过 200,000 Token 时，整次请求输入 ×2、输出 ×1.5；Gemini 3.6 / 3.7 / 3.8 当前促销参考价截至 2026-12-31。未知单价保持未定价。</InlineNotice>
       {coverageChecked ? <Panel title={`当前账号目录中 ${missingPrices.length} 项未定价`}>
         <p className="muted">检查 Antigravity、Cursor 账号快照、Kiro 实际路由目标和 Codex 模型注册表（含上游新发布的模型）。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
-        {missingPrices.length === 0 ? <InlineNotice tone="success">当前目录全部已配置价格。</InlineNotice> : <div className="console-table-wrap"><table className="console-table"><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th>操作</th></tr></thead><tbody>{missingPrices.map((entry) => <tr key={`${entry.provider}:${entry.model}`}><td>{entry.provider}</td><td className="mono">{entry.model}</td><td>待定价</td><td><button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft({ ...EMPTY_DRAFT, provider: entry.provider, model: entry.model }); }}>配置价格</button></td></tr>)}</tbody></table></div>}
+        {missingPrices.length === 0 ? <InlineNotice tone="success">当前目录全部已配置价格。</InlineNotice> : <div className="console-table-wrap"><table className="console-table"><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th className="console-action-col">操作</th></tr></thead><tbody>{missingPrices.map((entry) => <tr key={`${entry.provider}:${entry.model}`}><td>{entry.provider}</td><td className="mono">{entry.model}</td><td><Pill tone="warning">待定价</Pill></td><td className="console-row-actions"><button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft({ ...EMPTY_DRAFT, provider: entry.provider, model: entry.model }); }}>配置价格</button></td></tr>)}</tbody></table></div>}
       </Panel> : null}
 
       <Panel title={editingKey ? `编辑 ${draft.model}` : "新增模型价格"}>
@@ -201,18 +202,18 @@ export function PricingPage() {
       <Panel flush>
         <div className="console-table-wrap">
           <table className="console-table console-pricing-table">
-            <thead><tr><th>Provider</th><th>模型</th><th>输入 $/1M</th><th>缓存读取 $/1M</th><th>缓存写入 $/1M</th><th>输出 $/1M</th><th>来源</th><th className="console-action-col">操作</th></tr></thead>
+            <thead><tr><th>Provider</th><th>模型</th><th className="num">输入 $/1M</th><th className="num">缓存读取 $/1M</th><th className="num">缓存写入 $/1M</th><th className="num">输出 $/1M</th><th>来源</th><th className="console-action-col">操作</th></tr></thead>
             <tbody>
               {rows.map((row) => (
                 <tr key={`${text(row.provider_type)}:${text(row.model)}`}>
-                  <td><Pill tone={text(row.provider_type) === "codex" ? "info" : "warning"}>{text(row.provider_type)}</Pill></td>
+                  <td><Pill tone={text(row.provider_type) === "codex" ? "info" : "neutral"}>{text(row.provider_type)}</Pill></td>
                   <td className="strong mono">{text(row.model)}</td>
-                  <td className="tabular">${priceText(row.input_price_per_million_usd)}</td>
-                  <td className="tabular">${priceText(row.cached_input_price_per_million_usd)}</td>
-                  <td className="tabular">${priceText(row.cache_write_input_price_per_million_usd)}</td>
-                  <td className="tabular">${priceText(row.output_price_per_million_usd)}</td>
+                  <td className="num tabular">${priceText(row.input_price_per_million_usd)}</td>
+                  <td className="num tabular">${priceText(row.cached_input_price_per_million_usd)}</td>
+                  <td className="num tabular">${priceText(row.cache_write_input_price_per_million_usd)}</td>
+                  <td className="num tabular">${priceText(row.output_price_per_million_usd)}</td>
                   <td>{row.is_default === true ? <Pill tone="neutral">default</Pill> : <Pill tone="success">custom</Pill>}</td>
-                  <td className="console-row-actions"><button type="button" className="icon-btn ghost" title="编辑" onClick={() => edit(row)}><Pencil size={15} /></button><button type="button" className="icon-btn danger" title="删除" disabled={saving} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button></td>
+                  <td className="console-row-actions"><button type="button" className="icon-btn ghost" title="编辑" onClick={() => edit(row)}><Pencil size={15} /></button><button type="button" className="icon-btn ghost row-danger" title="删除" disabled={saving} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button></td>
                 </tr>
               ))}
               {!loading && rows.length === 0 ? <tr><td colSpan={8}>尚未配置模型价格。</td></tr> : null}

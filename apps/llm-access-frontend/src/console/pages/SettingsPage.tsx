@@ -156,7 +156,7 @@ export function SettingsPage() {
   };
 
   return <form className="console-page runtime-settings" onSubmit={save} noValidate>
-    <header className="runtime-heading"><div><h1>运行时配置</h1><p>按用途管理配置，只保存修改项。</p></div><div><span>{loadedAt ? `最近读取 ${loadedAt.toLocaleTimeString("zh-CN", { hour12: false })}` : "尚未读取配置"}</span><button type="button" className="ghost" disabled={busy} onClick={() => dirty ? setConfirmation("reload") : void load()}><RotateCcw size={15} className={loading ? "spin" : ""} />重新加载</button></div></header>
+    <header className="runtime-heading"><div><span className="runtime-eyebrow">System · Runtime</span><h1>运行时配置</h1><p>按用途管理配置，只保存修改项。</p></div><div><span>{loadedAt ? `最近读取 ${loadedAt.toLocaleTimeString("zh-CN", { hour12: false })}` : "尚未读取配置"}</span><button type="button" className="ghost" disabled={busy} onClick={() => dirty ? setConfirmation("reload") : void load()}><RotateCcw size={15} className={loading ? "spin" : ""} />重新加载</button></div></header>
     {error ? <ErrorNotice error={error} /> : null}
     <div className="runtime-toolbar">
       <div className="runtime-search"><Search size={17} /><input aria-label="搜索运行时配置" placeholder="搜索名称或配置键，例如 API Key、缓存、timeout" value={query} onChange={event => setQuery(event.target.value)} />{query ? <button type="button" className="ghost" aria-label="清除搜索" onClick={() => setQuery("")}><X size={15} /></button> : null}</div>

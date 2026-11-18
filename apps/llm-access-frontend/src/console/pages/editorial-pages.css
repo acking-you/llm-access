@@ -1,0 +1,705 @@
+/* Anthropic editorial page-level surfaces, tables, filter chips & workspaces */
+
+.console-page {
+  min-width: 0;
+  overflow-x: clip;
+}
+
+/* ---------- Numeric & Mono Table Alignment ---------- */
+.console-page .console-table th.num,
+.console-page .console-table td.num,
+.console-drawer .console-table th.num,
+.console-drawer .console-table td.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.console-page .console-table td.num,
+.console-drawer .console-table td.num,
+.console-page .console-pricing-table td.tabular,
+.console-page .console-account-usage-table td.tabular,
+.console-drawer .console-account-usage-table td.tabular {
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+}
+
+.console-page .console-table tr > td,
+.console-drawer .console-table tr > td {
+  height: 42px;
+}
+
+.console-page .icon-btn.ghost.row-danger,
+.console-drawer .icon-btn.ghost.row-danger {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+}
+
+.console-page .icon-btn.ghost.row-danger:hover,
+.console-page .icon-btn.ghost.row-danger:focus-visible,
+.console-drawer .icon-btn.ghost.row-danger:hover,
+.console-drawer .icon-btn.ghost.row-danger:focus-visible {
+  background: var(--destructive-soft, color-mix(in oklab, var(--destructive) 12%, var(--card)));
+  border-color: color-mix(in oklab, var(--destructive) 28%, var(--border));
+  color: var(--destructive);
+}
+
+/* ---------- Editorial Filter Chips & Toolbar Actions ---------- */
+.console-filter-chips {
+  align-items: center;
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.console-filter-chip {
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: none;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 500;
+  gap: 6px;
+  line-height: 1;
+  min-height: 32px;
+  padding: 5px 11px;
+  position: relative;
+  transition:
+    background 150ms var(--ease-out, var(--ease)),
+    border-color 150ms var(--ease-out, var(--ease)),
+    color 150ms var(--ease-out, var(--ease));
+  user-select: none;
+  white-space: nowrap;
+}
+
+.console-filter-chip > input[type="checkbox"] {
+  height: 1px;
+  margin: 0;
+  min-height: 0;
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  width: 1px;
+}
+
+.console-filter-chip::before {
+  background: var(--faint);
+  border-radius: 50%;
+  content: "";
+  flex-shrink: 0;
+  height: 6px;
+  opacity: 0.65;
+  transition:
+    background 150ms var(--ease-out, var(--ease)),
+    opacity 150ms var(--ease-out, var(--ease));
+  width: 6px;
+}
+
+.console-filter-chip:hover {
+  background: var(--card-2);
+  border-color: var(--border-strong, var(--border));
+  color: var(--foreground);
+}
+
+.console-filter-chip:has(input:focus-visible),
+.console-filter-chip:focus-visible {
+  box-shadow:
+    0 0 0 2px var(--background),
+    0 0 0 4px color-mix(in oklab, var(--primary) 55%, transparent);
+  outline: none;
+}
+
+.console-filter-chip.is-active,
+.console-filter-chip:has(input:checked) {
+  background: var(--primary-soft, color-mix(in oklab, var(--primary) 14%, var(--card)));
+  border-color: color-mix(in oklab, var(--primary) 36%, var(--border));
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.console-filter-chip.is-active::before,
+.console-filter-chip:has(input:checked)::before {
+  background: var(--primary);
+  opacity: 1;
+}
+
+.console-filter-chip.is-warn.is-active,
+.console-filter-chip.is-warn:has(input:checked) {
+  background: var(--warning-soft, color-mix(in oklab, var(--warning) 16%, var(--card)));
+  border-color: color-mix(in oklab, var(--warning) 40%, var(--border));
+  color: var(--warning);
+}
+
+.console-filter-chip.is-warn.is-active::before,
+.console-filter-chip.is-warn:has(input:checked)::before {
+  background: var(--warning);
+}
+
+.console-sort-chip {
+  align-items: center;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted-foreground);
+  display: inline-flex;
+  font-size: 12px;
+  gap: 6px;
+  min-height: 32px;
+  padding: 2px 10px 2px 12px;
+}
+
+.console-sort-chip > span {
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.console-sort-chip > select {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--foreground);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  min-height: 28px;
+  padding: 2px 4px;
+}
+
+.console-sort-chip > select:focus-visible {
+  outline: none;
+}
+
+.console-sort-chip:has(select:focus-visible) {
+  box-shadow:
+    0 0 0 2px var(--background),
+    0 0 0 4px color-mix(in oklab, var(--primary) 55%, transparent);
+}
+
+.console-toolbar-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* ---------- Overview Editorial Surfaces ---------- */
+.overview-anomaly-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.overview-anomaly-banner {
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  justify-content: space-between;
+  padding: 10px 14px;
+}
+
+.overview-anomaly-banner.danger {
+  background: var(--destructive-soft, color-mix(in oklab, var(--destructive) 12%, var(--card)));
+  border-color: color-mix(in oklab, var(--destructive) 30%, var(--border));
+}
+
+.overview-anomaly-banner.warning {
+  background: var(--warning-soft, color-mix(in oklab, var(--warning) 16%, var(--card)));
+  border-color: color-mix(in oklab, var(--warning) 34%, var(--border));
+}
+
+.overview-anomaly-main {
+  align-items: center;
+  display: flex;
+  flex: 1 1 260px;
+  gap: 10px;
+  min-width: 0;
+}
+
+.overview-anomaly-dot {
+  border-radius: 50%;
+  flex-shrink: 0;
+  height: 7px;
+  width: 7px;
+}
+
+.overview-anomaly-banner.danger .overview-anomaly-dot {
+  background: var(--destructive);
+}
+
+.overview-anomaly-banner.warning .overview-anomaly-dot {
+  background: var(--warning);
+}
+
+.overview-anomaly-copy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.overview-anomaly-copy strong {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.overview-anomaly-copy span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.overview-anomaly-copy code {
+  background: transparent;
+  color: var(--foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 0;
+}
+
+.overview-anomaly-action {
+  align-items: center;
+  background: transparent;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 6px;
+  box-shadow: none;
+  color: var(--foreground);
+  display: inline-flex;
+  font-size: 12px;
+  font-weight: 500;
+  gap: 5px;
+  min-height: 30px;
+  padding: 4px 10px;
+  transition:
+    background 150ms var(--ease-out, var(--ease)),
+    border-color 150ms var(--ease-out, var(--ease));
+}
+
+.overview-anomaly-action:hover {
+  background: var(--card);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.overview-signal-row {
+  align-items: center;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  padding: 11px 0;
+}
+
+.overview-signal-row:first-child {
+  padding-top: 0;
+}
+
+.overview-signal-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.overview-signal-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.overview-signal-label strong {
+  color: var(--foreground);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.overview-signal-label small {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.overview-planes-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.overview-plane-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 16px 18px;
+}
+
+.overview-plane-head {
+  align-items: baseline;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  padding-bottom: 10px;
+}
+
+.overview-plane-head span {
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.overview-plane-head h3 {
+  color: var(--foreground);
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 17px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  margin: 0;
+}
+
+.overview-plane-metrics {
+  display: grid;
+  gap: 10px;
+}
+
+.overview-plane-metric {
+  align-items: baseline;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  gap: 10px;
+  justify-content: space-between;
+  padding-bottom: 10px;
+}
+
+.overview-plane-metric:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.overview-plane-metric > span {
+  align-items: center;
+  color: var(--muted-foreground);
+  display: inline-flex;
+  font-size: 12.5px;
+  gap: 7px;
+}
+
+.overview-plane-metric > span svg {
+  color: var(--faint);
+  flex-shrink: 0;
+}
+
+.overview-plane-metric > strong {
+  color: var(--foreground);
+  font-family: var(--font-mono, var(--mono));
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.overview-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.overview-quick-link {
+  align-items: flex-start;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--foreground);
+  cursor: pointer;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  min-height: 76px;
+  min-width: 0;
+  padding: 16px 18px;
+  text-align: left;
+  transition: background 150ms var(--ease-out, var(--ease));
+}
+
+.overview-quick-link:last-child {
+  border-right: 0;
+}
+
+.overview-quick-link:hover {
+  background: var(--card-2);
+}
+
+.overview-quick-icon {
+  align-items: center;
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  display: inline-flex;
+  flex-shrink: 0;
+  height: 30px;
+  justify-content: center;
+  margin-top: 1px;
+  transition:
+    border-color 150ms var(--ease-out, var(--ease)),
+    color 150ms var(--ease-out, var(--ease));
+  width: 30px;
+}
+
+.overview-quick-link:hover .overview-quick-icon {
+  border-color: color-mix(in oklab, var(--primary) 35%, var(--border));
+  color: var(--primary);
+}
+
+.overview-quick-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.overview-quick-body strong {
+  color: var(--foreground);
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 15px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+.overview-quick-body small {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.overview-quick-arrow {
+  color: var(--faint);
+  flex-shrink: 0;
+  margin-top: 3px;
+  transition:
+    color 150ms var(--ease-out, var(--ease)),
+    transform 150ms var(--ease-out, var(--ease));
+}
+
+.overview-quick-link:hover .overview-quick-arrow {
+  color: var(--primary);
+  transform: translateX(2px);
+}
+
+/* ---------- Editorial Form Groups, Workspaces & Drawers ---------- */
+.console-page .console-account-workspace {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: none;
+}
+
+.console-page .console-section-head h3,
+.console-drawer .console-section-head h3 {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 17px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
+.console-page .console-section-head h4,
+.console-drawer .console-section-head h4,
+.console-page .console-account-section > div > h4,
+.console-page .console-typed-fieldset > legend,
+.console-dialog .console-typed-fieldset > legend,
+.console-page .console-key-fast-mode > legend,
+.console-page .runtime-fallback-target > legend {
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 15px;
+  font-synthesis-style: none;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+.console-dialog .console-typed-fieldset + .console-typed-fieldset,
+.console-drawer .console-form-stack > .console-field + .console-field {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.console-page .primary.subtle {
+  background: var(--primary-soft, color-mix(in oklab, var(--primary) 14%, var(--card)));
+  border-color: color-mix(in oklab, var(--primary) 32%, var(--border));
+  color: var(--primary);
+}
+
+.console-page .primary.subtle:hover {
+  background: color-mix(in oklab, var(--primary) 20%, var(--card));
+}
+
+.console-page input[type="checkbox"],
+.console-page input[type="radio"],
+.console-drawer input[type="checkbox"],
+.console-dialog input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
+.console-page .console-toggle-grid > label,
+.console-page .console-key-toggle,
+.console-page .console-quota-grid > div,
+.console-page .console-structured-editor,
+.console-dialog .console-typed-toggle,
+.console-dialog .console-object-collection-item {
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.console-page .console-toggle-grid > label:has(input[type="checkbox"]:checked),
+.console-page .console-key-toggle:has(input[type="checkbox"]:checked),
+.console-page .console-account-picker-list > label:has(input:checked),
+.console-dialog .console-multi-picker .console-account-picker-list > label:has(input:checked) {
+  background: var(--primary-soft, color-mix(in oklab, var(--primary) 10%, var(--card)));
+  border-color: color-mix(in oklab, var(--primary) 36%, var(--border));
+}
+
+.console-page .console-key-candidate-health strong,
+.console-page .console-key-usage strong,
+.console-page .console-key-usage b,
+.console-page .console-account-usage-summary strong,
+.console-page .console-quota-grid strong,
+.console-page .console-inline-metrics strong,
+.console-page .console-progress-label strong {
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+}
+
+.console-page .console-binding-grid > div {
+  background: var(--card-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.console-page .console-reset-credit-list > div {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.console-catalog-disclosure {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.console-catalog-disclosure > summary {
+  color: var(--foreground);
+  cursor: pointer;
+  font-family: var(--font-serif, Georgia, serif);
+  font-size: 15px;
+  min-height: 36px;
+  padding: 6px 0;
+}
+
+.console-catalog-disclosure > summary::marker {
+  color: var(--primary);
+}
+
+/* ---------- Responsive (Tablet & Mobile 360-430px) ---------- */
+@media (max-width: 1100px) {
+  .overview-planes-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .overview-quick-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .overview-quick-link:nth-child(2) {
+    border-right: 0;
+  }
+
+  .overview-quick-link:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+@media (max-width: 640px) {
+  .overview-quick-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .overview-quick-link {
+    border-bottom: 1px solid var(--border);
+    border-right: 0;
+    min-height: 60px;
+    padding: 14px 15px;
+  }
+
+  .overview-quick-link:last-child {
+    border-bottom: 0;
+  }
+
+  .overview-anomaly-action,
+  .console-filter-chip,
+  .console-sort-chip {
+    min-height: 40px;
+  }
+
+  .console-sort-chip > select {
+    min-height: 36px;
+  }
+
+  .console-toolbar-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .console-toolbar-actions > button {
+    flex: 1 1 auto;
+    min-height: 40px;
+  }
+
+  .console-page .console-row-actions .icon-btn,
+  .console-drawer .console-row-actions .icon-btn,
+  .console-page .console-operation-grid button,
+  .console-page .console-binding-grid button,
+  .console-page .console-pricing-actions button {
+    min-height: 40px;
+  }
+
+  .console-page .console-row-actions .icon-btn,
+  .console-drawer .console-row-actions .icon-btn {
+    min-width: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .console-filter-chip,
+  .console-filter-chip::before,
+  .overview-anomaly-action,
+  .overview-quick-link,
+  .overview-quick-icon,
+  .overview-quick-arrow {
+    transition: none;
+  }
+}

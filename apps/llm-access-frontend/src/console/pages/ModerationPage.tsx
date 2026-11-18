@@ -1,3 +1,4 @@
+import "./editorial-pages.css";
 import { CheckCircle2, Plus, ShieldX, Trash2 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../api";
@@ -227,7 +228,7 @@ export function ModerationPage() {
           rows={rows}
           columns={columns}
           onSelect={tab === "sessions" ? openSession : undefined}
-          rowActions={tab === "sessions" ? undefined : (row) => <button type="button" className="icon-btn danger" aria-label="删除" title="删除" onClick={() => setDeleteTarget({ id: tab === "categories" ? text(row.code) : Number(row.id), label: text(row.keyword, text(row.code)) })}><Trash2 size={15} /></button>}
+          rowActions={tab === "sessions" ? undefined : (row) => <button type="button" className="icon-btn ghost row-danger" aria-label="删除" title="删除" onClick={() => setDeleteTarget({ id: tab === "categories" ? text(row.code) : Number(row.id), label: text(row.keyword, text(row.code)) })}><Trash2 size={15} /></button>}
         />
         {tab !== "categories" ? <Pager offset={offset} limit={50} total={total} onChange={setOffset} /> : null}
       </Panel>

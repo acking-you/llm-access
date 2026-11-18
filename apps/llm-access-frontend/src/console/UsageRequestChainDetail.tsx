@@ -32,18 +32,19 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
   const complete = rows.find(row => requestChainAttempts(row) !== null);
   const original = rows.find(row => row.id === owner);
   const attempts = complete ? requestChainAttempts(complete)! : rows;
+  const outcomeTone = loading ? "info" : outcome.tone;
   return <section className="console-usage-section" aria-label="完整请求与 fallback 链">
-    <div className="console-fallback-heading"><h3>整条请求结果与 fallback 链</h3><button disabled={loading} onClick={() => setRevision(value => value + 1)}>{loading ? "正在读取链路…" : "刷新链路"}</button></div>
-    <div className="console-chain-outcome" role="status">
-      <Pill tone={loading ? "info" : outcome.tone}>{loading ? "正在确认整条请求结果" : outcome.label}</Pill>
+    <div className="console-fallback-heading"><h3>整条请求结果与 fallback 链</h3><button type="button" className="ghost" disabled={loading} onClick={() => setRevision(value => value + 1)}>{loading ? "正在读取链路…" : "刷新链路"}</button></div>
+    <div className={`console-chain-outcome tone-${outcomeTone}`} role="status">
+      <Pill tone={outcomeTone}>{loading ? "正在确认整条请求结果" : outcome.label}</Pill>
       {!loading ? <p>{outcome.description}</p> : null}
-      {!loading && outcome.eventId && outcome.eventId !== eventId ? <button onClick={() => onOpenEvent(outcome.eventId!)}>查看最终结果 Usage</button> : null}
+      {!loading && outcome.eventId && outcome.eventId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(outcome.eventId!)}>查看最终结果 Usage</button> : null}
     </div>
     <p className="console-muted">{complete ? "每条 Usage 记录一整次请求，状态为最终结果。各次 fallback 尝试保留在下方，不重复计算请求数或错误数。" : "历史 Usage 按尝试分别记录；下方汇总已读取的链路结果。未执行或尚未同步的记录不会被当作失败。"}</p>
     <KeyValueGrid items={[{ label: "用户原始请求模型", value: original ? usageRequestedModel(original) || "未记录" : "尚未读取原始 Usage" }, { label: "请求链 ID", value: text(chain.chain_id) }, { label: "原始 Usage ID", value: owner }]} />
     <div className="console-fallback-event-links">
-      {owner && owner !== eventId ? <button onClick={() => onOpenEvent(owner)}>查看原始 Usage</button> : owner ? <Pill tone="info">原始请求 · 当前记录</Pill> : null}
-      {previous && !complete ? <button onClick={() => onOpenEvent(previous)}>查看上一次尝试</button> : null}
+      {owner && owner !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(owner)}>查看原始 Usage</button> : owner ? <Pill tone="info">原始请求 · 当前记录</Pill> : null}
+      {previous && !complete ? <button type="button" className="ghost" onClick={() => onOpenEvent(previous)}>查看上一次尝试</button> : null}
     </div>
     {missing ? <p className="console-muted">首条记录暂不可读取，可能尚未同步或已过保留期；完整请求 Usage ID 已保留。</p> : null}
     <ol className="console-fallback-route-list">
@@ -51,13 +52,18 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const diagnostics = usageDiagnostics(row);
         const trace = asObject(asObject(diagnostics.moderation_fallback).trace);
         const providerId = text(trace.cursor_usage_event_id, "");
-        return <li key={text(row.id)} className="console-fallback-route-step">
+        const code = Number(row.status_code ?? 0);
+        const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
+        return <li key={text(row.id)} className={`console-fallback-route-step ${stepClass}`}>
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
-            <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.codex_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "Codex 账号池")} · {text(row.mapped_model, text(row.model))} · 本次 HTTP {text(row.status_code)}</strong>
-            <p>{text(row.error_message, "")}</p>
-            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
-            {providerId && !complete ? <button onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
+            <header>
+              <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.codex_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "Codex 账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
+              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>本次 HTTP {text(row.status_code)}</Pill>
+            </header>
+            {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
+            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
+            {providerId && !complete ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
             {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
               <summary>此次会话与缓存路由</summary>
               <KiroSessionUsage diagnostics={diagnostics} />

@@ -375,10 +375,10 @@ export default function GraphEditor({
     >
       <div className="fb-workspace">
         <header className="fb-header">
-          <span className="fb-brand-icon">
-            <GitBranch size={24} />
+          <span className="fb-brand-icon" aria-hidden="true">
+            <GitBranch size={20} />
           </span>
-          <div>
+          <div className="fb-header-copy">
             <div className="fb-eyebrow">MODEL ROUTING</div>
             <h2 id="fb-title">推理 Fallback 编排</h2>
           </div>
@@ -393,7 +393,7 @@ export default function GraphEditor({
             aria-label="关闭编排画布"
             onClick={onClose}
           >
-            <X size={20} />
+            <X size={18} />
           </button>
         </header>
         <ReviewChain state={review} onRetry={onRetryReview} />
@@ -468,7 +468,7 @@ export default function GraphEditor({
         </div>
         {error && (
           <div className="fb-error" role="alert">
-            {error}
+            <span>{error}</span>
             <button
               type="button"
               aria-label="关闭错误提示"
@@ -662,7 +662,7 @@ export default function GraphEditor({
                   </p>
                   <button
                     type="button"
-                    className="ghost"
+                    className="ghost fb-danger-outline"
                     disabled={graph.stages.length <= 1}
                     onClick={() => removeStage(selectedStage.id)}
                   >

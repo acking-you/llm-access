@@ -42,14 +42,14 @@ export function UsageContextCompaction({ value }: { value: JsonObject }) {
         const initial = numberValue(before[metric.key]);
         const final = numberValue(after[metric.key]);
         const scale = Math.max(limit, initial, final, 1);
-        return <div key={metric.key} style={{ display: "grid", gap: 8, marginBlock: 16 }}>
+        return <div key={metric.key} className="console-compaction-metric">
           <strong>{metric.label} · {compactNumber(initial)} → {compactNumber(final)} · 预算 {compactNumber(limit)}</strong>
           <ProgressBar value={initial / scale * 100} tone={initial > limit ? "warning" : "info"} label={`裁剪前 ${limit > 0 ? (initial / limit * 100).toFixed(1) : "∞"}%`} />
           <ProgressBar value={final / scale * 100} tone={final > limit ? "danger" : "success"} label={`裁剪后 ${limit > 0 ? (final / limit * 100).toFixed(1) : "∞"}% · 减少 ${compactNumber(Math.max(0, initial - final))}`} />
         </div>;
       })}
-      {stages.length > 0 ? <div className="console-table-wrap"><table className="console-table"><thead><tr><th>处理步骤</th><th>工具结果</th><th>移除往返</th><th>估算 Tokens</th></tr></thead><tbody>
-        {stages.map((stage, index) => <tr key={index}><td>{operations[text(stage.operation)] ?? text(stage.operation)}</td><td>{numberValue(stage.shortened_results)}</td><td>{numberValue(stage.removed_exchanges)}</td><td>{compactNumber(asObject(stage.before).estimated_input_tokens)} → {compactNumber(asObject(stage.after).estimated_input_tokens)}</td></tr>)}
+      {stages.length > 0 ? <div className="console-table-wrap"><table className="console-table"><thead><tr><th>处理步骤</th><th className="num">工具结果</th><th className="num">移除往返</th><th className="num">估算 Tokens</th></tr></thead><tbody>
+        {stages.map((stage, index) => <tr key={index}><td>{operations[text(stage.operation)] ?? text(stage.operation)}</td><td className="num">{numberValue(stage.shortened_results)}</td><td className="num">{numberValue(stage.removed_exchanges)}</td><td className="num">{compactNumber(asObject(stage.before).estimated_input_tokens)} → {compactNumber(asObject(stage.after).estimated_input_tokens)}</td></tr>)}
       </tbody></table></div> : null}
       <p>{failed ? "系统指令、用户内容、媒体或待完成的工具调用仍超过预算，已停止本次生成；客户端可以继续发起会话压缩。" : "保留系统指令、用户内容和工具调用配对；裁剪只作用于本次转发。Token 数为预算估算，实际计费见 Usage Token 明细。"}</p>
     </>}

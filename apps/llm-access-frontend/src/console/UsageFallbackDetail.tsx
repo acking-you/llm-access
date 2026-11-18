@@ -96,7 +96,7 @@ export function UsageFallbackDetail(props: {
         {fallback.previousAttempts.map((attempt, index) => <div key={attempt.sourceEventId || index}>
           <span>第 {index + 1} 步 · {attempt.provider} · {attempt.model} · 错误状态 {attempt.status}</span>
           <p>{attempt.error}</p>
-          {attempt.sourceEventId ? <button type="button" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
+          {attempt.sourceEventId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(attempt.sourceEventId)}>查看此次用量与错误</button> : null}
         </div>)}
       </div> : null}
       {fallback.graph && <KeyValueGrid items={[
@@ -122,8 +122,8 @@ export function UsageFallbackDetail(props: {
               <div className="console-fallback-route-body">
                 <header><strong>{roleLabel}</strong><Pill tone={statusTone}>{statusLabel}</Pill></header>
                 <div className="console-fallback-route-model"><code>{step.requestedModel || "未记录请求模型"}</code><span>→</span><code>{step.effectiveModel || "未记录实际模型"}</code></div>
-                <span className="console-muted">账号：{step.account || "未记录"} · Usage：{step.id}</span>
-                {step.id !== props.eventId ? <button type="button" onClick={() => props.onOpenEvent(step.id)}>{step.role === "source" ? "查看原始 Usage" : "查看此次 Usage"}</button> : null}
+                <span className="console-muted mono">账号：{step.account || "未记录"} · Usage：{step.id}</span>
+                {step.id !== props.eventId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(step.id)}>{step.role === "source" ? "查看原始 Usage" : "查看此次 Usage"}</button> : null}
                 {step.error ? <p>{step.error}</p> : null}
                 {index < routeSteps.length - 1 ? <span className="console-fallback-route-arrow" aria-hidden="true">↓ 下一步</span> : null}
               </div>
@@ -145,7 +145,7 @@ export function UsageFallbackDetail(props: {
           <div key={label}>
             <span>{label}{id && id === props.eventId ? " · 当前记录" : ""}</span>
             <code>{id || "未记录关联 ID"}</code>
-            {id && id !== props.eventId ? <button type="button" onClick={() => props.onOpenEvent(id)}>查看{label}</button> : null}
+            {id && id !== props.eventId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(id)}>查看{label}</button> : null}
           </div>
         ))}
       </div>

@@ -42,9 +42,10 @@ export function UsageDecisions({ safeguards }: { safeguards: JsonObject }) {
           const transcript = asObject(call.transcript);
           const trim = asObject(transcript.trim);
           const tone = call.outcome === "unsafe" ? "danger" : ["safe", "completed"].includes(text(call.outcome, "")) ? "success" : "warning";
+          const stepTone = tone === "success" ? "success" : tone === "danger" ? "disconnect" : "failure";
           const previous = run.calls[index - 1];
           const changed = previous?.account_name && call.account_name && previous.account_name !== call.account_name;
-          return <li className="console-fallback-route-step" key={index}>
+          return <li className={`console-fallback-route-step ${stepTone}`} key={index}>
             <div className="console-fallback-route-marker">{index + 1}</div>
             <div className="console-fallback-route-body">
               <header><strong>{text(call.account_name, "账号未记录")}</strong><Pill tone={tone}>{decisionLabel(call.outcome)}</Pill></header>
@@ -55,7 +56,7 @@ export function UsageDecisions({ safeguards }: { safeguards: JsonObject }) {
               <p>{call.failure_kind ? `${decisionFailureLabel(call)} · ` : ""}{call.upstream_called === true ? "上游已调用" : call.upstream_called === false ? "未发送" : "是否发送未确认"}
                 {typeof call.cooldown_ms === "number" ? ` · 账号冷却 ${duration(call.cooldown_ms)}` : ""}
                 {typeof call.retry_after_ms === "number" ? ` · 上游重试间隔 ${duration(call.retry_after_ms)}` : ""}</p>
-              <p>输入 {count(tokens.uncachedInputTokens)} · 缓存读 {count(tokens.cacheReadInputTokens)} / 写 {count(tokens.cacheWriteInputTokens)} · 输出 {count(tokens.outputTokens)} · {typeof call.credits === "number" ? `${call.credits} credits` : "credits 未知"}</p>
+              <p className="console-decision-tokens">输入 {count(tokens.uncachedInputTokens)} · 缓存读 {count(tokens.cacheReadInputTokens)} / 写 {count(tokens.cacheWriteInputTokens)} · 输出 {count(tokens.outputTokens)} · {typeof call.credits === "number" ? `${call.credits} credits` : "credits 未知"}</p>
               <p className="console-muted">{call.token_source === "upstream" ? "上游真实 tokens" : call.token_source === "local_estimate" ? "本地估算 tokens" : call.token_source === "not_sent" ? "未发送，无消耗" : "token 用量未知"} · {call.usage_complete ? "用量完整" : "用量不完整"}</p>
               <details><summary>上下文与请求明细</summary><KeyValueGrid items={[
                 { label: "账号轮次 / 轮内尝试", value: `${count(call.account_attempt)} / ${count(call.account_request_attempt)}` },

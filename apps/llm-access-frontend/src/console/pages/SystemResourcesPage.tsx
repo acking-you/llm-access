@@ -81,17 +81,32 @@ function ResourceChart({ points, from, to, hoverAt, onHoverAt, series, label, fo
           {geometry.paths[index].map((segment, segmentIndex) => {
             const path = segment.map((point, i) => `${i ? "L" : "M"}${point.x},${point.y}`).join(" ");
             return <g key={segmentIndex}>
-              {series.length === 1 && segment.length > 1 ? <path d={`${path}L${segment[segment.length - 1].x},100L${segment[0].x},100Z`} fill={item.color} opacity=".07" /> : null}
+              {series.length === 1 && segment.length > 1 ? <path d={`${path}L${segment[segment.length - 1].x},100L${segment[0].x},100Z`} fill={item.color} opacity=".06" /> : null}
               <path d={segment.length === 1 ? `${path}h0` : path} fill="none" stroke={item.color} strokeWidth={segment.length === 1 ? 4 : 1.7} strokeLinecap="round" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
             </g>;
           })}
         </g>)}
-        {hoverX !== null ? <line x1={hoverX} x2={hoverX} y1="0" y2="100" stroke="currentColor" strokeDasharray="3 4" opacity=".35" vectorEffect="non-scaling-stroke" /> : null}
+        {hoverX !== null ? <line x1={hoverX} x2={hoverX} y1="0" y2="100" stroke="var(--border-strong, var(--border))" strokeDasharray="3 4" vectorEffect="non-scaling-stroke" /> : null}
         {activePoint ? series.map((item) => {
           const value = metric(activePoint.metrics, item.metric);
           return value === null ? null : <path key={item.metric} d={`M${hoverX},${100 - value / geometry.ceiling * 100}h0`} stroke={item.color} strokeWidth="6" strokeLinecap="round" vectorEffect="non-scaling-stroke" />;
         }) : null}
       </svg>
+      {activePoint && hoverX !== null ? (
+        <div
+          className="llm-resource-chart-tooltip"
+          style={{ left: `clamp(144px, calc(74px + (100% - 74px) * ${(hoverX / 100).toFixed(4)}), calc(100% - 82px))` }}
+          aria-hidden="true"
+        >
+          <time>{new Date(activePoint.sampled_at_ms).toLocaleTimeString("zh-CN", { hour12: false })}</time>
+          {series.map((item) => (
+            <div key={item.metric}>
+              <span><i style={{ background: item.color }} />{item.label}</span>
+              <strong>{format(metric(activePoint.metrics, item.metric))}</strong>
+            </div>
+          ))}
+        </div>
+      ) : null}
       {!geometry.hasData ? <div className="llm-resource-chart-empty"><Activity size={20} /><span>{loading ? "正在读取历史采样…" : "此时间范围暂无有效采样"}</span></div> : null}
     </div>
     <div className="llm-resource-chart-x" aria-hidden="true"><span>{time(from)}</span><span>{time((from + to) / 2)}</span><span>{time(to)}</span></div>
@@ -208,7 +223,8 @@ export function SystemResourcesPage() {
 
   return <div className="console-page llm-resources">
     <header className="llm-resource-header">
-      <div className="llm-resource-host"><span className="llm-resource-host-icon"><Server size={21} /></span><div>
+      <div className="llm-resource-host"><span className="llm-resource-host-icon"><Server size={20} /></span><div>
+        <span className="llm-resource-eyebrow">HOST &amp; PROCESS TELEMETRY</span>
         <div className="llm-resource-host-title"><h1>主机与进程</h1><span className={`llm-resource-status ${error || stale ? "warning" : !autoRefresh || !snapshot ? "paused" : "live"}`} role="status"><i />{status}</span></div>
         <div className="llm-resource-host-meta"><span>{snapshot?.host ?? "等待主机采样"}</span>{snapshot ? <><span>{snapshot.cpu_count} 核 CPU</span><span>{bytes(metric(metrics, "memory_total_bytes"))} 内存</span></> : null}</div>
       </div></div>
@@ -269,7 +285,7 @@ export function SystemResourcesPage() {
         <label className="llm-resource-select"><span>服务</span><select aria-label="筛选服务" value={family} onChange={(event) => setFamily(event.target.value)}><option value="all">全部服务</option><option value="llm-access">llm-access</option><option value="juicefs">JuiceFS</option><option value="http-client-cli">HTTP CLI 代理</option></select><ChevronDown size={12} /></label>
         <label className="llm-resource-select"><span>排序</span><select aria-label="进程排序" value={sort} onChange={(event) => setSort(event.target.value as ProcessSort)}><option value="cpu_percent">CPU 从高到低</option><option value="rss_bytes">内存从高到低</option><option value="name">进程名称</option></select><ChevronDown size={12} /></label>
       </div>
-      <div className="llm-resource-table-wrap"><table className="llm-resource-process-table"><thead><tr><th scope="col">进程 / PID</th><th scope="col">所属服务</th><th scope="col">CPU <small>单核 100%</small></th><th scope="col">RSS <span>/ PSS</span></th><th scope="col">线程 / FD</th><th scope="col">状态</th></tr></thead>
+      <div className="llm-resource-table-wrap"><table className="llm-resource-process-table"><thead><tr><th scope="col">进程 / PID</th><th scope="col">所属服务</th><th scope="col" className="num">CPU <small>单核 100%</small></th><th scope="col" className="num">RSS <span>/ PSS</span></th><th scope="col" className="num">线程 / FD</th><th scope="col">状态</th></tr></thead>
         <tbody>{processes.map((process) => {
           const state = processStates[process.state] ?? { label: process.state, tone: "neutral" as const };
           const cpu = metric(process.metrics, "cpu_percent");
@@ -277,7 +293,7 @@ export function SystemResourcesPage() {
           return <Fragment key={process.id}><tr className={expanded ? "selected" : ""}>
             <td><button type="button" className="llm-resource-process-trigger" aria-label={`${expanded ? "收起" : "展开"} ${process.name} PID ${process.pid}`} aria-expanded={expanded} onClick={() => setSelected(expanded ? null : process.id)}><ChevronRight size={14} /><span><strong>{process.name}</strong><small>{process.pid}</small></span></button></td>
             <td><span className="llm-resource-service-name" title={process.service}>{process.service.replace(/\.service$/, "")}</span></td>
-            <td><div className="llm-resource-cpu-cell"><strong>{percent(cpu)}</strong><span className="llm-resource-cpu-bar" aria-hidden="true"><i style={{ width: `${cpu === null ? 0 : Math.min(100, cpu / Math.max(1, snapshot?.cpu_count ?? 1))}%` }} /></span></div></td>
+            <td className="llm-resource-numeric"><div className="llm-resource-cpu-cell"><strong>{percent(cpu)}</strong><span className="llm-resource-cpu-bar" aria-hidden="true"><i style={{ width: `${cpu === null ? 0 : Math.min(100, cpu / Math.max(1, snapshot?.cpu_count ?? 1))}%` }} /></span></div></td>
             <td className="llm-resource-numeric">{bytes(metric(process.metrics, "rss_bytes"))}<span className="llm-resource-muted"> / {bytes(metric(process.metrics, "pss_bytes"))}</span></td>
             <td className="llm-resource-numeric">{integer(metric(process.metrics, "threads"))}<span className="llm-resource-muted"> / {integer(metric(process.metrics, "open_fds"))}</span></td>
             <td><Pill tone={state.tone}>{state.label}</Pill></td>

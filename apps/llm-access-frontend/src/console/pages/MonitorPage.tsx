@@ -26,6 +26,7 @@ import {
   StatStrip,
   Toolbar,
 } from "../components";
+import "./monitor.css";
 
 const WINDOWS: Record<string, number> = {
   "15m": 15 * 60_000,
@@ -46,12 +47,12 @@ const TRAFFIC_TIME_FORMAT = new Intl.DateTimeFormat("zh-CN", {
 function rankingColumns(): Column[] {
   return [
     { key: "label", label: "对象", className: "strong" },
-    { key: "request_count", label: "请求", render: (row) => compactNumber(row.request_count) },
-    { key: "non_ok_count", label: "非 2xx", render: (row) => compactNumber(row.non_ok_count) },
-    { key: "avg_first_token_ms", label: "平均首字", render: (row) => <LatencyValue value={row.avg_first_token_ms} kind="first" /> },
-    { key: "avg_routing_wait_ms", label: "平均路由", render: (row) => <LatencyValue value={row.avg_routing_wait_ms} kind="phase" /> },
-    { key: "failover_request_count", label: "Failover", render: (row) => compactNumber(row.failover_request_count) },
-    { key: "downstream_disconnect_count", label: "断流", render: (row) => compactNumber(row.downstream_disconnect_count) },
+    { key: "request_count", label: "请求", className: "num", render: (row) => compactNumber(row.request_count) },
+    { key: "non_ok_count", label: "非 2xx", className: "num", render: (row) => compactNumber(row.non_ok_count) },
+    { key: "avg_first_token_ms", label: "平均首字", className: "num", render: (row) => <LatencyValue value={row.avg_first_token_ms} kind="first" /> },
+    { key: "avg_routing_wait_ms", label: "平均路由", className: "num", render: (row) => <LatencyValue value={row.avg_routing_wait_ms} kind="phase" /> },
+    { key: "failover_request_count", label: "Failover", className: "num", render: (row) => compactNumber(row.failover_request_count) },
+    { key: "downstream_disconnect_count", label: "断流", className: "num", render: (row) => compactNumber(row.downstream_disconnect_count) },
   ];
 }
 
@@ -159,17 +160,32 @@ export function MonitorPage() {
   const totalRouteRejections = Math.max(1, routeRejectionReasons.reduce((total, row) => total + numberValue(row.event_count), 0));
 
   return (
-    <div className="console-page">
+    <div className="console-page console-monitor-page">
       <PageHeader
         eyebrow="OBSERVABILITY"
         title="流量与故障监控"
         description="将延迟、状态码、路由等待、failover、断流和代理流量放在同一时间窗口内观察。"
-        meta={<><Pill tone="info">15 秒自动刷新</Pill><span>source: {text(metrics.source, source)}</span></>}
+        meta={<><Pill tone="info">15 秒自动刷新</Pill><span className="mono">source: {text(metrics.source, source)}</span></>}
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
 
       <Toolbar>
-        <label className="console-compact-field"><span>时间范围</span><select value={windowKey} onChange={(event) => setWindowKey(event.target.value)}>{Object.keys(WINDOWS).map((key) => <option key={key}>{key}</option>)}</select></label>
+        <div className="monitor-window-field">
+          <span>时间范围</span>
+          <div className="console-segments monitor-window-segments" role="group" aria-label="时间范围">
+            {Object.keys(WINDOWS).map((key) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={windowKey === key}
+                className={windowKey === key ? "active" : ""}
+                onClick={() => setWindowKey(key)}
+              >
+                {key}
+              </button>
+            ))}
+          </div>
+        </div>
         <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></label>
         <label className="console-compact-field"><span>Source</span><select value={source} onChange={(event) => setSource(event.target.value)}><option value="all">全部</option><option value="journal">Journal</option><option value="analytics">Analytics</option></select></label>
         <label className="console-compact-field"><span>Proxy ID</span><input value={proxyConfigId} onChange={(event) => setProxyConfigId(event.target.value)} placeholder="全部出口" /></label>
@@ -209,7 +225,7 @@ export function MonitorPage() {
         </Panel>
         <Panel title="非 2xx 分布">
           {nonOkCodes.length > 0 ? (
-            <div className="console-bar-list">
+            <div className="console-bar-list tone-danger">
               {nonOkCodes.map((row) => {
                 const count = numberValue(row.request_count);
                 return (
@@ -228,7 +244,7 @@ export function MonitorPage() {
       <div className="console-dashboard-grid">
         <Panel title="Cooldown 原因">
           {cooldownReasons.length > 0 ? (
-            <div className="console-bar-list">
+            <div className="console-bar-list tone-warning">
               {cooldownReasons.map((row) => (
                 <div key={text(row.reason)}>
                   <span><Pill tone="warning">{text(row.reason)}</Pill></span>
@@ -241,7 +257,7 @@ export function MonitorPage() {
         </Panel>
         <Panel title="路由拒绝原因">
           {routeRejectionReasons.length > 0 ? (
-            <div className="console-bar-list">
+            <div className="console-bar-list tone-taupe">
               {routeRejectionReasons.map((row) => (
                 <div key={text(row.reason)}>
                   <span><Pill tone="warning">{text(row.reason)}</Pill></span>
@@ -254,7 +270,7 @@ export function MonitorPage() {
         </Panel>
         <Panel title="同账号重试原因">
           {retryReasons.length > 0 ? (
-            <div className="console-bar-list">
+            <div className="console-bar-list tone-info">
               {retryReasons.map((row) => (
                 <div key={text(row.reason)}>
                   <span><Pill tone="info">{text(row.reason)}</Pill></span>
@@ -357,7 +373,7 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           { label: "滞后", value: `${compactNumber(stats.routing_lag_ms)} ms`, hint: text(stats.last_hydrate_error, "ok"), tone: numberValue(stats.routing_lag_ms) > 180_000 ? "warning" : "neutral" },
         ]}
       />
-      <div className="console-progress-stack" style={{ marginTop: 12 }}>
+      <div className="console-progress-stack monitor-progress-stack">
         <div>
           <div className="console-progress-label">
             <span>工作集占用</span>
@@ -373,7 +389,7 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           <ProgressBar value={peakPct} tone={peakPct > 85 ? "warning" : "neutral"} />
         </div>
       </div>
-      <div className="console-dashboard-grid" style={{ marginTop: 16 }}>
+      <div className="console-dashboard-grid monitor-cache-grid">
         <Panel title="查询层" meta={<span>上次穿透 {text(stats.last_fill_layer, "local_memory")}</span>}>
           <KeyValueGrid
             items={[
@@ -392,8 +408,8 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
             rows={memoryRows}
             columns={[
               { key: "label", label: "对象", className: "strong" },
-              { key: "bytes", label: "估算占用", render: (row) => formatBytes(row.bytes) },
-              { key: "share", label: "占当前工作集", render: (row) => `${bytes > 0 ? (numberValue(row.bytes) / bytes * 100).toFixed(1) : "0.0"}%` },
+              { key: "bytes", label: "估算占用", className: "num", render: (row) => formatBytes(row.bytes) },
+              { key: "share", label: "占当前工作集", className: "num", render: (row) => `${bytes > 0 ? (numberValue(row.bytes) / bytes * 100).toFixed(1) : "0.0"}%` },
             ]}
           />
         </Panel>
@@ -415,13 +431,13 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           rows={resolveLayers}
           columns={[
             { key: "layer", label: "层", className: "strong", render: (row) => text(row.layer) === "local_memory" ? "本地内存" : text(row.layer) === "postgres" ? "PostgreSQL" : text(row.layer) },
-            { key: "visits", label: "访问", render: (row) => compactNumber(row.visits) },
-            { key: "hits", label: "Hit", render: (row) => compactNumber(row.hits) },
-            { key: "misses", label: "Miss", render: (row) => compactNumber(row.misses) },
-            { key: "terminal_hits", label: "终止于此", render: (row) => compactNumber(row.terminal_hits) },
-            { key: "avg_us", label: "平均", render: (row) => formatMicroseconds(row.avg_us) },
-            { key: "max_us", label: "最大", render: (row) => formatMicroseconds(row.max_us) },
-            { key: "last_us", label: "最近", render: (row) => formatMicroseconds(row.last_us) },
+            { key: "visits", label: "访问", className: "num", render: (row) => compactNumber(row.visits) },
+            { key: "hits", label: "Hit", className: "num", render: (row) => compactNumber(row.hits) },
+            { key: "misses", label: "Miss", className: "num", render: (row) => compactNumber(row.misses) },
+            { key: "terminal_hits", label: "终止于此", className: "num", render: (row) => compactNumber(row.terminal_hits) },
+            { key: "avg_us", label: "平均", className: "num", render: (row) => formatMicroseconds(row.avg_us) },
+            { key: "max_us", label: "最大", className: "num", render: (row) => formatMicroseconds(row.max_us) },
+            { key: "last_us", label: "最近", className: "num", render: (row) => formatMicroseconds(row.last_us) },
           ]}
           emptyTitle="还没有请求穿透样本"
           emptyDescription="新请求完成候选解析后会按层累计。"
@@ -432,20 +448,21 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           rows={jobs}
           columns={[
             { key: "name", label: "任务", className: "strong" },
-            { key: "ok", label: "成功", render: (row) => compactNumber(row.ok) },
-            { key: "errors", label: "失败", render: (row) => compactNumber(row.errors) },
-            { key: "last_ms", label: "上次耗时", render: (row) => <LatencyValue value={row.last_ms} kind="phase" /> },
-            { key: "last_ok_at_ms", label: "上次成功", render: (row) => formatTime(row.last_ok_at_ms) },
+            { key: "ok", label: "成功", className: "num", render: (row) => compactNumber(row.ok) },
+            { key: "errors", label: "失败", className: "num", render: (row) => compactNumber(row.errors) },
+            { key: "last_ms", label: "上次耗时", className: "num", render: (row) => <LatencyValue value={row.last_ms} kind="phase" /> },
+            { key: "last_ok_at_ms", label: "上次成功", className: "num", render: (row) => formatTime(row.last_ok_at_ms) },
             { key: "last_error", label: "上次错误", render: (row) => text(row.last_error, "—") },
           ]}
           emptyTitle="还没有后台任务样本"
           emptyDescription="进程启动后 hydrate / token reconcile 会写到这里。"
         />
       </Panel>
-      <div className="console-compact-field" style={{ marginTop: 12, maxWidth: 280 }}>
-        <span>工作集预算（MiB）</span>
-        <div style={{ display: "flex", gap: 8 }}>
+      <div className="monitor-budget-form">
+        <label htmlFor="dispatch-cache-budget-mib">工作集预算（MiB）</label>
+        <div className="monitor-budget-row">
           <input
+            id="dispatch-cache-budget-mib"
             value={budgetMiB}
             onChange={(event) => setBudgetMiB(event.target.value)}
             inputMode="numeric"

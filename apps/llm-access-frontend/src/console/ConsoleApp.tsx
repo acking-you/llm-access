@@ -4,7 +4,6 @@ import {
   Bot,
   Boxes,
   BrainCircuit,
-  ChevronRight,
   DatabaseZap,
   BadgeDollarSign,
   Gauge,
@@ -159,6 +158,7 @@ export function ConsoleApp() {
     setSidebarOpen(false);
     setSearchOpen(false);
     setQuery("");
+    document.getElementById("main-content")?.scrollTo({ top: 0, behavior: "auto" });
     window.scrollTo({ top: 0, behavior: "auto" });
   }, []);
 
@@ -183,6 +183,7 @@ export function ConsoleApp() {
       if (event.key === "Escape") {
         setSearchOpen(false);
         setSidebarOpen(false);
+        setConnectionOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -199,6 +200,20 @@ export function ConsoleApp() {
   }, [sidebarCollapsed]);
 
   useEffect(() => {
+    if (!sidebarOpen) return;
+    const root = document.documentElement;
+    root.classList.add("console-drawer-locked");
+    const onResize = () => {
+      if (window.innerWidth >= 1024) setSidebarOpen(false);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      root.classList.remove("console-drawer-locked");
+      window.removeEventListener("resize", onResize);
+    };
+  }, [sidebarOpen]);
+
+  useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
     void check();
@@ -213,19 +228,58 @@ export function ConsoleApp() {
   }, [query]);
 
   const activeDefinition = routeDefinition(route);
+  const healthTone = healthy === null ? "pending" : healthy ? "ok" : "failed";
 
   return (
     <div className={`llm-console ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
       <header className="console-app-header">
-        <button type="button" className="icon-btn ghost console-mobile-menu" aria-label="打开导航" onClick={() => setSidebarOpen(true)}><Menu size={18} /></button>
-        <button type="button" className="console-brand" onClick={() => navigate("dashboard")}>
-          <img className="console-brand-mark" src="/llm-access-mark.svg" alt="" aria-hidden="true" />
-          <span><strong>llm-access</strong><small>frontend</small></span>
+        <button
+          type="button"
+          className="icon-btn ghost console-mobile-menu"
+          aria-label="打开导航"
+          aria-expanded={sidebarOpen}
+          onClick={() => setSidebarOpen(true)}
+        >
+          <Menu size={18} />
         </button>
-        <div className="console-top-context"><span>{activeDefinition.group}</span><ChevronRight size={13} /><strong>{activeDefinition.label}</strong></div>
+
+        <button type="button" className="console-brand" onClick={() => navigate("dashboard")}>
+          <span className="console-brand-diamond" aria-hidden="true">◆</span>
+          <span className="console-brand-copy">
+            <span className="console-brand-site">StaticFlow</span>
+            <span className="console-brand-sep" aria-hidden="true">·</span>
+            <strong>llm-access 控制台</strong>
+          </span>
+        </button>
+
+        <nav className="console-top-context" aria-label="当前位置">
+          <span>{activeDefinition.group}</span>
+          <span className="console-breadcrumb-sep" aria-hidden="true">/</span>
+          <strong>{activeDefinition.label}</strong>
+        </nav>
+
         <div className="console-header-actions">
-          <button type="button" className="console-command-trigger" onClick={() => setSearchOpen(true)}><Search size={15} /><span>快速跳转</span><kbd>⌘ K</kbd></button>
-          <button type="button" className="console-health-button" onClick={() => setConnectionOpen(true)}><i className={healthy === null ? "pending" : healthy ? "ok" : "failed"} /><span>{healthy === null ? "checking" : healthy ? "connected" : "offline"}</span></button>
+          <button
+            type="button"
+            className="console-command-trigger"
+            aria-keyshortcuts="Meta+K Control+K"
+            onClick={() => setSearchOpen(true)}
+          >
+            <Search size={14} />
+            <span>快速跳转</span>
+            <kbd>⌘K</kbd>
+          </button>
+
+          <button
+            type="button"
+            className={`console-health-button ${healthTone}`}
+            title="管理端连接状态与 Session Token"
+            onClick={() => setConnectionOpen(true)}
+          >
+            <i className={healthTone} aria-hidden="true" />
+            <span>{healthy === null ? "Checking" : healthy ? "Connected" : "Offline"}</span>
+          </button>
+
           <button
             type="button"
             className="icon-btn ghost console-theme-toggle"
@@ -234,29 +288,63 @@ export function ConsoleApp() {
             onClick={(event) => setTheme(activeTheme === "dark" ? "light" : "dark", event)}
           >
             <span className="console-theme-icon" aria-hidden="true">
-              <Sun className={activeTheme === "light" ? "active" : ""} size={17} />
-              <Moon className={activeTheme === "dark" ? "active" : ""} size={17} />
+              <Sun className={activeTheme === "light" ? "active" : ""} size={16} />
+              <Moon className={activeTheme === "dark" ? "active" : ""} size={16} />
             </span>
           </button>
         </div>
       </header>
 
       <div className="console-app-body">
-        {sidebarOpen ? <div className="console-mobile-scrim" onClick={() => setSidebarOpen(false)} /> : null}
-        <aside className={`console-sidebar ${sidebarOpen ? "mobile-open" : ""}`}>
-          <div className="console-sidebar-mobile-head"><span>Navigation</span><button type="button" className="icon-btn ghost" aria-label="关闭导航" onClick={() => setSidebarOpen(false)}><X size={17} /></button></div>
+        {sidebarOpen ? (
+          <div className="console-mobile-scrim" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
+        ) : null}
+
+        <aside className={`console-sidebar ${sidebarOpen ? "mobile-open" : ""}`} aria-label="控制台导航">
+          <div className="console-sidebar-mobile-head">
+            <span className="console-sidebar-mobile-brand">
+              <span className="console-brand-diamond" aria-hidden="true">◆</span>
+              <span>StaticFlow · 控制台</span>
+            </span>
+            <button type="button" className="icon-btn ghost" aria-label="关闭导航" onClick={() => setSidebarOpen(false)}>
+              <X size={17} />
+            </button>
+          </div>
+
           <nav>
             {GROUPS.map((group) => (
               <div className="console-nav-group" key={group}>
                 <span className="console-nav-label">{group}</span>
                 {ROUTES.filter((item) => item.group === group).map((item) => {
                   const Icon = item.icon;
-                  return <button key={item.id} type="button" className={route === item.id ? "active" : ""} title={sidebarCollapsed ? item.label : undefined} onClick={() => navigate(item.id)}><Icon size={17} /><span>{item.label}</span></button>;
+                  const active = route === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={active ? "active" : ""}
+                      aria-current={active ? "page" : undefined}
+                      title={sidebarCollapsed ? `${item.group} / ${item.label}` : undefined}
+                      onClick={() => navigate(item.id)}
+                    >
+                      <Icon size={16} strokeWidth={1.75} />
+                      <span>{item.label}</span>
+                    </button>
+                  );
                 })}
               </div>
             ))}
           </nav>
-          <button type="button" className="console-sidebar-collapse" onClick={() => setSidebarCollapsed((value) => !value)}>{sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}<span>{sidebarCollapsed ? "展开" : "收起侧栏"}</span></button>
+
+          <button
+            type="button"
+            className="console-sidebar-collapse"
+            title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+            onClick={() => setSidebarCollapsed((value) => !value)}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+            <span>{sidebarCollapsed ? "展开侧栏" : "收起侧栏"}</span>
+          </button>
         </aside>
 
         <main className={`console-main ${route === "ai-review" ? "embedded-review" : ""}`} id="main-content">
@@ -267,12 +355,48 @@ export function ConsoleApp() {
       {searchOpen
         ? createPortal(
             <div className="console-command-overlay" onMouseDown={() => setSearchOpen(false)}>
-              <div className="console-command" role="dialog" aria-modal="true" aria-label="快速跳转" onMouseDown={(event) => event.stopPropagation()}>
-                <label><Search size={18} /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索页面、资源或操作…" /><kbd>esc</kbd></label>
+              <div
+                className="console-command"
+                role="dialog"
+                aria-modal="true"
+                aria-label="快速跳转"
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <label>
+                  <Search size={16} />
+                  <input
+                    autoFocus
+                    value={query}
+                    onChange={(event) => setQuery(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && filteredRoutes[0]) {
+                        event.preventDefault();
+                        navigate(filteredRoutes[0].id);
+                      }
+                    }}
+                    placeholder="搜索页面、Provider 或运维能力…"
+                  />
+                  <kbd>ESC</kbd>
+                </label>
                 <div className="console-command-results">
                   {filteredRoutes.map((item) => {
                     const Icon = item.icon;
-                    return <button key={item.id} type="button" onClick={() => navigate(item.id)}><span className="console-command-icon"><Icon size={17} /></span><span><strong>{item.label}</strong><small>{item.description}</small></span><em>{item.group}</em></button>;
+                    const active = item.id === route;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={active ? "active" : undefined}
+                        onClick={() => navigate(item.id)}
+                      >
+                        <span className="console-command-icon"><Icon size={16} strokeWidth={1.75} /></span>
+                        <span>
+                          <strong>{item.label}</strong>
+                          <small>{item.description}</small>
+                        </span>
+                        <em>{item.group}</em>
+                      </button>
+                    );
                   })}
                   {filteredRoutes.length === 0 ? <div className="console-command-empty">没有匹配页面</div> : null}
                 </div>
@@ -285,11 +409,51 @@ export function ConsoleApp() {
       {connectionOpen
         ? createPortal(
             <div className="console-command-overlay" onMouseDown={() => setConnectionOpen(false)}>
-              <div className="console-connection" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-                <div className="console-connection-head"><span><Network size={18} />连接设置</span><button type="button" className="icon-btn ghost" onClick={() => setConnectionOpen(false)}><X size={16} /></button></div>
+              <div
+                className="console-connection"
+                role="dialog"
+                aria-modal="true"
+                aria-label="连接设置"
+                onMouseDown={(event) => event.stopPropagation()}
+              >
+                <div className="console-connection-head">
+                  <span><Network size={16} />连接设置</span>
+                  <button type="button" className="icon-btn ghost" aria-label="关闭" onClick={() => setConnectionOpen(false)}>
+                    <X size={16} />
+                  </button>
+                </div>
                 <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
-                <label className="console-field"><span>Session-only Admin Token（完整值）</span><input type="text" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} placeholder="留空使用本机访问策略" /></label>
-                <div className="console-connection-actions"><button type="button" className="ghost" onClick={() => { gatewayApi.setAdminToken(""); setAdminToken(""); }}>清除</button><button type="button" className="primary" onClick={() => { gatewayApi.setAdminToken(adminToken); setConnectionOpen(false); }}>保存到 Session</button></div>
+                <label className="console-field">
+                  <span>Session-only Admin Token（完整值）</span>
+                  <input
+                    type="text"
+                    value={adminToken}
+                    onChange={(event) => setAdminToken(event.target.value)}
+                    placeholder="留空使用本机访问策略"
+                  />
+                </label>
+                <div className="console-connection-actions">
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={() => {
+                      gatewayApi.setAdminToken("");
+                      setAdminToken("");
+                    }}
+                  >
+                    清除
+                  </button>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      gatewayApi.setAdminToken(adminToken);
+                      setConnectionOpen(false);
+                    }}
+                  >
+                    保存到 Session
+                  </button>
+                </div>
               </div>
             </div>,
             document.body,

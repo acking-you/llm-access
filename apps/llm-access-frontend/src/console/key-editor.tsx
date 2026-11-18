@@ -282,7 +282,7 @@ function MappingEditor(props: {
           {props.valueOptions ? (
             <select aria-label={`${props.title}目标`} value={text(target, "")} onChange={(event) => update(index, "value", event.target.value)}><option value="">选择目标</option>{props.valueOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
           ) : <input type={props.numericValues ? "number" : "text"} min={props.numericValues ? "0" : undefined} step={props.numericValues ? "0.0001" : undefined} aria-label={`${props.title}目标`} value={text(target, "")} placeholder={props.numericValues ? "倍率，如 1.25" : "目标模型"} onChange={(event) => update(index, "value", event.target.value)} />}
-          <button type="button" className="icon-btn danger" aria-label="删除映射" onClick={() => remove(index)}><Trash2 size={14} /></button>
+          <button type="button" className="icon-btn ghost row-danger" aria-label="删除映射" onClick={() => remove(index)}><Trash2 size={14} /></button>
         </div>
       ))}
     </div>

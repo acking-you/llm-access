@@ -21,6 +21,7 @@ import {
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject, JsonValue } from "../model";
 import { compactNumber, formatTime, listAt, numberValue, text } from "../model";
+import "./monitor.css";
 
 type Queue = "tokens" | "accounts" | "sponsors";
 
@@ -43,7 +44,7 @@ const QUEUES: Record<Queue, QueueConfig> = {
     fetch: gatewayApi.tokenRequests,
     columns: [
       ...baseColumns,
-      { key: "requested_quota_billable_limit", label: "申请额度", render: (row) => compactNumber(row.requested_quota_billable_limit) },
+      { key: "requested_quota_billable_limit", label: "申请额度", className: "num", render: (row) => compactNumber(row.requested_quota_billable_limit) },
       { key: "request_reason", label: "申请原因", render: (row) => <span className="truncate-cell" title={text(row.request_reason)}>{text(row.request_reason)}</span> },
     ],
   },
@@ -189,7 +190,7 @@ export function RequestsPage() {
   );
 
   return (
-    <div className="console-page">
+    <div className="console-page console-requests-page">
       <PageHeader
         eyebrow="REVIEW QUEUES"
         title="申请与贡献审核"

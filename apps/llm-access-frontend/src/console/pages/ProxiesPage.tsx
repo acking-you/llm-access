@@ -1,3 +1,4 @@
+import "./editorial-pages.css";
 import { Activity, Bot, Cable, Pencil, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import {
@@ -36,7 +37,7 @@ const COLUMNS: Column[] = [
   { key: "kiro", label: "Kiro check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_kiro_check.status_code"))}<LatencyValue value={pathValue(row, "latest_kiro_check.latency_ms")} kind="total" /></span> },
   { key: "cursor", label: "Cursor check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_cursor_check.status_code"))}<LatencyValue value={pathValue(row, "latest_cursor_check.latency_ms")} kind="total" /></span> },
   { key: "opencode", label: "OpenCode check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_opencode_check.status_code"))}<LatencyValue value={pathValue(row, "latest_opencode_check.latency_ms")} kind="total" /></span> },
-  { key: "traffic", label: "流量", render: (row) => pathValue(row, "traffic_snapshot.totals.total_bytes") === undefined ? "not calculated" : formatBytes(pathValue(row, "traffic_snapshot.totals.total_bytes")) },
+  { key: "traffic", label: "流量", className: "num", render: (row) => pathValue(row, "traffic_snapshot.totals.total_bytes") === undefined ? "not calculated" : formatBytes(pathValue(row, "traffic_snapshot.totals.total_bytes")) },
 ];
 
 export function ProxiesPage() {
@@ -117,7 +118,7 @@ export function ProxiesPage() {
       <button type="button" className="icon-btn ghost" title="OpenCode 连通性检查" aria-label="OpenCode 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / OpenCode`, description: "验证代理是否可以连接 OpenCode；不使用账号凭据。", path: `${mutationPath(row)}/check/opencode`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>
       <button type="button" className="icon-btn ghost" title="刷新流量" aria-label="刷新流量" onClick={() => setDialog({ title: `刷新 ${text(row.name)} 流量`, description: "从日志分段重算该代理的保留窗口流量快照。", path: `${mutationPath(row)}/traffic-refresh`, method: "POST", template: {} })}><RefreshCw size={15} /></button>
       <button type="button" className="icon-btn ghost" title="编辑" aria-label="编辑" onClick={() => setDialog({ title: `编辑 ${text(row.name)}`, description: "只提交改过的字段。密码留空表示不修改。", path: mutationPath(row), method: "PATCH", template: { name: row.name ?? "", proxy_url: row.proxy_url ?? "", proxy_username: row.proxy_username ?? null, proxy_password: row.proxy_password ?? null, status: row.status ?? "active" } })}><Pencil size={15} /></button>
-      <button type="button" className="icon-btn danger" title="删除" aria-label="删除" disabled={!canEdit} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button>
+      <button type="button" className="icon-btn ghost row-danger" title="删除" aria-label="删除" disabled={!canEdit} onClick={() => setDeleteRow(row)}><Trash2 size={15} /></button>
     </>
   );
 

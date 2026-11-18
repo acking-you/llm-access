@@ -1,6 +1,31 @@
 .console-budget-compaction .console-progress-wrap {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 160px;
+  grid-template-columns: minmax(0, 1fr) 168px;
+}
+
+.console-budget-compaction .console-compaction-metric {
+  display: grid;
+  gap: 8px;
+  margin-block: 14px;
+}
+
+.console-budget-compaction .console-compaction-metric > strong {
+  font-family: var(--font-mono, var(--mono));
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+.console-budget-compaction .console-table th.num,
+.console-budget-compaction .console-table td.num {
+  font-family: var(--font-mono, var(--mono));
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.console-budget-compaction .console-table th.num {
+  font-family: var(--font-sans);
 }
 
 @media (max-width: 640px) {

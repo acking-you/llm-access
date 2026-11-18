@@ -43,9 +43,13 @@ export interface PageHeaderProps {
 
 export function PageHeader(props: PageHeaderProps) {
   return (
-    <header className={`console-page-head ${props.meta ? "" : "actions-only"}`} aria-label={props.title}>
-      <h1 className="console-visually-hidden">{props.title}</h1>
-      {props.meta ? <div className="console-page-meta">{props.meta}</div> : null}
+    <header className="console-page-head">
+      <div className="console-page-heading">
+        {props.eyebrow ? <span className="console-page-eyebrow">{props.eyebrow}</span> : null}
+        <h1 className="console-page-title">{props.title}</h1>
+        {props.description ? <p className="console-page-description">{props.description}</p> : null}
+        {props.meta ? <div className="console-page-meta">{props.meta}</div> : null}
+      </div>
       {props.actions ? <div className="console-page-actions">{props.actions}</div> : null}
     </header>
   );
@@ -60,8 +64,19 @@ export function RefreshButton(props: { loading?: boolean; onClick: () => void; l
   );
 }
 
+function pillText(children: ReactNode): ReactNode {
+  if (typeof children !== "string") return children;
+  const trimmed = children.trim();
+  if (!trimmed || trimmed === "—" || /[_/:]/.test(trimmed)) return children;
+  if (trimmed.toLowerCase() === "ok") return "OK";
+  if (/^[a-z][a-z0-9 -]*$/.test(trimmed)) {
+    return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  }
+  return children;
+}
+
 export function Pill(props: { children: ReactNode; tone?: Tone }) {
-  return <span className={`console-pill ${props.tone ?? "neutral"}`}>{props.children}</span>;
+  return <span className={`console-pill ${props.tone ?? "neutral"}`}>{pillText(props.children)}</span>;
 }
 
 export interface StatItem {
@@ -190,10 +205,12 @@ export function LoadingBlock(props: { label?: string; rows?: number }) {
 export function EmptyState(props: { title: string; description: string; action?: ReactNode }) {
   return (
     <div className="console-empty">
-      <SlidersHorizontal size={22} />
+      <span className="console-empty-icon" aria-hidden="true">
+        <SlidersHorizontal size={18} strokeWidth={1.6} />
+      </span>
       <strong>{props.title}</strong>
       <span>{props.description}</span>
-      {props.action}
+      {props.action ? <div className="console-empty-action">{props.action}</div> : null}
     </div>
   );
 }
@@ -1154,7 +1171,7 @@ export function ConfirmDialog(props: {
           <button type="button" className="ghost" onClick={props.onClose} disabled={props.pending}>
             取消
           </button>
-          <button type="button" className={props.destructive === false ? "primary" : "danger"} onClick={props.onConfirm} disabled={props.pending}>
+          <button type="button" className={props.destructive === false ? "primary" : "danger solid"} onClick={props.onConfirm} disabled={props.pending}>
             {props.pending ? <LoaderCircle size={15} className="spin" /> : null}
             {props.confirmLabel ?? "确认删除"}
           </button>
@@ -1302,7 +1319,7 @@ export function LineChart(props: {
               d={linePath(series.values, max, width, height)}
               fill="none"
               stroke={series.color}
-              strokeWidth="2.5"
+              strokeWidth="1.9"
               vectorEffect="non-scaling-stroke"
             />
           ))}
@@ -1349,6 +1366,22 @@ export function LineChart(props: {
   );
 }
 
+function sentenceStatus(raw: string): string {
+  if (!raw || raw === "—") return "—";
+  const spaced = raw.replace(/_/g, " ").trim();
+  if (!spaced) return "—";
+  const isAsciiWords = /^[A-Za-z0-9 -]+$/.test(spaced) && /[A-Za-z]/.test(spaced);
+  if (!isAsciiWords) return spaced;
+  if (spaced === spaced.toLowerCase()) {
+    if (spaced === "ok") return "OK";
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  }
+  if (spaced === spaced.toUpperCase() && spaced.length > 3) {
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1).toLowerCase();
+  }
+  return spaced;
+}
+
 export function StatusCell(props: { value: unknown }) {
-  return <Pill tone={statusTone(props.value)}>{text(props.value)}</Pill>;
+  return <Pill tone={statusTone(props.value)}>{sentenceStatus(text(props.value))}</Pill>;
 }

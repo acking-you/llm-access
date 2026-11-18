@@ -8,7 +8,7 @@ export function CodexAttemptUsage({ diagnostics }: { diagnostics: JsonObject }) 
   const persistence = isObject(diagnostics.codex_session_persistence) ? diagnostics.codex_session_persistence : {};
   const identityCache = isObject(persistence.identity_cache) ? persistence.identity_cache : {};
   if (!evidence.events.length && !Object.keys(persistence).length && !rejection) return null;
-  return <section className="console-account-section">
+  return <section className="console-usage-section console-account-section">
     <div className="console-section-head"><h3>账号排队、流预检与重试</h3><Pill tone={evidence.stopReason ? "warning" : "info"}>{evidence.stopReason ? codexReasonLabels[evidence.stopReason] ?? evidence.stopReason : "请求过程"}</Pill></div>
     <KeyValueGrid items={[
       { label: "账号队列", value: evidence.queued ? `已排队 · 累计 ${formatDuration(evidence.waitMs)}` : "未记录排队" },

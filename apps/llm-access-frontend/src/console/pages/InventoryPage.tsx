@@ -1,3 +1,4 @@
+import "./editorial-pages.css";
 import { defaultCodexFallback } from "../key-fallback";
 import { AntigravityQuotaSummary } from "../antigravity-quota";
 import { quotaResetTime, quotaWindowLabel, snapshotTime } from "../codex-account-snapshot";
@@ -113,17 +114,17 @@ const keyColumns: Column[] = [
   nameColumn,
   { key: "secret", label: "完整 Key", render: (row) => <CopyValue value={row.secret} label="Key" className="compact" /> },
   statusColumn,
-  { key: "remaining_billable", label: "剩余额度", render: (row) => compactNumber(row.remaining_billable) },
-  { key: "usage_credit_total", label: "Credits", render: (row) => numberValue(row.usage_credit_total).toFixed(4) },
+  { key: "remaining_billable", label: "剩余额度", className: "num", render: (row) => compactNumber(row.remaining_billable) },
+  { key: "usage_credit_total", label: "Credits", className: "num", render: (row) => numberValue(row.usage_credit_total).toFixed(4) },
   { key: "route_strategy", label: "路由", render: (row) => <Pill tone="info">{text(row.route_strategy, "auto")}</Pill> },
-  { key: "request_max_concurrency", label: "并发", render: (row) => text(row.request_max_concurrency, "unlimited") },
+  { key: "request_max_concurrency", label: "并发", className: "num", render: (row) => text(row.request_max_concurrency, "unlimited") },
   { key: "last_used_at", label: "最后使用", render: (row) => <span className="mono small">{formatTime(row.last_used_at)}</span> },
 ];
 
 function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] {
   return [
   ...keyColumns.slice(0, 3),
-  { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", render: (row) => <strong className="tabular">{numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2)}</strong> },
+  { key: "kiro_candidate_credit_summary.total_remaining", label: "候选余额", className: "num", render: (row) => <strong className="tabular">{numberValue(pathValue(row, "kiro_candidate_credit_summary.total_remaining")).toFixed(2)}</strong> },
   { key: "kiro_candidate_credit_summary.enabled_candidate_count", label: "启用 / 候选", render: (row) => {
     const enabled = accounts.length || groups.length
       ? keyCandidateAvailability(row, accounts, groups).enabled
@@ -131,7 +132,7 @@ function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] 
     const total = numberValue(pathValue(row, "kiro_candidate_credit_summary.candidate_count"));
     return <span className="console-inline-metric"><Pill tone={enabled > 0 ? "success" : "danger"}>{compactNumber(enabled)} 启用</Pill><span className="small">/ {compactNumber(total)}</span></span>;
   } },
-  { key: "kiro_candidate_credit_summary.preferred_pool_candidate_count", label: "优先池", render: (row) => compactNumber(pathValue(row, "kiro_candidate_credit_summary.preferred_pool_candidate_count")) },
+  { key: "kiro_candidate_credit_summary.preferred_pool_candidate_count", label: "优先池", className: "num", render: (row) => compactNumber(pathValue(row, "kiro_candidate_credit_summary.preferred_pool_candidate_count")) },
   { key: "kiro_cache_estimation_enabled", label: "缓存估算", render: (row) => <Pill tone={row.kiro_cache_estimation_enabled ? "success" : "neutral"}>{row.kiro_cache_estimation_enabled ? "on" : "off"}</Pill> },
   { key: "kiro_latency_routing_enabled", label: "延迟路由", render: (row) => <Pill tone={row.kiro_latency_routing_enabled ? "success" : "neutral"}>{row.kiro_latency_routing_enabled ? "on" : "off"}</Pill> },
   { key: "last_used_at", label: "最后使用", render: (row) => <span className="mono small">{formatTime(row.last_used_at)}</span> },
@@ -226,7 +227,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     deletable: true,
     columns: [
       nameColumn,
-      { key: "account_names", label: "成员", render: (row) => <span>{Array.isArray(row.account_names) ? row.account_names.length : 0} accounts</span> },
+      { key: "account_names", label: "成员", className: "num", render: (row) => <span>{Array.isArray(row.account_names) ? row.account_names.length : 0} accounts</span> },
       { key: "provider_type", label: "Provider", render: (row) => <Pill tone="info">{text(row.provider_type)}</Pill> },
       timeColumn,
     ],
@@ -259,11 +260,11 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       { key: "cache.status", label: "状态", render: (row) => <StatusCell value={pathValue(row, "cache.status")} /> },
       { key: "subscription_title", label: "订阅", render: (row) => <Pill tone="info">{text(row.subscription_title, text(pathValue(row, "balance.subscription_title")))}</Pill> },
-      { key: "balance.remaining", label: "余额", render: (row) => {
+      { key: "balance.remaining", label: "余额", className: "num", render: (row) => {
         const incomplete = typeof row.manual_usage_limit === "number" && (numberValue(pathValue(row, "balance.local_credit_missing_events")) > 0 || pathValue(row, "balance.local_credit_history_complete") === false);
         return `${incomplete ? "≤ " : ""}${formatCredit(pathValue(row, "balance.remaining"), incomplete ? "upper" : undefined)}`;
       } },
-      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.kiro_channel_max_concurrency)} / {text(row.kiro_channel_rpm_limit)} / {formatDuration(row.kiro_channel_min_start_interval_ms)}</span> },
+      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.kiro_channel_max_concurrency)} / {text(row.kiro_channel_rpm_limit)} / {formatDuration(row.kiro_channel_min_start_interval_ms)}</span> },
       { key: "pool_strategy", label: "池策略", render: (row) => text(row.pool_strategy) },
       { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },
       { key: "cache.last_success_at", label: "最后成功", render: (row) => <span className="mono small">{formatTime(pathValue(row, "cache.last_success_at"))}</span> },
@@ -327,7 +328,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "target_model_id", label: "目标", render: (row) => <span className="mono small">{text(row.target_model_id)}</span> },
       { key: "enabled", label: "状态", render: (row) => <Pill tone={row.enabled ? "success" : "danger"}>{row.enabled ? "enabled" : "disabled"}</Pill> },
       { key: "builtin", label: "来源", render: (row) => <Pill tone={row.upstream ? "success" : row.builtin ? "neutral" : "info"}>{row.upstream ? "upstream" : row.builtin ? "builtin" : "custom"}</Pill> },
-      { key: "system_prompt_bytes", label: "Prompt", render: (row) => `${compactNumber(row.system_prompt_bytes)} B` },
+      { key: "system_prompt_bytes", label: "Prompt", className: "num", render: (row) => `${compactNumber(row.system_prompt_bytes)} B` },
       { key: "subtract_system_prompt_tokens", label: "减去 Prompt tokens", render: (row) => <Pill tone={row.subtract_system_prompt_tokens ? "success" : "neutral"}>{row.subtract_system_prompt_tokens ? `-${compactNumber(row.system_prompt_token_offset)}` : "off"}</Pill> },
       timeColumn,
     ],
@@ -346,10 +347,10 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       nameColumn,
       statusColumn,
       { key: "base_url", label: "Base URL", render: (row) => <span className="mono small">{text(row.base_url)}</span> },
-      { key: "weight", label: "权重", render: (row) => compactNumber(row.weight) },
-      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.max_concurrency)} / {text(row.rpm_limit)} / {formatDuration(row.min_start_interval_ms)}</span> },
-      { key: "models", label: "模型", render: (row) => `${Array.isArray(row.models) ? row.models.length : 0} models` },
-      { key: "usage.billable_tokens", label: "Billable", render: (row) => compactNumber(pathValue(row, "usage.billable_tokens")) },
+      { key: "weight", label: "权重", className: "num", render: (row) => compactNumber(row.weight) },
+      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.max_concurrency)} / {text(row.rpm_limit)} / {formatDuration(row.min_start_interval_ms)}</span> },
+      { key: "models", label: "模型", className: "num", render: (row) => `${Array.isArray(row.models) ? row.models.length : 0} models` },
+      { key: "usage.billable_tokens", label: "Billable", className: "num", render: (row) => compactNumber(pathValue(row, "usage.billable_tokens")) },
       { key: "last_test_status", label: "最近测试", render: (row) => <Pill tone={statusTone(row.last_test_status)}>{text(row.last_test_status)}</Pill> },
     ],
     create: { label: "创建通道", path: "/admin/kiro-gateway/anthropic-upstreams", description: "配置 Anthropic 通道及其完整 API key。", template: { name: "", base_url: "https://api.anthropic.com", api_key: "", status: "active", weight: 100, max_concurrency: 3, rpm_limit: 5, min_start_interval_ms: 0, cache_hit_rate_limits: [], proxy_mode: "inherit", proxy_config_id: null } },
@@ -403,13 +404,13 @@ const configs: Record<InventoryKind, ResourceConfig> = {
         );
         return Number.isFinite(used) ? <strong className="tabular">{formatPercent(Math.max(0, Math.min(100, 100 - used)))}</strong> : "—";
       } },
-      { key: "upstream_snapshot.models", label: "模型", render: (row) => <span className="tabular">{compactNumber(listAt(row.upstream_snapshot, "models").length)}</span> },
-      { key: "upstream_snapshot.usage.total_cost_cents", label: "账期实扣", render: (row) => {
+      { key: "upstream_snapshot.models", label: "模型", className: "num", render: (row) => <span className="tabular">{compactNumber(listAt(row.upstream_snapshot, "models").length)}</span> },
+      { key: "upstream_snapshot.usage.total_cost_cents", label: "账期实扣", className: "num", render: (row) => {
         const cents = numberValue(pathValue(row, "upstream_snapshot.usage.total_cost_cents"), Number.NaN);
         return Number.isFinite(cents) ? `$${(cents / 100).toFixed(4)}` : "—";
       } },
       { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
-      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
+      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
       { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
       { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
     ],
@@ -466,7 +467,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
       { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
       { key: "upstream_snapshot_at_ms", label: "上游刷新", render: (row) => <span className="mono small">{formatTime(row.upstream_snapshot_at_ms)}</span> },
-      { key: "request_max_concurrency", label: "并发", render: (row) => text(row.request_max_concurrency, "∞") },
+      { key: "request_max_concurrency", label: "并发", className: "num", render: (row) => text(row.request_max_concurrency, "∞") },
       { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
       { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
     ],
@@ -508,7 +509,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: true, patchable: true, deletable: true,
     columns: [nameColumn, statusColumn,
       { key: "has_access_token", label: "凭据", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "已配置" : "缺失"}</Pill> },
-      { key: "limits", label: "并发 / RPM / 间隔", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
+      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
       { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
       { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> }],
     create: { label: "导入 personal key", path: "/admin/opencode-gateway/accounts",
@@ -532,7 +533,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
 function configsPlaceholderGroups(): Column[] {
   return [
     nameColumn,
-    { key: "account_names", label: "成员", render: (row) => <span>{Array.isArray(row.account_names) ? row.account_names.length : 0} accounts</span> },
+    { key: "account_names", label: "成员", className: "num", render: (row) => <span>{Array.isArray(row.account_names) ? row.account_names.length : 0} accounts</span> },
     { key: "provider_type", label: "Provider", render: (row) => <Pill tone="info">{text(row.provider_type)}</Pill> },
     timeColumn,
   ];
@@ -768,6 +769,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           setKeyAccountOptions(accountInventory.accounts);
           setKeyAccountSummary(accountInventory.summary);
         } catch (optionError) {
+          if (optionError instanceof Error && (optionError.name === "AbortError" || optionError.message.includes("aborted"))) return;
           setKeyAccountOptions([]);
           setKeyAccountSummary({});
           const detail = optionError instanceof Error ? optionError.message : String(optionError);
@@ -778,6 +780,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         try {
           setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
         } catch (proxyError) {
+          if (proxyError instanceof Error && (proxyError.name === "AbortError" || proxyError.message.includes("aborted"))) return;
           setProxyConfigs([]);
           const detail = proxyError instanceof Error ? proxyError.message : String(proxyError);
           setError(`账号库存已加载，但代理槽位暂时不可用：${detail}`);
@@ -790,6 +793,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             await gatewayApi.request<JsonObject>("/admin/llm-gateway/accounts/import-jobs?limit=20"),
           );
         } catch (jobsError) {
+          if (jobsError instanceof Error && (jobsError.name === "AbortError" || jobsError.message.includes("aborted"))) return;
           setImportJobs({ jobs: [] });
           const detail = jobsError instanceof Error ? jobsError.message : String(jobsError);
           setError(`账号库存已加载，但批量导入作业暂时不可用：${detail}`);
@@ -804,6 +808,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         }
       }
     } catch (loadError) {
+      if (loadError instanceof Error && (loadError.name === "AbortError" || loadError.message.includes("aborted"))) return;
       setError(loadError instanceof Error ? loadError.message : String(loadError));
     } finally {
       setLoading(false);
@@ -1081,7 +1086,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         </button>
       ) : null}
       {config.deletable ? (
-        <button type="button" className="icon-btn danger" title="删除" aria-label="删除" onClick={() => setDeleteRow(row)}>
+        <button type="button" className="icon-btn ghost row-danger" title="删除" aria-label="删除" onClick={() => setDeleteRow(row)}>
           <Trash2 size={15} />
         </button>
       ) : null}
@@ -1103,21 +1108,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             </>
           ) : (
             <>
-              <RefreshButton loading={loading} onClick={() => void load()} />
               {oauthError && props.kind === "antigravity-accounts" ? <InlineNotice tone="warning">{oauthError}</InlineNotice> : null}
-              {config.secondaryCreates?.map((action) => (
-                <button key={action.label} type="button" className="ghost" onClick={() => setDialog({ title: action.label, description: action.description, path: action.path, method: "POST", template: action.template })}>
-                  <Upload size={15} />{action.label}
-                </button>
-              ))}
-              {config.create ? (
-                <button type="button" className="primary" disabled={oauthOpening} onClick={() => {
-                  if (config.create?.oauthProvider) void openOAuthManager(config.create.oauthProvider);
-                  else void openCreateDialog();
-                }}>
-                  <Plus size={15} />{config.create.label}
-                </button>
-              ) : null}
+              <RefreshButton loading={loading} onClick={() => void load()} />
             </>
           )
         }
@@ -1181,20 +1173,52 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
           <Panel flush>
         <Toolbar search={search} searchPlaceholder="搜索名称、状态、模型或账号" onSearch={(value) => { setSearch(value); setOffset(0); }}>
-          {props.kind === "codex-keys" || props.kind === "codex-accounts" ? (
-            <label className="console-check"><input type="checkbox" checked={activeOnly} onChange={(event) => { setActiveOnly(event.target.checked); setOffset(0); }} />仅 Active</label>
-          ) : null}
-          {props.kind === "codex-accounts" ? (
-            <label className="console-check"><input type="checkbox" checked={unhealthyOnly} onChange={(event) => { setUnhealthyOnly(event.target.checked); setOffset(0); }} />仅异常</label>
-          ) : null}
-          {props.kind === "codex-keys" ? (
-            <label className="console-compact-field"><span>排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="quota_asc">额度升序</option><option value="quota_desc">额度降序</option><option value="usage_asc">用量升序</option><option value="usage_desc">用量降序</option></select></label>
-          ) : null}
-          {props.kind === "codex-accounts" ? (
-            <label className="console-compact-field"><span>限流排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="primary_asc">主窗口升序</option><option value="primary_desc">主窗口降序</option><option value="secondary_asc">次窗口升序</option><option value="secondary_desc">次窗口降序</option></select></label>
-          ) : null}
-          {props.kind === "kiro-status" ? (
-            <label className="console-compact-field"><span>问题</span><select value={issue} onChange={(event) => { setIssue(event.target.value); setOffset(0); }}><option value="">全部</option><option value="abnormal">仅异常</option></select></label>
+          <div className="console-filter-chips">
+            {props.kind === "codex-keys" || props.kind === "codex-accounts" ? (
+              <label className={`console-filter-chip ${activeOnly ? "is-active" : ""}`}>
+                <input type="checkbox" checked={activeOnly} onChange={(event) => { setActiveOnly(event.target.checked); setOffset(0); }} />
+                仅 Active
+              </label>
+            ) : null}
+            {props.kind === "codex-accounts" ? (
+              <label className={`console-filter-chip is-warn ${unhealthyOnly ? "is-active" : ""}`}>
+                <input type="checkbox" checked={unhealthyOnly} onChange={(event) => { setUnhealthyOnly(event.target.checked); setOffset(0); }} />
+                仅异常
+              </label>
+            ) : null}
+            {props.kind === "kiro-status" ? (
+              <>
+                <button type="button" className={`console-filter-chip ${issue === "" ? "is-active" : ""}`} aria-pressed={issue === ""} onClick={() => { setIssue(""); setOffset(0); }}>
+                  全部状态
+                </button>
+                <button type="button" className={`console-filter-chip is-warn ${issue === "abnormal" ? "is-active" : ""}`} aria-pressed={issue === "abnormal"} onClick={() => { setIssue(issue === "abnormal" ? "" : "abnormal"); setOffset(0); }}>
+                  仅异常
+                </button>
+              </>
+            ) : null}
+            {props.kind === "codex-keys" ? (
+              <label className="console-sort-chip"><span>排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="quota_asc">额度升序</option><option value="quota_desc">额度降序</option><option value="usage_asc">用量升序</option><option value="usage_desc">用量降序</option></select></label>
+            ) : null}
+            {props.kind === "codex-accounts" ? (
+              <label className="console-sort-chip"><span>限流排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="primary_asc">主窗口升序</option><option value="primary_desc">主窗口降序</option><option value="secondary_asc">次窗口升序</option><option value="secondary_desc">次窗口降序</option></select></label>
+            ) : null}
+          </div>
+          {config.secondaryCreates?.length || config.create ? (
+            <div className="console-toolbar-actions">
+              {config.secondaryCreates?.map((action) => (
+                <button key={action.label} type="button" className="ghost" onClick={() => setDialog({ title: action.label, description: action.description, path: action.path, method: "POST", template: action.template })}>
+                  <Upload size={15} />{action.label}
+                </button>
+              ))}
+              {config.create ? (
+                <button type="button" className="primary" disabled={oauthOpening} onClick={() => {
+                  if (config.create?.oauthProvider) void openOAuthManager(config.create.oauthProvider);
+                  else void openCreateDialog();
+                }}>
+                  <Plus size={15} />{config.create.label}
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </Toolbar>
         <DataTable rows={displayRows} columns={tableColumns} onSelect={openSelected} rowActions={config.readOnly ? undefined : actions} />
@@ -1212,10 +1236,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 columns={[
                   { key: "job_id", label: "Job ID", className: "strong", render: (row) => <span className="mono small">{text(row.job_id)}</span> },
                   { key: "status", label: "状态", render: (row) => <StatusCell value={row.status} /> },
-                  { key: "progress", label: "进度", render: (row) => `${compactNumber(row.completed_count)} / ${compactNumber(row.total_count)}` },
-                  { key: "succeeded_count", label: "成功", render: (row) => compactNumber(row.succeeded_count) },
-                  { key: "skipped_count", label: "跳过", render: (row) => compactNumber(row.skipped_count) },
-                  { key: "failed_count", label: "失败", render: (row) => compactNumber(row.failed_count) },
+                  { key: "progress", label: "进度", className: "num", render: (row) => `${compactNumber(row.completed_count)} / ${compactNumber(row.total_count)}` },
+                  { key: "succeeded_count", label: "成功", className: "num", render: (row) => compactNumber(row.succeeded_count) },
+                  { key: "skipped_count", label: "跳过", className: "num", render: (row) => compactNumber(row.skipped_count) },
+                  { key: "failed_count", label: "失败", className: "num", render: (row) => compactNumber(row.failed_count) },
                   { key: "created_at_ms", label: "创建时间", render: (row) => <span className="mono small">{formatTime(row.created_at_ms)}</span> },
                 ]}
                 onSelect={(row) => void openImportJob(row)}

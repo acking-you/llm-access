@@ -1,26 +1,48 @@
-/* Design tokens adapted from the new-api "neutral" shadcn theme (OKLCH). */
+/* Design tokens — StaticFlow editorial theme (Anthropic-blog inspired):
+   warm parchment / obsidian surfaces, terracotta accent, serif headings and
+   hairline borders instead of shadows. Variable names are a stable contract
+   shared with page-level CSS; only values change between themes. */
 :root,
 .light {
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.145 0 0);
-  --card: oklch(1 0 0);
-  --card-2: oklch(0.985 0 0);
-  --popover: oklch(1 0 0);
-  --primary: oklch(0.205 0 0);
-  --primary-foreground: oklch(0.985 0 0);
-  --secondary: oklch(0.95 0 0);
-  --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.49 0 0);
-  --faint: oklch(0.62 0 0);
-  --accent: oklch(0.95 0 0);
-  --border: oklch(0.922 0 0);
-  --input: oklch(0.98 0 0);
-  --ring: oklch(0.708 0 0);
+  --background: #faf9f5;
+  --foreground: #141413;
+  --text-2: #3d3d3a;
+  --card: #ffffff;
+  --card-2: #f4f1ea;
+  --surface: #ffffff;
+  --surface-sunk: #f0eee6;
+  --popover: #ffffff;
+  --primary: #c96442;
+  --primary-hover: #b5573a;
+  --primary-soft: #f4e4dc;
+  --primary-foreground: #ffffff;
+  --secondary: #f4f1ea;
+  --muted: #f0eee6;
+  --muted-foreground: #5e5d59;
+  --faint: #87867f;
+  --accent: #f4f1ea;
+  --border: rgb(20 20 19 / 0.09);
+  --border-strong: rgb(20 20 19 / 0.16);
+  --input: #ffffff;
+  --ring: #c96442;
 
-  --destructive: oklch(0.577 0.245 27.325);
-  --success: oklch(0.596 0.145 163.225);
-  --warning: oklch(0.681 0.162 75.834);
-  --info: oklch(0.588 0.158 241.966);
+  --destructive: #b5443a;
+  --success: #5a7a4f;
+  --warning: #b7862f;
+  --info: #4f6b8a;
+  --danger: var(--destructive);
+  --destructive-soft: #f5deda;
+  --success-soft: #e6eddf;
+  --warning-soft: #f5ecd9;
+  --info-soft: #e3e9f0;
+
+  /* chart palette: terracotta, olive, ochre, slate, plum, taupe */
+  --chart-1: #c96442;
+  --chart-2: #6f8a5a;
+  --chart-3: #c39a3e;
+  --chart-4: #4f6b8a;
+  --chart-5: #8a5a7a;
+  --chart-6: #8c7b68;
 
   /* review-decision roles */
   --unban: var(--success);
@@ -28,95 +50,126 @@
   --fail: var(--destructive);
   --pending: var(--info);
 
-  --unban-soft: color-mix(in oklch, var(--unban) 14%, var(--card));
-  --keep-soft: color-mix(in oklch, var(--keep) 16%, var(--card));
-  --fail-soft: color-mix(in oklch, var(--fail) 12%, var(--card));
-  --pending-soft: color-mix(in oklch, var(--pending) 12%, var(--card));
-  --accent-soft: color-mix(in oklch, var(--foreground) 5%, var(--card));
+  --unban-soft: #e6eddf;
+  --keep-soft: #f5ecd9;
+  --fail-soft: #f5deda;
+  --pending-soft: #e3e9f0;
+  --accent-soft: #f4f1ea;
 
-  --skeleton-base: oklch(0.94 0 0);
-  --skeleton-highlight: oklch(0.98 0 0);
-  --mark: color-mix(in oklch, var(--warning) 32%, var(--card));
+  --skeleton-base: #efece4;
+  --skeleton-highlight: #f8f6f0;
+  --mark: #f3e2b8;
 
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.05);
-  --shadow: 0 4px 14px rgb(0 0 0 / 0.08);
-  --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.16);
+  --shadow-sm: 0 1px 2px rgb(20 20 19 / 0.05);
+  --shadow: 0 6px 18px rgb(20 20 19 / 0.07);
+  --shadow-md: 0 6px 18px rgb(20 20 19 / 0.07);
+  --shadow-lg: 0 18px 48px rgb(20 20 19 / 0.12), 0 2px 6px rgb(20 20 19 / 0.05);
+  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(201 100 66 / 0.55);
 
-  --r-card: 14px;
-  --r-field: 9px;
+  --r-card: 10px;
+  --r-field: 6px;
   --r-pill: 999px;
+  --font-sans: "Public Sans Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --font-serif: "Source Serif 4", "Iowan Old Style", "Noto Serif SC", "Songti SC", Georgia, serif;
   --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
-  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --font-mono: var(--mono);
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --theme-ease: cubic-bezier(0.33, 0.08, 0.22, 1);
   --theme-dur: 640ms;
-  --dur-fast: 130ms;
-  --dur: 220ms;
+  --dur-fast: 150ms;
+  --dur: 240ms;
   --dur-slow: 400ms;
 }
 
-@property --background { syntax: "<color>"; inherits: true; initial-value: oklch(1 0 0); }
-@property --foreground { syntax: "<color>"; inherits: true; initial-value: oklch(0.145 0 0); }
-@property --card { syntax: "<color>"; inherits: true; initial-value: oklch(1 0 0); }
-@property --card-2 { syntax: "<color>"; inherits: true; initial-value: oklch(0.985 0 0); }
-@property --popover { syntax: "<color>"; inherits: true; initial-value: oklch(1 0 0); }
-@property --primary { syntax: "<color>"; inherits: true; initial-value: oklch(0.205 0 0); }
-@property --primary-foreground { syntax: "<color>"; inherits: true; initial-value: oklch(0.985 0 0); }
-@property --secondary { syntax: "<color>"; inherits: true; initial-value: oklch(0.95 0 0); }
-@property --muted { syntax: "<color>"; inherits: true; initial-value: oklch(0.97 0 0); }
-@property --muted-foreground { syntax: "<color>"; inherits: true; initial-value: oklch(0.49 0 0); }
-@property --faint { syntax: "<color>"; inherits: true; initial-value: oklch(0.62 0 0); }
-@property --accent { syntax: "<color>"; inherits: true; initial-value: oklch(0.95 0 0); }
-@property --border { syntax: "<color>"; inherits: true; initial-value: oklch(0.922 0 0); }
-@property --input { syntax: "<color>"; inherits: true; initial-value: oklch(0.98 0 0); }
-@property --ring { syntax: "<color>"; inherits: true; initial-value: oklch(0.708 0 0); }
-@property --destructive { syntax: "<color>"; inherits: true; initial-value: oklch(0.577 0.245 27.325); }
-@property --success { syntax: "<color>"; inherits: true; initial-value: oklch(0.596 0.145 163.225); }
-@property --warning { syntax: "<color>"; inherits: true; initial-value: oklch(0.681 0.162 75.834); }
-@property --info { syntax: "<color>"; inherits: true; initial-value: oklch(0.588 0.158 241.966); }
-@property --unban-soft { syntax: "<color>"; inherits: true; initial-value: oklch(0.92 0.03 163); }
-@property --keep-soft { syntax: "<color>"; inherits: true; initial-value: oklch(0.94 0.03 76); }
-@property --fail-soft { syntax: "<color>"; inherits: true; initial-value: oklch(0.93 0.04 27); }
-@property --pending-soft { syntax: "<color>"; inherits: true; initial-value: oklch(0.93 0.03 242); }
-@property --accent-soft { syntax: "<color>"; inherits: true; initial-value: oklch(0.97 0 0); }
-@property --skeleton-base { syntax: "<color>"; inherits: true; initial-value: oklch(0.94 0 0); }
-@property --skeleton-highlight { syntax: "<color>"; inherits: true; initial-value: oklch(0.98 0 0); }
-@property --mark { syntax: "<color>"; inherits: true; initial-value: oklch(0.9 0.05 76); }
+@property --background { syntax: "<color>"; inherits: true; initial-value: #faf9f5; }
+@property --foreground { syntax: "<color>"; inherits: true; initial-value: #141413; }
+@property --text-2 { syntax: "<color>"; inherits: true; initial-value: #3d3d3a; }
+@property --card { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --card-2 { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
+@property --surface-sunk { syntax: "<color>"; inherits: true; initial-value: #f0eee6; }
+@property --popover { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --primary { syntax: "<color>"; inherits: true; initial-value: #c96442; }
+@property --primary-hover { syntax: "<color>"; inherits: true; initial-value: #b5573a; }
+@property --primary-soft { syntax: "<color>"; inherits: true; initial-value: #f4e4dc; }
+@property --primary-foreground { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --secondary { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
+@property --muted { syntax: "<color>"; inherits: true; initial-value: #f0eee6; }
+@property --muted-foreground { syntax: "<color>"; inherits: true; initial-value: #5e5d59; }
+@property --faint { syntax: "<color>"; inherits: true; initial-value: #87867f; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
+@property --border { syntax: "<color>"; inherits: true; initial-value: rgb(20 20 19 / 0.09); }
+@property --border-strong { syntax: "<color>"; inherits: true; initial-value: rgb(20 20 19 / 0.16); }
+@property --input { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+@property --ring { syntax: "<color>"; inherits: true; initial-value: #c96442; }
+@property --destructive { syntax: "<color>"; inherits: true; initial-value: #b5443a; }
+@property --success { syntax: "<color>"; inherits: true; initial-value: #5a7a4f; }
+@property --warning { syntax: "<color>"; inherits: true; initial-value: #b7862f; }
+@property --info { syntax: "<color>"; inherits: true; initial-value: #4f6b8a; }
+@property --unban-soft { syntax: "<color>"; inherits: true; initial-value: #e6eddf; }
+@property --keep-soft { syntax: "<color>"; inherits: true; initial-value: #f5ecd9; }
+@property --fail-soft { syntax: "<color>"; inherits: true; initial-value: #f5deda; }
+@property --pending-soft { syntax: "<color>"; inherits: true; initial-value: #e3e9f0; }
+@property --accent-soft { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
+@property --skeleton-base { syntax: "<color>"; inherits: true; initial-value: #efece4; }
+@property --skeleton-highlight { syntax: "<color>"; inherits: true; initial-value: #f8f6f0; }
+@property --mark { syntax: "<color>"; inherits: true; initial-value: #f3e2b8; }
 
 .dark {
-  --background: oklch(0.235 0 0);
-  --foreground: oklch(0.965 0 0);
-  --card: oklch(0.285 0 0);
-  --card-2: oklch(0.315 0 0);
-  --popover: oklch(0.305 0 0);
-  --primary: oklch(0.965 0 0);
-  --primary-foreground: oklch(0.205 0 0);
-  --secondary: oklch(0.335 0 0);
-  --muted: oklch(0.305 0 0);
-  --muted-foreground: oklch(0.78 0 0);
-  --faint: oklch(0.62 0 0);
-  --accent: oklch(0.365 0 0);
-  --border: oklch(1 0 0 / 11%);
-  --input: oklch(1 0 0 / 8%);
-  --ring: oklch(0.68 0 0);
+  --background: #141413;
+  --foreground: #faf9f5;
+  --text-2: #dedcd3;
+  --card: #1c1b19;
+  --card-2: #252421;
+  --surface: #1c1b19;
+  --surface-sunk: #191817;
+  --popover: #1f1e1c;
+  --primary: #d97757;
+  --primary-hover: #e58b6c;
+  --primary-soft: rgb(217 119 87 / 0.14);
+  --primary-foreground: #141413;
+  --secondary: #252421;
+  --muted: #191817;
+  --muted-foreground: #a3a198;
+  --faint: #7a786f;
+  --accent: #252421;
+  --border: rgb(250 249 245 / 0.1);
+  --border-strong: rgb(250 249 245 / 0.18);
+  --input: #191817;
+  --ring: #d97757;
 
-  --destructive: oklch(0.704 0.191 22.216);
-  --success: oklch(0.696 0.17 162.48);
-  --warning: oklch(0.769 0.188 70.08);
-  --info: oklch(0.68 0.17 237.323);
+  --destructive: #e07a6e;
+  --success: #8faf7f;
+  --warning: #d4a853;
+  --info: #8fa9c7;
+  --destructive-soft: rgb(224 122 110 / 0.14);
+  --success-soft: rgb(143 175 127 / 0.14);
+  --warning-soft: rgb(212 168 83 / 0.14);
+  --info-soft: rgb(143 169 199 / 0.14);
 
-  --unban-soft: color-mix(in oklch, var(--unban) 22%, var(--card));
-  --keep-soft: color-mix(in oklch, var(--keep) 22%, var(--card));
-  --fail-soft: color-mix(in oklch, var(--fail) 22%, var(--card));
-  --pending-soft: color-mix(in oklch, var(--pending) 20%, var(--card));
-  --accent-soft: color-mix(in oklch, var(--foreground) 8%, var(--card));
+  --chart-1: #d97757;
+  --chart-2: #9db584;
+  --chart-3: #d9b25e;
+  --chart-4: #8fa9c7;
+  --chart-5: #b88aa8;
+  --chart-6: #b0a08c;
 
-  --skeleton-base: oklch(0.335 0 0);
-  --skeleton-highlight: oklch(0.44 0 0);
-  --mark: color-mix(in oklch, var(--warning) 30%, var(--card));
+  --unban-soft: rgb(143 175 127 / 0.14);
+  --keep-soft: rgb(212 168 83 / 0.14);
+  --fail-soft: rgb(224 122 110 / 0.14);
+  --pending-soft: rgb(143 169 199 / 0.14);
+  --accent-soft: #252421;
+
+  --skeleton-base: #252421;
+  --skeleton-highlight: #302e2a;
+  --mark: rgb(212 168 83 / 0.3);
 
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
-  --shadow: 0 6px 18px rgb(0 0 0 / 0.4);
-  --shadow-lg: 0 22px 56px rgb(0 0 0 / 0.55);
+  --shadow: 0 8px 22px rgb(0 0 0 / 0.38);
+  --shadow-md: 0 8px 22px rgb(0 0 0 / 0.38);
+  --shadow-lg: 0 22px 56px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.3);
+  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(217 119 87 / 0.55);
 }
 
 * {
@@ -130,19 +183,70 @@ body,
   height: 100%;
 }
 
+html {
+  font-synthesis-style: none;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
 body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: "Public Sans Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
+  line-height: 1.5;
+  font-synthesis-style: none;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--primary) 24%, transparent);
+  color: var(--foreground);
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+em,
+i,
+cite {
+  font-synthesis-style: none;
+}
+
+a {
+  color: var(--primary);
+  text-decoration-color: color-mix(in srgb, var(--primary) 40%, transparent);
+  text-underline-offset: 3px;
+}
+
+a:hover {
+  color: var(--primary-hover);
+}
+
+code,
+kbd,
+samp {
+  font-family: var(--mono);
+}
+
+.theme-ripple-stage {
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  position: fixed;
+  z-index: 2147483646;
+  contain: strict;
 }
 
 .theme-ripple-clone {
   background: var(--background);
   color: var(--foreground);
-  font-family: "Public Sans Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-family: var(--font-sans);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
   inset: 0;
@@ -150,6 +254,17 @@ body {
   pointer-events: none;
   position: fixed;
   z-index: 2147483646;
+  contain: strict;
+  will-change: clip-path;
+}
+
+.theme-ripple-stage > .theme-ripple-clone {
+  position: absolute;
+  z-index: 1;
+}
+
+.theme-ripple-stage > .theme-ripple-clone + .theme-ripple-clone {
+  z-index: 2;
 }
 
 .theme-ripple-clone > * {
@@ -157,8 +272,17 @@ body {
   pointer-events: none;
 }
 
+.theme-ripple-clone *,
+.theme-ripple-clone *::before,
+.theme-ripple-clone *::after {
+  animation: none !important;
+  transition: none !important;
+}
+
 html.theme-ripple-settling,
-html.theme-ripple-settling * {
+html.theme-ripple-settling *,
+html.theme-ripple-settling *::before,
+html.theme-ripple-settling *::after {
   transition: none !important;
 }
 
@@ -173,24 +297,29 @@ textarea {
 button {
   align-items: center;
   background: var(--card);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: var(--r-field);
+  color: var(--foreground);
   cursor: pointer;
   display: inline-flex;
   gap: 7px;
   justify-content: center;
   min-height: 34px;
   padding: 6px 12px;
+  font-size: 13px;
   font-weight: 500;
+  line-height: 1.2;
   transition:
-    background var(--dur-fast) var(--ease),
+    background-color var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease),
     transform var(--dur-fast) var(--ease);
 }
 
 button:hover:not(:disabled) {
-  background: var(--accent-soft);
+  background: var(--card-2);
+  border-color: var(--border-strong);
 }
 
 button:active:not(:disabled) {
@@ -202,37 +331,84 @@ button:disabled {
   opacity: 0.5;
 }
 
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
+:focus-visible {
   outline: none;
-  border-color: var(--ring);
-  box-shadow: 0 0 0 3px color-mix(in oklch, var(--ring) 40%, transparent);
 }
 
-.primary {
+a:focus-visible,
+button:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:not([tabindex="-1"]):focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+input:focus,
+select:focus,
+textarea:focus {
+  outline: none;
+  border-color: color-mix(in srgb, var(--primary) 70%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 18%, transparent);
+}
+
+.primary,
+button.primary {
   background: var(--primary);
-  border-color: transparent;
+  border-color: var(--primary);
   color: var(--primary-foreground);
 }
 
-.primary:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--primary) 88%, var(--foreground));
+.primary:hover:not(:disabled),
+button.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: var(--primary-foreground);
 }
 
-.ghost {
+.ghost,
+button.ghost {
   background: transparent;
-}
-
-.danger {
-  color: var(--fail);
-  background: var(--fail-soft);
   border-color: transparent;
+  color: var(--muted-foreground);
 }
 
-.danger:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--fail) 24%, var(--card));
+.ghost:hover:not(:disabled),
+button.ghost:hover:not(:disabled) {
+  background: var(--card-2);
+  border-color: transparent;
+  color: var(--foreground);
+}
+
+.danger,
+button.danger {
+  color: var(--destructive);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--destructive) 45%, transparent);
+}
+
+.danger:hover:not(:disabled),
+button.danger:hover:not(:disabled) {
+  background: var(--destructive-soft);
+  border-color: color-mix(in srgb, var(--destructive) 60%, transparent);
+  color: var(--destructive);
+}
+
+.danger.solid,
+button.danger.solid,
+.console-confirm button.danger {
+  background: var(--destructive);
+  border-color: var(--destructive);
+  color: var(--primary-foreground);
+}
+
+.danger.solid:hover:not(:disabled),
+button.danger.solid:hover:not(:disabled),
+.console-confirm button.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 88%, #000);
+  border-color: color-mix(in srgb, var(--destructive) 88%, #000);
+  color: var(--primary-foreground);
 }
 
 .icon-btn {
@@ -244,12 +420,40 @@ input,
 select,
 textarea {
   background: var(--input);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: var(--r-field);
+  font-size: 13px;
   min-height: 34px;
   padding: 7px 10px;
   width: 100%;
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition:
+    background-color var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    box-shadow var(--dur-fast) var(--ease);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--faint);
+}
+
+input:hover:not(:disabled):not(:focus),
+select:hover:not(:disabled):not(:focus),
+textarea:hover:not(:disabled):not(:focus) {
+  border-color: color-mix(in srgb, var(--foreground) 24%, transparent);
+}
+
+input:disabled,
+select:disabled,
+textarea:disabled {
+  background: var(--surface-sunk);
+  color: var(--muted-foreground);
+  cursor: not-allowed;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+  accent-color: var(--primary);
 }
 
 textarea {
@@ -267,6 +471,7 @@ pre {
 .mono {
   font-family: var(--mono);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .eyebrow {
@@ -275,6 +480,16 @@ pre {
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.serif {
+  font-family: var(--font-serif);
+  font-weight: 400;
+  letter-spacing: -0.015em;
+}
+
+* {
+  scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
 }
 
 /* ---------- shell ---------- */
@@ -305,13 +520,15 @@ pre {
 .brand {
   align-items: center;
   display: flex;
-  font-weight: 700;
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 400;
   gap: 8px;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 .brand .spark {
-  color: var(--foreground);
+  color: var(--primary);
 }
 
 .statepill {
@@ -405,7 +622,7 @@ pre {
 
 .seg button.on {
   background: var(--card);
-  box-shadow: var(--shadow-sm);
+  box-shadow: 0 0 0 1px var(--border);
   color: var(--foreground);
 }
 
@@ -488,7 +705,10 @@ pre {
 
 .panel-head h2,
 .panel-head h3 {
-  font-size: 14px;
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: -0.015em;
   margin: 0;
 }
 
@@ -534,7 +754,7 @@ pre {
 }
 
 .progress > i {
-  background: var(--foreground);
+  background: var(--primary);
   border-radius: var(--r-pill);
   display: block;
   height: 100%;
@@ -565,8 +785,10 @@ pre {
 
 .stat b {
   display: block;
+  font-family: var(--mono);
   font-size: 22px;
-  font-weight: 650;
+  font-weight: 500;
+  letter-spacing: -0.02em;
   margin-top: 3px;
   font-variant-numeric: tabular-nums;
 }
@@ -821,8 +1043,8 @@ pre {
 }
 
 .chip.warn {
-  background: rgba(245, 158, 11, 0.18);
-  color: #8a5200;
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 
 /* ---------- run history strip ---------- */
@@ -878,7 +1100,7 @@ pre {
 
 .scrim {
   animation: fade-in var(--dur) var(--ease);
-  background: rgb(0 0 0 / 0.4);
+  background: rgb(20 20 19 / 0.42);
   inset: 0;
   position: fixed;
   z-index: 50;
@@ -1193,7 +1415,10 @@ details.disc[open] > summary {
 }
 
 .drawer-head h2 {
-  font-size: 15px;
+  font-family: var(--font-serif);
+  font-size: 19px;
+  font-weight: 400;
+  letter-spacing: -0.015em;
   margin: 0;
 }
 
@@ -1463,8 +1688,8 @@ tbody tr:hover td {
   align-items: center;
   animation: toast-in var(--dur) var(--ease);
   background: var(--popover);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--foreground);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--primary);
   border-radius: var(--r-field);
   box-shadow: var(--shadow-lg);
   display: flex;
@@ -1516,14 +1741,14 @@ tbody tr:hover td {
 /* scrollbars */
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--border) transparent;
+  scrollbar-color: color-mix(in srgb, var(--foreground) 18%, transparent) transparent;
 }
 *::-webkit-scrollbar {
   width: 9px;
   height: 9px;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--border);
+  background: color-mix(in srgb, var(--foreground) 16%, transparent);
   border-radius: var(--r-pill);
 }
 *::-webkit-scrollbar-track {

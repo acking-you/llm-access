@@ -921,7 +921,7 @@ function RunStatus({ status }: { status: string }) {
   if (status === "completed") return <CheckCircle2 size={15} style={{ color: "var(--unban)" }} />;
   if (status === "failed") return <XCircle size={15} style={{ color: "var(--fail)" }} />;
   if (status === "cancelled") return <Ban size={15} style={{ color: "var(--faint)" }} />;
-  return <LoaderCircle size={15} className="spin" style={{ color: "var(--accent)" }} />;
+  return <LoaderCircle size={15} className="spin" style={{ color: "var(--primary)" }} />;
 }
 
 // ---------------------------------------------------------------------------

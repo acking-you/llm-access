@@ -90,10 +90,11 @@ export function CodexFallbackEditor({
   return (
     <section className="fb-summary">
       <div className="fb-summary-head">
-        <span className="fb-brand-icon">
-          <GitBranch size={22} />
+        <span className="fb-brand-icon" aria-hidden="true">
+          <GitBranch size={20} />
         </span>
-        <div>
+        <div className="fb-summary-copy">
+          <div className="fb-eyebrow">FALLBACK ROUTING</div>
           <h3>Fallback 路由编排</h3>
           <p>按请求模型分流，在渠道之间有序回退。</p>
         </div>
@@ -126,7 +127,7 @@ export function CodexFallbackEditor({
         </label>
       )}
       <ReviewChain state={review} onRetry={retryReview} />
-      <h4>推理回退链</h4>
+      <h4 className="fb-summary-subhead">推理回退链</h4>
       <div className="fb-summary-chain">
         <span>
           {`${provider === "kiro" ? "Kiro" : "Codex"} ${graph?.start_from_graph ? "API 入口" : "主账号池"}`}

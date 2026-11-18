@@ -27,6 +27,7 @@ import {
   statusTone,
   text,
 } from "../model";
+import "./monitor.css";
 
 const EVENT_COLUMNS: Column[] = [
   { key: "created_at_ms", label: "时间", render: (row) => <span className="mono small">{formatTime(row.created_at_ms)}</span> },
@@ -34,9 +35,9 @@ const EVENT_COLUMNS: Column[] = [
   { key: "key_name", label: "Key", className: "strong" },
   { key: "model", label: "Model", render: (row) => <span className="mono small">{text(row.model)}</span> },
   { key: "status_code", label: "状态", render: (row) => <Pill tone={numberValue(row.status_code) < 400 ? "success" : "danger"}>{text(row.status_code)}</Pill> },
-  { key: "latency_ms", label: "延迟", render: (row) => <LatencyValue value={row.latency_ms} kind="total" /> },
-  { key: "billable_tokens", label: "Billable", render: (row) => compactNumber(row.billable_tokens) },
-  { key: "bytes_streamed", label: "流量", render: (row) => formatBytes(row.bytes_streamed) },
+  { key: "latency_ms", label: "延迟", className: "num", render: (row) => <LatencyValue value={row.latency_ms} kind="total" /> },
+  { key: "billable_tokens", label: "Billable", className: "num", render: (row) => compactNumber(row.billable_tokens) },
+  { key: "bytes_streamed", label: "流量", className: "num", render: (row) => formatBytes(row.bytes_streamed) },
 ];
 
 export function JournalPage() {
@@ -79,12 +80,12 @@ export function JournalPage() {
   ] as const;
 
   return (
-    <div className="console-page">
+    <div className="console-page console-journal-page">
       <PageHeader
         eyebrow="USAGE PIPELINE"
         title="Usage Journal"
         description="观察热日志写入、Usage Worker 消费、进程内存、文件状态与当前分段中的原始事件。"
-        meta={<><Pill tone={statusTone(worker.state)}>{text(worker.state, "unknown")}</Pill><span>{text(pathValue(status, "cluster.node_id"))} · {text(pathValue(status, "cluster.runtime_role"))}</span></>}
+        meta={<><Pill tone={statusTone(worker.state)}>{text(worker.state, "unknown")}</Pill><span className="mono">{text(pathValue(status, "cluster.node_id"))} · {text(pathValue(status, "cluster.runtime_role"))}</span></>}
         actions={<RefreshButton loading={loading} onClick={() => void load()} />}
       />
 

@@ -45,8 +45,8 @@ function kiroColumns(defaultModelId: string): Column[] {
     { key: "model_id", label: "Model", className: "strong", render: (row) => <><span className="mono">{text(row.model_id)}</span>{row.model_id === defaultModelId ? <> <Pill tone="info">default</Pill></> : null}</> },
     { key: "model_name", label: "显示名" },
     { key: "model_provider", label: "Provider" },
-    { key: "rate_multiplier", label: "计费倍率", render: (row) => row.rate_multiplier == null ? "—" : `${text(row.rate_multiplier)} × ${text(row.rate_unit, "")}` },
-    { key: "max_input_tokens", label: "上下文 / 输出", render: (row) => `${row.max_input_tokens == null ? "—" : compactNumber(row.max_input_tokens)} / ${row.max_output_tokens == null ? "—" : compactNumber(row.max_output_tokens)}` },
+    { key: "rate_multiplier", label: "计费倍率", className: "num", render: (row) => row.rate_multiplier == null ? "—" : `${text(row.rate_multiplier)} × ${text(row.rate_unit, "")}` },
+    { key: "max_input_tokens", label: "上下文 / 输出", className: "num", render: (row) => `${row.max_input_tokens == null ? "—" : compactNumber(row.max_input_tokens)} / ${row.max_output_tokens == null ? "—" : compactNumber(row.max_output_tokens)}` },
     {
       key: "covered_by",
       label: "路由",
@@ -142,7 +142,7 @@ export function ModelCatalogSyncPanel(props: { provider: ModelCatalogProvider; o
         </InlineNotice>
       ) : null}
       {props.collapsible
-        ? <details><summary>查看上游目录（{models.length} 个模型）</summary>{table}</details>
+        ? <details className="console-catalog-disclosure"><summary>查看上游目录（{models.length} 个模型）</summary>{table}</details>
         : table}
     </Panel>
   );

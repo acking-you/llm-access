@@ -1,3 +1,4 @@
+import "./editorial-pages.css";
 import { useCallback, useEffect, useState } from "react";
 import {
   ErrorNotice,

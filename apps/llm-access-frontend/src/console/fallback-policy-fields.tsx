@@ -46,6 +46,7 @@ export function NumberField({
   return (
     <Field label={label} hint={hint}>
       <input
+        className="fb-mono-input"
         aria-label={label}
         type="number"
         min={min}
@@ -183,6 +184,7 @@ function StatusCodes({
   return (
     <Field label={label} hint={hint}>
       <input
+        className="fb-mono-input"
         aria-label={label}
         value={value}
         aria-invalid={parseStatusCodes(value) === null}

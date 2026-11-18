@@ -29,8 +29,8 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const history = asObject(diagnostics.kiro_session_history);
   const lineage = asObject(diagnostics.kiro_session_lineage);
   const persistenceError = text(routing.persistence_error, text(session.persistence_error, text(lineage.error, text(history.error, ""))));
-  return <section className="console-detail-section">
-    <h3>Kiro 会话与缓存路由</h3>
+  return <section className="console-usage-section console-detail-section">
+    <div className="console-section-head"><h3>Kiro 会话与缓存路由</h3></div>
     <KeyValueGrid items={[
       { label: "思维模式", value: text(reasoning.thinking_type) },
       { label: "策略应用后 effort", value: text(reasoning.policy_effort) },
@@ -58,7 +58,7 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
       <span>根会话指纹</span><CopyValue value={session.root_hash} label="根会话指纹" />
     </div>
     <p className="console-muted">负载按当前服务进程内的上游账号身份共享，采样于本次路由占位之后、发送之前。会话指纹按 Key 隔离。前缀命中是按账号、模型计算的本地估算；实际缓存和积分以服务端返回的 Usage 为准。</p>
-    {attempts.length > 1 ? <ol>{attempts.map((attempt, index) => <li key={index}>
+    {attempts.length > 1 ? <ol className="console-session-attempts">{attempts.map((attempt, index) => <li key={index}>
       {decisions[text(attempt.decision, "")] ?? text(attempt.decision)} · {text(attempt.selected_account)}
       {attempt.fallback_reason ? ` · ${reasons[text(attempt.fallback_reason, "")] ?? text(attempt.fallback_reason)}` : ""}
       {` · 等待 ${formatDuration(attempt.wait_ms)}`}

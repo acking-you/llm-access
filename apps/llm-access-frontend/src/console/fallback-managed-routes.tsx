@@ -104,10 +104,11 @@ export function ManagedRoutesFields({
       ) : (
         <>
           {node.models.some((rule) => rule.upstream_model !== null) && (
-            <div className="fb-preview-note">
-              独立路由使用下面的模型，需要先清空已有上游别名。
+            <div className="fb-preview-note fb-warn-note">
+              <span>独立路由使用下面的模型，需要先清空已有上游别名。</span>
               <button
                 type="button"
+                className="fb-outline-button"
                 onClick={() =>
                   onChange({
                     models: node.models.map((rule) => ({

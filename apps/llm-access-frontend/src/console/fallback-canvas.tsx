@@ -84,19 +84,57 @@ export function FallbackCanvas({
               markerHeight="6"
               orient="auto"
             >
-              <path d="M 0 0 L 10 5 L 0 10 z" />
+              <path
+                className="fb-marker-default"
+                d="M 0 0 L 10 5 L 0 10 z"
+                fill="var(--border-strong)"
+              />
+            </marker>
+            <marker
+              id="fb-arrow-active"
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto"
+            >
+              <path
+                className="fb-marker-active"
+                d="M 0 0 L 10 5 L 0 10 z"
+                fill="var(--primary)"
+              />
             </marker>
           </defs>
-          {wire.draft && <path className="fb-draft-wire" d={wire.draft} />}
-          {paths.map((path) => (
+          {wire.draft && (
             <path
-              key={`${path.from}:${path.to}`}
-              d={path.d}
-              markerEnd="url(#fb-arrow)"
+              className="fb-draft-wire"
+              d={wire.draft}
+              stroke="var(--primary)"
+              markerEnd="url(#fb-arrow-active)"
             />
-          ))}
+          )}
+          {paths.map((path) => {
+            const activeWire =
+              connectFrom === path.from ||
+              (!selected &&
+                (stageSelection === path.from || stageSelection === path.to));
+            return (
+              <path
+                key={`${path.from}:${path.to}`}
+                className={activeWire ? "fb-wire-active" : undefined}
+                d={path.d}
+                stroke={activeWire ? "var(--primary)" : "var(--border-strong)"}
+                markerEnd={
+                  activeWire ? "url(#fb-arrow-active)" : "url(#fb-arrow)"
+                }
+              />
+            );
+          })}
         </svg>
-        <div className="fb-primary">
+        <div
+          className={`fb-primary ${connectFrom === API_ENTRY ? "selected" : ""}`}
+        >
           <span className="fb-node-kicker">API REQUEST · 请求入口</span>
           <strong>{entryLabel}</strong>
           <small>从连接的节点开始，可优先选择任意服务</small>
