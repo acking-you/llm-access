@@ -885,6 +885,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let mut first_output_timed_out = false;
             let failure = loop {
                 let item = tokio::select! {
+                    biased;
                     () = async {
                         if let Some(deadline) = first_output_deadline {
                             tokio::time::sleep_until(deadline).await;
@@ -893,8 +894,8 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                         first_output_timed_out = true;
                         break (504, KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE.into());
                     }
-                    item = chunks.next() => item,
                     _ = heartbeat.tick() => { yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n")); continue; }
+                    item = chunks.next() => item,
                 };
                 let Some(item) = item else {
                     if attempt.completed() { return; }
@@ -1144,7 +1145,9 @@ impl ControlStore for ChainStore {
                             && super::codex_dispatch::retry::immediate_fallback_status(status))
                         { "account" } else { "next_layer" },
                 });
-                if event.status_code < 400 || event.status_code == 499 {
+                let timeout_placeholder =
+                    failure.first_output_timed_out && diagnostics["codex_chain_synthetic"] == true;
+                if event.status_code < 400 || event.status_code == 499 || timeout_placeholder {
                     event.status_code = i64::from(status);
                     event.error_message = Some(failure.message.clone());
                     event.error_class = Some(

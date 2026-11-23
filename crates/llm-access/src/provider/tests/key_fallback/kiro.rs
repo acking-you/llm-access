@@ -392,6 +392,7 @@ async fn kiro_first_output_deadline_advances_past_hidden_thinking() {
     assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
     let attempts = request_attempts(&events[0]);
     assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[0]["account_name"], "kiro-a");
     assert_eq!(attempts[0]["error_class"], "kiro_first_output_timeout");
     assert_eq!(attempts[0]["downstream_disconnect"], false);
     assert_eq!(

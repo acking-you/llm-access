@@ -837,65 +837,69 @@ pub async fn stream_kiro_upstream_response(
     )
     .await;
     let status = response.status;
-    let body_stream = stream! {
-        let KiroResponseContext {
-            decision_pool,
-            key,
-            route,
-            public_path,
-            model,
-            response_model,
+    let KiroResponseContext {
+        decision_pool,
+        key,
+        route,
+        public_path,
+        model,
+        response_model,
+        request_input_tokens,
+        thinking_enabled,
+        hidden_thinking_enabled,
+        tool_name_map,
+        structured_output_tool_name,
+        empty_response_retry_enabled,
+        truncated_response_retry_enabled,
+        stream_error_retry_enabled,
+        moderation_gate,
+        moderation_session_id,
+        refusal_attempt,
+        client_request_body,
+        route_store,
+        rpm_limiter,
+        upstream_url,
+        upstream_request_body,
+        cache_ctx,
+        policy_fallback,
+        control_store,
+        kiro_cache_simulator,
+        usage_meta,
+        affinity_update,
+        kiro_request_scheduler,
+        _key_permit,
+        _account_permit,
+    } = ctx;
+    let stream_model = model.clone();
+    let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
+    let system_prompt_token_offset = cache_ctx.system_prompt_token_offset;
+    let guard = KiroStreamRecordGuard {
+        control_store,
+        key,
+        route,
+        endpoint: public_path,
+        model,
+        status,
+        cache_ctx,
+        usage_meta,
+        stream_ctx: StreamContext::new_with_thinking_visibility(
+            &stream_model,
             request_input_tokens,
             thinking_enabled,
             hidden_thinking_enabled,
             tool_name_map,
             structured_output_tool_name,
-            empty_response_retry_enabled,
-            truncated_response_retry_enabled,
-            stream_error_retry_enabled,
-            moderation_gate,
-            moderation_session_id,
-            refusal_attempt,
-            client_request_body,
-            route_store,
-            rpm_limiter,
-            upstream_url,
-            upstream_request_body,
-            cache_ctx,
-            policy_fallback,
-            control_store,
-            kiro_cache_simulator,
-            usage_meta,
-            affinity_update,
-            kiro_request_scheduler,
-            _key_permit,
-            _account_permit,
-        } = ctx;
-        let stream_model = model.clone();
-        let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
-        let system_prompt_token_offset = cache_ctx.system_prompt_token_offset;
-        let mut guard = KiroStreamRecordGuard {
-            control_store,
-            key,
-            route,
-            endpoint: public_path,
-            model,
-            status,
-            cache_ctx,
-            usage_meta,
-            stream_ctx: StreamContext::new_with_thinking_visibility(
-                &stream_model,
-                request_input_tokens,
-                thinking_enabled,
-                hidden_thinking_enabled,
-                tool_name_map,
-                structured_output_tool_name,
-            )
-            .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
-            .with_system_prompt_token_offset(system_prompt_token_offset),
-            state: StreamRecordState::Pending,
-            record_committed: false,
-        };
+        )
+        .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
+        .with_system_prompt_token_offset(system_prompt_token_offset),
+        state: StreamRecordState::Pending,
+        record_committed: false,
+    };
+    // The relay can discard the body before polling its first native frame.
+    // Install usage ownership now so that path records the upstream account.
+    let body_stream = stream! {
+        let mut guard = guard;
+        let _permits = (_key_permit, _account_permit);
         let mut initial_events_sent = false;
         // Native recovery happens below the outer fallback relay. It must obey
         // the same output boundary or it can duplicate already forwarded text.
