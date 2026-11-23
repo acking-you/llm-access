@@ -1735,6 +1735,9 @@ async fn dispatch_kiro_inner(
     }
     if payload.stream
         && hosted_search.is_none()
+        // Some managed fallback models require reasoning. An explicit opt-out
+        // keeps the native stream under its ordinary upstream deadlines.
+        && payload.thinking.as_ref().is_none_or(|thinking| thinking.thinking_type != "disabled")
         && automatic
             .as_ref()
             .is_some_and(|request| request.next_layer_available)
