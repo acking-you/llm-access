@@ -82,6 +82,8 @@ use super::{
     kiro_summary::extract_last_message_from_kiro_messages,
     kiro_timeout::{
         record_kiro_headers_timeout, record_kiro_timeout, KiroTimeoutDiagnostic,
+        KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE, KIRO_FIRST_OUTPUT_TIMEOUT_REASON,
+        KIRO_HEADERS_TIMEOUT_REASON, KIRO_NATIVE_FIRST_OUTPUT_BUDGET,
         KIRO_STREAM_IDLE_TIMEOUT_REASON,
     },
     kiro_usage::{
@@ -127,11 +129,16 @@ pub(super) struct KiroLevelRetries {
     credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
+    first_output_deadline: std::sync::OnceLock<tokio::time::Instant>,
     account_rate_limit_retries: AtomicU64,
     account_same_retries: AtomicU64,
 }
 
 impl KiroLevelRetries {
+    pub(super) fn first_output_deadline(&self) -> Option<tokio::time::Instant> {
+        self.first_output_deadline.get().copied()
+    }
+
     fn try_rate_limit_retry(&self) -> Option<u64> {
         // Retry decisions are sequential on the Kiro request path. Preserve
         // three 429 retries per account while charging each actual retry
@@ -1726,6 +1733,24 @@ async fn dispatch_kiro_inner(
     if let Some(diagnostics) = &thinking_guard_diagnostics {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
+    if payload.stream
+        && hosted_search.is_none()
+        && automatic
+            .as_ref()
+            .is_some_and(|request| request.next_layer_available)
+        && key
+            .codex_fallback
+            .graph
+            .as_ref()
+            .is_none_or(|graph| graph.continue_after_stream_failure)
+    {
+        // One budget covers native selection, generation retries, and the
+        // stream prelude. Admission and moderation have already succeeded.
+        usage_meta
+            .kiro_level_retries
+            .first_output_deadline
+            .get_or_init(|| tokio::time::Instant::now() + KIRO_NATIVE_FIRST_OUTPUT_BUDGET);
+    }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let mut capability_failures = Vec::new();
@@ -2968,8 +2993,12 @@ async fn peek_kiro_stream(
     // most one second; normal 300-second routes hand the body to the relay
     // after at most one second so SSE keep-alives can reach the client.
     const PREFETCH_GRACE: Duration = Duration::from_secs(1);
-    let deadline = started_at
+    let prefetch_deadline = started_at
         + if watchdog_enabled { stream_idle_timeout.min(PREFETCH_GRACE) } else { PREFETCH_GRACE };
+    let deadline = usage_meta
+        .kiro_level_retries
+        .first_output_deadline()
+        .map_or(prefetch_deadline, |deadline| deadline.min(prefetch_deadline));
     loop {
         let chunk_result = match tokio::time::timeout_at(deadline, body_stream.next()).await {
             Ok(Some(chunk_result)) => chunk_result,
@@ -2980,7 +3009,11 @@ async fn peek_kiro_stream(
                     Err(KiroStreamPeekError::Incomplete)
                 };
             },
-            Err(_) if !watchdog_enabled || stream_idle_timeout > PREFETCH_GRACE => {
+            Err(_)
+                if deadline < prefetch_deadline
+                    || !watchdog_enabled
+                    || stream_idle_timeout > PREFETCH_GRACE =>
+            {
                 return Ok(KiroPeekedStream {
                     status,
                     buffered_prefix: Bytes::from(buffered_prefix),
@@ -3659,15 +3692,45 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
     request_body: &[u8],
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
-    call_kiro_generate_for_route_inner(
+    let deadline = usage_meta.kiro_level_retries.first_output_deadline();
+    let generation = call_kiro_generate_for_route_inner(
         route,
         route_store,
         rpm_limiter,
         upstream_url,
         request_body,
         usage_meta,
-    )
-    .await
+    );
+    let Some(deadline) = deadline else {
+        return generation.await;
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => {}
+        result = generation => return result,
+    }
+    record_kiro_timeout(usage_meta, KiroTimeoutDiagnostic {
+        phase: "native_dispatch",
+        reason: KIRO_FIRST_OUTPUT_TIMEOUT_REASON,
+        attempt: usize::try_from(
+            usage_meta
+                .kiro_level_retries
+                .accounts_attempted
+                .load(Ordering::Relaxed),
+        )
+        .unwrap_or(usize::MAX)
+        .max(1),
+        timeout_ms: KIRO_NATIVE_FIRST_OUTPUT_BUDGET.as_millis() as u64,
+        received_output_tokens: 0,
+        attempt_received_output_tokens: 0,
+        retry_action: "next_layer",
+    });
+    usage_meta.capture_error_class(KIRO_FIRST_OUTPUT_TIMEOUT_REASON);
+    Err(KiroRouteFailure::synthetic(
+        StatusCode::GATEWAY_TIMEOUT,
+        KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE.into(),
+        KiroRouteFailureKind::NextLayer,
+    ))
 }
 
 pub(super) async fn call_kiro_classifier_once(
@@ -3780,13 +3843,24 @@ async fn call_kiro_generate_for_route_inner(
             Err(err) => {
                 let headers_timeout = is_kiro_upstream_headers_timeout(&err);
                 if headers_timeout {
-                    let will_retry = attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
+                    let has_model_successor = usage_meta
+                        .kiro_level_retries
+                        .first_output_deadline()
+                        .is_some();
+                    let will_retry = !has_model_successor
+                        && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                         && usage_meta.kiro_same_account_retry_available();
                     record_kiro_headers_timeout(
                         usage_meta,
                         route.upstream_headers_timeout_ms,
                         attempt + 1,
-                        if will_retry { "same_account" } else { "route_failure" },
+                        if has_model_successor {
+                            "next_layer"
+                        } else if will_retry {
+                            "same_account"
+                        } else {
+                            "route_failure"
+                        },
                     );
                     tracing::warn!(
                         account_name = %route.account_name,
@@ -3796,6 +3870,14 @@ async fn call_kiro_generate_for_route_inner(
                         timeout_ms = route.upstream_headers_timeout_ms,
                         "Kiro upstream did not return HTTP response headers before the deadline"
                     );
+                    if has_model_successor {
+                        usage_meta.capture_error_class(KIRO_HEADERS_TIMEOUT_REASON);
+                        return Err(KiroRouteFailure::synthetic(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            err.to_string(),
+                            KiroRouteFailureKind::NextLayer,
+                        ));
+                    }
                 }
                 last_failure = Some(KiroRouteFailure::synthetic(
                     if headers_timeout {
@@ -4399,8 +4481,11 @@ fn prefer_saved_kiro_rate_limit(
     failure: KiroRouteFailure,
     last_upstream_rate_limit: &Option<Bytes>,
 ) -> KiroRouteFailure {
-    if let Some(body) = last_upstream_rate_limit.clone() {
-        return kiro_saved_upstream_rate_limit_failure(body);
+    if let Some(body) = last_upstream_rate_limit
+        .as_ref()
+        .filter(|_| !matches!(failure.kind, KiroRouteFailureKind::NextLayer))
+    {
+        return kiro_saved_upstream_rate_limit_failure(body.clone());
     }
     failure
 }
@@ -4468,7 +4553,7 @@ pub(super) async fn should_failover_after_kiro_route_failure(
             exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);
             has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },
-        KiroRouteFailureKind::Fatal => false,
+        KiroRouteFailureKind::NextLayer | KiroRouteFailureKind::Fatal => false,
     }
 }
 pub fn account_names_for_kiro_routing_identity(

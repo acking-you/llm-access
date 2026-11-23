@@ -11,6 +11,7 @@ enum Fault {
     HeadersTimeout,
     StreamTimeout,
     ThinkingTimeout,
+    HiddenThinkingStall,
     PartialText,
     PartialTool,
     TextTruncated,
@@ -56,10 +57,27 @@ async fn fixture_response(fault: Fault) -> Response {
                     )));
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                yield Ok(Bytes::from(kiro_event_frame("metadataEvent", &json!({
-                    "stopReason":"REFUSAL",
-                    "stopDetails":{"refusal":{"category":"content_filter"}},
-                }))));
+                yield Ok(Bytes::from(kiro_eventstream_body(vec![
+                    kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+                    kiro_event_frame("metadataEvent", &json!({
+                        "stopReason":"REFUSAL",
+                        "stopDetails":{"refusal":{"category":"content_filter"}},
+                        "tokenUsage":{"uncachedInputTokens":10,"outputTokens":2}
+                    })),
+                ])));
+            };
+            (
+                [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        },
+        Fault::HiddenThinkingStall => {
+            let stream = async_stream::stream! {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
+                    "reasoningContentEvent", &json!({"text":"hidden reasoning"}),
+                )));
+                std::future::pending::<()>().await;
             };
             (
                 [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
@@ -201,7 +219,8 @@ async fn exercise_with_targets(
     let mut route = static_kiro_route();
     route.model_name_map_json = r#"{"claude-opus-5.5":"claude-opus-4-6"}"#.into();
     route.upstream_headers_timeout_ms = 50;
-    route.stream_idle_timeout_ms = 50;
+    route.stream_idle_timeout_ms =
+        if matches!(fault, Fault::HiddenThinkingStall) { 60_000 } else { 50 };
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
@@ -217,7 +236,12 @@ async fn exercise_with_targets(
             .body(Body::from(
                 json!({"model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
             "system":"x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.",
-            "thinking":{"type":"adaptive"}, "messages":[{"role":"user","content":"hello"}]})
+            "thinking":if matches!(fault,Fault::HiddenThinkingStall) {
+                json!({"type":"adaptive","display":"omitted"})
+            } else {
+                json!({"type":"adaptive"})
+            },
+            "messages":[{"role":"user","content":"hello"}]})
                 .to_string(),
             ))
             .expect("request")
@@ -229,6 +253,13 @@ async fn exercise_with_targets(
     .await
     .expect("bounded request");
     let status = response.status().as_u16();
+    if matches!(fault, Fault::HiddenThinkingStall) {
+        // The native deadline has already started. Expire it independently of
+        // the longer stream-idle watchdog.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+    }
     let body =
         tokio::time::timeout(Duration::from_secs(10), to_bytes(response.into_body(), 1024 * 1024))
             .await
@@ -279,25 +310,29 @@ async fn exercise_with_targets(
 #[tokio::test]
 async fn kiro_upstream_refusal_advances_the_chain_without_banning_on_success() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for stream in [false, true] {
-        for fault in [Fault::Refusal, Fault::LateRefusal] {
-            let (status, body, calls, count, events) = exercise(fault, true, stream).await;
-            assert_eq!(status, 200, "{fault:?}: {body}");
-            assert_eq!(count, 1, "a content refusal must not rotate native accounts");
-            assert_eq!(calls.len(), 2, "both configured fallback targets must run");
-            assert!(!body.contains("discarded native answer"), "{body}");
-            assert!(!body.contains("permission_error"), "{body}");
-            assert_eq!(events[0].status_code, 200);
-            assert!(!events[0].session_blocked);
-            let attempts = request_attempts(&events[0]);
-            assert_eq!(attempts.len(), 3);
-            assert_eq!(attempts[0]["status_code"], 403);
-            assert_eq!(attempts[1]["status_code"], 503);
-            assert_eq!(attempts[2]["status_code"], 200);
-            if stream {
-                assert_eq!(body.matches("event: message_start").count(), 1);
-                assert_eq!(body.matches("event: message_stop").count(), 1);
-            }
+    for (fault, stream) in
+        [(Fault::Refusal, false), (Fault::Refusal, true), (Fault::LateRefusal, false)]
+    {
+        let (status, body, calls, count, events) = exercise(fault, true, stream).await;
+        assert_eq!(status, 200, "{fault:?}: {body}");
+        assert_eq!(count, 1, "a content refusal must not rotate native accounts");
+        assert_eq!(calls.len(), 2, "both configured fallback targets must run");
+        assert!(!body.contains("discarded native answer"), "{body}");
+        assert!(!body.contains("permission_error"), "{body}");
+        assert_eq!(events[0].status_code, 200);
+        assert!(!events[0].session_blocked);
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0]["status_code"], 403);
+        if matches!(fault, Fault::Refusal) && stream {
+            assert_eq!(attempts[0]["credit_usage"], "0.25");
+            assert_eq!(attempts[0]["output_tokens"], 2);
+        }
+        assert_eq!(attempts[1]["status_code"], 503);
+        assert_eq!(attempts[2]["status_code"], 200);
+        if stream {
+            assert_eq!(body.matches("event: message_start").count(), 1);
+            assert_eq!(body.matches("event: message_stop").count(), 1);
         }
     }
 }
@@ -305,34 +340,65 @@ async fn kiro_upstream_refusal_advances_the_chain_without_banning_on_success() {
 #[tokio::test]
 async fn kiro_upstream_refusal_bans_only_after_the_fallback_chain_fails() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for stream in [false, true] {
-        for fault in [Fault::Refusal, Fault::LateRefusal] {
-            let (_, body, calls, count, events) =
-                exercise_with_targets(fault, true, stream, TargetFixture {
-                    first_status: 503,
-                    second_status: 502,
-                    ..Default::default()
-                })
-                .await;
-            assert_eq!(count, 1);
-            assert_eq!(calls.len(), 2, "the native refusal must not stop the chain: {body}");
-            assert!(!body.contains("discarded native answer"));
-            assert!(events[0].status_code >= 400);
-            assert!(events[0].session_blocked);
-            let diagnostics: Value = serde_json::from_str(
-                events[0]
-                    .routing_diagnostics_json
-                    .as_deref()
-                    .expect("diagnostics"),
-            )
-            .expect("JSON");
-            assert_eq!(
-                diagnostics["kiro_upstream_refusal_ban"]["committed_after_chain_failure"],
-                true
-            );
-            assert_eq!(request_attempts(&events[0]).len(), 3);
-        }
+    for (fault, stream) in
+        [(Fault::Refusal, false), (Fault::Refusal, true), (Fault::LateRefusal, false)]
+    {
+        let (_, body, calls, count, events) =
+            exercise_with_targets(fault, true, stream, TargetFixture {
+                first_status: 503,
+                second_status: 502,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(count, 1);
+        assert_eq!(calls.len(), 2, "the native refusal must not stop the chain: {body}");
+        assert!(!body.contains("discarded native answer"));
+        assert!(events[0].status_code >= 400);
+        assert!(events[0].session_blocked);
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("JSON");
+        assert_eq!(diagnostics["kiro_upstream_refusal_ban"]["committed_after_chain_failure"], true);
+        assert_eq!(request_attempts(&events[0]).len(), 3);
     }
+}
+
+#[tokio::test]
+async fn kiro_refusal_after_emitted_output_terminates_that_stream() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (_, body, calls, count, events) = exercise(Fault::LateRefusal, true, true).await;
+    assert_eq!(count, 1);
+    assert!(calls.is_empty());
+    assert!(body.contains("discarded native answer"), "{body}");
+    assert!(body.contains("permission_error"), "{body}");
+    assert!(!body.contains("event: message_stop"), "{body}");
+    assert_eq!(events[0].status_code, 403);
+    assert!(events[0].session_blocked);
+    assert_eq!(request_attempts(&events[0]).len(), 1);
+}
+
+#[tokio::test]
+async fn kiro_first_output_deadline_advances_past_hidden_thinking() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (_, body, calls, count, events) = exercise(Fault::HiddenThinkingStall, true, true).await;
+    assert_eq!(count, 1);
+    assert_eq!(calls.len(), 2);
+    assert!(!body.contains("hidden reasoning"), "{body}");
+    assert_eq!(body.matches("event: message_start").count(), 1, "{body}");
+    assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(attempts[0]["status_code"], 504);
+    assert_eq!(attempts[0]["error_class"], "kiro_first_output_timeout");
+    assert_eq!(attempts[0]["downstream_disconnect"], false);
+    assert_eq!(
+        attempts[0]["routing_diagnostics_json"]["kiro_timeouts"]["events"][0]["phase"],
+        "response_first_content"
+    );
+    assert_eq!(events[0].status_code, 200);
 }
 
 #[tokio::test]
@@ -424,10 +490,7 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
             primary_count,
             if matches!(fault, Fault::Http(429, _)) {
                 4
-            } else if matches!(
-                fault,
-                Fault::HeadersTimeout | Fault::StreamTimeout | Fault::Http(502 | 503, _)
-            ) {
+            } else if matches!(fault, Fault::StreamTimeout | Fault::Http(502 | 503, _)) {
                 3
             } else {
                 1
@@ -462,6 +525,15 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
         let attempts = request_attempts(&events[0]);
         assert_eq!(attempts.len(), 3, "{attempts:?}");
         assert!(attempts[0]["status_code"].as_u64().expect("status") >= 400);
+        if matches!(fault, Fault::HeadersTimeout) {
+            assert_eq!(attempts[0]["status_code"], 504);
+            assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 0);
+            assert_eq!(
+                attempts[0]["routing_diagnostics_json"]["kiro_timeouts"]["events"][0]
+                    ["retry_action"],
+                "next_layer"
+            );
+        }
         assert_eq!(attempts[1]["status_code"], 503);
         assert_eq!(attempts[2]["status_code"], 200);
     }

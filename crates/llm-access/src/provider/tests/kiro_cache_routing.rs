@@ -184,6 +184,52 @@ async fn cache_first_rotates_after_bounded_wait_and_records_cause() {
 }
 
 #[tokio::test]
+async fn cache_first_caps_preferred_wait_before_selecting_a_ready_account() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
+    let affinity = KiroSessionAffinity::from_env();
+    let key = KiroSessionAffinity::binding_key("key", "busy-root", "opus");
+    affinity.bind(&key, None, "beta").await.expect("binding");
+    let routes = vec![
+        kiro_route_for_selection("alpha", "alpha", 90.0, None),
+        kiro_route_for_selection("beta", "beta", 10.0, None),
+    ];
+    let _held = scheduler
+        .try_acquire("beta", 1, 0, Instant::now())
+        .expect("held lease");
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let mut meta = usage_meta_for_retry_test();
+    let (route, _permit) = tokio::time::timeout(
+        Duration::from_secs(4),
+        CacheRouter {
+            affinity: &affinity,
+            scheduler: &scheduler,
+            ranker: &ranker,
+            simulator: None,
+            rpm: None,
+        }
+        .select_with_budget(
+            CacheRouteInput {
+                low_load: true,
+                key_id: "key",
+                root: "busy-root",
+                model: "opus",
+                routes: &routes,
+                failed: &HashSet::new(),
+                groups: None,
+                conversion: None,
+                auxiliary: false,
+            },
+            &mut meta,
+            Duration::from_secs(30),
+        ),
+    )
+    .await
+    .expect("preferred wait must fit the latency limit")
+    .expect("ready alternate account");
+    assert_eq!(route.account_name, "alpha");
+}
+
+#[tokio::test]
 async fn cache_first_prefers_warm_account_and_mcp_never_overwrites_main_binding() {
     let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
     let affinity = KiroSessionAffinity::from_env();

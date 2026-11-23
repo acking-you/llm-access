@@ -11,6 +11,11 @@ use super::ProviderUsageMetadata;
 
 const MAX_TIMEOUT_EVENTS: usize = 32;
 
+pub(super) const KIRO_NATIVE_FIRST_OUTPUT_BUDGET: Duration = Duration::from_secs(20);
+pub(super) const KIRO_FIRST_OUTPUT_TIMEOUT_REASON: &str = "kiro_first_output_timeout";
+pub(super) const KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE: &str =
+    "AWS Bedrock did not produce the first client-visible event before the fallback deadline";
+
 pub(super) const KIRO_HEADERS_TIMEOUT_REASON: &str = "upstream_headers_timeout";
 pub(super) const KIRO_STREAM_IDLE_TIMEOUT_REASON: &str = "stream_idle_timeout";
 
@@ -180,11 +185,17 @@ pub(super) fn record_kiro_timeout(
         .routing_diagnostics_json
         .as_deref()
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    let mut timeout = diagnostics
-        .remove("kiro_timeouts")
-        .and_then(|value| value.as_object().cloned())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    append_kiro_timeout(&mut diagnostics, event);
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
+}
+
+pub(super) fn append_kiro_timeout(diagnostics: &mut Value, event: KiroTimeoutDiagnostic<'_>) {
+    let mut timeout = diagnostics["kiro_timeouts"]
+        .take()
+        .as_object()
+        .cloned()
         .unwrap_or_default();
     let count = timeout.get("count").and_then(Value::as_u64).unwrap_or(0);
     let mut events = timeout
@@ -205,8 +216,7 @@ pub(super) fn record_kiro_timeout(
     }
     timeout.insert("count".to_string(), json!(count.saturating_add(1)));
     timeout.insert("events".to_string(), Value::Array(events));
-    diagnostics.insert("kiro_timeouts".to_string(), Value::Object(timeout));
-    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
+    diagnostics["kiro_timeouts"] = Value::Object(timeout);
 }
 
 pub(super) fn record_kiro_headers_timeout(
