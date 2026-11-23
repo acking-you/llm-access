@@ -152,8 +152,10 @@ Compaction requires a node whose protocol actually supports the compact endpoint
   20 seconds after admission for native account selection, transport retries, and
   the first output. An upstream headers timeout sends the request to the successor
   without another native headers attempt. Hidden reasoning and heartbeats leave
-  the first-output clock running. With a busy preferred account, cache-first
-  selection spends at most two seconds on affinity before trying other accounts.
+  the first-output clock running. Requests with thinking explicitly disabled use
+  the native upstream deadlines because a fallback model may require reasoning.
+  With a busy preferred account, cache-first selection spends at most two
+  seconds on affinity before trying other accounts.
 
 ## Managed routes inside a node
 

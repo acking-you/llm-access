@@ -12,6 +12,7 @@ enum Fault {
     StreamTimeout,
     ThinkingTimeout,
     HiddenThinkingStall,
+    DisabledThinkingThenLateText,
     PartialText,
     PartialTool,
     TextTruncated,
@@ -72,12 +73,19 @@ async fn fixture_response(fault: Fault) -> Response {
             )
                 .into_response()
         },
-        Fault::HiddenThinkingStall => {
+        Fault::HiddenThinkingStall | Fault::DisabledThinkingThenLateText => {
             let stream = async_stream::stream! {
                 yield Ok::<Bytes, std::io::Error>(Bytes::from(kiro_event_frame(
                     "reasoningContentEvent", &json!({"text":"hidden reasoning"}),
                 )));
-                std::future::pending::<()>().await;
+                if matches!(fault, Fault::HiddenThinkingStall) {
+                    std::future::pending::<()>().await;
+                }
+                tokio::time::sleep(Duration::from_secs(21)).await;
+                yield Ok(Bytes::from(kiro_eventstream_body(vec![
+                    kiro_event_frame("assistantResponseEvent", &json!({"content":"native success"})),
+                    kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})),
+                ])));
             };
             (
                 [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
@@ -219,8 +227,9 @@ async fn exercise_with_targets(
     let mut route = static_kiro_route();
     route.model_name_map_json = r#"{"claude-opus-5.5":"claude-opus-4-6"}"#.into();
     route.upstream_headers_timeout_ms = 50;
-    route.stream_idle_timeout_ms =
-        if matches!(fault, Fault::HiddenThinkingStall) { 60_000 } else { 50 };
+    let delayed_first_output =
+        matches!(fault, Fault::HiddenThinkingStall | Fault::DisabledThinkingThenLateText);
+    route.stream_idle_timeout_ms = if delayed_first_output { 60_000 } else { 50 };
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
@@ -236,10 +245,10 @@ async fn exercise_with_targets(
             .body(Body::from(
                 json!({"model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
             "system":"x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.",
-            "thinking":if matches!(fault,Fault::HiddenThinkingStall) {
-                json!({"type":"adaptive","display":"omitted"})
-            } else {
-                json!({"type":"adaptive"})
+            "thinking":match fault {
+                Fault::HiddenThinkingStall => json!({"type":"adaptive","display":"omitted"}),
+                Fault::DisabledThinkingThenLateText => json!({"type":"disabled"}),
+                _ => json!({"type":"adaptive"}),
             },
             "messages":[{"role":"user","content":"hello"}]})
                 .to_string(),
@@ -253,11 +262,10 @@ async fn exercise_with_targets(
     .await
     .expect("bounded request");
     let status = response.status().as_u16();
-    if matches!(fault, Fault::HiddenThinkingStall) {
-        // The native deadline has already started. Expire it independently of
-        // the longer stream-idle watchdog.
+    if delayed_first_output {
+        // Cross the first-output deadline while staying inside the idle budget.
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::advance(Duration::from_secs(22)).await;
         tokio::time::resume();
     }
     let body =
@@ -400,6 +408,21 @@ async fn kiro_first_output_deadline_advances_past_hidden_thinking() {
         "response_first_content"
     );
     assert_eq!(events[0].status_code, 200);
+}
+
+#[tokio::test]
+async fn kiro_disabled_thinking_keeps_waiting_for_native_output() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, body, calls, count, events) =
+        exercise(Fault::DisabledThinkingThenLateText, true, true).await;
+    assert_eq!(status, 200);
+    assert_eq!(count, 1);
+    assert!(calls.is_empty());
+    assert!(body.contains("native success"), "{body}");
+    assert!(!body.contains("hidden reasoning"), "{body}");
+    assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
+    assert_eq!(events[0].status_code, 200);
+    assert_eq!(request_attempts(&events[0]).len(), 1);
 }
 
 #[tokio::test]
