@@ -23,7 +23,13 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{
-    codex_dispatch::graph_plan::Segment, errors::summarize_error_bytes, ProviderDispatchDeps,
+    codex_dispatch::graph_plan::Segment,
+    errors::summarize_error_bytes,
+    kiro_timeout::{
+        append_kiro_timeout, KiroTimeoutDiagnostic, KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE,
+        KIRO_FIRST_OUTPUT_TIMEOUT_REASON, KIRO_NATIVE_FIRST_OUTPUT_BUDGET,
+    },
+    ProviderDispatchDeps,
 };
 
 pub(super) mod kiro;
@@ -869,30 +875,29 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     let body = async_stream::stream! {
         let mut body = body;
         let mut prelude_keepalive_sent = false;
+        let first_output_deadline = pending.segment.is_native()
+            .then(|| pending.automatic.kiro_level_retries.first_output_deadline())
+            .flatten();
         let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(10), Duration::from_secs(10));
         let (status, message) = loop {
             let mut chunks = body.into_data_stream();
             let mut attempt = super::fallback_stream::Attempt::default();
-            // Kiro may report its policy refusal only after producing text or
-            // thinking. Keep that native attempt replaceable while a successor
-            // exists; never splice two message identities into one stream.
-            // Attempt already bounds the complete response to 32 MiB.
-            let buffer_refusal = pending.key.provider_type == "kiro"
-                && pending.segment.is_native()
-                && !pending.segments.is_empty()
-                && pending.key.codex_fallback.graph.as_ref()
-                    .is_none_or(|graph| graph.continue_after_stream_failure);
-            let mut buffered_output = Vec::new();
+            let mut first_output_timed_out = false;
             let failure = loop {
                 let item = tokio::select! {
+                    () = async {
+                        if let Some(deadline) = first_output_deadline {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }, if first_output_deadline.is_some() && !attempt.committed() => {
+                        first_output_timed_out = true;
+                        break (504, KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE.into());
+                    }
                     item = chunks.next() => item,
                     _ = heartbeat.tick() => { yield Ok::<Bytes, io::Error>(Bytes::from_static(b": keepalive\n\n")); continue; }
                 };
                 let Some(item) = item else {
-                    if attempt.completed() {
-                        for event in buffered_output { yield Ok(event); }
-                        return;
-                    }
+                    if attempt.completed() { return; }
                     break (502, "Upstream stream ended before completion".into());
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
@@ -906,22 +911,21 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                     yield Ok(Bytes::from_static(b": keep-alive\n\n"));
                 }
                 for event in events {
-                    let event = super::fallback_stream::encode_event(event);
-                    if buffer_refusal { buffered_output.push(event); }
-                    else { yield Ok(event); }
+                    yield Ok(super::fallback_stream::encode_event(event));
                 }
                 if let Some(failure) = failure { break failure; }
-                if attempt.completed() && pending.segment.is_native() {
-                    for event in buffered_output { yield Ok(event); }
-                    return;
-                }
+                if attempt.completed() && pending.segment.is_native() { return; }
             };
             if failure.0 == 499 { return; }
-            if attempt.committed() && (!buffer_refusal || !pending.upstream_refusal()) {
+            if attempt.committed() {
                 // Do not wait for asynchronous Usage finalization before returning
                 // the failure, and release the upstream/lease before yielding it.
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
-                pending.journal.relay_failure.lock().insert(pending.current_id().to_owned(), failure.clone());
+                pending.journal.relay_failure.lock().insert(pending.current_id(), RelayFailure {
+                    status: failure.0,
+                    message: failure.1.clone(),
+                    first_output_timed_out: false,
+                });
                 drop(chunks);
                 let frame = attempt.take_failure_event().map(super::fallback_stream::encode_event)
                     .unwrap_or_else(|| {
@@ -929,7 +933,6 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                         llm_access_support::sse::encode_sse(Some("error"), &value.to_string())
                     });
                 drop(pending);
-                for event in buffered_output { yield Ok(event); }
                 yield Ok(frame);
                 return;
             }
@@ -956,10 +959,16 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 }
             }
             let current_id = pending.current_id().to_owned();
-            pending.journal.relay_failure.lock().insert(current_id.clone(), failure.clone());
+            pending.journal.relay_failure.lock().insert(current_id.clone(), RelayFailure {
+                status: failure.0,
+                message: failure.1.clone(),
+                first_output_timed_out,
+            });
             let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
+                && !first_output_timed_out
+                && first_output_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
                 && !pending.upstream_refusal()
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 && (pending.key.provider_type == "kiro" || !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0)))
@@ -1046,6 +1055,12 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
     Response::from_parts(parts, Body::from_stream(body))
 }
 
+struct RelayFailure {
+    status: u16,
+    message: String,
+    first_output_timed_out: bool,
+}
+
 /// Collect attempts in memory; persist one complete request after all provider
 /// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
@@ -1056,7 +1071,7 @@ struct ChainStore {
     observed: Mutex<HashMap<String, Value>>,
     planned_ids: Arc<Mutex<Vec<String>>>,
     observed_notify: tokio::sync::Notify,
-    relay_failure: Mutex<HashMap<String, (u16, String)>>,
+    relay_failure: Mutex<HashMap<String, RelayFailure>>,
     progress: Arc<Mutex<usize>>,
     events: Mutex<BTreeMap<usize, UsageEvent>>,
     outcome: Mutex<usage::Outcome>,
@@ -1117,19 +1132,39 @@ impl ControlStore for ChainStore {
             *progress = (*progress).max(chain.attempt);
         }
         if diagnostics["codex_key_route"]["mode"] != "model_chain" {
-            if let Some((status, message)) = self.relay_failure.lock().get(&event.event_id) {
+            if let Some(failure) = self.relay_failure.lock().get(&event.event_id) {
+                let status = failure.status;
+                let account_retryable = !failure.first_output_timed_out
+                    && stream_account_retryable(status, &failure.message);
                 diagnostics["codex_stream_retry"] = json!({
                     "status_code":status,
-                    "account_retryable":stream_account_retryable(*status, message),
-                    "scope":if diagnostics["codex_pool_retry"]["next_layer_available"] == true
-                            && super::codex_dispatch::retry::immediate_fallback_status(*status) { "next_layer" }
-                        else if stream_account_retryable(*status, message) { "account" } else { "next_layer" },
+                    "account_retryable":account_retryable,
+                    "scope":if account_retryable
+                        && !(diagnostics["codex_pool_retry"]["next_layer_available"] == true
+                            && super::codex_dispatch::retry::immediate_fallback_status(status))
+                        { "account" } else { "next_layer" },
                 });
                 if event.status_code < 400 || event.status_code == 499 {
-                    event.status_code = i64::from(*status);
-                    event.error_message = Some(message.clone());
+                    event.status_code = i64::from(status);
+                    event.error_message = Some(failure.message.clone());
                     event.error_class = Some(
-                        if self.base.provider_type == ProviderType::Kiro {
+                        if failure.first_output_timed_out {
+                            let received_tokens =
+                                i32::try_from(event.output_tokens).unwrap_or(i32::MAX);
+                            append_kiro_timeout(&mut diagnostics, KiroTimeoutDiagnostic {
+                                phase: "response_first_content",
+                                reason: KIRO_FIRST_OUTPUT_TIMEOUT_REASON,
+                                attempt: chain.attempt + 1,
+                                timeout_ms: KIRO_NATIVE_FIRST_OUTPUT_BUDGET.as_millis() as u64,
+                                received_output_tokens: received_tokens,
+                                attempt_received_output_tokens: received_tokens,
+                                retry_action: "next_layer",
+                            });
+                            if let Some(diagnostics) = diagnostics.as_object_mut() {
+                                diagnostics.remove("downstream_disconnect_reason");
+                            }
+                            KIRO_FIRST_OUTPUT_TIMEOUT_REASON
+                        } else if self.base.provider_type == ProviderType::Kiro {
                             "kiro_stream_failure"
                         } else {
                             "codex_stream_failure"

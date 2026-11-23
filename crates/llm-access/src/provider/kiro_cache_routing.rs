@@ -74,7 +74,14 @@ impl CacheRouter<'_> {
         input: CacheRouteInput<'_>,
         meta: &mut ProviderUsageMetadata,
     ) -> Result<(ProviderKiroRoute, KiroRequestLease), Response> {
-        self.select_with_budget(input, meta, wait_budget()).await
+        let budget =
+            meta.kiro_level_retries
+                .first_output_deadline()
+                .map_or_else(wait_budget, |deadline| {
+                    wait_budget()
+                        .min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                });
+        self.select_with_budget(input, meta, budget).await
     }
 
     pub(super) async fn select_with_budget(
@@ -84,6 +91,7 @@ impl CacheRouter<'_> {
         budget: Duration,
     ) -> Result<(ProviderKiroRoute, KiroRequestLease), Response> {
         let started = Instant::now();
+        let preferred_budget = budget.min(Duration::from_secs(2));
         let model_id = input
             .conversion
             .map(|conversion| {
@@ -192,7 +200,7 @@ impl CacheRouter<'_> {
             let mut acquired = None;
             if let Some(route) = preferred {
                 loop {
-                    let remaining = budget.saturating_sub(started.elapsed());
+                    let remaining = preferred_budget.saturating_sub(started.elapsed());
                     if let Some(key) = super::errors::proxy_cooldown_key_for_route(route) {
                         if self.scheduler.proxy_cooldown_snapshot().contains_key(&key) {
                             fallback_reason = Some("proxy_cooldown");
@@ -314,7 +322,7 @@ impl CacheRouter<'_> {
             let selected = match acquired {
                 Some(selected) => Ok(selected),
                 None => tokio::time::timeout(
-                    budget,
+                    budget.saturating_sub(started.elapsed()),
                     select_kiro_route_with_account_permit(
                         self.scheduler,
                         input.routes,
@@ -410,6 +418,7 @@ impl CacheRouter<'_> {
                     "root_hash":scoped_hash(&[input.key_id, input.root]), "model":input.model, "cache_model":model_id,
                     "affinity_hit":hit, "previous_account":original_account, "selected_account":route.account_name,
                     "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "wait_budget_ms":budget.as_millis(),
+                    "preferred_wait_budget_ms":preferred_budget.as_millis(),
                     "estimated_cached_tokens":estimated, "cache_evidence":"account_model_scoped_local_estimate",
                     "persistent":self.affinity.persistent(), "persistence_error":persistence_error,
                     "reservation_conflicts":cas_conflicts, "auxiliary":input.auxiliary,

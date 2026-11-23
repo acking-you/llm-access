@@ -143,13 +143,17 @@ Compaction requires a node whose protocol actually supports the compact endpoint
   The first output commits the node: later failures terminate that stream and
   never start another account, transport, or graph node. Heartbeats and empty
   lifecycle frames do not commit the node.
-- Native Kiro can report a content refusal after generating text or thinking.
-  With a successor configured and `continue_after_stream_failure` enabled, its
-  output is buffered within the shared relay's 32 MiB response limit until the
-  attempt succeeds. Heartbeats continue, but the first content is delayed. A
-  refused attempt's buffered output is discarded before the successor runs;
-  message IDs, signatures and tool calls from different attempts are never mixed.
-  Other failures retain their existing retry/commit boundaries.
+- Native Kiro Responses refusal deltas retain their policy meaning through the
+  native adapter. The adapter suppresses refusal text and preserves accounting
+  attached to the terminal refusal. A refusal before output advances to the
+  configured successor. If a refusal arrives after genuine output, the active
+  stream ends with the refusal and the failed request finalizes the ban evidence.
+- Streaming native Kiro with an eligible successor and continuation enabled gets
+  20 seconds after admission for native account selection, transport retries, and
+  the first output. An upstream headers timeout sends the request to the successor
+  without another native headers attempt. Hidden reasoning and heartbeats leave
+  the first-output clock running. With a busy preferred account, cache-first
+  selection spends at most two seconds on affinity before trying other accounts.
 
 ## Managed routes inside a node
 
@@ -255,8 +259,7 @@ Model discovery reads the service's model listing, without enabling any models.
 Unsupported discovery endpoints can be configured with manually entered model IDs.
 The graph supports HTTP Responses, Messages and Chat Completions; compact requests
 require a Responses service. WebSocket clients retain the existing HTTP fallback
-requirement. Except for the native Kiro refusal buffer described above, thinking
-and tool frames are forwarded as they arrive, preserving
+requirement. Thinking and tool frames are forwarded as they arrive, preserving
 upstream IDs, indices and signatures. Only the empty prelude is buffered (at most
 1 MiB / 1,024 events in the shared relay), then released on the first output.
 The relay retains no response snapshots or tool queues for cross-node stitching.

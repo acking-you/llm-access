@@ -733,7 +733,8 @@ function kiroTimeoutPresentation(row: JsonObject): KiroTimeoutPresentation[] {
 
 function kiroTimeoutReasonLabel(reason: string): string {
   switch (reason) {
-    case "upstream_headers_timeout": return "等待上游 HTTP headers 超时";
+    case "upstream_headers_timeout": return "等待上游响应头超时";
+    case "kiro_first_output_timeout": return "等待原生 Kiro 首段出站超时";
     case "stream_token_idle_timeout": return "流式 token 输出空闲超时";
     case "stream_idle_timeout": return "等待上游事件超时";
     case "stream_stalled": return "上游流停顿告警（继续等待）";
@@ -744,7 +745,9 @@ function kiroTimeoutReasonLabel(reason: string): string {
 function kiroTimeoutPhaseLabel(phase: string): string {
   switch (phase) {
     case "response_headers": return "响应头";
-    case "response_first_event": return "首个 EventStream event";
+    case "native_dispatch": return "原生请求发起";
+    case "response_first_event": return "首个 EventStream 事件";
+    case "response_first_content": return "首段出站内容";
     case "response_stream": return "流式事件";
     case "response_body": return "非流式响应事件";
     case "response_stream_warning": return "流式停顿告警";
@@ -756,6 +759,7 @@ function kiroTimeoutRetryActionLabel(action: string): string {
   switch (action) {
     case "same_account": return "同账号重试";
     case "route_failure": return "交给路由切号或终止";
+    case "next_layer": return "转到下一个模型节点";
     case "downstream_retry": return "交给下游整请求重试";
     case "terminal": return "安全门阻止继续重试";
     case "waiting": return "保持连接，继续等待";
@@ -766,6 +770,9 @@ function kiroTimeoutRetryActionLabel(action: string): string {
 
 function kiroTimeoutExplanation(timeout: KiroTimeoutPresentation): string {
   const threshold = formatDuration(timeout.timeoutMs);
+  if (timeout.reason === "kiro_first_output_timeout") {
+    return `原生 Kiro 在 ${threshold} 内未发出首段内容，转到配置的下一个模型。`;
+  }
   const wait = timeout.phase === "response_headers"
     ? `${threshold} 内未收到上游 HTTP response headers`
     : timeout.phase === "response_first_event"
@@ -1080,16 +1087,16 @@ function TimingBreakdown(props: { detail: JsonObject }) {
     { label: "读取请求 Body", value: props.detail.request_body_read_ms },
     { label: "JSON 解析", value: props.detail.request_json_parse_ms },
     { label: "Handler 前置", value: props.detail.pre_handler_ms },
-    { label: "首个 SSE 事件", value: props.detail.first_sse_write_ms },
+    { label: "出站首段 SSE", value: props.detail.first_sse_write_ms, emphasis: "first" },
     ...(Object.keys(progress).length > 0 ? [
-      { label: "首段可见内容", value: downstream.first_content_ms, emphasis: "first" as const },
-      { label: "首段推理摘要", value: downstream.first_thinking_ms },
-      { label: "首段正文", value: downstream.first_text_ms },
-      { label: "首个工具调用", value: downstream.first_tool_ms },
-      { label: "首段工具参数", value: downstream.first_tool_input_ms },
+      { label: "Kiro 转换首段内容", value: downstream.first_content_ms },
+      { label: "Kiro 转换首段推理摘要", value: downstream.first_thinking_ms },
+      { label: "Kiro 转换首段正文", value: downstream.first_text_ms },
+      { label: "Kiro 转换首个工具调用", value: downstream.first_tool_ms },
+      { label: "Kiro 转换首段工具参数", value: downstream.first_tool_input_ms },
       { label: "上游首段推理", value: upstream.first_thinking_ms },
       { label: "上游最长内容间隔", value: upstream.max_content_gap_ms },
-      { label: "下游最长内容间隔", value: downstream.max_content_gap_ms },
+      { label: "Kiro 转换最长内容间隔", value: downstream.max_content_gap_ms },
       { label: "上游末段内容后等待", value: upstream.trailing_wait_ms },
     ] : []),
     { label: "流完成", value: props.detail.stream_finish_ms },
@@ -1098,7 +1105,7 @@ function TimingBreakdown(props: { detail: JsonObject }) {
   return (
     <section className="console-usage-section">
       <div className="console-section-head"><h3>延迟分解</h3></div>
-      <p>首个 SSE 可能只是消息开始事件。首段可见内容包含推理摘要、正文或工具调用；心跳不计入内容。历史未记录的指标显示为 —。</p>
+      <p>出站首段 SSE 取自网关向客户端转发时的计时。Kiro 转换计时来自原生账号尝试，也会保留被 fallback 替换的尝试。</p>
       {gapAfter ? <p>上游最长内容间隔出现在{gapAfter}之后。此处为网关观测时间，也可能受下游接收速度影响。</p> : null}
       {typeof runtime.estimated_native_reasoning_tokens === "number" ? <p>原生推理约 {compactNumber(runtime.estimated_native_reasoning_tokens)} tokens（本地估算），摘要{runtime.thinking_visible === true ? "可见" : "隐藏"}。</p> : null}
       <div className="console-timing-list">
@@ -2036,7 +2043,6 @@ export function UsagePage() {
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);
                   const cursorTokens = cursorUsageTokens(row);
-                  const contentProgress = asObject(asObject(parseJsonObject(row.routing_diagnostics_json).kiro_stream_progress).downstream);
                   return (
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
@@ -2045,7 +2051,7 @@ export function UsagePage() {
                       <td data-label="状态与特殊标记"><div className="console-usage-badges">{badges.map((badge, badgeIndex) => <Pill key={`${badge.label}-${badgeIndex}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>{fallback?.reviewId ? <span className="mono usage-fallback-review" title={fallback.reviewId || "未记录 Review ID"}>Review · {fallback.reviewId ? `${fallback.reviewId.slice(0, 12)}${fallback.reviewId.length > 12 ? "…" : ""}` : "未记录"}</span> : null}{errorSummary ? <span className="usage-error-summary" title={errorSummary}>{errorSummary}</span> : null}</td>
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
-                      <td data-label="延迟" className="num"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={contentProgress.first_content_ms ?? row.first_sse_write_ms} kind="first" label={typeof contentProgress.first_content_ms === "number" ? "首段内容" : "首个 SSE"} /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
+                      <td data-label="延迟" className="num"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
                       <td data-label="Input / Cached / Output" className="num">{cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
                       <td data-label="Billable / Credits" className="num"><strong className="tabular">{cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
                     </tr>

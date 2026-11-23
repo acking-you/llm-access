@@ -486,7 +486,7 @@ impl Drop for KiroStreamRecordGuard {
 }
 
 enum KiroInitialStreamOutcome {
-    Refusal(RefusalDetails),
+    Refusal { details: RefusalDetails, events: Vec<Event> },
     Failure(String),
 }
 
@@ -500,7 +500,10 @@ fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamO
         _ => None,
     });
     if let Some(refusal) = refusal {
-        return Ok(Some(KiroInitialStreamOutcome::Refusal(refusal)));
+        return Ok(Some(KiroInitialStreamOutcome::Refusal {
+            details: refusal,
+            events,
+        }));
     }
     let failure = events
         .iter()
@@ -515,22 +518,38 @@ fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamO
 async fn record_kiro_pre_response_stream_failure(
     ctx: &mut KiroResponseContext,
     status: StatusCode,
+    refused_events: &[Event],
 ) {
     ctx.usage_meta.mark_stream_finish();
-    let usage = build_kiro_usage_summary(
-        &ctx.model,
-        KiroUsageInputs {
-            request_input_tokens: ctx.request_input_tokens,
-            context_input_tokens: None,
-            context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
-            output_tokens: 0,
-            credit_usage: None,
-            credit_usage_missing: true,
-            cache_estimation_enabled: false,
-            upstream_token_usage: None,
-        },
-        &ctx.cache_ctx,
-    );
+    let mut inputs = KiroUsageInputs {
+        request_input_tokens: ctx.request_input_tokens,
+        context_input_tokens: None,
+        context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
+        output_tokens: 0,
+        credit_usage: None,
+        credit_usage_missing: true,
+        cache_estimation_enabled: false,
+        upstream_token_usage: None,
+    };
+    if !refused_events.is_empty() {
+        let mut stream_ctx = StreamContext::new_with_thinking(
+            &ctx.model,
+            ctx.request_input_tokens,
+            false,
+            Default::default(),
+            None,
+        )
+        .with_system_prompt_token_offset(ctx.cache_ctx.system_prompt_token_offset);
+        for event in refused_events {
+            if matches!(event, Event::Metadata(_) | Event::ContextUsage(_) | Event::Metering(_)) {
+                stream_ctx.process_kiro_event(event);
+            }
+        }
+        inputs.context_input_tokens = stream_ctx.context_input_tokens();
+        inputs.upstream_token_usage = stream_ctx.upstream_token_usage();
+        (inputs.credit_usage, inputs.credit_usage_missing) = stream_ctx.final_credit_usage();
+    }
+    let usage = build_kiro_usage_summary(&ctx.model, inputs, &ctx.cache_ctx);
     if let Err(err) = record_kiro_usage(KiroUsageRecord {
         control_store: ctx.control_store.as_ref(),
         key: &ctx.key,
@@ -580,7 +599,7 @@ pub async fn stream_kiro_upstream_response(
                         &mut ctx.usage_meta,
                         &anthropic_json_error_body("api_error", &message),
                     );
-                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                    record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
                     return kiro_json_error(status, "api_error", &message);
                 },
             }
@@ -593,8 +612,11 @@ pub async fn stream_kiro_upstream_response(
         let Some(outcome) = outcome else {
             break;
         };
-        let refusal = match outcome {
-            KiroInitialStreamOutcome::Refusal(refusal) => refusal,
+        let (refusal, refused_events) = match outcome {
+            KiroInitialStreamOutcome::Refusal {
+                details,
+                events,
+            } => (details, events),
             KiroInitialStreamOutcome::Failure(message) => {
                 let status = StatusCode::BAD_GATEWAY;
                 if initial_policy_fallback_attempted {
@@ -611,7 +633,7 @@ pub async fn stream_kiro_upstream_response(
                     &mut ctx.usage_meta,
                     &anthropic_json_error_body("api_error", &message),
                 );
-                record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
                 return kiro_json_error(status, "api_error", &message);
             },
         };
@@ -654,7 +676,7 @@ pub async fn stream_kiro_upstream_response(
                         &mut ctx.usage_meta,
                         &anthropic_json_error_body(error_type, &message),
                     );
-                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                    record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
                     return kiro_json_error(status, error_type, &message);
                 },
             };
@@ -701,7 +723,7 @@ pub async fn stream_kiro_upstream_response(
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
-                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                        record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
                         return if classified_retry {
                             failure.into_response()
                         } else {
@@ -754,7 +776,7 @@ pub async fn stream_kiro_upstream_response(
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
-                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+                        record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
                         return if classified_retry {
                             failure.into_response()
                         } else {
@@ -805,7 +827,7 @@ pub async fn stream_kiro_upstream_response(
             &mut ctx.usage_meta,
             &anthropic_json_error_body("permission_error", &message),
         );
-        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
+        record_kiro_pre_response_stream_failure(&mut ctx, status, &refused_events).await;
         return kiro_json_error(status, "permission_error", &message);
     }
 

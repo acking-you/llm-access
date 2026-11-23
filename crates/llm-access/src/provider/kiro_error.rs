@@ -15,6 +15,7 @@ pub(super) const AWS_BEDROCK_ROUTE_SELECTION_FAILED_MESSAGE: &str =
 pub(super) enum KiroRouteFailureKind {
     RetryNext,
     RetryNextWithCooldown { cooldown: Duration },
+    NextLayer,
     Fatal,
     QuotaExhausted,
     RateLimited { cooldown: Duration, mark_proxy: bool },
