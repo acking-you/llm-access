@@ -14,6 +14,8 @@ struct Fixture {
     mcp_started: Notify,
     stall_mcp: bool,
     stall_generation: bool,
+    gate_generation: bool,
+    finish_generation: Notify,
     no_search: bool,
     review_after_search: bool,
     reviews: AtomicUsize,
@@ -56,6 +58,25 @@ async fn generate_model(
         return (
             [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
             Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>()),
+        )
+            .into_response();
+    }
+    if fixture.gate_generation {
+        let body = async_stream::stream! {
+            for text in ["First part from the model.", " Another part before completion."] {
+                yield Ok::<_, std::io::Error>(kiro_event_frame(
+                    "assistantResponseEvent", &json!({"content":text}),
+                ));
+            }
+            fixture.finish_generation.notified().await;
+            yield Ok(kiro_event_frame("metadataEvent", &json!({
+                "stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":100,"outputTokens":10}
+            })));
+            yield Ok(kiro_event_frame("meteringEvent", &json!({"unit":"credit","usage":0.25})));
+        };
+        return (
+            [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
+            Body::from_stream(body),
         )
             .into_response();
     }
@@ -163,11 +184,50 @@ async fn hosted_search_runs_native_mcp_loop_and_aggregates_usage() {
         assert_eq!(fixture.searches.load(Ordering::SeqCst), 1);
         if stream {
             assert_eq!(body.matches("event: message_start").count(), 1);
+            assert_eq!(body.matches("event: message_delta").count(), 1);
             assert_eq!(body.matches("event: message_stop").count(), 1);
             assert!(
                 body.find("web_search_tool_result").expect("results")
                     < body.find("Kiro documentation confirms").expect("answer")
             );
+            let mut blocks = Vec::new();
+            let mut open = None;
+            for event in body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|line| serde_json::from_str::<Value>(line).expect("SSE event"))
+            {
+                match event["type"].as_str() {
+                    Some("content_block_start") => {
+                        let index = blocks.len();
+                        assert_eq!(event["index"], index, "{body}");
+                        assert_eq!(open.replace(index), None, "{body}");
+                        blocks.push(event["content_block"].clone());
+                    },
+                    Some("content_block_delta") => {
+                        assert_eq!(event["index"], open.expect("open block"), "{body}")
+                    },
+                    Some("content_block_stop") => {
+                        assert_eq!(event["index"], open.take().expect("open block"), "{body}")
+                    },
+                    Some("message_delta") => {
+                        assert_eq!(event["usage"]["input_tokens"], 200);
+                        assert_eq!(event["usage"]["output_tokens"], 20);
+                        assert_eq!(event["usage"]["server_tool_use"]["web_search_requests"], 1);
+                    },
+                    _ => {},
+                }
+            }
+            assert!(open.is_none());
+            assert_eq!(
+                blocks
+                    .iter()
+                    .map(|block| block["type"].as_str().expect("block type"))
+                    .collect::<Vec<_>>(),
+                ["text", "server_tool_use", "web_search_tool_result", "text"],
+                "{body}"
+            );
+            assert_eq!(blocks[1]["id"], blocks[2]["tool_use_id"]);
         } else {
             let body: Value = serde_json::from_str(&body).expect("json");
             assert_eq!(body["usage"]["input_tokens"], 200);
@@ -268,6 +328,7 @@ async fn hosted_search_mcp_failure_is_recorded_once_without_fabricating_answer()
         let body = String::from_utf8_lossy(&bytes);
         assert!(!body.contains("Kiro documentation confirms"));
         if stream {
+            assert!(body.contains("Checking sources."));
             assert!(body.contains("event: error"));
             assert!(!body.contains("event: message_stop"));
         }
@@ -351,15 +412,38 @@ async fn hosted_search_auto_can_answer_without_executing_search() {
     for stream in [false, true] {
         let fixture = Arc::new(Fixture {
             no_search: true,
+            gate_generation: stream,
             ..Default::default()
         });
         let (state, store, server) = setup(fixture.clone()).await;
         let response = gateway::provider_entry(state, request(stream, 5)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
+        if stream {
+            let mut stream = response.into_body().into_data_stream();
+            let mut text = String::new();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !text.contains("Another part before completion") {
+                    let chunk = stream.next().await.expect("open stream").expect("bytes");
+                    text.push_str(std::str::from_utf8(&chunk).expect("utf8"));
+                }
+            })
             .await
-            .expect("body");
-        assert!(!String::from_utf8_lossy(&bytes).contains("srvtoolu_"));
+            .expect("both text deltas before the upstream finishes");
+            assert!(text.contains("First part from the model"), "{text}");
+            assert_eq!(text.matches("\"type\":\"text_delta\"").count(), 2, "{text}");
+            assert!(!text.contains("event: message_delta"), "{text}");
+            fixture.finish_generation.notify_one();
+            while let Some(chunk) = stream.next().await {
+                text.push_str(std::str::from_utf8(&chunk.expect("bytes")).expect("utf8"));
+            }
+            assert!(text.contains("event: message_stop"), "{text}");
+            assert!(!text.contains("srvtoolu_"), "{text}");
+        } else {
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            assert!(!String::from_utf8_lossy(&bytes).contains("srvtoolu_"));
+        }
         assert_eq!(fixture.turns.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.searches.load(Ordering::SeqCst), 0);
         wait_for_usage_event_count(&store, 1).await;
@@ -367,8 +451,44 @@ async fn hosted_search_auto_can_answer_without_executing_search() {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].status_code, 200);
         assert!(!events[0].credit_usage_missing);
+        if stream {
+            assert!(events[0].timing.first_sse_write_ms.is_some());
+            assert_eq!(events[0].timing.stream_finish_ms, events[0].timing.latency_ms);
+        }
         server.abort();
     }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
+async fn hosted_search_disconnect_keeps_usage_from_active_model_stream() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let fixture = Arc::new(Fixture {
+        gate_generation: true,
+        ..Default::default()
+    });
+    let (state, store, server) = setup(fixture.clone()).await;
+    let response = gateway::provider_entry(state, request(true, 2)).await;
+    let mut stream = response.into_body().into_data_stream();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let chunk = stream.next().await.expect("open stream").expect("bytes");
+            if String::from_utf8_lossy(&chunk).contains("First part from the model") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("text before disconnect");
+    drop(stream);
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 499);
+    assert!(events[0].output_tokens > 0);
+    assert!(events[0].usage_missing);
+    assert_eq!(fixture.searches.load(Ordering::SeqCst), 0);
+    server.abort();
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }
 

@@ -758,6 +758,7 @@ struct KiroStreamRecordGuard {
     stream_ctx: StreamContext,
     state: StreamRecordState,
     record_committed: bool,
+    recorded: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 const KIRO_REQUEST_SESSION_ID_HEADERS: [&str; 13] = [

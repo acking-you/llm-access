@@ -14,6 +14,7 @@ use llm_access_core::{
 };
 use llm_access_kiro::anthropic::stream::SseEvent;
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
 
 pub(super) struct UsageCollector {
     inner: Arc<dyn ControlStore>,
@@ -125,6 +126,7 @@ pub(super) struct UsageGuard {
     started: Instant,
     initial_elapsed_ms: i64,
     committed: bool,
+    pending_turn: Option<oneshot::Receiver<()>>,
     pub searches: usize,
     pub streaming: bool,
 }
@@ -139,6 +141,7 @@ impl UsageGuard {
             started: Instant::now(),
             initial_elapsed_ms,
             committed: false,
+            pending_turn: None,
             searches: 0,
             streaming: false,
         }
@@ -148,58 +151,70 @@ impl UsageGuard {
         state.0.upstream_request.clone_from(&meta.upstream_request);
         state.0.retry.clone_from(&meta.retry);
     }
+
+    pub fn track_streaming_turn(&mut self) -> oneshot::Sender<()> {
+        let (recorded, pending) = oneshot::channel();
+        self.pending_turn = Some(pending);
+        recorded
+    }
+
     fn commit(
         &mut self,
         status: StatusCode,
         error: Option<(&str, &str)>,
     ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         self.committed = true;
-        let (mut event, rounds) = self
-            .collector
-            .state
-            .lock()
-            .expect("hosted usage lock")
-            .clone();
-        event.status_code = i64::from(status.as_u16());
-        // MCP returns no credit meter. Retain known model credits without
-        // claiming they cover the independently executed searches.
-        event.credit_usage_missing |= self.searches > 0;
-        event.timing.latency_ms = Some(
-            self.initial_elapsed_ms
-                .saturating_add(self.started.elapsed().as_millis().min(i64::MAX as u128) as i64),
-        );
-        event.timing.stream_finish_ms = event.timing.latency_ms;
-        if self.streaming {
-            event.stream.stream_completed_cleanly = Some(status.is_success());
-            event.stream.downstream_disconnect = Some(false);
-            event.stream.final_event_type =
-                Some(if status.is_success() { "message_stop" } else { "error" }.into());
-        }
-        if let Some((class, message)) = error {
-            event.error_class = Some(class.into());
-            event.error_message = Some(message.into());
-        }
-        if !status.is_success() && event.error_message.is_none() {
-            event.error_class = Some("hosted_tool_execution_failed".into());
-            event.error_message = Some(format!("Hosted tool execution failed with HTTP {status}"));
-        }
-        if status.as_u16() == 499 {
-            event.usage_missing = true;
-            event.stream.downstream_disconnect = Some(true);
-            event.stream.stream_completed_cleanly = Some(false);
-        }
-        let mut diagnostics = event
-            .routing_diagnostics_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        diagnostics["hosted_tools"] =
-            json!({"model_turns":rounds,"web_search_requests":self.searches});
-        event.routing_diagnostics_json = Some(diagnostics.to_string());
-        let store = self.collector.inner.clone();
+        let collector = self.collector.clone();
+        let pending_turn = self.pending_turn.take();
+        let searches = self.searches;
+        let streaming = self.streaming;
+        let error = error.map(|(class, message)| (class.to_owned(), message.to_owned()));
+        let elapsed_ms = self
+            .initial_elapsed_ms
+            .saturating_add(self.started.elapsed().as_millis().min(i64::MAX as u128) as i64);
         tokio::spawn(async move {
-            let result = store.apply_usage_rollup_owned(event).await;
+            // On disconnect the native turn records partial usage from Drop.
+            // Snapshot the aggregate after that record has reached the collector.
+            if let Some(recorded) = pending_turn {
+                let _ = recorded.await;
+            }
+            let (mut event, rounds) = collector.state.lock().expect("hosted usage lock").clone();
+            event.status_code = i64::from(status.as_u16());
+            // MCP returns no credit meter. Retain known model credits without
+            // claiming they cover the independently executed searches.
+            event.credit_usage_missing |= searches > 0;
+            event.timing.latency_ms = Some(elapsed_ms);
+            event.timing.stream_finish_ms = event.timing.latency_ms;
+            if streaming {
+                event.stream.stream_completed_cleanly = Some(status.is_success());
+                event.stream.downstream_disconnect = Some(false);
+                event.stream.final_event_type =
+                    Some(if status.is_success() { "message_stop" } else { "error" }.into());
+            }
+            if let Some((class, message)) = error {
+                event.error_class = Some(class);
+                event.error_message = Some(message);
+            }
+            if !status.is_success() && event.error_message.is_none() {
+                event.error_class = Some("hosted_tool_execution_failed".into());
+                event.error_message =
+                    Some(format!("Hosted tool execution failed with HTTP {status}"));
+            }
+            if status.as_u16() == 499 {
+                event.usage_missing = true;
+                event.stream.downstream_disconnect = Some(true);
+                event.stream.stream_completed_cleanly = Some(false);
+            }
+            let mut diagnostics = event
+                .routing_diagnostics_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            diagnostics["hosted_tools"] =
+                json!({"model_turns":rounds,"web_search_requests":searches});
+            event.routing_diagnostics_json = Some(diagnostics.to_string());
+            let result = collector.inner.apply_usage_rollup_owned(event).await;
             if let Err(error) = &result {
                 tracing::error!(%error, "failed to persist hosted-tool usage");
             }
@@ -228,42 +243,19 @@ impl Drop for UsageGuard {
     }
 }
 
-/// Each block is emitted only after the provider has validated that model turn.
-/// Hosted tools and client tools share one monotonically increasing block
-/// index.
-pub(super) fn block_events(index: usize, block: &Value) -> Vec<SseEvent> {
-    let mut start = block.clone();
-    let delta = match block["type"].as_str() {
-        Some("text") => {
-            start["text"] = json!("");
-            Some(json!({"type":"text_delta","text":block["text"]}))
-        },
-        Some("thinking") => {
-            start["thinking"] = json!("");
-            start
-                .as_object_mut()
-                .expect("thinking block")
-                .remove("signature");
-            Some(json!({"type":"thinking_delta","thinking":block["thinking"]}))
-        },
-        Some("tool_use" | "server_tool_use") => {
-            start["input"] = json!({});
-            Some(json!({"type":"input_json_delta","partial_json":block["input"].to_string()}))
-        },
-        _ => None,
-    };
+pub(super) fn tool_block_events(index: usize, mut start: Value) -> Vec<SseEvent> {
+    let input = start
+        .get_mut("input")
+        .map(|input| std::mem::replace(input, json!({})).to_string());
     let mut events = vec![SseEvent::new(
         "content_block_start",
         json!({"type":"content_block_start","index":index,"content_block":start}),
     )];
-    if let Some(delta) = delta {
+    if let Some(input) = input {
         events.push(SseEvent::new(
             "content_block_delta",
-            json!({"type":"content_block_delta","index":index,"delta":delta}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input}}),
         ));
-    }
-    if block["type"] == "thinking" && block["signature"].is_string() {
-        events.push(SseEvent::new("content_block_delta", json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":block["signature"]}})));
     }
     events.push(SseEvent::new(
         "content_block_stop",

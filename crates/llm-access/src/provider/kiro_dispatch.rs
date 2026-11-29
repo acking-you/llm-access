@@ -197,7 +197,7 @@ impl KiroLevelRetries {
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 4;
 const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 2;
 
-enum PreparedKiroMessagesResponse {
+pub(super) enum PreparedKiroMessagesResponse {
     Stream(KiroPeekedStream),
     NonStream(reqwest::Response),
 }
@@ -2393,30 +2393,23 @@ async fn dispatch_kiro_inner(
                 kiro_upstream_error_response(upstream_status, &content_type, bytes)
             }));
         }
-        // The hosted coordinator validates each buffered model turn before
-        // exposing it. Return streaming headers now so its keepalives cover
-        // the first turn as well as MCP calls and subsequent turns.
-        let prepared_response = if hosted_search.is_some() && payload.stream {
-            Ok(PreparedKiroMessagesResponse::NonStream(response))
-        } else {
-            prepare_kiro_messages_response_for_route(
-                response,
-                &route,
-                payload.stream && hosted_search.is_none(),
-                KiroStreamPrepareContext {
-                    route_store: route_store.as_ref(),
-                    rpm_limiter: rpm_limiter.as_ref(),
-                    upstream_url: &upstream_url,
-                    request_body: &request_body,
-                    usage_meta: &mut usage_meta,
-                    model: &effective_model,
-                    request_input_tokens,
-                    empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
-                    stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
-                },
-            )
-            .await
-        };
+        let prepared_response = prepare_kiro_messages_response_for_route(
+            response,
+            &route,
+            payload.stream,
+            KiroStreamPrepareContext {
+                route_store: route_store.as_ref(),
+                rpm_limiter: rpm_limiter.as_ref(),
+                upstream_url: &upstream_url,
+                request_body: &request_body,
+                usage_meta: &mut usage_meta,
+                model: &effective_model,
+                request_input_tokens,
+                empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
+                stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
+            },
+        )
+        .await;
         let prepared_response = match prepared_response {
             Ok(response) => response,
             Err(failure) => {
@@ -2565,17 +2558,17 @@ async fn dispatch_kiro_inner(
                 .expect("kiro key permit should be held until response is returned"),
             _account_permit: account_permit,
         };
+        if let Some(plan) = hosted_search {
+            return KiroDispatchOutcome::Response(
+                super::kiro_hosted_search::respond(prepared_response, response_ctx, plan).await,
+            );
+        }
         return KiroDispatchOutcome::Response(match prepared_response {
             PreparedKiroMessagesResponse::Stream(response) => {
                 stream_kiro_upstream_response(response, response_ctx).await
             },
             PreparedKiroMessagesResponse::NonStream(response) => {
-                if let Some(plan) = hosted_search {
-                    super::kiro_hosted_search::respond(response, response_ctx, plan, payload.stream)
-                        .await
-                } else {
-                    non_stream_kiro_response(response, response_ctx).await
-                }
+                non_stream_kiro_response(response, response_ctx).await
             },
         });
     }

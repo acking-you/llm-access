@@ -1,6 +1,9 @@
 //! Codex/Kiro stream record guards and Kiro upstream stream relay.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 
 use async_stream::stream;
 use axum::{
@@ -8,7 +11,7 @@ use axum::{
     http::{header, StatusCode},
     response::Response,
 };
-use futures_util::StreamExt;
+use futures_util::{stream::BoxStream, StreamExt};
 use llm_access_core::store::ProviderKiroRoute;
 use llm_access_kiro::{
     anthropic::stream::{
@@ -17,8 +20,9 @@ use llm_access_kiro::{
     cache_sim::AnchorTokenCounts,
     parser::decoder::EventStreamDecoder,
     scheduler::KiroRequestScheduler,
-    wire::{Event, RefusalDetails},
+    wire::{AssistantMessage, Event, RefusalDetails},
 };
+use tokio::sync::oneshot;
 
 use super::{
     codex_sse::{missing_codex_usage, record_codex_usage},
@@ -62,8 +66,8 @@ use super::{
 /// Keep the downstream SSE connection active while Kiro is producing control
 /// frames or waiting for its first token. Comments are ignored by Anthropic
 /// SSE parsers and therefore cannot be mistaken for model output.
-const KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const KIRO_DOWNSTREAM_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
+pub(super) const KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const KIRO_DOWNSTREAM_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
 
 fn record_kiro_policy_fallback_attempt(
     meta: &mut ProviderUsageMetadata,
@@ -367,6 +371,15 @@ impl Drop for CodexStreamRecordGuard {
 }
 
 impl KiroStreamRecordGuard {
+    fn emit_event(&mut self, mut event: SseEvent) -> KiroTurnFrame {
+        if self.recorded.is_some() && event.event == "error" {
+            event.data["status"] = self.status.as_u16().into();
+        }
+        let bytes = Bytes::from(event.to_sse_string());
+        self.observe_chunk(&bytes, Some(&event.event));
+        KiroTurnFrame::Event(event, bytes)
+    }
+
     pub(super) fn observe_chunk(&mut self, bytes: &Bytes, event_type: Option<&str>) {
         self.usage_meta
             .observe_stream_write(bytes.len(), event_type);
@@ -431,6 +444,7 @@ impl KiroStreamRecordGuard {
         let status = self.status;
         let cache_ctx = self.cache_ctx.clone();
         let meta = self.usage_meta.clone();
+        let recorded = self.recorded.take();
         tokio::spawn(async move {
             if let Err(err) = record_kiro_usage(KiroUsageRecord {
                 control_store: control_store.as_ref(),
@@ -451,6 +465,9 @@ impl KiroStreamRecordGuard {
                     error = %err,
                     "failed to record kiro stream usage"
                 );
+            }
+            if let Some(recorded) = recorded {
+                let _ = recorded.send(());
             }
         })
     }
@@ -576,10 +593,65 @@ async fn record_kiro_pre_response_stream_failure(
     }
 }
 
+pub(super) enum KiroTurnFrame {
+    KeepAlive(Bytes),
+    Event(SseEvent, Bytes),
+    Completed { context: Box<KiroResponseContext>, assistant: Vec<AssistantMessage> },
+}
+
+// Hosted turns handle completed tool calls after review. The native translator
+// still assembles their arguments and retains their order for the coordinator.
+fn deferred_tool_event(event: &SseEvent, tool_blocks: &mut HashSet<i64>) -> bool {
+    let Some(index) = event.data["index"].as_i64() else {
+        return false;
+    };
+    if event.event == "content_block_start" {
+        let block = &event.data["content_block"];
+        if block["type"] == "tool_use" {
+            tool_blocks.insert(index);
+        } else {
+            tool_blocks.remove(&index);
+        }
+    }
+    tool_blocks.contains(&index)
+}
+
 pub async fn stream_kiro_upstream_response(
+    response: KiroPeekedStream,
+    ctx: KiroResponseContext,
+) -> Response {
+    let (status, frames) = match stream_kiro_turn(response, ctx, None).await {
+        Ok(turn) => turn,
+        Err(response) => return response,
+    };
+    let body = frames.filter_map(|frame| async {
+        match frame {
+            Ok(KiroTurnFrame::KeepAlive(bytes) | KiroTurnFrame::Event(_, bytes)) => Some(Ok(bytes)),
+            Ok(KiroTurnFrame::Completed {
+                ..
+            }) => None,
+            Err(error) => Some(Err(error)),
+        }
+    });
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(body))
+        .unwrap_or_else(|_| {
+            kiro_json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "failed to build stream response",
+            )
+        })
+}
+
+pub(super) async fn stream_kiro_turn(
     mut response: KiroPeekedStream,
     mut ctx: KiroResponseContext,
-) -> Response {
+    recorded: Option<oneshot::Sender<()>>,
+) -> Result<(StatusCode, BoxStream<'static, Result<KiroTurnFrame, std::io::Error>>), Response> {
     let mut initial_policy_fallback_attempted = false;
     loop {
         let outcome = if response.prefetched_complete_frame {
@@ -605,7 +677,7 @@ pub async fn stream_kiro_upstream_response(
                         &anthropic_json_error_body("api_error", &message),
                     );
                     record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
-                    return kiro_json_error(status, "api_error", &message);
+                    return Err(kiro_json_error(status, "api_error", &message));
                 },
             }
         } else {
@@ -639,7 +711,7 @@ pub async fn stream_kiro_upstream_response(
                     &anthropic_json_error_body("api_error", &message),
                 );
                 record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
-                return kiro_json_error(status, "api_error", &message);
+                return Err(kiro_json_error(status, "api_error", &message));
             },
         };
 
@@ -682,7 +754,7 @@ pub async fn stream_kiro_upstream_response(
                         &anthropic_json_error_body(error_type, &message),
                     );
                     record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
-                    return kiro_json_error(status, error_type, &message);
+                    return Err(kiro_json_error(status, error_type, &message));
                 },
             };
             if let Some(fallback) = fallback {
@@ -729,11 +801,11 @@ pub async fn stream_kiro_upstream_response(
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
                         record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
-                        return if classified_retry {
+                        return Err(if classified_retry {
                             failure.into_response()
                         } else {
                             failure.into_public_response(status, message)
-                        };
+                        });
                     },
                 };
                 let fallback_stream = match prepare_kiro_stream_response_for_route(
@@ -782,11 +854,11 @@ pub async fn stream_kiro_upstream_response(
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
                         record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
-                        return if classified_retry {
+                        return Err(if classified_retry {
                             failure.into_response()
                         } else {
                             failure.into_public_response(status, message)
-                        };
+                        });
                     },
                 };
                 ctx.model = fallback.model;
@@ -833,7 +905,7 @@ pub async fn stream_kiro_upstream_response(
             &anthropic_json_error_body("permission_error", &message),
         );
         record_kiro_pre_response_stream_failure(&mut ctx, status, &refused_events).await;
-        return kiro_json_error(status, "permission_error", &message);
+        return Err(kiro_json_error(status, "permission_error", &message));
     }
 
     let recovery_features = super::kiro_capabilities::resolve_kiro_runtime_features(
@@ -841,6 +913,12 @@ pub async fn stream_kiro_upstream_response(
         ctx.route_store.as_ref(),
     )
     .await;
+    let hosted = recorded.is_some();
+    if hosted {
+        // Review usage belongs to the model turn that incurred it.
+        ctx.usage_meta.kiro_safeguard_usage.clear();
+        ctx.usage_meta.kiro_safeguard_synthetic_usage = None;
+    }
     let status = response.status;
     let KiroResponseContext {
         decision_pool,
@@ -878,6 +956,8 @@ pub async fn stream_kiro_upstream_response(
     let stream_model = model.clone();
     let context_usage_min_request_tokens = route.context_usage_min_request_tokens;
     let system_prompt_token_offset = cache_ctx.system_prompt_token_offset;
+    let hosted_tool_names =
+        hosted.then(|| (tool_name_map.clone(), structured_output_tool_name.clone()));
     let guard = KiroStreamRecordGuard {
         control_store,
         key,
@@ -899,13 +979,17 @@ pub async fn stream_kiro_upstream_response(
         .with_system_prompt_token_offset(system_prompt_token_offset),
         state: StreamRecordState::Pending,
         record_committed: false,
+        recorded,
     };
     // The relay can discard the body before polling its first native frame.
     // Install usage ownership now so that path records the upstream account.
     let body_stream = stream! {
         let mut guard = guard;
-        let _permits = (_key_permit, _account_permit);
         let mut initial_events_sent = false;
+        let mut deferred_tool_blocks = HashSet::new();
+        let mut hosted_tool_names = hosted_tool_names;
+        let mut thinking_enabled = thinking_enabled;
+        let mut hidden_thinking_enabled = hidden_thinking_enabled;
         // Native recovery happens below the outer fallback relay. It must obey
         // the same output boundary or it can duplicate already forwarded text.
         let mut output_committed = false;
@@ -955,7 +1039,7 @@ pub async fn stream_kiro_upstream_response(
             // especially important when the upstream prelude timed out
             // before producing a complete frame.
             guard.observe_keepalive(&keepalive_comment);
-            yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
+            yield Ok(KiroTurnFrame::KeepAlive(keepalive_comment.clone()));
             'read_attempt: loop {
                 let wait_started = Instant::now();
                 // Scope the idle timer to the upstream read itself. Keeping a
@@ -997,7 +1081,7 @@ pub async fn stream_kiro_upstream_response(
                             break 'read_attempt;
                         }
                         guard.observe_keepalive(&keepalive_comment);
-                        yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
+                        yield Ok(KiroTurnFrame::KeepAlive(keepalive_comment.clone()));
                         keepalive_timer.as_mut().reset(
                             tokio::time::Instant::now() + KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL,
                         );
@@ -1042,9 +1126,7 @@ pub async fn stream_kiro_upstream_response(
                     {
                         for mut initial_event in guard.stream_ctx.generate_initial_events() {
                             super::response_model::restore_value(&mut initial_event.data, &response_model);
-                            let bytes = Bytes::from(initial_event.to_sse_string());
-                            guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
-                            yield Ok::<Bytes, std::io::Error>(bytes);
+                            yield Ok(guard.emit_event(initial_event));
                         }
                         initial_events_sent = true;
                     }
@@ -1091,12 +1173,7 @@ pub async fn stream_kiro_upstream_response(
                                                 &anthropic_json_error_body(error_type, &message),
                                         );
                                             let error_event = kiro_sse_error(error_type, &message);
-                                        let bytes = Bytes::from(error_event.to_sse_string());
-                                        guard.observe_chunk(
-                                            &bytes,
-                                            Some(error_event.event.as_str()),
-                                        );
-                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        yield Ok(guard.emit_event(error_event));
                                         let usage = guard.current_usage_summary();
                                         guard.finish_failure(usage).await;
                                         return;
@@ -1143,12 +1220,7 @@ pub async fn stream_kiro_upstream_response(
                                             &failure.body,
                                         );
                                         let error_event = kiro_sse_error("api_error", message);
-                                        let bytes = Bytes::from(error_event.to_sse_string());
-                                        guard.observe_chunk(
-                                            &bytes,
-                                            Some(error_event.event.as_str()),
-                                        );
-                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        yield Ok(guard.emit_event(error_event));
                                         let usage = guard.current_usage_summary();
                                         guard.finish_failure(usage).await;
                                         return;
@@ -1221,17 +1293,18 @@ pub async fn stream_kiro_upstream_response(
                                             .unwrap_or_else(|| {
                                                 kiro_sse_error("api_error", message)
                                             });
-                                        let bytes = Bytes::from(error_event.to_sse_string());
-                                        guard.observe_chunk(
-                                            &bytes,
-                                            Some(error_event.event.as_str()),
-                                        );
-                                        yield Ok::<Bytes, std::io::Error>(bytes);
+                                        yield Ok(guard.emit_event(error_event));
                                         let usage = guard.current_usage_summary();
                                         guard.finish_failure(usage).await;
                                         return;
                                     },
                                 };
+                                if let Some((tool_name_map, structured_output_tool_name)) = &mut hosted_tool_names {
+                                    thinking_enabled = fallback.thinking_enabled;
+                                    hidden_thinking_enabled = fallback.hidden_thinking_enabled;
+                                    tool_name_map.clone_from(&fallback.tool_name_map);
+                                    structured_output_tool_name.clone_from(&fallback.structured_output_tool_name);
+                                }
                                 guard.model = fallback.model.clone();
                                 let system_prompt_token_offset =
                                     fallback.cache_ctx.system_prompt_token_offset;
@@ -1291,14 +1364,17 @@ pub async fn stream_kiro_upstream_response(
                             &anthropic_json_error_body("permission_error", &message),
                         );
                         let error_event = kiro_sse_error("permission_error", &message);
-                        let bytes = Bytes::from(error_event.to_sse_string());
-                        guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
-                        yield Ok::<Bytes, std::io::Error>(bytes);
+                        yield Ok(guard.emit_event(error_event));
                         let usage = guard.current_usage_summary();
                         guard.finish_failure(usage).await;
                         return;
                     }
                     for sse_event in translated {
+                        if hosted
+                            && deferred_tool_event(&sse_event, &mut deferred_tool_blocks)
+                        {
+                            continue;
+                        }
                         if !output_committed {
                             use llm_access_managed_protocol::server::{classify_sse_json, SsePreludeDecision};
                             output_committed = matches!(
@@ -1307,9 +1383,7 @@ pub async fn stream_kiro_upstream_response(
                             );
                         }
                         guard.usage_meta.observe_kiro_sse_content(&sse_event);
-                        let bytes = Bytes::from(sse_event.to_sse_string());
-                        guard.observe_chunk(&bytes, Some(sse_event.event.as_str()));
-                        yield Ok::<Bytes, std::io::Error>(bytes);
+                        yield Ok(guard.emit_event(sse_event));
                     }
                 }
             }
@@ -1609,9 +1683,7 @@ pub async fn stream_kiro_upstream_response(
                 } else {
                     kiro_sse_error(error_type, &message)
                 };
-                let bytes = Bytes::from(error_event.to_sse_string());
-                guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
-                yield Ok::<Bytes, std::io::Error>(bytes);
+                yield Ok(guard.emit_event(error_event));
                 let usage = guard.current_usage_summary();
                 guard.finish_failure(usage).await;
                 return;
@@ -1627,7 +1699,7 @@ pub async fn stream_kiro_upstream_response(
                         _ = &mut retry_wait => break,
                         _ = &mut keepalive_timer => {
                             guard.observe_keepalive(&keepalive_comment);
-                            yield Ok::<Bytes, std::io::Error>(keepalive_comment.clone());
+                            yield Ok(KiroTurnFrame::KeepAlive(keepalive_comment.clone()));
                             keepalive_timer.as_mut().reset(
                                 tokio::time::Instant::now() + KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL,
                             );
@@ -1652,9 +1724,7 @@ pub async fn stream_kiro_upstream_response(
                     capture_error_message(&mut guard.usage_meta, message);
                     capture_error_bytes(&mut guard.usage_meta, &failure.body);
                     let error_event = kiro_sse_error("api_error", message);
-                    let bytes = Bytes::from(error_event.to_sse_string());
-                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
-                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    yield Ok(guard.emit_event(error_event));
                     let usage = guard.current_usage_summary();
                     guard.finish_failure(usage).await;
                     return;
@@ -1706,9 +1776,7 @@ pub async fn stream_kiro_upstream_response(
                             )
                         })
                         .unwrap_or_else(|| kiro_sse_error("api_error", message));
-                    let bytes = Bytes::from(error_event.to_sse_string());
-                    guard.observe_chunk(&bytes, Some(error_event.event.as_str()));
-                    yield Ok::<Bytes, std::io::Error>(bytes);
+                    yield Ok(guard.emit_event(error_event));
                     let usage = guard.current_usage_summary();
                     guard.finish_failure(usage).await;
                     return;
@@ -1725,9 +1793,7 @@ pub async fn stream_kiro_upstream_response(
         if !initial_events_sent {
             for mut initial_event in guard.stream_ctx.generate_initial_events() {
                 super::response_model::restore_value(&mut initial_event.data, &response_model);
-                let bytes = Bytes::from(initial_event.to_sse_string());
-                guard.observe_chunk(&bytes, Some(initial_event.event.as_str()));
-                yield Ok::<Bytes, std::io::Error>(bytes);
+                yield Ok(guard.emit_event(initial_event));
             }
         }
         guard.usage_meta.mark_post_headers_body();
@@ -1749,7 +1815,9 @@ pub async fn stream_kiro_upstream_response(
             &guard.cache_ctx,
         );
         let assistant_message = guard.stream_ctx.final_assistant_message();
-        let review_tools: Vec<_> = assistant_message.tool_uses.iter().flatten().map(|tool| serde_json::json!({
+        let review_tools: Vec<_> = assistant_message.tool_uses.iter().flatten()
+            .filter(|tool| !hosted || tool.name != "web_search")
+            .map(|tool| serde_json::json!({
             "type":"tool_use","id":tool.tool_use_id,"name":tool.name,"input":tool.input,
         })).collect();
         let safeguards = {
@@ -1765,7 +1833,7 @@ pub async fn stream_kiro_upstream_response(
             loop {
                 tokio::select! {
                     result = &mut review => break result,
-                    _ = ping.tick() => yield Ok::<Bytes, std::io::Error>(Bytes::from_static(KIRO_DOWNSTREAM_KEEPALIVE_COMMENT)),
+                    _ = ping.tick() => yield Ok(KiroTurnFrame::KeepAlive(Bytes::from_static(KIRO_DOWNSTREAM_KEEPALIVE_COMMENT))),
                 }
             }
         };
@@ -1798,35 +1866,73 @@ pub async fn stream_kiro_upstream_response(
             guard.cache_ctx.simulation_config,
             Instant::now(),
         );
-        if let Some(affinity_update) = affinity_update {
+        if let Some(affinity_update) = &affinity_update {
             super::kiro_session_affinity::identity::record_completed(
                 &affinity_update.affinity, &guard.key.key_id, &affinity_update.identity,
                 &guard.cache_ctx.projection, &assistant_message, &mut guard.usage_meta,
             ).await;
         }
         for event in final_events {
+            if hosted
+                && deferred_tool_event(&event, &mut deferred_tool_blocks)
+            {
+                continue;
+            }
             guard.usage_meta.observe_kiro_sse_content(&event);
-            let bytes = Bytes::from(event.to_sse_string());
-            guard.observe_chunk(&bytes, Some(event.event.as_str()));
-            if event.event == "message_stop" {
+            let is_stop = event.event == "message_stop";
+            let frame = guard.emit_event(event);
+            if is_stop {
                 guard.mark_completed();
             }
-            yield Ok::<Bytes, std::io::Error>(bytes);
+            yield Ok(frame);
         }
+        let completion = if let Some((tool_name_map, structured_output_tool_name)) = hosted_tool_names {
+            Some(KiroTurnFrame::Completed {
+                context: Box::new(KiroResponseContext {
+                    decision_pool,
+                    key: guard.key.clone(),
+                    route: guard.route.clone(),
+                    public_path: guard.endpoint.clone(),
+                    model: guard.model.clone(),
+                    response_model,
+                    request_input_tokens: guard.stream_ctx.request_input_tokens(),
+                    thinking_enabled,
+                    hidden_thinking_enabled,
+                    tool_name_map,
+                    structured_output_tool_name,
+                    empty_response_retry_enabled,
+                    truncated_response_retry_enabled,
+                    stream_error_retry_enabled,
+                    moderation_gate,
+                    moderation_session_id,
+                    refusal_attempt,
+                    client_request_body,
+                    route_store,
+                    rpm_limiter,
+                    upstream_url,
+                    upstream_request_body: Bytes::from(retry_request_body),
+                    cache_ctx: guard.cache_ctx.clone(),
+                    // The initial fallback plan predates the appended search results.
+                    policy_fallback: None,
+                    control_store: guard.control_store.clone(),
+                    kiro_cache_simulator,
+                    usage_meta: guard.usage_meta.clone(),
+                    affinity_update,
+                    kiro_request_scheduler,
+                    _key_permit,
+                    _account_permit,
+                }),
+                assistant: guard.stream_ctx.final_assistant_messages(),
+            })
+        } else {
+            None
+        };
         guard.finish_success(usage).await;
+        if let Some(completion) = completion {
+            yield Ok(completion);
+        }
     };
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(body_stream))
-        .unwrap_or_else(|_| {
-            kiro_json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                "failed to build stream response",
-            )
-        })
+    Ok((status, body_stream.boxed()))
 }
 pub async fn non_stream_kiro_response(
     response: reqwest::Response,
