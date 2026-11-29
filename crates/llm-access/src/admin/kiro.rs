@@ -78,7 +78,9 @@ pub(crate) async fn create_admin_kiro_key(
         codex_strip_encrypted_content: false,
         codex_fallback: fallback,
         cursor_cache_hit_rate_bps: 0,
-        reasoning_effort: request.reasoning_effort,
+        reasoning_effort: request
+            .reasoning_effort
+            .unwrap_or(llm_access_kiro::anthropic::DEFAULT_KIRO_REASONING_EFFORT),
         reasoning_mode: request.reasoning_mode,
         id: generate_id("kiro-key"),
         name,

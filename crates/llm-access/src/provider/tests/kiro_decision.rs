@@ -239,7 +239,8 @@ async fn decision_executes_thinking_guard_policy_over_native_and_responses() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("environment lock");
-    for responses in [false, true] {
+    for (main_responses, auxiliary_responses) in [(false, true), (true, false), (true, true)] {
+        let responses = main_responses && auxiliary_responses;
         super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let captures = Arc::new(Mutex::new(Vec::new()));
         let captured = captures.clone();
@@ -247,8 +248,11 @@ async fn decision_executes_thinking_guard_policy_over_native_and_responses() {
             let captured = captured.clone();
             async move {
                 if request.uri().path() == "/featureConfiguration" {
-                    let key = format!("{:x}", Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api"));
-                    return Json(json!({"configuration":{key:if responses {"create_response"} else {"generate_assistant_response"}}})).into_response();
+                    let key = |name| format!("{:x}", Sha256::digest(format!("kiro-feature-config-key-salt-3e9b1d7a{name}")));
+                    return Json(json!({"configuration":{
+                        key("create_response_api"): if main_responses {"create_response"} else {"generate_assistant_response"},
+                        key("create_response_api_auxiliary"): if auxiliary_responses {"create_response"} else {"generate_assistant_response"},
+                    }})).into_response();
                 }
                 let (parts, bytes) = request.into_parts();
                 let body: serde_json::Value = serde_json::from_slice(&to_bytes(bytes, 1024*1024).await.expect("bounded request")).expect("JSON");

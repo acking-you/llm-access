@@ -82,6 +82,7 @@ impl ProviderUsageMetadata {
             kiro_safeguard_usage: Vec::new(),
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
+            kiro_model_fallback_header: None,
             session_lease: None,
         }
     }
@@ -139,6 +140,7 @@ impl ProviderUsageMetadata {
             kiro_safeguard_usage: Vec::new(),
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
+            kiro_model_fallback_header: None,
             session_lease: None,
         }
     }

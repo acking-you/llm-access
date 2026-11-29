@@ -244,7 +244,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, kiro_image_pruning_enabled: false, kiro_claude_auto_approve_enabled: false, kiro_low_load_routing_enabled: true, codex_fallback: defaultCodexFallback() } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "high", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, kiro_image_pruning_enabled: false, kiro_claude_auto_approve_enabled: false, kiro_low_load_routing_enabled: true, codex_fallback: defaultCodexFallback() } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -561,7 +561,7 @@ function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
       request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
       moderation_enabled: row.moderation_enabled ?? false,
       moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
-      reasoning_effort: row.reasoning_effort ?? "medium",
+      reasoning_effort: row.reasoning_effort ?? (kind === "kiro-keys" ? "high" : "medium"),
       reasoning_mode: row.reasoning_mode ?? "default",
       ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" || kind === "opencode-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
       ...(kind === "codex-keys" || kind === "kiro-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),

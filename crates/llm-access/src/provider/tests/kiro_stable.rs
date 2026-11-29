@@ -159,7 +159,7 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 }
                 if path == "/List-Available-Models" {
                     let mut properties = json!({"output_config":{"properties":{"effort":{
-                        "enum":["low","medium","high"],"default":"high"
+                        "enum":["low","medium","high","max"],"default":"high"
                     }}}});
                     if toggleable {
                         properties["thinking"] = json!({"properties":{"type":{"enum":["disabled","adaptive"]}}});
@@ -211,18 +211,51 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
         let mut outcomes = Vec::new();
         for stream in [false, true] {
             for display in ["omitted", "summarized", "updates"] {
+                let legacy_max = display == "summarized";
+                let input = if legacy_max {
+                    json!({
+                        "model": "claude-opus-5-5-max",
+                        "thinking": {"type":"enabled", "budget_tokens":8192, "display":display},
+                    })
+                } else {
+                    json!({
+                        "model": "claude-opus-5.5",
+                        "thinking": {"type":"adaptive", "display":display},
+                        "output_config": {"effort":"high"},
+                    })
+                };
+                let mut request_body = json!({
+                    "max_tokens":128, "system":"Answer concisely.",
+                    "metadata":{"agent_task_type":"spectask"},
+                    "messages":[{"role":"user","content":"Hello"}], "stream":stream,
+                });
+                request_body
+                    .as_object_mut()
+                    .expect("request object")
+                    .extend(input.as_object().expect("controls object").clone());
                 let mut state = super::super::ProviderState::new(
                     Arc::new(RecordingControlStore {
-                        reasoning_mode: llm_access_core::store::KeyReasoningMode::Cap,
+                        reasoning_mode: if legacy_max {
+                            llm_access_core::store::KeyReasoningMode::Default
+                        } else {
+                            llm_access_core::store::KeyReasoningMode::Cap
+                        },
                         ..Default::default()
                     }),
                     static_kiro_route_store(),
                 );
                 state.set_kiro_model_registry(registry.clone());
-                let response = super::super::provider_entry(state,Request::builder().method("POST")
-                .uri("/api/kiro-gateway/v1/messages").header("x-api-key","valid-secret")
-                .header(header::CONTENT_TYPE,"application/json")
-                .body(Body::from(json!({"model":"claude-opus-5.5","max_tokens":128,"system":"Answer concisely.","thinking":{"type":"adaptive","display":display},"output_config":{"effort":"high"},"metadata":{"agent_task_type":"spectask"},"messages":[{"role":"user","content":"Hello"}],"stream":stream}).to_string())).expect("client request")).await;
+                let response = super::super::provider_entry(
+                    state,
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/kiro-gateway/v1/messages")
+                        .header("x-api-key", "valid-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(request_body.to_string()))
+                        .expect("client request"),
+                )
+                .await;
                 let status = response.status();
                 let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
                     .await
@@ -252,6 +285,10 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             .iter()
             .zip(["omitted", "summarized", "updates"].into_iter().cycle())
         {
+            let effort = if display == "summarized" { "max" } else { "medium" };
+            assert!(!body.to_string().contains("<max_thinking_length>"));
+            assert_eq!(headers.get_all(header::ACCEPT).iter().count(), 1);
+            assert_eq!(headers["x-amzn-kiro-fallback"], "0;max=0");
             if use_responses {
                 assert_eq!(path, "/v1/responses");
                 assert_eq!(body["instructions"], "Answer concisely.");
@@ -259,23 +296,28 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 assert_eq!(
                     body["reasoning"],
                     if toggleable {
-                        json!({"type":"adaptive","effort":"medium","summary":if display == "updates" { "summarized" } else { display }})
+                        json!({"type":"adaptive","effort":effort,"summary":if display == "updates" { "summarized" } else { display }})
                     } else {
-                        json!({"effort":"medium"})
+                        json!({"effort":effort})
                     }
                 );
                 assert_eq!(body["metadata"]["kiro:agent_task_type"], "spectask");
+                assert_eq!(body["metadata"]["kiro:mode_identifier"], "spec");
+                assert!(headers.get("x-amzn-kiro-mode-identifier").is_none());
+                assert_eq!(headers[header::ACCEPT], "text/event-stream");
                 assert_eq!(headers["x-amzn-kiro-origin"], "AI_EDITOR");
                 assert_eq!(headers["x-amzn-kiro-profile"], "arn:aws:kiro:test");
             } else {
                 assert_eq!(path, "/generateAssistantResponse");
+                assert_eq!(headers["x-amzn-kiro-mode-identifier"], "spec");
+                assert_eq!(headers[header::ACCEPT], "application/vnd.amazon.eventstream");
                 assert_eq!(body["systemPrompt"], "Answer concisely.");
                 assert_eq!(
                     body["additionalModelRequestFields"],
                     if toggleable {
-                        json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"}})
+                        json!({"thinking":{"type":"adaptive"},"output_config":{"effort":effort}})
                     } else {
-                        json!({"output_config":{"effort":"medium"}})
+                        json!({"output_config":{"effort":effort}})
                     }
                 );
                 assert!(body

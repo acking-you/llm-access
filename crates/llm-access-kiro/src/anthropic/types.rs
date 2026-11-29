@@ -150,7 +150,9 @@ pub struct OutputConfig {
 
 impl OutputConfig {
     pub fn effective_effort(&self) -> &str {
-        self.effort.as_deref().unwrap_or("xhigh")
+        self.effort
+            .as_deref()
+            .unwrap_or(super::DEFAULT_KIRO_REASONING_EFFORT.as_str())
     }
 
     pub fn json_schema(&self) -> Option<&serde_json::Value> {

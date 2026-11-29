@@ -45,7 +45,7 @@ pub fn additional_model_request_fields(
         .output_config
         .as_ref()
         .map(|config| config.effective_effort())
-        .unwrap_or("xhigh");
+        .unwrap_or(crate::anthropic::DEFAULT_KIRO_REASONING_EFFORT.as_str());
     Some(additional_model_request_fields_for_effort(effort, schema_path?))
 }
 
@@ -104,7 +104,7 @@ pub fn apply_legacy_adaptive_thinking_prefix(
         .output_config
         .as_ref()
         .map(|config| config.effective_effort())
-        .unwrap_or("xhigh");
+        .unwrap_or(crate::anthropic::DEFAULT_KIRO_REASONING_EFFORT.as_str());
     let prefix = format!(
         "<thinking_mode>adaptive</thinking_mode><thinking_effort>{effort}</thinking_effort>"
     );

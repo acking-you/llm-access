@@ -16,6 +16,7 @@ use llm_access_kiro::{
             SessionIdSource, SessionTracking,
         },
         types::{MessagesRequest, OutputConfig, Thinking},
+        DEFAULT_KIRO_REASONING_EFFORT,
     },
     cache_policy::{default_kiro_cache_policy, validate_kiro_cache_policy, KiroCachePolicy},
     cache_sim::{
@@ -99,10 +100,7 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
         if let Some(effort) = alias_effort {
             output_config.effort = Some(effort.to_string());
         } else if output_config.effort.is_none() {
-            let effort = generation_5
-                .map(|spec| spec.default_effort())
-                .unwrap_or("xhigh")
-                .to_string();
+            let effort = DEFAULT_KIRO_REASONING_EFFORT.as_str().to_string();
             output_config.effort = Some(effort.clone());
             implicit_effort = Some(effort);
         }
@@ -110,16 +108,74 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
     implicit_effort
 }
 
-/// Apply the key policy without changing explicit client budgets or disabled
-/// thinking unless the operator selected force. The returned effort is a key
-/// default that may be negotiated against the upstream model's capabilities.
+fn set_adaptive_thinking(payload: &mut MessagesRequest) {
+    payload.thinking = Some(Thinking {
+        thinking_type: "adaptive".to_string(),
+        budget_tokens: 0,
+        display: payload
+            .thinking
+            .as_ref()
+            .and_then(|thinking| thinking.display.clone()),
+    });
+}
+
+pub(super) fn selected_kiro_effort<'a>(
+    thinking_type: Option<&str>,
+    explicit_effort: Option<&'a str>,
+    selected_model: &str,
+) -> Option<&'a str> {
+    if !matches!(thinking_type, None | Some("enabled" | "adaptive")) {
+        return None;
+    }
+    explicit_effort.or_else(|| model_effort_alias(selected_model).map(|(_, effort)| effort))
+}
+
+/// An explicit effort or a model alias can select a named level even when
+/// an older client sends a fixed budget on the same request.
+pub(super) fn apply_kiro_requested_effort(payload: &mut MessagesRequest, requested_model: &str) {
+    let thinking_type = payload
+        .thinking
+        .as_ref()
+        .map(|thinking| thinking.thinking_type.as_str());
+    let explicit_effort = payload
+        .output_config
+        .as_ref()
+        .and_then(|config| config.effort.as_deref());
+    let selected_model = if model_effort_alias(requested_model).is_some() {
+        requested_model
+    } else {
+        &payload.model
+    };
+    let Some(effort) = selected_kiro_effort(thinking_type, explicit_effort, selected_model) else {
+        return;
+    };
+    if explicit_effort.is_none() {
+        payload
+            .output_config
+            .get_or_insert(OutputConfig {
+                effort: None,
+                format: None,
+            })
+            .effort = Some(effort.to_string());
+    }
+    if thinking_type == Some("enabled") {
+        set_adaptive_thinking(payload);
+    }
+}
+
+/// Apply the Key strategy after interpreting the caller's controls. The
+/// returned default may be negotiated against the upstream model's catalog.
 pub(super) fn apply_kiro_key_reasoning(
     payload: &mut MessagesRequest,
     mode: KeyReasoningMode,
     effort: KeyReasoningEffort,
 ) -> Option<String> {
     if mode == KeyReasoningMode::Cap {
-        apply_kiro_key_reasoning(payload, KeyReasoningMode::Default, effort);
+        apply_kiro_key_reasoning(
+            payload,
+            KeyReasoningMode::Default,
+            effort.min(DEFAULT_KIRO_REASONING_EFFORT),
+        );
         if let Some(selected) = payload
             .output_config
             .as_mut()
@@ -156,14 +212,7 @@ pub(super) fn apply_kiro_key_reasoning(
     {
         return None;
     }
-    payload.thinking = Some(Thinking {
-        thinking_type: "adaptive".to_string(),
-        budget_tokens: 0,
-        display: payload
-            .thinking
-            .as_ref()
-            .and_then(|thinking| thinking.display.clone()),
-    });
+    set_adaptive_thinking(payload);
     payload
         .output_config
         .get_or_insert(OutputConfig {
@@ -171,30 +220,37 @@ pub(super) fn apply_kiro_key_reasoning(
             format: None,
         })
         .effort = Some(effort.as_str().to_string());
-    Some(effort.as_str().to_string())
+    (mode == KeyReasoningMode::Default).then(|| effort.as_str().to_string())
 }
 
 /// Client fields take precedence over model aliases, then key defaults, then
 /// the model's implicit defaults. Force mode deliberately replaces all three.
 pub(super) fn resolve_kiro_request_thinking(
     payload: &mut MessagesRequest,
+    requested_model: &str,
     mode: KeyReasoningMode,
     effort: KeyReasoningEffort,
 ) -> Option<String> {
     if mode == KeyReasoningMode::Cap {
-        resolve_kiro_request_thinking(payload, KeyReasoningMode::Default, effort);
+        resolve_kiro_request_thinking(
+            payload,
+            requested_model,
+            KeyReasoningMode::Default,
+            effort.min(DEFAULT_KIRO_REASONING_EFFORT),
+        );
         return apply_kiro_key_reasoning(payload, mode, effort);
     }
     if mode == KeyReasoningMode::Force {
         return apply_kiro_key_reasoning(payload, mode, effort);
     }
+    apply_kiro_requested_effort(payload, requested_model);
     let explicit_effort = payload
         .output_config
         .as_ref()
         .is_some_and(|config| config.effort.is_some());
     let client_thinking = payload.thinking.is_some() || explicit_effort;
     let model = payload.model.to_lowercase();
-    let explicit_alias = model.contains("thinking") || model_effort_alias(&model).is_some();
+    let explicit_alias = model.contains("thinking");
     let can_apply_alias = !explicit_effort
         && payload
             .thinking
@@ -205,12 +261,7 @@ pub(super) fn resolve_kiro_request_thinking(
     }
     let key_effort = apply_kiro_key_reasoning(payload, mode, effort);
     if explicit_effort && payload.thinking.is_none() {
-        // The native runtime requires adaptive mode to carry output_config.effort.
-        payload.thinking = Some(Thinking {
-            thinking_type: "adaptive".to_string(),
-            budget_tokens: 0,
-            display: None,
-        });
+        set_adaptive_thinking(payload);
     }
     if client_thinking || key_effort.is_some() {
         return key_effort;
@@ -464,7 +515,7 @@ mod thinking_override_tests {
 
     use super::{
         apply_kiro_key_reasoning, override_kiro_thinking_from_model_name,
-        resolve_kiro_request_thinking,
+        resolve_kiro_request_thinking as resolve_with_requested_model,
     };
 
     fn request(fields: serde_json::Value) -> MessagesRequest {
@@ -476,6 +527,63 @@ mod thinking_override_tests {
             .expect("test fixture")
             .extend(fields.as_object().expect("test fixture").clone());
         serde_json::from_value(body).expect("request")
+    }
+
+    fn resolve_kiro_request_thinking(
+        payload: &mut MessagesRequest,
+        mode: KeyReasoningMode,
+        effort: KeyReasoningEffort,
+    ) -> Option<String> {
+        let model = payload.model.clone();
+        resolve_with_requested_model(payload, &model, mode, effort)
+    }
+
+    #[test]
+    fn legacy_budget_yields_to_the_callers_selected_effort() {
+        let fields = json!({
+            "model": "claude-opus-5.5",
+            "thinking": {"type": "enabled", "budget_tokens": 8192, "display": "omitted"},
+        });
+        let mut alias = request(fields.clone());
+        resolve_with_requested_model(
+            &mut alias,
+            "claude-opus-5-5-max",
+            KeyReasoningMode::Default,
+            KeyReasoningEffort::High,
+        );
+        assert_eq!(
+            serde_json::to_value(&alias).expect("request JSON")["thinking"],
+            json!({"type": "adaptive", "display": "omitted"})
+        );
+        assert_eq!(
+            alias
+                .output_config
+                .expect("output config")
+                .effort
+                .as_deref(),
+            Some("max")
+        );
+
+        let mut explicit = request(fields);
+        explicit.output_config = Some(llm_access_kiro::anthropic::types::OutputConfig {
+            effort: Some("low".into()),
+            format: None,
+        });
+        resolve_with_requested_model(
+            &mut explicit,
+            "claude-opus-5-5-max",
+            KeyReasoningMode::Cap,
+            KeyReasoningEffort::Medium,
+        );
+        assert_eq!(explicit.thinking.expect("thinking").thinking_type, "adaptive");
+        assert_eq!(
+            explicit
+                .output_config
+                .expect("output config")
+                .effort
+                .as_deref(),
+            Some("low")
+        );
     }
 
     #[test]
@@ -539,7 +647,7 @@ mod thinking_override_tests {
                 KeyReasoningEffort::Medium,
             );
             assert_eq!(req.thinking.expect("thinking").thinking_type, "adaptive");
-            assert_eq!(req.output_config.expect("output config").effort.as_deref(), Some("xhigh"));
+            assert_eq!(req.output_config.expect("output config").effort.as_deref(), Some("high"));
         }
     }
 
@@ -697,9 +805,8 @@ mod thinking_override_tests {
                     &mut req,
                     KeyReasoningMode::Force,
                     KeyReasoningEffort::Low
-                )
-                .as_deref(),
-                Some("low")
+                ),
+                None
             );
             let thinking = req.thinking.expect("test fixture");
             assert_eq!(thinking.thinking_type, "adaptive");

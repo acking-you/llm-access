@@ -1634,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_thinking_defaults_first_class_effort_to_xhigh() {
+    fn adaptive_thinking_defaults_first_class_effort_to_high() {
         let mut req = base_request(vec![AnthropicMessage {
             role: "user".to_string(),
             content: serde_json::json!("Hello"),
@@ -1656,7 +1656,7 @@ mod tests {
         assert_eq!(current, "Hello");
         assert_eq!(
             additional_model_request_fields(&req, Some(EffortSchemaPath::Reasoning)),
-            Some(serde_json::json!({"reasoning": {"effort": "xhigh"}}))
+            Some(serde_json::json!({"reasoning": {"effort": "high"}}))
         );
     }
 

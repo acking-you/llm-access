@@ -17,7 +17,6 @@ pub fn model_effort_alias(model: &str) -> Option<(&str, &'static str)> {
 pub struct Generation5ModelSpec {
     canonical_kiro_model_id: &'static str,
     identity_name: &'static str,
-    default_effort: &'static str,
     effort: Option<&'static str>,
 }
 
@@ -28,10 +27,6 @@ impl Generation5ModelSpec {
 
     pub const fn identity_name(self) -> &'static str {
         self.identity_name
-    }
-
-    pub const fn default_effort(self) -> &'static str {
-        self.default_effort
     }
 
     pub const fn effort(self) -> Option<&'static str> {
@@ -50,14 +45,13 @@ pub fn generation_5_model_spec(model: &str) -> Option<Generation5ModelSpec> {
 }
 
 fn generation_5_model_spec_from_normalized(normalized: &str) -> Option<Generation5ModelSpec> {
-    [("claude-sonnet-5", "Claude Sonnet 5", "high"), ("claude-opus-5", "Claude Opus 5", "xhigh")]
+    [("claude-sonnet-5", "Claude Sonnet 5"), ("claude-opus-5", "Claude Opus 5")]
         .into_iter()
-        .find_map(|(canonical_kiro_model_id, identity_name, default_effort)| {
+        .find_map(|(canonical_kiro_model_id, identity_name)| {
             if normalized == canonical_kiro_model_id {
                 return Some(Generation5ModelSpec {
                     canonical_kiro_model_id,
                     identity_name,
-                    default_effort,
                     effort: None,
                 });
             }
@@ -68,7 +62,6 @@ fn generation_5_model_spec_from_normalized(normalized: &str) -> Option<Generatio
                 return Some(Generation5ModelSpec {
                     canonical_kiro_model_id,
                     identity_name,
-                    default_effort,
                     effort: None,
                 });
             }
@@ -80,7 +73,6 @@ fn generation_5_model_spec_from_normalized(normalized: &str) -> Option<Generatio
             Some(Generation5ModelSpec {
                 canonical_kiro_model_id,
                 identity_name,
-                default_effort,
                 effort: Some(effort),
             })
         })

@@ -47,6 +47,7 @@ pub(crate) struct KiroRuntimeHeaders {
     pub refactored_user_agent: bool,
     pub client_attribution: String,
     pub agent_mode: &'static str,
+    pub mode_identifier: Option<&'static str>,
 }
 
 struct KiroUserAgents {
@@ -155,15 +156,15 @@ mod tests {
     use llm_access_kiro::auth_file::KiroAuthRecord;
 
     #[test]
-    fn legacy_and_refactored_user_agents_match_kiro_1_4_62() {
+    fn legacy_and_refactored_user_agents_match_kiro_1_5_49() {
         for service in [super::KiroAwsService::Runtime, super::KiroAwsService::ControlPlane] {
             for (refactored, custom) in [
-                (false, "KiroIDE-1.4.62-test-machine-KAS/0.66.70"),
-                (true, "KiroIDE/1.4.62 KAS/0.66.70 os/linux md/appVersion-1.4.62"),
+                (false, "KiroIDE-1.5.49-test-machine-KAS/0.66.123-hotfix.2"),
+                (true, "KiroIDE/1.5.49 KAS/0.66.123-hotfix.2 os/linux md/appVersion-1.5.49"),
             ] {
                 let agents = super::kiro_user_agents(service, "1.0.0", "test-machine", refactored);
                 assert_eq!(agents.x_amz_user_agent, format!("aws-sdk-js/1.0.0 {custom}"));
-                assert!(agents.user_agent.contains("md/nodejs#24.21.0"));
+                assert!(agents.user_agent.contains("md/nodejs#24.22.3"));
                 assert!(agents.user_agent.ends_with(custom));
                 assert_eq!(agents.user_agent.matches("KAS/").count(), 1);
             }
@@ -174,7 +175,7 @@ mod tests {
             "test-machine",
             false,
         );
-        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.4.62-test-machine");
+        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.5.49-test-machine");
         assert!(!agents.user_agent.contains("KAS/"));
     }
 

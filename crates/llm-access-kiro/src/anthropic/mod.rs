@@ -8,8 +8,13 @@ pub mod stream;
 pub mod types;
 pub mod websearch;
 
+use llm_access_core::store::KeyReasoningEffort;
+
 use self::types::{CountTokensRequest, CountTokensResponse, Model, ModelsResponse};
 use crate::token;
+
+/// Gateway default for Kiro requests and newly created Kiro Keys.
+pub const DEFAULT_KIRO_REASONING_EFFORT: KeyReasoningEffort = KeyReasoningEffort::High;
 
 pub const SUPPORTED_MODEL_CATALOG: [(&str, &str, i64); 28] = [
     ("claude-sonnet-5", "Claude Sonnet 5", 1782777600),

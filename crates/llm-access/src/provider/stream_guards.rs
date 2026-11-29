@@ -70,6 +70,11 @@ fn record_kiro_policy_fallback_attempt(
     fallback: &super::KiroPolicyFallbackRequest,
     refusal: &llm_access_kiro::wire::RefusalDetails,
 ) {
+    let source_model = fallback.source_upstream_model.replace(
+        |character: char| !character.is_ascii_alphanumeric() && !"._:/-".contains(character),
+        "",
+    );
+    meta.kiro_model_fallback_header = Some(format!("1;max=1;cause=refusal;from={source_model}"));
     let mut diagnostics = meta
         .routing_diagnostics_json
         .as_deref()

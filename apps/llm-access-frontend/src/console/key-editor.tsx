@@ -89,7 +89,7 @@ function jsonObject(value: JsonValue | undefined): JsonObject {
   }
 }
 
-function draftFromKey(keyItem: JsonObject): KeyDraft {
+function draftFromKey(keyItem: JsonObject, provider: InventoryProvider): KeyDraft {
   const usesGlobalPolicy = boolValue(keyItem.uses_global_kiro_cache_policy, keyItem.kiro_cache_policy_override_json === null);
   const usesGlobalMultipliers = boolValue(keyItem.uses_global_kiro_billable_model_multipliers, keyItem.kiro_billable_model_multipliers_override_json === null);
   return {
@@ -110,7 +110,7 @@ function draftFromKey(keyItem: JsonObject): KeyDraft {
     modelChannelPreferences: asObject(keyItem.kiro_model_channel_preferences),
     moderationEnabled: boolValue(keyItem.moderation_enabled),
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
-    reasoningEffort: text(keyItem.reasoning_effort, "medium"),
+    reasoningEffort: text(keyItem.reasoning_effort, provider === "kiro" ? "high" : "medium"),
     reasoningMode: text(keyItem.reasoning_mode, "default"),
     cursorCachePercent: String(numberValue(keyItem.cursor_cache_hit_rate_bps, 8000) / 100),
     codexFallback: isObject(keyItem.codex_fallback) ? structuredClone(keyItem.codex_fallback) : defaultCodexFallback(),
@@ -367,15 +367,15 @@ function CandidateHealth(props: { keyItem: JsonObject; accounts: JsonObject[]; g
 
 export function KeyEditor(props: KeyEditorProps) {
   const [current, setCurrent] = useState(props.keyItem);
-  const [draft, setDraft] = useState(() => draftFromKey(props.keyItem));
+  const [draft, setDraft] = useState(() => draftFromKey(props.keyItem, props.provider));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
   useEffect(() => {
     setCurrent(props.keyItem);
-    setDraft(draftFromKey(props.keyItem));
-  }, [props.keyItem]);
+    setDraft(draftFromKey(props.keyItem, props.provider));
+  }, [props.keyItem, props.provider]);
 
   const modelOptions = useMemo(() => props.models.map((model) => ({ value: text(model.model_id, text(model.id, "")), label: `${text(model.display_name, text(model.model_id, text(model.id, "")))} · ${text(model.model_id, text(model.id, ""))}` })).filter((option) => option.value), [props.models]);
   const groupOptions = useMemo(() => props.groups.map((group) => ({ value: text(group.id, ""), label: `${text(group.name)} · ${compactNumber(numberValue(group.account_count, asArray(group.account_names).length))} 个账号` })).filter((option) => option.value), [props.groups]);
@@ -390,7 +390,7 @@ export function KeyEditor(props: KeyEditorProps) {
     setError(null);
     setSuccess(null);
     try {
-      const baseline = keyMutationBody(props.provider, draftFromKey(current));
+      const baseline = keyMutationBody(props.provider, draftFromKey(current, props.provider));
       const next = keyMutationBody(props.provider, draft);
       const body = sparsePatch(next, baseline);
       if (isEmptyObject(body)) {
@@ -401,7 +401,7 @@ export function KeyEditor(props: KeyEditorProps) {
       const root = props.provider === "codex" ? "llm" : props.provider;
       const result = await gatewayApi.mutate(`/admin/${root}-gateway/keys/${encodeURIComponent(text(current.id))}`, "PATCH", body);
       setCurrent(result);
-      setDraft(draftFromKey(result));
+      setDraft(draftFromKey(result, props.provider));
       props.onUpdated(result);
       setSuccess("Key 配置已保存，服务端返回值已经重新载入。");
       await props.onReload();
@@ -434,9 +434,9 @@ export function KeyEditor(props: KeyEditorProps) {
           <label className="console-form-field"><span>名称</span><input value={draft.name} required onChange={(event) => update({ name: event.target.value })} /></label>
           <label className="console-form-field"><span>状态</span><select value={draft.status} onChange={(event) => update({ status: event.target.value })}><option value="active">Active</option><option value="disabled">Disabled</option></select></label>
           <label className="console-form-field"><span>Billable 额度</span><input type="number" min="0" required value={draft.quota} onChange={(event) => update({ quota: event.target.value })} /></label>
-          <ToggleField checked={draft.reasoningMode === "cap" && draft.reasoningEffort === "medium"} label="限制为 medium 及以下" description="限制此 Key 的推理消耗：保留 low 和关闭思考，将更高等级降到 medium。关闭后恢复仅作默认值。" onChange={checked => update({ reasoningMode: checked ? "cap" : "default", reasoningEffort: "medium" })} />
-          <label className="console-form-field"><span>思考策略</span><select value={draft.reasoningMode} onChange={event => update({ reasoningMode: event.target.value })}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>{draft.reasoningMode === "cap" ? "未指定时使用下方等级；高于上限时降低，保留更低等级和关闭思考。固定预算也受上限约束。" : draft.reasoningMode === "force" ? "覆盖客户端等级、预算和关闭思考的设置。" : draft.reasoningMode === "passthrough" ? "不使用 Key 的思考等级，保留客户端选择与模型默认行为。" : "客户端明确指定的等级、预算和关闭思考优先；缺少设置时才补充下方等级。"}</small></label>
-          <label className="console-form-field"><span>{draft.reasoningMode === "cap" ? "思考等级上限" : draft.reasoningMode === "default" ? "默认思考等级" : "思考等级"}</span><select disabled={draft.reasoningMode === "passthrough"} value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort === "medium" ? "medium（默认）" : effort}</option>)}</select><small>{"按所选思考策略生效；等级支持范围取决于上游模型。"}</small></label>
+          <ToggleField checked={draft.reasoningMode === "cap" && draft.reasoningEffort === "medium"} label="限制为 medium 及以下" description="保留 low 和关闭思考，将更高等级降到 medium。关闭后恢复默认策略。" onChange={checked => update({ reasoningMode: checked ? "cap" : "default", reasoningEffort: checked || props.provider !== "kiro" ? "medium" : "high" })} />
+          <label className="console-form-field"><span>思考策略</span><select value={draft.reasoningMode} onChange={event => update({ reasoningMode: event.target.value })}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>{draft.reasoningMode === "cap" ? (props.provider === "kiro" ? "缺少思考设置时从 high 起算，再应用上限。固定预算也受上限约束。" : "缺少思考设置时使用下方等级。更高等级及固定预算受上限约束。") : draft.reasoningMode === "force" ? "覆盖客户端等级、预算和关闭思考的设置。" : draft.reasoningMode === "passthrough" ? "使用客户端选择与模型默认行为。" : (props.provider === "kiro" ? "显式等级优先，其次是模型名中的等级。缺少思考设置时使用下方等级。" : "客户端指定的等级、预算和关闭思考优先。缺少设置时使用下方等级。")}</small></label>
+          <label className="console-form-field"><span>{draft.reasoningMode === "cap" ? "思考等级上限" : draft.reasoningMode === "default" ? "默认思考等级" : "思考等级"}</span><select disabled={draft.reasoningMode === "passthrough"} value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort}</option>)}</select><small>等级支持范围取决于上游模型。</small></label>
           {props.provider !== "kiro" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label>{props.provider === "codex" ? <ToggleField checked={draft.publicVisible} label="公开可见" description={draft.publicVisible ? "当前会出现在公开 Key 列表。" : "仅管理控制台可见。"} onChange={(publicVisible) => update({ publicVisible })} /> : null}</> : null}
         </div>
       </section>

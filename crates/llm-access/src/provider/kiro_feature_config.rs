@@ -25,6 +25,7 @@ const FEATURE_CONFIG_KEY_SALT: &str = "kiro-feature-config-key-salt-3e9b1d7a";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct KiroFeatureConfig {
     pub create_response_enabled: Option<bool>,
+    pub auxiliary_create_response_enabled: Option<bool>,
     pub stall_reasoning_retry_enabled: Option<bool>,
     pub stall_tool_continuation_enabled: Option<bool>,
     pub system_prompt_field_enabled: Option<bool>,
@@ -38,11 +39,15 @@ pub(super) struct KiroFeatureConfig {
 
 impl KiroFeatureConfig {
     fn from_values(values: &HashMap<String, Value>) -> Self {
-        Self {
-            create_response_enabled: values
-                .get(&feature_config_wire_key("create_response_api"))
+        let create_response = |key| {
+            values
+                .get(&feature_config_wire_key(key))
                 .and_then(Value::as_str)
-                .map(|value| value == "create_response"),
+                .map(|value| value == "create_response")
+        };
+        Self {
+            create_response_enabled: create_response("create_response_api"),
+            auxiliary_create_response_enabled: create_response("create_response_api_auxiliary"),
             stall_reasoning_retry_enabled: bool_value(values, "stall_reasoning_retry"),
             stall_tool_continuation_enabled: bool_value(values, "stall_tool_continuation"),
             system_prompt_field_enabled: bool_value(values, "system_field_injection"),

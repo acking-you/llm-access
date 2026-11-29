@@ -24,6 +24,7 @@ pub(super) fn runtime_headers(
     let task = serde_json::from_slice::<serde_json::Value>(request_body)
         .ok()
         .and_then(|body| body.pointer("/conversationState/agentTaskType").cloned());
+    let spec = task.as_ref().and_then(serde_json::Value::as_str) == Some("spectask");
     kiro_headers::KiroRuntimeHeaders {
         invocation_id: uuid::Uuid::new_v4().to_string(),
         create_response: features.create_response_enabled,
@@ -31,11 +32,8 @@ pub(super) fn runtime_headers(
         max_attempts: 3,
         refactored_user_agent: features.user_agent_refactoring_enabled,
         client_attribution: attribution.to_string(),
-        agent_mode: if task.as_ref().and_then(serde_json::Value::as_str) == Some("spectask") {
-            "spec"
-        } else {
-            "vibe"
-        },
+        agent_mode: if spec { "spec" } else { "vibe" },
+        mode_identifier: spec.then_some("spec"),
     }
 }
 
@@ -56,19 +54,28 @@ pub fn add_kiro_upstream_headers(
     let auth = auth_record.ok_or_else(|| anyhow::anyhow!("invalid kiro auth record"))?;
     let host = kiro_refresh::upstream_host_header(upstream_url)?;
     let sdk_request = format!("attempt={}; max={}", runtime.attempt, runtime.max_attempts);
-    kiro_headers::add_kiro_headers(upstream, auth, kiro_headers::KiroHeaderConfig {
-        upstream_host: &host,
-        access_token,
-        service: kiro_headers::KiroAwsService::Runtime,
-        client_version: KIRO_PROVIDER_AWS_SDK_VERSION,
-        sdk_request: &sdk_request,
-        content_type: Some("application/json"),
-        accept: Some("application/vnd.amazon.eventstream"),
-        connection_close: false,
-        agent_mode: Some(runtime.agent_mode),
-        include_opt_out: true,
-        runtime: Some(runtime),
-    })
+    let upstream =
+        kiro_headers::add_kiro_headers(upstream, auth, kiro_headers::KiroHeaderConfig {
+            upstream_host: &host,
+            access_token,
+            service: kiro_headers::KiroAwsService::Runtime,
+            client_version: KIRO_PROVIDER_AWS_SDK_VERSION,
+            sdk_request: &sdk_request,
+            content_type: Some("application/json"),
+            accept: Some(if runtime.create_response {
+                "text/event-stream"
+            } else {
+                "application/vnd.amazon.eventstream"
+            }),
+            connection_close: false,
+            agent_mode: Some(runtime.agent_mode),
+            include_opt_out: true,
+            runtime: Some(runtime),
+        })?;
+    if let Some(mode) = runtime.mode_identifier.filter(|_| !runtime.create_response) {
+        return Ok(upstream.header("x-amzn-kiro-mode-identifier", mode));
+    }
+    Ok(upstream)
 }
 pub fn add_kiro_mcp_headers(
     mut upstream: reqwest::RequestBuilder,

@@ -38,7 +38,6 @@ pub(super) async fn prepare_direct_anthropic_payload(
     let mut request = serde_json::from_value::<MessagesRequest>(raw)
         .map_err(|_| DirectAnthropicPayloadError::InvalidPayload)?;
     let guard_request = request.clone();
-    super::kiro_model::apply_kiro_key_reasoning(&mut request, mode, effort);
     let managed = registry.resolve(&original_model);
     if managed.as_ref().is_some_and(|model| !model.enabled) {
         return Err(DirectAnthropicPayloadError::DisabledModel(original_model));
@@ -58,6 +57,8 @@ pub(super) async fn prepare_direct_anthropic_payload(
     if let Some(model) = managed.as_ref().filter(|_| authoritative_target) {
         request.model.clone_from(&model.target_model_id);
     }
+    super::kiro_model::apply_kiro_requested_effort(&mut request, &original_model);
+    super::kiro_model::apply_kiro_key_reasoning(&mut request, mode, effort);
     if let Some(prompt) = request_profile
         .as_ref()
         .and_then(|profile| profile.system_prompt.as_ref())

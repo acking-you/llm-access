@@ -19,7 +19,7 @@ use futures_util::StreamExt;
 use llm_access_codex::request::external_origin;
 use llm_access_core::{
     provider::ProviderType,
-    store::{AuthenticatedKey, KeyReasoningMode, ProviderKiroRoute, ProviderRouteStore},
+    store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
 };
 use llm_access_kiro::{
     anthropic::{
@@ -488,19 +488,9 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     } else {
         resolve_kiro_runtime_features(route, route_store).await
     };
-    let preferred_effort = payload
-        .output_config
-        .as_ref()
-        .and_then(|config| config.effort.clone());
-    // A capped source effort is a hard ceiling even when switching models.
-    // Do not negotiate it up to the fallback model's advertised default.
+    // Only an implicit default may be negotiated when switching models.
     let resolved_effort = capabilities
-        .request_effort(
-            &payload,
-            (plan.reasoning_mode != KeyReasoningMode::Cap)
-                .then_some(preferred_effort.as_deref())
-                .flatten(),
-        )
+        .request_effort(&payload, plan.implicit_model_effort.as_deref())
         .map_err(|message| {
             format!("configured Kiro policy fallback effort is invalid: {message}")
         })?;
@@ -596,6 +586,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     Ok(Some(KiroPolicyFallbackRequest {
         compacted_input_tokens,
         source_model: plan.source_model.clone(),
+        source_upstream_model: plan.source_upstream_model.clone(),
         configured_model: plan.configured_model.clone(),
         model,
         upstream_request_body: Bytes::from(request_body),
@@ -927,8 +918,12 @@ async fn dispatch_kiro_inner(
             &format!("Kiro model mapping configuration is invalid: {err}"),
         ));
     }
-    let implicit_model_effort =
-        resolve_kiro_request_thinking(&mut payload, key.reasoning_mode, key.reasoning_effort);
+    let implicit_model_effort = resolve_kiro_request_thinking(
+        &mut payload,
+        &requested_model,
+        key.reasoning_mode,
+        key.reasoning_effort,
+    );
     let effective_model = payload.model.clone();
     let mut request_profile = managed_model.as_ref().and_then(|model| {
         (model.overridden || !model.builtin).then(|| KiroRequestProfile {
@@ -1691,14 +1686,21 @@ async fn dispatch_kiro_inner(
         .policy_fallback_enabled
         .then(|| KiroPolicyFallbackPlan {
             context_compaction_enabled: key.kiro_context_compaction_enabled,
-            reasoning_mode: key.reasoning_mode,
+            implicit_model_effort: implicit_model_effort.clone(),
             source_model: effective_model.clone(),
+            source_upstream_model: conversion
+                .conversation_state
+                .current_message
+                .user_input_message
+                .model_id
+                .clone(),
             configured_model: routes[0].policy_fallback_model.trim().to_string(),
             payload: payload.clone(),
             resolved_session: resolved_session.clone(),
             request_profile: request_profile.clone(),
             model_registry: kiro_model_registry.clone(),
         });
+    usage_meta.kiro_model_fallback_header = policy_fallback.as_ref().map(|_| "0;max=1".into());
     let thinking_enabled = payload
         .thinking
         .as_ref()
@@ -3761,12 +3763,11 @@ pub(super) async fn call_kiro_classifier_once(
     let request_body = serde_json::to_vec(&request).expect("decision JSON");
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, &request_body);
-    if native_transport {
-        runtime.create_response = false;
-    }
+    runtime.create_response = features.auxiliary_create_response_enabled && !native_transport;
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
     runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;
+    usage_meta.kiro_model_fallback_header = None;
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
         .await
         .map_err(|error| kiro_auth_refresh_failure(&error))?;
@@ -4265,8 +4266,11 @@ async fn send_kiro_generate_request(
         kiro_request_body_with_profile_arn(request_body, call_ctx.auth.profile_arn.as_deref())?;
     if runtime.create_response {
         let native = serde_json::from_slice(&request_body)?;
-        request_body =
-            serde_json::to_vec(&llm_access_kiro::responses::request(&native, runtime.agent_mode)?)?;
+        request_body = serde_json::to_vec(&llm_access_kiro::responses::request(
+            &native,
+            runtime.agent_mode,
+            runtime.mode_identifier,
+        )?)?;
         let mut url = reqwest::Url::parse(&upstream_url)?;
         url.set_path("/v1/responses");
         url.set_query(None);
@@ -4282,11 +4286,16 @@ async fn send_kiro_generate_request(
         Some(&call_ctx.auth),
         runtime,
     )?
+    .header(
+        "x-amzn-kiro-fallback",
+        usage_meta
+            .kiro_model_fallback_header
+            .as_deref()
+            .unwrap_or("0;max=0"),
+    )
     .body(request_body);
     if runtime.create_response {
-        request = request
-            .header("accept", "text/event-stream")
-            .header("x-amzn-kiro-origin", "AI_EDITOR");
+        request = request.header("x-amzn-kiro-origin", "AI_EDITOR");
         if let Some(profile) = call_ctx.auth.profile_arn.as_deref() {
             request = request.header("x-amzn-kiro-profile", profile);
         }

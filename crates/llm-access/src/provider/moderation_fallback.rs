@@ -25,7 +25,10 @@ use llm_access_codex::{
 };
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
-    store::{AdminRuntimeConfig, AuthenticatedKey, ControlStore, ModerationFallbackTarget},
+    store::{
+        AdminRuntimeConfig, AuthenticatedKey, ControlStore, KeyReasoningMode,
+        ModerationFallbackTarget,
+    },
     usage::{
         ModerationFallbackTrace, UsageEvent, MODERATION_FALLBACK_CURSOR_USAGE_HEADER,
         MODERATION_FALLBACK_HOP_HEADER, MODERATION_FALLBACK_INVOCATION_HEADER,
@@ -316,6 +319,7 @@ async fn dispatch_fallback_attempt(
         &input.body,
         &target_model,
         input.key.codex_strip_encrypted_content,
+        (input.provider_type == ProviderType::Kiro).then_some(input.key.reasoning_mode),
     ) {
         Ok(body) => body,
         Err(message) => {
@@ -1207,9 +1211,37 @@ fn rewrite_request_model(
     body: &Bytes,
     target_model: &str,
     strip_encrypted_content: bool,
+    kiro_reasoning_mode: Option<KeyReasoningMode>,
 ) -> Result<Bytes, &'static str> {
     let mut value = serde_json::from_slice::<Value>(body)
         .map_err(|_| "moderation fallback request body is not valid JSON")?;
+    if let Some(mode) = kiro_reasoning_mode.filter(|_| {
+        ["thinking", "output_config"].iter().all(|&field| {
+            value
+                .get(field)
+                .is_none_or(|value| value.is_null() || value.is_object())
+        })
+    }) {
+        // Read the caller's alias before replacing it with the fallback target.
+        let model = value["model"].as_str().unwrap_or_default();
+        let thinking = value["thinking"]["type"].as_str();
+        let explicit_effort = value["output_config"]["effort"].as_str();
+        if let Some(effort) =
+            super::kiro_model::selected_kiro_effort(thinking, explicit_effort, model)
+        {
+            value["output_config"]["effort"] = json!(effort);
+            if let Some(thinking) = value["thinking"]
+                .as_object_mut()
+                .filter(|thinking| thinking.get("type").and_then(Value::as_str) == Some("enabled"))
+            {
+                thinking.insert("type".into(), json!("adaptive"));
+                thinking.remove("budget_tokens");
+            }
+        } else if mode == KeyReasoningMode::Cap && KeyReasoningMode::Default.should_apply(&value) {
+            // The destination applies the Key's ceiling to this default.
+            llm_access_kiro::anthropic::DEFAULT_KIRO_REASONING_EFFORT.apply(&mut value, true);
+        }
+    }
     let Some(object) = value.as_object_mut() else {
         return Err("moderation fallback request body must be a JSON object");
     };
@@ -2087,11 +2119,28 @@ mod tests {
     fn rewrite_preserves_request_and_changes_only_model() {
         let body =
             Bytes::from_static(br#"{"model":"old","stream":true,"tools":[{"name":"web_search"}]}"#);
-        let rewritten = rewrite_request_model(&body, "grok-4.7", false).expect("rewrite");
+        let rewritten = rewrite_request_model(&body, "grok-4.7", false, None).expect("rewrite");
         let value: Value = serde_json::from_slice(&rewritten).expect("json");
         assert_eq!(value["model"], "grok-4.7");
         assert_eq!(value["stream"], true);
         assert_eq!(value["tools"][0]["name"], "web_search");
+    }
+
+    #[test]
+    fn kiro_fallback_preserves_the_alias_effort_when_replacing_the_model() {
+        let body = Bytes::from_static(
+            br#"{
+            "model":"claude-opus-5-5-max",
+            "thinking":{"type":"enabled","budget_tokens":8192,"display":"omitted"}
+        }"#,
+        );
+        let rewritten =
+            rewrite_request_model(&body, "grok-4.7", false, Some(KeyReasoningMode::Default))
+                .expect("rewrite");
+        let value: Value = serde_json::from_slice(&rewritten).expect("json");
+        assert_eq!(value["model"], "grok-4.7");
+        assert_eq!(value["thinking"], json!({"type":"adaptive","display":"omitted"}));
+        assert_eq!(value["output_config"]["effort"], "max");
     }
 
     #[test]

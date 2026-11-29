@@ -1184,6 +1184,7 @@ struct CapturedCodexRequest {
 #[derive(Debug, Default)]
 struct CapturedKiroUpstream {
     requests: Mutex<Vec<CapturedKiroRequest>>,
+    model_fallback_headers: Mutex<Vec<String>>,
     delayed_headers_attempts: AtomicUsize,
     stream_idle_attempts: AtomicUsize,
 }
@@ -1650,6 +1651,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_model_fallback_header: None,
         session_lease: None,
     }
 }
@@ -3697,19 +3699,19 @@ fn override_kiro_thinking_aligns_opus_48_with_previous_opus_models() {
     let thinking = payload.thinking.expect("thinking should be populated");
     assert_eq!(thinking.thinking_type, "adaptive");
     assert_eq!(thinking.budget_tokens, 20_000);
-    assert_eq!(implicit_effort.as_deref(), Some("xhigh"));
+    assert_eq!(implicit_effort.as_deref(), Some("high"));
     assert_eq!(
         payload
             .output_config
             .and_then(|config| config.effort)
             .as_deref(),
-        Some("xhigh")
+        Some("high")
     );
 }
 
 #[test]
 fn override_kiro_thinking_defaults_generation_5_to_adaptive() {
-    for (model, default_effort) in [("claude-sonnet-5", "high"), ("claude-opus-5", "xhigh")] {
+    for model in ["claude-sonnet-5", "claude-opus-5"] {
         let mut payload: llm_access_kiro::anthropic::types::MessagesRequest =
             serde_json::from_value(json!({
                 "model": model,
@@ -3726,13 +3728,13 @@ fn override_kiro_thinking_defaults_generation_5_to_adaptive() {
         let thinking = payload.thinking.expect("thinking should be populated");
         assert_eq!(thinking.thinking_type, "adaptive", "{model}");
         assert_eq!(thinking.budget_tokens, 20_000, "{model}");
-        assert_eq!(implicit_effort.as_deref(), Some(default_effort), "{model}");
+        assert_eq!(implicit_effort.as_deref(), Some("high"), "{model}");
         assert_eq!(
             payload
                 .output_config
                 .and_then(|config| config.effort)
                 .as_deref(),
-            Some(default_effort),
+            Some("high"),
             "{model}"
         );
     }
@@ -7614,6 +7616,13 @@ async fn fake_kiro_generate_refusal_then_model_success(
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Response {
+    if let Some(value) = super::header_value(&headers, "x-amzn-kiro-fallback") {
+        captured
+            .model_fallback_headers
+            .lock()
+            .expect("captured model fallback headers")
+            .push(value);
+    }
     let path = request.uri().path().to_string();
     let body = to_bytes(request.into_body(), usize::MAX)
         .await
@@ -15288,7 +15297,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE-1.4.62-")));
+        .is_some_and(|value| value.contains("KiroIDE-1.5.49-")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -16324,14 +16333,15 @@ async fn kiro_policy_fallback_is_not_prepared_before_primary_success() {
 }
 
 #[tokio::test]
-async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
+async fn kiro_policy_fallback_preserves_requested_effort_after_refusal() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
-    for (thinking, effort, expected_effort) in [
-        ("adaptive", Some("xhigh"), Some("high")),
-        ("disabled", Some("max"), Some("high")),
-        ("disabled", None, None),
+    for (thinking, effort, expected_effort, supported) in [
+        ("adaptive", Some("medium"), Some("medium"), true),
+        ("adaptive", Some("xhigh"), None, false),
+        ("disabled", Some("max"), Some("high"), true),
+        ("disabled", None, None, true),
     ] {
         super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let captured = Arc::new(CapturedKiroUpstream::default());
@@ -16368,35 +16378,47 @@ async fn kiro_policy_fallback_negotiates_effort_after_refusal() {
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("response body");
-        assert_public_response_model(
-            std::str::from_utf8(&body).expect("UTF-8"),
-            false,
-            "claude-opus-4-8",
-        );
+        let body = std::str::from_utf8(&body).expect("UTF-8");
         let requests = captured.requests.lock().expect("captured requests");
         let generate_requests = requests
             .iter()
             .filter(|request| request.path == "/generateAssistantResponse")
             .collect::<Vec<_>>();
-        assert_eq!(generate_requests.len(), 2);
-        assert_eq!(
-            generate_requests[1].body["additionalModelRequestFields"]["output_config"]["effort"]
-                .as_str(),
-            expected_effort
-        );
-        assert_eq!(
-            generate_requests[1].body["additionalModelRequestFields"]["thinking"]["type"],
-            thinking
-        );
+        if supported {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_public_response_model(body, false, "claude-opus-4-8");
+            assert_eq!(generate_requests.len(), 2);
+            let fields = &generate_requests[1].body["additionalModelRequestFields"];
+            assert_eq!(fields["output_config"]["effort"].as_str(), expected_effort);
+            assert_eq!(fields["thinking"]["type"], thinking);
+            assert_eq!(
+                *captured
+                    .model_fallback_headers
+                    .lock()
+                    .expect("fallback headers"),
+                ["0;max=1", "1;max=1;cause=refusal;from=claude-opus-4.8"]
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+            assert!(body.contains("effort `xhigh` is not supported"), "{body}");
+            assert_eq!(generate_requests.len(), 1);
+        }
         drop(requests);
         let events = store.usage_events.lock().expect("usage events");
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].status_code, 200);
-        assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(events[0].status_code, i64::from(status.as_u16()));
+        if supported {
+            assert_eq!(events[0].model.as_deref(), Some("claude-opus-4-6"));
+        } else {
+            assert_eq!(
+                events[0].error_class.as_deref(),
+                Some("kiro_policy_fallback_prepare_failed")
+            );
+        }
     }
 }
 
@@ -17654,12 +17676,12 @@ async fn kiro_dispatch_keeps_thinking_model_tags_on_current_turn_only() {
     assert_eq!(current["modelId"], "claude-opus-4.7");
     let current_content = current["content"].as_str().expect("current content");
     assert!(current_content.contains("<thinking_mode>adaptive</thinking_mode>"));
-    assert!(current_content.contains("<thinking_effort>xhigh</thinking_effort>"));
+    assert!(current_content.contains("<thinking_effort>high</thinking_effort>"));
     assert!(current_content.contains("Hello"));
     let system_prefix = state["history"][0]["userInputMessage"]["content"]
         .as_str()
         .expect("system prefix");
-    assert!(!system_prefix.contains("<thinking_effort>xhigh</thinking_effort>"));
+    assert!(!system_prefix.contains("<thinking_effort>"));
     assert!(!system_prefix.contains("claude-opus-4-7-thinking"));
     assert!(system_prefix.contains("You are Claude Code, Anthropic's official CLI for Claude."));
     assert!(!system_prefix.contains("You are powered by the model named Opus 4.7"));
@@ -17714,7 +17736,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.4.62");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.5.49");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent
@@ -20827,6 +20849,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_model_fallback_header: None,
         session_lease: None,
     };
 
@@ -20941,6 +20964,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_model_fallback_header: None,
         session_lease: None,
     };
 
@@ -21065,6 +21089,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_model_fallback_header: None,
         session_lease: None,
     };
 
@@ -21145,6 +21170,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         kiro_safeguard_usage: Vec::new(),
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
+        kiro_model_fallback_header: None,
         session_lease: None,
     };
 

@@ -724,7 +724,7 @@ pub(crate) struct CreateLlmGatewayKeyRequest {
     /// Selected reasoning effort; Each provider applies it according to
     /// `reasoning_mode`.
     #[serde(default)]
-    reasoning_effort: llm_access_core::store::KeyReasoningEffort,
+    reasoning_effort: Option<llm_access_core::store::KeyReasoningEffort>,
     /// How requests use the selected reasoning effort.
     #[serde(default)]
     reasoning_mode: llm_access_core::store::KeyReasoningMode,

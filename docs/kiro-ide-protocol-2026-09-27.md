@@ -1,4 +1,41 @@
-# Kiro IDE 1.1.70 request alignment
+# Kiro IDE request alignment
+
+## Stable 1.5.49 alignment (2026-11-29)
+
+The Linux stable feed advertised [IDE 1.5.49](https://prod.download.desktop.kiro.dev/releases/stable/linux-x64/signed/1.5.49/tar/kiro-ide-1.5.49-stable-linux-x64.tar.gz),
+application commit `a2108536b733d3d511bab39ebd8939f4c753c2fe`. The bundled
+agent extension is 1.1.1191, KAS is 0.66.123-hotfix.2, and Electron 44.11.4
+runs Node 24.22.3. The archive SHA-256 is
+`7781ef331bf92e54b68cf0caefc4af1881029a6645c66299f0ab69ef872b2062`.
+The SHA-256 of `resources/app/extensions/kiro.kiro-agent/dist/extension.js`
+is `96c33041490731910fcfe66d6e4aeeaf2530f41857622ae7231203a88b9dabe6`.
+
+The normalized comparison against 1.4.62 matched all 88 Runtime definitions.
+Control Plane grew from 71 to 84 definitions for user preferences, including
+model fallback and consent values. `OptInFeatures` gained the `memorySync`
+member. The gateway uses the existing model-catalog and usage operations.
+Gateways continue to resolve the model fallback chain from the authenticated Key.
+
+| Gateway surface | Fields checked against 1.5.49 |
+| --- | --- |
+| Runtime and MCP | Smithy operation paths, generation envelope, feature query version, profile headers and modeled EventStream messages. Spec generation carries `x-amzn-kiro-mode-identifier: spec`. Generation reports the native policy fallback position in `x-amzn-kiro-fallback`. |
+| CreateResponse | `rWa` emits `kiro:mode_identifier` in metadata for a supplied mode. The gateway maps a `spectask` to `spec`, and requests one `text/event-stream` response. Existing conversation IDs, profile, tools and reasoning replay retain their wire positions. |
+| Auxiliary decisions | `tVr` selects CreateResponse when both `create_response_api` and `create_response_api_auxiliary` enable it. The six bounded-history reference cases and the sibling-tool case match `kuu` and `Tuu`. |
+| Reasoning | `_gt` uses the advertised effort schema and limits `xhigh` or `max` when thinking is explicitly disabled. `iWa` and its readers serialize the level to `reasoning.effort` on Responses. All 12 reasoning fixtures match these helpers. |
+| Authentication | Social refresh retains its JSON operation and the IAM Identity Center client uses SSO OIDC SDK 3.980.0. IDE, KAS and Node identities follow this artifact. |
+
+On the Anthropic-compatible gateway an explicit `output_config.effort` takes
+priority over an effort suffix on the selected model. An enabled fixed-budget
+request with either named selection uses adaptive thinking to carry the
+level. A budget-only request keeps the fixed-budget behavior. The Key's
+`force` mode selects its configured level. For Kiro, a `cap` bounds the
+client's selection and starts from `high` when a default is needed. A native
+policy fallback to a model with an effort schema requires that model to
+support the requested level. New Kiro Keys default to `high`. The native and
+Responses transport fixtures cover the legacy budget request with an explicit
+model suffix, the capped request, and the transport-specific spec metadata.
+
+## Stable 1.1.70 alignment (2026-09-27)
 
 Inspected the official stable Linux x64 IDE on 2026-09-27 and compared its
 bundled JavaScript with the previously extracted 1.0.437 release. The older

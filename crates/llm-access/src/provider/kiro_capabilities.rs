@@ -34,6 +34,7 @@ const CONTROL_PLANE_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone)]
 pub(super) struct KiroRuntimeCapabilities {
     pub create_response_enabled: bool,
+    pub auxiliary_create_response_enabled: bool,
     pub stall_reasoning_retry_enabled: bool,
     pub stall_tool_continuation_enabled: bool,
     pub system_prompt_field_enabled: bool,
@@ -57,6 +58,7 @@ impl KiroRuntimeCapabilities {
             // Kiro IDE 1.2.56 uses these values when featureConfiguration is
             // unavailable; account-scoped values override them at runtime.
             create_response_enabled: false,
+            auxiliary_create_response_enabled: false,
             stall_reasoning_retry_enabled: true,
             stall_tool_continuation_enabled: true,
             system_prompt_field_enabled: false,
@@ -443,6 +445,10 @@ pub(super) async fn resolve_kiro_runtime_features(
     let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
     let feature_config = resolve_kiro_feature_config(route, route_store).await;
     capabilities.create_response_enabled = feature_config.create_response_enabled.unwrap_or(false);
+    capabilities.auxiliary_create_response_enabled = capabilities.create_response_enabled
+        && feature_config
+            .auxiliary_create_response_enabled
+            .unwrap_or(false);
     capabilities.stall_reasoning_retry_enabled =
         feature_config.stall_reasoning_retry_enabled.unwrap_or(true);
     capabilities.stall_tool_continuation_enabled = feature_config
@@ -1149,7 +1155,7 @@ mod tests {
                         let wire = llm_access_kiro::responses::request(&serde_json::json!({
                             "conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5","content":"Hello"}}},
                             "additionalModelRequestFields":fields
-                        }), "vibe").expect("Responses request");
+                        }), "vibe", None).expect("Responses request");
                         let mut expected = serde_json::Map::new();
                         if kind == "adaptive" || (kind == "disabled" && toggleable) {
                             expected.insert("effort".into(), serde_json::json!("medium"));

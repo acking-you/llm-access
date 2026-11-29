@@ -287,7 +287,7 @@ async fn create_key(
         codex_strip_encrypted_content: false,
         codex_fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
-        reasoning_effort: request.reasoning_effort,
+        reasoning_effort: request.reasoning_effort.unwrap_or_default(),
         reasoning_mode: request.reasoning_mode,
         id: generate_id(&format!("{}-key", state.scope().provider_type().as_storage_str())),
         name,

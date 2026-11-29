@@ -264,6 +264,7 @@ struct ProviderUsageMetadata {
     kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
     kiro_safeguard_synthetic_usage: Option<kiro_safeguards::SyntheticUsage>,
     kiro_classifier_request: bool,
+    kiro_model_fallback_header: Option<String>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
@@ -613,8 +614,9 @@ struct KiroResponseContext {
 #[derive(Clone)]
 struct KiroPolicyFallbackPlan {
     context_compaction_enabled: bool,
-    reasoning_mode: llm_access_core::store::KeyReasoningMode,
+    implicit_model_effort: Option<String>,
     source_model: String,
+    source_upstream_model: String,
     configured_model: String,
     payload: MessagesRequest,
     resolved_session: ResolvedConversationId,
@@ -625,6 +627,7 @@ struct KiroPolicyFallbackPlan {
 struct KiroPolicyFallbackRequest {
     compacted_input_tokens: Option<i32>,
     source_model: String,
+    source_upstream_model: String,
     configured_model: String,
     model: String,
     upstream_request_body: Bytes,
