@@ -562,3 +562,135 @@ async fn kiro_stream_keeps_connection_alive_during_runtime_retry_hint() {
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     server.abort();
 }
+
+#[tokio::test]
+async fn responses_refusal_preserves_diagnostics_and_the_next_turn() {
+    use sha2::{Digest, Sha256};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let captured = calls.clone();
+    let upstream = Router::new()
+        .route(
+            "/featureConfiguration",
+            get(|| async {
+                let key = format!(
+                    "{:x}",
+                    Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api")
+                );
+                Json(json!({"configuration":{key:"create_response"}}))
+            }),
+        )
+        .route(
+            "/List-Available-Models",
+            get(|| async { Json(json!({"models":[{"modelId":"claude-opus-5.5"}]})) }),
+        )
+        .route(
+            "/v1/responses",
+            post(move || {
+                let filtered = captured.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let terminal = if filtered {
+                        json!({"type":"response.incomplete","response":{"id":"resp-filter",
+                        "incomplete_details":{"reason":"content_filter"}}})
+                    } else {
+                        json!({"type":"response.completed","response":{"id":"resp-text"}})
+                    };
+                    let text = if filtered {
+                        "Unavailable for this turn. Bearer private-value"
+                    } else {
+                        "Try a still image."
+                    };
+                    let events = format!(
+                        "data: {}\n\ndata: {}\n\n",
+                        json!({"type":"response.refusal.done","refusal":text}),
+                        terminal
+                    );
+                    (
+                        [
+                            (header::CONTENT_TYPE, "text/event-stream"),
+                            (header::HeaderName::from_static("x-amzn-requestid"), "request-123"),
+                        ],
+                        events,
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+    let env = [
+        "KIRO_UPSTREAM_BASE_URL",
+        "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+        "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+    ];
+    for name in env {
+        std::env::set_var(name, &base);
+    }
+    let store = Arc::new(RecordingControlStore::default());
+    let gate = crate::moderation::ModerationGate::new(store.clone());
+    gate.reload().await.expect("load moderation");
+    let mut state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+    state.set_moderation_gate(gate);
+    let registry = crate::kiro_models::KiroModelRegistry::new(Vec::new(), vec![
+        crate::kiro_models::KiroUpstreamModel {
+            model_id: "claude-opus-5.5".into(),
+            display_name: "claude-opus-5.5".into(),
+            created: 1_800_000_000,
+        },
+    ])
+    .expect("model registry");
+    state.set_kiro_model_registry(Arc::new(registry));
+    for (expected, stream) in [("refusal", true), ("end_turn", false)] {
+        let request = Request::builder().method("POST").uri("/v1/messages")
+            .header("x-api-key", "valid-secret").header("x-session-id", "responses-filter-session")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({"model":"claude-opus-5.5","max_tokens":128,
+                "messages":[{"role":"user","content":"Make a video of a mountain."}],"stream":stream}).to_string()))
+            .expect("request");
+        let response = super::super::provider_entry(state.clone(), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let body = std::str::from_utf8(&body).expect("UTF-8");
+        assert!(body.contains(&format!(r#""stop_reason":"{expected}""#)), "{body}");
+        assert!(!body.contains("private-value"), "{body}");
+        if !stream {
+            assert!(body.contains("Try a still image."), "{body}");
+        }
+    }
+    for name in env {
+        std::env::remove_var(name);
+    }
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
+    wait_for_usage_event_count(&store, 2).await;
+    let usage = store.usage_events.lock().expect("Usage");
+    let filtered = usage
+        .iter()
+        .find(|event| event.status_code == 403)
+        .expect("refused usage");
+    let details: Value = serde_json::from_str(
+        filtered
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    let evidence = &details["kiro_refusals"][0];
+    assert_eq!(evidence["terminal_event"], "response.incomplete");
+    assert_eq!(evidence["incomplete_reason"], "content_filter");
+    assert_eq!(evidence["upstream_request_id"], "request-123");
+    assert_eq!(evidence["response_id"], "resp-filter");
+    assert_eq!(evidence["message"], "Unavailable for this turn. Bearer [redacted]");
+}

@@ -47,7 +47,7 @@ use super::{
         KiroRuntimeErrorDiagnostic,
     },
     kiro_model::decode_kiro_events_from_bytes,
-    kiro_policy::{kiro_refusal_message, record_kiro_upstream_refusal, KiroRefusalRecord},
+    kiro_policy::{capture_kiro_refusal, mark_kiro_turn_refused, KiroTurnRefused},
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
     kiro_timeout::{record_kiro_timeout, KiroTimeoutDiagnostic, KIRO_STREAM_IDLE_TIMEOUT_REASON},
     kiro_usage::{
@@ -515,10 +515,7 @@ enum KiroInitialStreamOutcome {
 fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamOutcome>, String> {
     let events = decode_kiro_events_from_bytes(bytes)?;
     let refusal = events.iter().find_map(|event| match event {
-        Event::Metadata(metadata) => metadata
-            .stop_details
-            .as_ref()
-            .and_then(|details| details.refusal.clone()),
+        Event::Metadata(metadata) => metadata.refusal(),
         _ => None,
     });
     if let Some(refusal) = refusal {
@@ -540,10 +537,9 @@ fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamO
 async fn record_kiro_pre_response_stream_failure(
     ctx: &mut KiroResponseContext,
     status: StatusCode,
-    refused_events: &[Event],
 ) {
     ctx.usage_meta.mark_stream_finish();
-    let mut inputs = KiroUsageInputs {
+    let inputs = KiroUsageInputs {
         request_input_tokens: ctx.request_input_tokens,
         context_input_tokens: None,
         context_usage_min_request_tokens: ctx.route.context_usage_min_request_tokens,
@@ -553,24 +549,6 @@ async fn record_kiro_pre_response_stream_failure(
         cache_estimation_enabled: false,
         upstream_token_usage: None,
     };
-    if !refused_events.is_empty() {
-        let mut stream_ctx = StreamContext::new_with_thinking(
-            &ctx.model,
-            ctx.request_input_tokens,
-            false,
-            Default::default(),
-            None,
-        )
-        .with_system_prompt_token_offset(ctx.cache_ctx.system_prompt_token_offset);
-        for event in refused_events {
-            if matches!(event, Event::Metadata(_) | Event::ContextUsage(_) | Event::Metering(_)) {
-                stream_ctx.process_kiro_event(event);
-            }
-        }
-        inputs.context_input_tokens = stream_ctx.context_input_tokens();
-        inputs.upstream_token_usage = stream_ctx.upstream_token_usage();
-        (inputs.credit_usage, inputs.credit_usage_missing) = stream_ctx.final_credit_usage();
-    }
     let usage = build_kiro_usage_summary(&ctx.model, inputs, &ctx.cache_ctx);
     if let Err(err) = record_kiro_usage(KiroUsageRecord {
         control_store: ctx.control_store.as_ref(),
@@ -676,7 +654,7 @@ pub(super) async fn stream_kiro_turn(
                         &mut ctx.usage_meta,
                         &anthropic_json_error_body("api_error", &message),
                     );
-                    record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
+                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
                     return Err(kiro_json_error(status, "api_error", &message));
                 },
             }
@@ -710,12 +688,17 @@ pub(super) async fn stream_kiro_turn(
                     &mut ctx.usage_meta,
                     &anthropic_json_error_body("api_error", &message),
                 );
-                record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
+                record_kiro_pre_response_stream_failure(&mut ctx, status).await;
                 return Err(kiro_json_error(status, "api_error", &message));
             },
         };
 
         if let Some(plan) = ctx.policy_fallback.take() {
+            for event in &refused_events {
+                if let Event::Metadata(metadata) = event {
+                    capture_kiro_refusal(&mut ctx.usage_meta, metadata, &ctx.model, false);
+                }
+            }
             let fallback = match prepare_kiro_policy_fallback_request(
                 &plan,
                 &ctx.route,
@@ -753,7 +736,7 @@ pub(super) async fn stream_kiro_turn(
                         &mut ctx.usage_meta,
                         &anthropic_json_error_body(error_type, &message),
                     );
-                    record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
+                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
                     return Err(kiro_json_error(status, error_type, &message));
                 },
             };
@@ -800,7 +783,7 @@ pub(super) async fn stream_kiro_turn(
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
-                        record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
+                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
                         return Err(if classified_retry {
                             failure.into_response()
                         } else {
@@ -853,7 +836,7 @@ pub(super) async fn stream_kiro_turn(
                         );
                         capture_error_message(&mut ctx.usage_meta, message);
                         capture_error_bytes(&mut ctx.usage_meta, &failure.body);
-                        record_kiro_pre_response_stream_failure(&mut ctx, status, &[]).await;
+                        record_kiro_pre_response_stream_failure(&mut ctx, status).await;
                         return Err(if classified_retry {
                             failure.into_response()
                         } else {
@@ -880,32 +863,9 @@ pub(super) async fn stream_kiro_turn(
             }
         }
 
-        if initial_policy_fallback_attempted {
-            finish_kiro_policy_fallback_diagnostics(
-                &mut ctx.usage_meta,
-                "refused",
-                Some(StatusCode::FORBIDDEN),
-            );
-        }
-        let review_id = record_kiro_upstream_refusal(&ctx.moderation_gate, KiroRefusalRecord {
-            key: &ctx.key,
-            session_id: ctx.moderation_session_id.as_deref(),
-            endpoint: &ctx.public_path,
-            model: &ctx.model,
-            meta: &mut ctx.usage_meta,
-            request_body: &ctx.client_request_body,
-            refusal: &refusal,
-            attempt: ctx.refusal_attempt.as_ref(),
-        });
-        let message = kiro_refusal_message(&refusal, review_id.as_deref());
-        let status = StatusCode::FORBIDDEN;
-        capture_error_message(&mut ctx.usage_meta, &message);
-        capture_error_body(
-            &mut ctx.usage_meta,
-            &anthropic_json_error_body("permission_error", &message),
-        );
-        record_kiro_pre_response_stream_failure(&mut ctx, status, &refused_events).await;
-        return Err(kiro_json_error(status, "permission_error", &message));
+        // The native relay owns the Anthropic terminal frames and the same
+        // refusal handling also applies when the signal arrives after output.
+        break;
     }
 
     let recovery_features = super::kiro_capabilities::resolve_kiro_runtime_features(
@@ -935,8 +895,6 @@ pub(super) async fn stream_kiro_turn(
         empty_response_retry_enabled,
         truncated_response_retry_enabled,
         stream_error_retry_enabled,
-        moderation_gate,
-        moderation_session_id,
         refusal_attempt,
         client_request_body,
         route_store,
@@ -993,6 +951,7 @@ pub(super) async fn stream_kiro_turn(
         // Native recovery happens below the outer fallback relay. It must obey
         // the same output boundary or it can duplicate already forwarded text.
         let mut output_committed = false;
+        let mut refused = false;
         let mut upstream_response = Some(response);
         let mut retry_request_body = upstream_request_body.to_vec();
         let mut retry_budget = KiroStreamRetryBudget::default();
@@ -1132,6 +1091,9 @@ pub(super) async fn stream_kiro_turn(
                     }
                     idle_wait_remaining = idle_timeout;
                     stall_warned = false;
+                    if let Event::Metadata(metadata) = &event {
+                        capture_kiro_refusal(&mut guard.usage_meta, metadata, &guard.model, output_committed);
+                    }
                     let translated = guard.stream_ctx.process_kiro_event(&event);
                     if guard.stream_ctx.upstream_failure().is_some() {
                         break 'read_attempt;
@@ -1343,31 +1305,12 @@ pub(super) async fn stream_kiro_turn(
                                 Some(StatusCode::FORBIDDEN),
                             );
                         }
-                        let review_id = record_kiro_upstream_refusal(
-                            &moderation_gate,
-                            KiroRefusalRecord {
-                                key: &guard.key,
-                                session_id: moderation_session_id.as_deref(),
-                                endpoint: &guard.endpoint,
-                                model: &guard.model,
-                                meta: &mut guard.usage_meta,
-                                request_body: &client_request_body,
-                                refusal: &refusal,
-                                attempt: refusal_attempt.as_ref(),
-                            },
-                        );
-                        let message = kiro_refusal_message(&refusal, review_id.as_deref());
-                        guard.status = StatusCode::FORBIDDEN;
-                        capture_error_message(&mut guard.usage_meta, &message);
-                        capture_error_body(
+                        mark_kiro_turn_refused(
                             &mut guard.usage_meta,
-                            &anthropic_json_error_body("permission_error", &message),
+                            refusal_attempt.as_ref().filter(|_| !output_committed),
                         );
-                        let error_event = kiro_sse_error("permission_error", &message);
-                        yield Ok(guard.emit_event(error_event));
-                        let usage = guard.current_usage_summary();
-                        guard.finish_failure(usage).await;
-                        return;
+                        refused = true;
+                        break 'attempts;
                     }
                     for sse_event in translated {
                         if hosted
@@ -1783,12 +1726,18 @@ pub(super) async fn stream_kiro_turn(
                 },
             };
         }
-        if policy_fallback_attempted {
+        if policy_fallback_attempted && !refused {
             finish_kiro_policy_fallback_diagnostics(
                 &mut guard.usage_meta,
                 "succeeded",
                 None,
             );
+        }
+        if refused {
+            guard.status = StatusCode::FORBIDDEN;
+            // A graph successor can drop these frames. The provider attempt
+            // already ended and its usage must retain that outcome.
+            guard.mark_completed();
         }
         if !initial_events_sent {
             for mut initial_event in guard.stream_ctx.generate_initial_events() {
@@ -1799,8 +1748,13 @@ pub(super) async fn stream_kiro_turn(
         guard.usage_meta.mark_post_headers_body();
         // Finalization can flush buffered thinking/structured output and update
         // token counts. Both normal recording and Drop use this same final state.
-        let mut final_events = guard.stream_ctx.generate_final_events();
-        let usage = build_successful_kiro_usage_summary(
+        let mut final_events = if refused {
+            guard.stream_ctx.generate_refusal_events()
+        } else {
+            guard.stream_ctx.generate_final_events()
+        };
+        let usage_fn = if refused { build_kiro_usage_summary } else { build_successful_kiro_usage_summary };
+        let usage = usage_fn(
             &guard.model,
             KiroUsageInputs {
                 request_input_tokens: guard.stream_ctx.request_input_tokens(),
@@ -1820,7 +1774,9 @@ pub(super) async fn stream_kiro_turn(
             .map(|tool| serde_json::json!({
             "type":"tool_use","id":tool.tool_use_id,"name":tool.name,"input":tool.input,
         })).collect();
-        let safeguards = {
+        let safeguards = if refused {
+            None
+        } else {
             let review = super::kiro_safeguards::review(super::kiro_safeguards::ReviewInput {
                 body: &client_request_body, tools: &review_tools, route: &guard.route,
                 route_store: &route_store, pool: Some(&decision_pool),
@@ -1849,28 +1805,30 @@ pub(super) async fn stream_kiro_turn(
                 }
             }
         }
-        let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
-            request_input_tokens,
-            guard.stream_ctx.context_input_tokens(),
-            guard.route.context_usage_min_request_tokens,
-        );
-        kiro_cache_simulator.record_success_from_runtime_projection(
-            &guard.cache_ctx.projection,
-            &assistant_message,
-            &guard.cache_ctx.conversation_id,
-            Some(AnchorTokenCounts {
-                real_input_tokens,
-                local_input_tokens: request_input_tokens,
-            }),
-            true,
-            guard.cache_ctx.simulation_config,
-            Instant::now(),
-        );
-        if let Some(affinity_update) = &affinity_update {
-            super::kiro_session_affinity::identity::record_completed(
-                &affinity_update.affinity, &guard.key.key_id, &affinity_update.identity,
-                &guard.cache_ctx.projection, &assistant_message, &mut guard.usage_meta,
-            ).await;
+        if !refused {
+            let (real_input_tokens, _) = resolve_input_tokens_with_threshold(
+                request_input_tokens,
+                guard.stream_ctx.context_input_tokens(),
+                guard.route.context_usage_min_request_tokens,
+            );
+            kiro_cache_simulator.record_success_from_runtime_projection(
+                &guard.cache_ctx.projection,
+                &assistant_message,
+                &guard.cache_ctx.conversation_id,
+                Some(AnchorTokenCounts {
+                    real_input_tokens,
+                    local_input_tokens: request_input_tokens,
+                }),
+                true,
+                guard.cache_ctx.simulation_config,
+                Instant::now(),
+            );
+            if let Some(affinity_update) = &affinity_update {
+                super::kiro_session_affinity::identity::record_completed(
+                    &affinity_update.affinity, &guard.key.key_id, &affinity_update.identity,
+                    &guard.cache_ctx.projection, &assistant_message, &mut guard.usage_meta,
+                ).await;
+            }
         }
         for event in final_events {
             if hosted
@@ -1903,8 +1861,6 @@ pub(super) async fn stream_kiro_turn(
                     empty_response_retry_enabled,
                     truncated_response_retry_enabled,
                     stream_error_retry_enabled,
-                    moderation_gate,
-                    moderation_session_id,
                     refusal_attempt,
                     client_request_body,
                     route_store,
@@ -1922,7 +1878,7 @@ pub(super) async fn stream_kiro_turn(
                     _key_permit,
                     _account_permit,
                 }),
-                assistant: guard.stream_ctx.final_assistant_messages(),
+                assistant: if refused { Vec::new() } else { guard.stream_ctx.final_assistant_messages() },
             })
         } else {
             None
@@ -2100,14 +2056,14 @@ pub(super) async fn non_stream_kiro_turn(
         let failure_text = failure
             .as_ref()
             .map(|failure| kiro_runtime_failure_message(&failure.code, &failure.message));
-        let refusal = events.iter().find_map(|event| match event {
-            Event::Metadata(metadata) => metadata
-                .stop_details
-                .as_ref()
-                .and_then(|details| details.refusal.as_ref()),
-            _ => None,
-        });
-        if let Some(refusal) = refusal {
+        let mut refusal = None;
+        for event in &events {
+            if let Event::Metadata(metadata) = event {
+                capture_kiro_refusal(&mut usage_meta, metadata, &ctx.model, false);
+                refusal = refusal.or_else(|| metadata.refusal());
+            }
+        }
+        if let Some(refusal) = &refusal {
             if let Some(plan) = policy_fallback.take() {
                 let fallback = match prepare_kiro_policy_fallback_request(
                     &plan,
@@ -2537,23 +2493,9 @@ pub(super) async fn non_stream_kiro_turn(
             .map(KiroRouteFailure::into_response)
             .unwrap_or_else(|| anthropic_json_error(status, "api_error", &message));
     }
-    if let Some(refusal) = stream_ctx.refusal_details().cloned() {
-        let review_id = record_kiro_upstream_refusal(&ctx.moderation_gate, KiroRefusalRecord {
-            key: &ctx.key,
-            session_id: ctx.moderation_session_id.as_deref(),
-            endpoint: &ctx.public_path,
-            model: &ctx.model,
-            meta: &mut usage_meta,
-            request_body: &ctx.client_request_body,
-            refusal: &refusal,
-            attempt: ctx.refusal_attempt.as_ref(),
-        });
-        let message = kiro_refusal_message(&refusal, review_id.as_deref());
-        capture_error_message(&mut usage_meta, &message);
-        capture_error_body(
-            &mut usage_meta,
-            &anthropic_json_error_body("permission_error", &message),
-        );
+    if stream_ctx.refusal_details().is_some() {
+        mark_kiro_turn_refused(&mut usage_meta, ctx.refusal_attempt.as_ref());
+        usage_meta.mark_stream_finish();
         let usage = build_kiro_usage_summary(
             &ctx.model,
             KiroUsageInputs {
@@ -2583,7 +2525,24 @@ pub(super) async fn non_stream_kiro_turn(
         {
             tracing::error!(error = %err, "failed to record Kiro refusal usage");
         }
-        return anthropic_json_error(StatusCode::FORBIDDEN, "permission_error", &message);
+        *assistant = Some(Vec::new());
+        let response_usage = anthropic_usage_json_from_summary_with_policy(usage, &ctx.cache_ctx);
+        let body = serde_json::json!({
+            "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
+            "type": "message",
+            "role": "assistant",
+            "content": stream_ctx.final_content_blocks(),
+            "model": ctx.response_model,
+            "stop_reason": "refusal",
+            "stop_sequence": null,
+            "usage": response_usage,
+        });
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "no-store")
+            .extension(KiroTurnRefused)
+            .body(Body::from(body.to_string()))
+            .expect("valid Messages refusal");
     }
     if !stream_ctx.terminal_response_observed() {
         if policy_fallback_attempted {

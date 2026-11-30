@@ -79,7 +79,6 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         progress: Arc::default(),
         events: Mutex::default(),
         outcome: Mutex::default(),
-        kiro_refusals: Arc::default(),
         started: Instant::now(),
         base: UsageEvent {
             event_id: context.id.clone(),
@@ -651,10 +650,9 @@ async fn large_fallback_payload_is_retained_once_only_when_requested() {
             .as_array()
             .expect("attempts");
         assert_eq!(attempts.len(), 2);
-        assert!(attempts
-            .iter()
-            .all(|attempt| attempt["routing_diagnostics_json"]["moderation_fallback_chain"]
-                ["previous_attempts"]
-                .is_null()));
+        assert!(attempts.iter().all(|attempt| {
+            attempt["routing_diagnostics_json"]["moderation_fallback_chain"]["previous_attempts"]
+                .is_null()
+        }));
     }
 }

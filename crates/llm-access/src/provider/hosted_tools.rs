@@ -186,10 +186,14 @@ impl UsageGuard {
             event.timing.latency_ms = Some(elapsed_ms);
             event.timing.stream_finish_ms = event.timing.latency_ms;
             if streaming {
-                event.stream.stream_completed_cleanly = Some(status.is_success());
+                let turn_closed = status.is_success()
+                    || error
+                        .as_ref()
+                        .is_some_and(|(class, _)| class == "kiro_upstream_refusal");
+                event.stream.stream_completed_cleanly = Some(turn_closed);
                 event.stream.downstream_disconnect = Some(false);
                 event.stream.final_event_type =
-                    Some(if status.is_success() { "message_stop" } else { "error" }.into());
+                    Some(if turn_closed { "message_stop" } else { "error" }.into());
             }
             if let Some((class, message)) = error {
                 event.error_class = Some(class);

@@ -791,6 +791,18 @@ pub struct RefusalDetails {
 pub struct StopDetails {
     #[serde(default)]
     pub refusal: Option<RefusalDetails>,
+    /// CreateResponse can carry refusal text alongside a non-refusal stop.
+    #[serde(default)]
+    pub responses_refusal: Option<ResponsesRefusal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponsesRefusal {
+    pub terminal_event: String,
+    pub response_id: Option<String>,
+    pub incomplete_reason: Option<String>,
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -802,6 +814,32 @@ pub struct MetadataEvent {
     pub stop_reason: Option<String>,
     #[serde(default)]
     pub stop_details: Option<StopDetails>,
+}
+
+impl MetadataEvent {
+    pub fn refusal(&self) -> Option<RefusalDetails> {
+        self.stop_details
+            .as_ref()
+            .and_then(|details| details.refusal.clone())
+            .or_else(|| {
+                let category = match self
+                    .stop_reason
+                    .as_deref()?
+                    .trim()
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "CONTENT_FILTER" | "CONTENT_FILTERED" => "content_filter",
+                    "GUARDRAIL_INTERVENED" => "guardrail_intervened",
+                    "REFUSAL" => "refusal",
+                    _ => return None,
+                };
+                Some(RefusalDetails {
+                    category: Some(category.into()),
+                    ..Default::default()
+                })
+            })
+    }
 }
 
 impl EventPayload for MetadataEvent {

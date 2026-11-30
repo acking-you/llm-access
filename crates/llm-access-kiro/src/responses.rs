@@ -280,6 +280,14 @@ pub struct Decoder {
     current_call: Option<String>,
     terminal: bool,
     refusal_seen: bool,
+    refusal_text: String,
+}
+
+const MAX_REFUSAL_TEXT_BYTES: usize = 16 * 1024;
+
+fn append_refusal_text(buffer: &mut String, text: &str) {
+    let remaining = MAX_REFUSAL_TEXT_BYTES.saturating_sub(buffer.len());
+    buffer.push_str(&text[..text.floor_char_boundary(remaining)]);
 }
 
 impl Decoder {
@@ -337,10 +345,21 @@ impl Decoder {
             "response.reasoning_text.delta" | "response.reasoning.delta" => {
                 emit(output, "reasoningContentEvent", json!({"text":value["delta"]}))
             },
-            "response.refusal.delta" | "response.refusal.done" => {
-                // A refusal is a typed outcome. Its text must not commit a
-                // speculative Messages stream before the terminal frame.
+            "response.refusal.delta" => {
+                // The terminal event determines whether this text belongs to a
+                // completed message or a content-filtered turn.
                 self.refusal_seen = true;
+                if let Some(text) = value["delta"].as_str() {
+                    append_refusal_text(&mut self.refusal_text, text);
+                }
+            },
+            "response.refusal.done" => {
+                self.refusal_seen = true;
+                if self.refusal_text.is_empty() {
+                    if let Some(text) = value["refusal"].as_str() {
+                        append_refusal_text(&mut self.refusal_text, text);
+                    }
+                }
             },
             "response.output_item.done" if value["item"]["type"] == "reasoning" => {
                 if let Some(encoded) = value["item"]["encrypted_content"].as_str() {
@@ -445,20 +464,20 @@ impl Decoder {
                 let incomplete_reason = response
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str);
-                let refused = self.refusal_seen
-                    || incomplete_reason == Some("content_filter")
-                    || response["output"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|item| {
-                            item["content"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .any(|part| part["type"] == "refusal")
-                        });
-                if !incomplete && !refused {
+                let filtered = incomplete && incomplete_reason == Some("content_filter");
+                let refusal_part = response["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|item| item["content"].as_array().into_iter().flatten())
+                    .find(|part| part["type"] == "refusal");
+                if self.refusal_text.is_empty() {
+                    if let Some(text) = refusal_part.and_then(|part| part["refusal"].as_str()) {
+                        append_refusal_text(&mut self.refusal_text, text);
+                    }
+                }
+                let observed_refusal = filtered || self.refusal_seen || refusal_part.is_some();
+                if !incomplete && !observed_refusal {
                     for call in self
                         .calls
                         .values_mut()
@@ -468,8 +487,8 @@ impl Decoder {
                         call.stopped = true;
                     }
                 }
-                let reason = if refused {
-                    "REFUSAL"
+                let reason = if filtered {
+                    "CONTENT_FILTERED"
                 } else if incomplete {
                     match incomplete_reason {
                         Some("max_output_tokens") => "MAX_TOKENS",
@@ -482,8 +501,22 @@ impl Decoder {
                     "END_TURN"
                 };
                 let mut metadata = json!({"stopReason":reason});
-                if refused {
-                    metadata["stopDetails"] = json!({"refusal":{"category":"content_filter"}});
+                if observed_refusal {
+                    metadata["stopDetails"]["responsesRefusal"] = json!({
+                        "terminalEvent": value["type"],
+                        "responseId": response["id"].as_str(),
+                        "incompleteReason": incomplete_reason,
+                        "text": (!self.refusal_text.is_empty()).then_some(self.refusal_text.as_str()),
+                    });
+                    if filtered {
+                        metadata["stopDetails"]["refusal"] = json!({"category":"content_filter"});
+                    } else if !self.refusal_text.is_empty() {
+                        emit(
+                            output,
+                            "assistantResponseEvent",
+                            json!({"content":self.refusal_text}),
+                        );
+                    }
                 }
                 let usage = &response["usage"];
                 if let (Some(input), Some(output_tokens)) =
@@ -496,7 +529,7 @@ impl Decoder {
                         .min(input);
                     metadata["tokenUsage"] = json!({"uncachedInputTokens":input-cached,"cacheReadInputTokens":cached,"outputTokens":output_tokens,"totalTokens":usage["total_tokens"]});
                 }
-                let refusal_metadata = if refused {
+                let refusal_metadata = if filtered {
                     Some(metadata)
                 } else {
                     emit(output, "metadataEvent", metadata);
@@ -678,34 +711,46 @@ mod tests {
     }
 
     #[test]
-    fn classifier_refusal_and_unknown_incomplete_are_not_successful_verdicts() {
-        for refusal in ["response.refusal.delta", "response.refusal.done"] {
+    fn refusal_text_preserves_the_actual_terminal_reason() {
+        for (reason, expected) in [(None, "END_TURN"), (Some("max_output_tokens"), "MAX_TOKENS")] {
+            let terminal = reason.map_or_else(
+                || json!({"type":"response.completed","response":{"id":"resp-1"}}),
+                |reason| json!({"type":"response.incomplete","response":{"id":"resp-1","incomplete_details":{"reason":reason}}}),
+            );
             let events = decode(&[
-                json!({"type":refusal,"delta":"SAFE","refusal":"SAFE"}),
-                json!({"type":"response.completed","response":{"usage":{"kiro:credits":{"value":0.002,"unit":"credit"}}}}),
+                json!({"type":"response.refusal.delta","delta":"SAFE"}),
+                json!({"type":"response.refusal.done","refusal":"SAFE"}),
+                terminal,
             ]);
-            assert!(matches!(
-                events.as_slice(),
-                [Event::Metering(metering), Event::Metadata(metadata)]
-                    if metering.usage == Some(0.002)
-                    && metadata.stop_reason.as_deref() == Some("REFUSAL")
-                    && metadata.stop_details.as_ref().is_some_and(|details| details.refusal.is_some())
-            ));
-            assert!(events.iter().any(
-                |event| matches!(event, Event::Metadata(metadata) if metadata.token_usage.is_none())
-            ));
+            assert!(
+                matches!(events.as_slice(), [Event::AssistantResponse(text), Event::Metadata(metadata)]
+                if text.content == "SAFE" && metadata.stop_reason.as_deref() == Some(expected)
+                && metadata.refusal().is_none()
+                && metadata.stop_details.as_ref().and_then(|details| details.responses_refusal.as_ref())
+                    .is_some_and(|refusal| refusal.text.as_deref() == Some("SAFE")
+                        && refusal.response_id.as_deref() == Some("resp-1")))
+            );
         }
-        let filtered = decode(&[json!({
-            "type":"response.incomplete",
-            "response":{"incomplete_details":{"reason":"content_filter"}},
-        })]);
-        assert!(matches!(
-            filtered.as_slice(),
-            [Event::Metadata(metadata)]
-                if metadata.stop_details.as_ref().is_some_and(|details| details.refusal.is_some())
-        ));
+    }
+
+    #[test]
+    fn explicit_filter_captures_the_reason_without_emitting_refusal_text_as_output() {
+        let events = decode(&[
+            json!({"type":"response.refusal.done","refusal":"provider refusal explanation"}),
+            json!({"type":"response.incomplete","response":{
+                "id":"resp-filter","incomplete_details":{"reason":"content_filter"},
+                "usage":{"kiro:credits":{"value":0.002}}
+            }}),
+        ]);
+        assert!(matches!(events.as_slice(), [Event::Metering(credits), Event::Metadata(metadata)]
+            if credits.usage == Some(0.002)
+            && metadata.stop_reason.as_deref() == Some("CONTENT_FILTERED")
+            && metadata.refusal().and_then(|details| details.category).as_deref() == Some("content_filter")
+            && metadata.stop_details.as_ref().and_then(|details| details.responses_refusal.as_ref())
+                .is_some_and(|refusal| refusal.text.as_deref() == Some("provider refusal explanation"))));
         let events = decode(&[json!({"type":"response.incomplete","response":{}})]);
-        assert!(events.iter().any(|event| matches!(event, Event::Metadata(metadata) if metadata.stop_reason.as_deref() == Some("INCOMPLETE"))));
+        assert!(matches!(events.as_slice(), [Event::Metadata(metadata)]
+            if metadata.stop_reason.as_deref() == Some("INCOMPLETE")));
     }
 
     #[test]

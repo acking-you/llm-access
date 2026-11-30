@@ -83,6 +83,7 @@ impl ProviderUsageMetadata {
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
             kiro_model_fallback_header: None,
+            kiro_upstream_request_id: None,
             session_lease: None,
         }
     }
@@ -141,6 +142,7 @@ impl ProviderUsageMetadata {
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
             kiro_model_fallback_header: None,
+            kiro_upstream_request_id: None,
             session_lease: None,
         }
     }

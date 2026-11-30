@@ -66,6 +66,23 @@ impl Attempt {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> (Vec<SseEvent>, Option<Failure>) {
+        self.push_inner(chunk, || None)
+    }
+
+    /// Consult the native Messages retry policy only on a pre-output refusal.
+    pub fn push_with_native_refusal<'a>(
+        &mut self,
+        chunk: &[u8],
+        refusal_failure: impl Fn() -> Option<&'a str>,
+    ) -> (Vec<SseEvent>, Option<Failure>) {
+        self.push_inner(chunk, refusal_failure)
+    }
+
+    fn push_inner<'a>(
+        &mut self,
+        chunk: &[u8],
+        refusal_failure: impl Fn() -> Option<&'a str>,
+    ) -> (Vec<SseEvent>, Option<Failure>) {
         self.received_bytes = self.received_bytes.saturating_add(chunk.len());
         if self.received_bytes > MAX_RESPONSE_BYTES {
             return (
@@ -97,6 +114,13 @@ impl Attempt {
                 .as_str()
                 .or(event.event.as_deref())
                 .unwrap_or("");
+            if !self.committed
+                && kind == "message_delta"
+                && value["delta"]["stop_reason"] == "refusal"
+                && let Some(message) = refusal_failure()
+            {
+                return (output, Some((403, message.into())));
+            }
             let interrupted = kind == "response.incomplete"
                 && value
                     .pointer("/response/incomplete_details/reason")

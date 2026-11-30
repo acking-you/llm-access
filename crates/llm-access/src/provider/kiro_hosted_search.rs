@@ -166,7 +166,13 @@ pub(super) async fn respond(
         if let Some(results) = summary.delta.get("safeguard_results") {
             body["safeguard_results"] = results.clone();
         }
-        return Json(body).into_response();
+        let mut response = Json(body).into_response();
+        if summary.delta["stop_reason"] == "refusal" {
+            response
+                .extensions_mut()
+                .insert(super::kiro_policy::KiroTurnRefused);
+        }
+        return response;
     }
 
     guard.streaming = true;
@@ -429,6 +435,10 @@ async fn run(
     // Keep native turn futures off the gateway dispatcher's stack.
     let result = Box::pin(coordinate_turns(response, ctx, plan, &mut guard, output)).await;
     let (status, error) = match &result {
+        Ok(summary) if summary.delta["stop_reason"] == "refusal" => (
+            StatusCode::FORBIDDEN,
+            Some(("kiro_upstream_refusal", super::kiro_policy::KIRO_TURN_REFUSED)),
+        ),
         Ok(_) => (StatusCode::OK, None),
         Err(HostedFailure::Hosted(status, message)) => {
             (*status, Some(("kiro_hosted_search_failed", message.as_str())))
@@ -686,5 +696,8 @@ fn continue_request(
         .projected_input_token_count()
         .min(i32::MAX as u64) as i32;
     ctx.upstream_request_body = Bytes::from(serde_json::to_vec(&request)?);
+    // The hosted search already ran. A refusal cannot reissue this request.
+    ctx.refusal_attempt = None;
+    ctx.policy_fallback = None;
     Ok(())
 }

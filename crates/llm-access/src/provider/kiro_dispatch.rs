@@ -1682,23 +1682,30 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         },
     };
-    let policy_fallback = routes[0]
-        .policy_fallback_enabled
-        .then(|| KiroPolicyFallbackPlan {
-            context_compaction_enabled: key.kiro_context_compaction_enabled,
-            implicit_model_effort: implicit_model_effort.clone(),
-            source_model: effective_model.clone(),
-            source_upstream_model: conversion
-                .conversation_state
-                .current_message
-                .user_input_message
-                .model_id
-                .clone(),
-            configured_model: routes[0].policy_fallback_model.trim().to_string(),
-            payload: payload.clone(),
-            resolved_session: resolved_session.clone(),
-            request_profile: request_profile.clone(),
-            model_registry: kiro_model_registry.clone(),
+    let can_reissue_after_refusal = payload.messages.last().is_none_or(|message| {
+        message
+            .content
+            .as_array()
+            .is_none_or(|blocks| !blocks.iter().any(|block| block["type"] == "tool_result"))
+    });
+    let policy_fallback =
+        (routes[0].policy_fallback_enabled && can_reissue_after_refusal).then(|| {
+            KiroPolicyFallbackPlan {
+                context_compaction_enabled: key.kiro_context_compaction_enabled,
+                implicit_model_effort: implicit_model_effort.clone(),
+                source_model: effective_model.clone(),
+                source_upstream_model: conversion
+                    .conversation_state
+                    .current_message
+                    .user_input_message
+                    .model_id
+                    .clone(),
+                configured_model: routes[0].policy_fallback_model.trim().to_string(),
+                payload: payload.clone(),
+                resolved_session: resolved_session.clone(),
+                request_profile: request_profile.clone(),
+                model_registry: kiro_model_registry.clone(),
+            }
         });
     usage_meta.kiro_model_fallback_header = policy_fallback.as_ref().map(|_| "0;max=1".into());
     let thinking_enabled = payload
@@ -2533,14 +2540,13 @@ async fn dispatch_kiro_inner(
             empty_response_retry_enabled: capabilities.empty_response_retry_enabled,
             truncated_response_retry_enabled: capabilities.truncated_response_retry_enabled,
             stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
-            moderation_gate,
-            moderation_session_id: Some(moderation_session_id),
-            refusal_attempt: automatic.as_ref().map(|request| {
-                super::kiro_policy::KiroRefusalAttempt {
+            refusal_attempt: automatic
+                .as_ref()
+                .filter(|_| can_reissue_after_refusal)
+                .map(|request| super::kiro_policy::KiroRefusalAttempt {
                     id: request.planned_ids.lock()[request.chain.attempt].clone(),
-                    refusals: request.kiro_refusals.clone(),
-                }
-            }),
+                    attempts: request.kiro_refusals.clone(),
+                }),
             client_request_body: body,
             route_store,
             rpm_limiter,
@@ -3903,6 +3909,13 @@ async fn call_kiro_generate_for_route_inner(
             },
         };
         if response.status().is_success() {
+            usage_meta.kiro_upstream_request_id = response
+                .headers()
+                .get("x-amzn-requestid")
+                .or_else(|| response.headers().get("x-amzn-request-id"))
+                .and_then(|value| value.to_str().ok())
+                .and_then(super::kiro_policy::kiro_diagnostic_id)
+                .map(str::to_owned);
             return Ok(response);
         }
         let status = response.status();

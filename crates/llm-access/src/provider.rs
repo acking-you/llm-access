@@ -265,6 +265,7 @@ struct ProviderUsageMetadata {
     kiro_safeguard_synthetic_usage: Option<kiro_safeguards::SyntheticUsage>,
     kiro_classifier_request: bool,
     kiro_model_fallback_header: Option<String>,
+    kiro_upstream_request_id: Option<String>,
     session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
@@ -592,8 +593,6 @@ struct KiroResponseContext {
     empty_response_retry_enabled: bool,
     truncated_response_retry_enabled: bool,
     stream_error_retry_enabled: bool,
-    moderation_gate: Arc<crate::moderation::ModerationGate>,
-    moderation_session_id: Option<String>,
     refusal_attempt: Option<kiro_policy::KiroRefusalAttempt>,
     client_request_body: Bytes,
     route_store: Arc<dyn ProviderRouteStore>,

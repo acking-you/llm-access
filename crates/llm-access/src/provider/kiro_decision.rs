@@ -423,11 +423,11 @@ async fn call_attempt<P: DecisionPolicy>(
                             entry.tokens = Some(tokens);
                         }
                         terminal |= metadata.stop_reason.is_some();
-                        if metadata
-                            .stop_details
-                            .as_ref()
-                            .and_then(|details| details.refusal.as_ref())
-                            .is_some()
+                        if metadata.refusal().is_some()
+                            || metadata
+                                .stop_details
+                                .as_ref()
+                                .is_some_and(|details| details.responses_refusal.is_some())
                         {
                             failure = Some(DecisionError::Refused);
                         }

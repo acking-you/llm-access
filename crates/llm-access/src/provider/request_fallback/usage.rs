@@ -15,7 +15,7 @@ pub(super) struct Outcome {
     bytes_streamed: i64,
     compaction_failure: Option<CompactionFailure>,
     compatibility_failure: Option<(String, Option<String>)>,
-    refusal_review_ids: Vec<String>,
+    kiro_refusal: bool,
 }
 
 struct CompactionFailure {
@@ -67,7 +67,7 @@ impl Default for Outcome {
             bytes_streamed: 0,
             compaction_failure: None,
             compatibility_failure: None,
-            refusal_review_ids: Vec::new(),
+            kiro_refusal: false,
         }
     }
 }
@@ -85,7 +85,6 @@ impl Completion {
     }
 
     fn finish(&self, status: u16, mut error: Option<String>) {
-        let refusal_review_ids = self.store.kiro_refusals.finish(status);
         let compatibility_failure = if (400..600).contains(&status) && status != 499 {
             let events = self.store.events.lock();
             events
@@ -115,10 +114,15 @@ impl Completion {
         }
         let mut outcome = self.store.outcome.lock();
         outcome.status = status;
+        outcome.kiro_refusal = false;
         outcome.error = error;
         outcome.compatibility_failure = compatibility_failure;
         outcome.finished_at = Some(Instant::now());
-        outcome.refusal_review_ids.extend(refusal_review_ids);
+    }
+
+    fn finish_kiro_refusal(&self) {
+        self.finish(403, Some(KIRO_TURN_REFUSED.into()));
+        self.store.outcome.lock().kiro_refusal = true;
     }
 
     fn compaction_failure(&self, status: u16) -> Option<CompactionFailure> {
@@ -180,6 +184,10 @@ impl Completion {
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
         if !streaming {
+            if response.extensions().get::<KiroTurnRefused>().is_some() {
+                self.finish_kiro_refusal();
+                return response;
+            }
             if let Some(failure) = self.compaction_failure(response.status().as_u16()) {
                 let body = failure.body().to_string();
                 let message = failure.message.clone();
@@ -210,6 +218,7 @@ impl Completion {
             let mut chunks = body.into_data_stream();
             let mut decoder = llm_access_support::sse::SseDecoder::new(16 * 1024 * 1024);
             let mut completed = false;
+            let mut kiro_refusal = false;
             let mut failure = None;
             let mut output_observed = false;
             // Once native context overflow is known, buffer complete prelude
@@ -257,6 +266,8 @@ impl Completion {
                                 }
                                 let kind = value["type"].as_str().or(event.event.as_deref()).unwrap_or("");
                                 completed |= matches!(kind, "response.completed" | "message_stop") || event.data.trim() == "[DONE]";
+                                kiro_refusal |= self.store.base.provider_type == ProviderType::Kiro
+                                    && kind == "message_delta" && value["delta"]["stop_reason"] == "refusal";
                                 if kind == "response.incomplete" {
                                     failure = Some((502, "Request stream was incomplete".into()));
                                 }
@@ -289,6 +300,8 @@ impl Completion {
                         };
                         if let Some((status, message)) = &failure {
                             self.finish(*status, Some(message.clone()));
+                        } else if completed && kiro_refusal {
+                            self.finish_kiro_refusal();
                         } else if completed {
                             // A consumer can stop polling after receiving the terminal frame.
                             self.finish(http_status, None);
@@ -326,6 +339,8 @@ impl Completion {
             }
             if let Some((status, message)) = failure {
                 self.finish(status, Some(message));
+            } else if completed && decoder.finish().is_ok() && kiro_refusal {
+                self.finish_kiro_refusal();
             } else if (completed && decoder.finish().is_ok()) || http_status >= 400 {
                 self.finish(http_status, None);
             } else {
@@ -440,7 +455,6 @@ impl ChainStore {
             event.full_request_json = Some(UsageBody::from_bytes(self.original.clone()));
         }
         event.status_code = i64::from(outcome.status);
-        event.session_blocked |= !outcome.refusal_review_ids.is_empty();
         event.timing.latency_ms = Some(
             outcome
                 .finished_at
@@ -453,7 +467,8 @@ impl ChainStore {
             // Measure at the client-facing relay, not inside a buffered attempt.
             event.timing.first_sse_write_ms = outcome.first_output_ms;
             event.timing.stream_finish_ms = event.timing.latency_ms;
-            event.stream.stream_completed_cleanly = Some(outcome.status < 400);
+            event.stream.stream_completed_cleanly =
+                Some(outcome.status < 400 || outcome.kiro_refusal);
             event.stream.downstream_disconnect = Some(outcome.status == 499);
             event.stream.bytes_streamed = Some(outcome.bytes_streamed);
         }
@@ -536,7 +551,7 @@ impl ChainStore {
         if outcome.streaming {
             // A provider finalizer can be dropped by the relay after its
             // terminal frame. The client-facing outcome owns this reason.
-            if outcome.status >= 400 {
+            if outcome.status >= 400 && !outcome.kiro_refusal {
                 diagnostics["downstream_disconnect_reason"] = json!(if outcome.status == 499 {
                     "client_disconnect"
                 } else {
@@ -556,12 +571,6 @@ impl ChainStore {
             accounts: accounting.account_model_deltas,
         })?;
         diagnostics["billing_scope"] = json!("request");
-        if !outcome.refusal_review_ids.is_empty() {
-            diagnostics["kiro_upstream_refusal_ban"] = json!({
-                "committed_after_chain_failure": true,
-                "review_ids": outcome.refusal_review_ids,
-            });
-        }
         diagnostics["codex_request_chain"] = json!({
             "chain_id": self.root.chain_id,
             "request_usage_event_id": self.root.request_usage_event_id,

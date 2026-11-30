@@ -766,8 +766,13 @@ impl StreamContext {
                     self.upstream_stop_reason_observed = true;
                     self.state_manager.set_stop_reason(stop_reason);
                 }
-                if metadata.stop_details.is_some() {
-                    self.upstream_stop_details = metadata.stop_details.clone();
+                if let Some(details) = &metadata.stop_details {
+                    self.upstream_stop_details = Some(details.clone());
+                }
+                if let Some(refusal) = metadata.refusal() {
+                    self.upstream_stop_details
+                        .get_or_insert_with(Default::default)
+                        .refusal = Some(refusal);
                 }
                 Vec::new()
             },
@@ -1259,6 +1264,15 @@ impl StreamContext {
     /// If only a thinking block was produced (no text or tool_use), sets
     /// stop_reason to `max_tokens` and emits a single-space text block so
     /// clients always receive at least one non-thinking content block.
+    /// Close the public message without releasing still-buffered tool calls
+    /// or structured output from a refused turn.
+    pub fn generate_refusal_events(&mut self) -> Vec<SseEvent> {
+        self.state_manager.set_stop_reason("refusal");
+        let (input_tokens, output_tokens) = self.final_usage();
+        self.state_manager
+            .generate_final_events(input_tokens, output_tokens)
+    }
+
     pub fn generate_final_events(&mut self) -> Vec<SseEvent> {
         let mut events = Vec::new();
         if self.thinking_parser_enabled()

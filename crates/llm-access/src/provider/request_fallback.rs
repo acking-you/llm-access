@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use super::{
     codex_dispatch::graph_plan::Segment,
     errors::summarize_error_bytes,
+    kiro_policy::{KiroTurnRefused, KIRO_TURN_REFUSED},
     kiro_timeout::{
         append_kiro_timeout, KiroTimeoutDiagnostic, KIRO_FIRST_OUTPUT_TIMEOUT_MESSAGE,
         KIRO_FIRST_OUTPUT_TIMEOUT_REASON, KIRO_NATIVE_FIRST_OUTPUT_BUDGET,
@@ -49,7 +50,7 @@ pub(crate) struct AutomaticRequest {
     pub kiro_session: Arc<Mutex<Option<KiroRequestSession>>>,
     pub kiro_permit: Arc<Mutex<Option<Arc<super::LimitPermit>>>>,
     pub kiro_thinking_guard: Arc<Mutex<Option<super::KiroThinkingGuardDiagnostics>>>,
-    pub kiro_refusals: Arc<super::kiro_policy::KiroRefusals>,
+    pub kiro_refusals: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone)]
@@ -274,7 +275,7 @@ async fn dispatch_proxy(
                 &key,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is unavailable",
-            )
+            );
         },
     };
     let model_fallback_configured = configured(&config, &key) || key.codex_fallback.enabled;
@@ -344,7 +345,7 @@ async fn dispatch_proxy(
                         StatusCode::BAD_REQUEST
                     },
                     "request body is too large",
-                )
+                );
             },
         };
     if key.provider_type == "kiro" && !explicit {
@@ -405,7 +406,6 @@ async fn dispatch_proxy(
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
     let endpoint = endpoint(&key, parts.uri.path());
-    let kiro_refusals = Arc::default();
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -418,7 +418,6 @@ async fn dispatch_proxy(
         progress: progress.clone(),
         events: Mutex::new(BTreeMap::new()),
         outcome: Mutex::new(usage::Outcome::default()),
-        kiro_refusals: Arc::clone(&kiro_refusals),
         started: Instant::now(),
         base: UsageEvent {
             event_id: chain.request_usage_event_id.clone(),
@@ -481,7 +480,7 @@ async fn dispatch_proxy(
         kiro_level_retries: Arc::default(),
         kiro_session: Arc::default(),
         kiro_thinking_guard: Arc::default(),
-        kiro_refusals,
+        kiro_refusals: Arc::default(),
         kiro_permit: Arc::new(Mutex::new(
             parts
                 .extensions
@@ -533,6 +532,14 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
         || (!pending.segment.is_native() && pending.segments.is_empty())
     {
         return response;
+    }
+    if response.extensions().get::<KiroTurnRefused>().is_some() {
+        if pending.segments.is_empty() || !pending.upstream_refusal() {
+            return response;
+        }
+        return pending
+            .dispatch(StatusCode::FORBIDDEN, KIRO_TURN_REFUSED.into())
+            .await;
     }
     if response.status().is_success() {
         if response
@@ -669,7 +676,12 @@ struct PendingFallback {
 
 impl PendingFallback {
     fn upstream_refusal(&self) -> bool {
-        self.segment.is_native() && self.automatic.kiro_refusals.contains(&self.current_id())
+        self.segment.is_native()
+            && self
+                .automatic
+                .kiro_refusals
+                .lock()
+                .contains(&self.current_id())
     }
 
     fn allows_failure(&self, status: u16, message: &str) -> bool {
@@ -819,6 +831,9 @@ impl PendingFallback {
             {
                 return response;
             }
+            if response.extensions().get::<KiroTurnRefused>().is_some() {
+                return resolve_initial_response(response, pending).await;
+            }
             if response.status().is_success() {
                 if response
                     .headers()
@@ -902,7 +917,13 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                     break (502, "Upstream stream ended before completion".into());
                 };
                 let chunk = match item { Ok(chunk) => chunk, Err(error) => break (502, error.to_string()) };
-                let (events, failure) = attempt.push(&chunk);
+                let (events, failure) = attempt.push_with_native_refusal(&chunk, || {
+                    let may_retry = !pending.segments.is_empty()
+                        && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
+                        && pending.key.codex_fallback.graph.as_ref().is_none_or(|graph| graph.continue_after_stream_failure)
+                        && pending.upstream_refusal();
+                    may_retry.then_some(KIRO_TURN_REFUSED)
+                });
                 if pending.key.provider_type == "kiro" && !prelude_keepalive_sent
                     && events.is_empty() && failure.is_none() && !attempt.committed()
                 {
@@ -1076,7 +1097,6 @@ struct ChainStore {
     progress: Arc<Mutex<usize>>,
     events: Mutex<BTreeMap<usize, UsageEvent>>,
     outcome: Mutex<usage::Outcome>,
-    kiro_refusals: Arc<super::kiro_policy::KiroRefusals>,
     started: Instant,
     base: UsageEvent,
 }

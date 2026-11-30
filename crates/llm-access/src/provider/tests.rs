@@ -1652,6 +1652,7 @@ fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
         kiro_model_fallback_header: None,
+        kiro_upstream_request_id: None,
         session_lease: None,
     }
 }
@@ -16210,7 +16211,7 @@ async fn kiro_dispatch_non_stream_messages_preserve_reasoning_signature() {
 }
 
 #[tokio::test]
-async fn kiro_non_stream_refusal_records_review_and_bans_session() {
+async fn kiro_non_stream_refusal_leaves_the_same_session_usable() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -16244,28 +16245,35 @@ async fn kiro_non_stream_refusal_records_review_and_bans_session() {
 
     let first = super::provider_entry(state.clone(), request()).await;
     let second = super::provider_entry(state.clone(), request()).await;
-    wait_for_moderation_record_count(&store, 1).await;
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 
-    assert_eq!(first.status(), StatusCode::FORBIDDEN);
-    let first_body = to_bytes(first.into_body(), usize::MAX)
-        .await
-        .expect("first response body");
-    let first_body = String::from_utf8(first_body.to_vec()).expect("utf8 response");
-    assert!(first_body.contains("Moderation review id"));
-    assert!(first_body.contains("claude-sonnet-4.6"));
-    assert!(!first_body.to_ascii_lowercase().contains("kiro"));
-    assert_eq!(second.status(), StatusCode::FORBIDDEN);
-    assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
-    let records = store.moderation_records.lock().expect("moderation records");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].provider, "kiro");
-    assert_eq!(records[0].session_id, session_id);
-    assert_eq!(records[0].matched_categories, vec!["policy".to_string()]);
-    assert!(!records[0]
-        .matched_context
-        .to_ascii_lowercase()
-        .contains("kiro"));
+    for response in [first, second] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(body["stop_reason"], "refusal");
+    }
+    assert_eq!(captured.requests.lock().expect("captured requests").len(), 2);
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
+    wait_for_usage_event_count(&store, 2).await;
+    let events = store.usage_events.lock().expect("usage events");
+    let example = &events[0];
+    assert_eq!(example.status_code, 403);
+    assert!(!example.session_blocked);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        example
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("diagnostics JSON");
+    assert_eq!(diagnostics["kiro_refusals"][0]["recommended_model"], "claude-sonnet-4.6");
 }
 
 #[tokio::test]
@@ -16824,7 +16832,7 @@ async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_brandi
 }
 
 #[tokio::test]
-async fn kiro_policy_fallback_refusal_uses_existing_session_ban_path() {
+async fn kiro_policy_fallback_refusal_records_both_turns_without_banning() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -16861,8 +16869,13 @@ async fn kiro_policy_fallback_refusal_uses_existing_session_ban_path() {
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    wait_for_moderation_record_count(&store, 1).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+    assert_eq!(body["stop_reason"], "refusal");
+    wait_for_usage_event_count(&store, 1).await;
     assert_eq!(
         captured
             .requests
@@ -16874,12 +16887,12 @@ async fn kiro_policy_fallback_refusal_uses_existing_session_ban_path() {
         2
     );
     let records = store.moderation_records.lock().expect("moderation records");
-    assert_eq!(records.len(), 1);
+    assert!(records.is_empty());
     drop(records);
     let events = store.usage_events.lock().expect("usage events");
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 403);
-    assert!(events[0].session_blocked);
+    assert!(!events[0].session_blocked);
     let diagnostics = events[0]
         .routing_diagnostics_json
         .as_deref()
@@ -16889,7 +16902,7 @@ async fn kiro_policy_fallback_refusal_uses_existing_session_ban_path() {
 }
 
 #[tokio::test]
-async fn kiro_stream_refusal_returns_forbidden_and_bans_session() {
+async fn kiro_stream_refusal_closes_a_messages_turn_without_banning() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -16923,35 +16936,27 @@ async fn kiro_stream_refusal_returns_forbidden_and_bans_session() {
     )
     .await;
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("response body");
     let body = String::from_utf8(body.to_vec()).expect("utf8 response");
-    assert!(body.contains(r#""type":"permission_error""#));
-    assert!(body.contains("Moderation review id"));
-    assert!(!body.to_ascii_lowercase().contains("kiro"));
-    wait_for_moderation_record_count(&store, 1).await;
+    assert!(body.contains(r#""stop_reason":"refusal""#), "{body}");
+    assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 
-    let records = store.moderation_records.lock().expect("moderation records");
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].session_id, session_id);
+    assert!(store
+        .moderation_records
+        .lock()
+        .expect("moderation records")
+        .is_empty());
     assert_eq!(captured.requests.lock().expect("captured requests").len(), 1);
-    drop(records);
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
-    assert_eq!(events.len(), 1);
     assert_eq!(events[0].status_code, 403);
-    assert!(events[0].session_blocked);
-    assert!(events[0]
-        .error_message
-        .as_deref()
-        .is_some_and(|message| !message.to_ascii_lowercase().contains("kiro")));
-    assert!(events[0]
-        .error_body
-        .as_deref()
-        .is_some_and(|body| !body.to_ascii_lowercase().contains("kiro")));
+    assert!(!events[0].session_blocked);
+    assert_eq!(events[0].error_class.as_deref(), Some("kiro_upstream_refusal"));
+    assert_eq!(events[0].stream.stream_completed_cleanly, Some(true));
 }
 
 #[tokio::test]
@@ -20850,6 +20855,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
         kiro_model_fallback_header: None,
+        kiro_upstream_request_id: None,
         session_lease: None,
     };
 
@@ -20965,6 +20971,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
         kiro_model_fallback_header: None,
+        kiro_upstream_request_id: None,
         session_lease: None,
     };
 
@@ -21090,6 +21097,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
         kiro_model_fallback_header: None,
+        kiro_upstream_request_id: None,
         session_lease: None,
     };
 
@@ -21171,6 +21179,7 @@ fn provider_usage_metadata_tracks_stream_outcome_fields() {
         kiro_safeguard_synthetic_usage: None,
         kiro_classifier_request: false,
         kiro_model_fallback_header: None,
+        kiro_upstream_request_id: None,
         session_lease: None,
     };
 
@@ -21797,7 +21806,9 @@ async fn kiro_budget_compaction_reapplies_to_policy_fallback_and_records_both_at
             "messages":[
                 {"role":"user","content":"Keep original constraints."},
                 {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"read_data","input":{}}]},
-                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"x".repeat(1_100_000)}]}
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"x".repeat(1_100_000)}]},
+                {"role":"assistant","content":"The read is complete."},
+                {"role":"user","content":"Summarize those results using the original constraints."}
             ]
         });
         let response = super::provider_entry(
