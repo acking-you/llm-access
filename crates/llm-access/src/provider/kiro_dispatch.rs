@@ -25,8 +25,9 @@ use llm_access_kiro::{
     anthropic::{
         converter::{
             apply_legacy_adaptive_thinking_prefix,
-            convert_normalized_request_with_resolved_session_and_profile, map_model,
-            validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
+            convert_normalized_request_with_resolved_session_and_profile,
+            current_user_message_range, map_model, validate_messages_request, ConversionError,
+            KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
@@ -560,6 +561,12 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .map(|model| model.system_prompt_token_offset_policy())
         .unwrap_or_default();
 
+    let client_tool_result_count = conversation_state
+        .current_message
+        .user_input_message
+        .user_input_message_context
+        .tool_results
+        .len();
     super::kiro_model::record_kiro_reasoning_fields(
         &payload,
         additional_model_request_fields.as_ref(),
@@ -585,6 +592,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
     Ok(Some(KiroPolicyFallbackRequest {
         compacted_input_tokens,
+        client_tool_result_count,
         source_model: plan.source_model.clone(),
         source_upstream_model: plan.source_upstream_model.clone(),
         configured_model: plan.configured_model.clone(),
@@ -1682,30 +1690,35 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         },
     };
-    let can_reissue_after_refusal = payload.messages.last().is_none_or(|message| {
-        message
-            .content
-            .as_array()
-            .is_none_or(|blocks| !blocks.iter().any(|block| block["type"] == "tool_result"))
-    });
-    let policy_fallback =
-        (routes[0].policy_fallback_enabled && can_reissue_after_refusal).then(|| {
-            KiroPolicyFallbackPlan {
-                context_compaction_enabled: key.kiro_context_compaction_enabled,
-                implicit_model_effort: implicit_model_effort.clone(),
-                source_model: effective_model.clone(),
-                source_upstream_model: conversion
-                    .conversation_state
-                    .current_message
-                    .user_input_message
-                    .model_id
-                    .clone(),
-                configured_model: routes[0].policy_fallback_model.trim().to_string(),
-                payload: payload.clone(),
-                resolved_session: resolved_session.clone(),
-                request_profile: request_profile.clone(),
-                model_registry: kiro_model_registry.clone(),
-            }
+    let can_use_external_refusal_fallback = current_user_message_range(&payload.messages)
+        .is_ok_and(|range| {
+            payload.messages[range].iter().all(|message| {
+                message
+                    .content
+                    .as_array()
+                    .is_none_or(|blocks| !blocks.iter().any(|block| block["type"] == "tool_result"))
+            })
+        });
+    // The native model switch stays on the same account and conversation. It
+    // consumes the caller's completed tool results as input to the next model.
+    // The relay still stops fallback after downstream output or hosted tools.
+    let policy_fallback = routes[0]
+        .policy_fallback_enabled
+        .then(|| KiroPolicyFallbackPlan {
+            context_compaction_enabled: key.kiro_context_compaction_enabled,
+            implicit_model_effort: implicit_model_effort.clone(),
+            source_model: effective_model.clone(),
+            source_upstream_model: conversion
+                .conversation_state
+                .current_message
+                .user_input_message
+                .model_id
+                .clone(),
+            configured_model: routes[0].policy_fallback_model.trim().to_string(),
+            payload: payload.clone(),
+            resolved_session: resolved_session.clone(),
+            request_profile: request_profile.clone(),
+            model_registry: kiro_model_registry.clone(),
         });
     usage_meta.kiro_model_fallback_header = policy_fallback.as_ref().map(|_| "0;max=1".into());
     let thinking_enabled = payload
@@ -2542,7 +2555,7 @@ async fn dispatch_kiro_inner(
             stream_error_retry_enabled: capabilities.stream_error_retry_enabled,
             refusal_attempt: automatic
                 .as_ref()
-                .filter(|_| can_reissue_after_refusal)
+                .filter(|_| can_use_external_refusal_fallback)
                 .map(|request| super::kiro_policy::KiroRefusalAttempt {
                     id: request.planned_ids.lock()[request.chain.attempt].clone(),
                     attempts: request.kiro_refusals.clone(),

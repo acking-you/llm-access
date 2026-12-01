@@ -16960,7 +16960,7 @@ async fn kiro_stream_refusal_closes_a_messages_turn_without_banning() {
 }
 
 #[tokio::test]
-async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
+async fn kiro_stream_policy_fallback_preserves_client_tool_results() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -16987,7 +16987,12 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
                 r#"{
                     "model": "claude-opus-5",
                     "max_tokens": 128,
-                    "messages": [{"role": "user", "content": "hello"}],
+                    "tools": [{"name":"Read", "input_schema":{"type":"object"}}],
+                    "messages": [
+                        {"role":"user", "content":"Suggest an FFmpeg command for an image sequence."},
+                        {"role":"assistant", "content":[{"type":"tool_use","id":"read_manifest","name":"Read","input":{}}]},
+                        {"role":"user", "content":[{"type":"tool_result","tool_use_id":"read_manifest","content":"frame_001.png, frame_002.png"}]}
+                    ],
                     "stream": true
                 }"#,
             ))
@@ -17004,19 +17009,29 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
     assert!(body.contains("allback ok"), "stream body: {body}");
     assert_public_response_model(&body, true, "claude-opus-5");
     assert!(!body.contains("permission_error"));
+    assert_eq!(body.matches("event: message_start").count(), 1);
+    assert_eq!(body.matches("event: message_stop").count(), 1);
     assert!(store
         .moderation_records
         .lock()
         .expect("moderation records")
         .is_empty());
     let requests = captured.requests.lock().expect("captured requests");
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.path == "/generateAssistantResponse")
-            .count(),
-        2
-    );
+    let generated: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == "/generateAssistantResponse")
+        .map(|request| &request.body["conversationState"])
+        .collect();
+    assert_eq!(generated.len(), 2);
+    let current = "userInputMessage";
+    let original = &generated[0]["currentMessage"][current];
+    let alternate = &generated[1]["currentMessage"][current];
+    assert_eq!(alternate["modelId"], "claude-opus-4.6");
+    let tool_results = &original["userInputMessageContext"]["toolResults"];
+    assert_eq!(tool_results[0]["toolUseId"], "read_manifest");
+    assert_eq!(tool_results[0]["content"][0]["text"], "frame_001.png, frame_002.png");
+    assert_eq!(alternate["userInputMessageContext"]["toolResults"], *tool_results);
+    assert_eq!(generated[0]["conversationId"], generated[1]["conversationId"]);
     drop(requests);
     wait_for_usage_event_count(&store, 1).await;
     let events = store.usage_events.lock().expect("usage events");
@@ -17030,6 +17045,7 @@ async fn kiro_stream_policy_refusal_falls_back_before_writing_content() {
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
         .expect("routing diagnostics");
     assert_eq!(diagnostics["kiro_policy_fallback"]["result"], "succeeded");
+    assert_eq!(diagnostics["kiro_policy_fallback"]["client_tool_result_count"], 1);
 }
 
 #[tokio::test]

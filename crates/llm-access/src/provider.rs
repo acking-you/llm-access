@@ -625,6 +625,7 @@ struct KiroPolicyFallbackPlan {
 
 struct KiroPolicyFallbackRequest {
     compacted_input_tokens: Option<i32>,
+    client_tool_result_count: usize,
     source_model: String,
     source_upstream_model: String,
     configured_model: String,

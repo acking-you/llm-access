@@ -252,6 +252,7 @@ async fn exercise_with_targets(
             {"role":"user","content":"Read my landscape image metadata."},
             {"role":"assistant","content":[{"type":"tool_use","id":"image-read","name":"Read","input":{}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"image-read","content":"96x64 PNG"}]},
+            {"role":"user","content":"Use that size for the video."},
         ]);
     }
     let request = Request::builder()
@@ -381,7 +382,7 @@ async fn kiro_refusal_after_emitted_output_terminates_that_stream() {
 }
 
 #[tokio::test]
-async fn kiro_refusal_does_not_replay_a_tool_continuation() {
+async fn kiro_tool_continuation_refusal_stays_in_the_native_pool() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for stream in [false, true] {
         let (status, body, calls, count, events) =

@@ -92,6 +92,7 @@ fn record_kiro_policy_fallback_attempt(
             "source_model": fallback.source_model,
             "configured_model": fallback.configured_model,
             "target_model": fallback.model,
+            "client_tool_result_count": fallback.client_tool_result_count,
             "trigger_category": refusal.category,
             "upstream_recommended_model": refusal.recommended_model,
             "result": "retrying",
