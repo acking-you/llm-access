@@ -212,17 +212,20 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
         for stream in [false, true] {
             for display in ["omitted", "summarized", "updates"] {
                 let legacy_max = display == "summarized";
-                let input = if legacy_max {
-                    json!({
+                let input = match display {
+                    "omitted" => json!({
+                        "model": "claude-opus-5.5",
+                        "thinking": {"type":"enabled", "budget_tokens":1024, "display":display},
+                    }),
+                    "summarized" => json!({
                         "model": "claude-opus-5-5-max",
                         "thinking": {"type":"enabled", "budget_tokens":8192, "display":display},
-                    })
-                } else {
-                    json!({
+                    }),
+                    _ => json!({
                         "model": "claude-opus-5.5",
                         "thinking": {"type":"adaptive", "display":display},
                         "output_config": {"effort":"high"},
-                    })
+                    }),
                 };
                 let mut request_body = json!({
                     "max_tokens":128, "system":"Answer concisely.",
@@ -285,7 +288,11 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             .iter()
             .zip(["omitted", "summarized", "updates"].into_iter().cycle())
         {
-            let effort = if display == "summarized" { "max" } else { "medium" };
+            let effort = match display {
+                "omitted" => "low",
+                "summarized" => "max",
+                _ => "medium",
+            };
             assert!(!body.to_string().contains("<max_thinking_length>"));
             assert_eq!(headers.get_all(header::ACCEPT).iter().count(), 1);
             assert_eq!(headers["x-amzn-kiro-fallback"], "0;max=0");

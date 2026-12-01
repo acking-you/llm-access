@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::{http::StatusCode, response::Response};
 use llm_access_kiro::anthropic::{
-    converter::KiroRequestProfile,
+    converter::{model_effort_alias, KiroRequestProfile},
     preflight::{preprocess_messages_request_async, PreprocessedMessagesRequest},
     types::{MessagesRequest, SystemMessage},
 };
@@ -146,6 +146,39 @@ pub(super) fn build_route_payload(
 ) -> anyhow::Result<(MessagesRequest, Option<String>)> {
     let mut route_payload = payload.clone();
     let mapped_model = apply_model_mapping_to_request(model_name_map_json, &mut route_payload)?;
+    if route_payload
+        .thinking
+        .as_ref()
+        .is_some_and(|thinking| thinking.thinking_type == "enabled")
+    {
+        let model = route_payload
+            .model
+            .trim()
+            .to_ascii_lowercase()
+            .replace('.', "-");
+        let base = model_effort_alias(&model).map_or(model.as_str(), |(base, _)| base);
+        if matches!(
+            base.strip_suffix("-thinking").unwrap_or(base),
+            "claude-opus-4-6"
+                | "claude-opus-4-7"
+                | "claude-opus-4-8"
+                | "claude-sonnet-4-6"
+                | "claude-opus-5"
+                | "claude-opus-5-5"
+                | "claude-sonnet-5"
+                | "claude-sonnet-5-5"
+                | "claude-haiku-5-5"
+                | "claude-fable-5"
+                | "claude-fable-5-1"
+                | "claude-fable-5-2"
+                | "claude-mythos-5"
+                | "claude-mythos-5-1"
+                | "claude-mythos-5-2"
+                | "claude-mythos-preview"
+        ) {
+            super::kiro_model::translate_kiro_thinking_budget(&mut route_payload, None);
+        }
+    }
     Ok((route_payload, mapped_model))
 }
 
@@ -170,8 +203,8 @@ mod tests {
             (
                 KeyReasoningMode::Default,
                 json!({"thinking":{"type":"enabled","budget_tokens":8192}}),
-                json!({"type":"enabled","budget_tokens":8192}),
-                Value::Null,
+                json!({"type":"adaptive"}),
+                json!("medium"),
             ),
             (
                 KeyReasoningMode::Default,

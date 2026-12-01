@@ -30,7 +30,7 @@ mod validate;
 use std::collections::{BTreeMap, HashMap};
 
 pub use convert::{
-    convert_normalized_request_with_resolved_session,
+    convert_kiro_conversation, convert_normalized_request_with_resolved_session,
     convert_normalized_request_with_resolved_session_and_profile, current_user_message_range,
     web_search_tool_result_text,
 };
@@ -46,7 +46,7 @@ pub use session::{
 };
 pub use thinking::{
     additional_model_request_fields, additional_model_request_fields_for_effort,
-    apply_legacy_adaptive_thinking_prefix, EffortSchemaPath,
+    apply_legacy_thinking_prefix, EffortSchemaPath,
 };
 pub use tool_result::extract_tool_result_content;
 pub(crate) use tool_result::parse_stringified_tool_result_content;

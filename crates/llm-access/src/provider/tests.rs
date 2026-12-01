@@ -17788,40 +17788,41 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
     std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &upstream_base);
     let mut results = Vec::new();
     for stream in [false, true] {
-        for (mode, fields, expected, budget) in [
-            (KeyDefault, json!({}), Some("medium"), false),
-            (Cap, json!({}), Some("medium"), false),
-            (Cap, json!({"output_config":{"effort":"low"}}), Some("low"), false),
-            (Cap, json!({"output_config":{"effort":"max"}}), Some("medium"), false),
-            (Cap, json!({"thinking":{"type":"disabled"}}), None, false),
-            (Cap, json!({"thinking":{"type":"enabled","budget_tokens":32768}}), None, true),
+        for (mode, fields, expected) in [
+            (KeyDefault, json!({}), Some("medium")),
+            (Cap, json!({}), Some("medium")),
+            (Cap, json!({"output_config":{"effort":"low"}}), Some("low")),
+            (Cap, json!({"output_config":{"effort":"max"}}), Some("medium")),
+            (Cap, json!({"thinking":{"type":"disabled"}}), None),
+            (Cap, json!({"thinking":{"type":"enabled","budget_tokens":32768}}), Some("medium")),
+            (Cap, json!({"thinking":{"type":"enabled","budget_tokens":1024}}), Some("low")),
             (
                 KeyDefault,
                 json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
                 Some("high"),
-                false,
             ),
-            (KeyDefault, json!({"thinking":{"type":"disabled"}}), None, false),
+            (KeyDefault, json!({"thinking":{"type":"disabled"}}), None),
             (
                 KeyDefault,
                 json!({"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}),
                 Some("high"),
-                false,
             ),
-            (KeyDefault, json!({"thinking":{"type":"enabled","budget_tokens":8192}}), None, true),
-            (Passthrough, json!({}), None, false),
+            (
+                KeyDefault,
+                json!({"thinking":{"type":"enabled","budget_tokens":16384}}),
+                Some("high"),
+            ),
+            (Passthrough, json!({}), None),
             (
                 Passthrough,
                 json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"low"}}),
                 Some("low"),
-                false,
             ),
-            (Force, json!({"thinking":{"type":"disabled"}}), Some("medium"), false),
+            (Force, json!({"thinking":{"type":"disabled"}}), Some("medium")),
             (
                 Force,
                 json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}),
                 Some("medium"),
-                false,
             ),
         ] {
             let store = Arc::new(RecordingControlStore {
@@ -17869,13 +17870,13 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
             } else {
                 None
             };
-            results.push((stream, mode, expected, budget, expected_thinking, status, wire));
+            results.push((stream, mode, expected, expected_thinking, status, wire));
         }
     }
     std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-    for (stream, mode, expected, budget, expected_thinking, status, wire) in results {
+    for (stream, mode, expected, expected_thinking, status, wire) in results {
         assert_eq!(status, StatusCode::OK, "{mode:?} streaming={stream}");
         assert_eq!(
             wire["additionalModelRequestFields"]["reasoning"]["effort"].as_str(),
@@ -17890,8 +17891,7 @@ async fn kiro_dispatch_optional_effort_reaches_upstream_for_streaming_and_buffer
         let content = wire["conversationState"]["currentMessage"]["userInputMessage"]["content"]
             .as_str()
             .expect("content");
-        assert_eq!(content.contains("<max_thinking_length>8192</max_thinking_length>"), budget);
-        assert!(!content.contains("<thinking_effort>"));
+        assert_eq!(content, "hello");
     }
 }
 

@@ -119,6 +119,49 @@ fn set_adaptive_thinking(payload: &mut MessagesRequest) {
     });
 }
 
+/// Translate a caller's fixed budget using the existing Key budget tiers.
+/// Key caps are applied to the budget before it reaches this conversion.
+pub(super) fn translate_kiro_thinking_budget(
+    payload: &mut MessagesRequest,
+    supported_efforts: Option<&[String]>,
+) {
+    let Some(thinking) = payload
+        .thinking
+        .as_ref()
+        .filter(|thinking| thinking.thinking_type == "enabled")
+    else {
+        return;
+    };
+    let budget = u64::try_from(thinking.budget_tokens).unwrap_or(0);
+    let budget_effort = [
+        KeyReasoningEffort::Low,
+        KeyReasoningEffort::Medium,
+        KeyReasoningEffort::High,
+        KeyReasoningEffort::Xhigh,
+    ]
+    .into_iter()
+    .find(|effort| budget <= effort.budget_ceiling())
+    .unwrap_or(KeyReasoningEffort::Max);
+    let effort = supported_efforts
+        .and_then(|levels| {
+            levels
+                .iter()
+                .filter_map(|level| KeyReasoningEffort::parse(level))
+                .filter(|level| *level <= budget_effort)
+                .max()
+        })
+        .unwrap_or(budget_effort);
+    set_adaptive_thinking(payload);
+    payload
+        .output_config
+        .get_or_insert(OutputConfig {
+            effort: None,
+            format: None,
+        })
+        .effort
+        .get_or_insert_with(|| effort.as_str().into());
+}
+
 pub(super) fn selected_kiro_effort<'a>(
     thinking_type: Option<&str>,
     explicit_effort: Option<&'a str>,

@@ -1,6 +1,7 @@
 //! Kiro Runtime capability discovery from the current IDE control-plane API.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -8,9 +9,15 @@ use std::{
 
 use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
-use llm_access_kiro::anthropic::{
-    converter::{additional_model_request_fields_for_effort, EffortSchemaPath},
-    types::MessagesRequest,
+use llm_access_kiro::{
+    anthropic::{
+        converter::{
+            additional_model_request_fields_for_effort, apply_legacy_thinking_prefix,
+            EffortSchemaPath,
+        },
+        types::MessagesRequest,
+    },
+    wire::UserInputMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +26,7 @@ use serde_json::Value;
 use super::kiro_feature_config::clear_kiro_feature_config_cache_for_tests;
 use super::{
     client::provider_client, kiro_feature_config::resolve_kiro_feature_config,
-    kiro_protocol::add_kiro_control_plane_headers,
+    kiro_model::translate_kiro_thinking_budget, kiro_protocol::add_kiro_control_plane_headers,
 };
 use crate::kiro_refresh;
 
@@ -75,6 +82,39 @@ impl KiroRuntimeCapabilities {
             model: None,
             catalog_available: false,
         }
+    }
+
+    pub(super) fn prepare_reasoning<'a>(
+        &self,
+        request: &'a MessagesRequest,
+        implicit_model_effort: Option<&str>,
+        current_turn: &mut UserInputMessage,
+    ) -> Result<(Cow<'a, MessagesRequest>, Option<Value>), String> {
+        let mut request = Cow::Borrowed(request);
+        if self.effort_schema_path.is_some()
+            && request
+                .thinking
+                .as_ref()
+                .is_some_and(|thinking| thinking.thinking_type == "enabled")
+        {
+            translate_kiro_thinking_budget(request.to_mut(), Some(&self.effort_levels));
+        }
+        let effort = self.request_effort(&request, implicit_model_effort)?;
+        if let (Some(preferred), Some(resolved)) = (implicit_model_effort, effort.as_deref()) {
+            if preferred != resolved {
+                tracing::info!(
+                    model = %request.model,
+                    preferred_effort = %preferred,
+                    resolved_effort = %resolved,
+                    "Kiro model default effort was not advertised; using upstream default"
+                );
+            }
+        }
+        let fields = self.additional_model_request_fields(&request, effort.as_deref());
+        if fields.is_none() {
+            apply_legacy_thinking_prefix(&request, current_turn);
+        }
+        Ok((request, fields))
     }
 
     pub(super) fn request_effort(

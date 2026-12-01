@@ -24,10 +24,8 @@ use llm_access_core::{
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            apply_legacy_adaptive_thinking_prefix,
-            convert_normalized_request_with_resolved_session_and_profile,
-            current_user_message_range, map_model, validate_messages_request, ConversionError,
-            KiroRequestProfile, NormalizedRequest,
+            convert_kiro_conversation, current_user_message_range, map_model,
+            validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
@@ -469,7 +467,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             .get_or_insert_with(KiroRequestProfile::default)
             .upstream_model_id = plan.model_registry.upstream_model_id(&model);
     }
-    let conversion = convert_normalized_request_with_resolved_session_and_profile(
+    let conversion = convert_kiro_conversation(
         normalized,
         route.request_validation_enabled,
         plan.resolved_session.clone(),
@@ -477,39 +475,30 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     )
     .map_err(|err| format!("configured Kiro policy fallback model cannot be converted: {err}"))?;
 
-    let upstream_model_id = plan
-        .model_registry
-        .upstream_model_id(&model)
-        .unwrap_or_else(|| model.clone());
+    let upstream_model_id = &conversion
+        .conversation_state
+        .current_message
+        .user_input_message
+        .model_id;
     let capabilities = if plan.context_compaction_enabled
         || payload.thinking.as_ref().is_some_and(|thinking| {
-            matches!(thinking.thinking_type.as_str(), "adaptive" | "disabled")
+            matches!(thinking.thinking_type.as_str(), "enabled" | "adaptive" | "disabled")
         }) {
-        resolve_kiro_runtime_capabilities(route, route_store, &upstream_model_id).await?
+        resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id).await?
     } else {
         resolve_kiro_runtime_features(route, route_store).await
     };
-    // Only an implicit default may be negotiated when switching models.
-    let resolved_effort = capabilities
-        .request_effort(&payload, plan.implicit_model_effort.as_deref())
+    let mut conversation_state = conversion
+        .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
+    let (payload, additional_model_request_fields) = capabilities
+        .prepare_reasoning(
+            &payload,
+            plan.implicit_model_effort.as_deref(),
+            &mut conversation_state.current_message.user_input_message,
+        )
         .map_err(|message| {
             format!("configured Kiro policy fallback effort is invalid: {message}")
         })?;
-    if let Some(effort) = resolved_effort.as_ref() {
-        if let Some(output_config) = payload.output_config.as_mut() {
-            output_config.effort = Some(effort.clone());
-        }
-    }
-    let additional_model_request_fields =
-        capabilities.additional_model_request_fields(&payload, resolved_effort.as_deref());
-    let mut conversation_state = conversion
-        .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
-    if additional_model_request_fields.is_none() {
-        apply_legacy_adaptive_thinking_prefix(
-            &payload,
-            &mut conversation_state.current_message.user_input_message,
-        );
-    }
     let compacted_input_tokens = if plan.context_compaction_enabled {
         let system_prompt = capabilities
             .system_prompt_field_enabled
@@ -1612,7 +1601,7 @@ async fn dispatch_kiro_inner(
         }
     }
     normalized.request.clone_from(&payload);
-    let conversion = match convert_normalized_request_with_resolved_session_and_profile(
+    let conversion = match convert_kiro_conversation(
         normalized,
         routes[0].request_validation_enabled,
         resolved_session.clone(),
@@ -1966,51 +1955,35 @@ async fn dispatch_kiro_inner(
         );
         let mut conversation_state = conversion
             .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
-        let resolved_effort =
-            match capabilities.request_effort(&payload, implicit_model_effort.as_deref()) {
-                Ok(effort) => effort,
-                Err(message) => {
-                    let status = StatusCode::BAD_REQUEST;
-                    record_kiro_pre_dispatch_failure_response(
-                        KiroPreDispatchFailureRecord {
-                            control_store: control_store.as_ref(),
-                            key: &key,
-                            endpoint: public_path,
-                            model: Some(&effective_model),
-                            status,
-                            meta: &mut usage_meta,
-                        },
-                        "kiro_adaptive_effort_invalid",
-                        &message,
-                    )
-                    .await;
-                    return KiroDispatchOutcome::Response(kiro_json_error(
-                        status,
-                        "invalid_request_error",
-                        &message,
-                    ));
-                },
-            };
-        if let (Some(preferred), Some(resolved)) =
-            (implicit_model_effort.as_deref(), resolved_effort.as_deref())
-        {
-            if preferred != resolved {
-                tracing::info!(
-                    model = %effective_model,
-                    preferred_effort = %preferred,
-                    resolved_effort = %resolved,
-                    "Kiro model default effort was not advertised; using upstream default"
-                );
-            }
-        }
-        let additional_model_request_fields =
-            capabilities.additional_model_request_fields(&payload, resolved_effort.as_deref());
-        if additional_model_request_fields.is_none() {
-            apply_legacy_adaptive_thinking_prefix(
+        let (prepared_payload, additional_model_request_fields) = match capabilities
+            .prepare_reasoning(
                 &payload,
+                implicit_model_effort.as_deref(),
                 &mut conversation_state.current_message.user_input_message,
-            );
-        }
+            ) {
+            Ok(effort) => effort,
+            Err(message) => {
+                let status = StatusCode::BAD_REQUEST;
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&effective_model),
+                        status,
+                        meta: &mut usage_meta,
+                    },
+                    "kiro_adaptive_effort_invalid",
+                    &message,
+                )
+                .await;
+                return KiroDispatchOutcome::Response(kiro_json_error(
+                    status,
+                    "invalid_request_error",
+                    &message,
+                ));
+            },
+        };
         // The native service has a text-character ceiling independent of its
         // advertised token window. Check the final converted request, including
         // tool results, before cache projection or any generation/auth-refresh
@@ -2218,7 +2191,7 @@ async fn dispatch_kiro_inner(
             }
         }
         super::kiro_model::record_kiro_reasoning_fields(
-            &payload,
+            &prepared_payload,
             additional_model_request_fields.as_ref(),
             &mut usage_meta,
         );

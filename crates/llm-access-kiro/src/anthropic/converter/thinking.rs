@@ -1,6 +1,9 @@
 //! Thinking-mode prefix generation and injection into the current turn.
 
-use crate::{anthropic::types::MessagesRequest, wire::UserInputMessage};
+use crate::{
+    anthropic::types::{MessagesRequest, Thinking},
+    wire::UserInputMessage,
+};
 
 // Generates the legacy XML thinking-mode prefix for budget-driven requests.
 // Adaptive effort uses Kiro Runtime's first-class
@@ -14,19 +17,6 @@ use crate::{anthropic::types::MessagesRequest, wire::UserInputMessage};
 // `low`/`medium` can stay minimal, `high` produces short hidden rationale, and
 // `xhigh`/`max` produce materially deeper hidden reasoning in both buffered and
 // streaming paths.
-fn generate_budget_thinking_prefix(req: &MessagesRequest) -> Option<String> {
-    if let Some(thinking) = &req.thinking {
-        if thinking.thinking_type == "enabled" {
-            return Some(format!(
-                "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</\
-                 max_thinking_length>",
-                thinking.budget_tokens
-            ));
-        }
-    }
-    None
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EffortSchemaPath {
     OutputConfig,
@@ -67,37 +57,29 @@ fn has_thinking_tags(content: &str) -> bool {
         || content.contains("<thinking_effort>")
 }
 
-pub fn apply_thinking_prefix_to_current_turn(
-    req: &MessagesRequest,
+pub fn apply_legacy_budget_thinking_prefix(
+    thinking: Option<&Thinking>,
     user_input: &mut UserInputMessage,
 ) {
-    let Some(prefix) = generate_budget_thinking_prefix(req) else {
+    let Some(thinking) = thinking.filter(|thinking| thinking.thinking_type == "enabled") else {
         return;
     };
-    if has_thinking_tags(&user_input.content) {
-        return;
-    }
-    user_input.content = if user_input.content.is_empty() {
-        prefix
-    } else {
-        format!("{prefix}\n{}", user_input.content)
-    };
+    let prefix = format!(
+        "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</max_thinking_length>",
+        thinking.budget_tokens
+    );
+    apply_prefix(user_input, prefix);
 }
 
-/// Fall back to the legacy current-turn XML only when the selected model does
-/// not advertise a first-class effort field in `List-Available-Models`.
-pub fn apply_legacy_adaptive_thinking_prefix(
-    req: &MessagesRequest,
-    user_input: &mut UserInputMessage,
-) {
+/// Encode thinking in the current turn for models without a structured effort
+/// field.
+pub fn apply_legacy_thinking_prefix(req: &MessagesRequest, user_input: &mut UserInputMessage) {
     if req
         .thinking
         .as_ref()
         .is_none_or(|thinking| thinking.thinking_type != "adaptive")
     {
-        return;
-    }
-    if has_thinking_tags(&user_input.content) {
+        apply_legacy_budget_thinking_prefix(req.thinking.as_ref(), user_input);
         return;
     }
     let effort = req
@@ -108,6 +90,13 @@ pub fn apply_legacy_adaptive_thinking_prefix(
     let prefix = format!(
         "<thinking_mode>adaptive</thinking_mode><thinking_effort>{effort}</thinking_effort>"
     );
+    apply_prefix(user_input, prefix);
+}
+
+fn apply_prefix(user_input: &mut UserInputMessage, prefix: String) {
+    if has_thinking_tags(&user_input.content) {
+        return;
+    }
     user_input.content = if user_input.content.is_empty() {
         prefix
     } else {

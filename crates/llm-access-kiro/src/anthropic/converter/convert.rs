@@ -18,7 +18,7 @@ use super::{
     model::map_model,
     schema::request_message_contains_image,
     system::build_injected_system_content,
-    thinking::apply_thinking_prefix_to_current_turn,
+    thinking::apply_legacy_budget_thinking_prefix,
     tool_name::{collect_history_tool_names, create_placeholder_tool, map_tool_name},
     tool_pairing::{
         prune_orphaned_history_tool_results, remove_orphaned_tool_uses, validate_tool_pairing,
@@ -166,6 +166,31 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
     resolved_conversation: ResolvedConversationId,
     profile: Option<&KiroRequestProfile>,
 ) -> Result<ConversionResult, ConversionError> {
+    let thinking = normalized.request.thinking.clone();
+    let mut converted = convert_kiro_conversation(
+        normalized,
+        request_validation_enabled,
+        resolved_conversation,
+        profile,
+    )?;
+    apply_legacy_budget_thinking_prefix(
+        thinking.as_ref(),
+        &mut converted
+            .conversation_state
+            .current_message
+            .user_input_message,
+    );
+    Ok(converted)
+}
+
+/// Build the conversation before the selected account's reasoning controls
+/// are applied.
+pub fn convert_kiro_conversation(
+    normalized: NormalizedRequest,
+    request_validation_enabled: bool,
+    resolved_conversation: ResolvedConversationId,
+    profile: Option<&KiroRequestProfile>,
+) -> Result<ConversionResult, ConversionError> {
     let req = &normalized.request;
     let model_id = profile
         .and_then(|profile| profile.upstream_model_id.clone())
@@ -185,7 +210,6 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
         .any(request_message_contains_image);
 
     let mut user_input = merge_current_user_messages(&current_messages, &model_id)?;
-    apply_thinking_prefix_to_current_turn(req, &mut user_input);
     let mut tool_name_map = HashMap::new();
     let mut tools = convert_tools(&req.tools, &mut tool_name_map);
     let structured_output_tool_name = append_structured_output_tool(req, &mut tools);
