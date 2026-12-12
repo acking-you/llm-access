@@ -149,6 +149,7 @@ fn service_family(service: &str, process_name: &str) -> Option<&'static str> {
 
 /// Counter identity includes boot ID and process start ticks. Rollbacks, first
 /// observations and counter disappearance all invalidate the rate baseline.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Collector {
     proc: PathBuf,
     sys: PathBuf,
@@ -944,7 +945,8 @@ mod tests {
 
     #[test]
     fn first_samples_counter_resets_and_pid_reuse_have_no_fabricated_rate() {
-        let mut c = Collector::new(vec![], Duration::ZERO).expect("collector");
+        // Counter arithmetic needs no live procfs or kernel accounting units.
+        let mut c = Collector::default();
         let at = Instant::now();
         assert_eq!(c.rate("boot:pid:start1".into(), Some(100), at), None);
         c.previous = std::mem::take(&mut c.current_counters);

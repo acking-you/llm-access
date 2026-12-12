@@ -40,3 +40,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { workspace = true, features = ["test-util"] }
 hex = "0.4"
 tempfile = "3.14"
+
+# This protocol crate predates workspace lint inheritance. See docs/development.md.
+[lints.clippy]
+dbg_macro = "deny"
+empty_docs = "deny"
+tabs_in_doc_comments = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print the dated toolchain channel from rust-toolchain.toml.
+# Print the pinned toolchain channel from rust-toolchain.toml.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

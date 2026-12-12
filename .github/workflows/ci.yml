@@ -3,87 +3,88 @@ name: CI
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Optional full base commit SHA. Leave blank to check the entire workspace.
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 
 jobs:
   changes:
     name: Detect affected crates
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base_sha }}
+      HEAD_SHA: ${{ github.sha }}
     outputs:
+      channel: ${{ steps.pin.outputs.channel }}
       mode: ${{ steps.detect.outputs.mode }}
       test_crates: ${{ steps.detect.outputs.test_crates }}
       clippy_crates: ${{ steps.detect.outputs.clippy_crates }}
       ui_changed: ${{ steps.detect.outputs.ui_changed }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-
-      - name: Validate affected-crate selector
-        run: python3 scripts/ci_affected.py self-test
-
+          fetch-depth: 1
+      - name: Read the pinned Rust version
+        id: pin
+        run: |
+          channel="$(scripts/ci_rust_toolchain_channel.sh)"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - name: Test the change selector
+        run: python3 -B scripts/ci_affected.py self-test
       - name: Detect affected crates
         id: detect
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 scripts/ci_affected.py detect
+        run: python3 -B scripts/ci_affected.py detect
+      - name: Check edited Rust lines
+        run: python3 -B scripts/ci_changes.py
 
   rust:
     name: Rust workspace
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.mode != 'none') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
       - name: Require affected-crate detection
         if: needs.changes.result != 'success'
         run: exit 1
 
-      - name: No Rust crates changed
-        if: needs.changes.outputs.mode == 'none'
-        run: echo "No Rust crate changes detected."
+      - uses: actions/checkout@v7
 
-      - name: Checkout repository
-        if: needs.changes.outputs.mode != 'none'
-        uses: actions/checkout@v4
-
-      - name: Read pinned Rust toolchain
-        if: needs.changes.outputs.mode != 'none'
-        id: rust-toolchain
-        run: |
-          channel="$(scripts/ci_rust_toolchain_channel.sh)"
-          echo "Pinned Rust toolchain: $channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        if: needs.changes.outputs.mode != 'none'
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          components: clippy, rustfmt
+      - name: Install the pinned Rust toolchain
+        env:
+          CHANNEL: ${{ needs.changes.outputs.channel }}
+        run: rustup toolchain install "$CHANNEL" --profile minimal --component clippy --no-self-update
 
       - name: Install native build tools
-        if: needs.changes.outputs.mode != 'none'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler unzip postgresql-client
 
       - name: Cache Rust build artifacts
-        if: needs.changes.outputs.mode != 'none'
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Provision DuckDB prebuilt library
-        if: needs.changes.outputs.mode != 'none'
         run: |
           set -euo pipefail
           sys_ver="$(awk '/^name = "libduckdb-sys"$/ { getline; gsub(/version = "|"/, ""); print; exit }' Cargo.lock)"
@@ -102,14 +103,12 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Run Clippy for changed crates
-        if: needs.changes.outputs.mode != 'none'
         env:
           MODE: ${{ needs.changes.outputs.mode }}
           CRATES: ${{ needs.changes.outputs.clippy_crates }}
-        run: python3 scripts/ci_affected.py run-clippy
+        run: python3 -B scripts/ci_affected.py run-clippy
 
       - name: Validate Neon CI configuration
-        if: needs.changes.outputs.mode != 'none'
         env:
           NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
           NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
@@ -118,11 +117,9 @@ jobs:
           test -n "$NEON_PROJECT_ID"
 
       - name: Compute Neon branch expiration
-        if: needs.changes.outputs.mode != 'none'
         run: echo "NEON_BRANCH_EXPIRES_AT=$(date -u --date '+1 day' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
 
       - name: Create Neon test branch
-        if: needs.changes.outputs.mode != 'none'
         id: create-neon-branch
         uses: neondatabase/create-branch-action@v6
         with:
@@ -135,7 +132,6 @@ jobs:
           expires_at: ${{ env.NEON_BRANCH_EXPIRES_AT }}
 
       - name: Export Neon test database URL
-        if: needs.changes.outputs.mode != 'none' && steps.create-neon-branch.outputs.branch_id != ''
         env:
           DB_URL: ${{ steps.create-neon-branch.outputs.db_url }}
         run: |
@@ -147,7 +143,6 @@ jobs:
       # Replay the full migration chain on an empty schema in this disposable
       # branch, rather than replaying old seed INSERTs against newer constraints.
       - name: Initialize empty schema in temporary Neon branch
-        if: needs.changes.outputs.mode != 'none' && steps.create-neon-branch.outputs.branch_id != ''
         env:
           TEST_BRANCH_ID: ${{ steps.create-neon-branch.outputs.branch_id }}
         run: |
@@ -161,14 +156,15 @@ jobs:
           SQL
 
       - name: Run tests for changed crates and dependents
-        if: needs.changes.outputs.mode != 'none'
         env:
           MODE: ${{ needs.changes.outputs.mode }}
           CRATES: ${{ needs.changes.outputs.test_crates }}
-        run: python3 scripts/ci_affected.py run-test
+        run: |
+          test -n "$TEST_POSTGRES_URL"
+          python3 -B scripts/ci_affected.py run-test
 
       - name: Delete Neon test branch
-        if: always() && needs.changes.outputs.mode != 'none' && steps.create-neon-branch.outputs.branch_id != ''
+        if: always() && steps.create-neon-branch.outputs.branch_id != ''
         uses: neondatabase/delete-branch-action@v3
         with:
           project_id: ${{ vars.NEON_PROJECT_ID }}
@@ -178,45 +174,40 @@ jobs:
   llm-access-frontend:
     name: llm-access frontend
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.ui_changed == 'true') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Require affected-file detection
         if: needs.changes.result != 'success'
         run: exit 1
 
-      - name: No llm-access frontend files changed
-        if: needs.changes.outputs.ui_changed != 'true'
-        run: echo "No llm-access frontend files changed."
-
       - name: Checkout repository
-        if: needs.changes.outputs.ui_changed == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
-        if: needs.changes.outputs.ui_changed == 'true'
         uses: pnpm/action-setup@v6
         with:
           package_json_file: apps/llm-access-frontend/package.json
 
       - name: Setup Node.js
-        if: needs.changes.outputs.ui_changed == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
           cache-dependency-path: apps/llm-access-frontend/pnpm-lock.yaml
 
       - name: Install dependencies
-        if: needs.changes.outputs.ui_changed == 'true'
         working-directory: apps/llm-access-frontend
         run: pnpm install --frozen-lockfile
 
-      - name: Build UI
-        if: needs.changes.outputs.ui_changed == 'true'
+      - name: Typecheck, test and build the console
         working-directory: apps/llm-access-frontend
-        run: pnpm build
+        run: |
+          pnpm typecheck
+          pnpm test:runtime
+          pnpm test:usage
+          pnpm build
 
       - name: Test OAuth inventory synchronization
-        if: needs.changes.outputs.ui_changed == 'true'
         run: node --test crates/llm-access-oauth/tests/inventory.test.mjs

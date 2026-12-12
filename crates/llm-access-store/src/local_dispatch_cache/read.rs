@@ -35,15 +35,12 @@ fn kiro_healthy(view: &KiroRoutingEntry) -> bool {
             return false;
         }
     }
-    if has_terminal_kiro_auth_error(
+    !has_terminal_kiro_auth_error(
         view.last_error.as_deref(),
         view.cached_cache
             .as_ref()
             .and_then(|cache| cache.error_message.as_deref()),
-    ) {
-        return false;
-    }
-    true
+    )
 }
 
 fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {

@@ -20,6 +20,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
+from ci_changes import member_dependencies, revisions_available
+
 
 REPO = Path(__file__).resolve().parent.parent
 UI_PREFIX = "apps/llm-access-frontend"
@@ -28,6 +30,12 @@ CROSS_CUTTING_FILES = {
     "Cargo.lock",
     "Cargo.toml",
     "scripts/ci_affected.py",
+    "scripts/ci_changes.py",
+    "scripts/ci_rust_toolchain_channel.sh",
+    "rustfmt-toolchain",
+    "rustfmt.toml",
+    "clippy.toml",
+    ".clippy.toml",
 }
 CROSS_CUTTING_PREFIXES = (".cargo/",)
 
@@ -54,21 +62,6 @@ def git(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def dependency_tables(manifest: dict) -> list[dict]:
-    """Return all dependency tables, including target-specific tables."""
-
-    tables = [
-        manifest.get(section, {})
-        for section in ("dependencies", "dev-dependencies", "build-dependencies")
-    ]
-    for target in manifest.get("target", {}).values():
-        tables.extend(
-            target.get(section, {})
-            for section in ("dependencies", "dev-dependencies", "build-dependencies")
-        )
-    return tables
-
-
 def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]]]:
     """Return member-directory names and intra-workspace dependency edges."""
 
@@ -81,15 +74,9 @@ def workspace_graph() -> tuple[dict[str, str], dict[str, set[str]]]:
     dependencies: dict[str, set[str]] = defaultdict(set)
     for member in members:
         manifest = tomllib.load((REPO / member / "Cargo.toml").open("rb"))
-        for table in dependency_tables(manifest):
-            for spec in table.values():
-                if not isinstance(spec, dict) or "path" not in spec:
-                    continue
-                target = (REPO / member / spec["path"]).resolve()
-                try:
-                    relative = target.relative_to(REPO).as_posix()
-                except ValueError:
-                    continue
+        for target in member_dependencies(root["workspace"], member, manifest):
+            if target.is_relative_to(REPO):
+                relative = target.relative_to(REPO).as_posix()
                 if relative in directory_to_name:
                     dependencies[directory_to_name[member]].add(directory_to_name[relative])
     return directory_to_name, dependencies
@@ -121,11 +108,9 @@ def parse_name_status(raw: str) -> list[str]:
 def changed_files(base: str, head: str) -> list[str] | None:
     """Return rename-aware paths changed from base, or None when unavailable."""
 
-    if not base or not head or set(base) <= {"0"}:
+    if not revisions_available(base, head):
         return None
-    result = git("diff", "--name-status", "-z", f"{base}...{head}")
-    if result.returncode != 0:
-        result = git("diff", "--name-status", "-z", base, head)
+    result = git("diff", "--name-status", "-z", base, head, "--")
     if result.returncode != 0:
         return None
     try:
@@ -186,7 +171,9 @@ def classify(paths: list[str]) -> Plan:
         for path in paths
     )
     ui_changed = ui_changed or ".github/workflows/ci.yml" in paths
-    if any(is_cross_cutting(path) for path in paths):
+    if any(is_cross_cutting(path) or (
+        path.startswith("crates/") and owning_crate(path, directory_to_name) is None
+    ) for path in paths):
         return Plan("all", frozenset(), frozenset(), ui_changed)
 
     rust_paths = [
@@ -249,6 +236,8 @@ def cargo(command: str) -> int:
         print(f"No Rust crates require {command}.")
         return 0
     args = ["cargo", command]
+    if command == "clippy":
+        args.append("--no-deps")
     if mode == "all":
         args.append("--workspace")
     elif mode == "subset" and crates:
@@ -286,7 +275,11 @@ def self_test() -> None:
         )
     )
     assert renamed.clippy_crates == frozenset({"llm-access-core", "llm-access-store"})
-    assert classify(["AGENTS.md"]).mode == "none"
+    assert classify(["AGENTS.md", "docs/RUST.md"]).mode == "none"
+    for shared in ["rust-toolchain.toml", "rustfmt-toolchain", "scripts/ci_changes.py",
+                   "scripts/ci_rust_toolchain_channel.sh", "crates/removed/src/lib.rs"]:
+        assert classify([shared]).mode == "all", shared
+    assert changed_files("", "HEAD") is None
     ui = classify([f"{UI_PREFIX}/src/App.tsx"])
     assert ui.mode == "none" and ui.ui_changed
     oauth_ui = classify(["crates/llm-access-oauth/web/app.js"])
@@ -301,9 +294,11 @@ def self_test() -> None:
         {
             "llm-access",
             "llm-access-ai-review",
+            "llm-access-antigravity",
             "llm-access-codex-image",
             "llm-access-cursor",
             "llm-access-oauth",
+            "llm-access-opencode-gateway",
             "llm-access-store",
         }
     )
@@ -312,9 +307,11 @@ def self_test() -> None:
         {
             "llm-access",
             "llm-access-codex",
+            "llm-access-antigravity",
             "llm-access-codex-image",
             "llm-access-cursor",
             "llm-access-oauth",
+            "llm-access-opencode-gateway",
         }
     )
     print("affected-crate selector self-test passed")

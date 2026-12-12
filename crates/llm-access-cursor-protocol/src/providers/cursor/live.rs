@@ -10716,10 +10716,7 @@ async fn publish_exposed_tools(
     // Code locally. End this BiDi run so the next Anthropic turn starts fresh
     // with tool_result history — including mixed batches that still have native
     // Read/Bash collecting (those execs are control_closed on driver teardown).
-    if client_only {
-        return false;
-    }
-    true
+    !client_only
 }
 
 /// Drain buffered XML `<tool_use>` on turn/stream end and expose Claude-local
