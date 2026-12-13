@@ -32,9 +32,12 @@ export function KiroExample() {
         {protocols.map((name) => <button type="button" key={name}
           className={`console-filter-chip ${protocol === name ? "is-active" : ""}`}
           aria-pressed={protocol === name} onClick={() => setProtocol(name)}>{name}</button>)}
-        <label><input type="checkbox" checked={stream} onChange={(event) => setStream(event.target.checked)} /> 流式输出</label>
+        <label className="console-check">
+          <input type="checkbox" checked={stream} onChange={(event) => setStream(event.target.checked)} />
+          流式输出
+        </label>
       </div>
-      <CopyValue value={example(protocol, stream)} label="调用示例" />
+      <CopyValue key={`${protocol}-${stream}`} value={example(protocol, stream)} label="调用示例" />
       {protocol === "Responses" && <small>当前支持无状态创建。请传入完整对话，不使用 previous_response_id。</small>}
     </details>
   );

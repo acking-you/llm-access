@@ -1776,7 +1776,15 @@ html.console-sidebar-collapsed {
 
 .kiro-example summary { cursor: pointer; font-weight: 600; }
 .kiro-example .console-filter-chips { align-items: center; margin: 12px 0; }
-.kiro-example .console-copy-value code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.kiro-example .console-copy-value {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.kiro-example .console-copy-value code {
+  overflow-x: auto;
+  white-space: pre;
+}
+.kiro-example .console-copy-value [role="status"] { grid-column: 1 / -1; }
 .kiro-example p, .kiro-example small { color: var(--muted-foreground); }
 .kiro-example small { display: block; margin-top: 8px; }
 
