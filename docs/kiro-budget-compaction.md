@@ -104,8 +104,7 @@ Offline image-budget replay accepts a Messages request or saved Usage JSON,
 prints only counts/timing and whether the forwarded payload stayed unchanged:
 
 ```bash
-CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access \
-  cargo run -p llm-access-kiro --release --locked --jobs 4 \
+cargo run -p llm-access-kiro --release --locked --jobs 4 \
   --example budget_compaction_replay -- /tmp/request.json
 ```
 

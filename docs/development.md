@@ -2,28 +2,45 @@
 
 Run commands from this repository root. Install Rustup, Python 3.11+, protoc
 and the platform build tools. [rust-toolchain.toml](../rust-toolchain.toml)
-pins the stable compiler, Cargo and Clippy. The workspace enables DuckDB's prebuilt library download.
-Use the version matching `libduckdb-sys` in [Cargo.lock](../Cargo.lock). On
-macOS, if the loader cannot find the downloaded library, add its directory
-under `$CARGO_TARGET_DIR/duckdb-download/<target>/<version>` to
-`DYLD_LIBRARY_PATH` for the test process.
+pins the stable compiler and Clippy.
 
 ## Build budget
 
-Only one local Rust build or check may run across StaticFlow and all its
-checkouts. Before each invocation run `pgrep -af 'cargo|rustc|trunk|ld|lld|mold'`.
-On macOS inspect `ps -axo pid,comm` as well. Wait for any active compiler or
-linker. Keep this workspace's artifacts separate.
+On the shared Mac, check that `cargo -V` identifies
+[huacnlee/cargo](https://github.com/huacnlee/cargo). Invoke Cargo from PATH
+in this checkout so Rustup selects the pinned compiler. Leave
+`CARGO_TARGET_DIR` unset and omit `--target-dir`. The fork manages shared
+dependencies and worktree caches. Executables still appear under
+`./target/debug` or `./target/release`. Standalone users and Linux CI can
+use stock Cargo.
+
+Before every build, run `df -h . "${CARGO_HOME:-$HOME/.cargo}"` and
+`pgrep -af 'cargo|rustc|trunk|ld|lld|mold'`. On macOS inspect
+`ps -axo pid,comm` as well. Wait for other builds across StaticFlow and its
+checkouts. Keep at least 30 GB free on the Mac. From StaticFlow's
+`deps/llm-access` directory, prefix the Cargo commands below with
+`../../scripts/local_build.sh` for the fork check and disk monitor.
+
+## DuckDB on macOS
+
+The fork separates intermediate files from the workspace. The native DuckDB
+downloader assumes a single directory and can leave the linker looking in
+the wrong place. StaticFlow's launcher runs [the Mac setup](../scripts/setup_macos_duckdb.py)
+automatically in this checkout. For direct Cargo commands with the fork,
+run this once per checkout and again after a DuckDB upgrade.
 
 ```bash
-# macOS
-df -h "$HOME/static-flow-data"
-export CARGO_TARGET_DIR="$HOME/static-flow-data/cargo-target/llm-access"
-
-# WSL, in place of the two lines above
-# df -h /mnt/wsl/data4tb
-# export CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access
+python3 -B scripts/setup_macos_duckdb.py
 ```
+
+The setup verifies DuckDB's universal archive against the pinned SHA-256,
+shares the library under `~/Library/Caches/llm-access/duckdb/<version>`
+and writes an optional, ignored `.local/duckdb.toml` with link and loader
+paths. For offline setup pass `--archive /path/to/libduckdb-osx-universal.zip`.
+When changing `libduckdb-sys` in [Cargo.lock](../Cargo.lock), check the native
+version and digest against the [DuckDB release](https://github.com/duckdb/duckdb/releases).
+Set `DUCKDB_LIB_DIR` to supply an existing installation instead. Linux CI
+provides its own library. Stock Cargo retains the built-in download path.
 
 ## Formatting and lint policy
 

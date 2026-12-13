@@ -1,2 +1,5 @@
+# Optional native library paths for the shared Mac. Linux CI supplies its own.
+include = [{ path = "../.local/duckdb.toml", optional = true }]
+
 [env]
 DUCKDB_DOWNLOAD_LIB = { value = "1", force = false }

@@ -104,8 +104,7 @@ Owned JSON output and the bounded transform cache still need separate strings.
 Run the reproducible warm-cache probe with:
 
 ```bash
-CARGO_TARGET_DIR=/mnt/wsl/data4tb/static-flow-data/cargo-target/llm-access \
-  cargo run -p llm-access-kiro --release --locked --example image_preprocessing_allocations
+cargo run -p llm-access-kiro --release --locked --example image_preprocessing_allocations
 ```
 
 The three-image fixtures below compare commit `33ca8c2` with the optimized

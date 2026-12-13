@@ -30,4 +30,6 @@ tokio = { workspace = true }
 sqlx-core = { workspace = true }
 sqlx-postgres = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
 uuid = { version = "1.24", features = ["v4"] }

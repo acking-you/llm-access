@@ -32,8 +32,11 @@ Use only an isolated `TEST_POSTGRES_URL`. Report any skipped database checks.
 ## Verification
 
 - Run from this repository root. Check processes and free space before every
-  build. Use a dedicated `cargo-target/llm-access` directory on macOS or WSL.
-  Serialize all local Rust builds and checks with StaticFlow and its dependencies.
+  build. On the shared Mac use [huacnlee/cargo](https://github.com/huacnlee/cargo)
+  on PATH with the pinned rustc. Leave Cargo target paths unset, keep at least
+  30 GB free and serialize builds and checks with StaticFlow and its dependencies.
+  Use StaticFlow's launcher or run [Mac DuckDB setup](docs/development.md#duckdb-on-macos)
+  before invoking the fork directly.
 - List edited Rust files. Run the pinned nightly rustfmt only on those files,
   with child traversal disabled. Never use `cargo fmt` or a broad formatter.
 - Test affected crates and callers. Run locked first-party Clippy with

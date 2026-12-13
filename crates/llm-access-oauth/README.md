@@ -1,11 +1,11 @@
 # llm-access-oauth
 
 这个本地工具为 Cursor 和 Grok Build 提供 OAuth 管理页面。Kiro 账号由 Kiro 控制台管理。
-请先按[仓库开发指引](../../docs/development.md)配置 Rust 工具链和构建目录。
+请先按[仓库开发指引](../../docs/development.md)检查 Rust 工具链和磁盘余量。
 
 ```bash
 cargo build --release --locked -p llm-access-oauth
-"$CARGO_TARGET_DIR/release/llm-access-oauth"
+./target/release/llm-access-oauth
 ```
 
 在本机打开启动时显示的地址。页面默认监听 `127.0.0.1:19194`。
