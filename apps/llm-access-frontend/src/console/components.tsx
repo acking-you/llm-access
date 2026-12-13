@@ -25,6 +25,7 @@ import {
   type ReactNode,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -489,6 +490,11 @@ export function KeyValueGrid(props: {
 
 function CopyButton({ value, label }: { value: string; label: string }) {
   const [result, setResult] = useState<"copied" | "failed" | null>(null);
+  const latest = useRef(0);
+  useLayoutEffect(() => {
+    setResult(null);
+    return () => { latest.current += 1; };
+  }, [value]);
   useEffect(() => {
     if (!result) return;
     const id = window.setTimeout(() => setResult(null), result === "copied" ? 1200 : 3500);
@@ -499,12 +505,16 @@ function CopyButton({ value, label }: { value: string; label: string }) {
     <button type="button" className="icon-btn ghost" title={hint} aria-label={hint}
       onClick={async (event) => {
         event.stopPropagation();
+        const attempt = ++latest.current;
+        setResult(null);
+        let outcome: "copied" | "failed";
         try {
           await navigator.clipboard.writeText(value);
-          setResult("copied");
+          outcome = "copied";
         } catch {
-          setResult("failed");
+          outcome = "failed";
         }
+        if (attempt === latest.current) setResult(outcome);
       }}>
       {result === "copied" ? <Check size={14} /> : <Copy size={14} />}
     </button>
