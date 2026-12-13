@@ -604,7 +604,7 @@ pub async fn dispatch_kiro_proxy(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    if matches!(request.uri().path(), "/v1/models" | "/api/kiro-gateway/v1/models") {
+    if llm_access_core::routes::canonical_kiro_path(request.uri().path()) == "/v1/models" {
         if request.method() == Method::GET {
             return match super::kiro_capabilities::public_models(&key, &deps).await {
                 Ok(models) => axum::Json(models).into_response(),

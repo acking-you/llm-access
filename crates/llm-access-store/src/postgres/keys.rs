@@ -807,7 +807,7 @@ impl AdminKeyStore for PostgresControlRepository {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| format!("%{}%", value.to_ascii_lowercase()));
+            .map(str::to_ascii_lowercase);
         let total = self
             .client
             .query_one(
@@ -815,10 +815,10 @@ impl AdminKeyStore for PostgresControlRepository {
                  FROM llm_keys k
                  WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR k.provider_type = $1)
                    AND ($2::text IS NULL
-                        OR lower(k.key_id) LIKE $2
-                        OR lower(k.name) LIKE $2
-                        OR lower(k.provider_type) LIKE $2
-                        OR lower(k.status) LIKE $2)
+                        OR strpos(lower(k.key_id), $2) > 0
+                        OR strpos(lower(k.name), $2) > 0
+                        OR strpos(lower(k.provider_type), $2) > 0
+                        OR strpos(lower(k.status), $2) > 0)
                    AND ($3::boolean = FALSE OR k.status <> 'disabled')",
                 &[&provider, &search, &query.active_only],
             )
@@ -851,10 +851,10 @@ impl AdminKeyStore for PostgresControlRepository {
              WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR \
              k.provider_type = $1)
                AND ($2::text IS NULL
-                    OR lower(k.key_id) LIKE $2
-                    OR lower(k.name) LIKE $2
-                    OR lower(k.provider_type) LIKE $2
-                    OR lower(k.status) LIKE $2)
+                    OR strpos(lower(k.key_id), $2) > 0
+                    OR strpos(lower(k.name), $2) > 0
+                    OR strpos(lower(k.provider_type), $2) > 0
+                    OR strpos(lower(k.status), $2) > 0)
                AND ($3::boolean = FALSE OR k.status <> 'disabled')
              ORDER BY {order_by}
              LIMIT $4 OFFSET $5"

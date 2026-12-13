@@ -253,7 +253,6 @@ pub(crate) async fn middleware(
     next: axum::middleware::Next,
 ) -> Response {
     if llm_access_core::routes::provider_route_requirement(request.uri().path()).is_none()
-        && request.uri().path() != "/v1/models"
     {
         return next.run(request).await;
     }

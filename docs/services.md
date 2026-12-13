@@ -19,8 +19,10 @@ The workspace pins the MIT-licensed `StaticFlow-AI/jieba-rs` snapshot used by mo
 ## Kiro Responses API
 
 Send `POST /v1/responses` with the same Kiro API key used for Messages.
-The prefixed aliases are `/api/kiro-gateway/v1/responses`,
-`/api/llm-gateway/v1/responses` and `/api/llm-access/v1/responses`.
+The public Base URL (`/api/llm-gateway/v1`) and the `/api/kiro-gateway/v1`
+and `/api/llm-access/v1` aliases accept `POST /messages` and `POST /responses`.
+Each also supports `GET /models` and `POST /messages/count_tokens` without
+a key. Root `GET /v1/models` returns the authenticated key’s model catalog.
 
 ```bash
 curl -sS http://127.0.0.1:19080/v1/responses \

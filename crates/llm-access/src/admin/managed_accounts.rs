@@ -177,11 +177,7 @@ async fn list_keys(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    let page_request = admin_page_request(AdminListQuery {
-        limit: query.limit,
-        offset: query.offset,
-    });
-    let filter = admin_key_page_query(&query);
+    let (page_request, filter) = admin_key_page_query(query);
     let page = match state
         .admin_key_store
         .list_admin_keys_filtered_page(

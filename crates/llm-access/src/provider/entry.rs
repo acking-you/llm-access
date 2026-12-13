@@ -238,17 +238,8 @@ fn access_requirement(path: &str) -> ProviderAccessRequirement {
         provider_type: route.map(|route| route.provider_type),
         // Kiro credentials retain their stored Anthropic family for both client formats.
         protocol_family: route.map(|_| llm_access_core::provider::ProtocolFamily::Anthropic),
-        allow_x_api_key: accepts_anthropic_api_key_header(path),
+        allow_x_api_key: route.is_some_and(|r| r.provider_type == ProviderType::Kiro),
     }
-}
-fn accepts_anthropic_api_key_header(path: &str) -> bool {
-    path == "/v1/models"
-        || is_kiro_data_plane_route(path)
-}
-fn is_kiro_data_plane_route(path: &str) -> bool {
-    provider_route_requirement(path)
-        .map(|requirement| requirement.provider_type == ProviderType::Kiro)
-        .unwrap_or(false)
 }
 pub fn is_active_key(key: &AuthenticatedKey) -> bool {
     key.status == "active"

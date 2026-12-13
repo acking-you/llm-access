@@ -6,15 +6,15 @@ use super::*;
 pub(crate) async fn list_admin_kiro_keys(
     State(state): State<HttpState>,
     headers: HeaderMap,
-    Query(query): Query<AdminListQuery>,
+    Query(query): Query<AdminKeyListQuery>,
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    let page_request = admin_page_request(query);
+    let (page_request, filter) = admin_key_page_query(query);
     let page = match state
         .admin_key_store
-        .list_admin_keys_page(Some(PROVIDER_KIRO), page_request)
+        .list_admin_keys_filtered_page(Some(PROVIDER_KIRO), &filter, page_request)
         .await
     {
         Ok(page) => page,

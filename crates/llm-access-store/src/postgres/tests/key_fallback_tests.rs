@@ -29,6 +29,23 @@ async fn reasoning_mode_round_trips_through_lists_hot_auth_and_restart() {
         .expect("read")
         .expect("key");
     assert_eq!(key.reasoning_mode, KeyReasoningMode::Default);
+    for (term, expected) in [("KEY-1", 1), ("key_1", 0), ("key%", 0)] {
+        let page = repo
+            .list_admin_keys_filtered_page(
+                Some("kiro"),
+                &AdminKeyPageQuery {
+                    search: Some(term.into()),
+                    ..Default::default()
+                },
+                AdminPageRequest {
+                    limit: 1,
+                    offset: 0,
+                },
+            )
+            .await
+            .expect("literal inventory search");
+        assert_eq!((page.total, page.keys.len()), (expected, expected), "{term}");
+    }
     repo.authenticate_bearer_secret("secret")
         .await
         .expect("prime auth")

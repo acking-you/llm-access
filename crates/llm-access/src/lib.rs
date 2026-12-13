@@ -604,20 +604,7 @@ fn router_with_global_limiter(
             get(public::get_llm_gateway_support_asset),
         )
         .route("/api/kiro-gateway/access", get(public::get_kiro_gateway_access))
-        .route("/v1/models", get(provider_entry_handler))
-        .route("/v1/responses", post(provider_entry_handler))
-        .route("/api/kiro-gateway/v1/responses", post(provider_entry_handler))
-        .route("/api/llm-gateway/v1/responses", post(provider_entry_handler))
-        .route("/api/llm-access/v1/responses", post(provider_entry_handler))
-        .route("/v1/messages", post(provider_entry_handler))
-        .route("/v1/messages/count_tokens", post(kiro::count_tokens))
-        .route("/cc/v1/messages", post(provider_entry_handler))
-        .route("/api/kiro-gateway/v1/models", get(kiro::get_models))
-        .route("/api/kiro-gateway/v1/messages/count_tokens", post(kiro::count_tokens))
-        .route("/api/kiro-gateway/cc/v1/messages/count_tokens", post(kiro::count_tokens))
-        .route("/cc/v1/messages/count_tokens", post(provider_entry_handler))
-        .route("/api/kiro-gateway/v1/messages", post(provider_entry_handler))
-        .route("/api/kiro-gateway/cc/v1/messages", post(provider_entry_handler))
+        .merge(kiro_api())
         .layer(middleware::from_fn_with_state(
             state.provider_state.clone(),
             provider::request_usage::middleware,
@@ -668,6 +655,28 @@ fn parse_allowed_origins(value: &str) -> Option<Vec<HeaderValue>> {
     } else {
         Some(origins)
     }
+}
+
+/// Preserve the incoming URL for usage accounting. Unlike the public aliases,
+/// root model discovery is scoped to the authenticated key.
+fn kiro_api() -> Router<HttpState> {
+    let mut api = Router::new()
+        .route("/v1/models", get(provider_entry_handler))
+        .route("/v1/messages", post(provider_entry_handler))
+        .route("/v1/messages/count_tokens", post(kiro::count_tokens))
+        .route("/v1/responses", post(provider_entry_handler))
+        .route("/cc/v1/messages", post(provider_entry_handler))
+        .route("/cc/v1/messages/count_tokens", post(provider_entry_handler))
+        .route("/api/kiro-gateway/cc/v1/messages", post(provider_entry_handler))
+        .route("/api/kiro-gateway/cc/v1/messages/count_tokens", post(kiro::count_tokens));
+    for prefix in llm_access_core::routes::KIRO_API_PREFIXES {
+        api = api
+            .route(&format!("{prefix}/v1/models"), get(kiro::get_models))
+            .route(&format!("{prefix}/v1/messages"), post(provider_entry_handler))
+            .route(&format!("{prefix}/v1/messages/count_tokens"), post(kiro::count_tokens))
+            .route(&format!("{prefix}/v1/responses"), post(provider_entry_handler));
+    }
+    api
 }
 
 async fn provider_entry_handler(
@@ -1006,7 +1015,11 @@ mod tests {
             limiter.admit().await.expect("fill admission budget");
         }
         let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
-        for path in ["/v1/responses", "/v1/messages", "/api/kiro-gateway/v1/responses"] {
+        for path in llm_access_core::routes::PUBLIC_PROVIDER_ROUTES
+            .iter()
+            .map(|route| route.path)
+            .filter(|path| path.ends_with("/messages") || path.ends_with("/responses"))
+        {
             let stream = futures_util::stream::poll_fn(
                 |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
                     panic!("a rejected request must not poll its body")
@@ -1145,51 +1158,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_serves_kiro_models_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/kiro-gateway/v1/models")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""object":"list""#));
-        assert!(body.contains("claude-sonnet-4-6"));
-    }
-
-    #[tokio::test]
-    async fn router_serves_kiro_count_tokens_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/kiro-gateway/v1/messages/count_tokens")
+    async fn public_kiro_bases_share_discovery_and_token_counting() {
+        let app = test_router();
+        for prefix in llm_access_core::routes::KIRO_API_PREFIXES {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("{prefix}/v1/models"))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("models");
+            assert_eq!(response.status(), StatusCode::OK, "{prefix}");
+            let body = to_bytes(response.into_body(), 1 << 20).await.expect("body");
+            let models: serde_json::Value = serde_json::from_slice(&body).expect("model list");
+            assert_eq!(models["object"], "list");
+            assert!(models["data"]
+                .as_array()
+                .expect("models")
+                .iter()
+                .any(|model| model["id"] == "claude-sonnet-4-6"));
+            let response = app.clone()
+                .oneshot(Request::post(format!("{prefix}/v1/messages/count_tokens"))
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""input_tokens":"#));
+                    .body(Body::from(r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#))
+                    .expect("request"))
+                .await.expect("count");
+            assert_eq!(response.status(), StatusCode::OK, "{prefix}");
+            let body = to_bytes(response.into_body(), 4096).await.expect("body");
+            let tokens: serde_json::Value = serde_json::from_slice(&body).expect("token count");
+            assert!(tokens["input_tokens"]
+                .as_u64()
+                .is_some_and(|count| count > 0));
+        }
     }
-
-
 
     #[tokio::test]
     async fn router_serves_kiro_public_access_without_provider_key() {

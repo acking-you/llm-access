@@ -135,7 +135,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     listKey: "keys",
     idField: "id",
     columns: keyColumns,
-    supportsServerSearch: false,
+    supportsServerSearch: true,
     patchable: true,
     deletable: true,
     create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "high", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, kiro_image_pruning_enabled: false, kiro_claude_auto_approve_enabled: false, kiro_low_load_routing_enabled: true, fallback: defaultKiroFallback() } },
@@ -848,7 +848,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {props.kind === "kiro-models" ? <ModelCatalogSyncPanel collapsible onSynced={() => void load()} /> : null}
 
           <Panel flush>
-        <Toolbar search={search} searchPlaceholder="搜索名称、状态、模型或账号" onSearch={(value) => { setSearch(value); setOffset(0); }}>
+        <Toolbar search={search} searchPlaceholder={keyProvider ? "搜索 Key 名称、ID 或状态" : "搜索名称、状态、模型或账号"} onSearch={(value) => { setSearch(value); setOffset(0); }}>
           <div className="console-filter-chips">
             {props.kind === "kiro-status" ? (
               <>

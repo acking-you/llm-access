@@ -38,9 +38,9 @@ pub(super) fn runtime_headers(
 }
 
 pub fn normalized_kiro_messages_path(path: &str) -> Option<&'static str> {
-    match path {
-        "/cc/v1/messages" | "/api/kiro-gateway/cc/v1/messages" => Some("/cc/v1/messages"),
-        "/v1/messages" | "/api/kiro-gateway/v1/messages" => Some("/v1/messages"),
+    match llm_access_core::routes::canonical_kiro_path(path) {
+        "/cc/v1/messages" => Some("/cc/v1/messages"),
+        "/v1/messages" => Some("/v1/messages"),
         _ => None,
     }
 }

@@ -30,23 +30,90 @@ const KIRO_ANTHROPIC_ROUTE: ProviderRouteRequirement = ProviderRouteRequirement 
     protocol_family: ProtocolFamily::Anthropic,
 };
 
+/// Alternate mounts of the complete Kiro v1 API, including the base sent in key
+/// emails.
+pub const KIRO_API_PREFIXES: [&str; 3] =
+    ["/api/kiro-gateway", "/api/llm-gateway", "/api/llm-access"];
+
+/// Strip exactly one supported mount. Keep Claude Code's narrower path contract
+/// intact.
+pub fn canonical_kiro_path(path: &str) -> &str {
+    if let Some(relative) = KIRO_API_PREFIXES
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+    {
+        if relative.starts_with("/v1/") || path.starts_with("/api/kiro-gateway/cc/v1/") {
+            return relative;
+        }
+    }
+    path
+}
+
 /// Public/provider routes that must be handled by `llm-access`.
 pub const PUBLIC_PROVIDER_ROUTES: &[RouteSpec] = &[
+    RouteSpec {
+        method: "GET",
+        path: "/v1/models",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/messages",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/messages/count_tokens",
+    },
     RouteSpec {
         method: "POST",
         path: "/v1/responses",
     },
     RouteSpec {
+        method: "GET",
+        path: "/api/kiro-gateway/v1/models",
+    },
+    RouteSpec {
         method: "POST",
-        path: "/api/llm-access/v1/responses",
+        path: "/api/kiro-gateway/v1/messages",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/kiro-gateway/v1/messages/count_tokens",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/kiro-gateway/v1/responses",
+    },
+    RouteSpec {
+        method: "GET",
+        path: "/api/llm-gateway/v1/models",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/llm-gateway/v1/messages",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/llm-gateway/v1/messages/count_tokens",
     },
     RouteSpec {
         method: "POST",
         path: "/api/llm-gateway/v1/responses",
     },
     RouteSpec {
+        method: "GET",
+        path: "/api/llm-access/v1/models",
+    },
+    RouteSpec {
         method: "POST",
-        path: "/api/kiro-gateway/v1/responses",
+        path: "/api/llm-access/v1/messages",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/llm-access/v1/messages/count_tokens",
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/api/llm-access/v1/responses",
     },
     RouteSpec {
         method: "GET",
@@ -66,7 +133,7 @@ pub const PUBLIC_PROVIDER_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/api/llm-gateway/account-contributions",
+        path: "/api/llm-gateway/public-page",
     },
     RouteSpec {
         method: "GET",
@@ -85,24 +152,12 @@ pub const PUBLIC_PROVIDER_ROUTES: &[RouteSpec] = &[
         path: "/api/kiro-gateway/access",
     },
     RouteSpec {
-        method: "GET",
-        path: "/api/kiro-gateway/v1/models",
+        method: "POST",
+        path: "/cc/v1/messages",
     },
     RouteSpec {
         method: "POST",
-        path: "/v1/messages",
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/messages/count_tokens",
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/api/kiro-gateway/v1/messages",
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/api/kiro-gateway/v1/messages/count_tokens",
+        path: "/cc/v1/messages/count_tokens",
     },
     RouteSpec {
         method: "POST",
@@ -166,11 +221,7 @@ pub const ADMIN_ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/admin/llm-gateway/account-contribution-requests",
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/admin/llm-gateway/account-contribution-requests/{request_id}/reject",
+        path: "/admin/llm-gateway/review-keys",
     },
     RouteSpec {
         method: "GET",
@@ -258,31 +309,17 @@ pub fn is_llm_access_path(path: &str) -> bool {
 
 /// Return the provider/protocol contract for provider data-plane routes.
 pub fn provider_route_requirement(path: &str) -> Option<ProviderRouteRequirement> {
-    match path {
-        "/v1/messages"
-        | "/v1/messages/count_tokens"
-        | "/v1/models"
-        | "/cc/v1/messages"
-        | "/cc/v1/messages/count_tokens"
-        | "/api/kiro-gateway/v1/models"
-        | "/api/kiro-gateway/v1/messages"
-        | "/api/kiro-gateway/v1/messages/count_tokens"
-        | "/api/kiro-gateway/cc/v1/messages"
-        | "/api/kiro-gateway/cc/v1/messages/count_tokens" => Some(KIRO_ANTHROPIC_ROUTE),
-        _ if is_responses_path(path) => Some(KIRO_RESPONSES_ROUTE),
+    match canonical_kiro_path(path) {
+        "/v1/messages" | "/v1/messages/count_tokens" | "/v1/models"
+        | "/cc/v1/messages" | "/cc/v1/messages/count_tokens" => Some(KIRO_ANTHROPIC_ROUTE),
+        "/v1/responses" => Some(KIRO_RESPONSES_ROUTE),
         _ => None,
     }
 }
 
 /// Whether this request uses the Kiro Responses wire format.
 pub fn is_responses_path(path: &str) -> bool {
-    matches!(
-        path,
-        "/v1/responses"
-            | "/api/kiro-gateway/v1/responses"
-            | "/api/llm-gateway/v1/responses"
-            | "/api/llm-access/v1/responses"
-    )
+    canonical_kiro_path(path) == "/v1/responses"
 }
 
 #[cfg(test)]
@@ -303,7 +340,13 @@ mod tests {
                 route.path.ends_with("/responses")
             );
         }
-        for path in ["/api/llm-gateway/status", "/v1/responses/compact", "/v1/unknown"] {
+        for path in [
+            "/api/llm-gateway/status",
+            "/v1/responses/compact",
+            "/v1/unknown",
+            "/api/llm-gateway/cc/v1/messages",
+            "/api/llm-access/api/kiro-gateway/v1/responses",
+        ] {
             assert_eq!(provider_route_requirement(path), None);
         }
     }

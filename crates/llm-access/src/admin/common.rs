@@ -799,9 +799,15 @@ pub(crate) fn internal_error(message: &str) -> AdminHttpError {
     }
 }
 
-pub(crate) fn admin_key_page_query(query: &AdminKeyListQuery) -> core_store::AdminKeyPageQuery {
-    core_store::AdminKeyPageQuery {
-        search: query.q.clone(),
+pub(crate) fn admin_key_page_query(
+    query: AdminKeyListQuery,
+) -> (core_store::AdminPageRequest, core_store::AdminKeyPageQuery) {
+    let page = admin_page_request(AdminListQuery {
+        limit: query.limit,
+        offset: query.offset,
+    });
+    let filter = core_store::AdminKeyPageQuery {
+        search: query.q,
         active_only: query.active_only.unwrap_or(false),
         sort: match query.sort.as_deref() {
             Some("quota_asc") => core_store::AdminKeySortMode::QuotaAsc,
@@ -810,5 +816,6 @@ pub(crate) fn admin_key_page_query(query: &AdminKeyListQuery) -> core_store::Adm
             Some("usage_desc") => core_store::AdminKeySortMode::UsageDesc,
             _ => core_store::AdminKeySortMode::Newest,
         },
-    }
+    };
+    (page, filter)
 }
