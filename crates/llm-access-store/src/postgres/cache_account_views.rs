@@ -1,4 +1,4 @@
-//! Per-account dispatch views for Codex and Kiro candidate resolution.
+//! Per-account dispatch views for Kiro candidate resolution.
 //!
 //! Views are MGET'd by the names in the request snapshot. A generation miss
 //! coalesces into one Postgres fill (all accounts when ≥16 names miss, else
@@ -8,13 +8,13 @@
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 use anyhow::Context;
-use llm_access_core::store::{self as core_store, CodexRouteResolveTiming, KiroRouteResolveTiming};
+use llm_access_core::store::{self as core_store, KiroRouteResolveTiming};
 use serde::{de::DeserializeOwned, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
     cache_coalesce::{CachedAccountViewFill, CoalesceError, Coalesced},
-    cache_convert::{build_cached_kiro_account_view, cached_codex_account_view_from_row},
+    cache_convert::build_cached_kiro_account_view,
     elapsed_ms, PostgresControlRepository, ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD,
     ROUTE_FALLBACK_ACCOUNT_LIMIT,
 };
@@ -23,11 +23,6 @@ trait CachedGeneration {
     fn generation(&self) -> i64;
 }
 
-impl CachedGeneration for crate::request_cache::CachedCodexAccountView {
-    fn generation(&self) -> i64 {
-        self.generation
-    }
-}
 
 impl CachedGeneration for crate::request_cache::CachedKiroAccountView {
     fn generation(&self) -> i64 {
@@ -36,99 +31,6 @@ impl CachedGeneration for crate::request_cache::CachedKiroAccountView {
 }
 
 impl PostgresControlRepository {
-    pub(super) async fn load_codex_account_views_cached(
-        &self,
-        account_names: &[String],
-        timing: &mut CodexRouteResolveTiming,
-    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
-        if account_names.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        if self.request_cache.is_none() {
-            let proxy_context = self
-                .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
-                .await?;
-            return self
-                .list_codex_route_candidate_rows_by_names(account_names)
-                .await?
-                .into_iter()
-                .map(|row| {
-                    let view = cached_codex_account_view_from_row(&row, 0, &proxy_context)?;
-                    Ok((view.account_name.clone(), view))
-                })
-                .collect();
-        }
-
-        let generation = self
-            .current_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
-        let scope = self.proxy_scope.cache_key_segment();
-        let (mut views_by_name, missing) = self
-            .partition_cached_account_views::<crate::request_cache::CachedCodexAccountView>(
-                core_store::PROVIDER_CODEX,
-                account_names,
-                generation,
-                scope,
-            )
-            .await?;
-        if missing.is_empty() {
-            return Ok(views_by_name);
-        }
-        let fill_all = missing.len() >= ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD;
-        let mut coalesced_fallback = false;
-        match self
-            .rebuilds
-            .codex_account_views
-            .clone()
-            .run(
-                account_view_coalesce_key(
-                    core_store::PROVIDER_CODEX,
-                    scope,
-                    generation,
-                    &missing,
-                    fill_all,
-                ),
-                || async {
-                    self.rebuild_and_store_codex_account_views(
-                        generation,
-                        scope,
-                        if fill_all { None } else { Some(missing.as_slice()) },
-                    )
-                    .await
-                },
-            )
-            .await
-        {
-            Ok(filled) => {
-                merge_cached_views(&mut views_by_name, &filled.value.views, &missing);
-            },
-            Err(err) => {
-                coalesced_fallback = true;
-                let fallback = self
-                    .load_codex_schedulable_account_views_fallback(
-                        Some(missing.as_slice()),
-                        timing,
-                        err.account_view_reason(),
-                    )
-                    .await?;
-                merge_cached_views(&mut views_by_name, &fallback, &missing);
-            },
-        }
-        if !coalesced_fallback {
-            let still_missing = still_missing_names(&missing, &views_by_name);
-            if !still_missing.is_empty() {
-                let remainder = self
-                    .load_codex_schedulable_account_views_fallback(
-                        Some(still_missing.as_slice()),
-                        timing,
-                        "account_view_incomplete",
-                    )
-                    .await?;
-                merge_cached_views(&mut views_by_name, &remainder, &still_missing);
-            }
-        }
-        Ok(views_by_name)
-    }
 
     pub(super) async fn load_kiro_account_views_cached(
         &self,
@@ -287,33 +189,6 @@ impl PostgresControlRepository {
         Ok((views_by_name, missing))
     }
 
-    async fn load_codex_schedulable_account_views_fallback(
-        &self,
-        account_names: Option<&[String]>,
-        timing: &mut CodexRouteResolveTiming,
-        reason: &str,
-    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
-        let started = Instant::now();
-        timing.route_fallback = true;
-        timing.route_fallback_reason = reason.to_string();
-        let rows = self
-            .list_codex_schedulable_route_candidate_rows(
-                account_names,
-                ROUTE_FALLBACK_ACCOUNT_LIMIT,
-            )
-            .await?;
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
-            .await?;
-        let mut views = BTreeMap::new();
-        for row in rows {
-            let view = cached_codex_account_view_from_row(&row, 0, &proxy_context)?;
-            views.insert(view.account_name.clone(), view);
-        }
-        timing.route_fallback_account_count = views.len() as u64;
-        timing.route_fallback_ms = elapsed_ms(started);
-        Ok(views)
-    }
 
     async fn load_kiro_schedulable_account_views_fallback(
         &self,
@@ -361,48 +236,7 @@ impl PostgresControlRepository {
         .await
     }
 
-    async fn rebuild_and_store_codex_account_views(
-        &self,
-        generation: i64,
-        scope: &str,
-        account_names: Option<&[String]>,
-    ) -> anyhow::Result<CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>> {
-        let postgres_started = Instant::now();
-        let views = self
-            .build_codex_account_views(generation, account_names)
-            .await?;
-        self.write_account_view_fill(
-            core_store::PROVIDER_CODEX,
-            scope,
-            views,
-            elapsed_ms(postgres_started),
-        )
-        .await
-    }
 
-    /// Build one authoritative Codex account-view batch without Valkey.
-    ///
-    /// Dispatch lazy fill reuses this boundary so a key selecting many
-    /// accounts performs one candidate query and one proxy-context load.
-    pub(super) async fn build_codex_account_views(
-        &self,
-        generation: i64,
-        account_names: Option<&[String]>,
-    ) -> anyhow::Result<BTreeMap<String, crate::request_cache::CachedCodexAccountView>> {
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
-            .await?;
-        let rows = match account_names {
-            Some(names) => self.list_codex_route_candidate_rows_by_names(names).await?,
-            None => self.list_codex_route_candidate_rows().await?,
-        };
-        rows.into_iter()
-            .map(|row| {
-                let view = cached_codex_account_view_from_row(&row, generation, &proxy_context)?;
-                Ok((view.account_name.clone(), view))
-            })
-            .collect()
-    }
 
     /// Build one authoritative Kiro account-view batch without Valkey.
     pub(super) async fn build_kiro_account_views(

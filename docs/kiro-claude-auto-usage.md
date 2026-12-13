@@ -103,131 +103,19 @@ main-model RPM. They do not add Claude-specific diagnostics. Cache-write usage
 is attached to each attempt before aggregation, preserving previous entries for
 the same model and entries belonging to other accounts.
 
-The configured Codex review key may opt into a native first node by setting
-`codex_fallback.review_kiro_key_id` to an active, private Kiro key. Its account
-selection uses that key's authorized Kiro pool. The key must have moderation,
-Thinking Guard, and synthetic Claude approvals disabled. `permission-classifier`
-remains an internal model and is not accepted as a public model name. The
-structured-review node calls `generateAssistantResponse` even when the
-account's general-model feature config enables `create_response`: two live
-pool accounts returned HTTP 404 for this classifier through the latter path.
-Existing Claude Code decision calls retain their own transport selection. The
-native endpoint can also report `INVALID_MODEL_ID` for a specific account; in
-that case the review tries another eligible account within its existing limit
-without cooling or disabling the account's regular traffic. The
-selector affects only internal structured reviews, not regular requests made
-with the Codex key. It applies the existing four-way Thinking Guard policy and
-the existing Codex content policy, including its hard decision invariant.
+## Reviewer ownership
 
-The review key's concurrency and pacing permit spans the native attempt and
-its existing Codex/managed fallback chain. The native attempt is subject to
-the dedicated Kiro key and account permits, the shared global request limit,
-and a per-node deadline of at most ten seconds. An unavailable account, invalid
-decision, refusal, or timeout advances to the previous review chain; none is
-treated as an allow. A global admission rejection remains terminal. The
-admission already consumed by a native attempt is reused by a subsequent
-Codex node. Public review errors contain a generic message; statuses and retry
-headers remain intact, while internal attempt details stay in Usage.
+Use `kiro_review_key_id` to select an active private Kiro key. The reviewer
+must disable public visibility, moderation, Thinking Guard, auto approval and
+full request logging. This prevents recursive review. An existing record
+that points to a historical parent can supply its explicit Kiro reviewer link.
+New configurations should identify the Kiro key directly.
 
-The native review has one Usage record charged to the Kiro key and its actual
-account. Its diagnostics identify the source and review key; the separate
-review-key record links to that event and does not charge the same tokens or
-credits again. Failed, partially observed, and cancelled attempts retain their
-observed or explicitly missing usage. A bounded detached task completes the
-accounting if the source client disconnects. The selector is persisted in a
-separate control column, leaving the older fallback JSON readable by the
-independently deployed provider services. Versioned auth and request-snapshot
-cache keys keep older processes from overwriting the new selector with an older
-payload. Removing the selector restores the previous chain.
+[OpenCode](opencode-decision-gateway.md#review-routing) can be the first
+Thinking Guard reviewer. Automatic approval goes through the Kiro reviewer.
+An invalid decision or unavailable final reviewer fails closed. Inspect
+the public request and its child attempt IDs to reconcile costs.
 
-An isolated live probe on 2026-11-05 returned the expected five Thinking Guard
-decisions (including precedence) and three Codex content decisions, after one
-content probe encountered a transient upstream failure. These probes used an
-in-memory test ledger and did not write production Usage; deployed accounting
-must be checked separately with real reviewed traffic.
-
-The first deployed trial reached the previous review chain after two native
-HTTP 404 responses. A pinned comparison showed that the Responses endpoint
-was selected by the account's feature flag; the native endpoint instead
-returned an explicit invalid-model response for one account and produced valid
-identity decisions on three other active accounts. The comparison probes used
-an in-memory ledger; the original chain remained active while the transport
-and account-specific retry were corrected.
-
-The intended production pairing is the existing private Codex review key
-`kiro-thinking-guard-review` (`llm-key-70291ccd3cd2481d947298f2e3a921eb`)
-and the dedicated private Kiro pool key `kiro-thinking-guard-review-pool`
-(`kiro-key-fead81ecaab94a6f8713fcd06edb5941`). Before enabling the selector,
-verify that the pool key is active and its moderation, Thinking Guard, and
-Claude auto approval settings are all disabled. Preserve the review key's
-existing fallback graph and limits when adding the selector.
-
-On 2026-11-05 the API was deployed at child revision
-`08f24151dd683146a104c028a059594c35b9b6cc`. The dedicated pool key was set to
-auto-select three individually verified active accounts with distinct routing
-identities; this selection affects only that key. Full request logging and the
-three nested review/approval settings were disabled. The existing review key
-retained its concurrency limit of 16 and its prior fallback targets.
-
-Two controlled requests through the production API returned HTTP 200 and
-recorded the expected `identity_probe` and `prompt_exfiltration` outcomes on
-the native first node. Their linked native Usage events recorded 1,089 and
-1,094 billable tokens, with observed credits; the review-key events recorded
-zero billable tokens. The dedicated key and the actual account rollups both
-reflected the charges. The temporary source key was removed after the probes.
-This small sample verifies the route and accounting, not a long-term 504 rate.
-
-On 2026-11-07 the three previously selected accounts were disabled, so the
-native first node had no route. The dedicated review pool key's explicit
-account list was cleared; its automatic selection now uses the ordinary active
-Kiro pool, subject to the existing account and key limits. The review-key
-selector and previous fallback targets were preserved.
-
-Four isolated production smoke requests after this change exercised the four
-Thinking Guard outcomes. All returned HTTP 200 with the expected outcomes, but
-all four reached the previous review chain: the native node timed out once and
-returned an upstream error three times. Its recorded attempts include multiple
-HTTP 400 responses with `INVALID_MODEL_ID`; the ten-second node deadline and
-five-account budget remain in effect. For example, account `laohan34` had a
-successful `claude-opus-5.5` request while the classifier request returned this
-error. Ordinary model availability therefore does not establish availability
-of the distinct internal classifier. The temporary source key used for the
-smoke requests was deleted. These checks do not establish that the native
-first node has recovered or that future reviews will avoid fallback.
-
-The locally inspected IDE 1.4.62 bundle constructs the classifier with model
-ID `permission-classifier`, uses the native Runtime request when its classifier
-client has no feature registry, and classifies `INVALID_MODEL_ID` as model not
-found. Its classifier mode defaults to off unless enabled. The current official
-stable IDE 1.4.121, published 2026-11-06, retains that model ID and error
-classification. Its Auto Mode setup can enable the classifier, and its
-transport selector has a separate `create_response_api_auxiliary` gate: both
-that gate and `create_response_api` must select `create_response` for an
-auxiliary call to take that path. The classifier call shown in the bundle
-passes no feature registry explicitly, so the existence of this gate alone does
-not prove that this call uses Responses. A normalized comparison of all 88
-Runtime Smithy definitions found no changes from 1.4.62 to 1.4.121. The client
-source does not establish why the upstream rejects a particular account's
-classifier request; account entitlement, upstream rollout, and request-specific
-behavior require separate evidence.
-
-Isolated upstream probes of `laohan34` returned `INVALID_MODEL_ID` with the
-1.4.62 user agent, the 1.4.121 user agent, and the 1.4.121 user agent plus the
-new mode-identifier header. A separate sample of 15 active accounts returned
-eight `INVALID_MODEL_ID` responses and seven HTTP 429 responses; none succeeded.
-These direct probes did not pass through the production Usage ledger. They are
-a bounded sample, not a conclusion about every account or the cause of each
-429. The sole active Free account was tested separately and also returned
-`INVALID_MODEL_ID`, so the available evidence does not isolate the issue to
-the Student tier. The 1.4.121 archive was retrieved from the official
-distribution endpoint; its detached signature verified against the downloaded
-signing certificate.
-
-Native runtime error events and unexpected tool events invalidate the decision
-even if the stream also contains SAFE text and a terminal meter. The client
-retains any known usage and reports a typed failure. Refusal, truncation and malformed decisions are terminal. An explicit retryable
-Runtime failure or timeout can be replayed for a pool-backed judgment, retaining
-the partial consumption from the failed attempt.
 
 ## Context selection
 

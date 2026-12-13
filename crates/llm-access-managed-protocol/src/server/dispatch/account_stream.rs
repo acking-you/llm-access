@@ -1,4 +1,4 @@
-//! Retry trusted fallback/Antigravity accounts only before downstream output.
+//! Retry trusted fallback accounts only before downstream output.
 //! Uses the same bounded parser and commit boundary as the API fallback.
 use futures_util::StreamExt;
 

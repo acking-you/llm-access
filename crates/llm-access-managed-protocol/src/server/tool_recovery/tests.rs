@@ -8,7 +8,7 @@ use crate::{
     anthropic::schema::MessagesRequest,
     monitor::{CompletedRequest, RequestStatus},
     openai::compatibility::{OpaqueContextPolicy, ResponsesCompatibility},
-    provider::{Provider, RequestContext},
+    provider::RequestContext,
     server::{
         dispatch::{ProviderRequest, dispatch_with_recovery},
         telemetry::{RequestMonitorGuard, monitor_response_body},
@@ -20,8 +20,8 @@ struct Stub {
     requests: Mutex<Vec<(Value, RequestContext)>>,
 }
 
-#[async_trait::async_trait]
-impl Provider for Stub {
+
+impl crate::provider::NativeProvider for Stub {
     fn name(&self) -> &'static str {
         "fixture"
     }

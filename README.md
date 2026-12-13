@@ -1,11 +1,11 @@
 <h1 align="center">llm-access</h1>
-<p align="center">StaticFlow’s private LLM gateways and operator console</p>
+<p align="center">LLM gateways and operator console for StaticFlow</p>
 <p align="center">
   <a href="docs/README.md">Documentation</a> · <a href="docs/services.md">Services</a> · <a href="docs/development.md">Development</a>
 </p>
 
-This workspace routes requests to Codex, Kiro, Cursor/Grok, Antigravity and
-OpenCode. It owns admission, moderation, usage accounting, the Postgres control
+Kiro accepts Messages and [stateless Responses](docs/services.md#kiro-responses-api).
+The workspace also runs Cursor, Grok Build and OpenCode. It owns admission, moderation, usage accounting, the Postgres control
 plane and the React console. The public StaticFlow site consumes its HTTP API.
 
 ## Start here

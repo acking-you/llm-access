@@ -38,7 +38,7 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         ("grok", "grok-4.5") => ("high", grok45_reasoning_efforts(), false),
         ("grok", _) => ("high", generic_reasoning_efforts(), false),
         ("cursor", _) if supports_reasoning_effort => ("high", cursor_reasoning_efforts(), true),
-        ("cursor" | "grok_bot", _) => ("high", json!([]), true),
+        ("cursor", _) => ("high", json!([]), true),
         _ if supports_reasoning_effort => ("high", generic_reasoning_efforts(), false),
         _ => ("high", json!([]), false),
     };
@@ -51,17 +51,9 @@ pub fn catalog_model(id: &str, owned_by: &str) -> Value {
         "api_backend": api_backend,
         "context_window": context_window,
         "supports_reasoning_effort": supports_reasoning_effort,
-        "supports_tool_use": matches!(owned_by, "cursor" | "grok" | "grok_bot"),
+        "supports_tool_use": matches!(owned_by, "cursor" | "grok"),
         "supports_backend_search": supports_backend_search,
     });
-    if owned_by == "grok_bot" {
-        model["context_window"] = Value::Null;
-        model["catalog_source"] = json!("server_managed_agent");
-        model["model_selection"] = json!("server_default");
-        model["tool_call_mode"] = json!("simulated");
-        model["supports_backend_search"] = json!(false);
-        model["supports_reasoning_effort"] = json!(false);
-    }
     if supports_reasoning_effort {
         model["reasoning_effort"] = json!(reasoning_effort);
         model["reasoning_efforts"] = reasoning_efforts;

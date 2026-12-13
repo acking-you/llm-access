@@ -111,8 +111,6 @@ pub async fn refresh_active_accounts(
     refresh_active_accounts_for(store, credential_refresher, grok_resets, &[
         llm_access_core::store::ManagedAccountProvider::Cursor,
         llm_access_core::store::ManagedAccountProvider::Grok,
-        llm_access_core::store::ManagedAccountProvider::GrokBot,
-        llm_access_core::store::ManagedAccountProvider::Antigravity,
     ])
     .await
 }
@@ -183,29 +181,26 @@ pub(crate) async fn fetch_snapshot(
     credential: &llm_access_core::store::ManagedAccountCredential,
 ) -> anyhow::Result<llm_access_managed_protocol::account_snapshot::RefreshedManagedAccountSnapshot>
 {
-    if credential.upstream_provider == llm_access_core::store::ManagedAccountProvider::Antigravity {
-        llm_access_antigravity_protocol::account_snapshot::fetch_snapshot(credential).await
-    } else {
         #[cfg(feature = "cursor-providers")]
         {
             llm_access_cursor_protocol::account_snapshot::fetch_snapshot(credential).await
         }
-        #[cfg(not(feature = "cursor-providers"))]
-        {
-            anyhow::bail!("account provider is not enabled in this data plane")
+    #[cfg(not(feature = "cursor-providers"))]
+    {
+        let _ = credential;
+        anyhow::bail!("account provider is not enabled in this data plane")
         }
-    }
 }
 
 /// Optional provider-owned account maintenance operation.
-#[async_trait::async_trait]
-pub trait AccountSnapshotRefresh: Send + Sync {
+#[llm_access_erased::erased(AccountSnapshotRefresh)]
+pub trait NativeAccountSnapshotRefresh: Send + Sync {
     /// Refresh one account, allowing its configured automatic maintenance.
-    async fn refresh(
+    fn refresh(
         &self,
         name: &str,
         automatic: bool,
-    ) -> anyhow::Result<llm_access_core::store::ManagedAccount>;
+    ) -> impl std::future::Future<Output = anyhow::Result<llm_access_core::store::ManagedAccount>> + Send;
 }
 
 #[cfg(test)]

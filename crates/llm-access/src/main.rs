@@ -2,8 +2,8 @@
 
 use better_mimalloc_rs::MiMalloc;
 
-const DEFAULT_LOG_FILTER: &str = "warn,llm_access=info,llm_access_core=info,llm_access_store=info,\
-                                  llm_access_kiro=info,llm_access_codex=info";
+const DEFAULT_LOG_FILTER: &str =
+    "warn,llm_access=info,llm_access_core=info,llm_access_store=info,llm_access_kiro=info";
 
 #[global_allocator]
 static GLOBAL_MIMALLOC: MiMalloc = MiMalloc;

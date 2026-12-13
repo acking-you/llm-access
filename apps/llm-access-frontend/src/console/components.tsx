@@ -1,4 +1,4 @@
-import { CodexFallbackEditor } from "./key-fallback";
+import { KiroFallbackEditor } from "./key-fallback";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -407,7 +407,6 @@ export function Drawer(props: {
 }
 
 export function JsonInspector(props: { value: JsonValue; title?: string }) {
-  const [copied, setCopied] = useState(false);
   const [raw, setRaw] = useState(false);
   const safe = useMemo(() => JSON.stringify(props.value, null, 2), [props.value]);
   return (
@@ -418,19 +417,7 @@ export function JsonInspector(props: { value: JsonValue; title?: string }) {
           <button type="button" className={`icon-btn ghost ${raw ? "active" : ""}`} title={raw ? "返回可视化" : "查看原始 JSON"} aria-label={raw ? "返回可视化" : "查看原始 JSON"} onClick={() => setRaw((current) => !current)}>
             {raw ? <Eye size={15} /> : <Braces size={15} />}
           </button>
-          <button
-            type="button"
-            className="icon-btn ghost"
-            aria-label="复制完整数据"
-            onClick={() => {
-              void navigator.clipboard.writeText(safe).then(() => {
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1_200);
-              });
-            }}
-          >
-            {copied ? <Check size={15} /> : <Copy size={15} />}
-          </button>
+          <CopyButton value={safe} label="完整数据" />
         </div>
       </div>
       {raw ? <pre className="console-data-raw">{safe}</pre> : <VisualData value={props.value} depth={0} />}
@@ -500,29 +487,37 @@ export function KeyValueGrid(props: {
   );
 }
 
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const [result, setResult] = useState<"copied" | "failed" | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const id = window.setTimeout(() => setResult(null), result === "copied" ? 1200 : 3500);
+    return () => window.clearTimeout(id);
+  }, [result]);
+  const hint = result === "failed" ? "复制失败，请手动选择文本" : result ? "已复制" : `复制${label}`;
+  return <>
+    <button type="button" className="icon-btn ghost" title={hint} aria-label={hint}
+      onClick={async (event) => {
+        event.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(value);
+          setResult("copied");
+        } catch {
+          setResult("failed");
+        }
+      }}>
+      {result === "copied" ? <Check size={14} /> : <Copy size={14} />}
+    </button>
+    {result === "failed" && <small role="status">{hint}</small>}
+  </>;
+}
+
 export function CopyValue(props: { value: unknown; label?: string; className?: string }) {
-  const [copied, setCopied] = useState(false);
   const value = text(props.value, "");
   return (
     <div className={`console-copy-value ${props.className ?? ""}`}>
       <code title={value}>{value || "—"}</code>
-      {value ? (
-        <button
-          type="button"
-          className="icon-btn ghost"
-          title={`复制${props.label ?? "完整值"}`}
-          aria-label={`复制${props.label ?? "完整值"}`}
-          onClick={(event) => {
-            event.stopPropagation();
-            void navigator.clipboard.writeText(value).then(() => {
-              setCopied(true);
-              window.setTimeout(() => setCopied(false), 1_200);
-            });
-          }}
-        >
-          {copied ? <Check size={14} /> : <Copy size={14} />}
-        </button>
-      ) : null}
+      {value ? <CopyButton value={value} label={props.label ?? "完整值"} /> : null}
     </div>
   );
 }
@@ -620,16 +615,7 @@ function fieldLabel(key: string): string {
     request_min_start_interval_ms_unlimited: "起步间隔不限制",
     moderation_enabled: "内容审核",
     moderation_fallback_enabled: "审核拒绝 Fallback",
-    codex_fast_enabled: "Codex Fast",
-    codex_fast_mode: "Codex Fast 策略",
-    codex_strip_encrypted_content: "移除请求密文（默认关闭，移除加密历史，保留明文和工具调用）",
-    codex_responses_lite_enabled: "Responses Lite",
-    codex_full_request_logging_enabled: "Codex 完整请求日志",
-    codex_account_rpm_exempt: "Codex 账号 RPM 豁免",
-    codex_strict_session_rejection_enabled: "严格会话拒绝",
-    codex_image_generation_enabled: "Codex 生图",
-    codex_image_standalone_generation_enabled: "Standalone 生图",
-    codex_image_direct_generation_enabled: "Direct 生图",
+    full_request_logging_enabled: "完整请求日志",
     kiro_request_validation_enabled: "Kiro 请求验证",
     kiro_cache_estimation_enabled: "Kiro 缓存估算",
     kiro_zero_cache_debug_enabled: "Kiro 0-cache 调试",
@@ -729,7 +715,7 @@ function selectOptions(key: string, dynamic?: Record<string, Array<{ value: stri
     proxy_mode: [{ value: "inherit", label: "继承 Provider" }, { value: "direct", label: "Direct" }, { value: "fixed", label: "固定代理槽位" }],
     auth_method: [{ value: "social", label: "Social" }, { value: "builder-id", label: "Builder ID" }, { value: "iam", label: "IAM" }],
     provider: [{ value: "Google", label: "Google" }, { value: "Github", label: "GitHub" }],
-    provider_type: [{ value: "codex", label: "Codex" }, { value: "kiro", label: "Kiro" }, { value: "cursor", label: "Cursor" }],
+    provider_type: [{ value: "kiro", label: "Kiro" }, { value: "cursor", label: "Cursor" }],
     source_type: [{ value: "local_json", label: "本地 Auth JSON" }, { value: "manual", label: "手工录入" }],
     route_strategy: [{ value: "auto", label: "自动（按账号池策略）" }, { value: "fixed", label: "绑定固定账号" }],
     pool_strategy: [{ value: "balanced", label: "Balanced" }, { value: "credit_first", label: "Credit first" }],
@@ -1040,9 +1026,9 @@ function TypedValueFields(props: { value: JsonValue; initialValue?: JsonValue; r
     }
     if (key === "reasoning_mode") return <label className="console-form-field" key={path.join(".")}><span>思考策略</span><select value={typeof value === "string" ? value : "default"} onChange={event => set(event.target.value)}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>仅作默认值会优先使用客户端设置。限制上限会降低超过上限的等级和预算。强制覆盖会替换客户端思考设置。</small></label>;
     if (key === "reasoning_effort") return <label className="console-form-field" key={path.join(".")}><span>思考等级</span><select disabled={isObject(props.value) && props.value.reasoning_mode === "passthrough"} value={typeof value === "string" ? value : "medium"} onChange={event => set(event.target.value)}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort}</option>)}</select><small>{isObject(props.value) && "reasoning_mode" in props.value ? "按所选思考策略生效。" : "始终按 Key 配置执行，覆盖客户端思考等级。"}</small></label>;
-    if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>托管账号缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 80} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 80%。仅补充 Cursor / Antigravity 未报告的缓存计数；上游明确返回的数值（包括 0）优先。</small></label>;
+    if (key === "cursor_cache_hit_rate_bps") return <label className="console-form-field" key={path.join(".")}><span>托管账号缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={typeof value === "number" ? value / 100 : 80} onChange={event => set(Math.round(Number(event.target.value) * 100))} /><small>0–100%，默认 80%。仅补充 Cursor 与 Grok Build 未报告的缓存计数；上游明确返回的数值（包括 0）优先。</small></label>;
     if (key === "kiro_claude_auto_approve_enabled") return <label className="console-form-field" key={path.join(".")}><span><input type="checkbox" checked={value === true} onChange={event => set(event.target.checked)} /> Claude Code 工具判定直接允许</span><small>默认关闭。开启后原生 Kiro 不调用判定模型，Auto mode 和其他权限模式的同类工具判定（包括危险操作）直接返回允许；网关内容审核仍按 Key 配置执行。</small></label>;
-    if (key === "codex_fallback" && isObject(value)) return <CodexFallbackEditor key={path.join(".")} provider={isObject(props.value) && "kiro_context_compaction_enabled" in props.value ? "kiro" : "codex"} value={value} onChange={set} />;
+    if (key === "fallback" && isObject(value)) return <KiroFallbackEditor key={path.join(".")} value={value} onChange={set} />;
     if (isObject(value) && (key.includes("_map") || key.includes("preferences"))) {
       return <VisualMapField key={path.join(".")} label={fieldLabel(key)} value={value} onChange={set} />;
     }

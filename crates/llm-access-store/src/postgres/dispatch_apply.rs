@@ -3,8 +3,8 @@
 use llm_access_core::store::{self as core_store, AdminKiroStatusCacheUpdate};
 
 use super::{
-    cache_convert::{build_cached_kiro_account_view, cached_codex_account_view_from_row},
-    dispatch::{codex_entry_from_view, key_entry_from_bundle, kiro_entry_from_view},
+    cache_convert::build_cached_kiro_account_view,
+    dispatch::{key_entry_from_bundle, kiro_entry_from_view},
     json::decode_optional_json,
     PostgresControlRepository,
 };
@@ -53,21 +53,6 @@ impl PostgresControlRepository {
         }
     }
 
-    pub(super) async fn apply_local_codex_account(&self, name: &str) {
-        let Some(cache) = self.local_dispatch() else {
-            return;
-        };
-        match self.load_local_codex_account_apply(name).await {
-            Ok(Some((entry, token))) => cache.apply_codex_account_upsert(entry, token),
-            Ok(None) => {
-                cache.apply_account_delete(core_store::PROVIDER_CODEX, name, super::now_ms())
-            },
-            Err(err) => {
-                tracing::warn!(account = %name, error = %err, "local dispatch codex apply failed");
-                cache.notify_hydrate();
-            },
-        }
-    }
 
     pub(super) fn apply_local_account_delete(&self, provider: &str, account_name: &str) {
         let Some(cache) = self.local_dispatch() else {
@@ -157,43 +142,4 @@ impl PostgresControlRepository {
         Ok(Some((entry, token)))
     }
 
-    async fn load_local_codex_account_apply(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<Option<(crate::local_dispatch_cache::CodexRoutingEntry, Option<TokenEntry>)>>
-    {
-        let names = [name.to_string()];
-        let Some(row) = self
-            .list_codex_route_candidate_rows_by_names(&names)
-            .await?
-            .into_iter()
-            .next()
-        else {
-            return Ok(None);
-        };
-        if row.status != core_store::KEY_STATUS_ACTIVE {
-            return Ok(None);
-        }
-        let proxy_context = self
-            .load_provider_proxy_resolution_context(core_store::PROVIDER_CODEX)
-            .await?;
-        let view = cached_codex_account_view_from_row(&row, 0, &proxy_context)?;
-        let mut entry = codex_entry_from_view(view);
-        let mut auth = self
-            .load_dispatch_account_auth(core_store::PROVIDER_CODEX, name)
-            .await?;
-        let token = auth.as_mut().map(|row| TokenEntry {
-            auth_json: std::mem::take(&mut row.auth_json).into(),
-            updated_at_ms: row.updated_at_ms,
-            apply_seq: 0,
-        });
-        if let Some(auth) = auth {
-            entry.account_updated_at_ms = auth.updated_at_ms;
-            entry.last_refresh_at_ms = auth.last_refresh_at_ms;
-            entry.status = auth.status;
-            entry.last_error = auth.last_error;
-            entry.account_id = auth.account_id.or(entry.account_id);
-        }
-        Ok(Some((entry, token)))
-    }
 }

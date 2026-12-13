@@ -1,6 +1,7 @@
+import { useConsoleLoad } from "../use-console-load";
 import "./editorial-pages.css";
 import { Activity, Bot, Cable, Pencil, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 import {
   type Column,
   ConfirmDialog,
@@ -33,7 +34,6 @@ const COLUMNS: Column[] = [
   { key: "status", label: "状态", render: (row) => <Pill tone={statusTone(row.status)}>{text(row.status)}</Pill> },
   { key: "proxy_url", label: "Proxy URL", render: (row) => <span className="mono small">{text(row.proxy_url)}</span> },
   { key: "effective_source", label: "来源", render: (row) => <Pill tone="info">{text(row.effective_source)}</Pill> },
-  { key: "codex", label: "Codex check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_codex_check.status_code"))}<LatencyValue value={pathValue(row, "latest_codex_check.latency_ms")} kind="total" /></span> },
   { key: "kiro", label: "Kiro check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_kiro_check.status_code"))}<LatencyValue value={pathValue(row, "latest_kiro_check.latency_ms")} kind="total" /></span> },
   { key: "cursor", label: "Cursor check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_cursor_check.status_code"))}<LatencyValue value={pathValue(row, "latest_cursor_check.latency_ms")} kind="total" /></span> },
   { key: "opencode", label: "OpenCode check", render: (row) => <span className="console-inline-metric">{text(pathValue(row, "latest_opencode_check.status_code"))}<LatencyValue value={pathValue(row, "latest_opencode_check.latency_ms")} kind="total" /></span> },
@@ -43,8 +43,6 @@ const COLUMNS: Column[] = [
 export function ProxiesPage() {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [bindings, setBindings] = useState<JsonObject>({});
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<JsonObject | null>(null);
   const [dialog, setDialog] = useState<ActionDialog | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -52,21 +50,15 @@ export function ProxiesPage() {
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
   const [mutationResult, setMutationResult] = useState<JsonValue | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [nextSnapshot, nextBindings] = await Promise.all([gatewayApi.proxyConfigs(), gatewayApi.proxyBindings()]);
-      setSnapshot(nextSnapshot);
-      setBindings(nextBindings);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
+  const fetchPage = useCallback((signal: AbortSignal) => Promise.all([
+    gatewayApi.proxyConfigs(signal),
+    gatewayApi.proxyBindings(signal),
+  ]), []);
+  const applyPage = useCallback(([first, second]: [JsonObject, JsonObject]) => {
+    setSnapshot(first);
+    setBindings(second);
   }, []);
-
-  useEffect(() => void load(), [load]);
+  const { load, loading, error, setError } = useConsoleLoad(fetchPage, applyPage);
 
   const rows = listAt(snapshot, "proxy_configs");
   const bindingRows = listAt(bindings, "bindings");
@@ -112,7 +104,6 @@ export function ProxiesPage() {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      <button type="button" className="icon-btn ghost" title="连通性检查" aria-label="连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)}`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/codex`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>
       <button type="button" className="icon-btn ghost" title="Kiro 连通性检查" aria-label="Kiro 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / Kiro`, description: "connectivity 只验证代理目标；full_chain 会继续验证 Provider 链路。", path: `${mutationPath(row)}/check/kiro`, method: "POST", template: { mode: "connectivity" } })}><Bot size={15} /></button>
       <button type="button" className="icon-btn ghost" title="Cursor/Grok 连通性检查" aria-label="Cursor/Grok 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / Cursor`, description: "Cursor/Grok 账号复用该共享代理槽位；当前检查只验证代理连通性。", path: `${mutationPath(row)}/check/cursor`, method: "POST", template: { mode: "connectivity" } })}><Cable size={15} /></button>
       <button type="button" className="icon-btn ghost" title="OpenCode 连通性检查" aria-label="OpenCode 连通性检查" onClick={() => setDialog({ title: `检查 ${text(row.name)} / OpenCode`, description: "验证代理是否可以连接 OpenCode；不使用账号凭据。", path: `${mutationPath(row)}/check/opencode`, method: "POST", template: { mode: "connectivity" } })}><Activity size={15} /></button>

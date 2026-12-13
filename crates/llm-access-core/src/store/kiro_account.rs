@@ -3,10 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    codex_account::AdminAccountsSummary, DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
-    KEY_STATUS_ACTIVE,
-};
+use super::{DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS, KEY_STATUS_ACTIVE};
 
 const fn default_kiro_channel_rpm_limit() -> u64 {
     super::DEFAULT_KIRO_CHANNEL_RPM_LIMIT
@@ -537,4 +534,18 @@ mod tests {
             None
         );
     }
+}
+
+
+/// Full aggregate for admin account inventories.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminAccountsSummary {
+    /// Total account rows.
+    pub total: usize,
+    /// Active account count.
+    pub active_count: usize,
+    /// Disabled account count.
+    pub disabled_count: usize,
+    /// Unavailable account count.
+    pub unavailable_count: usize,
 }

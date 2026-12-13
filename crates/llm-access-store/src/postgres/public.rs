@@ -2,21 +2,18 @@
 //! loads, and the `Public*Store`/submission trait impls.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    AdminAccountContributionRequest, AdminSponsorRequest, AdminTokenRequest,
-    NewPublicAccountContributionRequest, NewPublicSponsorRequest, NewPublicTokenRequest,
-    PublicAccessKey, PublicAccessStore, PublicAccountContribution, PublicCommunityStore,
-    PublicSponsor, PublicSubmissionStore, PublicUsageLookupKey, PublicUsageStore,
-    DEFAULT_AUTH_CACHE_TTL_SECONDS, PUBLIC_ACCOUNT_CONTRIBUTION_STATUS_VALIDATED,
+    native::{PublicAccessStore, PublicCommunityStore, PublicSubmissionStore, PublicUsageStore},
+    AdminSponsorRequest, AdminTokenRequest, NewPublicSponsorRequest, NewPublicTokenRequest,
+    PublicAccessKey, PublicSponsor, PublicUsageLookupKey, DEFAULT_AUTH_CACHE_TTL_SECONDS,
     PUBLIC_SPONSOR_REQUEST_STATUS_PAYMENT_EMAIL_SENT, PUBLIC_SPONSOR_REQUEST_STATUS_SUBMITTED,
     PUBLIC_TOKEN_REQUEST_STATUS_PENDING,
 };
 
 use super::{
     decode::{
-        decode_admin_account_contribution_request_row, decode_admin_sponsor_request_row,
-        decode_admin_token_request_row, decode_public_usage_lookup_row,
+        decode_admin_sponsor_request_row, decode_admin_token_request_row,
+        decode_public_usage_lookup_row,
     },
     hash_bearer_secret, now_ms, PostgresControlRepository,
 };
@@ -39,7 +36,7 @@ impl PostgresControlRepository {
                     u.last_used_at_ms
                  FROM llm_keys k
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 WHERE k.status = 'active' AND k.public_visible = TRUE
+                 WHERE k.status = 'active' AND k.public_visible = TRUE AND k.provider_type = 'kiro'
                  ORDER BY lower(k.name)",
                 &[],
             )
@@ -93,40 +90,6 @@ impl PostgresControlRepository {
         row.map(decode_public_usage_lookup_row).transpose()
     }
 
-    async fn list_public_account_contributions_rows(
-        &self,
-        limit: usize,
-    ) -> anyhow::Result<Vec<PublicAccountContribution>> {
-        self.ensure_connection_alive()?;
-        let rows = self
-            .client
-            .query(
-                "SELECT
-                    request_id,
-                    COALESCE(imported_account_name, account_name),
-                    contributor_message,
-                    github_id,
-                    processed_at_ms
-                 FROM llm_account_contribution_requests
-                 WHERE status = 'issued'
-                   AND show_on_public_wall = TRUE
-                 ORDER BY COALESCE(processed_at_ms, created_at_ms) DESC
-                 LIMIT $1",
-                &[&(limit.max(1) as i64)],
-            )
-            .await
-            .context("list public account contributions")?;
-        Ok(rows
-            .into_iter()
-            .map(|row| PublicAccountContribution {
-                request_id: row.get(0),
-                account_name: row.get(1),
-                contributor_message: row.get(2),
-                github_id: row.get(3),
-                processed_at_ms: row.get(4),
-            })
-            .collect())
-    }
 
     async fn list_public_sponsors_rows(&self, limit: usize) -> anyhow::Result<Vec<PublicSponsor>> {
         self.ensure_connection_alive()?;
@@ -181,28 +144,6 @@ impl PostgresControlRepository {
         Ok(row.map(decode_admin_token_request_row))
     }
 
-    pub(super) async fn get_admin_account_contribution_request_row(
-        &self,
-        request_id: &str,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        self.ensure_connection_alive()?;
-        let row = self
-            .client
-            .query_opt(
-                "SELECT
-                    request_id, account_name, account_id, id_token, access_token,
-                    refresh_token, requester_email, contributor_message, github_id,
-                    frontend_page_url, status, client_ip, ip_region, admin_note,
-                    failure_reason, imported_account_name, issued_key_id, issued_key_name,
-                    created_at_ms, updated_at_ms, processed_at_ms
-                 FROM llm_account_contribution_requests
-                 WHERE request_id = $1",
-                &[&request_id],
-            )
-            .await
-            .context("load admin account contribution request")?;
-        Ok(row.map(decode_admin_account_contribution_request_row))
-    }
 
     pub(super) async fn get_admin_sponsor_request_row(
         &self,
@@ -226,7 +167,6 @@ impl PostgresControlRepository {
         Ok(row.map(decode_admin_sponsor_request_row))
     }
 }
-#[async_trait]
 impl PublicSubmissionStore for PostgresControlRepository {
     async fn create_public_token_request(
         &self,
@@ -261,72 +201,7 @@ impl PublicSubmissionStore for PostgresControlRepository {
         Ok(())
     }
 
-    async fn create_public_account_contribution_request(
-        &self,
-        request: NewPublicAccountContributionRequest,
-    ) -> anyhow::Result<()> {
-        self.ensure_connection_alive()?;
-        self.client
-            .execute(
-                "INSERT INTO llm_account_contribution_requests (
-                    request_id, account_name, account_id, id_token, access_token, refresh_token,
-                    requester_email, contributor_message, github_id, frontend_page_url,
-                    show_on_public_wall, status, fingerprint, client_ip, ip_region,
-                    admin_note, failure_reason, imported_account_name, issued_key_id,
-                    issued_key_name, created_at_ms, updated_at_ms, processed_at_ms
-                ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                    $15, NULL, NULL, NULL, NULL, NULL, $16, $16, NULL
-                )",
-                &[
-                    &request.request_id,
-                    &request.account_name,
-                    &request.account_id,
-                    &request.id_token,
-                    &request.access_token,
-                    &request.refresh_token,
-                    &request.requester_email,
-                    &request.contributor_message,
-                    &request.github_id,
-                    &request.frontend_page_url,
-                    &request.show_on_public_wall,
-                    &PUBLIC_TOKEN_REQUEST_STATUS_PENDING,
-                    &request.fingerprint,
-                    &request.client_ip,
-                    &request.ip_region,
-                    &request.created_at_ms,
-                ],
-            )
-            .await
-            .context("create postgres public account contribution request")?;
-        Ok(())
-    }
 
-    async fn public_account_contribution_name_exists(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<bool> {
-        self.ensure_connection_alive()?;
-        let row = self
-            .client
-            .query_one(
-                "SELECT EXISTS(
-                    SELECT 1 FROM llm_codex_accounts WHERE account_name = $1
-                    UNION ALL
-                    SELECT 1 FROM llm_account_contribution_requests
-                     WHERE account_name = $1
-                       AND status IN ($2, $3, 'issued')
-                )",
-                &[
-                    &account_name,
-                    &PUBLIC_TOKEN_REQUEST_STATUS_PENDING,
-                    &PUBLIC_ACCOUNT_CONTRIBUTION_STATUS_VALIDATED,
-                ],
-            )
-            .await
-            .context("check postgres public account contribution name")?;
-        Ok(row.get(0))
-    }
 
     async fn create_public_sponsor_request(
         &self,
@@ -382,7 +257,7 @@ impl PublicSubmissionStore for PostgresControlRepository {
                      failure_reason = $3,
                      payment_email_sent_at_ms = $4,
                      updated_at_ms = $5
-                 WHERE request_id = $1",
+                 WHERE request_id = $1 AND status <> 'approved'",
                 &[&request_id, &status, &failure_reason, &sent_at_ms, &updated_at_ms],
             )
             .await
@@ -390,7 +265,6 @@ impl PublicSubmissionStore for PostgresControlRepository {
         Ok(())
     }
 }
-#[async_trait]
 impl PublicAccessStore for PostgresControlRepository {
     async fn auth_cache_ttl_seconds(&self) -> anyhow::Result<u64> {
         Ok(self
@@ -405,20 +279,12 @@ impl PublicAccessStore for PostgresControlRepository {
         self.list_public_access_keys_rows().await
     }
 }
-#[async_trait]
 impl PublicCommunityStore for PostgresControlRepository {
-    async fn list_public_account_contributions(
-        &self,
-        limit: usize,
-    ) -> anyhow::Result<Vec<PublicAccountContribution>> {
-        self.list_public_account_contributions_rows(limit).await
-    }
 
     async fn list_public_sponsors(&self, limit: usize) -> anyhow::Result<Vec<PublicSponsor>> {
         self.list_public_sponsors_rows(limit).await
     }
 }
-#[async_trait]
 impl PublicUsageStore for PostgresControlRepository {
     async fn get_public_usage_key_by_secret(
         &self,

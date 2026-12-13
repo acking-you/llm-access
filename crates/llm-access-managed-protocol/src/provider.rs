@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
+
 use axum::response::Response;
 use llm_access_core::{
     store::{ManagedAccountProvider, ProviderProxyConfig},
@@ -25,8 +25,8 @@ pub struct PreparedJsonRequest {
     pub value: serde_json::Value,
 }
 
-#[async_trait]
-pub trait Provider: Send + Sync {
+#[llm_access_erased::erased(Provider)]
+pub trait NativeProvider: Send + Sync {
     fn name(&self) -> &'static str;
     fn error_policy(&self) -> crate::error_policy::ErrorPolicy {
         Default::default()
@@ -49,15 +49,24 @@ pub trait Provider: Send + Sync {
     fn native_custom_tool_prefixes(&self) -> &'static [&'static str] {
         &[]
     }
-    async fn handle_messages(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
-    async fn handle_count_tokens(&self, body: MessagesRequest, ctx: RequestContext) -> Response;
-    async fn handle_responses(
+    fn handle_messages(
+        &self,
+        body: MessagesRequest,
+        ctx: RequestContext,
+    ) -> impl std::future::Future<Output = Response> + Send;
+    fn handle_count_tokens(
+        &self,
+        body: MessagesRequest,
+        ctx: RequestContext,
+    ) -> impl std::future::Future<Output = Response> + Send;
+    fn handle_responses(
         &self,
         body: serde_json::Value,
         model: String,
         ctx: RequestContext,
         _headers: http::HeaderMap,
-    ) -> Response {
+    ) -> impl std::future::Future<Output = Response> + Send {
+        async move {
         let mut messages = match crate::openai::responses_to_messages(&body) {
             Ok(messages) => messages,
             Err(error) => {
@@ -76,6 +85,7 @@ pub trait Provider: Send + Sync {
             response, &model, functions,
         )
         .await
+        }
     }
 }
 
@@ -97,9 +107,6 @@ pub struct ManagedCredential {
     pub refresh_token: Option<String>,
     /// Optional provider API key carried by legacy credential exports.
     pub api_key: Option<String>,
-    /// Box-issued renewal credential for Grok Bot inference; separate from
-    /// OAuth.
-    pub grok_bot_inference_renewal_credential: Option<String>,
     /// Access-token expiry in Unix milliseconds when the bearer is a JWT.
     pub expires_at_ms: Option<u64>,
     /// Canonical OIDC issuer used by Grok refresh.
@@ -119,10 +126,6 @@ impl fmt::Debug for ManagedCredential {
             .field("has_access_token", &!self.access_token.is_empty())
             .field("has_refresh_token", &self.refresh_token.is_some())
             .field("has_api_key", &self.api_key.is_some())
-            .field(
-                "has_grok_bot_inference_credential",
-                &self.grok_bot_inference_renewal_credential.is_some(),
-            )
             .field("expires_at_ms", &self.expires_at_ms)
             .field("issuer", &self.issuer)
             .field("client_id", &self.client_id)
@@ -156,11 +159,8 @@ pub struct ManagedRequestMetadata {
     /// Authenticated per-account upstream HTTP header deadline. It never
     /// bounds the account pool or the response body generation time.
     pub upstream_headers_timeout: Option<Duration>,
-    /// Ordered alternative models authorized by the source key for this
-    /// Antigravity channel. Public headers cannot supply this policy.
-    pub account_model_fallbacks: Vec<String>,
     /// Managed-provider cache estimate, in basis points, captured from the
-    /// authenticated key policy and shared by Cursor and Antigravity.
+    /// authenticated key policy for Cursor.
     pub cursor_cache_hit_rate_bps: u16,
     /// Predetermined durable event id for an authenticated internal request.
     pub usage_event_id: Option<String>,
@@ -241,8 +241,8 @@ pub struct ManagedAccountPoolError {
 /// Candidate ordering is provider-owned; persistence, groups, account state,
 /// proxy resolution, RPM, and concurrency remain owned by the shared control
 /// plane and are exposed through this narrow boundary.
-#[async_trait]
-pub trait ManagedAccountPool: Send + Sync {
+#[llm_access_erased::erased(ManagedAccountPool)]
+pub trait NativeManagedAccountPool: Send + Sync {
     /// Independent allowance of this exact account/model; absent means unknown.
     fn model_quota(
         &self,
@@ -267,11 +267,13 @@ pub trait ManagedAccountPool: Send + Sync {
 
     /// Refresh one rejected credential and persist it through the shared
     /// account store. `None` means no refresh credential was available.
-    async fn refresh(
+    fn refresh(
         &self,
         account_name: &str,
         rejected_access_token: &str,
-    ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError>;
+    ) -> impl std::future::Future<
+        Output = Result<Option<ManagedCredential>, ManagedAccountPoolError>,
+    > + Send;
 }
 
 #[derive(Debug, Default)]
@@ -311,7 +313,6 @@ pub struct ManagedRequestContext {
     requested_model: Option<String>,
     require_advertised_model: bool,
     excluded_accounts: BTreeSet<String>,
-    pinned_account: Option<String>,
     registry: Option<Arc<dyn crate::registry::ProviderRegistry>>,
 }
 
@@ -342,7 +343,6 @@ impl ManagedRequestContext {
             requested_model: None,
             require_advertised_model: false,
             excluded_accounts: BTreeSet::new(),
-            pinned_account: None,
             registry: None,
         }
     }
@@ -357,11 +357,6 @@ impl ManagedRequestContext {
         self.pool
             .candidates(upstream)
             .into_iter()
-            .filter(|candidate| {
-                self.pinned_account
-                    .as_ref()
-                    .is_none_or(|name| name == &candidate.account_name)
-            })
             .filter(|candidate| !self.excluded_accounts.contains(&candidate.account_name))
             .filter(|candidate| match self.model_available(candidate, model.as_deref()) {
                 Some(available) => available,
@@ -442,41 +437,15 @@ impl ManagedRequestContext {
         account: &str,
         model: &str,
     ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
-        let model = model.strip_prefix("antigravity:").unwrap_or(model);
         let model = model.strip_prefix("models/").unwrap_or(model);
         self.pool.model_quota(account, model)
     }
 
-    pub(crate) fn antigravity_model_id(&self, model: &str) -> String {
-        self.registry
-            .as_ref()
-            .and_then(|registry| {
-                registry.catalog_model_id(ManagedAccountProvider::Antigravity, model, None)
-            })
-            .unwrap_or_else(|| {
-                let model = model.strip_prefix("antigravity:").unwrap_or(model);
-                model.strip_prefix("models/").unwrap_or(model).to_owned()
-            })
-    }
 
-    /// Release the previous lease before acquiring another account/model pair.
-    pub(crate) fn for_account_model(&self, account: &str, model: &str) -> Self {
-        self.selection
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .current = None;
-        let mut next = self.clone().with_model(model, None);
-        next.pinned_account = Some(account.to_owned());
-        next.selection = Arc::new(Mutex::new(ManagedSelectionState::default()));
-        next
-    }
 
     /// Retry the same provider on an unused account after its own retry loop
     /// has returned an explicit failure, including an SSE prelude rejection.
     pub(crate) fn next_account(&self) -> Option<Self> {
-        if self.pinned_account.is_some() {
-            return None;
-        }
         let current = self.current_selection()?;
         let attempted = self.attempted_accounts();
         if !self
@@ -762,12 +731,11 @@ fn quota_reset_elapsed(quota: &llm_access_core::store::ManagedAccountModelQuota)
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use async_trait::async_trait;
     use llm_access_core::store::{ManagedAccountModelQuota, ManagedAccountProvider};
 
     use super::{
-        ManagedAccountPool, ManagedAccountPoolError, ManagedCredential, ManagedRequestContext,
-        ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
+        ManagedAccountPoolError, ManagedCredential, ManagedRequestContext, ManagedRequestLease,
+        ManagedRequestMetadata, ManagedRouteMetadata,
     };
 
     struct QuotaPool {
@@ -775,8 +743,8 @@ mod tests {
         quotas: HashMap<String, ManagedAccountModelQuota>,
     }
 
-    #[async_trait]
-    impl ManagedAccountPool for QuotaPool {
+
+    impl crate::provider::NativeManagedAccountPool for QuotaPool {
         fn candidates(&self, _: ManagedAccountProvider) -> Vec<ManagedCredential> {
             self.candidates.clone()
         }
@@ -815,7 +783,6 @@ mod tests {
                 selected_team_id: None,
                 refresh_token: None,
                 api_key: None,
-                grok_bot_inference_renewal_credential: None,
                 expires_at_ms: None,
                 issuer: None,
                 client_id: None,
@@ -942,7 +909,6 @@ mod tests {
             access_token: "access-secret".into(),
             refresh_token: Some("refresh-secret".into()),
             api_key: Some("api-secret".into()),
-            grok_bot_inference_renewal_credential: Some("bot-renewal-secret".into()),
             expires_at_ms: Some(1),
             issuer: None,
             client_id: None,
@@ -951,7 +917,7 @@ mod tests {
 
         let rendered = format!("{credential:?}");
         assert!(rendered.contains("has_access_token: true"));
-        for secret in ["access-secret", "refresh-secret", "api-secret", "bot-renewal-secret"] {
+        for secret in ["access-secret", "refresh-secret", "api-secret"] {
             assert!(!rendered.contains(secret));
         }
     }

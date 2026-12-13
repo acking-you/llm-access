@@ -50,16 +50,6 @@ pub(crate) async fn admin_key_matches_provider(
         .is_some_and(|key| key.provider_type == provider_type)
 }
 
-pub(crate) async fn admin_key_provider(
-    state: &HttpState,
-    key_id: &str,
-) -> anyhow::Result<Option<String>> {
-    Ok(state
-        .admin_key_store
-        .get_admin_key(key_id)
-        .await?
-        .map(|key| key.provider_type))
-}
 
 pub(crate) async fn list_account_groups_for_provider(
     store: &dyn core_store::AdminAccountGroupStore,
@@ -260,6 +250,7 @@ pub(crate) fn admin_token() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[cfg(any(test,feature="cursor-providers"))]
 pub(crate) fn ensure_reset_credit_consume_access(
     headers: &HeaderMap,
     peer_addr: Option<SocketAddr>,
@@ -291,6 +282,7 @@ pub(crate) fn ensure_reset_credit_consume_access(
     }
 }
 
+#[cfg(any(test,feature="cursor-providers"))]
 pub(crate) fn reset_credit_actor_fingerprint(
     headers: &HeaderMap,
     expected_admin_token: Option<&str>,
@@ -313,19 +305,6 @@ pub(crate) fn reset_credit_actor_fingerprint(
     }
 }
 
-pub(crate) fn reset_credit_client_ip(
-    headers: &HeaderMap,
-    peer_addr: Option<SocketAddr>,
-) -> Option<String> {
-    let peer_ip = peer_addr?.ip();
-    if peer_ip.is_loopback() {
-        let forwarded = extract_client_ip(headers);
-        if forwarded != "unknown" {
-            return Some(forwarded);
-        }
-    }
-    Some(peer_ip.to_string())
-}
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -397,16 +376,6 @@ pub(crate) fn generate_secret() -> String {
     format!("sfk_{}", uuid::Uuid::new_v4().simple())
 }
 
-pub(crate) fn generate_codex_default_environment() -> core_store::CodexDefaultEnvironment {
-    // The namespace is intentionally random and account-identity-free. It is
-    // model context, not a claim that the upstream account owns a host path.
-    let workspace_name = format!("ws-{}", uuid::Uuid::new_v4().simple());
-    core_store::CodexDefaultEnvironment::virtual_workspace(
-        &workspace_name,
-        DEFAULT_CODEX_ENVIRONMENT_TIMEZONE,
-    )
-    .expect("generated Codex workspace must satisfy the default environment schema")
-}
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -414,19 +383,6 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-pub(crate) fn normalize_codex_client_version(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_CODEX_CLIENT_VERSION_LEN {
-        return None;
-    }
-    if !trimmed
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-    {
-        return None;
-    }
-    Some(trimmed.to_string())
-}
 
 pub(crate) fn normalize_review_queue_query(
     request: ListReviewQueueRequest,
@@ -496,7 +452,7 @@ pub(crate) fn normalize_key_patch(
     } else {
         request.request_min_start_interval_ms.map(Some)
     };
-    validate_codex_request_limit_inputs(
+    validate_request_limit_inputs(
         request_max_concurrency.flatten(),
         request_min_start_interval_ms.flatten(),
     )?;
@@ -517,9 +473,6 @@ pub(crate) fn normalize_key_patch(
             Some(None) => Some(None),
             None => None,
         };
-    let codex_image_standalone_generation_enabled = request
-        .codex_image_standalone_generation_enabled
-        .or(request.codex_image_generation_enabled);
     let kiro_policy_fallback_model = request
         .kiro_policy_fallback_model
         .as_deref()
@@ -552,20 +505,8 @@ pub(crate) fn normalize_key_patch(
         request_min_start_interval_ms,
         moderation_enabled: request.moderation_enabled,
         moderation_fallback_enabled: request.moderation_fallback_enabled,
-        codex_fallback: request
-            .codex_fallback
-            .map(|config| config.normalize().map_err(bad_request))
-            .transpose()?,
-        codex_fast_enabled: request.codex_fast_enabled,
-        codex_fast_mode: request.codex_fast_mode,
-        codex_responses_lite_enabled: request.codex_responses_lite_enabled,
-        codex_strip_encrypted_content: request.codex_strip_encrypted_content,
-        codex_full_request_logging_enabled: request.codex_full_request_logging_enabled,
-        codex_account_rpm_exempt: request.codex_account_rpm_exempt,
-        codex_strict_session_rejection_enabled: request.codex_strict_session_rejection_enabled,
-        codex_image_generation_enabled: request.codex_image_generation_enabled,
-        codex_image_standalone_generation_enabled,
-        codex_image_direct_generation_enabled: request.codex_image_direct_generation_enabled,
+        fallback:request.fallback.map(|cfg|cfg.normalize().map_err(bad_request)).transpose()?,
+        full_request_logging_enabled: request.full_request_logging_enabled,
         kiro_request_validation_enabled: request.kiro_request_validation_enabled,
         kiro_cache_estimation_enabled: request.kiro_cache_estimation_enabled,
         kiro_zero_cache_debug_enabled: request.kiro_zero_cache_debug_enabled,
@@ -616,13 +557,8 @@ pub(crate) fn normalize_route_strategy_input(raw: &str) -> Result<Option<String>
 
 pub(crate) fn validate_provider_type(provider_type: &str) -> Result<(), AdminHttpError> {
     match provider_type {
-        PROVIDER_CODEX
-        | PROVIDER_KIRO
-        | PROVIDER_CURSOR
-        | core_store::PROVIDER_ANTIGRAVITY
-        | core_store::PROVIDER_OPENCODE => Ok(()),
-        _ => Err(bad_request(
-            "provider_type must be `codex`, `kiro`, `cursor`, `antigravity`, or `opencode`",
+        PROVIDER_KIRO | PROVIDER_CURSOR | core_store::PROVIDER_OPENCODE => Ok(()),
+        _ => Err(bad_request("provider_type must be kiro, cursor or opencode",
         )),
     }
 }
@@ -706,31 +642,23 @@ pub(crate) fn validate_rpm_limit(field: &str, value: u64) -> Result<(), AdminHtt
     validate_i64_backed_u64(field, value)
 }
 
-pub(crate) fn validate_codex_request_limit_inputs(
+pub(crate) fn validate_request_limit_inputs(
     request_max_concurrency: Option<u64>,
     request_min_start_interval_ms: Option<u64>,
 ) -> Result<(), AdminHttpError> {
     if let Some(value) = request_max_concurrency {
-        if value == 0 || value > MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY {
+        if value == 0 || value > MAX_KEY_REQUEST_MAX_CONCURRENCY {
             return Err(bad_request("request_max_concurrency is out of range"));
         }
     }
     if let Some(value) = request_min_start_interval_ms {
-        if value > MAX_CODEX_KEY_REQUEST_MIN_START_INTERVAL_MS {
+        if value > MAX_KEY_REQUEST_MIN_START_INTERVAL_MS {
             return Err(bad_request("request_min_start_interval_ms is out of range"));
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_codex_image_generation_max_concurrency(
-    value: u64,
-) -> Result<(), AdminHttpError> {
-    if value == 0 || value > MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY {
-        return Err(bad_request("codex_image_generation_max_concurrency is out of range"));
-    }
-    Ok(())
-}
 
 pub(crate) fn validate_i64_backed_u64(field: &str, value: u64) -> Result<(), AdminHttpError> {
     if value <= i64::MAX as u64 {
@@ -868,5 +796,19 @@ pub(crate) fn internal_error(message: &str) -> AdminHttpError {
     AdminHttpError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: message.to_string(),
+    }
+}
+
+pub(crate) fn admin_key_page_query(query: &AdminKeyListQuery) -> core_store::AdminKeyPageQuery {
+    core_store::AdminKeyPageQuery {
+        search: query.q.clone(),
+        active_only: query.active_only.unwrap_or(false),
+        sort: match query.sort.as_deref() {
+            Some("quota_asc") => core_store::AdminKeySortMode::QuotaAsc,
+            Some("quota_desc") => core_store::AdminKeySortMode::QuotaDesc,
+            Some("usage_asc") => core_store::AdminKeySortMode::UsageAsc,
+            Some("usage_desc") => core_store::AdminKeySortMode::UsageDesc,
+            _ => core_store::AdminKeySortMode::Newest,
+        },
     }
 }

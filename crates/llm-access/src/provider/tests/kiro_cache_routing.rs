@@ -549,15 +549,11 @@ fn cache_scopes_isolate_accounts_models_and_system_prompts() {
 }
 
 #[test]
-fn chat_and_responses_translation_retains_session_metadata_for_kiro() {
+fn responses_translation_retains_session_metadata_for_kiro() {
     use crate::provider::kiro_model::{apply_kiro_session_envelope, resolve_kiro_request_session};
-    let chat = serde_json::json!({"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}],"session_id":"external-chat","root_conversation_id":"root-chat","metadata":{"custom":"kept"}});
-    let (adapted, _) = llm_access_codex::request::adapt_openai_chat_completions_request(
-        chat.as_object().expect("valid test fixture"),
-    )
-    .expect("valid test fixture");
+    let responses = serde_json::json!({"model":"claude-sonnet-4-6","input":[{"role":"user","content":"hello"}],"session_id":"external-chat","root_conversation_id":"root-chat","metadata":{"custom":"kept"}});
     let messages =
-        llm_access_managed_protocol::openai::responses_to_messages(&Value::Object(adapted))
+        llm_access_managed_protocol::openai::responses_to_messages(&responses)
             .expect("valid test fixture");
     let mut raw = serde_json::to_value(messages).expect("valid test fixture");
     raw["max_tokens"] = serde_json::json!(128);

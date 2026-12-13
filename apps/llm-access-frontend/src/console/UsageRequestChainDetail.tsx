@@ -19,7 +19,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     let active = true;
     setLoading(true);
     setRows([event]);
-    void loadRequestChain(chain, event, id => gatewayApi.usageDetail(undefined, id), () => active).then((found) => {
+    void loadRequestChain(chain, event, id => gatewayApi.usageDetail(id), () => active).then((found) => {
       if (!active) return;
       setRows(found);
       setMissing(!found.some(row => row.id === chain.request_usage_event_id));
@@ -58,7 +58,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
             <header>
-              <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.codex_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "Codex 账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
+              <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
               <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>本次 HTTP {text(row.status_code)}</Pill>
             </header>
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}

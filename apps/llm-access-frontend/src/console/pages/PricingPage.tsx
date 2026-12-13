@@ -1,6 +1,7 @@
+import { useConsoleLoad } from "../use-console-load";
 import "./editorial-pages.css";
 import { Pencil, Plus, Save, Trash2 } from "lucide-react";
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useState } from "react";
 import {
   ConfirmDialog,
   ErrorNotice,
@@ -10,12 +11,12 @@ import {
   Pill,
   RefreshButton,
 } from "../components";
-import { gatewayApi } from "../gateway-api";
+import { gatewayApi, isInventoryProvider, type InventoryProvider } from "../gateway-api";
 import type { JsonObject } from "../model";
 import { listAt, numberValue, text } from "../model";
 
 interface PriceDraft {
-  provider: "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
+  provider: InventoryProvider;
   model: string;
   input: string;
   cachedInput: string;
@@ -24,7 +25,7 @@ interface PriceDraft {
 }
 
 const EMPTY_DRAFT: PriceDraft = {
-  provider: "codex",
+  provider: "kiro",
   model: "",
   input: "",
   cachedInput: "",
@@ -50,45 +51,33 @@ export function PricingPage() {
   const [coverageChecked, setCoverageChecked] = useState(false);
   const [draft, setDraft] = useState<PriceDraft>(EMPTY_DRAFT);
   const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setRows(listAt(await gatewayApi.modelPrices(), "prices"));
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
+  const applyPrices = useCallback((data: JsonObject) => {
+    setRows(listAt(data, "prices").filter(row => isInventoryProvider(row.provider_type)));
   }, []);
-
-  useEffect(() => void load(), [load]);
+  const { load, loading, error, setError } = useConsoleLoad(gatewayApi.modelPrices, applyPrices);
 
   const checkCoverage = async () => {
     setCoverageLoading(true);
     setError(null);
     try {
       const entries: Array<{ provider: PriceDraft["provider"]; model: string }> = [];
-      for (const provider of ["antigravity", "cursor"] as const) {
+      {
         let offset = 0;
         for (;;) {
-          const page = await gatewayApi.accounts(provider, `?limit=100&offset=${offset}`);
+          const page = await gatewayApi.accounts("cursor", `?limit=100&offset=${offset}`);
           const accounts = listAt(page, "accounts");
           for (const account of accounts) for (const model of listAt(account.upstream_snapshot, "models")) {
-            entries.push({ provider, model: text(model.model_id, "") });
+            entries.push({ provider: "cursor", model: text(model.model_id, "") });
           }
           if (!page.has_more || accounts.length === 0) break;
           offset += accounts.length;
         }
       }
       for (const model of listAt(await gatewayApi.models(), "models")) entries.push({ provider: "kiro", model: text(model.target_model_id, text(model.model_id, "")) });
-      for (const model of listAt(await gatewayApi.codexModelCatalog(), "models")) entries.push({ provider: "codex", model: text(model.slug, "") });
       setCatalog([...new Map(entries.filter((entry) => entry.model).map((entry) => [`${entry.provider}:${entry.model}`, entry])).values()]);
       setCoverageChecked(true);
     } catch (error) {
@@ -102,7 +91,7 @@ export function PricingPage() {
   const edit = (row: JsonObject) => {
     setEditingKey(`${text(row.provider_type)}:${text(row.model)}`);
     setDraft({
-      provider: text(row.provider_type, "codex") === "kiro" ? "kiro" : text(row.provider_type, "codex") === "cursor" ? "cursor" : text(row.provider_type) === "antigravity" ? "antigravity" : text(row.provider_type) === "opencode" ? "opencode" : "codex",
+      provider: row.provider_type as InventoryProvider,
       model: text(row.model, ""),
       input: priceText(row.input_price_per_million_usd),
       cachedInput: priceText(row.cached_input_price_per_million_usd),
@@ -176,17 +165,15 @@ export function PricingPage() {
 
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
       {success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
-      <InlineNotice tone="info">以上为标准价。Codex gpt-6-astra / gpt-6-sol / gpt-6-luna 按上游返回的服务档位计价：Priority ×2，Flex ×0.5；单次输入超过 272,000 Token 时，该请求全部输入（含缓存）×2、输出 ×1.5。费率叠加，不改变 Key 配额规则；历史未记录缓存写入的数据不追溯拆分。</InlineNotice>
 
-      <InlineNotice tone="info">Antigravity 金额按公开 Token 参考价估算，不代表订阅实际扣款。Gemini Pro 输入超过 200,000 Token 时，整次请求输入 ×2、输出 ×1.5；Gemini 3.6 / 3.7 / 3.8 当前促销参考价截至 2026-12-31。未知单价保持未定价。</InlineNotice>
       {coverageChecked ? <Panel title={`当前账号目录中 ${missingPrices.length} 项未定价`}>
-        <p className="muted">检查 Antigravity、Cursor 账号快照、Kiro 实际路由目标和 Codex 模型注册表（含上游新发布的模型）。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
+        <p className="muted">检查 Cursor 与 Grok Build 的账号快照以及 Kiro 实际路由目标。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
         {missingPrices.length === 0 ? <InlineNotice tone="success">当前目录全部已配置价格。</InlineNotice> : <div className="console-table-wrap"><table className="console-table"><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th className="console-action-col">操作</th></tr></thead><tbody>{missingPrices.map((entry) => <tr key={`${entry.provider}:${entry.model}`}><td>{entry.provider}</td><td className="mono">{entry.model}</td><td><Pill tone="warning">待定价</Pill></td><td className="console-row-actions"><button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft({ ...EMPTY_DRAFT, provider: entry.provider, model: entry.model }); }}>配置价格</button></td></tr>)}</tbody></table></div>}
       </Panel> : null}
 
       <Panel title={editingKey ? `编辑 ${draft.model}` : "新增模型价格"}>
         <form className="console-pricing-form" onSubmit={(event) => void save(event)}>
-          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as "codex" | "kiro" | "cursor" | "antigravity" | "opencode" })}><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></label>
+          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as InventoryProvider })}><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></label>
           <label className="console-form-field"><span>模型 ID</span><input required disabled={editingKey !== null} value={draft.model} placeholder="gpt-5.6-sol" onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
           <label className="console-form-field"><span>非缓存输入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.input} onChange={(event) => setDraft({ ...draft, input: event.target.value })} /></label>
           <label className="console-form-field"><span>缓存读取 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cachedInput} onChange={(event) => setDraft({ ...draft, cachedInput: event.target.value })} /></label>
@@ -206,7 +193,7 @@ export function PricingPage() {
             <tbody>
               {rows.map((row) => (
                 <tr key={`${text(row.provider_type)}:${text(row.model)}`}>
-                  <td><Pill tone={text(row.provider_type) === "codex" ? "info" : "neutral"}>{text(row.provider_type)}</Pill></td>
+                  <td><Pill tone={"neutral"}>{text(row.provider_type)}</Pill></td>
                   <td className="strong mono">{text(row.model)}</td>
                   <td className="num tabular">${priceText(row.input_price_per_million_usd)}</td>
                   <td className="num tabular">${priceText(row.cached_input_price_per_million_usd)}</td>

@@ -1,13 +1,12 @@
 //! Durable Grok reset claims, replay, and allowance propagation barriers.
 
-use async_trait::async_trait;
 use llm_access_core::store::{
-    GrokResetClaim, GrokResetClaimResult, GrokResetCreditStore, GrokResetOutcome, GrokResetUsage,
+    native::GrokResetCreditStore, GrokResetClaim, GrokResetClaimResult, GrokResetOutcome,
+    GrokResetUsage,
 };
 
 use super::PostgresControlRepository;
 
-#[async_trait]
 impl GrokResetCreditStore for PostgresControlRepository {
     async fn claim_grok_reset(
         &self,

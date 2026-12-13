@@ -1,0 +1,21 @@
+[package]
+name = "llm-access-kiro-accounts"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Kiro account status, quotas and scheduling"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+hex = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+llm-access-core = { path = "../llm-access-core", default-features = false }
+llm-access-kiro-wire = { path = "../llm-access-kiro-wire" }

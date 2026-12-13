@@ -1,0 +1,20 @@
+[package]
+name = "llm-access-kiro-responses"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Stateless Responses requests on Kiro’s Messages dispatch path"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+bytes = { workspace = true }
+llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+futures-util = "0.3"
+llm-access-sse = { path = "../llm-access-sse" }
+tokio = { workspace = true, features = ["macros", "rt"] }

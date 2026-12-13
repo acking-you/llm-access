@@ -1,4 +1,4 @@
-//! Codex/Kiro stream record guards and Kiro upstream stream relay.
+//! Kiro stream record guards and upstream stream relay.
 
 use std::{
     collections::HashSet,
@@ -25,7 +25,6 @@ use llm_access_kiro::{
 use tokio::sync::oneshot;
 
 use super::{
-    codex_sse::{missing_codex_usage, record_codex_usage},
     errors::{
         anthropic_json_error, anthropic_json_error_body,
         kiro_events_contain_content_length_exceeded, kiro_prompt_too_long_message,
@@ -58,9 +57,8 @@ use super::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
         capture_error_message, capture_upstream_request_body_json,
     },
-    CodexStreamRecordGuard, KiroPeekedStream, KiroPolicyFallbackPlan, KiroResponseContext,
-    KiroStreamRecordGuard, KiroUsageInputs, KiroUsageRecord, KiroUsageSummary,
-    ProviderUsageMetadata, StreamRecordState,
+    KiroPeekedStream, KiroPolicyFallbackPlan, KiroResponseContext, KiroStreamRecordGuard,
+    KiroUsageInputs, KiroUsageRecord, KiroUsageSummary, ProviderUsageMetadata, StreamRecordState,
 };
 
 /// Keep the downstream SSE connection active while Kiro is producing control
@@ -278,98 +276,6 @@ fn try_kiro_runtime_failure_retry(
         .then_some(delay)
 }
 
-impl CodexStreamRecordGuard {
-    pub(super) fn observe_chunk(&mut self, bytes: &Bytes, event_type: Option<&str>) {
-        self.usage_meta
-            .observe_stream_write(bytes.len(), event_type);
-    }
-
-    pub(super) fn mark_upstream_failure(
-        &mut self,
-        status: StatusCode,
-        message: &str,
-        body: &Bytes,
-    ) {
-        super::codex_observability::event(
-            &mut self.usage_meta,
-            serde_json::json!({
-                "decision":"retry_stopped", "account":self.route.account_name,
-                "reason":"downstream_committed", "status":status.as_u16(),
-            }),
-        );
-        self.status = status;
-        self.state = StreamRecordState::InternalFailure;
-        if body.is_empty() {
-            capture_error_message(&mut self.usage_meta, message);
-        } else {
-            capture_error_bytes(&mut self.usage_meta, body);
-            capture_error_message(&mut self.usage_meta, message);
-        }
-    }
-
-    pub(super) fn mark_completed(&mut self) {
-        if self.state == StreamRecordState::Pending {
-            self.state = StreamRecordState::Completed;
-            self.usage_meta.mark_post_headers_body();
-            self.usage_meta.mark_stream_completed_cleanly();
-        }
-    }
-
-    pub(super) async fn finish_success(mut self) {
-        self.mark_completed();
-        let _ = self.commit_record().await;
-    }
-
-    // Transfer recording ownership before awaiting it. Dropping the response
-    // while storage is pending must neither cancel the write nor start it twice.
-    fn commit_record(&mut self) -> tokio::task::JoinHandle<()> {
-        self.record_committed = true;
-        let control_store = self.control_store.clone();
-        let key = self.key.clone();
-        let prepared = self.prepared.clone();
-        let route = self.route.clone();
-        let status = self.status;
-        let usage = self
-            .usage_collector
-            .usage
-            .clone()
-            .unwrap_or_else(missing_codex_usage);
-        let meta = self.usage_meta.clone();
-        tokio::spawn(async move {
-            if let Err(err) = record_codex_usage(
-                control_store.as_ref(),
-                &key,
-                &prepared,
-                status,
-                &route,
-                usage,
-                &meta,
-            )
-            .await
-            {
-                tracing::warn!(
-                    key_id = %key.key_id,
-                    account = %route.account_name,
-                    error = %err,
-                    "failed to record codex stream usage"
-                );
-            }
-        })
-    }
-}
-impl Drop for CodexStreamRecordGuard {
-    fn drop(&mut self) {
-        if self.record_committed {
-            return;
-        }
-        match self.state {
-            StreamRecordState::Completed => {},
-            StreamRecordState::Pending => self.usage_meta.mark_downstream_disconnect(),
-            StreamRecordState::InternalFailure => self.usage_meta.mark_stream_internal_incomplete(),
-        }
-        self.commit_record();
-    }
-}
 
 impl KiroStreamRecordGuard {
     fn emit_event(&mut self, mut event: SseEvent) -> KiroTurnFrame {

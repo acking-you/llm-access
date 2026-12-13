@@ -1,6 +1,6 @@
 //! Grok's single-use, account-bound weekly allowance reset tokens.
 
-use async_trait::async_trait;
+
 use serde::{Deserialize, Serialize};
 
 /// A reset token granted by Grok's consumer billing service.
@@ -163,35 +163,36 @@ pub enum GrokResetClaimResult {
 }
 
 /// Durable token replay and a cross-process, upstream-account reset barrier.
-#[async_trait]
-pub trait GrokResetCreditStore: Send + Sync {
+
+#[llm_access_erased::erased(GrokResetCreditStore)]
+pub trait NativeGrokResetCreditStore: Send + Sync {
     /// Atomically reserve a token or replay an existing request.
-    async fn claim_grok_reset(
+    fn claim_grok_reset(
         &self,
         claim: &GrokResetClaim,
-    ) -> anyhow::Result<GrokResetClaimResult>;
+    ) -> impl std::future::Future<Output = anyhow::Result<GrokResetClaimResult>> + Send;
     /// Record the outcome of the reserved token.
-    async fn finish_grok_reset(
+    fn finish_grok_reset(
         &self,
         user_id: &str,
         credit_id: &str,
         outcome: GrokResetOutcome,
         message: &str,
-    ) -> anyhow::Result<()>;
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
     /// Release a pending barrier only after a fresh read proves restored
     /// allowance.
-    async fn observe_grok_reset_usage(
+    fn observe_grok_reset_usage(
         &self,
         user_id: &str,
         usage: &GrokResetUsage,
-    ) -> anyhow::Result<()>;
+    ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 }
 
 /// No upstream mutation is permitted without durable storage.
 pub struct EmptyGrokResetCreditStore;
 
-#[async_trait]
-impl GrokResetCreditStore for EmptyGrokResetCreditStore {
+
+impl NativeGrokResetCreditStore for EmptyGrokResetCreditStore {
     /// Atomically reserve a token or replay an existing request.
     async fn claim_grok_reset(&self, _: &GrokResetClaim) -> anyhow::Result<GrokResetClaimResult> {
         anyhow::bail!("Grok reset persistence is not configured")

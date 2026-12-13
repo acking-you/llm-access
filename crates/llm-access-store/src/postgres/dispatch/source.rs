@@ -3,8 +3,7 @@
 use std::sync::{Arc, Weak};
 
 use anyhow::Context;
-use async_trait::async_trait;
-use llm_access_core::store::{PROVIDER_CODEX, PROVIDER_KIRO};
+use llm_access_core::store::PROVIDER_KIRO;
 
 use super::super::PostgresControlRepository;
 use crate::local_dispatch_cache::{AccountAuthRow, DispatchReplica, DispatchSource, TokenPlane};
@@ -23,7 +22,7 @@ impl PostgresDispatchSource {
     }
 }
 
-#[async_trait]
+
 impl DispatchSource for PostgresDispatchSource {
     async fn load_replica(&self) -> anyhow::Result<DispatchReplica> {
         let repo = self
@@ -33,19 +32,16 @@ impl DispatchSource for PostgresDispatchSource {
         repo.load_dispatch_replica_uncached().await
     }
 
-    async fn current_generations(&self) -> anyhow::Result<Option<(i64, i64)>> {
+    async fn current_generation(&self) -> anyhow::Result<Option<i64>> {
         let Some(repo) = self.repo.upgrade() else {
             return Ok(None);
         };
         if repo.request_cache.is_none() {
             return Ok(None);
         }
-        Ok(Some((
-            repo.current_dispatch_generation_checked(PROVIDER_KIRO)
-                .await?,
-            repo.current_dispatch_generation_checked(PROVIDER_CODEX)
-                .await?,
-        )))
+        repo.current_dispatch_generation_checked(PROVIDER_KIRO)
+            .await
+            .map(Some)
     }
 
     async fn load_account_auth(
@@ -85,11 +81,11 @@ impl DispatchSource for PostgresDispatchSource {
     async fn mirror_replica(
         &self,
         replica: &DispatchReplica,
-        generations: (i64, i64),
+        generation: i64,
     ) -> anyhow::Result<()> {
         let Some(repo) = self.repo.upgrade() else {
             return Ok(());
         };
-        repo.mirror_dispatch_replica(replica, generations).await
+        repo.mirror_dispatch_replica(replica, generation).await
     }
 }

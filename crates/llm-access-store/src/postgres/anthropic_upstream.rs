@@ -1,11 +1,10 @@
 //! Direct Anthropic upstream channel store and lightweight usage rollups.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    self as core_store, AdminAnthropicUpstreamChannel, AdminAnthropicUpstreamChannelPatch,
-    AdminAnthropicUpstreamChannelsPage, AdminAnthropicUpstreamModelsStatusUpdate,
-    AdminAnthropicUpstreamProbeTarget, AdminAnthropicUpstreamStore,
+    self as core_store, native::AdminAnthropicUpstreamStore, AdminAnthropicUpstreamChannel,
+    AdminAnthropicUpstreamChannelPatch, AdminAnthropicUpstreamChannelsPage,
+    AdminAnthropicUpstreamModelsStatusUpdate, AdminAnthropicUpstreamProbeTarget,
     AdminAnthropicUpstreamTestStatusUpdate, AdminAnthropicUpstreamUsageRollup, AdminPageRequest,
     AnthropicUpstreamChannelUsageDelta, NewAdminAnthropicUpstreamChannel,
 };
@@ -374,7 +373,6 @@ impl PostgresControlRepository {
     }
 }
 
-#[async_trait]
 impl AdminAnthropicUpstreamStore for PostgresControlRepository {
     async fn list_admin_anthropic_upstream_channels(
         &self,

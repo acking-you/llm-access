@@ -26,10 +26,7 @@ use crate::{
 
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
-mod account_models;
 mod account_stream;
-static ACCOUNT_ROUTE_SEQUENCE: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
 
 #[derive(Clone)]
 pub(super) enum ProviderRequest {
@@ -166,7 +163,6 @@ impl ProviderRequest {
 }
 
 struct Dispatch {
-    account_models: Option<account_models::Plan>,
     active: Arc<dyn Provider>,
     error_policy: crate::error_policy::ErrorPolicy,
     fallback: std::collections::VecDeque<crate::registry::FallbackRoute>,
@@ -196,8 +192,7 @@ impl RecoveryTarget {
 
 impl Dispatch {
     fn exhaust_account_errors(&self) -> bool {
-        self.account_models.is_some()
-            || self
+        self
                 .context
                 .managed_context
                 .as_ref()
@@ -223,31 +218,6 @@ impl Dispatch {
             .active
             .account_retryable_error(classified_status, message)
             && (self.exhaust_account_errors() || replay_safe(message));
-        if let Some(plan) = &mut self.account_models {
-            if !(400..600).contains(&status) {
-                return None;
-            }
-            if !retry_account {
-                plan.skip_model(&self.model, classified_status, &self.context);
-            }
-            let next = plan.select_next(&self.context)?;
-            if let Some(monitor) = &self.context.monitor {
-                monitor.transport_failover(
-                    &self.context.req_id,
-                    self.active.name(),
-                    status,
-                    message,
-                );
-                monitor.account_selected(
-                    &self.context.req_id,
-                    &next.0.current_selection()?.credential.account_name,
-                );
-                monitor.fallback_model_selected(&self.context.req_id, &next.1);
-            }
-            self.context.managed_context = Some(next.0);
-            self.model = next.1;
-            return Some(Arc::clone(&self.active));
-        }
         if !(self.exhaust_account_errors() && (400..600).contains(&status))
             && !retryable(self.error_policy.classify(status, message), message)
         {
@@ -367,7 +337,7 @@ async fn dispatch_inner(
     // Preserve ordinary single-transport timing, errors and streaming.
     let exhaust_accounts = context.managed_context.is_some();
     if (fallback.is_empty() && !exhaust_accounts)
-        || (!request.portable() && provider.name() != "antigravity")
+        || !request.portable()
     {
         return request.call(provider.as_ref(), &model, context).await;
     }
@@ -375,20 +345,6 @@ async fn dispatch_inner(
         monitor.defer_transport_failure(&context.req_id);
     }
     let mut state = Dispatch {
-        account_models: if provider.name() == "antigravity" {
-            context.managed_context.as_ref().map(|managed| {
-                account_models::Plan::new(
-                    managed,
-                    &model,
-                    crate::provider::session_route_rotation(
-                        context.session_id.as_deref(),
-                        ACCOUNT_ROUTE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    ),
-                )
-            })
-        } else {
-            None
-        },
         active: Arc::clone(&provider),
         error_policy: provider.error_policy(),
         fallback: fallback.into(),
@@ -397,35 +353,6 @@ async fn dispatch_inner(
         request,
         recovery_target,
     };
-    if let Some(plan) = &mut state.account_models {
-        match plan.select_next(&state.context) {
-            Some((context, model)) => {
-                if let Some(monitor) = &state.context.monitor {
-                    if let Some(selected) = context.current_selection() {
-                        monitor.account_selected(
-                            &state.context.req_id,
-                            &selected.credential.account_name,
-                        );
-                    }
-                    monitor.model_resolved(&state.context.req_id, &model);
-                }
-                state.context.managed_context = Some(context);
-                state.model = model;
-            },
-            None => {
-                let (status, message) = plan.last_rejection.clone().unwrap_or((
-                    503,
-                    "No Antigravity account has an available model allowance".to_owned(),
-                ));
-                state.commit();
-                return json_error(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                    "overloaded_error",
-                    message,
-                );
-            },
-        }
-    }
     let mut response = state.call(provider).await;
     while !response.status().is_success() {
         if retry_vetoed(&response) {

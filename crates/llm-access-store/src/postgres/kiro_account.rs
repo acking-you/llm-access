@@ -4,14 +4,13 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        self as core_store, AdminKiroAccount, AdminKiroAccountPageQuery, AdminKiroAccountPatch,
-        AdminKiroAccountStore, AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView,
-        AdminKiroStatusCacheUpdate, AdminPageRequest, KiroStatusRefreshTarget, NewAdminKiroAccount,
-        ProviderKiroRoute,
+        self as core_store, native::AdminKiroAccountStore, AdminKiroAccount,
+        AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
+        AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate, AdminPageRequest,
+        KiroStatusRefreshTarget, NewAdminKiroAccount, ProviderKiroRoute,
     },
 };
 
@@ -1405,7 +1404,6 @@ impl PostgresControlRepository {
         self.sync_kiro_credit_balance(account_name).await
     }
 }
-#[async_trait]
 impl AdminKiroAccountStore for PostgresControlRepository {
     async fn list_admin_kiro_accounts(&self) -> anyhow::Result<Vec<AdminKiroAccount>> {
         let rows = self.list_kiro_admin_account_rows().await?;

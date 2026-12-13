@@ -2,13 +2,14 @@
 
 use better_mimalloc_rs::MiMalloc;
 
+#[cfg(feature="duckdb-runtime")]
 const DEFAULT_LOG_FILTER: &str =
     "warn,llm_access=info,llm_access_store=info,llm_usage_journal=info";
 
 #[global_allocator]
 static GLOBAL_MIMALLOC: MiMalloc = MiMalloc;
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 fn main() -> anyhow::Result<()> {
     llm_access::allocator::configure_process_allocator_for_low_rss();
     let _log_guards = llm_access_support::runtime_logging::init_runtime_logging(
@@ -18,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     run()
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 fn run() -> anyhow::Result<()> {
     use std::{
         ffi::OsString,
@@ -179,14 +180,14 @@ fn run() -> anyhow::Result<()> {
     })
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 #[derive(Clone)]
 struct PrimaryMaintenanceHandles {
     duckdb_usage: std::sync::Arc<llm_access_store::duckdb::DuckDbUsageRepository>,
     retention_days: std::sync::Arc<std::sync::RwLock<u64>>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 async fn run_import_forever_with_runtime_config(
     worker: llm_access::usage_worker::ClusterUsageWorker,
     control: std::sync::Arc<dyn llm_access_core::store::AdminConfigStore>,
@@ -233,7 +234,7 @@ async fn run_import_forever_with_runtime_config(
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 async fn run_maintenance_forever(handles: PrimaryMaintenanceHandles) -> anyhow::Result<()> {
     use std::time::{Duration, Instant};
 
@@ -263,7 +264,7 @@ async fn run_maintenance_forever(handles: PrimaryMaintenanceHandles) -> anyhow::
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -271,7 +272,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[cfg(all(test, any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+#[cfg(all(test, feature = "duckdb-runtime"))]
 mod tests {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -387,7 +388,7 @@ mod tests {
     }
 }
 
-#[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+#[cfg(not(feature = "duckdb-runtime"))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("llm-access-usage-worker requires duckdb-runtime")
 }

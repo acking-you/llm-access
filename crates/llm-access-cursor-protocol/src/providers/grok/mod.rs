@@ -13,7 +13,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use async_trait::async_trait;
 use axum::{
     Json,
     body::Body,
@@ -36,7 +35,7 @@ use crate::{
         schema::{CountTokensResponse, MessagesRequest},
     },
     monitor::{MonitorHandle, OpenAiResponsesUsageTracker, provider_usage_details},
-    provider::{ManagedAccountPoolError, ManagedAccountSelection, Provider, RequestContext},
+    provider::{ManagedAccountPoolError, ManagedAccountSelection, RequestContext},
     registry::GROK_MODELS,
 };
 
@@ -312,8 +311,8 @@ impl Default for GrokProvider {
     }
 }
 
-#[async_trait]
-impl Provider for GrokProvider {
+
+impl llm_access_managed_protocol::provider::NativeProvider for GrokProvider {
     fn native_reasoning_prefixes(&self) -> &'static [&'static str] {
         &[translate::reasoning::PREFIX]
     }

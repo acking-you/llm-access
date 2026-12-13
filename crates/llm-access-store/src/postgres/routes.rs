@@ -12,32 +12,23 @@ use std::{
 };
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        self as core_store, AdminCodexAccountStore, AdminKiroAccountStore, AdminKiroCacheView,
-        AdminKiroStatusCacheUpdate, AuthenticatedKey, CodexRouteResolveReport,
-        CodexRouteResolveTiming, KiroRouteResolveReport, KiroRouteResolveTiming,
-        ManagedAccountRoute, ProviderAnthropicUpstreamResolution, ProviderAnthropicUpstreamRoute,
-        ProviderCodexAuthUpdate, ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
-        ProviderRouteStore,
+        self as core_store,
+        native::{AdminKiroAccountStore, ProviderRouteStore},
+        AdminKiroCacheView, AdminKiroStatusCacheUpdate, AuthenticatedKey, KiroRouteResolveReport,
+        KiroRouteResolveTiming, ManagedAccountRoute, ProviderAnthropicUpstreamResolution,
+        ProviderAnthropicUpstreamRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
     },
 };
 
 use super::{
-    cache_convert::proxy_from_cached_option,
-    codex_routing::{
-        codex_cached_error_message, minimal_codex_auth_json_for_access_token,
-        sort_codex_routes_by_cached_quota,
-    },
-    decode::decode_codex_account_settings,
-    elapsed_ms,
-    json::decode_optional_json,
-    proxy_support::resolve_provider_proxy_config_from_context,
-    PostgresControlRepository, ProviderProxyResolutionContext,
+    cache_convert::proxy_from_cached_option, elapsed_ms, json::decode_optional_json,
+    proxy_support::resolve_provider_proxy_config_from_context, PostgresControlRepository,
+    ProviderProxyResolutionContext,
 };
-use crate::records::{KeyRouteConfig, RuntimeConfigRecord};
+use crate::records::KeyRouteConfig;
 
 impl PostgresControlRepository {
     pub(super) async fn resolve_route_account_names(
@@ -163,293 +154,14 @@ impl PostgresControlRepository {
         Ok(resolved)
     }
 }
-#[async_trait]
 impl ProviderRouteStore for PostgresControlRepository {
-    async fn save_codex_file_owner(
-        &self,
-        key_id: &str,
-        file_id: &str,
-        owner: &core_store::CodexFileOwner,
-    ) -> anyhow::Result<()> {
-        let json = serde_json::to_string(owner)?;
-        let affected = self
-            .client
-            .execute(
-                "INSERT INTO llm_codex_file_owners (key_id, file_id, owner_json) VALUES ($1, $2, \
-                 $3::text::jsonb)
-             ON CONFLICT (key_id, file_id) DO UPDATE SET owner_json = EXCLUDED.owner_json
-             WHERE llm_codex_file_owners.owner_json = EXCLUDED.owner_json",
-                &[&key_id, &file_id, &json],
-            )
-            .await?;
-        anyhow::ensure!(affected == 1, "upstream file ownership conflict");
-        Ok(())
-    }
 
-    async fn get_codex_file_owner(
-        &self,
-        key_id: &str,
-        file_id: &str,
-    ) -> anyhow::Result<Option<core_store::CodexFileOwner>> {
-        self.client
-            .query_opt(
-                "SELECT owner_json::text FROM llm_codex_file_owners WHERE key_id = $1 AND file_id \
-                 = $2",
-                &[&key_id, &file_id],
-            )
-            .await?
-            .map(|row| serde_json::from_str(&row.get::<_, String>(0)).map_err(Into::into))
-            .transpose()
-    }
 
-    async fn resolve_codex_route(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(self
-            .resolve_codex_route_candidates(key)
-            .await?
-            .into_iter()
-            .next())
-    }
 
-    async fn resolve_codex_route_candidates(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        Ok(self.resolve_codex_route_report(key).await?.routes)
-    }
 
-    async fn resolve_codex_route_candidates_for_limit(
-        &self,
-        key: &AuthenticatedKey,
-        limit_id: Option<&str>,
-    ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        Ok(self
-            .resolve_codex_route_report_for_limit(key, limit_id)
-            .await?
-            .routes)
-    }
 
-    async fn resolve_codex_route_report(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<CodexRouteResolveReport> {
-        self.resolve_codex_route_report_for_limit(key, None).await
-    }
 
-    /// API: in-process replica. Other processes: Valkey snapshot/views, then
-    /// a bounded SQL fallback on stampede/timeout. Candidate *loading* only.
-    async fn resolve_codex_route_report_for_limit(
-        &self,
-        key: &AuthenticatedKey,
-        limit_id: Option<&str>,
-    ) -> anyhow::Result<CodexRouteResolveReport> {
-        if let Some(cache) = self.local_dispatch() {
-            return Ok(cache.resolve_codex(key, limit_id));
-        }
-        let total_started = Instant::now();
-        let mut timing = CodexRouteResolveTiming::default();
-        let Some(snapshot) = self
-            .load_codex_request_snapshot_cached(&key.key_id, &mut timing)
-            .await?
-        else {
-            timing.total_ms = elapsed_ms(total_started);
-            return Ok(CodexRouteResolveReport {
-                routes: Vec::new(),
-                timing,
-            });
-        };
-        if snapshot.key.provider_type != core_store::PROVIDER_CODEX {
-            timing.total_ms = elapsed_ms(total_started);
-            return Ok(CodexRouteResolveReport {
-                routes: Vec::new(),
-                timing,
-            });
-        }
-        let route_strategy_at_event = match snapshot.route_strategy.as_str() {
-            "fixed" => RouteStrategy::Fixed,
-            _ => RouteStrategy::Auto,
-        };
-        let account_group_id_at_event = snapshot.account_group_id_at_event.clone();
-        let codex_status = self.load_codex_rate_limit_status_cached().await?;
-        let status_by_account = codex_status
-            .as_ref()
-            .map(|status| {
-                status
-                    .accounts
-                    .iter()
-                    .cloned()
-                    .map(|account| (account.name.clone(), account))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        let views_by_name = self
-            .load_codex_account_views_cached(&snapshot.selected_account_names, &mut timing)
-            .await?;
-        let route_weight_tiers = views_by_name
-            .iter()
-            .map(|(name, view)| (name.clone(), view.route_weight_tier.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mut routes = Vec::new();
-        for account_name in snapshot.selected_account_names {
-            let Some(view) = views_by_name.get(&account_name).cloned() else {
-                continue;
-            };
-            if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
-                continue;
-            }
-            let minimal_auth_json =
-                minimal_codex_auth_json_for_access_token(view.access_token.as_deref());
-            let cached_error_message = codex_cached_error_message(
-                &account_name,
-                view.last_error.as_deref(),
-                view.last_refresh_at_ms,
-                view.auth_refresh_enabled,
-                &minimal_auth_json,
-                &status_by_account,
-            );
-            routes.push(ProviderCodexRoute {
-                rpm_identity: view
-                    .account_id
-                    .clone()
-                    .unwrap_or_else(|| view.account_name.clone()),
-                account_name: view.account_name,
-                installation_id: view.installation_id,
-                account_group_id_at_event: account_group_id_at_event.clone(),
-                route_strategy_at_event,
-                auth_json: String::new(),
-                map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
-                auth_refresh_enabled: view.auth_refresh_enabled,
-                default_environment: view.default_environment,
-                session_capacity: view.session_capacity,
-                moderation_enabled: snapshot.moderation_enabled,
-                codex_fast_enabled: snapshot.codex_fast_enabled,
-                codex_fast_mode: snapshot.codex_fast_mode,
-                codex_strict_session_rejection_enabled: snapshot
-                    .codex_strict_session_rejection_enabled,
-                codex_image_generation_enabled: snapshot.codex_image_generation_enabled,
-                codex_image_direct_generation_enabled: snapshot
-                    .codex_image_direct_generation_enabled,
-                request_max_concurrency: snapshot.request_max_concurrency,
-                request_min_start_interval_ms: snapshot.request_min_start_interval_ms,
-                account_request_max_concurrency: view.request_max_concurrency,
-                account_request_rpm_limit: view.request_rpm_limit,
-                account_request_min_start_interval_ms: view.request_min_start_interval_ms,
-                account_codex_fast_enabled: view.codex_fast_enabled,
-                account_codex_image_generation_enabled: view.codex_image_generation_enabled,
-                account_codex_image_generation_max_concurrency: view
-                    .codex_image_generation_max_concurrency,
-                cached_error_message,
-                proxy: proxy_from_cached_option(view.proxy),
-            });
-        }
-        let runtime_config = RuntimeConfigRecord {
-            codex_weight_free: snapshot.codex_weight_free,
-            codex_weight_plus: snapshot.codex_weight_plus,
-            codex_weight_pro5x: snapshot.codex_weight_pro5x,
-            codex_weight_pro20x: snapshot.codex_weight_pro20x,
-            ..RuntimeConfigRecord::default()
-        };
-        sort_codex_routes_by_cached_quota(
-            &mut routes,
-            codex_status.as_ref(),
-            &runtime_config,
-            &route_weight_tiers,
-            limit_id,
-        );
-        timing.candidate_count = routes.len() as u64;
-        timing.total_ms = elapsed_ms(total_started);
-        Ok(CodexRouteResolveReport {
-            routes,
-            timing,
-        })
-    }
 
-    async fn resolve_codex_account_route(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        if let Some(cache) = self.local_dispatch() {
-            if let Some(route) = cache.direct_codex_route(account_name) {
-                return Ok(Some(route));
-            }
-            // Tokens are the only evictable entries. A point refill also
-            // repairs a cold/missing account view before OAuth or dispatch.
-            self.apply_local_codex_account(account_name).await;
-            return Ok(cache.direct_codex_route(account_name));
-        }
-        if self.request_cache.is_none() {
-            return self.resolve_admin_codex_account_route(account_name).await;
-        }
-        let Some(view) = self
-            .load_codex_account_views_cached(
-                &[account_name.to_string()],
-                &mut CodexRouteResolveTiming::default(),
-            )
-            .await?
-            .remove(account_name)
-        else {
-            return Ok(None);
-        };
-        if view.status != core_store::KEY_STATUS_ACTIVE || view.routing_error.is_some() {
-            return Ok(None);
-        }
-        let Some(auth) = self.load_codex_account_auth_cached(account_name).await? else {
-            return Ok(None);
-        };
-        let status_by_account = self
-            .load_codex_rate_limit_status_cached()
-            .await?
-            .map(|status| {
-                status
-                    .accounts
-                    .into_iter()
-                    .map(|account| (account.name.clone(), account))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        let cached_error_message = codex_cached_error_message(
-            account_name,
-            view.last_error.as_deref(),
-            view.last_refresh_at_ms,
-            view.auth_refresh_enabled,
-            &auth.auth_json,
-            &status_by_account,
-        );
-        Ok(Some(ProviderCodexRoute {
-            rpm_identity: view
-                .account_id
-                .clone()
-                .unwrap_or_else(|| view.account_name.clone()),
-            account_name: view.account_name,
-            installation_id: view.installation_id,
-            account_group_id_at_event: None,
-            route_strategy_at_event: RouteStrategy::Auto,
-            auth_json: auth.auth_json,
-            map_gpt53_codex_to_spark: view.map_gpt53_codex_to_spark,
-            auth_refresh_enabled: view.auth_refresh_enabled,
-            default_environment: view.default_environment,
-            session_capacity: view.session_capacity,
-            moderation_enabled: true,
-            codex_fast_enabled: true,
-            codex_fast_mode: core_store::CodexFastMode::Passthrough,
-            codex_strict_session_rejection_enabled: false,
-            codex_image_generation_enabled: true,
-            codex_image_direct_generation_enabled: false,
-            request_max_concurrency: None,
-            request_min_start_interval_ms: None,
-            account_request_max_concurrency: view.request_max_concurrency,
-            account_request_rpm_limit: view.request_rpm_limit,
-            account_request_min_start_interval_ms: view.request_min_start_interval_ms,
-            account_codex_fast_enabled: view.codex_fast_enabled,
-            account_codex_image_generation_enabled: view.codex_image_generation_enabled,
-            account_codex_image_generation_max_concurrency: view
-                .codex_image_generation_max_concurrency,
-            cached_error_message,
-            proxy: proxy_from_cached_option(view.proxy),
-        }))
-    }
 
     async fn resolve_cursor_route_candidates(
         &self,
@@ -874,7 +586,6 @@ impl ProviderRouteStore for PostgresControlRepository {
                 last_refresh_at_ms: record.last_refresh_at_ms,
                 profile_arn: record.profile_arn.clone(),
                 user_id: record.user_id.clone(),
-                account_id: record.account_id.clone(),
             });
         }
         self.write_through_account_auth(
@@ -887,102 +598,7 @@ impl ProviderRouteStore for PostgresControlRepository {
         Ok(())
     }
 
-    async fn save_codex_auth_update(&self, update: ProviderCodexAuthUpdate) -> anyhow::Result<()> {
-        let Some(mut record) = self.get_codex_account_row(&update.account_name).await? else {
-            anyhow::bail!("codex account `{}` is not configured", update.account_name);
-        };
-        let previous_principal_id = core_store::codex_auth_principal_id(&record.auth_json);
-        record.auth_json = update.auth_json.clone();
-        if update.account_id.is_some() {
-            record.account_id = update.account_id.clone();
-        }
-        record.status = update.status.clone();
-        record.last_refresh_at_ms = Some(update.refreshed_at_ms);
-        record.last_error = update.last_error.clone();
-        record.updated_at_ms = update.refreshed_at_ms;
-        let changed = self
-            .client
-            .execute(
-                "UPDATE llm_codex_accounts SET auth_json = $2::jsonb, account_id = $3,
-                status = $4, last_refresh_at_ms = $5, last_error = $6, updated_at_ms = $5
-             WHERE account_name = $1 AND auth_json = $7::jsonb",
-                &[
-                    &record.account_name,
-                    &record.auth_json,
-                    &record.account_id,
-                    &record.status,
-                    &record.updated_at_ms,
-                    &record.last_error,
-                    &update.expected_auth_json,
-                ],
-            )
-            .await?;
-        if changed == 0 {
-            anyhow::bail!("Codex OAuth changed while refreshing credentials");
-        }
-        if let Some(cache) = self.local_dispatch() {
-            cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
-                provider: core_store::PROVIDER_CODEX,
-                account_name: record.account_name.clone(),
-                auth_json: record.auth_json.clone(),
-                updated_at_ms: record.updated_at_ms,
-                status: record.status.clone(),
-                last_error: record.last_error.clone(),
-                last_refresh_at_ms: record.last_refresh_at_ms,
-                profile_arn: None,
-                user_id: None,
-                account_id: record.account_id.clone(),
-            });
-        }
-        let mut principal_ids = previous_principal_id.into_iter().collect::<Vec<_>>();
-        if let Some(principal_id) = core_store::codex_auth_principal_id(&record.auth_json) {
-            principal_ids.push(principal_id);
-        }
-        self.invalidate_codex_principal_cache(&principal_ids).await;
-        self.write_through_account_auth(
-            core_store::PROVIDER_CODEX,
-            &record.account_name,
-            &record.auth_json,
-            record.updated_at_ms,
-        )
-        .await;
-        Ok(())
-    }
 
-    async fn set_codex_account_auto_refresh_enabled(
-        &self,
-        account_name: &str,
-        enabled: bool,
-        updated_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        let Some(mut record) = self.get_codex_account_row(account_name).await? else {
-            anyhow::bail!("codex account `{account_name}` is not configured");
-        };
-        let mut settings = decode_codex_account_settings(&record.settings_json)?;
-        if settings.auth_refresh_enabled == enabled {
-            return Ok(());
-        }
-        settings.auth_refresh_enabled = enabled;
-        record.settings_json =
-            serde_json::to_string(&settings).context("serialize postgres codex settings")?;
-        record.updated_at_ms = updated_at_ms;
-        self.client
-            .execute(
-                "UPDATE llm_codex_accounts SET settings_json =
-            jsonb_set(settings_json, '{auth_refresh_enabled}', to_jsonb($2::boolean)),
-            updated_at_ms = $3 WHERE account_name = $1",
-                &[&account_name, &enabled, &updated_at_ms],
-            )
-            .await?;
-        if let Some(cache) = self.local_dispatch() {
-            cache.apply_codex_auth_refresh_enabled(&record.account_name, enabled, updated_at_ms);
-        }
-        self.invalidate_account_cache(core_store::PROVIDER_CODEX, &record.account_name)
-            .await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
-        Ok(())
-    }
 
     async fn mark_kiro_account_quota_exhausted(
         &self,
@@ -1028,6 +644,7 @@ fn has_terminal_kiro_auth_error(account_error: Option<&str>, cache_error: Option
         .flatten()
         .any(core_store::kiro_error_is_auth_401)
 }
+
 
 #[cfg(test)]
 mod tests {

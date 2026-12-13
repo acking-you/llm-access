@@ -143,7 +143,7 @@ Local gates:
 
 ```sh
 cargo test -p llm-access -p llm-access-kiro -p llm-access-store \
-  -p llm-access-codex-image --locked --jobs 4
+  -p llm-access-kiro-responses --locked --jobs 4
 cargo clippy -p llm-access -p llm-access-kiro --all-targets \
   --locked --jobs 4 -- -D warnings
 ```

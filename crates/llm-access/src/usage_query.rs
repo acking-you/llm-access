@@ -1,7 +1,7 @@
 //! Reusable usage query JSON contract for API and worker routes.
 
 #![cfg_attr(
-    not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")),
+    not(feature = "duckdb-runtime"),
     allow(dead_code, reason = "the API binary builds usage routes without an embedded DuckDB")
 )]
 
@@ -14,7 +14,6 @@ use axum::{
     Json,
 };
 use llm_access_core::{
-    provider::ProviderType,
     store::{
         KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
         UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind, UsageMetricsQuery,
@@ -571,8 +570,8 @@ fn normalize_usage_query(
         .or(request.provider_type.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if provider_type.is_some_and(|value| ProviderType::from_storage_str(value).is_none()) {
-        return Err("provider_type must be `codex`, `kiro`, `cursor`, `antigravity`, or `opencode`");
+    if provider_type.is_some_and(|value| !matches!(value, "kiro" | "cursor" | "opencode")) {
+        return Err("provider_type must be `kiro`, `cursor`, or `opencode`");
     }
     let (start_ms, end_ms) = normalize_usage_time_range(request.start_ms, request.end_ms);
     let source = match request
@@ -821,7 +820,7 @@ impl From<&UsageEvent> for AdminUsageEventView {
             same_account_retry_count: value.retry.same_account_retry_count,
             same_account_retry_delay_ms: value.retry.same_account_retry_delay_ms,
             same_account_retry_reasons: value.retry.same_account_retry_reasons.clone(),
-            routing_diagnostics_json: value.routing_diagnostics_json.clone(),
+            routing_diagnostics_json: value.routing_diagnostics_json.as_deref().map(public_diagnostics),
             endpoint: value.endpoint.clone(),
             model: value.model.clone(),
             mapped_model: value.mapped_model.clone(),
@@ -847,6 +846,27 @@ impl From<&UsageEvent> for AdminUsageEventView {
             created_at: value.created_at_ms,
         }
     }
+}
+
+// Older journals used one provider's name for the shared request chain.
+// Translate only the diagnostic keys. Recorded payloads are immutable.
+fn public_diagnostics(json: &str) -> String {
+    if !json.contains("codex_request_chain") && !json.contains("codex_key_route") {
+        return json.to_owned();
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return json.to_owned();
+    };
+    if let Some(fields) = value.as_object_mut() {
+        for (old, new) in
+            [("codex_request_chain", "request_chain"), ("codex_key_route", "kiro_key_route")]
+        {
+            if let Some(entry) = fields.remove(old) {
+                fields.entry(new).or_insert(entry);
+            }
+        }
+    }
+    value.to_string()
 }
 
 fn diagnostics_i32(value: &UsageEvent, path: &[&str]) -> Option<i32> {
@@ -1061,11 +1081,11 @@ mod tests {
                 status_code: Some(524),
                 ..ListUsageEventsRequest::default()
             },
-            Some("codex"),
+            Some("kiro"),
         )
         .expect("filters should normalize");
 
-        assert_eq!(query.provider_type.as_deref(), Some("codex"));
+        assert_eq!(query.provider_type.as_deref(), Some("kiro"));
         assert_eq!(query.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(query.account_name.as_deref(), Some("account-a"));
         assert_eq!(query.endpoint.as_deref(), Some("/v1/responses"));
@@ -1082,7 +1102,7 @@ mod tests {
 
     #[test]
     fn shared_usage_queries_preserve_provider_filter_and_fixed_routes_keep_their_scope() {
-        for provider in ["codex", "kiro", "cursor", "antigravity"] {
+        for provider in ["kiro", "cursor", "opencode"] {
             let request = || ListUsageEventsRequest {
                 provider_type: Some(format!(" {provider} ")),
                 ..ListUsageEventsRequest::default()

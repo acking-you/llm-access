@@ -552,19 +552,20 @@ mod tests {
             ),
         ] {
             let mut blocks = Vec::new();
+            let foreign=llm_access_support::provider_replay::encode(llm_access_support::provider_replay::Source::Grok, &json!({"type":"reasoning","id":"rs_x","summary":[],"encrypted_content":"opaque"})).expect("foreign reasoning");
             blocks.extend(native);
             blocks.extend([
-                json!({"type":"redacted_thinking","data":"ag_call_v1:opaque"}),
-                json!({"type":"redacted_thinking","data":"ag_search_v1:opaque"}),
-                json!({"type":"text","text":"ag_call_v1:visible user data"}),
-                json!({"type":"tool_use","id":"call_1","name":"lookup","input":{"data":"ag_call_v1:argument"}}),
+                json!({"type":"redacted_thinking","data":foreign}),
+                json!({"type":"redacted_thinking","data":foreign}),
+                json!({"type":"text","text":"grok_reasoning_v1:visible user data"}),
+                json!({"type":"tool_use","id":"call_1","name":"lookup","input":{"data":"grok_reasoning_v1:argument"}}),
             ]);
             let req: MessagesRequest = serde_json::from_value(json!({
                 "model":"claude-opus-5","max_tokens":128,
                 "messages":[
                     {"role":"user","content":"Look this up."},
                     {"role":"assistant","content":blocks},
-                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"ag_search_v1:tool output"}]}
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"grok_reasoning_v1:tool output"}]}
                 ]
             })).expect("valid Messages request");
             let normalized = normalize_request(&req).expect("cross-provider history");
@@ -587,12 +588,12 @@ mod tests {
                 .expect("serializable native request");
             let assistant = &wire["history"][1]["assistantResponseMessage"];
             assert_eq!(assistant["reasoningContent"], expected_reasoning);
-            assert_eq!(assistant["content"], "ag_call_v1:visible user data");
-            assert_eq!(assistant["toolUses"][0]["input"]["data"], "ag_call_v1:argument");
+            assert_eq!(assistant["content"], "grok_reasoning_v1:visible user data");
+            assert_eq!(assistant["toolUses"][0]["input"]["data"], "grok_reasoning_v1:argument");
             let result = &wire["currentMessage"]["userInputMessage"]["userInputMessageContext"]
                 ["toolResults"][0];
             assert_eq!(result["toolUseId"], "call_1");
-            assert_eq!(result["content"][0]["text"], "ag_search_v1:tool output");
+            assert_eq!(result["content"][0]["text"], "grok_reasoning_v1:tool output");
         }
     }
 }

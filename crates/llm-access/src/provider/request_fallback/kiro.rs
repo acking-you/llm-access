@@ -3,7 +3,6 @@ use super::{
     super::{
         moderation_fallback::{
             dispatch_moderation_fallback, ModerationFallbackConfig, ModerationFallbackInput,
-            ModerationFallbackResponseAdapter,
         },
         usage_meta::merge_routing_diagnostics_json,
         ProviderUsageMetadata,
@@ -160,7 +159,7 @@ pub(super) async fn dispatch(
     deps: ProviderDispatchDeps,
     automatic: AutomaticRequest,
 ) -> Response {
-    key.codex_fallback.enabled = true;
+    key.fallback.enabled = true;
     let Some(permit) = automatic.kiro_permit.lock().clone() else {
         return super::super::kiro_error::kiro_json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -204,9 +203,8 @@ pub(super) async fn dispatch(
     .with_request_activity(deps.request_activity.clone(), &key.key_id);
     merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
     merge_routing_diagnostics_json(&mut meta, &json!({
-        "codex_request_chain":automatic.chain,
-        "codex_key_route":{"mode":"model_chain", "trigger":"kiro_primary_error", "gateway_moderation":"checked_at_kiro_entry"},
-        "kiro_key_route":{"mode":"model_chain", "trigger":"kiro_primary_error"},
+        "request_chain":automatic.chain,
+        "kiro_key_route":{"mode":"model_chain", "trigger":"kiro_primary_error", "gateway_moderation":"checked_at_kiro_entry"},
         "special_request_type":"kiro_key_fallback",
     }).to_string());
     let mut fallback =
@@ -226,7 +224,6 @@ pub(super) async fn dispatch(
         request_headers: parts.headers,
         client_body: body.clone(),
         body,
-        response_adapter: ModerationFallbackResponseAdapter::Passthrough,
         config: fallback,
         capture_success_details,
         permit,

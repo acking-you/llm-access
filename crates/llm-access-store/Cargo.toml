@@ -9,31 +9,20 @@ workspace = true
 
 [features]
 default = ["duckdb-prebuilt"]
-# Preferred release path: use libduckdb-sys' non-bundled build script path.
-# The workspace Cargo config sets DUCKDB_DOWNLOAD_LIB=1 so libduckdb is fetched
-# from DuckDB GitHub releases instead of compiling DuckDB C++ locally.
-duckdb-prebuilt = ["duckdb-runtime"]
-duckdb-bundled = ["duckdb-runtime", "duckdb/bundled"]
-duckdb-runtime = ["dep:duckdb"]
+duckdb-prebuilt = ["duckdb-runtime", "llm-access-analytics/duckdb-prebuilt"]
+duckdb-bundled = ["duckdb-runtime", "llm-access-analytics/duckdb-bundled"]
+duckdb-runtime = ["llm-access-analytics/duckdb-runtime"]
 
 [dependencies]
+llm-access-analytics = { path = "../llm-access-analytics", default-features = false }
+llm-access-valkey = { path = "../llm-access-valkey" }
+llm-access-dispatch = { path = "../llm-access-dispatch" }
+llm-access-store-model = { path = "../llm-access-store-model" }
 anyhow = { workspace = true }
-arc-swap = { workspace = true }
-async-trait = { workspace = true }
-chrono = { workspace = true }
-duckdb = { version = "1.10505.0", optional = true }
-flate2 = "1.1"
 hashbrown = { workspace = true }
-llm-access-core = { path = "../llm-access-core" }
-llm-access-kiro = { path = "../llm-access-kiro" }
+llm-access-core = { path = "../llm-access-core", default-features = false, features = ["moderation"] }
 llm-access-migrations = { path = "../llm-access-migrations" }
-llm-usage-journal = { path = "../llm-usage-journal" }
-lru = { workspace = true }
-native-tls = "0.2"
-parking_lot = { workspace = true }
-postgres = "0.19"
-postgres-native-tls = "0.5"
-redis = { workspace = true }
+llm-usage-wire = { path = "../llm-usage-wire" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

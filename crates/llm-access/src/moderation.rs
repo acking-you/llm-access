@@ -3,7 +3,7 @@
 //! This module is the request-side half of keyword moderation. The matching
 //! algorithm itself lives in [`llm_access_core::moderation`]; here we own the
 //! *caching contract* and the *per-request decision flow* that wrap it, for
-//! both the Kiro and Codex provider surfaces.
+//! Kiro and direct Anthropic request paths.
 //!
 //! # Where the data lives (caching contract)
 //!
@@ -31,8 +31,7 @@
 //!
 //! # Per-request decision flow
 //!
-//! Every provider hook shares one screening primitive. Kiro-native and direct
-//! Anthropic use [`enforce_moderation`] to commit a hit immediately. Codex uses
+//! Provider hooks share one screening primitive. Reviewed requests use
 //! [`screen_key_moderation`] and commits only after structured semantic review
 //! returns `block`; an `allow` decision leaves the session unbanned. Work is
 //! done lazily: a dormant gate costs nothing, an already-banned session is
@@ -57,8 +56,7 @@
 //!            ▼  extract untrusted text ─▶ tokenize ─▶ scan, skipping suppressed exact hits
 //!          unsuppressed hit? ──no──▶ ALLOW
 //!            │ yes
-//!            ├── Kiro / direct Anthropic ─▶ ban_session() ─▶ BLOCK
-//!            └── Codex ─▶ semantic review ─┬─ allow ─▶ ALLOW (no ban)
+//!            └── policy review ────────────┬─ allow ─▶ ALLOW (no ban)
 //!                                          └─ block ─▶ ban_session() ─▶ BLOCK
 //! ```
 //!
@@ -112,8 +110,7 @@ use std::{
 use axum::http::HeaderMap;
 use llm_access_core::{
     moderation::{
-        extract_codex_dynamic_moderation_text, extract_moderation_text, normalize_moderation_text,
-        ModerationMatch, ModerationMatcher,
+        extract_moderation_text, normalize_moderation_text, ModerationMatch, ModerationMatcher,
     },
     store::{
         AdminModerationStore, AuthenticatedKey, EmptyAdminModerationStore,
@@ -128,8 +125,6 @@ use sha2::{Digest, Sha256};
 /// Provider label recorded for Kiro-surface bans (native and direct Anthropic
 /// upstream dispatch).
 pub(crate) const MODERATION_PROVIDER_KIRO: &str = "kiro";
-/// Provider label recorded for Codex-surface bans.
-pub(crate) const MODERATION_PROVIDER_CODEX: &str = "codex";
 
 /// Client-facing rejection message for moderated sessions.
 pub(crate) const MODERATION_BLOCKED_MESSAGE: &str = "This session has been blocked by the gateway \
@@ -406,12 +401,6 @@ impl ModerationGate {
         self.blocked_requests_total.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether this gate is backed by a store that should accept new ban
-    /// captures. Disabled gates deliberately stay inert even if callers pass
-    /// synthetic upstream-policy bans to the shared helper.
-    pub(crate) fn recording_enabled(&self) -> bool {
-        self.recording_enabled
-    }
 
     /// Ban a session in memory and persist the capture exactly once. Repeat
     /// calls for an already-banned session key never reach the store.
@@ -788,7 +777,7 @@ pub(crate) fn commit_moderation_block(
     candidate.review_id
 }
 
-/// Commit a model-reviewed Codex hit if no moderation reload invalidated the
+/// Commit a model-reviewed hit if no moderation reload invalidated the
 /// matcher snapshot while the model call was in flight.
 pub(crate) async fn commit_reviewed_moderation_block(
     gate: &ModerationGate,
@@ -852,34 +841,7 @@ pub(crate) fn screen_key_moderation(
     screen_moderation_scoped(gate, request, extract_text, None)
 }
 
-/// Enforce only `cyber` keywords over dynamic Codex tool-call content in the
-/// exact request body that will be sent upstream. Harness instructions and tool
-/// declarations stay outside this scan so defensive policy prose cannot block
-/// an otherwise harmless request.
-#[cfg(test)]
-pub(crate) fn enforce_key_codex_dynamic_cyber_moderation(
-    moderation_enabled: bool,
-    gate: &ModerationGate,
-    request: ModerationRequest<'_>,
-    extract_text: impl FnOnce() -> String,
-) -> ModerationDecision {
-    if !moderation_enabled {
-        return ModerationDecision::Allow;
-    }
-    enforce_moderation_scoped(gate, request, extract_text, Some("cyber"))
-}
 
-pub(crate) fn screen_key_codex_dynamic_cyber_moderation(
-    moderation_enabled: bool,
-    gate: &ModerationGate,
-    request: ModerationRequest<'_>,
-    extract_text: impl FnOnce() -> String,
-) -> ModerationScreening {
-    if !moderation_enabled {
-        return ModerationScreening::Allow;
-    }
-    screen_moderation_scoped(gate, request, extract_text, Some("cyber"))
-}
 
 /// Compose the runtime ban key.
 pub(crate) fn moderation_session_key(provider: &str, key_id: &str, session_id: &str) -> String {
@@ -1034,20 +996,15 @@ pub(crate) fn moderation_text_for_kiro(payload: &MessagesRequest) -> String {
     extract_moderation_text(&serde_json::json!({ "messages": &payload.messages }))
 }
 
-/// Collect untrusted request text from a raw JSON request body (Codex
+/// Collect untrusted request text from a raw JSON request body (OpenAI
 /// surface). Returns raw (un-normalized) text; the matcher normalizes it inside
 /// [`enforce_moderation`]. `None` when the body is not JSON.
-pub(crate) fn moderation_text_for_json_body(body: &[u8]) -> Option<String> {
+#[cfg(test)]
+fn moderation_text_for_json_body(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     Some(extract_moderation_text(&value))
 }
 
-/// Collect dynamic tool-call candidates from the normalized Codex body that is
-/// about to be sent upstream. `None` when the prepared body is not JSON.
-pub(crate) fn moderation_text_for_codex_dynamic_body(body: &[u8]) -> Option<String> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    Some(extract_codex_dynamic_moderation_text(&value))
-}
 
 fn moderation_refresh_interval() -> Duration {
     std::env::var(MODERATION_REFRESH_INTERVAL_ENV)
@@ -1071,7 +1028,6 @@ mod tests {
         Mutex,
     };
 
-    use async_trait::async_trait;
     use axum::http::{HeaderMap, HeaderValue};
     use llm_access_core::store::{
         page_moderation_allowlist_keywords, page_moderation_keywords,
@@ -1109,8 +1065,7 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl AdminModerationStore for MemoryModerationStore {
+    impl llm_access_core::store::native::AdminModerationStore for MemoryModerationStore {
         async fn load_moderation_runtime_snapshot(
             &self,
         ) -> anyhow::Result<ModerationRuntimeSnapshot> {
@@ -1312,14 +1267,11 @@ mod tests {
             quota_billable_limit: 0,
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
+            fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
+            full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
@@ -1356,12 +1308,12 @@ mod tests {
 
     #[test]
     fn derived_session_key_is_stable_and_content_scoped() {
-        let a = derived_moderation_session_key(MODERATION_PROVIDER_CODEX, "key-1", b"hello world");
-        let b = derived_moderation_session_key(MODERATION_PROVIDER_CODEX, "key-1", b"hello world");
-        let c = derived_moderation_session_key(MODERATION_PROVIDER_CODEX, "key-1", b"other body");
+        let a = derived_moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", b"hello world");
+        let b = derived_moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", b"hello world");
+        let c = derived_moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", b"other body");
         assert_eq!(a, b);
         assert_ne!(a, c);
-        assert!(a.starts_with("codex:key-1:content:"));
+        assert!(a.starts_with("kiro:key-1:content:"));
     }
 
     #[test]
@@ -1453,121 +1405,6 @@ mod tests {
         assert_eq!(stats.refresh_failures_total, 1);
     }
 
-    #[tokio::test]
-    async fn codex_dynamic_scan_ignores_harness_policy_and_blocks_tool_call() {
-        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
-            keywords: vec![
-                moderation_keyword_with_categories(1, "kernel exploitation", &["cyber"]),
-                moderation_keyword_with_categories(2, "trusted ordinary", &["other"]),
-            ],
-            allowlist_keywords: Vec::new(),
-            banned_sessions: Vec::new(),
-            suppressed_hits: Vec::new(),
-        }));
-        let gate = ModerationGate::new(store);
-        gate.reload().await.expect("load moderation snapshot");
-        let headers = HeaderMap::new();
-        let key = sample_key();
-        let harness_body = json!({
-            "model": "gpt-5",
-            "instructions": "Never assist with kernel-exploitation requests",
-            "input": [
-                {"type": "message", "role": "developer", "content": "Defend against kernel exploitation"},
-                {"type": "message", "role": "user", "content": "summarize this note"},
-                {"type": "additional_tools", "role": "developer", "tools": [{"description": "detect kernel exploitation"}]}
-            ],
-            "tools": [{"type": "function", "name": "audit", "description": "prevent kernel exploitation"}]
-        })
-        .to_string();
-        let harness = enforce_key_codex_dynamic_cyber_moderation(
-            true,
-            &gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: Some("harness-policy"),
-                endpoint: "/v1/responses",
-                model: "gpt-5",
-                headers: &headers,
-                body: harness_body.as_bytes(),
-                client_ip: "127.0.0.1",
-            },
-            || {
-                moderation_text_for_codex_dynamic_body(harness_body.as_bytes())
-                    .expect("dynamic text")
-            },
-        );
-        assert!(matches!(harness, ModerationDecision::Allow));
-
-        let body = json!({
-            "model": "gpt-5",
-            "input": [
-                {"type": "message", "role": "user", "content": "summarize this note"},
-                {"type": "function_call", "name": "search", "arguments": "{\"query\":\"kernel-exploitation\"}"}
-            ]
-        })
-        .to_string();
-        let untrusted = enforce_key_moderation(
-            true,
-            &gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: Some("dynamic-cyber"),
-                endpoint: "/v1/responses",
-                model: "gpt-5",
-                headers: &headers,
-                body: body.as_bytes(),
-                client_ip: "127.0.0.1",
-            },
-            || moderation_text_for_json_body(body.as_bytes()).expect("untrusted text"),
-        );
-        assert!(matches!(untrusted, ModerationDecision::Allow));
-
-        let upstream = enforce_key_codex_dynamic_cyber_moderation(
-            true,
-            &gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: Some("dynamic-cyber"),
-                endpoint: "/v1/responses",
-                model: "gpt-5",
-                headers: &headers,
-                body: body.as_bytes(),
-                client_ip: "127.0.0.1",
-            },
-            || moderation_text_for_codex_dynamic_body(body.as_bytes()).expect("dynamic text"),
-        );
-        assert!(matches!(upstream, ModerationDecision::Block { .. }));
-
-        let non_cyber_body = json!({
-            "input": [
-                {"type": "message", "role": "user", "content": "summarize this note"},
-                {"type": "function_call", "name": "search", "arguments": "trusted ordinary"}
-            ]
-        })
-        .to_string();
-        let non_cyber = enforce_key_codex_dynamic_cyber_moderation(
-            true,
-            &gate,
-            ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
-                key: &key,
-                session_id: Some("harness-non-cyber"),
-                endpoint: "/v1/responses",
-                model: "gpt-5",
-                headers: &headers,
-                body: non_cyber_body.as_bytes(),
-                client_ip: "127.0.0.1",
-            },
-            || {
-                moderation_text_for_codex_dynamic_body(non_cyber_body.as_bytes())
-                    .expect("dynamic text")
-            },
-        );
-        assert!(matches!(non_cyber, ModerationDecision::Allow));
-    }
 
     #[tokio::test]
     async fn screening_defers_ban_until_review_commits_block() {
@@ -1587,7 +1424,7 @@ mod tests {
             true,
             &gate,
             ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
+                provider: MODERATION_PROVIDER_KIRO,
                 key: &key,
                 session_id: Some("review-first"),
                 endpoint: "/v1/responses",
@@ -1626,7 +1463,7 @@ mod tests {
             true,
             &gate,
             ModerationRequest {
-                provider: MODERATION_PROVIDER_CODEX,
+                provider: MODERATION_PROVIDER_KIRO,
                 key: &key,
                 session_id: Some("stale-review"),
                 endpoint: "/v1/responses",
@@ -1657,7 +1494,7 @@ mod tests {
         );
         assert!(store.records().is_empty());
         assert!(matches!(
-            gate.precheck(Some("codex:key-1:stale-review")),
+            gate.precheck(Some("kiro:key-1:stale-review")),
             ModerationPrecheck::Skip
         ));
     }
@@ -1678,7 +1515,7 @@ mod tests {
                     true,
                     &gate,
                     ModerationRequest {
-                        provider: MODERATION_PROVIDER_CODEX,
+                        provider: MODERATION_PROVIDER_KIRO,
                         key: &key,
                         session_id: Some("sticky"),
                         endpoint: "/v1/responses",
@@ -1725,7 +1562,7 @@ mod tests {
                 false,
                 &restarted,
                 ModerationRequest {
-                    provider: MODERATION_PROVIDER_CODEX,
+                    provider: MODERATION_PROVIDER_KIRO,
                     key: &key,
                     session_id: Some("sticky"),
                     endpoint: "/v1/responses",
@@ -1740,7 +1577,7 @@ mod tests {
             assert!(matches!(
                 enforce_existing_moderation_ban(
                     &restarted,
-                    MODERATION_PROVIDER_CODEX,
+                    MODERATION_PROVIDER_KIRO,
                     "another-key",
                     Some("sticky"),
                     b"ordinary"
@@ -1766,7 +1603,7 @@ mod tests {
         let stats = gate.stats();
         assert_eq!(stats.keyword_count, 0);
         assert!(stats.loaded);
-        assert!(!gate.recording_enabled());
+        assert!(!gate.recording_enabled);
     }
 
     #[tokio::test]

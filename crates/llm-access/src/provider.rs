@@ -4,27 +4,7 @@ mod anthropic_upstream_diagnostics;
 mod anthropic_upstream_dispatch;
 mod anthropic_upstream_payload;
 mod client;
-mod codex_admission;
-mod codex_admission_queue;
-mod codex_auth;
-mod codex_capacity;
-mod codex_capacity_routing;
-mod codex_capacity_runtime;
-mod codex_content_review;
-mod codex_dispatch;
-mod codex_environment;
-mod codex_error_disposition;
-mod codex_fast_policy;
-mod codex_files;
-mod codex_models;
-mod codex_observability;
-mod codex_session_affinity;
-mod codex_session_rejection;
-mod codex_sse;
-mod codex_stream_error;
-mod codex_upstream_error;
-mod codex_websocket;
-mod codex_websocket_interrupt;
+mod content_review;
 mod entry;
 mod errors;
 mod hosted_tools;
@@ -64,20 +44,15 @@ mod stream_guards;
 mod structured_review;
 mod structured_review_kiro;
 mod structured_review_opencode;
-mod structured_review_session;
 mod usage_meta;
 mod util;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 #[cfg(test)]
 use axum::http::Method;
 use axum::{
@@ -90,30 +65,14 @@ use client::{
     build_anthropic_upstream_client, build_provider_client, provider_client_cache_capacity,
     provider_client_pool_idle_timeout, provider_client_pool_max_idle_per_host,
 };
-pub(crate) use codex_auth::{
-    codex_upstream_base_url, compute_codex_upstream_url, resolve_codex_client_version,
-};
-#[cfg(test)]
-use codex_auth::{header_value, normalized_codex_gateway_path};
-pub(crate) use codex_models::{
-    codex_public_model_catalog_response, default_codex_public_model_catalog_response,
-    fetch_codex_model_catalog,
-};
-#[cfg(test)]
-use codex_session_affinity::CodexAffinitySource;
-pub(crate) use codex_session_affinity::{
-    build_codex_affinity_id, CodexAffinityId, CodexAffinityRuntimeConfig, CodexSessionAffinity,
-};
-use codex_session_rejection::CodexSessionRejection;
-pub use codex_websocket::codex_websocket_entry;
 pub use entry::{provider_entry, provider_entry_handler};
 pub(crate) use errors::retry_after_header_duration;
 use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]
 use errors::{
-    codex_http_retry_delay, daily_request_limit_cooldown, kiro_rate_limit_cooldown,
-    kiro_retry_after_hint_duration, kiro_text_is_content_length_exceeded,
-    randomized_same_account_retry_delay, transient_invalid_model_cooldown, SameAccountRetryReason,
+    daily_request_limit_cooldown, kiro_rate_limit_cooldown, kiro_retry_after_hint_duration,
+    kiro_text_is_content_length_exceeded, randomized_same_account_retry_delay,
+    transient_invalid_model_cooldown, SameAccountRetryReason,
 };
 pub(crate) use kiro_capabilities::{
     fetch_kiro_model_catalog_for_sync, ListAvailableModelsResponse,
@@ -133,15 +92,11 @@ use kiro_usage::{
     anthropic_usage_json_with_policy, kiro_billable_tokens_with_multipliers,
     normalize_kiro_kmodel_name, record_kiro_usage, record_kiro_websearch_usage,
 };
-use llm_access_codex::{
-    response::SseUsageCollector,
-    types::{PreparedGatewayRequest, UsageBreakdown},
-};
 pub(crate) use llm_access_core::rpm_limiter::{RpmLimitRejection, RpmLimiter, RpmReservation};
 use llm_access_core::{
     store::{
-        AdminConfigStore, AdminKeyStore, AuthenticatedKey, ControlStore, ProviderCodexRoute,
-        ProviderKiroRoute, ProviderProxyConfig, ProviderRouteStore,
+        AdminConfigStore, AdminKeyStore, AuthenticatedKey, ControlStore, ProviderKiroRoute,
+        ProviderProxyConfig, ProviderRouteStore,
     },
     usage::UsageRetryDetails,
 };
@@ -158,30 +113,20 @@ use llm_access_kiro::{
 };
 use lru::LruCache;
 #[cfg(test)]
-use route_selection::{
-    select_codex_route_with_account_permit, select_kiro_route_with_account_permit,
-    selection_ordered_kiro_routes, CodexRouteSelectionContext,
-};
-use serde_json::Value;
+use route_selection::{select_kiro_route_with_account_permit, selection_ordered_kiro_routes};
 
-use self::kiro_session_affinity::KiroSessionAffinity;
+pub(crate) use self::kiro_session_affinity::KiroSessionAffinity;
 use crate::{
     activity::RequestActivityTracker, geoip::GeoIpResolver, kiro_latency::KiroLatencyRanker,
 };
 
 const MAX_PROVIDER_PROXY_BODY_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_WIRE_ORIGINATOR: &str = "codex_cli_rs";
 const KIRO_PROVIDER_AWS_SDK_VERSION: &str = "1.0.0";
 const KIRO_REMOTE_IMAGE_MAX_BYTES: usize = 1_000_000;
 const KIRO_REMOTE_DOCUMENT_MAX_BYTES: usize = 8 * 1024 * 1024;
 const KIRO_REMOTE_MEDIA_TIMEOUT: Duration = Duration::from_secs(15);
 const KIRO_LAST_MESSAGE_PART_PREVIEW_CHARS: usize = 320;
 const KIRO_LAST_MESSAGE_TOTAL_PREVIEW_CHARS: usize = 1_024;
-const CODEX_QUOTA_EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(5 * 60);
-// Codex exposes a weekly secondary quota window. Bound request-path state to
-// that longest trusted window so malformed Retry-After/reset values cannot
-// overflow `Instant` or suppress an account indefinitely.
-const CODEX_MAX_REQUEST_PATH_COOLDOWN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const DEFAULT_PROVIDER_CLIENT_CACHE_CAPACITY: usize = 50;
 const MAX_PROVIDER_CLIENT_CACHE_CAPACITY: usize = 128;
 const DEFAULT_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 600;
@@ -189,18 +134,6 @@ const MIN_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 30;
 const MAX_PROVIDER_CLIENT_POOL_IDLE_TIMEOUT_SECONDS: u64 = 3600;
 const DEFAULT_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 4;
 const MAX_PROVIDER_CLIENT_POOL_MAX_IDLE_PER_HOST: usize = 16;
-
-#[derive(Clone)]
-struct CodexDispatchRuntimeConfig {
-    client_version: String,
-    account_attempt_limit: usize,
-    upstream_error_cooldown: Duration,
-    max_request_body_bytes: usize,
-    usage_pre_subtraction_enabled: bool,
-    usage_pre_subtraction_tokens: u64,
-    affinity: CodexAffinityRuntimeConfig,
-    moderation_fallback: moderation_fallback::ModerationFallbackConfig,
-}
 
 fn declared_http_content_length(headers: &HeaderMap) -> Option<u64> {
     headers
@@ -215,8 +148,6 @@ fn resolve_max_request_body_bytes(configured: u64) -> usize {
     usize::try_from(configured).unwrap_or(usize::MAX).max(1)
 }
 
-#[derive(Clone)]
-struct CodexCallerCredential(String);
 
 #[derive(Debug, Clone)]
 struct ProviderUsageMetadata {
@@ -260,13 +191,11 @@ struct ProviderUsageMetadata {
     response_body: Option<String>,
     request_activity: Option<Arc<RequestActivityTracker>>,
     activity_key_id: Option<String>,
-    structured_review_context: Option<StructuredReviewContext>,
     kiro_safeguard_usage: Vec<kiro_safeguards::ReviewUsage>,
     kiro_safeguard_synthetic_usage: Option<kiro_safeguards::SyntheticUsage>,
     kiro_classifier_request: bool,
     kiro_model_fallback_header: Option<String>,
     kiro_upstream_request_id: Option<String>,
-    session_lease: Option<Arc<codex_capacity::SessionLease>>,
 }
 
 #[derive(Debug, Clone)]
@@ -277,52 +206,26 @@ struct KiroThinkingGuardDiagnostics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum StructuredReviewKind {
     KiroThinkingGuard,
-    CodexContent,
+    Content,
 }
 
 impl StructuredReviewKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::KiroThinkingGuard => "kiro_thinking_guard",
-            Self::CodexContent => "codex_content",
+            Self::Content => "content",
         }
     }
 
     fn special_request_type(self) -> &'static str {
         match self {
             Self::KiroThinkingGuard => "kiro_thinking_guard_review",
-            Self::CodexContent => "codex_content_review",
+            Self::Content => "content_review",
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct StructuredReviewContext {
-    kind: StructuredReviewKind,
-    review_id: String,
-    source_key_id: String,
-    source_session_id: String,
-    source_parent_thread_id: String,
-    reviewer_thread_id: String,
-    prompt_cache_key: String,
-    matched_keywords: Vec<String>,
-    matched_categories: Vec<String>,
-    matched_context: Option<String>,
-    excluded_codex_account_name: Option<String>,
-    // Internal-only whole-node budget, shared by account/route retries.
-    node_timeout: Option<Duration>,
-    usage_recorded: Arc<AtomicBool>,
-}
 
-impl StructuredReviewContext {
-    fn mark_usage_recorded(&self) {
-        self.usage_recorded.store(true, Ordering::Release);
-    }
-
-    fn usage_recorded(&self) -> bool {
-        self.usage_recorded.load(Ordering::Acquire)
-    }
-}
 
 /// Shared provider request state.
 #[derive(Clone)]
@@ -337,13 +240,8 @@ pub struct ProviderState {
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
-    codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
     gc_wheel: Arc<llm_access_support::gc::GcWheel>,
-    codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
-    codex_session_affinity: Arc<CodexSessionAffinity>,
-    codex_session_rejection: Arc<CodexSessionRejection>,
-    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
@@ -369,12 +267,7 @@ pub struct ProviderDispatchDeps {
     request_limiter: Arc<RequestLimiter>,
     rpm_limiter: Arc<RpmLimiter>,
     global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
-    codex_session_capacity: Arc<codex_capacity::CodexSessionCapacity>,
-    codex_account_cooldowns: Arc<CodexAccountCooldowns>,
     anthropic_channel_cooldowns: Arc<AnthropicChannelCooldowns>,
-    codex_session_affinity: Arc<CodexSessionAffinity>,
-    codex_session_rejection: Arc<CodexSessionRejection>,
-    structured_review_sessions: Arc<structured_review_session::StructuredReviewSessionManager>,
     kiro_request_scheduler: Arc<KiroRequestScheduler>,
     kiro_session_affinity: Arc<KiroSessionAffinity>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
@@ -390,23 +283,11 @@ struct ForcedProxyRouteStore {
 }
 
 /// In-process request limiter for authenticated provider requests.
+#[derive(Default)]
 pub struct RequestLimiter {
     scopes: Mutex<HashMap<String, LimitScope>>,
-    codex_queue: Arc<codex_admission_queue::CodexAdmissionQueue>,
 }
 
-impl Default for RequestLimiter {
-    fn default() -> Self {
-        Self {
-            scopes: Mutex::default(),
-            codex_queue: Arc::new(
-                codex_admission_queue::CodexAdmissionQueue::with_capacity_signal(Arc::new(
-                    tokio::sync::Notify::new(),
-                )),
-            ),
-        }
-    }
-}
 
 #[derive(Default)]
 struct LimitScope {
@@ -416,7 +297,6 @@ struct LimitScope {
 
 /// Drop guard for one admitted key or account request.
 pub struct LimitPermit {
-    codex_rpm: Option<RpmReservation>,
     limiter: Arc<RequestLimiter>,
     scope: String,
 }
@@ -438,16 +318,8 @@ pub struct LimitRejection {
     pub elapsed_since_last_start_ms: Option<u64>,
 }
 
-#[derive(Default)]
-struct CodexAccountCooldowns {
-    blocked_until: Mutex<HashMap<String, Instant>>,
-    limit_blocked_until: Mutex<HashMap<(String, String), Instant>>,
-    overload_blocked_until: Mutex<HashMap<(String, String), Instant>>,
-    limits_by_account_model: Mutex<HashMap<(String, String), String>>,
-}
-
 /// Request-path cooldowns for direct Anthropic upstream channels, keyed by
-/// channel name. Same local/ephemeral semantics as [`CodexAccountCooldowns`].
+/// channel name. These entries are process-local.
 #[derive(Default)]
 struct AnthropicChannelCooldowns {
     blocked_until: Mutex<HashMap<String, Instant>>,
@@ -459,73 +331,19 @@ struct ActiveCooldown {
 }
 
 /// Provider runtime dispatch after key authentication succeeds.
-#[async_trait]
-pub trait ProviderDispatcher: Send + Sync {
+#[llm_access_erased::erased(ProviderDispatcher)]
+pub trait NativeProviderDispatcher: Send + Sync {
     /// Dispatch an authenticated request to the selected provider runtime.
-    async fn dispatch(
+    fn dispatch(
         &self,
         key: AuthenticatedKey,
         request: Request<Body>,
         deps: ProviderDispatchDeps,
-    ) -> Response;
+    ) -> impl std::future::Future<Output = Response> + Send;
 }
 
 struct DefaultProviderDispatcher;
 
-struct CodexUpstreamResponseContext {
-    prepared: PreparedGatewayRequest,
-    key: AuthenticatedKey,
-    route: ProviderCodexRoute,
-    control_store: Arc<dyn ControlStore>,
-    codex_session_rejection: Arc<CodexSessionRejection>,
-    moderation_gate: Arc<crate::moderation::ModerationGate>,
-    codex_account_cooldowns: Arc<CodexAccountCooldowns>,
-    codex_session_affinity: Arc<CodexSessionAffinity>,
-    affinity_config: CodexAffinityRuntimeConfig,
-    upstream_error_cooldown: Duration,
-    codex_affinity_id: Option<CodexAffinityId>,
-    permits: Vec<LimitPermit>,
-    usage_meta: ProviderUsageMetadata,
-}
-
-struct CodexUpstreamResponseParts {
-    status: StatusCode,
-    upstream_headers: reqwest::header::HeaderMap,
-    content_type: String,
-    bytes: Bytes,
-}
-
-struct CodexCompletedResponseContext {
-    prepared: PreparedGatewayRequest,
-    key: AuthenticatedKey,
-    route: ProviderCodexRoute,
-    control_store: Arc<dyn ControlStore>,
-    codex_session_rejection: Arc<CodexSessionRejection>,
-    moderation_gate: Arc<crate::moderation::ModerationGate>,
-    codex_account_cooldowns: Arc<CodexAccountCooldowns>,
-    codex_session_affinity: Arc<CodexSessionAffinity>,
-    affinity_config: CodexAffinityRuntimeConfig,
-    upstream_error_cooldown: Duration,
-    codex_affinity_id: Option<CodexAffinityId>,
-    permits: Vec<LimitPermit>,
-    usage_meta: ProviderUsageMetadata,
-}
-
-struct CodexStreamContext {
-    prepared: PreparedGatewayRequest,
-    key: AuthenticatedKey,
-    route: ProviderCodexRoute,
-    control_store: Arc<dyn ControlStore>,
-    codex_session_rejection: Arc<CodexSessionRejection>,
-    moderation_gate: Arc<crate::moderation::ModerationGate>,
-    codex_account_cooldowns: Arc<CodexAccountCooldowns>,
-    codex_session_affinity: Arc<CodexSessionAffinity>,
-    affinity_config: CodexAffinityRuntimeConfig,
-    upstream_error_cooldown: Duration,
-    codex_affinity_id: Option<CodexAffinityId>,
-    permits: Vec<LimitPermit>,
-    usage_meta: ProviderUsageMetadata,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KiroRemoteMediaKind {
@@ -550,12 +368,13 @@ struct KiroRemoteMediaResolutionError {
     message: String,
 }
 
-#[async_trait]
 trait KiroRemoteMediaFetcher: Sync {
-    async fn fetch(
+    fn fetch(
         &self,
         request: KiroRemoteMediaRequest<'_>,
-    ) -> Result<ResolvedKiroRemoteMedia, KiroRemoteMediaResolutionError>;
+    ) -> impl std::future::Future<
+        Output = Result<ResolvedKiroRemoteMedia, KiroRemoteMediaResolutionError>,
+    > + Send;
 }
 
 struct ReqwestKiroRemoteMediaFetcher {
@@ -733,19 +552,6 @@ enum StreamRecordState {
     InternalFailure,
 }
 
-struct CodexStreamRecordGuard {
-    prepared: PreparedGatewayRequest,
-    key: AuthenticatedKey,
-    route: ProviderCodexRoute,
-    control_store: Arc<dyn ControlStore>,
-    affinity_config: CodexAffinityRuntimeConfig,
-    status: StatusCode,
-    usage_meta: ProviderUsageMetadata,
-    usage_collector: SseUsageCollector,
-    state: StreamRecordState,
-    record_committed: bool,
-}
-
 struct KiroStreamRecordGuard {
     control_store: Arc<dyn ControlStore>,
     key: AuthenticatedKey,
@@ -894,64 +700,6 @@ struct KiroWebsearchUsageRecord<'a> {
     capture_request_details: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CodexAuthSnapshot {
-    access_token: String,
-    account_id: Option<String>,
-    installation_id: String,
-    is_fedramp_account: bool,
-}
-
-#[derive(Debug, Default)]
-struct CodexTurnMetadataHeader {
-    session_id: Option<String>,
-    thread_id: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct CodexUpstreamSessionHeaders {
-    session_id: Option<String>,
-    thread_id: Option<String>,
-    client_request_id: Option<String>,
-}
-
-struct CompletedCodexSse {
-    response: Value,
-    usage: Option<UsageBreakdown>,
-}
-
-struct CompletedCodexSseError {
-    status: StatusCode,
-    message: String,
-    body: Option<String>,
-}
-
-#[derive(Default)]
-struct CompletedCodexSseAccumulator {
-    response: Option<Value>,
-    incomplete: Option<Value>,
-    usage: Option<UsageBreakdown>,
-    output_items: BTreeMap<u64, Value>,
-    delta_text: String,
-    done_text: Option<String>,
-    fallback_item_id: Option<String>,
-    failure: Option<Value>,
-}
-
-struct SsePayload {
-    event: Option<String>,
-    data: String,
-}
-
-struct CodexPreflightFailureRecord<'a> {
-    control_store: &'a dyn ControlStore,
-    key: &'a AuthenticatedKey,
-    endpoint: &'a str,
-    model: Option<String>,
-    status: StatusCode,
-    meta: &'a mut ProviderUsageMetadata,
-}
-
 #[cfg(test)]
 #[allow(
     clippy::await_holding_lock,
@@ -959,26 +707,3 @@ struct CodexPreflightFailureRecord<'a> {
               requests"
 )]
 mod tests;
-
-/// Session snapshot lifecycle retained by the HTTP serve loop.
-pub(crate) struct CodexSessionPersistence {
-    kiro: Arc<KiroSessionAffinity>,
-    capacity: Arc<codex_capacity::CodexSessionCapacity>,
-    store: Arc<dyn ControlStore>,
-}
-
-impl CodexSessionPersistence {
-    pub(crate) fn configure_kiro(
-        &self,
-        config: &llm_access_store::request_cache::RequestCacheConfig,
-    ) -> anyhow::Result<()> {
-        self.kiro.configure(config)
-    }
-
-    pub(crate) fn start(&self) {
-        self.capacity.spawn_persistence(Arc::clone(&self.store));
-    }
-    pub(crate) async fn flush(&self) -> anyhow::Result<()> {
-        self.capacity.persist(self.store.as_ref()).await
-    }
-}

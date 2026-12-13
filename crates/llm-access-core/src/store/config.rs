@@ -8,16 +8,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_ACCOUNT_FAILURE_RETRY_LIMIT, DEFAULT_AUTH_CACHE_TTL_SECONDS,
-    DEFAULT_CODEX_CLIENT_VERSION, DEFAULT_CODEX_FALLBACK_AFFINITY_ENABLED,
-    DEFAULT_CODEX_FALLBACK_AFFINITY_MIN_BODY_BYTES, DEFAULT_CODEX_FALLBACK_AFFINITY_PREFIX_BYTES,
-    DEFAULT_CODEX_FALLBACK_AFFINITY_TTL_SECONDS, DEFAULT_CODEX_SESSION_AFFINITY_ENABLED,
-    DEFAULT_CODEX_SESSION_AFFINITY_MAX_ENTRIES, DEFAULT_CODEX_SESSION_AFFINITY_TTL_SECONDS,
-    DEFAULT_CODEX_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
-    DEFAULT_CODEX_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
-    DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS,
-    DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS, DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED,
-    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS, DEFAULT_CODEX_WEIGHT_FREE,
-    DEFAULT_CODEX_WEIGHT_PLUS, DEFAULT_CODEX_WEIGHT_PRO20X, DEFAULT_CODEX_WEIGHT_PRO5X,
     DEFAULT_DISPATCH_CACHE_MAX_BYTES, DEFAULT_DUCKDB_USAGE_CHECKPOINT_THRESHOLD_MIB,
     DEFAULT_DUCKDB_USAGE_MEMORY_LIMIT_MIB, DEFAULT_KIRO_AUTH_REFRESH_MAX_CONCURRENCY,
     DEFAULT_KIRO_AUTH_REFRESH_PER_PROXY_MAX_CONCURRENCY, DEFAULT_KIRO_CACHE_SNAPSHOT_ENABLED,
@@ -58,46 +48,6 @@ pub struct AdminRuntimeConfig {
     pub max_request_body_bytes: u64,
     /// Account failure retry limit.
     pub account_failure_retry_limit: u64,
-    /// Default Codex client version.
-    pub codex_client_version: String,
-    /// Account cooldown after a real Codex upstream error.
-    #[serde(default = "default_codex_upstream_error_cooldown_seconds")]
-    pub codex_upstream_error_cooldown_seconds: u64,
-    /// Codex minimum status refresh interval.
-    pub codex_status_refresh_min_interval_seconds: u64,
-    /// Codex maximum status refresh interval.
-    pub codex_status_refresh_max_interval_seconds: u64,
-    /// Codex per-account refresh jitter.
-    pub codex_status_account_jitter_max_seconds: u64,
-    /// Weight multiplier applied to Free Codex accounts during auto routing.
-    pub codex_weight_free: u64,
-    /// Weight multiplier applied to Plus Codex accounts during auto routing.
-    pub codex_weight_plus: u64,
-    /// Weight multiplier applied to Pro 5x Codex accounts during auto routing.
-    pub codex_weight_pro5x: u64,
-    /// Weight multiplier applied to Pro 20x Codex accounts during auto routing.
-    pub codex_weight_pro20x: u64,
-    /// Whether eligible Codex usage responses use the prompt allowance.
-    #[serde(default = "default_codex_usage_pre_subtraction_enabled")]
-    pub codex_usage_pre_subtraction_enabled: bool,
-    /// Number of input tokens to subtract from eligible Codex usage responses.
-    #[serde(default = "default_codex_usage_pre_subtraction_tokens")]
-    pub codex_usage_pre_subtraction_tokens: u64,
-    /// Whether Codex account affinity is enabled.
-    pub codex_session_affinity_enabled: bool,
-    /// In-process Codex account affinity LRU capacity.
-    pub codex_session_affinity_max_entries: u64,
-    /// TTL for explicit Codex session affinity entries.
-    pub codex_session_affinity_ttl_seconds: u64,
-    /// Whether body-prefix fallback affinity is enabled when no session id is
-    /// available.
-    pub codex_fallback_affinity_enabled: bool,
-    /// TTL for fallback body-prefix affinity entries.
-    pub codex_fallback_affinity_ttl_seconds: u64,
-    /// Number of request-body prefix bytes sampled for fallback affinity.
-    pub codex_fallback_affinity_prefix_bytes: u64,
-    /// Minimum request-body size before fallback affinity is used.
-    pub codex_fallback_affinity_min_body_bytes: u64,
     /// Kiro minimum status refresh interval.
     pub kiro_status_refresh_min_interval_seconds: u64,
     /// Kiro maximum status refresh interval.
@@ -189,9 +139,10 @@ pub struct AdminRuntimeConfig {
     pub kiro_cache_snapshot_max_tokens: u64,
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     pub kiro_cache_snapshot_max_anchor_entries: u64,
-    /// Dedicated Codex API key shared by structured policy-review adapters.
+    /// Private Kiro key for structured policy reviews.
     #[serde(default)]
-    pub kiro_thinking_guard_codex_key_id: Option<String>,
+    #[serde(rename = "kiro_review_key_id", alias = "kiro_thinking_guard_codex_key_id")]
+    pub kiro_review_key_id: Option<String>,
     /// Cursor-compatible service origin used after a reviewed moderation block.
     #[serde(default = "default_moderation_fallback_base_url")]
     pub moderation_fallback_base_url: String,
@@ -211,7 +162,7 @@ pub struct AdminRuntimeConfig {
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default = "default_kiro_thinking_guard_keywords")]
     pub kiro_thinking_guard_keywords: BTreeMap<String, Vec<String>>,
-    /// Maximum duration allowed for one structured Codex review request.
+    /// Maximum duration allowed for one structured Kiro review request.
     #[serde(default = "default_kiro_thinking_guard_timeout_ms")]
     pub kiro_thinking_guard_timeout_ms: u64,
     /// Chinese identity response template.
@@ -231,17 +182,8 @@ pub struct AdminRuntimeConfig {
     pub dispatch_cache_max_bytes: u64,
 }
 
-fn default_codex_upstream_error_cooldown_seconds() -> u64 {
-    DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS
-}
 
-fn default_codex_usage_pre_subtraction_enabled() -> bool {
-    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED
-}
 
-fn default_codex_usage_pre_subtraction_tokens() -> u64 {
-    DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS
-}
 
 /// Default deployment-wide inference admission budget.
 pub const fn default_global_request_rpm_limit() -> u64 {
@@ -256,27 +198,6 @@ impl Default for AdminRuntimeConfig {
             global_request_rpm_limit: default_global_request_rpm_limit(),
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             account_failure_retry_limit: DEFAULT_ACCOUNT_FAILURE_RETRY_LIMIT,
-            codex_client_version: DEFAULT_CODEX_CLIENT_VERSION.to_string(),
-            codex_upstream_error_cooldown_seconds: DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS,
-            codex_status_refresh_min_interval_seconds:
-                DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS,
-            codex_status_refresh_max_interval_seconds:
-                DEFAULT_CODEX_STATUS_REFRESH_MAX_INTERVAL_SECONDS,
-            codex_status_account_jitter_max_seconds:
-                DEFAULT_CODEX_STATUS_ACCOUNT_JITTER_MAX_SECONDS,
-            codex_weight_free: DEFAULT_CODEX_WEIGHT_FREE,
-            codex_weight_plus: DEFAULT_CODEX_WEIGHT_PLUS,
-            codex_weight_pro5x: DEFAULT_CODEX_WEIGHT_PRO5X,
-            codex_weight_pro20x: DEFAULT_CODEX_WEIGHT_PRO20X,
-            codex_usage_pre_subtraction_enabled: DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED,
-            codex_usage_pre_subtraction_tokens: DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS,
-            codex_session_affinity_enabled: DEFAULT_CODEX_SESSION_AFFINITY_ENABLED,
-            codex_session_affinity_max_entries: DEFAULT_CODEX_SESSION_AFFINITY_MAX_ENTRIES,
-            codex_session_affinity_ttl_seconds: DEFAULT_CODEX_SESSION_AFFINITY_TTL_SECONDS,
-            codex_fallback_affinity_enabled: DEFAULT_CODEX_FALLBACK_AFFINITY_ENABLED,
-            codex_fallback_affinity_ttl_seconds: DEFAULT_CODEX_FALLBACK_AFFINITY_TTL_SECONDS,
-            codex_fallback_affinity_prefix_bytes: DEFAULT_CODEX_FALLBACK_AFFINITY_PREFIX_BYTES,
-            codex_fallback_affinity_min_body_bytes: DEFAULT_CODEX_FALLBACK_AFFINITY_MIN_BODY_BYTES,
             kiro_status_refresh_min_interval_seconds:
                 DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS,
             kiro_status_refresh_max_interval_seconds:
@@ -322,7 +243,7 @@ impl Default for AdminRuntimeConfig {
             kiro_cache_snapshot_ttl_seconds: DEFAULT_KIRO_CACHE_SNAPSHOT_TTL_SECONDS,
             kiro_cache_snapshot_max_tokens: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_TOKENS,
             kiro_cache_snapshot_max_anchor_entries: DEFAULT_KIRO_CACHE_SNAPSHOT_MAX_ANCHOR_ENTRIES,
-            kiro_thinking_guard_codex_key_id: None,
+            kiro_review_key_id: None,
             moderation_fallback_base_url: default_moderation_fallback_base_url(),
             moderation_fallback_api_key: String::new(),
             moderation_fallback_api_key_configured: false,
@@ -359,60 +280,7 @@ pub struct UpdateAdminRuntimeConfig {
     /// Account failure retry limit.
     #[serde(default)]
     pub account_failure_retry_limit: Option<u64>,
-    /// Default Codex client version.
-    #[serde(default)]
-    pub codex_client_version: Option<String>,
-    /// Account cooldown after a real Codex upstream error.
-    #[serde(default)]
-    pub codex_upstream_error_cooldown_seconds: Option<u64>,
-    /// Codex minimum status refresh interval.
-    #[serde(default)]
-    pub codex_status_refresh_min_interval_seconds: Option<u64>,
-    /// Codex maximum status refresh interval.
-    #[serde(default)]
-    pub codex_status_refresh_max_interval_seconds: Option<u64>,
-    /// Codex per-account refresh jitter.
-    #[serde(default)]
-    pub codex_status_account_jitter_max_seconds: Option<u64>,
-    /// Free Codex routing weight.
-    #[serde(default)]
-    pub codex_weight_free: Option<u64>,
-    /// Plus Codex routing weight.
-    #[serde(default)]
-    pub codex_weight_plus: Option<u64>,
-    /// Pro 5x Codex routing weight.
-    #[serde(default)]
-    pub codex_weight_pro5x: Option<u64>,
-    /// Pro 20x Codex routing weight.
-    #[serde(default)]
-    pub codex_weight_pro20x: Option<u64>,
-    /// Codex usage prompt pre-subtraction toggle.
-    #[serde(default)]
-    pub codex_usage_pre_subtraction_enabled: Option<bool>,
-    /// Codex usage prompt pre-subtraction allowance.
-    #[serde(default)]
-    pub codex_usage_pre_subtraction_tokens: Option<u64>,
-    /// Codex account-affinity toggle.
-    #[serde(default)]
-    pub codex_session_affinity_enabled: Option<bool>,
-    /// Codex account-affinity LRU capacity.
-    #[serde(default)]
-    pub codex_session_affinity_max_entries: Option<u64>,
-    /// Explicit Codex session-affinity TTL.
-    #[serde(default)]
-    pub codex_session_affinity_ttl_seconds: Option<u64>,
-    /// Body-prefix fallback affinity toggle.
-    #[serde(default)]
-    pub codex_fallback_affinity_enabled: Option<bool>,
-    /// Body-prefix fallback affinity TTL.
-    #[serde(default)]
-    pub codex_fallback_affinity_ttl_seconds: Option<u64>,
-    /// Body-prefix fallback sample bytes.
-    #[serde(default)]
-    pub codex_fallback_affinity_prefix_bytes: Option<u64>,
-    /// Body-prefix fallback minimum body bytes.
-    #[serde(default)]
-    pub codex_fallback_affinity_min_body_bytes: Option<u64>,
+
     /// Kiro minimum status refresh interval.
     #[serde(default)]
     pub kiro_status_refresh_min_interval_seconds: Option<u64>,
@@ -539,9 +407,10 @@ pub struct UpdateAdminRuntimeConfig {
     /// Snapshot anchor-entry cap (0 = follow the live anchor budget).
     #[serde(default)]
     pub kiro_cache_snapshot_max_anchor_entries: Option<u64>,
-    /// Dedicated Codex API key used for Kiro thinking-guard reviews.
+    /// Private Kiro key for thinking-guard reviews.
     #[serde(default)]
-    pub kiro_thinking_guard_codex_key_id: Option<String>,
+    #[serde(rename = "kiro_review_key_id", alias = "kiro_thinking_guard_codex_key_id")]
+    pub kiro_review_key_id: Option<String>,
     /// Cursor-compatible service origin used after a reviewed moderation block.
     #[serde(default)]
     pub moderation_fallback_base_url: Option<String>,
@@ -557,7 +426,7 @@ pub struct UpdateAdminRuntimeConfig {
     /// Classified phrases which trigger Kiro thinking-guard review.
     #[serde(default)]
     pub kiro_thinking_guard_keywords: Option<BTreeMap<String, Vec<String>>>,
-    /// Maximum duration allowed for one Codex review request.
+    /// Maximum duration allowed for one Kiro review request.
     #[serde(default)]
     pub kiro_thinking_guard_timeout_ms: Option<u64>,
     /// Chinese identity response template.
@@ -581,7 +450,7 @@ pub struct UpdateAdminRuntimeConfig {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModerationFallbackTarget {
-    /// Managed gateway identity, currently `cursor` or `antigravity`.
+    /// Managed gateway identity for Cursor and Grok Build.
     pub provider_type: String,
     /// HTTP(S) origin reachable from the API service.
     pub base_url: String,
@@ -1010,25 +879,7 @@ mod tests {
         assert_eq!(config.kiro_auth_refresh_per_proxy_max_concurrency, 1);
     }
 
-    #[test]
-    fn admin_runtime_config_uses_codex_affinity_defaults() {
-        let config = super::AdminRuntimeConfig::default();
 
-        assert!(config.codex_session_affinity_enabled);
-        assert_eq!(config.codex_session_affinity_max_entries, 20_000);
-        assert_eq!(config.codex_session_affinity_ttl_seconds, 6 * 60 * 60);
-        assert!(config.codex_fallback_affinity_enabled);
-        assert_eq!(config.codex_fallback_affinity_ttl_seconds, 30 * 60);
-        assert_eq!(config.codex_fallback_affinity_prefix_bytes, 4_096);
-        assert_eq!(config.codex_fallback_affinity_min_body_bytes, 128);
-    }
-
-    #[test]
-    fn admin_runtime_config_defaults_upstream_error_cooldown_to_sixty_seconds() {
-        let config = super::AdminRuntimeConfig::default();
-
-        assert_eq!(config.codex_upstream_error_cooldown_seconds, 60);
-    }
 
     #[test]
     fn admin_runtime_config_uses_local_cursor_moderation_fallback_defaults() {
@@ -1046,10 +897,10 @@ mod tests {
             moderation_fallback_api_key: "cursor-secret".to_string(),
             moderation_fallback_api_key_configured: true,
             moderation_fallback_additional_targets: vec![super::ModerationFallbackTarget {
-                provider_type: "antigravity".into(),
+                provider_type: "cursor".into(),
                 base_url: "http://127.0.0.1:19095".into(),
                 api_key: "additional-secret".into(),
-                model: "gemini-3.8-flash-tiered".into(),
+                model: "grok-test".into(),
             }],
             ..Default::default()
         };
@@ -1064,18 +915,6 @@ mod tests {
             .is_none());
     }
 
-    #[test]
-    fn admin_runtime_config_deserializes_legacy_json_with_upstream_error_cooldown_default() {
-        let value = serde_json::to_value(super::AdminRuntimeConfig::default())
-            .expect("serialize runtime config");
-        let mut object = value.as_object().cloned().expect("runtime config object");
-        object.remove("codex_upstream_error_cooldown_seconds");
-
-        let config: super::AdminRuntimeConfig =
-            serde_json::from_value(object.into()).expect("deserialize legacy runtime config");
-
-        assert_eq!(config.codex_upstream_error_cooldown_seconds, 60);
-    }
 
     #[test]
     fn admin_runtime_config_deserializes_legacy_json_with_kiro_headers_timeout_default() {

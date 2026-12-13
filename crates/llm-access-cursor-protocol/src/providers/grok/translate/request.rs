@@ -375,7 +375,7 @@ pub fn normalize_responses_function_schemas(body: &mut Value) -> anyhow::Result<
 }
 
 /// Map OpenAI's live text/image search options onto native xAI capabilities.
-/// This gateway maps Codex cached search to live search by operator policy.
+/// This gateway maps Responses API cached search to live search by operator policy.
 /// The caller records that capability change in per-request Usage diagnostics.
 pub fn normalize_responses_web_search(body: &mut Value) -> anyhow::Result<bool> {
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
@@ -1223,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_search_maps_to_grok_live_search_and_preserves_filters() {
+    fn responses_search_maps_to_grok_live_search_and_preserves_filters() {
         let mut request = serde_json::json!({"tools":[{"type":"web_search","external_web_access":true,"search_content_types":["text","image"],"filters":{"allowed_domains":["example.com"]}}]});
         assert!(super::normalize_responses_web_search(&mut request).unwrap());
         assert_eq!(

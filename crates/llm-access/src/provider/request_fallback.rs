@@ -7,11 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body, Bytes},
     http::{Request, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use futures_util::StreamExt;
 use llm_access_core::{
@@ -23,7 +22,6 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{
-    codex_dispatch::graph_plan::Segment,
     errors::summarize_error_bytes,
     kiro_policy::{KiroTurnRefused, KIRO_TURN_REFUSED},
     kiro_timeout::{
@@ -33,6 +31,8 @@ use super::{
     ProviderDispatchDeps,
 };
 
+mod graph_plan;
+use graph_plan::Segment;
 pub(super) mod kiro;
 mod usage;
 
@@ -116,7 +116,6 @@ impl AutomaticRequest {
 pub(crate) struct PrimaryPool {
     pub candidates: Mutex<HashSet<String>>,
     pub visited: Mutex<HashSet<String>>,
-    pub global_admitted: AtomicBool,
 }
 
 impl PrimaryPool {
@@ -128,7 +127,7 @@ impl PrimaryPool {
 }
 
 pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) -> bool {
-    if let Some(graph) = &key.codex_fallback.graph {
+    if let Some(graph) = &key.fallback.graph {
         if graph.start_from_graph {
             return true;
         }
@@ -139,7 +138,7 @@ pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) ->
             .any(|node| node.enabled);
     }
 
-    key.codex_fallback.targets.iter().any(|target| {
+    key.fallback.targets.iter().any(|target| {
         (target.provider_type == "cursor" && !config.moderation_fallback_api_key.is_empty())
             || config
                 .moderation_fallback_additional_targets
@@ -150,65 +149,25 @@ pub(crate) fn configured(config: &AdminRuntimeConfig, key: &AuthenticatedKey) ->
     })
 }
 
-fn supported(key: &AuthenticatedKey, request: &Request<Body>) -> bool {
-    if key.provider_type == "kiro" {
-        return request.method() == axum::http::Method::POST
-            && super::kiro_protocol::normalized_kiro_messages_path(request.uri().path()).is_some();
-    }
-    request.method() == axum::http::Method::POST
-        && matches!(
-            super::codex_auth::normalized_codex_gateway_path(request.uri().path()).as_deref(),
-            Some(
-                "/v1/responses"
-                    | "/v1/responses/compact"
-                    | "/v1/messages"
-                    | "/v1/chat/completions"
-                    | "/v1/guardian"
-                    | "/v1/guardian-classifier"
-            )
-        )
-}
-
-pub async fn dispatch_codex_proxy(
-    key: AuthenticatedKey,
-    request: Request<Body>,
-    deps: ProviderDispatchDeps,
-) -> Response {
-    dispatch_proxy(key, request, deps).await
-}
-
 pub async fn dispatch_kiro_proxy(
     key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    if !supported(&key, &request) {
+    if !super::instructions::supports(&request) {
         return native_dispatch(key, request, deps).await;
     }
     dispatch_proxy(key, request, deps).await
 }
 
-fn provider_type(key: &AuthenticatedKey) -> ProviderType {
-    if key.provider_type == "kiro" {
-        ProviderType::Kiro
-    } else {
-        ProviderType::Codex
-    }
+fn endpoint(path: &str) -> String {
+    super::kiro_protocol::normalized_kiro_messages_path(path)
+        .unwrap_or(path)
+        .to_owned()
 }
 
-fn endpoint(key: &AuthenticatedKey, path: &str) -> String {
-    if key.provider_type == "kiro" {
-        super::kiro_protocol::normalized_kiro_messages_path(path)
-            .unwrap_or(path)
-            .to_string()
-    } else {
-        super::codex_auth::normalized_codex_gateway_path(path).unwrap_or_else(|| path.into())
-    }
-}
-
-fn request_error(key: &AuthenticatedKey, status: StatusCode, message: &str) -> Response {
-    if key.provider_type == "kiro" {
-        return super::errors::anthropic_json_error(
+fn request_error(status: StatusCode, message: &str) -> Response {
+    super::errors::anthropic_json_error(
             status,
             if status.is_client_error() { "invalid_request_error" } else { "api_error" },
             if status == StatusCode::PAYLOAD_TOO_LARGE {
@@ -217,50 +176,17 @@ fn request_error(key: &AuthenticatedKey, status: StatusCode, message: &str) -> R
             } else {
                 message
             },
-        );
-    }
-    (status, message.to_owned()).into_response()
+    )
 }
 
+// A Kiro graph can re-enter the native executor after admission. Box just
+// this recursive edge, keeping the per-account request loop statically typed.
 async fn native_dispatch(
     key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
 ) -> Response {
-    if key.provider_type == "kiro" {
-        return Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await;
-    }
-    let timeout = request
-        .extensions()
-        .get::<super::StructuredReviewContext>()
-        .and_then(|context| context.node_timeout);
-    let dispatch =
-        Box::pin(super::codex_dispatch::dispatch::dispatch_codex_proxy(key, request, deps));
-    let Some(timeout) = timeout else {
-        return dispatch.await;
-    };
-    // The native account pool is one node. Include admission, all account
-    // retries and the full buffered result in the same absolute budget.
-    match tokio::time::timeout(timeout, async {
-        let response = dispatch.await;
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, 2 * 1024 * 1024).await?;
-        Ok::<_, axum::Error>(Response::from_parts(parts, Body::from(body)))
-    })
-    .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(_)) => super::errors::codex_surface_error_response(
-            "/v1/responses",
-            StatusCode::BAD_GATEWAY,
-            "Review node response body could not be read",
-        ),
-        Err(_) => super::errors::codex_surface_error_response(
-            "/v1/responses",
-            StatusCode::GATEWAY_TIMEOUT,
-            "Review node total deadline exceeded",
-        ),
-    }
+    Box::pin(super::kiro_dispatch::dispatch_kiro_proxy(key, request, deps)).await
 }
 
 async fn dispatch_proxy(
@@ -272,18 +198,12 @@ async fn dispatch_proxy(
         Ok(config) => config,
         Err(_) => {
             return request_error(
-                &key,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is unavailable",
             );
         },
     };
-    let model_fallback_configured = configured(&config, &key) || key.codex_fallback.enabled;
-    // Kiro account rotation also needs this owner when no model fallback is
-    // configured: a metadata-only stream can still fail before first output.
-    if !supported(&key, &request) || (key.provider_type != "kiro" && !model_fallback_configured) {
-        return native_dispatch(key, request, deps).await;
-    }
+    let model_fallback_configured = configured(&config, &key) || key.fallback.enabled;
     if request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
@@ -291,10 +211,10 @@ async fn dispatch_proxy(
         .and_then(|value| value.parse::<u64>().ok())
         .is_some_and(|length| length > config.max_request_body_bytes)
     {
-        return request_error(&key, StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
+        return request_error(StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
     }
-    if key.provider_type == "kiro" && model_fallback_configured {
-        if let Err(message) = key.codex_fallback.clone().normalize_for_kiro() {
+    if model_fallback_configured {
+        if let Err(message) = key.fallback.clone().normalize() {
             return super::kiro_error::kiro_json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
@@ -302,9 +222,8 @@ async fn dispatch_proxy(
             );
         }
     }
-    if key.provider_type == "kiro"
-        && key
-            .codex_fallback
+    if key
+            .fallback
             .graph
             .as_ref()
             .is_some_and(|graph| graph.start_from_graph)
@@ -315,22 +234,22 @@ async fn dispatch_proxy(
         return native_dispatch(key, request, deps).await;
     }
     let explicit = key
-        .codex_fallback
+        .fallback
         .graph
         .as_ref()
         .is_some_and(|graph| graph.start_from_graph);
     let mut segments = if model_fallback_configured {
-        match super::codex_dispatch::graph_plan::plan(&key) {
+        match graph_plan::plan(&key) {
             Ok(plan) => plan,
-            Err(message) => return request_error(&key, StatusCode::BAD_REQUEST, message),
+            Err(message) => return request_error(StatusCode::BAD_REQUEST, message),
         }
     } else {
         VecDeque::from([Segment::Native(None)])
     };
     let Some(segment) = segments.pop_front() else {
-        return request_error(&key, StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph");
+        return request_error(StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph");
     };
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let body =
         match to_bytes(body, usize::try_from(config.max_request_body_bytes).unwrap_or(usize::MAX))
             .await
@@ -338,17 +257,12 @@ async fn dispatch_proxy(
             Ok(body) => body,
             Err(_) => {
                 return request_error(
-                    &key,
-                    if key.provider_type == "kiro" {
-                        StatusCode::PAYLOAD_TOO_LARGE
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    },
+                    StatusCode::PAYLOAD_TOO_LARGE,
                     "request body is too large",
                 );
             },
         };
-    if key.provider_type == "kiro" && !explicit {
+    if !explicit {
         // Inspect routing fields without allocating the entire conversation.
         #[derive(Default, serde::Deserialize)]
         struct RoutingFields {
@@ -358,7 +272,7 @@ async fn dispatch_proxy(
         }
         let routing = serde_json::from_slice::<RoutingFields>(&body).unwrap_or_default();
         let model = routing.model.as_deref().unwrap_or_default();
-        if key.codex_fallback.graph.as_ref().is_some_and(|graph| {
+        if key.fallback.graph.as_ref().is_some_and(|graph| {
             !graph
                 .stages
                 .iter()
@@ -375,19 +289,9 @@ async fn dispatch_proxy(
             return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
         }
     }
-    if explicit && key.provider_type != "kiro" {
-        match super::codex_dispatch::graph_admission::check(&key, &parts, &body, &config, &deps)
-            .await
-        {
-            Ok(admitted) => {
-                parts.extensions.insert(admitted);
-            },
-            Err(response) => return response,
-        }
-    }
     let id = uuid::Uuid::new_v4().to_string();
-    let mut ids: Vec<_> = (0..=key.codex_fallback.graph.as_ref().map_or_else(
-        || key.codex_fallback.targets.len().clamp(1, 8),
+    let mut ids: Vec<_> = (0..=key.fallback.graph.as_ref().map_or_else(
+        || key.fallback.targets.len().clamp(1, 8),
         |graph| graph.attempt_capacity(),
     ))
         .map(|index| format!("llm-usage-{id}-{index}"))
@@ -405,7 +309,7 @@ async fn dispatch_proxy(
     };
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
-    let endpoint = endpoint(&key, parts.uri.path());
+    let endpoint = endpoint(parts.uri.path());
     let journal = Arc::new(ChainStore {
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -422,51 +326,26 @@ async fn dispatch_proxy(
         base: UsageEvent {
             event_id: chain.request_usage_event_id.clone(),
             created_at_ms: chrono::Utc::now().timestamp_millis(),
-            provider_type: provider_type(&key),
+            provider_type: ProviderType::Kiro,
             key_id: key.key_id.clone(),
             key_name: key.key_name.clone(),
             request_method: parts.method.to_string(),
             request_url: parts.uri.to_string(),
-            protocol_family: super::codex_auth::codex_protocol_family_for_endpoint(&endpoint),
+            protocol_family: llm_access_core::provider::ProtocolFamily::Anthropic,
             endpoint,
             request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
-            request_headers_json: llm_access_codex::request::serialize_headers_json(&parts.headers),
+            request_headers_json: llm_access_core::headers::serialize_headers_json(&parts.headers),
             model: serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|value| value["model"].as_str().map(str::to_owned)),
-            routing_diagnostics_json: {
-                let mut details = serde_json::Map::new();
-                if let Some(attempt) = parts
-                    .extensions
-                    .get::<super::structured_review_kiro::KiroReviewAttempt>()
-                {
-                    details.insert("review_kiro_attempt".into(), json!(attempt));
-                }
-                if let Some(attempt) = parts
-                    .extensions
-                    .get::<super::structured_review_opencode::OpenCodeReviewAttempt>(
-                ) {
-                    details.insert("review_opencode_attempt".into(), json!(attempt));
-                }
-                (!details.is_empty()).then(|| Value::Object(details).to_string())
-            },
             ..Default::default()
         },
     });
     let completion = usage::Completion::new(journal.clone());
-    if let Some(context) = parts.extensions.get::<super::StructuredReviewContext>() {
-        // The chain owns a terminal record even if its only node times out
-        // before an individual upstream recorder is installed.
-        context.mark_usage_recorded();
-    }
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
         chain,
-        trigger: if key.provider_type == "kiro" {
-            "kiro_primary_error"
-        } else {
-            "codex_primary_error"
-        },
+        trigger: "kiro_primary_error",
         diagnostics: json!({}),
         pool: Arc::default(),
         planned_ids,
@@ -474,7 +353,7 @@ async fn dispatch_proxy(
         // Kiro admission must finish before an infrastructure failure can route
         // to another provider. Local validation/review failures remain terminal.
         stopped: Arc::new(AtomicBool::new(
-            key.provider_type == "kiro" && parts.extensions.get::<kiro::GraphAdmitted>().is_none(),
+            parts.extensions.get::<kiro::GraphAdmitted>().is_none(),
         )),
         next_layer_available: !segments.is_empty(),
         kiro_level_retries: Arc::default(),
@@ -491,20 +370,6 @@ async fn dispatch_proxy(
     if let Some(admitted) = parts.extensions.get::<kiro::GraphAdmitted>() {
         automatic.diagnostics = admitted.diagnostics.clone();
         *automatic.kiro_session.lock() = Some(admitted.session.clone());
-    }
-    if parts
-        .extensions
-        .get::<super::structured_review_kiro::KiroReviewAttempt>()
-        .is_some_and(|attempt| attempt.global_admitted)
-        || parts
-            .extensions
-            .get::<super::structured_review_opencode::OpenCodeReviewAttempt>()
-            .is_some_and(|attempt| attempt.global_admitted)
-    {
-        automatic
-            .pool
-            .global_admitted
-            .store(true, std::sync::atomic::Ordering::Release);
     }
     if explicit {
         automatic.trigger = "graph_entry";
@@ -553,65 +418,35 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
         return response;
     }
     if response.status().as_u16() == 499
-        || (pending.key.provider_type == "kiro" && pending.segments.is_empty())
+        || pending.segments.is_empty()
     {
         return response;
     }
     let status = response.status();
     let (parts, body) = response.into_parts();
-    let retry_after = pending
-        .segments
-        .is_empty()
-        .then(|| parts.headers.get(axum::http::header::RETRY_AFTER).cloned())
-        .flatten();
     let error = match to_bytes(body, 64 * 1024).await {
         Ok(bytes) => {
-            if pending.key.provider_type == "kiro"
-                && (pending
+            if pending
                     .automatic
                     .stopped
                     .load(std::sync::atomic::Ordering::Acquire)
                     || !pending.allows_failure(status.as_u16(), parts.extensions
                         .get::<llm_access_managed_protocol::anthropic::error::UpstreamErrorDetails>()
                         .map(|details| details.message.as_str())
-                        .unwrap_or(&String::from_utf8_lossy(&bytes))))
-            {
-                return Response::from_parts(parts, Body::from(bytes));
-            }
-            let error = super::codex_upstream_error::classify_codex_upstream_failure(
-                status,
-                &parts.headers,
-                bytes.clone(),
-            );
-            if pending.key.provider_type != "kiro"
-                && pending.segment.is_native()
-                && matches!(
-                    error.class,
-                    super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
-                        | super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
-                )
+                .unwrap_or(&String::from_utf8_lossy(&bytes)))
             {
                 return Response::from_parts(parts, Body::from(bytes));
             }
             summarize_error_bytes(&bytes)
         },
         Err(_) => {
-            if pending.key.provider_type == "kiro" {
                 return Response::from_parts(
                     parts,
                     Body::from("Upstream error body could not be read"),
                 );
-            }
-            "Codex primary request failed".into()
         },
     };
-    let mut response = pending.dispatch(status, error).await;
-    if let Some(value) = retry_after {
-        response
-            .headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, value);
-    }
-    response
+    pending.dispatch(status, error).await
 }
 
 async fn dispatch_segment(
@@ -633,7 +468,7 @@ async fn dispatch_segment(
                 automatic.diagnostics = json!({
                     "graph_previous_failure": automatic.diagnostics["graph_previous_failure"],
                     "fallback_graph": node,
-                    "codex_key_route": {"mode":"native_pool", "codex_account_dispatch":key.provider_type != "kiro", "trigger":"graph_node"},
+                    "key_route": {"mode":"native_pool", "trigger":"graph_node"},
                 });
             }
             parts.extensions.insert(automatic.clone());
@@ -641,22 +476,13 @@ async fn dispatch_segment(
                 .await
         },
         Segment::External(graph) => {
-            key.codex_fallback.graph = graph.clone();
-            if key.provider_type == "kiro" {
-                return kiro::dispatch(
+            key.fallback.graph = graph.clone();
+            kiro::dispatch(
                     key,
                     Request::from_parts(parts, Body::from(body.clone())),
                     deps.clone(),
                     automatic.clone(),
                 )
-                .await;
-            }
-            super::codex_dispatch::fallback::dispatch(
-                key,
-                Request::from_parts(parts, Body::from(body.clone())),
-                deps.clone(),
-                automatic.clone(),
-            )
             .await
         },
     }
@@ -728,19 +554,17 @@ impl PendingFallback {
             let current_id =
                 automatic.chain.attempt_usage_event_ids[automatic.chain.attempt].clone();
             if !journal.observed.lock().contains_key(&current_id) {
-                let endpoint = endpoint(&key, parts.uri.path());
+                let endpoint = endpoint(parts.uri.path());
                 let mut rejected_diagnostics = automatic.diagnostics.clone();
-                rejected_diagnostics["codex_request_chain"] = json!(automatic.chain);
-                rejected_diagnostics["codex_chain_synthetic"] = json!(true);
+                rejected_diagnostics["request_chain"] = json!(automatic.chain);
+                rejected_diagnostics["chain_synthetic"] = json!(true);
                 journal
                     .apply_usage_rollup_owned(UsageEvent {
                         event_id: current_id.clone(),
                         routing_diagnostics_json: Some(rejected_diagnostics.to_string()),
                         created_at_ms: chrono::Utc::now().timestamp_millis(),
-                        provider_type: provider_type(&key),
-                        protocol_family: super::codex_auth::codex_protocol_family_for_endpoint(
-                            &endpoint,
-                        ),
+                        provider_type: ProviderType::Kiro,
+                        protocol_family: llm_access_core::provider::ProtocolFamily::Anthropic,
                         model: serde_json::from_slice::<Value>(&body)
                             .ok()
                             .and_then(|value| value["model"].as_str().map(str::to_owned)),
@@ -748,7 +572,7 @@ impl PendingFallback {
                         key_id: key.key_id.clone(),
                         key_name: key.key_name.clone(),
                         request_method: parts.method.to_string(),
-                        request_headers_json: llm_access_codex::request::serialize_headers_json(
+                        request_headers_json: llm_access_core::headers::serialize_headers_json(
                             &parts.headers,
                         ),
                         request_url: parts.uri.to_string(),
@@ -759,7 +583,7 @@ impl PendingFallback {
                     })
                     .await
                     .unwrap_or_else(
-                        |error| tracing::warn!(%error, "failed to record Codex primary rejection"),
+                        |error| tracing::warn!(%error, "failed to record Kiro primary rejection"),
                     );
             }
             automatic.diagnostics = journal
@@ -769,14 +593,10 @@ impl PendingFallback {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
-                diagnostics.remove("codex_chain_synthetic");
+                diagnostics.remove("chain_synthetic");
             }
             let failure_key = if segment.is_native() {
-                if key.provider_type == "kiro" {
-                    "kiro_primary_failure"
-                } else {
-                    "codex_primary_failure"
-                }
+                "kiro_primary_failure"
             } else {
                 "graph_previous_failure"
             };
@@ -785,25 +605,12 @@ impl PendingFallback {
             automatic.diagnostics["request_chain_previous_failure"] = failure;
             if automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                 || status.as_u16() == 499
-                || (key.provider_type == "kiro" && !allows_failure)
-                || (segment.is_native()
-                    && matches!(
-                        automatic.diagnostics["codex_primary_error_class"].as_str(),
-                        Some("invalid_prompt" | "flex_unavailable")
-                    ))
+                || !allows_failure
             {
-                return super::errors::codex_surface_error_response(
-                    parts.uri.path(),
-                    status,
-                    &error,
-                );
+                return request_error(status, &error);
             }
             let Some(next) = segments.pop_front() else {
-                return super::errors::codex_surface_error_response(
-                    parts.uri.path(),
-                    status,
-                    &error,
-                );
+                return request_error(status, &error);
             };
             automatic.chain.attempt += 1;
             automatic.chain.previous_usage_event_id = Some(current_id);
@@ -873,16 +680,9 @@ impl PendingFallback {
 }
 
 fn stream_account_retryable(status: u16, message: &str) -> bool {
-    use super::{
-        codex_error_disposition::{codex_error_disposition, CodexErrorDisposition},
-        codex_upstream_error::classify_codex_upstream_failure,
-    };
-    let error = classify_codex_upstream_failure(
-        StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-        &Default::default(),
-        Bytes::from(json!({"error":{"message":message}}).to_string()),
-    );
-    !matches!(codex_error_disposition(&error), CodexErrorDisposition::ReturnToClient { .. })
+    // A provider refusal or client error must never be replayed on another
+    // account.
+    matches!(status, 401 | 408 | 429 | 500..=599) && kiro::allows_failure(status, message)
 }
 
 fn streaming_primary(response: Response, mut pending: PendingFallback) -> Response {
@@ -920,11 +720,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 let (events, failure) = attempt.push_with_native_refusal(&chunk, || {
                     let may_retry = !pending.segments.is_empty()
                         && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
-                        && pending.key.codex_fallback.graph.as_ref().is_none_or(|graph| graph.continue_after_stream_failure)
+                        && pending.key.fallback.graph.as_ref().is_none_or(|graph| graph.continue_after_stream_failure)
                         && pending.upstream_refusal();
                     may_retry.then_some(KIRO_TURN_REFUSED)
                 });
-                if pending.key.provider_type == "kiro" && !prelude_keepalive_sent
+                if !prelude_keepalive_sent
                     && events.is_empty() && failure.is_none() && !attempt.committed()
                 {
                     // Keep native/hosted streams responsive while empty lifecycle
@@ -958,26 +758,11 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 yield Ok(frame);
                 return;
             }
-            if pending.key.provider_type == "kiro" && !pending.allows_failure(failure.0, &failure.1) {
+            if !pending.allows_failure(failure.0, &failure.1) {
                 pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
                 if let Some(event) = attempt.take_failure_event() {
                     yield Ok(super::fallback_stream::encode_event(event));
                     return;
-                }
-            }
-            if pending.segment.is_native() && pending.key.provider_type != "kiro" {
-                if let Some(event) = attempt.take_failure_event() {
-                    let classified = super::codex_upstream_error::classify_codex_sse_event_failure(
-                        StatusCode::OK, &Default::default(), event.event.as_deref(), &event.data,
-                    );
-                    if classified.is_some_and(|error| matches!(error.class,
-                        super::codex_upstream_error::CodexUpstreamErrorClass::InvalidPrompt
-                        | super::codex_upstream_error::CodexUpstreamErrorClass::FlexUnavailable
-                    )) {
-                        pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release);
-                        yield Ok(super::fallback_stream::encode_event(event));
-                        return;
-                    }
                 }
             }
             let current_id = pending.current_id().to_owned();
@@ -986,27 +771,26 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                 message: failure.1.clone(),
                 first_output_timed_out,
             });
-            let continue_stream = pending.key.codex_fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
+            let continue_stream = pending.key.fallback.graph.as_ref().is_none_or(|g| g.continue_after_stream_failure);
             if !continue_stream { pending.automatic.stopped.store(true, std::sync::atomic::Ordering::Release); }
             let retry_primary = pending.segment.is_native() && continue_stream
                 && !first_output_timed_out
                 && first_output_deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
                 && !pending.upstream_refusal()
                 && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
-                && (pending.key.provider_type == "kiro" || !(pending.automatic.next_layer_available && super::codex_dispatch::retry::immediate_fallback_status(failure.0)))
                 && stream_account_retryable(failure.0, &failure.1)
                 && pending.automatic.pool.has_remaining()
-                && (pending.key.provider_type != "kiro" || (
+                && (
                     pending.automatic.kiro_level_retries.account_retry_available(
                         usize::try_from(pending.config.account_failure_retry_limit).unwrap_or(usize::MAX).max(1))
-                    && pending.automatic.kiro_level_retries.try_retry()));
+                    && pending.automatic.kiro_level_retries.try_retry());
             if retry_primary {
                 // The successor was reserved before upstream dispatch, so an
                 // asynchronously finalized source already links to this Usage.
                 pending.prepare_primary_retry();
             }
             drop(chunks);
-            if pending.key.provider_type == "kiro" && !retry_primary && (pending.segments.is_empty()
+            if !retry_primary && (pending.segments.is_empty()
                 || pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire))
             {
                 // No successor can run. Preserve the native error's code,
@@ -1042,7 +826,6 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap_or_default();
             break (status, summarize_error_bytes(&bytes));
         };
-        let kiro = pending.key.provider_type == "kiro";
         let mut next = Box::pin(pending.dispatch(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), message));
         let response = loop {
             tokio::select! {
@@ -1057,10 +840,8 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
             let message = serde_json::from_slice::<Value>(&bytes).ok()
                 .and_then(|value| value.pointer("/error/message").and_then(Value::as_str).map(str::to_owned))
                 .unwrap_or_else(|| "Independent model chain failed".into());
-            let kind = if kiro {
-                if status == 503 { "overloaded_error" }
-                else { llm_access_managed_protocol::error_policy::anthropic_error_kind(status) }
-            } else { "api_error" };
+                let kind = if status == 503 { "overloaded_error" }
+                    else { llm_access_managed_protocol::error_policy::anthropic_error_kind(status) };
             let value = json!({"type":"error","status":status,"error":{"type":kind,"message":message}});
             yield Ok(llm_access_support::sse::encode_sse(Some("error"), &value.to_string()));
             return;
@@ -1101,25 +882,7 @@ struct ChainStore {
     base: UsageEvent,
 }
 
-#[async_trait]
-impl ControlStore for ChainStore {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[llm_access_core::store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-        self.inner.resolve_codex_identity_aliases(proposed).await
-    }
-    async fn load_codex_session_snapshots(
-        &self,
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-        self.inner.load_codex_session_snapshots().await
-    }
-    async fn save_codex_session_snapshots(
-        &self,
-        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-    ) -> anyhow::Result<()> {
-        self.inner.save_codex_session_snapshots(snapshots).await
-    }
+impl llm_access_core::store::native::ControlStore for ChainStore {
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
@@ -1127,7 +890,8 @@ impl ControlStore for ChainStore {
         self.inner.authenticate_bearer_secret(secret).await
     }
     async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
-        self.apply_usage_rollup_owned(event.clone()).await
+        llm_access_core::store::native::ControlStore::apply_usage_rollup_owned(self, event.clone())
+            .await
     }
     async fn apply_usage_rollup_owned(&self, mut event: UsageEvent) -> anyhow::Result<()> {
         let mut diagnostics = event
@@ -1137,14 +901,14 @@ impl ControlStore for ChainStore {
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         if event.key_id != self.key_id
-            || diagnostics["codex_request_chain"]["chain_id"]
+            || diagnostics["request_chain"]["chain_id"]
                 .as_str()
                 .is_some_and(|id| id != self.root.chain_id)
         {
             return self.inner.apply_usage_rollup_owned(event).await;
         }
         let mut chain =
-            serde_json::from_value::<UsageRequestChain>(diagnostics["codex_request_chain"].clone())
+            serde_json::from_value::<UsageRequestChain>(diagnostics["request_chain"].clone())
                 .unwrap_or_else(|_| self.root.clone());
         chain.attempt_usage_event_ids = self.planned_ids.lock().clone();
         event.event_id = chain.attempt_usage_event_ids[chain.attempt].clone();
@@ -1152,21 +916,18 @@ impl ControlStore for ChainStore {
             let mut progress = self.progress.lock();
             *progress = (*progress).max(chain.attempt);
         }
-        if diagnostics["codex_key_route"]["mode"] != "model_chain" {
+        if diagnostics["kiro_key_route"]["mode"] != "model_chain" {
             if let Some(failure) = self.relay_failure.lock().get(&event.event_id) {
                 let status = failure.status;
                 let account_retryable = !failure.first_output_timed_out
                     && stream_account_retryable(status, &failure.message);
-                diagnostics["codex_stream_retry"] = json!({
+                diagnostics["stream_retry"] = json!({
                     "status_code":status,
                     "account_retryable":account_retryable,
-                    "scope":if account_retryable
-                        && !(diagnostics["codex_pool_retry"]["next_layer_available"] == true
-                            && super::codex_dispatch::retry::immediate_fallback_status(status))
-                        { "account" } else { "next_layer" },
+                    "scope": if account_retryable { "account" } else { "next_layer" },
                 });
                 let timeout_placeholder =
-                    failure.first_output_timed_out && diagnostics["codex_chain_synthetic"] == true;
+                    failure.first_output_timed_out && diagnostics["chain_synthetic"] == true;
                 if event.status_code < 400 || event.status_code == 499 || timeout_placeholder {
                     event.status_code = i64::from(status);
                     event.error_message = Some(failure.message.clone());
@@ -1187,10 +948,8 @@ impl ControlStore for ChainStore {
                                 diagnostics.remove("downstream_disconnect_reason");
                             }
                             KIRO_FIRST_OUTPUT_TIMEOUT_REASON
-                        } else if self.base.provider_type == ProviderType::Kiro {
-                            "kiro_stream_failure"
                         } else {
-                            "codex_stream_failure"
+                            "kiro_stream_failure"
                         }
                         .into(),
                     );
@@ -1198,16 +957,15 @@ impl ControlStore for ChainStore {
                     event.stream.stream_completed_cleanly = Some(false);
                 }
             }
-            diagnostics["codex_primary_error_class"] = json!(event.error_class);
         }
-        diagnostics["codex_request_chain"] = serde_json::to_value(&chain)?;
+        diagnostics["request_chain"] = serde_json::to_value(&chain)?;
         // A local rejection placeholder may precede a delayed provider
         // finalizer. Replace that placeholder so actual usage is never lost;
         // repeated real finalizations still contribute exactly once.
         let mut observed = self.observed.lock();
         if let Some(previous) = observed.get(&event.event_id) {
-            if previous["codex_chain_synthetic"] != true
-                || diagnostics["codex_chain_synthetic"] == true
+            if previous["chain_synthetic"] != true
+                || diagnostics["chain_synthetic"] == true
             {
                 return Ok(());
             }
@@ -1243,16 +1001,6 @@ impl ControlStore for ChainStore {
         drop(observed);
         self.observed_notify.notify_one();
         Ok(())
-    }
-    async fn record_codex_image_key_usage(
-        &self,
-        key_id: &str,
-        tokens: Option<u64>,
-        at: i64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .record_codex_image_key_usage(key_id, tokens, at)
-            .await
     }
     async fn record_anthropic_upstream_channel_usage(
         &self,

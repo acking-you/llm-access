@@ -81,8 +81,8 @@ mod tests {
                 {"type":"thinking", "thinking":"old native context", "signature":"opaque-native-signature"},
                 {"type":"redacted_thinking", "data":foreign},
                 {"type":"redacted_thinking", "data":"opaque-without-text"},
-                {"type":"redacted_thinking", "data":"ag_content_v1:native"},
-                {"type":"redacted_thinking", "data":"ag_call_v1:native"},
+                {"type":"redacted_thinking", "data":"fixture_content:native"},
+                {"type":"redacted_thinking", "data":"fixture_call:native"},
                 {"type":"tool_use", "id":"c1", "name":"read", "input":{"signature":"cursor-proxy"}}
             ]},
             {"role":"user", "content":[
@@ -93,7 +93,7 @@ mod tests {
         let tools = body.messages[0].content[6].clone();
         let user = body.messages[1].content.clone();
         assert_eq!(
-            prepare_fallback_history(&mut body, &["ag_content_v1:", "ag_call_v1:"]).unwrap(),
+            prepare_fallback_history(&mut body, &["fixture_content:", "fixture_call:"]).unwrap(),
             4
         );
         assert_eq!(
@@ -102,14 +102,14 @@ mod tests {
                 {"type":"text", "text":"old cursor context"},
                 {"type":"text", "text":"old native context"},
                 {"type":"text", "text":"readable summary"},
-                {"type":"redacted_thinking", "data":"ag_content_v1:native"},
-                {"type":"redacted_thinking", "data":"ag_call_v1:native"},
+                {"type":"redacted_thinking", "data":"fixture_content:native"},
+                {"type":"redacted_thinking", "data":"fixture_call:native"},
                 tools
             ])
         );
         assert_eq!(body.messages[1].content, user);
         assert_eq!(
-            prepare_fallback_history(&mut body, &["ag_content_v1:", "ag_call_v1:"]).unwrap(),
+            prepare_fallback_history(&mut body, &["fixture_content:", "fixture_call:"]).unwrap(),
             0
         );
     }
@@ -119,6 +119,6 @@ mod tests {
         let mut body: MessagesRequest = serde_json::from_value(json!({"messages":[{
             "role":"assistant", "content":[{"type":"thinking", "signature":"grok_reasoning_v1:!", "thinking":"history"}]
         }]})).unwrap();
-        assert!(prepare_fallback_history(&mut body, &["ag_content_v1:"]).is_err());
+        assert!(prepare_fallback_history(&mut body, &["fixture_content:"]).is_err());
     }
 }

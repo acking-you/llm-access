@@ -3,24 +3,19 @@
 //! The resulting `DispatchFillTrace` is consumed by the next resolve so Usage
 //! can show whether the request stopped at `valkey` or `postgres`.
 
-use llm_access_core::store::{DispatchLayerSample, PROVIDER_CODEX, PROVIDER_KIRO};
+use llm_access_core::store::{DispatchLayerSample, PROVIDER_KIRO};
 
 use super::{
     super::PostgresControlRepository,
     convert::{
-        codex_entry_from_view, elapsed_us, key_entry_from_bundle, key_entry_from_codex_snapshot,
-        key_entry_from_kiro_snapshot, kiro_entry_from_view, layer_sample, token_from_cached_auth,
+        elapsed_us, key_entry_from_bundle, key_entry_from_kiro_snapshot, kiro_entry_from_view,
+        layer_sample, token_from_cached_auth,
     },
     valkey::mget_account_pair,
 };
 use crate::{
-    local_dispatch_cache::{
-        CodexRoutingEntry, DispatchFillTrace, KiroRoutingEntry, LocalDispatchCache, TokenEntry,
-    },
-    request_cache::{
-        CachedAuthLookup, CachedCodexAccountView, CachedCodexRequestSnapshot,
-        CachedKiroAccountView, CachedKiroRequestSnapshot,
-    },
+    local_dispatch_cache::{DispatchFillTrace, KiroRoutingEntry, LocalDispatchCache, TokenEntry},
+    request_cache::{CachedAuthLookup, CachedKiroAccountView, CachedKiroRequestSnapshot},
 };
 
 enum ValkeyFill {
@@ -91,14 +86,14 @@ impl PostgresControlRepository {
         };
         let groups = cache.runtime_and_groups().1;
         let key = key_entry_from_bundle(&bundle, selected.clone(), &runtime, &groups);
-        let (kiro, codex) = self
+        let kiro = self
             .load_postgres_dispatch_slice(&auth.provider_type, &selected)
             .await?;
-        let rows = kiro.len().saturating_add(codex.len()) as u64;
+        let rows = kiro.len() as u64;
         // Publish the key, views, and tokens in one RCU update. Besides making
         // the slice atomic, the batch loader avoids the former O(accounts)
         // sequence of point queries on a cold/default-pool key.
-        cache.apply_lazy_slice(key, kiro, codex);
+        cache.apply_lazy_slice(key, kiro);
         let us = elapsed_us(started);
         cache.note_postgres_fill(us);
         layers.push(layer_sample(
@@ -117,15 +112,13 @@ impl PostgresControlRepository {
         &self,
         provider: &str,
         selected: &[String],
-    ) -> anyhow::Result<(
-        Vec<(KiroRoutingEntry, Option<TokenEntry>)>,
-        Vec<(CodexRoutingEntry, Option<TokenEntry>)>,
-    )> {
-        match provider {
-            PROVIDER_KIRO => {
+    ) -> anyhow::Result<Vec<(KiroRoutingEntry, Option<TokenEntry>)>> {
+        if provider != PROVIDER_KIRO {
+            return Ok(Vec::new());
+        }
                 let (views, mut tokens) = tokio::try_join!(
                     self.build_kiro_account_views(0, Some(selected)),
-                    self.load_dispatch_token_delta_for_names(selected, &[]),
+                    self.load_dispatch_token_delta_for_names(selected),
                 )?;
                 let entries = views
                     .into_values()
@@ -138,28 +131,7 @@ impl PostgresControlRepository {
                         (entry, token)
                     })
                     .collect();
-                Ok((entries, Vec::new()))
-            },
-            PROVIDER_CODEX => {
-                let (views, mut tokens) = tokio::try_join!(
-                    self.build_codex_account_views(0, Some(selected)),
-                    self.load_dispatch_token_delta_for_names(&[], selected),
-                )?;
-                let entries = views
-                    .into_values()
-                    .map(|view| {
-                        let mut entry = codex_entry_from_view(view);
-                        let token = tokens.codex_auth.remove(&entry.account_name);
-                        if let Some(token) = token.as_ref() {
-                            entry.account_updated_at_ms = token.updated_at_ms;
-                        }
-                        (entry, token)
-                    })
-                    .collect();
-                Ok((Vec::new(), entries))
-            },
-            _ => Ok((Vec::new(), Vec::new())),
-        }
+        Ok(entries)
     }
 
     async fn try_fill_from_valkey(
@@ -225,68 +197,11 @@ impl PostgresControlRepository {
             cache.apply_lazy_slice(
                 key_entry_from_kiro_snapshot(snapshot, key_hash),
                 kiro,
-                Vec::new(),
             );
             if cache.authenticate(key_hash).is_none() {
                 // A retained deletion clock or newer local key can reject an
                 // otherwise generation-consistent legacy slice. Continue to
                 // Postgres instead of reporting a fill that produced no key.
-                return Ok(ValkeyFill::Miss);
-            }
-            return Ok(ValkeyFill::Filled(layer_sample(
-                "valkey",
-                true,
-                elapsed_us(started),
-                Some(tried),
-                Some(hit),
-                None,
-            )));
-        }
-        if provider == PROVIDER_CODEX {
-            let Ok(Some(snapshot)) = request_cache
-                .get_json::<CachedCodexRequestSnapshot>(&snapshot_key)
-                .await
-            else {
-                return Ok(ValkeyFill::Miss);
-            };
-            let names = snapshot.selected_account_names.clone();
-            let (tried, hit, views, auths) = mget_account_pair::<CachedCodexAccountView>(
-                request_cache,
-                PROVIDER_CODEX,
-                &names,
-                scope,
-            )
-            .await;
-            if hit != tried
-                || views
-                    .iter()
-                    .flatten()
-                    .any(|view| view.generation != snapshot.generation)
-            {
-                return Ok(ValkeyFill::Miss);
-            }
-            let current_generation = self
-                .current_dispatch_generation_checked(PROVIDER_CODEX)
-                .await?;
-            if snapshot.generation != current_generation {
-                return Ok(ValkeyFill::Miss);
-            }
-            let mut codex = Vec::new();
-            let mut auths = auths.into_iter();
-            for view in views {
-                let auth = auths.next().flatten();
-                let Some(view) = view else {
-                    continue;
-                };
-                let token = auth.map(token_from_cached_auth);
-                codex.push((codex_entry_from_view(view), token));
-            }
-            cache.apply_lazy_slice(
-                key_entry_from_codex_snapshot(snapshot, key_hash),
-                Vec::new(),
-                codex,
-            );
-            if cache.authenticate(key_hash).is_none() {
                 return Ok(ValkeyFill::Miss);
             }
             return Ok(ValkeyFill::Filled(layer_sample(

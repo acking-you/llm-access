@@ -9,23 +9,17 @@
 //! racing write-through updates authoritative without scanning either table.
 
 use anyhow::Context;
-use llm_access_core::store::{
-    CodexStatusRefreshTarget, KiroStatusRefreshTarget, PROVIDER_CODEX, PROVIDER_KIRO,
-};
+use llm_access_core::store::{KiroStatusRefreshTarget, PROVIDER_KIRO};
 use serde::de::DeserializeOwned;
 
 use super::{
     super::PostgresControlRepository,
-    convert::{
-        access_token_from_auth_json, codex_snapshot_from_entry, codex_view_from_entry,
-        kiro_snapshot_from_entry, kiro_view_from_entry,
-    },
+    convert::{kiro_snapshot_from_entry, kiro_view_from_entry},
 };
 use crate::{
     local_dispatch_cache::{DispatchReplica, TokenEntry, TokenPlane},
     request_cache::{
-        CachedAccountAuth, CachedCodexInventory, CachedCodexInventoryTarget, CachedKiroInventory,
-        CachedKiroInventoryTarget, RequestCache,
+        CachedAccountAuth, CachedKiroInventory, CachedKiroInventoryTarget, RequestCache,
     },
 };
 
@@ -35,19 +29,17 @@ impl PostgresControlRepository {
     pub(super) async fn mirror_dispatch_replica(
         &self,
         replica: &DispatchReplica,
-        generations: (i64, i64),
+        generation: i64,
     ) -> anyhow::Result<()> {
         let Some(cache) = self.request_cache.as_ref() else {
             return Ok(());
         };
-        let (kiro_gen, codex_gen) = generations;
+        let kiro_gen = generation;
         let scope = self.proxy_scope.cache_key_segment();
         let mut kiro_views = Vec::new();
-        let mut codex_views = Vec::new();
         // Auth payloads can be multi-megabyte. Build and publish small batches
         // instead of cloning the entire token plane into one temporary Vec.
         mirror_auth_tokens(cache, PROVIDER_KIRO, &replica.tokens.kiro_auth).await?;
-        mirror_auth_tokens(cache, PROVIDER_CODEX, &replica.tokens.codex_auth).await?;
         for account in replica.routing.kiro_accounts.values() {
             kiro_views.push((
                 cache.account_view_key(PROVIDER_KIRO, &account.account_name, scope),
@@ -59,22 +51,6 @@ impl PostgresControlRepository {
             .set_json_many(&kiro_views)
             .await
             .context("local dispatch Valkey Kiro view mirror")?;
-        for account in replica.routing.codex_accounts.values() {
-            let access_token = replica
-                .tokens
-                .codex_auth
-                .get(&account.account_name)
-                .and_then(|token| access_token_from_auth_json(&token.auth_json));
-            codex_views.push((
-                cache.account_view_key(PROVIDER_CODEX, &account.account_name, scope),
-                codex_view_from_entry(account, codex_gen, access_token),
-                cache.account_view_ttl(PROVIDER_CODEX, &account.account_name, scope),
-            ));
-        }
-        cache
-            .set_json_many(&codex_views)
-            .await
-            .context("local dispatch Valkey Codex view mirror")?;
         let mut snapshots = Vec::new();
         for key in replica.routing.keys_by_id.values() {
             if key.provider_type == PROVIDER_KIRO {
@@ -83,17 +59,6 @@ impl PostgresControlRepository {
                     serde_json::to_value(kiro_snapshot_from_entry(key, kiro_gen))
                         .context("encode mirrored Kiro request snapshot")?,
                     cache.request_snapshot_ttl(PROVIDER_KIRO, &key.key_id),
-                ));
-            } else if key.provider_type == PROVIDER_CODEX {
-                snapshots.push((
-                    cache.request_snapshot_key(PROVIDER_CODEX, &key.key_id),
-                    serde_json::to_value(codex_snapshot_from_entry(
-                        key,
-                        codex_gen,
-                        &replica.routing.runtime,
-                    ))
-                    .context("encode mirrored Codex request snapshot")?,
-                    cache.request_snapshot_ttl(PROVIDER_CODEX, &key.key_id),
                 ));
             }
         }
@@ -138,29 +103,6 @@ impl PostgresControlRepository {
             )
             .await
             .context("local dispatch Valkey Kiro inventory mirror")?;
-        let codex_inventory = CachedCodexInventory {
-            generation: codex_gen,
-            targets: replica
-                .routing
-                .codex_accounts
-                .values()
-                .map(|account| CachedCodexInventoryTarget {
-                    name: account.account_name.clone(),
-                    status: account.status.clone(),
-                    auto_reset_rate_limit_enabled: account.auto_reset_rate_limit_enabled,
-                    auto_reset_rate_limit_threshold_percent: account
-                        .auto_reset_rate_limit_threshold_percent,
-                })
-                .collect(),
-        };
-        cache
-            .set_json(
-                &cache.dispatch_inventory_key(PROVIDER_CODEX),
-                &codex_inventory,
-                cache.dispatch_inventory_ttl(),
-            )
-            .await
-            .context("local dispatch Valkey Codex inventory mirror")?;
         Ok(())
     }
 
@@ -176,19 +118,15 @@ impl PostgresControlRepository {
             return Ok(Some(TokenPlane::default()));
         }
         let mut kiro_names = Vec::new();
-        let mut codex_names = Vec::new();
         for entry in dirty {
             if entry.provider == PROVIDER_KIRO {
                 kiro_names.push(entry.account_name);
-            } else if entry.provider == PROVIDER_CODEX {
-                codex_names.push(entry.account_name);
             }
         }
         let plane = self
-            .load_dispatch_token_delta_for_names(&kiro_names, &codex_names)
+.load_dispatch_token_delta_for_names(&kiro_names)
             .await?;
         seed_auth_from_plane(cache, PROVIDER_KIRO, &plane.kiro_auth).await;
-        seed_auth_from_plane(cache, PROVIDER_CODEX, &plane.codex_auth).await;
         Ok(Some(plane))
     }
 
@@ -214,39 +152,6 @@ impl PostgresControlRepository {
                             disabled: target.disabled,
                             refresh_interval_seconds: target.refresh_interval_seconds,
                             last_success_at: target.last_success_at,
-                        })
-                        .collect()
-                })
-            },
-            _ => None,
-        }
-    }
-
-    pub(crate) async fn load_valkey_codex_inventory(
-        &self,
-    ) -> Option<Vec<CodexStatusRefreshTarget>> {
-        let cache = self.request_cache.as_ref()?;
-        match cache
-            .get_json::<CachedCodexInventory>(&cache.dispatch_inventory_key(PROVIDER_CODEX))
-            .await
-        {
-            Ok(Some(inventory)) => {
-                // Keep the validation read after the payload for the same
-                // invalidate-versus-read ordering as request snapshots.
-                let generation = self
-                    .current_dispatch_generation_checked(PROVIDER_CODEX)
-                    .await
-                    .ok()?;
-                (inventory.generation == generation).then(|| {
-                    inventory
-                        .targets
-                        .into_iter()
-                        .map(|target| CodexStatusRefreshTarget {
-                            name: target.name,
-                            status: target.status,
-                            auto_reset_rate_limit_enabled: target.auto_reset_rate_limit_enabled,
-                            auto_reset_rate_limit_threshold_percent: target
-                                .auto_reset_rate_limit_threshold_percent,
                         })
                         .collect()
                 })

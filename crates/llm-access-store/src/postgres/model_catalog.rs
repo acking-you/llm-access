@@ -1,15 +1,13 @@
 //! Operator-synced upstream model-catalog persistence.
 
 use anyhow::{anyhow, Context};
-use async_trait::async_trait;
 use llm_access_core::{
     provider::ProviderType,
-    store::{AdminModelCatalogStore, UpstreamModelCatalog},
+    store::{native::AdminModelCatalogStore, UpstreamModelCatalog},
 };
 
 use super::PostgresControlRepository;
 
-#[async_trait]
 impl AdminModelCatalogStore for PostgresControlRepository {
     async fn get_upstream_model_catalog(
         &self,

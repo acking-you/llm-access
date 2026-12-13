@@ -308,7 +308,7 @@ pub(crate) async fn append_admin_anthropic_probe_usage_event(
     state: &HttpState,
     event: llm_access_core::usage::UsageEvent,
 ) {
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     {
         if let Some(sink) = &state.usage_journal_sink {
             if let Err(err) = sink.append_usage_event(&event).await {
@@ -325,7 +325,7 @@ pub(crate) async fn append_admin_anthropic_probe_usage_event(
             "usage journal sink is not configured; admin Anthropic upstream test usage event was not recorded"
         );
     }
-    #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+    #[cfg(not(feature = "duckdb-runtime"))]
     {
         let _ = (state, event);
     }
@@ -334,7 +334,7 @@ pub(crate) async fn append_admin_anthropic_probe_usage_event(
 pub(crate) async fn producer_journal_status(
     state: &HttpState,
 ) -> anyhow::Result<JournalStatusSnapshot> {
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     if let Some(sink) = &state.usage_journal_sink {
         let sink = std::sync::Arc::clone(sink);
         return tokio::task::spawn_blocking(move || sink.status_snapshot()).await?;

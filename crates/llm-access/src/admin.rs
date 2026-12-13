@@ -8,7 +8,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
     path::{Path as FsPath, PathBuf},
     time::{Duration, Instant},
 };
@@ -22,22 +21,20 @@ use axum::{
     Json,
 };
 use llm_access_anthropic_pool::is_private_or_loopback_ip;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 use llm_access_core::store::UsageEventSink;
 use llm_access_core::{
     moderation as core_moderation,
-    provider::{ProtocolFamily, ProviderType, RouteStrategy},
+    provider::{ProtocolFamily, ProviderType},
     store::{
-        self as core_store, AdminAccountContributionRequest, AdminAccountGroupPatch,
-        AdminCodexAccountPatch, AdminCodexImportJobItemResult, AdminKeyPatch,
-        AdminProxyConfigPatch, AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup,
-        NewAdminCodexAccount, NewAdminCodexImportJob, NewAdminCodexImportJobItem, NewAdminKey,
+        self as core_store, AdminAccountGroupPatch, AdminKeyPatch, AdminProxyConfigPatch,
+        AdminReviewQueueAction, AdminRuntimeConfig, NewAdminAccountGroup, NewAdminKey,
         NewAdminKiroAccount, NewAdminProxyConfig, UpdateAdminRuntimeConfig,
         UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice,
         DEFAULT_KIRO_SYSTEM_PROMPT_TOKEN_OFFSET, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED,
         KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
-        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CODEX,
-        PROVIDER_CURSOR, PROVIDER_KIRO,
+        KIRO_PREFIX_CACHE_MODE_FORMULA, PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI, PROVIDER_CURSOR,
+        PROVIDER_KIRO,
     },
 };
 use llm_access_kiro::{
@@ -53,26 +50,18 @@ use llm_usage_journal::{
     collect_journal_file_lists, JournalFileListsSnapshot, JournalFileSnapshot,
     JournalPreviewReader, JournalPreviewReport, JournalStatusSnapshot, WorkerProgressSnapshot,
 };
-use lru::LruCache;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     activity::RequestActivitySnapshot,
-    anthropic_upstream_probe, codex_refresh,
-    codex_reset_credit::{
-        self, ResetCreditAuditContext, ResetCreditConsumeRequest, ResetCreditConsumeServiceError,
-    },
-    codex_status, kiro_refresh, kiro_status,
+    anthropic_upstream_probe, kiro_refresh, kiro_status,
     process_memory::{read_current_process_memory_stats, ProcessMemoryStats},
-    provider,
-    request_context::RequestAuditContext,
-    HttpState, ManagedAccountAdminState,
+    provider, HttpState, ManagedAccountAdminState,
 };
 
 mod admin_moderation;
-mod codex;
 mod common;
 mod config;
 mod fallback_services;
@@ -85,10 +74,11 @@ mod kiro;
 mod models;
 mod proxy;
 mod review;
+mod reviewers;
+pub(crate) use reviewers::review_keys;
 mod usage;
 
 pub(crate) use admin_moderation::*;
-pub(crate) use codex::*;
 pub(crate) use common::*;
 pub(crate) use config::*;
 pub(crate) use kiro::*;
@@ -97,26 +87,18 @@ pub(crate) use proxy::*;
 pub(crate) use review::*;
 pub(crate) use usage::*;
 
-const MAX_CODEX_CLIENT_VERSION_LEN: usize = 64;
-const DEFAULT_CODEX_ENVIRONMENT_TIMEZONE: &str = "Asia/Singapore";
 const MAX_MODEL_PRICE_ID_LEN: usize = 255;
 const MAX_MODEL_PRICE_PER_MILLION_USD: f64 = 1_000_000.0;
-const CODEX_IMPORT_PRINCIPAL_CACHE_MAX_ENTRIES: usize = 4_096;
 const MAX_RUNTIME_CACHE_TTL_SECONDS: u64 = 86_400;
 const MIN_RUNTIME_CACHE_TTL_SECONDS: u64 = 1;
 const MAX_RUNTIME_REQUEST_BODY_BYTES: u64 = 256 * 1024 * 1024;
 const MIN_RUNTIME_REQUEST_BODY_BYTES: u64 = 1024;
 const MAX_RUNTIME_ACCOUNT_FAILURE_RETRY_LIMIT: u64 = 100;
 const MIN_RUNTIME_ACCOUNT_FAILURE_RETRY_LIMIT: u64 = 0;
-const MIN_RUNTIME_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 0;
-const MAX_RUNTIME_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MIN_RUNTIME_STATUS_REFRESH_INTERVAL_SECONDS: u64 = 30;
 const MAX_RUNTIME_STATUS_REFRESH_INTERVAL_SECONDS: u64 = 3_600;
 const MAX_RUNTIME_STATUS_ACCOUNT_JITTER_SECONDS: u64 = 60;
 const MAX_RUNTIME_KIRO_AUTH_REFRESH_CONCURRENCY: u64 = 256;
-const MAX_RUNTIME_CODEX_AFFINITY_MAX_ENTRIES: u64 = 1_000_000;
-const MAX_RUNTIME_CODEX_AFFINITY_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
-const MAX_RUNTIME_CODEX_FALLBACK_PREFIX_BYTES: u64 = 1024 * 1024;
 const ADMIN_USAGE_QUERY_GATE_WAIT: Duration = Duration::from_secs(10);
 const USAGE_WORKER_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const PROXY_TRAFFIC_REFRESH_MAX_WINDOW_DAYS: u64 = 30;
@@ -159,8 +141,8 @@ const MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 // out-of-range value is rejected here instead of silently wrapping negative on
 // the `as i64` store conversion and tripping the column CHECK as a 500.
 const MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_CAP: u64 = i64::MAX as u64;
-const MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY: u64 = 1_024;
-const MAX_CODEX_KEY_REQUEST_MIN_START_INTERVAL_MS: u64 = 300_000;
+const MAX_KEY_REQUEST_MAX_CONCURRENCY: u64 = 1_024;
+const MAX_KEY_REQUEST_MIN_START_INTERVAL_MS: u64 = 300_000;
 const MAX_ANTHROPIC_UPSTREAM_WEIGHT: u64 = 1_000_000;
 const DEFAULT_ADMIN_REVIEW_QUEUE_LIMIT: usize = 50;
 const MAX_ADMIN_REVIEW_QUEUE_LIMIT: usize = 200;
@@ -170,21 +152,15 @@ const MAX_ADMIN_LIST_LIMIT: usize = 200;
 const MAX_MODERATION_KEYWORDS_PER_IMPORT: usize = 10_000;
 /// Upper bound on the character length of a single moderation keyword.
 const MAX_MODERATION_KEYWORD_CHARS: usize = 512;
-const DEFAULT_ADMIN_IMPORT_JOB_LIMIT: usize = 20;
-const MAX_ADMIN_IMPORT_JOB_LIMIT: usize = 50;
 const PROXY_CONNECTIVITY_CHECK_TIMEOUT_SECONDS: u64 = 10;
 const PROXY_FULL_CHAIN_CHECK_TIMEOUT_SECONDS: u64 = 120;
 const PROXY_FULL_CHAIN_CHECK_MAX_BODY_BYTES: usize = 1024 * 1024;
-const PROXY_FULL_CHAIN_CODEX_KEY_NAME: &str = "admin-key";
 const PROXY_FULL_CHAIN_KIRO_KEY_NAME: &str = "admin";
-const PROXY_FULL_CHAIN_CODEX_MODEL: &str = "gpt-5.5";
 const PROXY_FULL_CHAIN_KIRO_MODEL: &str = "claude-sonnet-4-6";
 const ADMIN_KIRO_MODEL_PROBE_PROMPT: &str = "Reply with OK only.";
 const MAX_ADMIN_KIRO_MODEL_ID_BYTES: usize = 128;
 const MAX_ADMIN_KIRO_MODEL_DISPLAY_NAME_BYTES: usize = 128;
 const MAX_ADMIN_KIRO_MODEL_SYSTEM_PROMPT_BYTES: usize = 1024 * 1024;
-const CODEX_ACCESS_TOKEN_VALIDATION_TIMEOUT_SECONDS: u64 = 20;
-const CODEX_WIRE_ORIGINATOR: &str = "codex_cli_rs";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct ErrorResponse {
@@ -316,55 +292,11 @@ pub(crate) struct AdminProxyBindingsResponse {
     generated_at: i64,
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct AdminAccountsResponse {
-    accounts: Vec<core_store::AdminCodexAccount>,
-    summary: core_store::AdminAccountsSummary,
-    total: usize,
-    limit: usize,
-    offset: usize,
-    has_more: bool,
-    generated_at: i64,
-}
 
-#[derive(Debug, Serialize)]
-pub(crate) struct AdminCodexModelsProbeResponse {
-    ok: bool,
-    message: String,
-    checked_at: i64,
-}
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ConsumeCodexRateLimitResetCreditResponse {
-    code: String,
-    windows_reset: i64,
-    account: core_store::AdminCodexAccount,
-    replayed: bool,
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ConsumeCodexRateLimitResetCreditRequest {
-    idempotency_key: String,
-    #[serde(default)]
-    credit_id: Option<String>,
-}
 
-#[derive(Debug, Serialize)]
-pub(crate) struct ConsumeCodexRateLimitResetCreditErrorResponse {
-    error: String,
-    code: u16,
-    replayed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retry_after_seconds: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    retryable: Option<bool>,
-}
 
-#[derive(Debug, Serialize)]
-pub(crate) struct AdminCodexImportJobsResponse {
-    jobs: Vec<core_store::AdminCodexImportJobSummary>,
-    generated_at: i64,
-}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct AdminKiroAccountsResponse {
@@ -458,7 +390,6 @@ pub(crate) struct AdminListQuery {
 
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct AdminKeyListQuery {
-    provider_type: Option<ProviderType>,
     limit: Option<usize>,
     offset: Option<usize>,
     q: Option<String>,
@@ -466,25 +397,7 @@ pub(crate) struct AdminKeyListQuery {
     sort: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Default)]
-pub(crate) struct AdminCodexAccountListQuery {
-    limit: Option<usize>,
-    offset: Option<usize>,
-    q: Option<String>,
-    active_only: Option<bool>,
-    unhealthy_only: Option<bool>,
-    sort: Option<String>,
-}
 
-#[derive(Debug, Serialize)]
-pub(crate) struct AdminAccountContributionRequestsResponse {
-    total: usize,
-    offset: usize,
-    limit: usize,
-    has_more: bool,
-    requests: Vec<core_store::AdminAccountContributionRequest>,
-    generated_at: i64,
-}
 
 #[derive(Debug, Serialize)]
 pub(crate) struct AdminSponsorRequestsResponse {
@@ -714,9 +627,7 @@ pub(crate) struct CreateLlmGatewayKeyRequest {
     kiro_low_load_routing_enabled: bool,
     /// Remove encrypted replay state before upstream dispatch.
     #[serde(default)]
-    codex_strip_encrypted_content: bool,
-    #[serde(default)]
-    codex_fallback: core_store::CodexFallbackConfig,
+    fallback: core_store::FallbackConfig,
     /// Managed-provider cache estimate in basis points; only fills missing
     /// upstream cache usage.
     #[serde(default = "core_store::default_managed_cache_hit_rate_bps")]
@@ -730,8 +641,6 @@ pub(crate) struct CreateLlmGatewayKeyRequest {
     reasoning_mode: llm_access_core::store::KeyReasoningMode,
     name: String,
     quota_billable_limit: u64,
-    #[serde(default)]
-    public_visible: bool,
     #[serde(default)]
     request_max_concurrency: Option<u64>,
     #[serde(default)]
@@ -778,7 +687,7 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     moderation_enabled: Option<bool>,
     moderation_fallback_enabled: Option<bool>,
     #[serde(default)]
-    codex_fallback: Option<core_store::CodexFallbackConfig>,
+    fallback: Option<core_store::FallbackConfig>,
     /// Cursor cache estimate in basis points (0..=10000).
     cursor_cache_hit_rate_bps: Option<u16>,
     /// Selected reasoning effort; Each provider applies it according to
@@ -787,25 +696,7 @@ pub(crate) struct PatchLlmGatewayKeyRequest {
     /// How requests use the selected reasoning effort.
     reasoning_mode: Option<llm_access_core::store::KeyReasoningMode>,
     #[serde(default)]
-    codex_fast_enabled: Option<bool>,
-    #[serde(default)]
-    codex_fast_mode: Option<core_store::CodexFastMode>,
-    #[serde(default)]
-    codex_responses_lite_enabled: Option<bool>,
-    /// Remove encrypted replay state before upstream dispatch.
-    codex_strip_encrypted_content: Option<bool>,
-    #[serde(default)]
-    codex_full_request_logging_enabled: Option<bool>,
-    /// Skip account RPM admission and accounting for this Codex key.
-    codex_account_rpm_exempt: Option<bool>,
-    #[serde(default)]
-    codex_strict_session_rejection_enabled: Option<bool>,
-    #[serde(default)]
-    codex_image_generation_enabled: Option<bool>,
-    #[serde(default)]
-    codex_image_standalone_generation_enabled: Option<bool>,
-    #[serde(default)]
-    codex_image_direct_generation_enabled: Option<bool>,
+    full_request_logging_enabled: Option<bool>,
     #[serde(default)]
     kiro_request_validation_enabled: Option<bool>,
     #[serde(default)]
@@ -937,103 +828,12 @@ pub(crate) struct UpdateLlmGatewayProxyBindingRequest {
     proxy_config_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ImportLlmGatewayAccountRequest {
-    name: String,
-    #[serde(default)]
-    tokens: Option<ImportLlmGatewayAccountTokens>,
-    #[serde(default)]
-    auth_json: Option<serde_json::Value>,
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ImportLlmGatewayAccountTokens {
-    #[serde(default)]
-    id_token: Option<String>,
-    #[serde(default)]
-    access_token: Option<String>,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    account_id: Option<String>,
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct CreateCodexBatchImportJobRequest {
-    provider_type: String,
-    source_type: String,
-    #[serde(default)]
-    validate_before_import: bool,
-    items: Vec<CreateCodexBatchImportJobItemRequest>,
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct CreateCodexBatchImportJobItemRequest {
-    name: String,
-    #[serde(default)]
-    tokens: Option<ImportLlmGatewayAccountTokens>,
-    #[serde(default)]
-    auth_json: Option<serde_json::Value>,
-}
 
-#[derive(Debug, Default, Deserialize)]
-pub(crate) struct ListCodexImportJobsRequest {
-    #[serde(default)]
-    limit: Option<usize>,
-}
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct PatchLlmGatewayAccountRequest {
-    #[serde(default)]
-    installation_id: Option<String>,
-    #[serde(default)]
-    regenerate_installation_id: bool,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    route_weight_tier: Option<String>,
-    #[serde(default)]
-    proxy_mode: Option<String>,
-    #[serde(default)]
-    proxy_config_id: Option<String>,
-    #[serde(default)]
-    map_gpt53_codex_to_spark: Option<bool>,
-    #[serde(default)]
-    auto_refresh_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_optional_codex_environment")]
-    default_environment: Option<Option<core_store::CodexDefaultEnvironment>>,
-    #[serde(default)]
-    auto_reset_rate_limit_enabled: Option<bool>,
-    #[serde(default)]
-    auto_reset_rate_limit_threshold_percent: Option<u64>,
-    #[serde(default)]
-    request_max_concurrency: Option<u64>,
-    #[serde(default)]
-    request_min_start_interval_ms: Option<u64>,
-    #[serde(default)]
-    request_rpm_limit: Option<u64>,
-    #[serde(default)]
-    session_capacity: Option<core_store::CodexSessionCapacityConfig>,
-    #[serde(default)]
-    request_max_concurrency_unlimited: bool,
-    #[serde(default)]
-    request_min_start_interval_ms_unlimited: bool,
-    #[serde(default)]
-    codex_fast_enabled: Option<bool>,
-    #[serde(default)]
-    codex_image_generation_enabled: Option<bool>,
-    #[serde(default)]
-    codex_image_generation_max_concurrency: Option<u64>,
-}
 
-fn deserialize_present_optional_codex_environment<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<core_store::CodexDefaultEnvironment>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<core_store::CodexDefaultEnvironment>::deserialize(deserializer).map(Some)
-}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ImportLocalKiroAccountRequest {
@@ -1206,9 +1006,6 @@ pub(crate) fn cursor_admin_router(state: ManagedAccountAdminState) -> axum::Rout
     managed_accounts::router(state)
 }
 
-pub(crate) fn antigravity_admin_router(state: ManagedAccountAdminState) -> axum::Router {
-    managed_accounts::antigravity_router(state)
-}
 
 pub(crate) fn opencode_admin_router(state: ManagedAccountAdminState) -> axum::Router {
     managed_accounts::opencode_router(state)

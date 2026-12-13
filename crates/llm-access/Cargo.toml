@@ -10,60 +10,56 @@ workspace = true
 [features]
 default = ["duckdb-prebuilt", "cursor-providers"]
 cursor-providers = ["dep:llm-access-cursor-protocol"]
-duckdb-prebuilt = ["duckdb-runtime"]
+duckdb-prebuilt = ["duckdb-runtime", "llm-access-store/duckdb-prebuilt"]
 duckdb-runtime = ["llm-access-store/duckdb-runtime"]
-duckdb-bundled = ["llm-access-store/duckdb-bundled"]
+duckdb-bundled = ["duckdb-runtime", "llm-access-store/duckdb-bundled"]
 
 [dependencies]
+llm-access-erased = { path = "../llm-access-erased" }
+llm-access-geoip = { path = "../llm-access-geoip" }
+llm-access-admission = { path = "../llm-access-admission" }
+llm-access-refresh = { path = "../llm-access-refresh" }
+llm-access-sse = { path = "../llm-access-sse" }
+llm-access-kiro-responses = { path = "../llm-access-kiro-responses" }
+llm-access-responses = { path = "../llm-access-responses" }
 arc-swap = { workspace = true }
 clap = { workspace = true }
 http-body = "1"
-llm-access-antigravity-protocol = { path = "../llm-access-antigravity-protocol" }
 llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
 anyhow = { workspace = true }
 async-stream = "0.3"
-async-trait = { workspace = true }
 axum = { workspace = true, features = ["ws"] }
 base64 = "0.22"
 better_mimalloc_rs = { workspace = true }
 better_mimalloc_sys = { version = "0.1.2", default-features = false, features = ["extended"] }
 chrono = { workspace = true }
 eventsource-stream = "0.2"
-flate2 = "1.1"
 futures-util = "0.3"
-hashbrown = { workspace = true }
 httpdate = "1"
-llm-access-codex = { path = "../llm-access-codex" }
-llm-access-codex-image = { path = "../llm-access-codex-image" }
 llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol", optional = true }
 llm-access-anthropic-pool = { path = "../llm-access-anthropic-pool" }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false, features = ["moderation"] }
 llm-access-kiro = { path = "../llm-access-kiro" }
-llm-access-store = { path = "../llm-access-store" }
+llm-access-store = { path = "../llm-access-store", default-features = false }
 llm-access-support = { path = "../llm-access-support" }
 llm-usage-journal = { path = "../llm-usage-journal" }
 lru = { workspace = true }
-maxminddb = "0.30"
 parking_lot = { workspace = true }
 rand = "0.9"
 reqwest = { workspace = true, features = ["stream"] }
 redis = { workspace = true }
-rusqlite = { version = "0.40", features = ["bundled"] }
-rustls = "0.23"
-rustls-native-certs = "0.8"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
-tokio-rustls = "0.26"
-tokio-tungstenite = { version = "0.28", features = ["proxy", "rustls-tls-native-roots"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
-tungstenite = { version = "0.27", features = ["deflate"] }
 url = "2.5"
 uuid = { version = "1.24", features = ["v4", "v7"] }
 
 [dev-dependencies]
+llm-access-admission = { path = "../llm-access-admission", features = ["test-support"] }
+llm-access-geoip = { path = "../llm-access-geoip", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }

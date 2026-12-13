@@ -2,17 +2,15 @@
 
 use std::{sync::Arc, time::Instant};
 
-use async_trait::async_trait;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
 };
 use llm_access_core::store::{
-    AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey,
-    CodexRouteResolveReport, ControlStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
-    KiroRouteResolveReport, ProviderAnthropicUpstreamRoute, ProviderCodexAuthUpdate,
-    ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+    AdminConfigStore, AdminKeyStore, AdminKiroStatusCacheUpdate, AuthenticatedKey, ControlStore,
+    EmptyAdminConfigStore, EmptyAdminKeyStore, KiroRouteResolveReport,
+    ProviderAnthropicUpstreamRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
     ProviderRouteStore,
 };
 use llm_access_kiro::{
@@ -21,14 +19,10 @@ use llm_access_kiro::{
 };
 
 use super::{
-    codex_session_affinity::CodexSessionAffinity,
-    codex_session_rejection::CodexSessionRejection,
     entry::{is_active_key, is_quota_exhausted, key_matches_route, quota_exhausted_response},
     kiro_session_affinity::KiroSessionAffinity,
-    structured_review_session::StructuredReviewSessionManager,
-    AnthropicChannelCooldowns, CodexAccountCooldowns, DefaultProviderDispatcher,
-    ForcedProxyRouteStore, ProviderDispatchDeps, ProviderDispatcher, ProviderState, RequestLimiter,
-    RpmLimiter,
+    AnthropicChannelCooldowns, DefaultProviderDispatcher, ForcedProxyRouteStore,
+    ProviderDispatchDeps, ProviderDispatcher, ProviderState, RequestLimiter, RpmLimiter,
 };
 use crate::{
     activity::RequestActivityTracker, geoip::GeoIpResolver, kiro_latency::KiroLatencyRanker,
@@ -43,12 +37,8 @@ impl ProviderState {
     }
 
 
-    pub(crate) fn session_persistence(&self) -> super::CodexSessionPersistence {
-        super::CodexSessionPersistence {
-            kiro: Arc::clone(&self.kiro_session_affinity),
-            capacity: Arc::clone(&self.codex_session_capacity),
-            store: Arc::clone(&self.control_store),
-        }
+    pub(crate) fn session_affinity(&self) -> Arc<KiroSessionAffinity> {
+        Arc::clone(&self.kiro_session_affinity)
     }
 
     /// Create provider request state.
@@ -153,13 +143,8 @@ impl ProviderState {
             )),
             request_limiter: Arc::new(RequestLimiter::default()),
             rpm_limiter: Arc::new(RpmLimiter::default()),
-            codex_session_capacity: Arc::new(super::codex_capacity::CodexSessionCapacity::default()),
             gc_wheel,
-            codex_account_cooldowns: Arc::new(CodexAccountCooldowns::default()),
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
-            codex_session_affinity: Arc::new(CodexSessionAffinity::default()),
-            codex_session_rejection: Arc::new(CodexSessionRejection::default()),
-            structured_review_sessions: Arc::new(StructuredReviewSessionManager::default()),
             kiro_request_scheduler: KiroRequestScheduler::new(),
             kiro_session_affinity: Arc::new(KiroSessionAffinity::from_env()),
             kiro_latency_ranker,
@@ -248,11 +233,6 @@ impl ProviderState {
         self.global_request_limiter = limiter;
     }
 
-    pub(crate) fn global_request_limiter(
-        &self,
-    ) -> &crate::global_request_limiter::GlobalRequestLimiter {
-        &self.global_request_limiter
-    }
 
     pub(super) fn dispatch_deps(&self) -> ProviderDispatchDeps {
         ProviderDispatchDeps {
@@ -266,12 +246,7 @@ impl ProviderState {
             request_limiter: Arc::clone(&self.request_limiter),
             rpm_limiter: Arc::clone(&self.rpm_limiter),
             global_request_limiter: Arc::clone(&self.global_request_limiter),
-            codex_session_capacity: Arc::clone(&self.codex_session_capacity),
-            codex_account_cooldowns: Arc::clone(&self.codex_account_cooldowns),
             anthropic_channel_cooldowns: Arc::clone(&self.anthropic_channel_cooldowns),
-            codex_session_affinity: Arc::clone(&self.codex_session_affinity),
-            codex_session_rejection: Arc::clone(&self.codex_session_rejection),
-            structured_review_sessions: Arc::clone(&self.structured_review_sessions),
             kiro_request_scheduler: Arc::clone(&self.kiro_request_scheduler),
             kiro_session_affinity: Arc::clone(&self.kiro_session_affinity),
             kiro_latency_ranker: Arc::clone(&self.kiro_latency_ranker),
@@ -283,10 +258,6 @@ impl ProviderState {
     }
 }
 impl ForcedProxyRouteStore {
-    fn force_codex_proxy(&self, mut route: ProviderCodexRoute) -> ProviderCodexRoute {
-        route.proxy = Some(self.proxy.clone());
-        route
-    }
 
     fn force_kiro_proxy(&self, mut route: ProviderKiroRoute) -> ProviderKiroRoute {
         route.proxy = Some(self.proxy.clone());
@@ -301,105 +272,7 @@ impl ForcedProxyRouteStore {
         route
     }
 }
-#[async_trait]
-impl ProviderRouteStore for ForcedProxyRouteStore {
-    async fn save_codex_file_owner(
-        &self,
-        key_id: &str,
-        file_id: &str,
-        owner: &llm_access_core::store::CodexFileOwner,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .save_codex_file_owner(key_id, file_id, owner)
-            .await
-    }
-
-    async fn get_codex_file_owner(
-        &self,
-        key_id: &str,
-        file_id: &str,
-    ) -> anyhow::Result<Option<llm_access_core::store::CodexFileOwner>> {
-        self.inner.get_codex_file_owner(key_id, file_id).await
-    }
-    async fn resolve_codex_route(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(self
-            .inner
-            .resolve_codex_route(key)
-            .await?
-            .map(|route| self.force_codex_proxy(route)))
-    }
-
-    async fn resolve_codex_route_candidates(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        Ok(self
-            .inner
-            .resolve_codex_route_candidates(key)
-            .await?
-            .into_iter()
-            .map(|route| self.force_codex_proxy(route))
-            .collect())
-    }
-
-    async fn resolve_codex_route_candidates_for_limit(
-        &self,
-        key: &AuthenticatedKey,
-        limit_id: Option<&str>,
-    ) -> anyhow::Result<Vec<ProviderCodexRoute>> {
-        Ok(self
-            .inner
-            .resolve_codex_route_candidates_for_limit(key, limit_id)
-            .await?
-            .into_iter()
-            .map(|route| self.force_codex_proxy(route))
-            .collect())
-    }
-
-    async fn resolve_codex_route_report(
-        &self,
-        key: &AuthenticatedKey,
-    ) -> anyhow::Result<CodexRouteResolveReport> {
-        let mut report = self.inner.resolve_codex_route_report(key).await?;
-        report.routes = report
-            .routes
-            .into_iter()
-            .map(|route| self.force_codex_proxy(route))
-            .collect();
-        Ok(report)
-    }
-
-    async fn resolve_codex_route_report_for_limit(
-        &self,
-        key: &AuthenticatedKey,
-        limit_id: Option<&str>,
-    ) -> anyhow::Result<CodexRouteResolveReport> {
-        let mut report = self
-            .inner
-            .resolve_codex_route_report_for_limit(key, limit_id)
-            .await?;
-        report.routes = report
-            .routes
-            .into_iter()
-            .map(|route| self.force_codex_proxy(route))
-            .collect();
-        Ok(report)
-    }
-
-    async fn resolve_codex_account_route(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(self
-            .inner
-            .resolve_codex_account_route(account_name)
-            .await?
-            .map(|route| self.force_codex_proxy(route)))
-    }
-
+impl llm_access_core::store::native::ProviderRouteStore for ForcedProxyRouteStore {
     async fn resolve_kiro_route(
         &self,
         key: &AuthenticatedKey,
@@ -461,20 +334,7 @@ impl ProviderRouteStore for ForcedProxyRouteStore {
         self.inner.save_kiro_auth_update(update).await
     }
 
-    async fn save_codex_auth_update(&self, update: ProviderCodexAuthUpdate) -> anyhow::Result<()> {
-        self.inner.save_codex_auth_update(update).await
-    }
 
-    async fn set_codex_account_auto_refresh_enabled(
-        &self,
-        account_name: &str,
-        enabled: bool,
-        updated_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .set_codex_account_auto_refresh_enabled(account_name, enabled, updated_at_ms)
-            .await
-    }
 
     async fn mark_kiro_account_quota_exhausted(
         &self,

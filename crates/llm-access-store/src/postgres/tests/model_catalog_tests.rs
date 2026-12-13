@@ -1,6 +1,6 @@
 use llm_access_core::{
     provider::ProviderType,
-    store::{AdminModelCatalogStore, UpstreamModelCatalog},
+    store::{native::AdminModelCatalogStore, UpstreamModelCatalog},
 };
 
 use super::{super::PostgresControlRepository, *};

@@ -15,7 +15,6 @@ async fn installed_claude_auto_mode_continues_with_live_kiro() {
     let state = super::super::ProviderState::new(
         store.clone(),
         Arc::new(StaticRouteStore {
-            codex_route: codex_route_for_account("unused", "unused"),
             kiro_route: route,
         }),
     );

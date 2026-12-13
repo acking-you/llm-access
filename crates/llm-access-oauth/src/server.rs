@@ -4,7 +4,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{bail, Context};
 use axum::{
-    extract::{DefaultBodyLimit, Path, RawQuery, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{from_fn_with_state, Next},
     response::{Html, IntoResponse, Response},
@@ -25,28 +25,13 @@ use crate::login::{self, LoginPrompt};
 #[derive(Clone)]
 pub struct GatewayClient {
     client: reqwest::Client,
-    codex: Url,
     cursor: Url,
-    antigravity: Option<Url>,
     token: Option<String>,
 }
 
 impl GatewayClient {
-    /// Configure trusted origins; redirects and ambient proxies are disabled.
-    pub fn new(codex: &str, cursor: &str, token: Option<String>) -> anyhow::Result<Self> {
-        let mut client = Self::new_with_antigravity(codex, cursor, cursor, token)?;
-        client.antigravity = None;
-        Ok(client)
-    }
-
-    /// Configure all gateway planes, including the standalone Antigravity
-    /// account and OAuth registry.
-    pub fn new_with_antigravity(
-        codex: &str,
-        cursor: &str,
-        antigravity: &str,
-        token: Option<String>,
-    ) -> anyhow::Result<Self> {
+    /// Connect to the Cursor and Grok Build administration service.
+    pub fn new(cursor: &str, token: Option<String>) -> anyhow::Result<Self> {
         Ok(Self {
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -54,9 +39,7 @@ impl GatewayClient {
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(90))
                 .build()?,
-            codex: origin(codex)?,
             cursor: origin(cursor)?,
-            antigravity: Some(origin(antigravity)?),
             token,
         })
     }
@@ -69,12 +52,7 @@ impl GatewayClient {
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
         let (base, prefix) = match provider {
-            OAuthProvider::Codex => (&self.codex, "/admin/llm-gateway/oauth"),
-            OAuthProvider::Antigravity => (
-                self.antigravity.as_ref().unwrap_or(&self.cursor),
-                "/admin/antigravity-gateway/oauth",
-            ),
-            OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot => {
+            OAuthProvider::Cursor | OAuthProvider::Grok => {
                 (&self.cursor, "/admin/cursor-gateway/oauth")
             },
         };
@@ -110,10 +88,6 @@ impl GatewayClient {
             .json()
             .await
             .map_err(|_| ApiError::internal("Invalid gateway response"))
-    }
-
-    fn has_antigravity(&self) -> bool {
-        self.antigravity.is_some()
     }
 }
 
@@ -257,7 +231,6 @@ pub fn application(
         )
         .route("/api/session", post(bootstrap))
         .route("/api/console-session", post(console_bootstrap))
-        .route("/oauth-callback", get(oauth_callback))
         .route("/api/sessions", get(inventory))
         .route("/api/login", post(start_login))
         .route("/api/login/{id}", get(login_status).delete(cancel_login))
@@ -368,78 +341,6 @@ async fn bootstrap(State(state): State<AppState>, Json(body): Json<Bootstrap>) -
     browser_session_cookie(&state)
 }
 
-/// Receive the loopback callback registered by Antigravity Manager's Google
-/// OAuth client.  The browser is redirected here after consent; matching the
-/// state against every in-memory flow lets us submit and persist the login
-/// without copying a callback URL into the UI.
-async fn oauth_callback(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let query = query.unwrap_or_default();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if host.is_empty() {
-        return callback_page(StatusCode::BAD_REQUEST, "登录回调缺少主机信息");
-    }
-    let callback = format!("{}://{host}/oauth-callback?{query}", state.config.origin.scheme());
-    let mut flows = state.flows.lock().await;
-    let Some((_, entry)) = flows.iter_mut().find(|(_, entry)| {
-        entry.view.phase == "pending"
-            && entry.view.expires_at_ms > now_ms()
-            && entry
-                .callback
-                .as_ref()
-                .is_some_and(|callback_state| callback_state.state_matches(&callback))
-    }) else {
-        return callback_page(
-            StatusCode::BAD_REQUEST,
-            "登录回调无效或已过期，请回到管理页面重新开始登录",
-        );
-    };
-    if callback
-        .split_once('?')
-        .map(|(_, query)| query.split('&').any(|item| item.starts_with("error=")))
-        .unwrap_or(false)
-    {
-        entry.callback.take();
-        entry.view.phase = "error".into();
-        entry.view.error = Some("Google OAuth 授权被拒绝，请重新开始登录。".into());
-        return callback_page(StatusCode::OK, "授权已取消，可以关闭此窗口并返回管理页面。");
-    }
-    let code = match entry
-        .callback
-        .as_ref()
-        .expect("callback matched")
-        .code(&callback)
-    {
-        Ok(code) => code,
-        Err(_) => {
-            return callback_page(StatusCode::BAD_REQUEST, "登录回调无效或已被使用");
-        },
-    };
-    if entry
-        .callback
-        .take()
-        .expect("callback validated")
-        .submit(code)
-        .is_err()
-    {
-        return callback_page(StatusCode::CONFLICT, "登录流程已结束，请重新开始登录");
-    }
-    callback_page(StatusCode::OK, "授权成功，账号正在自动保存。现在可以关闭此窗口。")
-}
-
-fn callback_page(status: StatusCode, message: &str) -> Response {
-    let body = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Antigravity \
-         OAuth</title><h1>{message}</h1><p>授权结果已送达，请关闭此窗口并返回管理页面。</p>"
-    );
-    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response()
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -461,7 +362,7 @@ async fn console_bootstrap(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
     let audience = format!("{}://{host}", state.config.origin.scheme());
-    let provider = body.provider.unwrap_or(OAuthProvider::Codex);
+    let provider = body.provider.unwrap_or(OAuthProvider::Cursor);
     let proof = state
         .gateway
         .request(
@@ -490,59 +391,22 @@ fn browser_session_cookie(state: &AppState) -> Response {
 }
 
 async fn inventory(State(state): State<AppState>) -> ApiResult {
-    let (codex, cursor) = tokio::join!(
-        state
-            .gateway
-            .request(OAuthProvider::Codex, Method::GET, "/sessions", None),
-        state
-            .gateway
-            .request(OAuthProvider::Cursor, Method::GET, "/sessions", None)
-    );
-    let antigravity = if state.gateway.has_antigravity() {
-        Some(
-            state
-                .gateway
-                .request(OAuthProvider::Antigravity, Method::GET, "/sessions", None)
-                .await,
-        )
-    } else {
-        None
+    let result = state
+        .gateway
+        .request(OAuthProvider::Cursor, Method::GET, "/sessions", None)
+        .await;
+    let (sessions, errors) = match result {
+        Ok(mut reply) if reply["sessions"].is_array() => (reply["sessions"].take(), json!([])),
+        result => {
+            let error = result
+                .err()
+                .map_or_else(|| "管理接口响应格式不正确".to_string(), |error| error.1);
+            (
+                json!([]),
+                json!([{"provider":"Cursor / Grok Build", "providers":["cursor","grok"], "error":error}]),
+            )
+        },
     };
-    let mut sessions = Vec::new();
-    let mut errors = Vec::new();
-    for (name, providers, result) in [
-        ("Codex", vec![OAuthProvider::Codex], codex),
-        (
-            "Cursor / Grok",
-            vec![OAuthProvider::Cursor, OAuthProvider::Grok, OAuthProvider::GrokBot],
-            cursor,
-        ),
-    ] {
-        match result {
-            Ok(response) => {
-                if let Some(values) = response["sessions"].as_array() {
-                    sessions.extend(values.iter().cloned());
-                } else {
-                    errors.push(json!({"provider": name, "providers": providers, "error": "管理接口响应格式不正确"}));
-                }
-            },
-            Err(error) => {
-                errors.push(json!({"provider": name, "providers": providers, "error": error.1}))
-            },
-        }
-    }
-    if let Some(result) = antigravity {
-        match result {
-            Ok(response) => {
-                if let Some(values) = response["sessions"].as_array() {
-                    sessions.extend(values.iter().cloned());
-                } else {
-                    errors.push(json!({"provider": "Antigravity", "providers": [OAuthProvider::Antigravity], "error": "管理接口响应格式不正确"}));
-                }
-            }
-            Err(error) => errors.push(json!({"provider": "Antigravity", "providers": [OAuthProvider::Antigravity], "error": error.1})),
-        }
-    }
     Ok(Json(
         json!({"sessions": sessions, "errors": errors, "console_url": state.config.console_url.as_str()}),
     ))
@@ -579,17 +443,7 @@ async fn start_login(State(state): State<AppState>, Json(body): Json<StartLogin>
             return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "请先完成或取消已有登录".into()));
         }
     }
-    let redirect_uri = if body.provider == OAuthProvider::Antigravity
-        && std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
-            .ok()
-            .is_none_or(|value| value.trim().is_empty())
-    {
-        Some(format!("{}oauth-callback", state.config.origin))
-    } else {
-        None
-    };
-    let mut pending =
-        login::start_with_method_and_redirect(body.provider, body.method, redirect_uri)
+    let mut pending = login::start_with_method(body.provider, body.method)
             .await
             .map_err(|_| {
                 ApiError(
@@ -729,27 +583,6 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             }
         },
     };
-    let mut imported_account_name = None;
-    let result = match result {
-        Ok(saved)
-            if provider == OAuthProvider::Antigravity
-                && saved
-                    .pointer("/session/binding/account_name")
-                    .and_then(Value::as_str)
-                    .is_some() =>
-        {
-            imported_account_name = saved
-                .pointer("/session/binding/account_name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            Ok(saved)
-        },
-
-        Ok(_) if provider == OAuthProvider::Antigravity => {
-            Err(ApiError(StatusCode::CONFLICT, "OAuth account binding is not saved".into()))
-        },
-        other => other,
-    };
     let mut flows = state.flows.lock().await;
     let entry = flows
         .get_mut(id)
@@ -759,7 +592,6 @@ async fn save_completed_login(state: &AppState, id: &str) -> ApiResult {
             entry.pending_auth = None;
             entry.view.phase = "saved".into();
             entry.view.error = None;
-            entry.view.account_name = imported_account_name;
         },
         Err(error) => {
             tracing::warn!(provider = ?provider, flow_id = %id, error = %error.1, "failed to finish OAuth save");
@@ -806,8 +638,6 @@ async fn cancel_login(State(state): State<AppState>, Path(id): Path<String>) -> 
 struct Mutation {
     provider: OAuthProvider,
     new_oauth_id: Option<String>,
-    renewal_credential: Option<String>,
-    account_name: Option<String>,
 }
 async fn mutate(
     State(state): State<AppState>,
@@ -818,23 +648,11 @@ async fn mutate(
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
     if !matches!(
         action.as_str(),
-        "logout" | "replace" | "refresh" | "inference-credential" | "managed-account"
+        "logout" | "replace" | "refresh"
     ) {
         return Err(ApiError(StatusCode::NOT_FOUND, "Unknown OAuth operation".into()));
     }
-    let payload = if action == "managed-account" {
-        if body.provider != OAuthProvider::Antigravity {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "This account operation requires Antigravity".into(),
-            ));
-        }
-        let name = body
-            .account_name
-            .filter(|name| !name.trim().is_empty() && name.len() <= 128)
-            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "请输入账号名".into()))?;
-        json!({"name":name,"request_max_concurrency":4,"request_rpm_limit":60,"proxy_mode":"inherit"})
-    } else if action == "replace" {
+    let payload = if action == "replace" {
         let replacement = body
             .new_oauth_id
             .context("replacement is missing")
@@ -842,17 +660,6 @@ async fn mutate(
         uuid::Uuid::parse_str(&replacement)
             .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "无效的 OAuth ID".into()))?;
         json!({"new_oauth_id": replacement})
-    } else if action == "inference-credential" {
-        if body.provider != OAuthProvider::GrokBot {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "仅 Grok Bot 使用此推理凭据".into()));
-        }
-        let renewal = body
-            .renewal_credential
-            .filter(|s| !s.trim().is_empty() && s.len() <= 8192)
-            .ok_or_else(|| {
-                ApiError(StatusCode::BAD_REQUEST, "请输入有效的 Bot 推理续期凭据".into())
-            })?;
-        json!({"renewal_credential":renewal})
     } else {
         json!({})
     };
@@ -887,7 +694,6 @@ mod tests {
         )
         .expect("config");
         let gateway = GatewayClient::new(
-            "http://127.0.0.1:1",
             "http://127.0.0.1:1",
             Some("upstream-secret".into()),
         )
@@ -963,9 +769,8 @@ mod tests {
             .await
             .expect("body");
         let value: Value = serde_json::from_slice(&body).expect("JSON");
-        assert_eq!(value["errors"].as_array().expect("errors").len(), 2);
-        assert_eq!(value["errors"][0]["providers"], json!(["codex"]));
-        assert_eq!(value["errors"][1]["providers"], json!(["cursor", "grok", "grok_bot"]));
+        assert_eq!(value["errors"].as_array().expect("errors").len(), 1);
+        assert_eq!(value["errors"][0]["providers"], json!(["cursor", "grok"]));
         assert!(!String::from_utf8_lossy(&body).contains("upstream-secret"));
     }
 }

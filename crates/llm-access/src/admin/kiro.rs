@@ -65,18 +65,20 @@ pub(crate) async fn create_admin_kiro_key(
     {
         return response.into_response();
     }
-    let fallback = match request.codex_fallback.normalize_for_kiro() {
+    let fallback = match request.fallback.normalize() {
         Ok(config) => config,
         Err(message) => return bad_request(message).into_response(),
     };
+    if let Err(error) = fallback_services::validate_graph_services(&state, &fallback).await {
+        return error.into_response();
+    }
     let secret = generate_secret();
     let key = NewAdminKey {
         kiro_context_compaction_enabled: request.kiro_context_compaction_enabled,
         kiro_claude_auto_approve_enabled: request.kiro_claude_auto_approve_enabled,
         kiro_image_pruning_enabled: request.kiro_image_pruning_enabled,
         kiro_low_load_routing_enabled: request.kiro_low_load_routing_enabled,
-        codex_strip_encrypted_content: false,
-        codex_fallback: fallback,
+        fallback,
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: request
             .reasoning_effort
@@ -119,6 +121,11 @@ pub(crate) async fn patch_admin_kiro_key(
         Ok(patch) => patch,
         Err(response) => return response.into_response(),
     };
+    if let Some(policy) = &patch.fallback {
+        if let Err(error) = fallback_services::validate_graph_services(&state, policy).await {
+            return error.into_response();
+        }
+    }
     if let Err(response) = validate_kiro_policy_fallback_model(&state, &patch) {
         return response.into_response();
     }
@@ -1379,34 +1386,13 @@ pub(crate) fn validate_model_channel_preferences_against_channels(
 pub(crate) fn normalize_kiro_key_patch(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
-    let codex_fallback = request
-        .codex_fallback
-        .take()
-        .map(|config| config.normalize_for_kiro().map_err(bad_request))
-        .transpose()?;
     request.public_visible = None;
     request.request_max_concurrency = None;
     request.request_min_start_interval_ms = None;
     request.request_max_concurrency_unlimited = false;
     request.request_min_start_interval_ms_unlimited = false;
-    request.codex_fast_enabled = None;
-    request.codex_fast_mode = None;
-    request.codex_responses_lite_enabled = None;
-    request.codex_strip_encrypted_content = None;
-    request.codex_full_request_logging_enabled = None;
-    request.codex_account_rpm_exempt = None;
-    request.codex_strict_session_rejection_enabled = None;
-    // Codex-only image toggles must never persist onto a Kiro key, even though
-    // they would be inert there — drop all three (the legacy alias plus the
-    // standalone/direct switches) before delegating to the shared normalizer.
-    request.codex_image_generation_enabled = None;
-    request.codex_image_standalone_generation_enabled = None;
-    request.codex_image_direct_generation_enabled = None;
-    // The shared normalizer validates native nodes as Codex. Keep the
-    // provider-specific policy already validated above out of that second pass.
-    let mut patch = normalize_key_patch(request)?;
-    patch.codex_fallback = codex_fallback;
-    Ok(patch)
+    request.full_request_logging_enabled = None;
+    normalize_key_patch(request)
 }
 
 
@@ -1481,7 +1467,7 @@ pub(crate) fn normalize_new_anthropic_upstream_channel(
     let max_concurrency = request
         .max_concurrency
         .unwrap_or(core_store::DEFAULT_ANTHROPIC_UPSTREAM_MAX_CONCURRENCY);
-    validate_range("max_concurrency", max_concurrency, 1, MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY)?;
+    validate_range("max_concurrency", max_concurrency, 1, MAX_KEY_REQUEST_MAX_CONCURRENCY)?;
     let rpm_limit = request
         .rpm_limit
         .unwrap_or(core_store::DEFAULT_ANTHROPIC_UPSTREAM_RPM_LIMIT);
@@ -1492,7 +1478,7 @@ pub(crate) fn normalize_new_anthropic_upstream_channel(
     validate_max(
         "min_start_interval_ms",
         min_start_interval_ms,
-        MAX_CODEX_KEY_REQUEST_MIN_START_INTERVAL_MS,
+        MAX_KEY_REQUEST_MIN_START_INTERVAL_MS,
     )?;
     core_store::validate_anthropic_cache_hit_rate_limits(&request.cache_hit_rate_limits)
         .map_err(|err| bad_request(&err.to_string()))?;
@@ -1550,7 +1536,7 @@ pub(crate) fn normalize_anthropic_upstream_channel_patch(
             "max_concurrency",
             max_concurrency,
             1,
-            MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY,
+            MAX_KEY_REQUEST_MAX_CONCURRENCY,
         )?;
     }
     if let Some(rpm_limit) = request.rpm_limit {
@@ -1560,7 +1546,7 @@ pub(crate) fn normalize_anthropic_upstream_channel_patch(
         validate_max(
             "min_start_interval_ms",
             min_start_interval_ms,
-            MAX_CODEX_KEY_REQUEST_MIN_START_INTERVAL_MS,
+            MAX_KEY_REQUEST_MIN_START_INTERVAL_MS,
         )?;
     }
     if let Some(limits) = request.cache_hit_rate_limits.as_deref() {
@@ -1953,7 +1939,7 @@ pub(crate) fn validate_kiro_channel_limit_inputs(
     min_start_interval_ms: Option<u64>,
 ) -> Result<(), AdminHttpError> {
     if let Some(value) = max_concurrency {
-        if value == 0 || value > MAX_CODEX_KEY_REQUEST_MAX_CONCURRENCY {
+        if value == 0 || value > MAX_KEY_REQUEST_MAX_CONCURRENCY {
             return Err(bad_request("kiro_channel_max_concurrency is out of range"));
         }
     }
@@ -1961,7 +1947,7 @@ pub(crate) fn validate_kiro_channel_limit_inputs(
         validate_rpm_limit("kiro_channel_rpm_limit", value)?;
     }
     if let Some(value) = min_start_interval_ms {
-        if value > MAX_CODEX_KEY_REQUEST_MIN_START_INTERVAL_MS {
+        if value > MAX_KEY_REQUEST_MIN_START_INTERVAL_MS {
             return Err(bad_request("kiro_channel_min_start_interval_ms is out of range"));
         }
     }

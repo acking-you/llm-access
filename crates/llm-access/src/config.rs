@@ -37,8 +37,6 @@ pub struct StorageConfig {
     pub duckdb_tiered: Option<TieredDuckDbStorageConfig>,
     /// Kiro account auth directory.
     pub kiro_auths_dir: PathBuf,
-    /// Codex account auth directory.
-    pub codex_auths_dir: PathBuf,
     /// Runtime log directory.
     pub logs_dir: PathBuf,
 }
@@ -275,7 +273,6 @@ where
     }
     Ok(StorageConfig {
         kiro_auths_dir: state_root.join("auths/kiro"),
-        codex_auths_dir: state_root.join("auths/codex"),
         logs_dir: state_root.join("logs"),
         state_root,
         node_identity: crate::cluster::load_node_identity_from_env()?,
@@ -367,7 +364,6 @@ mod tests {
             PathBuf::from("/mnt/llm-access/usage-journal")
         );
         assert_eq!(config.storage.kiro_auths_dir, PathBuf::from("/mnt/llm-access/auths/kiro"));
-        assert_eq!(config.storage.codex_auths_dir, PathBuf::from("/mnt/llm-access/auths/codex"));
     }
 
     #[test]

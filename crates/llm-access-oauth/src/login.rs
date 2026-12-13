@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context};
 use base64::Engine;
-use llm_access_core::store::{OAuthProvider, CODEX_OAUTH_CLIENT_ID};
+use llm_access_core::store::OAuthProvider;
 use llm_access_cursor_protocol::providers::grok::auth::{
     CANONICAL_ISSUER, CLIENT_ID as GROK_CLIENT_ID,
 };
@@ -43,11 +43,6 @@ pub struct PendingLogin {
 }
 
 enum Flow {
-    Codex {
-        id: String,
-        code: String,
-        interval: Duration,
-    },
     Grok {
         device_code: String,
         interval: Duration,
@@ -60,10 +55,6 @@ enum Flow {
     GrokCode {
         verifier: String,
         redirect_uri: String,
-        receiver: tokio::sync::oneshot::Receiver<String>,
-    },
-    AntigravityCode {
-        authorization: llm_access_antigravity_protocol::oauth::Authorization,
         receiver: tokio::sync::oneshot::Receiver<String>,
     },
 }
@@ -145,14 +136,12 @@ impl CodeCallback {
 }
 
 struct Endpoints {
-    codex: String,
     grok: String,
     cursor: String,
 }
 impl Default for Endpoints {
     fn default() -> Self {
         Self {
-            codex: "https://auth.openai.com".into(),
             grok: CANONICAL_ISSUER.into(),
             cursor: "https://api2.cursor.sh".into(),
         }
@@ -174,20 +163,6 @@ pub async fn start_with_method(
     pending.expires_in = pending.expires_in.min(Duration::from_secs(900));
     Ok(pending)
 }
-
-/// Start a login with a callback URL owned by the browser service.
-pub async fn start_with_method_and_redirect(
-    provider: OAuthProvider,
-    method: LoginMethod,
-    redirect_uri: Option<String>,
-) -> anyhow::Result<PendingLogin> {
-    let mut pending =
-        start_with_options_and_redirect(provider, method, Endpoints::default(), redirect_uri)
-            .await?;
-    pending.expires_in = pending.expires_in.min(Duration::from_secs(900));
-    Ok(pending)
-}
-
 #[cfg(test)]
 async fn start_with(provider: OAuthProvider, endpoints: Endpoints) -> anyhow::Result<PendingLogin> {
     start_with_options(provider, LoginMethod::Remote, endpoints).await
@@ -198,19 +173,10 @@ async fn start_with_options(
     method: LoginMethod,
     endpoints: Endpoints,
 ) -> anyhow::Result<PendingLogin> {
-    start_with_options_and_redirect(provider, method, endpoints, None).await
-}
-
-async fn start_with_options_and_redirect(
-    provider: OAuthProvider,
-    method: LoginMethod,
-    endpoints: Endpoints,
-    redirect_uri_override: Option<String>,
-) -> anyhow::Result<PendingLogin> {
     if method == LoginMethod::AuthorizationCode
-        && !matches!(provider, OAuthProvider::Grok | OAuthProvider::Antigravity)
+        && provider != OAuthProvider::Grok
     {
-        bail!("authorization_code is supported only by Grok Build and Antigravity Google OAuth");
+        bail!("authorization_code is supported only by Grok Build");
     }
     let mut callback = None;
     let client = reqwest::Client::builder()
@@ -219,38 +185,6 @@ async fn start_with_options_and_redirect(
         .timeout(Duration::from_secs(25))
         .build()?;
     let (prompt, flow, expires_in) = match provider {
-        OAuthProvider::Codex => {
-            let value = checked_json(
-                client
-                    .post(format!("{}/api/accounts/deviceauth/usercode", endpoints.codex))
-                    .json(&json!({"client_id": CODEX_OAUTH_CLIENT_ID}))
-                    .send()
-                    .await?,
-            )
-            .await?;
-            let id = required_string(&value, "device_auth_id")?;
-            let code = value
-                .get("user_code")
-                .or_else(|| value.get("usercode"))
-                .and_then(Value::as_str)
-                .filter(|code| !code.is_empty())
-                .context("device response has no user code")?
-                .to_owned();
-            let interval = interval(&value);
-            (
-                LoginPrompt {
-                    url: "https://auth.openai.com/codex/device".into(),
-                    user_code: Some(code.clone()),
-                    accepts_callback: false,
-                },
-                Flow::Codex {
-                    id,
-                    code,
-                    interval,
-                },
-                Duration::from_secs(900),
-            )
-        },
         OAuthProvider::Grok if method == LoginMethod::AuthorizationCode => {
             let verifier =
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
@@ -330,7 +264,7 @@ async fn start_with_options_and_redirect(
                 Duration::from_secs(expiry.min(900)),
             )
         },
-        OAuthProvider::Cursor | OAuthProvider::GrokBot => {
+        OAuthProvider::Cursor => {
             // Desktop uses a PKCE-bound UUID and backend polling. Its pairing
             // data is in the remote link; it does not issue a separate user_code.
             let verifier =
@@ -343,7 +277,7 @@ async fn start_with_options_and_redirect(
                 ("challenge", challenge.as_str()),
                 ("uuid", id.as_str()),
                 ("mode", "login"),
-                ("redirectTarget", if provider == OAuthProvider::GrokBot { "sand" } else { "cli" }),
+                ("redirectTarget", "cli"),
                 ("supportsSelectedTeamLogin", "true"),
             ]);
             (
@@ -356,37 +290,6 @@ async fn start_with_options_and_redirect(
                     id,
                     verifier,
                     provider,
-                },
-                Duration::from_secs(900),
-            )
-        },
-        OAuthProvider::Antigravity => {
-            let redirect_uri = std::env::var("ANTIGRAVITY_OAUTH_REDIRECT_URI")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .or(redirect_uri_override)
-                .unwrap_or_else(|| "http://127.0.0.1:19194/oauth-callback".into());
-            let state = uuid::Uuid::new_v4().to_string();
-            let authorization =
-                llm_access_antigravity_protocol::oauth::Authorization::new(redirect_uri.clone());
-            let url = authorization.url(&state)?;
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            callback = Some(CodeCallback {
-                state,
-                redirect_uri: redirect_uri.clone(),
-                sender,
-            });
-            (
-                LoginPrompt {
-                    url: url.into(),
-                    user_code: None,
-                    // The manager owns the registered loopback callback and
-                    // submits it to this flow automatically.
-                    accepts_callback: false,
-                },
-                Flow::AntigravityCode {
-                    authorization,
-                    receiver,
                 },
                 Duration::from_secs(900),
             )
@@ -428,51 +331,6 @@ impl PendingLogin {
                     .await?;
                 normalized_tokens(OAuthProvider::Grok, checked_json(response).await?)
             },
-            Flow::AntigravityCode {
-                authorization,
-                receiver,
-            } => {
-                let code = receiver.await.context("callback cancelled")?;
-                normalized_tokens(
-                    OAuthProvider::Antigravity,
-                    authorization.exchange(&self.client, &code).await?,
-                )
-            },
-            Flow::Codex {
-                id,
-                code,
-                interval,
-            } => loop {
-                tokio::time::sleep(*interval).await;
-                let response = self
-                    .client
-                    .post(format!("{}/api/accounts/deviceauth/token", self.endpoints.codex))
-                    .json(&json!({"device_auth_id": id, "user_code": code}))
-                    .send()
-                    .await?;
-                if matches!(
-                    response.status(),
-                    reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND
-                ) {
-                    continue;
-                }
-                let value = checked_json(response).await?;
-                let token = checked_json(
-                    self.client
-                        .post(format!("{}/oauth/token", self.endpoints.codex))
-                        .form(&[
-                            ("grant_type", "authorization_code"),
-                            ("client_id", CODEX_OAUTH_CLIENT_ID),
-                            ("code", required_string(&value, "authorization_code")?.as_str()),
-                            ("redirect_uri", "https://auth.openai.com/deviceauth/callback"),
-                            ("code_verifier", required_string(&value, "code_verifier")?.as_str()),
-                        ])
-                        .send()
-                        .await?,
-                )
-                .await?;
-                return normalized_tokens(OAuthProvider::Codex, token);
-            },
             Flow::Grok {
                 device_code,
                 interval,
@@ -512,8 +370,8 @@ impl PendingLogin {
     }
 }
 
-/// Grok Bot 0.57.1's production LoginManager: pending resets the error streak,
-/// delays grow from 1s to 10s, and three consecutive failures end pairing.
+/// A pending sign-in resets the error streak. Three consecutive failures
+/// end pairing. The polling delay increases from one to ten seconds.
 /// Never propagate a reqwest error here: its URL contains the PKCE verifier.
 async fn poll_cursor(
     client: &reqwest::Client,
@@ -531,7 +389,7 @@ async fn poll_cursor(
             .header("content-type", "application/json")
             .header(
                 "x-cursor-client-type",
-                if provider == OAuthProvider::GrokBot { "sand" } else { "ide" },
+            "ide",
             )
             .header("x-ghost-mode", "true")
             .header("x-new-onboarding-completed", "false")
@@ -595,16 +453,13 @@ fn required_string(value: &Value, field: &str) -> anyhow::Result<String> {
 }
 
 fn normalized_tokens(provider: OAuthProvider, value: Value) -> anyhow::Result<Value> {
-    if matches!(provider, OAuthProvider::Cursor | OAuthProvider::GrokBot) {
+    if matches!(provider, OAuthProvider::Cursor) {
         return Ok(json!({"accessToken": required_string(&value, "accessToken")?,
-            "refreshToken": required_string(&value, "refreshToken")?, "oauth_client": if provider == OAuthProvider::GrokBot { "grok_bot" } else { "cursor_desktop" },
+            "refreshToken": required_string(&value, "refreshToken")?, "oauth_client": "cursor_desktop",
             "selectedTeamId": value.get("selectedTeamId")}));
     }
     let mut tokens = json!({"access_token": required_string(&value, "access_token")?,
         "refresh_token": value.get("refresh_token"), "id_token": value.get("id_token")});
-    if provider == OAuthProvider::Codex {
-        required_string(&tokens, "refresh_token")?;
-    }
     if let Some(seconds) = value["expires_in"].as_i64().filter(|value| *value > 0) {
         tokens["expires_at_ms"] = json!(now_ms().saturating_add(seconds.saturating_mul(1_000)));
     }
@@ -639,125 +494,21 @@ fn now_ms() -> i64 {
 mod tests {
     use std::{
         collections::HashMap,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
+        sync::{atomic::AtomicUsize, Arc},
     };
 
     use axum::{
-        extract::{Form, Query, State},
-        http::StatusCode,
+        extract::{Form, Query},
         routing::{get, post},
         Json, Router,
     };
 
     use super::*;
 
-    #[tokio::test]
-    async fn bot_login_pending_resets_transient_failure_streak() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let calls = polls.clone();
-        let router = Router::new().route("/auth/poll", get(move || {
-            let calls = calls.clone();
-            async move {
-                let code = match calls.fetch_add(1, Ordering::SeqCst) {
-                    1 => StatusCode::NOT_FOUND,
-                    4 => StatusCode::OK,
-                    _ => StatusCode::BAD_GATEWAY,
-                };
-                (code,Json(json!({"accessToken":"access", "refreshToken":"refresh", "selectedTeamId":42})))
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind or serve mock OAuth server");
-        let base = format!("http://{}", listener.local_addr().expect("mock listener address"));
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("bind or serve mock OAuth server")
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build mock HTTP client");
-        let result =
-            poll_cursor(&client, &base, "pairing", "private-verifier", OAuthProvider::GrokBot)
-                .await
-                .expect("complete mock Bot OAuth");
-        assert_eq!(result["selectedTeamId"], 42);
-        assert_eq!(result["oauth_client"], "grok_bot");
-        assert_eq!(polls.load(Ordering::SeqCst), 5);
-        task.abort();
-    }
 
-    #[tokio::test]
-    async fn bot_login_policy_denial_is_terminal_and_does_not_leak_verifier() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let calls = polls.clone();
-        let router = Router::new().route(
-            "/auth/poll",
-            get(move || {
-                let calls = calls.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    (StatusCode::FORBIDDEN, Json(json!({"error":"sign_in_policy_violation"})))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind or serve mock OAuth server");
-        let base = format!("http://{}", listener.local_addr().expect("mock listener address"));
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("bind or serve mock OAuth server")
-        });
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build mock HTTP client");
-        let error =
-            poll_cursor(&client, &base, "pairing", "private-verifier", OAuthProvider::GrokBot)
-                .await
-                .expect_err("device policy must reject login")
-                .to_string();
-        assert!(error.contains("device policy"));
-        assert!(!error.contains("private-verifier"));
-        assert_eq!(polls.load(Ordering::SeqCst), 1);
-        task.abort();
-    }
 
     #[tokio::test]
     async fn remote_device_flows_exchange_codes_without_a_local_callback() {
-        async fn codex_code(Json(body): Json<Value>) -> Json<Value> {
-            assert_eq!(body["client_id"], CODEX_OAUTH_CLIENT_ID);
-            Json(
-                json!({"device_auth_id":"private-device-id","user_code":"ABCD-1234","interval":"1"}),
-            )
-        }
-        async fn codex_poll(
-            State(polls): State<Arc<AtomicUsize>>,
-            Json(body): Json<Value>,
-        ) -> (StatusCode, Json<Value>) {
-            assert_eq!(body["device_auth_id"], "private-device-id");
-            if polls.fetch_add(1, Ordering::SeqCst) == 0 {
-                return (StatusCode::FORBIDDEN, Json(json!({})));
-            }
-            (
-                StatusCode::OK,
-                Json(
-                    json!({"authorization_code":"authorized-code","code_verifier":"private-verifier"}),
-                ),
-            )
-        }
-        async fn codex_exchange(Form(body): Form<HashMap<String, String>>) -> Json<Value> {
-            assert_eq!(body["redirect_uri"], "https://auth.openai.com/deviceauth/callback");
-            assert_eq!(body["code_verifier"], "private-verifier");
-            Json(json!({"access_token":"codex-access","refresh_token":"codex-refresh"}))
-        }
         async fn grok_code(Form(body): Form<HashMap<String, String>>) -> Json<Value> {
             assert_eq!(body["client_id"], GROK_CLIENT_ID);
             assert_eq!(body["referrer"], "grok-build");
@@ -780,9 +531,6 @@ mod tests {
             )
         }
         let router = Router::new()
-            .route("/api/accounts/deviceauth/usercode", post(codex_code))
-            .route("/api/accounts/deviceauth/token", post(codex_poll))
-            .route("/oauth/token", post(codex_exchange))
             .route("/oauth2/device/code", post(grok_code))
             .route("/oauth2/token", post(grok_poll))
             .route("/auth/poll", get(cursor_poll))
@@ -795,13 +543,10 @@ mod tests {
             axum::serve(listener, router).await.expect("mock server");
         });
         for provider in [
-            OAuthProvider::Codex,
             OAuthProvider::Grok,
             OAuthProvider::Cursor,
-            OAuthProvider::GrokBot,
         ] {
             let mut login = start_with(provider, Endpoints {
-                codex: base.clone(),
                 grok: base.clone(),
                 cursor: base.clone(),
             })
@@ -814,18 +559,18 @@ mod tests {
             assert!(!login.prompt.url.contains("localhost"));
             assert_eq!(
                 login.prompt.user_code.is_some(),
-                !matches!(provider, OAuthProvider::Cursor | OAuthProvider::GrokBot)
+                !matches!(provider, OAuthProvider::Cursor)
             );
             let auth = login.finish().await.expect("remote authorization");
-            if matches!(provider, OAuthProvider::Cursor | OAuthProvider::GrokBot) {
-                let target = if provider == OAuthProvider::GrokBot { "sand" } else { "cli" };
+            if matches!(provider, OAuthProvider::Cursor) {
+                let target = "cli";
                 assert!(login
                     .prompt
                     .url
                     .contains(&format!("redirectTarget={target}")));
                 assert_eq!(
                     auth["oauth_client"],
-                    if provider == OAuthProvider::GrokBot { "grok_bot" } else { "cursor_desktop" }
+                    "cursor_desktop"
                 );
                 assert_eq!(auth["selectedTeamId"], 42);
             } else {
@@ -895,35 +640,9 @@ mod tests {
         task.abort();
     }
 
-    #[tokio::test]
-    async fn antigravity_authorization_uses_browser_service_callback() {
-        let pending = start_with_method_and_redirect(
-            OAuthProvider::Antigravity,
-            LoginMethod::AuthorizationCode,
-            Some("http://127.0.0.1:19194/oauth-callback".into()),
-        )
-        .await
-        .expect("start antigravity login");
-        let url = Url::parse(&pending.prompt.url).expect("authorization URL");
-        assert_eq!(url.host_str(), Some("accounts.google.com"));
-        assert_eq!(
-            url.query_pairs()
-                .find(|(key, _)| key == "response_type")
-                .map(|(_, value)| value.into_owned()),
-            Some("code".to_string())
-        );
-        assert_eq!(
-            url.query_pairs()
-                .find(|(key, _)| key == "redirect_uri")
-                .map(|(_, value)| value.into_owned()),
-            Some("http://127.0.0.1:19194/oauth-callback".to_string())
-        );
-        assert!(pending.callback.is_some());
-        assert!(!pending.prompt.accepts_callback);
-    }
 
     #[test]
-    fn rejects_unsafe_verification_links_and_incomplete_codex_tokens() {
+    fn rejects_unsafe_verification_links_and_respects_the_server_poll_interval() {
         assert_eq!(
             interval(&json!({"interval": 120})),
             Duration::from_secs(120),
@@ -931,6 +650,5 @@ mod tests {
         );
         assert!(validate_verification_url("javascript:alert(1)").is_err());
         assert!(validate_verification_url("https://user:secret@auth.x.ai/device").is_err());
-        assert!(normalized_tokens(OAuthProvider::Codex, json!({"access_token":"a"})).is_err());
     }
 }

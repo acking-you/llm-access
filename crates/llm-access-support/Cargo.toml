@@ -8,12 +8,13 @@ publish = false
 workspace = true
 
 [dependencies]
+llm-access-sse = { path = "../llm-access-sse" }
 anyhow = { workspace = true }
 base64 = "0.22"
 bytes = { workspace = true }
 http = { workspace = true }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-native-tls"] }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false }
 parking_lot = { workspace = true }
 pulldown-cmark = "0.13"
 reqwest = { workspace = true }

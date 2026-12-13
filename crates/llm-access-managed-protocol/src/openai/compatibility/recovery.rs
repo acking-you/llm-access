@@ -1,11 +1,16 @@
 use anyhow::Result;
 use serde_json::Value;
 
-#[async_trait::async_trait]
-pub(crate) trait CustomToolRecovery: Send {
+#[llm_access_erased::erased(CustomToolRecovery)]
+pub(crate) trait NativeCustomToolRecovery: Send {
     /// Regenerate only this unexecuted call. Returned arguments must still
     /// pass the ordinary custom-tool validator before being exposed.
-    async fn regenerate(&mut self, call: &Value, visible: &[Value], error: &str) -> Result<String>;
+    fn regenerate(
+        &mut self,
+        call: &Value,
+        visible: &[Value],
+        error: &str,
+    ) -> impl std::future::Future<Output = Result<String>> + Send;
 
     fn usage(&self) -> &[Value];
 }

@@ -2,12 +2,11 @@
 //! banned sessions with their captured request payloads.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     moderation::normalize_moderation_text,
     store::{
-        AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery,
-        AdminModerationStore, AdminPageRequest, ModerationAllowlistKeyword,
+        native::AdminModerationStore, AdminModerationBannedSessionPageQuery,
+        AdminModerationKeywordPageQuery, AdminPageRequest, ModerationAllowlistKeyword,
         ModerationAllowlistKeywordsPage, ModerationBannedSession, ModerationBannedSessionDetail,
         ModerationBannedSessionRef, ModerationBannedSessionsPage, ModerationCategory,
         ModerationKeyword, ModerationKeywordImportOutcome, ModerationKeywordsPage,
@@ -133,7 +132,6 @@ fn compact_keyword_search_filter(search: &str) -> String {
         .collect()
 }
 
-#[async_trait]
 impl AdminModerationStore for PostgresControlRepository {
     async fn load_moderation_runtime_snapshot(&self) -> anyhow::Result<ModerationRuntimeSnapshot> {
         self.ensure_connection_alive()?;

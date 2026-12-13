@@ -8,12 +8,12 @@ publish = false
 workspace = true
 
 [dependencies]
+llm-access-erased = { path = "../llm-access-erased" }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 jieba-rs = { workspace = true }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false, features = ["moderation"] }
 llm-access-migrations = { path = "../llm-access-migrations" }
 llm-access-store = { path = "../llm-access-store", default-features = false }
 reqwest = { workspace = true, features = ["json"] }

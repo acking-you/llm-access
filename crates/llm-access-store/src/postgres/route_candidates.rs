@@ -1,4 +1,4 @@
-//! SQL loaders for Codex/Kiro route-candidate rows and Kiro status-cache parts.
+//! SQL loaders for Kiro route-candidate rows and Kiro status-cache parts.
 //!
 //! These queries are the Postgres source of truth behind request-cache
 //! snapshots and account views.
@@ -9,8 +9,6 @@
 //! list_*_schedulable_route_candidate_rows
 //!     SQL-filter at most 10 currently dispatchable accounts
 //!     (waiter timeout / rebuild fail / incomplete fill).
-//!     Codex treats a present refresh token as schedulable even when the
-//!     access token is empty so fallback can still hydrate and refresh.
 //! ```
 //!
 //! Schedulable filters stay in SQL so the fallback does not pull every row
@@ -22,26 +20,12 @@ use anyhow::Context;
 use llm_access_core::store as core_store;
 
 use super::{
-    normalize_manual_usage_limit, CodexRouteCandidateRow, KiroCachedStatusParts,
-    KiroRouteCandidateRow, PgRow, PostgresControlRepository,
+    normalize_manual_usage_limit, KiroCachedStatusParts, KiroRouteCandidateRow, PgRow,
+    PostgresControlRepository,
 };
 
-const CODEX_ACCESS_TOKEN_SQL: &str = "COALESCE(
-                    auth_json #>> '{tokens,access_token}',
-                    auth_json #>> '{tokens,accessToken}',
-                    auth_json ->> 'access_token',
-                    auth_json ->> 'accessToken'
-                )";
 
-const CODEX_REFRESH_TOKEN_SQL: &str = "COALESCE(
-                    auth_json #>> '{tokens,refresh_token}',
-                    auth_json #>> '{tokens,refreshToken}',
-                    auth_json ->> 'refresh_token',
-                    auth_json ->> 'refreshToken'
-                )";
 
-const CODEX_CANDIDATE_COLUMNS: &str = "account_name, installation_id::text, account_id, status,
-                    settings_json::text, last_refresh_at_ms, last_error";
 
 pub(super) const KIRO_DISABLED_SQL: &str = "CASE
                         WHEN jsonb_typeof(a.auth_json -> 'disabled') = 'boolean'
@@ -101,75 +85,8 @@ fn kiro_candidate_columns() -> String {
 }
 
 impl PostgresControlRepository {
-    pub(super) async fn list_codex_route_candidate_rows(
-        &self,
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        self.query_codex_route_candidates(
-            &format!(
-                "SELECT {CODEX_CANDIDATE_COLUMNS}, {CODEX_ACCESS_TOKEN_SQL}
-                 FROM llm_codex_accounts
-                 ORDER BY account_name"
-            ),
-            None,
-            "list postgres codex route candidates",
-        )
-        .await
-    }
 
-    pub(super) async fn list_codex_route_candidate_rows_by_names(
-        &self,
-        account_names: &[String],
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        if account_names.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.query_codex_route_candidates(
-            &format!(
-                "SELECT {CODEX_CANDIDATE_COLUMNS}, {CODEX_ACCESS_TOKEN_SQL}
-                 FROM llm_codex_accounts
-                 WHERE account_name = ANY($1)
-                 ORDER BY account_name"
-            ),
-            Some(account_names),
-            "list postgres codex route candidates by names",
-        )
-        .await
-    }
 
-    pub(super) async fn list_codex_schedulable_route_candidate_rows(
-        &self,
-        account_names: Option<&[String]>,
-        limit: i64,
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        if matches!(account_names, Some(names) if names.is_empty()) || limit <= 0 {
-            return Ok(Vec::new());
-        }
-        self.ensure_connection_alive()?;
-        let limit = limit.max(1);
-        let sql = format!(
-            "SELECT {CODEX_CANDIDATE_COLUMNS}, {CODEX_ACCESS_TOKEN_SQL}
-                 FROM llm_codex_accounts
-                 WHERE status = 'active'
-                   AND COALESCE(last_error, '') !~* '(401|unauthorized)'
-                   AND (
-                       NULLIF(BTRIM({CODEX_ACCESS_TOKEN_SQL}), '') IS NOT NULL
-                       OR NULLIF(BTRIM({CODEX_REFRESH_TOKEN_SQL}), '') IS NOT NULL
-                   )
-                   AND ($1::text[] IS NULL OR account_name = ANY($1))
-                 ORDER BY last_refresh_at_ms DESC NULLS LAST, account_name
-                 LIMIT $2"
-        );
-        let names = account_names.map(<[String]>::to_vec);
-        let rows = self
-            .client
-            .query(&sql, &[&names, &limit])
-            .await
-            .context("list schedulable postgres codex route candidates")?;
-        Ok(rows
-            .into_iter()
-            .map(codex_route_candidate_from_row)
-            .collect())
-    }
 
     pub(super) async fn list_kiro_route_candidate_rows(
         &self,
@@ -306,23 +223,6 @@ impl PostgresControlRepository {
             .transpose()
     }
 
-    async fn query_codex_route_candidates(
-        &self,
-        sql: &str,
-        names: Option<&[String]>,
-        context: &'static str,
-    ) -> anyhow::Result<Vec<CodexRouteCandidateRow>> {
-        self.ensure_connection_alive()?;
-        let rows = if let Some(names) = names {
-            self.client.query(sql, &[&names]).await.context(context)?
-        } else {
-            self.client.query(sql, &[]).await.context(context)?
-        };
-        Ok(rows
-            .into_iter()
-            .map(codex_route_candidate_from_row)
-            .collect())
-    }
 
     async fn query_kiro_route_candidates(
         &self,
@@ -364,18 +264,6 @@ impl PostgresControlRepository {
     }
 }
 
-fn codex_route_candidate_from_row(row: PgRow) -> CodexRouteCandidateRow {
-    CodexRouteCandidateRow {
-        account_name: row.get(0),
-        installation_id: row.get(1),
-        account_id: row.get(2),
-        status: row.get(3),
-        settings_json: row.get(4),
-        last_refresh_at_ms: row.get(5),
-        last_error: row.get(6),
-        access_token: row.get(7),
-    }
-}
 
 fn kiro_route_candidate_from_row(row: PgRow) -> KiroRouteCandidateRow {
     KiroRouteCandidateRow {

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use llm_access_core::store::{AdminAccountContributionRequest, AdminTokenRequest, NewAdminKey};
+use llm_access_core::store::{AdminTokenRequest, NewAdminKey};
 use url::Url;
 
 #[derive(Clone)]
@@ -51,46 +51,6 @@ impl EmailNotifier {
             .await
     }
 
-    pub(crate) async fn send_user_llm_account_contribution_issued_notification(
-        &self,
-        request: &AdminAccountContributionRequest,
-        key: &NewAdminKey,
-    ) -> Result<()> {
-        let gateway_base_url = llm_gateway_base_url(request.frontend_page_url.as_deref());
-        let llm_access_url = llm_access_url(request.frontend_page_url.as_deref());
-        let subject = "[StaticFlow] 你的 Codex 账号贡献已审核通过";
-        let account_name = request
-            .imported_account_name
-            .as_deref()
-            .unwrap_or(request.account_name.as_str());
-        let body_markdown = format!(
-            "你好，\n\n感谢你贡献 Codex \
-             账号给站点共享池。你的申请已经审核通过，\
-             系统已经导入账号并为你创建了一把绑定到该账号路由的新 token。\n\n## 贡献信息\n- \
-             Request ID: `{}`\n- 状态: `{}`\n- 贡献账号: `{}`\n- Account ID: {}\n- GitHub ID: \
-             {}\n- 发放 Key ID: `{}`\n- Key 名称: {}\n\n## 使用信息\n- Base URL: `{}`\n- API Key: \
-             `{}`\n- 路由策略: `fixed`\n- 绑定账号: `{}`\n\n## \
-             你的留言\n\n{}\n\n{}\n\n再次感谢你的贡献。以后如果这个账号需要下线、改名或重新发放 \
-             key，请直接联系管理员。\n",
-            request.request_id,
-            request.status,
-            account_name,
-            request.account_id.as_deref().unwrap_or("-"),
-            request.github_id.as_deref().unwrap_or("-"),
-            key.id,
-            key.name,
-            gateway_base_url,
-            key.secret,
-            account_name,
-            request.contributor_message,
-            llm_access_url
-                .map(|url| format!("## 查看页面\n- LLM Access: [{url}]({url})"))
-                .unwrap_or_default(),
-        );
-        self.inner
-            .send_markdown_email(&request.requester_email, subject, &body_markdown)
-            .await
-    }
 
     pub(crate) async fn send_llm_sponsor_payment_instructions(
         &self,

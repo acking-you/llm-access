@@ -185,7 +185,6 @@ async fn kiro_upstream_gets_sized_history_and_tool_images_and_usage_keeps_diagno
 
 struct LargeImageFetcher;
 
-#[async_trait]
 impl super::super::KiroRemoteMediaFetcher for LargeImageFetcher {
     async fn fetch(
         &self,

@@ -59,7 +59,7 @@ pub(super) fn resolve(
     key: &AuthenticatedKey,
     model: &str,
 ) -> Vec<ResolvedTarget> {
-    let Some(graph) = &key.codex_fallback.graph else {
+    let Some(graph) = &key.fallback.graph else {
         return Vec::new();
     };
     let Ok(stages) = graph.ordered_stages() else {
@@ -262,8 +262,8 @@ mod tests {
             ]}]})).expect("valid test fixture");
         graph.validate().expect("valid test fixture");
         let mut key = super::super::tests::test_key();
-        key.codex_fallback.graph = Some(graph);
-        key.codex_fallback.targets.clear();
+        key.fallback.graph = Some(graph);
+        key.fallback.targets.clear();
         let plan = resolve(&AdminRuntimeConfig::default(), &key, "M");
         assert_eq!(
             plan.iter()
@@ -283,12 +283,12 @@ mod managed_tests {
     use super::*;
     fn plan(strategy: &str) -> Vec<ResolvedTarget> {
         let mut key = super::super::tests::test_key();
-        key.codex_fallback.graph = Some(serde_json::from_value(json!({"entry":"stage","stages":[{
+        key.fallback.graph = Some(serde_json::from_value(json!({"entry":"stage","stages":[{
             "id":"stage","name":"Stage","nodes":[{"id":"managed","provider_type":"cursor","weight":37,
                 "models":[{"model":"M"}],"managed_routing":{"strategy":strategy,"routes":[
                     {"id":"build","provider":"grok","model":"grok-4.6","weight":1},
                     {"id":"cursor","provider":"cursor","model":"grok-4.6","weight":3},
-                    {"id":"disabled","provider":"grok_bot","model":"grok-4.20","weight":0}
+                    {"id":"disabled","provider":"grok","model":"grok-4.20","weight":0}
                 ]}}]}]})).expect("graph"));
         resolve(&AdminRuntimeConfig::default(), &key, "M")
     }

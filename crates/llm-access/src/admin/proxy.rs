@@ -245,7 +245,7 @@ pub(crate) async fn check_llm_gateway_proxy_config(
             .await
             .map_err(|_| internal_error("Failed to check upstream proxy config")),
         AdminProxyCheckMode::FullChain
-            if !matches!(provider_type.as_str(), PROVIDER_CODEX | PROVIDER_KIRO) =>
+            if provider_type != PROVIDER_KIRO =>
         {
             Err(bad_request(
                 "Managed-provider proxy checks currently support connectivity mode only",
@@ -377,15 +377,11 @@ pub(crate) async fn run_proxy_connectivity_check(
     provider_type: &str,
 ) -> anyhow::Result<AdminProxyCheckResponse> {
     let target_url = match provider_type {
-        PROVIDER_CODEX => "https://chatgpt.com/backend-api/codex/models".to_string(),
         PROVIDER_KIRO => format!(
             "{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
             crate::kiro_refresh::management_upstream_base_url("us-east-1")
         ),
         PROVIDER_CURSOR => "https://api2.cursor.sh".to_string(),
-        core_store::PROVIDER_ANTIGRAVITY => {
-            "https://cloudcode-pa.googleapis.com/v1internal".to_string()
-        },
         core_store::PROVIDER_OPENCODE => "https://opencode.ai/inference/v1/models".to_string(),
         _ => unreachable!("provider type must be validated before proxy check"),
     };
@@ -430,7 +426,7 @@ pub(crate) async fn run_proxy_full_chain_check(
     proxy: &core_store::AdminProxyConfig,
     provider_type: &str,
 ) -> Result<AdminProxyCheckResponse, AdminHttpError> {
-    let spec = proxy_full_chain_probe_spec(provider_type);
+    let spec = proxy_full_chain_probe_spec();
     let admin_key = load_full_chain_probe_key(state, spec.key_name, provider_type).await?;
     let authenticated_key = state
         .provider_state
@@ -513,21 +509,8 @@ pub(crate) struct ProxyFullChainProbeSpec {
     body: Vec<u8>,
 }
 
-pub(crate) fn proxy_full_chain_probe_spec(provider_type: &str) -> ProxyFullChainProbeSpec {
-    match provider_type {
-        PROVIDER_CODEX => ProxyFullChainProbeSpec {
-            key_name: PROXY_FULL_CHAIN_CODEX_KEY_NAME,
-            path: "/api/codex-gateway/v1/responses",
-            body: serde_json::to_vec(&serde_json::json!({
-                "model": PROXY_FULL_CHAIN_CODEX_MODEL,
-                "input": "ping",
-                "instructions": "Reply with one short word.",
-                "max_output_tokens": 1,
-                "stream": true
-            }))
-            .expect("static codex probe json should serialize"),
-        },
-        PROVIDER_KIRO => ProxyFullChainProbeSpec {
+pub(crate) fn proxy_full_chain_probe_spec() -> ProxyFullChainProbeSpec {
+    ProxyFullChainProbeSpec {
             key_name: PROXY_FULL_CHAIN_KIRO_KEY_NAME,
             path: "/api/kiro-gateway/v1/messages",
             body: serde_json::to_vec(&serde_json::json!({
@@ -540,8 +523,6 @@ pub(crate) fn proxy_full_chain_probe_spec(provider_type: &str) -> ProxyFullChain
                 }]
             }))
             .expect("static kiro probe json should serialize"),
-        },
-        _ => unreachable!("provider type must be validated before proxy check"),
     }
 }
 

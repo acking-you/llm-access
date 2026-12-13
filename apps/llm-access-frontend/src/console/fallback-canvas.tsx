@@ -29,7 +29,7 @@ interface CanvasProps {
 }
 
 export function FallbackCanvas({
-  entryLabel = "Codex API",
+  entryLabel = "Kiro API",
   graph,
   model,
   selected,
@@ -301,7 +301,7 @@ export function FallbackCanvas({
               {!stage.nodes.some((node) => isNativeNode(node)) && (
                 <div className="fb-stage-add">
                   <span>添加同层节点</span>
-                  {(["custom", "cursor", "antigravity"] as const).map(
+                  {(["custom", "cursor"] as const).map(
                     (provider) => (
                       <button
                         type="button"
@@ -312,9 +312,7 @@ export function FallbackCanvas({
                         <Plus size={13} />
                         {provider === "custom"
                           ? "自定义服务"
-                          : provider === "cursor"
-                            ? "Cursor"
-                            : "Antigravity"}
+                            : "Cursor / Grok Build"}
                       </button>
                     ),
                   )}

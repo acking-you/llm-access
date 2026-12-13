@@ -19,7 +19,7 @@ export function originalUsageId(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
   const fallback = object(diagnostics.moderation_fallback);
   const trace = fallback.trace ? object(fallback.trace) : fallback;
-  const candidates = [object(diagnostics.codex_request_chain).request_usage_event_id,
+  const candidates = [object(diagnostics.request_chain).request_usage_event_id,
     object(trace.request_chain).request_usage_event_id, trace.source_usage_event_id];
   return candidates.find((id): id is string => typeof id === "string" && id.trim().length > 0) ?? "";
 }
@@ -28,13 +28,13 @@ export function usageRequestedModel(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
   // A consolidated record stores the original model in row.model, while its
   // remaining diagnostics can describe the final provider's aliased request.
-  const candidates = object(diagnostics.codex_request_chain).record_kind === "request"
+  const candidates = object(diagnostics.request_chain).record_kind === "request"
     ? [row.model, diagnostics.requested_model] : [diagnostics.requested_model, row.model];
   return candidates.find((model): model is string => typeof model === "string" && model.length > 0) ?? "";
 }
 
 export function requestChainAttempts(row: JsonObject): JsonObject[] | null {
-  const chain = object(usageDiagnostics(row).codex_request_chain);
+  const chain = object(usageDiagnostics(row).request_chain);
   return chain.record_kind === "request" && Array.isArray(chain.attempts) ? chain.attempts.map(object) : null;
 }
 
@@ -57,7 +57,7 @@ export async function loadRequestChain(chain: JsonObject, event: JsonObject, fet
     requested.add(chain.request_usage_event_id);
     try {
       const owner = { ...await fetchEvent(chain.request_usage_event_id), id: chain.request_usage_event_id };
-      const next = object(usageDiagnostics(owner).codex_request_chain);
+      const next = object(usageDiagnostics(owner).request_chain);
       if (next.chain_id === chain.chain_id) {
         if (requestChainAttempts(owner)) return [owner];
         found.set(owner.id, owner);
@@ -74,22 +74,22 @@ export async function loadRequestChain(chain: JsonObject, event: JsonObject, fet
     results.forEach((result, index) => {
       if (result.status !== "fulfilled") return;
       const row = { ...result.value, id: batch[index] };
-      const next = object(usageDiagnostics(row).codex_request_chain);
+      const next = object(usageDiagnostics(row).request_chain);
       if (next.chain_id !== chain.chain_id) return;
       found.set(batch[index], row);
       requestChainIds(next).forEach(id => pending.add(id));
     });
   }
-  return [...found.values()].sort((a, b) => Number(object(usageDiagnostics(a).codex_request_chain).attempt ?? 0) - Number(object(usageDiagnostics(b).codex_request_chain).attempt ?? 0));
+  return [...found.values()].sort((a, b) => Number(object(usageDiagnostics(a).request_chain).attempt ?? 0) - Number(object(usageDiagnostics(b).request_chain).attempt ?? 0));
 }
 
 export function requestChainRole(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
-  const chain = object(diagnostics.codex_request_chain);
+  const chain = object(diagnostics.request_chain);
   if (!chain.chain_id) return "";
-  if (["codex_key_fallback_provider", "kiro_key_fallback_provider", "moderation_fallback_provider"].includes(String(diagnostics.special_request_type))) return "独立模型链 · Provider 内部调用";
+  if (["kiro_key_fallback_provider", "moderation_fallback_provider"].includes(String(diagnostics.special_request_type))) return "独立模型链 · Provider 内部调用";
   const fallback = object(diagnostics.moderation_fallback_chain);
-  return typeof fallback.attempt === "number" ? `独立模型链 · 第 ${fallback.attempt} 个目标` : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 主链尝试" : "Codex 主链尝试";
+  return typeof fallback.attempt === "number" ? `独立模型链 · 第 ${fallback.attempt} 个目标` : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 主链尝试" : "主链尝试";
 }
 
 /** Missing IDs can be unexecuted or not yet synchronized, never proof of failure. */
@@ -103,7 +103,7 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
     if (status >= 200 && status < 300 && !complete.error_message && complete.stream_completed_cleanly !== false) return { label: count > 1 ? "整条请求成功 · Fallback 已完成" : "整条请求成功", description: `最终模型：${complete.mapped_model || complete.model || "未记录"} · HTTP ${status}。共 ${count} 次尝试，仅计为一次请求。`, tone: "success", eventId };
     return { label: "整条请求失败", description: `最终 HTTP ${status}。下方保留各次尝试及失败原因。`, tone: "danger", eventId };
   }
-  const ordered = [...rows].sort((a, b) => Number(object(usageDiagnostics(a).codex_request_chain).attempt ?? 0) - Number(object(usageDiagnostics(b).codex_request_chain).attempt ?? 0));
+  const ordered = [...rows].sort((a, b) => Number(object(usageDiagnostics(a).request_chain).attempt ?? 0) - Number(object(usageDiagnostics(b).request_chain).attempt ?? 0));
   const last = ordered.at(-1);
   const pending = { label: "最终结果待同步", description: "目前只有部分尝试记录；可刷新链路查看后续结果。", tone: "warning" as Tone };
   if (!last) return pending;
@@ -116,7 +116,6 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
     return { label: hasFallback ? "整条请求成功 · Fallback 已完成" : "整条请求成功", description: `最终模型：${last.mapped_model || last.model || "未记录"} · HTTP ${status}。此前失败仅代表对应尝试。`, tone: "success", eventId };
   }
   const groupSize = Array.isArray(fallback.account_model_chain) ? Math.max(1, fallback.account_model_chain.length) : 1;
-  // A grouped Antigravity call consumes several configured model targets.
   const failed = status >= 400 || !!last.error_message || last.stream_completed_cleanly === false;
   if (failed && status !== 499 && last.downstream_disconnect !== true && typeof fallback.attempt === "number" && typeof fallback.target_count === "number" && fallback.attempt + groupSize - 1 >= fallback.target_count) {
     return { label: "整条请求失败 · 模型链已耗尽", description: `最后一次尝试失败（HTTP ${status}${status < 400 ? "，流未正常完成" : ""}）；下方可查看各次失败原因。`, tone: "danger", eventId };

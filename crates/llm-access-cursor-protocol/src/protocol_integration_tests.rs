@@ -207,7 +207,7 @@ fn configured_advertised_models_are_trimmed_and_deduplicated() {
     );
     assert_eq!(parse_advertised_models(" , , "), None);
     assert_eq!(advertised_surface_model("fable", "cursor"), "claude-fable-5-1[1m]");
-    assert_eq!(advertised_surface_model("gpt-5.6-sol", "codex"), "gpt-5.6-sol");
+    assert_eq!(advertised_surface_model("gpt-5.6-sol", "external"), "gpt-5.6-sol");
 }
 
 #[test]
@@ -263,7 +263,7 @@ mod routing_entitlements {
         },
     };
 
-    use async_trait::async_trait;
+
     use llm_access_core::{store::ManagedAccountProvider, usage::ModerationFallbackTrace};
 
     use crate::provider::*;
@@ -279,13 +279,12 @@ mod routing_entitlements {
         active_leases: Arc<AtomicUsize>,
     }
 
-    #[async_trait]
-    impl ManagedAccountPool for Pool {
+
+    impl llm_access_managed_protocol::provider::NativeManagedAccountPool for Pool {
         fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
             let name = match upstream {
                 ManagedAccountProvider::Cursor => "cursor-a",
                 ManagedAccountProvider::Grok => "grok-a",
-                ManagedAccountProvider::GrokBot => "grok-bot-a",
                 _ => return Vec::new(),
             };
             vec![ManagedCredential {
@@ -295,7 +294,6 @@ mod routing_entitlements {
                 access_token: "fixture".into(),
                 refresh_token: None,
                 api_key: None,
-                grok_bot_inference_renewal_credential: None,
                 expires_at_ms: None,
                 issuer: None,
                 client_id: None,
@@ -359,7 +357,7 @@ mod routing_entitlements {
                     cursor_usage_event_id: "inner-usage".into(),
                     review_id: "review-id".into(),
                     source_key_id: "source-key".into(),
-                    source_provider: "codex".into(),
+                    source_provider: "kiro".into(),
                 }),
                 ..Default::default()
             },

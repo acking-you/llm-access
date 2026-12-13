@@ -242,25 +242,11 @@ async fn trusted_review_link(
     let key_id = header(headers, "x-llm-review-key-id")?;
     let review_id = header(headers, "x-llm-review-id")?;
     let config = state.config.get_admin_runtime_config().await.ok()?;
-    if config.kiro_thinking_guard_codex_key_id.as_deref() != Some(&key_id) {
-        return None;
-    }
-    let key = state.keys.get_admin_key(&key_id).await.ok().flatten()?;
-    let provider_key = state
+    state
         .keys
-        .get_admin_key(&context.route.key_id)
+        .matches_review_link(config.kiro_review_key_id.as_deref(), &key_id, &context.route.key_id)
         .await
-        .ok()
-        .flatten()?;
-    (key.provider_type == "codex"
-        && key.status == "active"
-        && key.codex_fallback.review_opencode_key_id.as_deref() == Some(&context.route.key_id)
-        && provider_key.provider_type == "opencode"
-        && provider_key.status == "active"
-        && !provider_key.public_visible
-        && !provider_key.moderation_enabled
-        && !provider_key.codex_full_request_logging_enabled
-        && !provider_key.kiro_full_request_logging_enabled)
+        .ok()?
         .then_some((review_id, key_id))
 }
 

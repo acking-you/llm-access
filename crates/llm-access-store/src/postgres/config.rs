@@ -1,8 +1,7 @@
 //! Runtime-config record load/store/cache + the `AdminConfigStore` impl.
 
 use anyhow::Context;
-use async_trait::async_trait;
-use llm_access_core::store::{self as core_store, AdminConfigStore, AdminRuntimeConfig};
+use llm_access_core::store::{self as core_store, native::AdminConfigStore, AdminRuntimeConfig};
 
 use super::{decode::decode_runtime_config_row, PostgresControlRepository};
 use crate::records::RuntimeConfigRecord;
@@ -20,16 +19,8 @@ impl PostgresControlRepository {
                     auth_cache_ttl_seconds,
                     max_request_body_bytes,
                     account_failure_retry_limit,
-                    codex_client_version,
                     kiro_channel_max_concurrency,
                     kiro_channel_min_start_interval_ms,
-                    codex_status_refresh_min_interval_seconds,
-                    codex_status_refresh_max_interval_seconds,
-                    codex_status_account_jitter_max_seconds,
-                    codex_weight_free,
-                    codex_weight_plus,
-                    codex_weight_pro5x,
-                    codex_weight_pro20x,
                     kiro_status_refresh_min_interval_seconds,
                     kiro_status_refresh_max_interval_seconds,
                     kiro_status_account_jitter_max_seconds,
@@ -68,20 +59,12 @@ impl PostgresControlRepository {
                     kiro_thinking_guard_codex_key_id,
                     kiro_thinking_guard_keywords_json::text
                         AS kiro_thinking_guard_keywords_json,
-                    codex_session_affinity_enabled,
-                    codex_session_affinity_max_entries,
-                    codex_session_affinity_ttl_seconds,
-                    codex_fallback_affinity_enabled,
-                    codex_fallback_affinity_ttl_seconds,
-                    codex_fallback_affinity_prefix_bytes,
-                    codex_fallback_affinity_min_body_bytes,
                     updated_at_ms,
                     kiro_cache_snapshot_enabled,
                     kiro_cache_snapshot_interval_seconds,
                     kiro_cache_snapshot_ttl_seconds,
                     kiro_cache_snapshot_max_tokens,
                     kiro_cache_snapshot_max_anchor_entries,
-                    codex_upstream_error_cooldown_seconds,
                     kiro_thinking_guard_timeout_ms,
                     kiro_thinking_guard_identity_response_zh,
                     kiro_thinking_guard_identity_response_en,
@@ -92,8 +75,6 @@ impl PostgresControlRepository {
                     kiro_auth_refresh_max_concurrency,
                     kiro_auth_refresh_per_proxy_max_concurrency,
                     dispatch_cache_max_bytes,
-                    codex_usage_pre_subtraction_enabled,
-                    codex_usage_pre_subtraction_tokens,
                     moderation_fallback_base_url,
                     moderation_fallback_api_key,
                     moderation_fallback_model,
@@ -194,55 +175,65 @@ impl PostgresControlRepository {
                 .map(core_store::FallbackService::storage_value)
                 .collect::<Vec<_>>(),
         )?;
+        // The original schema requires four retired settings without defaults.
+        // Supply them only when inserting. Never reset existing operator
+        // values.
         let changed = self
             .client
             .execute(
                 "INSERT INTO llm_runtime_config (
-                    id, auth_cache_ttl_seconds, max_request_body_bytes,
-                    account_failure_retry_limit, codex_client_version,
-                    kiro_channel_max_concurrency, kiro_channel_min_start_interval_ms,
+                    id,
+                    auth_cache_ttl_seconds,
+                    max_request_body_bytes,
+                    account_failure_retry_limit,
+                    codex_client_version,
+                    kiro_channel_max_concurrency,
+                    kiro_channel_min_start_interval_ms,
                     codex_status_refresh_min_interval_seconds,
                     codex_status_refresh_max_interval_seconds,
                     codex_status_account_jitter_max_seconds,
-                    codex_weight_free, codex_weight_plus, codex_weight_pro5x,
-                    codex_weight_pro20x, kiro_status_refresh_min_interval_seconds,
+                    kiro_status_refresh_min_interval_seconds,
                     kiro_status_refresh_max_interval_seconds,
                     kiro_status_account_jitter_max_seconds,
-                    usage_event_flush_batch_size, usage_event_flush_interval_seconds,
-                    usage_event_flush_max_buffer_bytes, duckdb_usage_memory_limit_mib,
-                    duckdb_usage_checkpoint_threshold_mib, usage_analytics_retention_days,
-                    usage_journal_enabled, usage_journal_max_file_bytes,
-                    usage_journal_max_file_age_ms, usage_journal_max_files,
+                    usage_event_flush_batch_size,
+                    usage_event_flush_interval_seconds,
+                    usage_event_flush_max_buffer_bytes,
+                    duckdb_usage_memory_limit_mib,
+                    duckdb_usage_checkpoint_threshold_mib,
+                    usage_analytics_retention_days,
+                    usage_journal_enabled,
+                    usage_journal_max_file_bytes,
+                    usage_journal_max_file_age_ms,
+                    usage_journal_max_files,
                     usage_journal_block_target_uncompressed_bytes,
-                    usage_journal_block_max_events, usage_journal_fsync_interval_ms,
-                    usage_journal_zstd_level, usage_journal_consumer_lease_ms,
-                    usage_journal_delete_bad_files, usage_query_bind_addr,
-                    usage_query_base_url, usage_event_maintenance_enabled,
+                    usage_journal_block_max_events,
+                    usage_journal_fsync_interval_ms,
+                    usage_journal_zstd_level,
+                    usage_journal_consumer_lease_ms,
+                    usage_journal_delete_bad_files,
+                    usage_query_bind_addr,
+                    usage_query_base_url,
+                    usage_event_maintenance_enabled,
                     usage_event_maintenance_interval_seconds,
-                    usage_event_detail_retention_days, kiro_cache_kmodels_json,
-                    kiro_billable_model_multipliers_json, kiro_cache_policy_json,
+                    usage_event_detail_retention_days,
+                    kiro_cache_kmodels_json,
+                    kiro_billable_model_multipliers_json,
+                    kiro_cache_policy_json,
                     kiro_context_usage_min_request_tokens,
                     kiro_compact_trigger_tokens,
-                    kiro_prefix_cache_mode, kiro_prefix_cache_max_tokens,
+                    kiro_prefix_cache_mode,
+                    kiro_prefix_cache_max_tokens,
                     kiro_prefix_cache_entry_ttl_seconds,
                     kiro_conversation_anchor_max_entries,
                     kiro_conversation_anchor_ttl_seconds,
                     kiro_thinking_guard_codex_key_id,
                     kiro_thinking_guard_keywords_json,
-                    codex_session_affinity_enabled,
-                    codex_session_affinity_max_entries,
-                    codex_session_affinity_ttl_seconds,
-                    codex_fallback_affinity_enabled,
-                    codex_fallback_affinity_ttl_seconds,
-                    codex_fallback_affinity_prefix_bytes,
-                    codex_fallback_affinity_min_body_bytes,
                     updated_at_ms,
                     kiro_cache_snapshot_enabled,
                     kiro_cache_snapshot_interval_seconds,
                     kiro_cache_snapshot_ttl_seconds,
                     kiro_cache_snapshot_max_tokens,
                     kiro_cache_snapshot_max_anchor_entries,
-                    codex_upstream_error_cooldown_seconds,
                     kiro_thinking_guard_timeout_ms,
                     kiro_thinking_guard_identity_response_zh,
                     kiro_thinking_guard_identity_response_en,
@@ -253,8 +244,6 @@ impl PostgresControlRepository {
                     kiro_auth_refresh_max_concurrency,
                     kiro_auth_refresh_per_proxy_max_concurrency,
                     dispatch_cache_max_bytes,
-                    codex_usage_pre_subtraction_enabled,
-                    codex_usage_pre_subtraction_tokens,
                     moderation_fallback_base_url,
                     moderation_fallback_api_key,
                     moderation_fallback_model,
@@ -262,34 +251,22 @@ impl PostgresControlRepository {
                     moderation_fallback_additional_targets_json,
                     fallback_services_json,
                     kiro_rate_limit_cooldown_seconds
-                ) VALUES (
-                    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                    $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-                    $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35,
-                    $36, $37, $38, $39::jsonb, $40::jsonb, $41::jsonb, $42,
-                    $43, $44, $45, $46, $47, $48, $49, $50::jsonb, $51, $52,
-                    $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63,
-                    $64, $65, $66, $67, $68, $69, $70, $71, $72, $73, $74, $75, $76,
-                    $77, $78, $79, $80, $81, $82, $83
-                )
-                ON CONFLICT(id) DO UPDATE SET
+                 ) VALUES (
+                    $1, $2, $3, $4, '0.162.0', $5, $6, 30, 240, 10, $7,
+                    $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+                    $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29,
+                    $30, $31::jsonb, $32::jsonb, $33::jsonb, $34, $35, $36, $37, $38, $39, $40,
+                    $41, $42::jsonb, $43, $44, $45, $46, $47, $48, $49, $50, $51,
+                    $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62,
+                    $63, $64, $65
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
                     max_request_body_bytes = EXCLUDED.max_request_body_bytes,
                     account_failure_retry_limit = EXCLUDED.account_failure_retry_limit,
-                    codex_client_version = EXCLUDED.codex_client_version,
                     kiro_channel_max_concurrency = EXCLUDED.kiro_channel_max_concurrency,
                     kiro_channel_min_start_interval_ms =
                         EXCLUDED.kiro_channel_min_start_interval_ms,
-                    codex_status_refresh_min_interval_seconds =
-                        EXCLUDED.codex_status_refresh_min_interval_seconds,
-                    codex_status_refresh_max_interval_seconds =
-                        EXCLUDED.codex_status_refresh_max_interval_seconds,
-                    codex_status_account_jitter_max_seconds =
-                        EXCLUDED.codex_status_account_jitter_max_seconds,
-                    codex_weight_free = EXCLUDED.codex_weight_free,
-                    codex_weight_plus = EXCLUDED.codex_weight_plus,
-                    codex_weight_pro5x = EXCLUDED.codex_weight_pro5x,
-                    codex_weight_pro20x = EXCLUDED.codex_weight_pro20x,
                     kiro_status_refresh_min_interval_seconds =
                         EXCLUDED.kiro_status_refresh_min_interval_seconds,
                     kiro_status_refresh_max_interval_seconds =
@@ -349,20 +326,6 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_thinking_guard_codex_key_id,
                     kiro_thinking_guard_keywords_json =
                         EXCLUDED.kiro_thinking_guard_keywords_json,
-                    codex_session_affinity_enabled =
-                        EXCLUDED.codex_session_affinity_enabled,
-                    codex_session_affinity_max_entries =
-                        EXCLUDED.codex_session_affinity_max_entries,
-                    codex_session_affinity_ttl_seconds =
-                        EXCLUDED.codex_session_affinity_ttl_seconds,
-                    codex_fallback_affinity_enabled =
-                        EXCLUDED.codex_fallback_affinity_enabled,
-                    codex_fallback_affinity_ttl_seconds =
-                        EXCLUDED.codex_fallback_affinity_ttl_seconds,
-                    codex_fallback_affinity_prefix_bytes =
-                        EXCLUDED.codex_fallback_affinity_prefix_bytes,
-                    codex_fallback_affinity_min_body_bytes =
-                        EXCLUDED.codex_fallback_affinity_min_body_bytes,
                     updated_at_ms = EXCLUDED.updated_at_ms,
                     kiro_cache_snapshot_enabled =
                         EXCLUDED.kiro_cache_snapshot_enabled,
@@ -374,8 +337,6 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_cache_snapshot_max_tokens,
                     kiro_cache_snapshot_max_anchor_entries =
                         EXCLUDED.kiro_cache_snapshot_max_anchor_entries,
-                    codex_upstream_error_cooldown_seconds =
-                        EXCLUDED.codex_upstream_error_cooldown_seconds,
                     kiro_thinking_guard_timeout_ms =
                         EXCLUDED.kiro_thinking_guard_timeout_ms,
                     kiro_thinking_guard_identity_response_zh =
@@ -396,10 +357,6 @@ impl PostgresControlRepository {
                         EXCLUDED.kiro_auth_refresh_per_proxy_max_concurrency,
                     dispatch_cache_max_bytes =
                         EXCLUDED.dispatch_cache_max_bytes,
-                    codex_usage_pre_subtraction_enabled =
-                        EXCLUDED.codex_usage_pre_subtraction_enabled,
-                    codex_usage_pre_subtraction_tokens =
-                        EXCLUDED.codex_usage_pre_subtraction_tokens,
                     moderation_fallback_base_url =
                         EXCLUDED.moderation_fallback_base_url,
                     moderation_fallback_api_key =
@@ -411,22 +368,14 @@ impl PostgresControlRepository {
                  EXCLUDED.moderation_fallback_additional_targets_json,
                     fallback_services_json = EXCLUDED.fallback_services_json,
                     kiro_rate_limit_cooldown_seconds = EXCLUDED.kiro_rate_limit_cooldown_seconds
-                WHERE NOT $84::boolean",
+                 WHERE NOT $66::boolean",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
                     &record.max_request_body_bytes,
                     &record.account_failure_retry_limit,
-                    &record.codex_client_version,
                     &record.kiro_channel_max_concurrency,
                     &record.kiro_channel_min_start_interval_ms,
-                    &record.codex_status_refresh_min_interval_seconds,
-                    &record.codex_status_refresh_max_interval_seconds,
-                    &record.codex_status_account_jitter_max_seconds,
-                    &record.codex_weight_free,
-                    &record.codex_weight_plus,
-                    &record.codex_weight_pro5x,
-                    &record.codex_weight_pro20x,
                     &record.kiro_status_refresh_min_interval_seconds,
                     &record.kiro_status_refresh_max_interval_seconds,
                     &record.kiro_status_account_jitter_max_seconds,
@@ -461,22 +410,14 @@ impl PostgresControlRepository {
                     &record.kiro_prefix_cache_entry_ttl_seconds,
                     &record.kiro_conversation_anchor_max_entries,
                     &record.kiro_conversation_anchor_ttl_seconds,
-                    &record.kiro_thinking_guard_codex_key_id,
+                    &record.kiro_review_key_id,
                     &record.kiro_thinking_guard_keywords_json,
-                    &record.codex_session_affinity_enabled,
-                    &record.codex_session_affinity_max_entries,
-                    &record.codex_session_affinity_ttl_seconds,
-                    &record.codex_fallback_affinity_enabled,
-                    &record.codex_fallback_affinity_ttl_seconds,
-                    &record.codex_fallback_affinity_prefix_bytes,
-                    &record.codex_fallback_affinity_min_body_bytes,
                     &record.updated_at_ms,
                     &record.kiro_cache_snapshot_enabled,
                     &record.kiro_cache_snapshot_interval_seconds,
                     &record.kiro_cache_snapshot_ttl_seconds,
                     &record.kiro_cache_snapshot_max_tokens,
                     &record.kiro_cache_snapshot_max_anchor_entries,
-                    &record.codex_upstream_error_cooldown_seconds,
                     &record.kiro_thinking_guard_timeout_ms,
                     &record.kiro_thinking_guard_identity_response_zh,
                     &record.kiro_thinking_guard_identity_response_en,
@@ -487,8 +428,6 @@ impl PostgresControlRepository {
                     &record.kiro_auth_refresh_max_concurrency,
                     &record.kiro_auth_refresh_per_proxy_max_concurrency,
                     &record.dispatch_cache_max_bytes,
-                    &record.codex_usage_pre_subtraction_enabled,
-                    &record.codex_usage_pre_subtraction_tokens,
                     &record.moderation_fallback_base_url,
                     &record.moderation_fallback_api_key,
                     &record.moderation_fallback_model,
@@ -511,13 +450,10 @@ impl PostgresControlRepository {
     async fn publish_runtime_config_record(&self, record: &RuntimeConfigRecord) {
         self.apply_local_runtime_config(record.clone());
         self.store_runtime_config_record_cached(Some(record)).await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
     }
 }
-#[async_trait]
 impl AdminConfigStore for PostgresControlRepository {
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
         let record = self

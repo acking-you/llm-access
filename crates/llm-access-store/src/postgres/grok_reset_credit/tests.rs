@@ -174,7 +174,7 @@ async fn definite_rejection_can_retry_with_a_new_key_but_same_key_replays() {
 #[tokio::test]
 async fn grok_auto_reset_settings_default_off_and_survive_credential_reimport() {
     use llm_access_core::store::{
-        ManagedAccountPatch, ManagedAccountProvider, ManagedAccountStore, NewManagedAccount,
+        native::ManagedAccountStore, ManagedAccountPatch, ManagedAccountProvider, NewManagedAccount,
     };
     let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
         eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");

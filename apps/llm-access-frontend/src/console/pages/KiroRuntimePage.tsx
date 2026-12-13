@@ -1,5 +1,6 @@
+import { useConsoleLoad } from "../use-console-load";
 import "./editorial-pages.css";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import {
   ErrorNotice,
   KeyValueGrid,
@@ -17,24 +18,16 @@ import { compactNumber, formatBytes, numberValue, pathValue, text } from "../mod
 export function KiroRuntimePage(props: { onNavigate: (route: string) => void }) {
   const [stats, setStats] = useState<JsonObject>({});
   const [config, setConfig] = useState<JsonObject>({});
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [nextStats, nextConfig] = await Promise.all([gatewayApi.cacheStats(), gatewayApi.config()]);
-      setStats(nextStats);
-      setConfig(nextConfig);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
+  const fetchPage = useCallback((signal: AbortSignal) => Promise.all([
+    gatewayApi.cacheStats(signal),
+    gatewayApi.config(signal),
+  ]), []);
+  const applyPage = useCallback(([first, second]: [JsonObject, JsonObject]) => {
+    setStats(first);
+    setConfig(second);
   }, []);
-
-  useEffect(() => void load(), [load]);
+  const { load, loading, error } = useConsoleLoad(fetchPage, applyPage);
 
   const resident = numberValue(pathValue(stats, "prefix_tree.resident_tokens"));
   const maxTokens = numberValue(pathValue(stats, "prefix_tree.max_tokens"));

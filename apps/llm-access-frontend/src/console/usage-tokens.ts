@@ -14,7 +14,7 @@ function counter(value: unknown): number | null {
 /** Read explicit accounting metadata, not model/account name heuristics. */
 export function cursorUsageTokens(row: ObjectValue) {
   const diagnostics = object(row.routing_diagnostics_json);
-  if (diagnostics.protocol !== "cursor-agent-run" && diagnostics.protocol !== "antigravity-cloud-code") {
+  if (diagnostics.protocol !== "cursor-agent-run" && diagnostics.protocol !== "grok-build-responses") {
     const fallback = object(diagnostics.moderation_fallback);
     const details = object(fallback.provider_usage_body);
     const samples = Array.isArray(details.samples) ? details.samples : [];

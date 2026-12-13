@@ -4,16 +4,12 @@ use std::time::Duration;
 
 use axum::{
     body::Body,
-    extract::{OriginalUri, Path, State},
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use llm_access_core::store::{
-    AdminCodexAccountStore, CodexPublicAccountStatus, CodexRateLimitStatus, ProviderCodexRoute,
-    PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicStatusStore,
-    PublicUsageLookupKey,
-};
+use llm_access_core::store::{PublicAccessKey, PublicSponsor, PublicUsageLookupKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
@@ -23,7 +19,6 @@ use crate::{
     HttpState,
 };
 
-const MAX_PUBLIC_ACCOUNT_CONTRIBUTIONS: usize = 24;
 const MAX_PUBLIC_SPONSORS: usize = 36;
 const PUBLIC_USAGE_LOOKUP_DEFAULT_LIMIT: usize = 20;
 const PUBLIC_USAGE_LOOKUP_MAX_LIMIT: usize = 20;
@@ -47,7 +42,6 @@ struct LlmGatewayAccessResponse {
 #[derive(Debug, Serialize)]
 struct LlmGatewayPublicPageResponse {
     access: LlmGatewayAccessResponse,
-    account_contributions: PublicLlmGatewayAccountContributionsResponse,
     support_config: LlmGatewaySupportConfigView,
     sponsors: PublicLlmGatewaySponsorsResponse,
     generated_at: i64,
@@ -191,20 +185,7 @@ struct ErrorResponse {
     code: u16,
 }
 
-#[derive(Debug, Serialize)]
-struct PublicLlmGatewayAccountContributionsResponse {
-    contributions: Vec<PublicLlmGatewayAccountContributionView>,
-    generated_at: i64,
-}
 
-#[derive(Debug, Serialize)]
-struct PublicLlmGatewayAccountContributionView {
-    request_id: String,
-    account_name: String,
-    contributor_message: String,
-    github_id: Option<String>,
-    processed_at: Option<i64>,
-}
 
 #[derive(Debug, Serialize)]
 struct PublicLlmGatewaySponsorsResponse {
@@ -238,17 +219,6 @@ impl From<PublicAccessKey> for LlmGatewayPublicKeyView {
     }
 }
 
-impl From<PublicAccountContribution> for PublicLlmGatewayAccountContributionView {
-    fn from(value: PublicAccountContribution) -> Self {
-        Self {
-            request_id: value.request_id,
-            account_name: value.account_name,
-            contributor_message: value.contributor_message,
-            github_id: value.github_id,
-            processed_at: value.processed_at_ms,
-        }
-    }
-}
 
 impl From<PublicSponsor> for PublicLlmGatewaySponsorView {
     fn from(value: PublicSponsor) -> Self {
@@ -335,11 +305,6 @@ pub(crate) async fn get_llm_gateway_public_page(
         Ok(response) => response,
         Err(err) => return public_endpoint_error(err),
     };
-    let account_contributions = match build_llm_gateway_account_contributions_response(&state).await
-    {
-        Ok(response) => response,
-        Err(err) => return public_endpoint_error(err),
-    };
     let support_config = match build_llm_gateway_support_config_response() {
         Ok(response) => response,
         Err(err) => return public_endpoint_error(err),
@@ -350,7 +315,6 @@ pub(crate) async fn get_llm_gateway_public_page(
     };
     let mut response = Json(LlmGatewayPublicPageResponse {
         access,
-        account_contributions,
         support_config,
         sponsors,
         generated_at: now_ms(),
@@ -360,122 +324,6 @@ pub(crate) async fn get_llm_gateway_public_page(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(PUBLIC_PAGE_CACHE_CONTROL));
     response
-}
-
-pub(crate) async fn get_llm_gateway_model_catalog(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-) -> Response {
-    let codex_client_version = match state.admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => config.codex_client_version,
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "runtime config store error")
-                .into_response();
-        },
-    };
-    let route = match select_public_codex_route(
-        state.public_status_store.as_ref(),
-        state.admin_codex_account_store.as_ref(),
-    )
-    .await
-    {
-        Ok(Some(route)) => route,
-        Ok(None) => {
-            return crate::provider::default_codex_public_model_catalog_response(
-                &codex_client_version,
-            );
-        },
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "public model catalog store error")
-                .into_response();
-        },
-    };
-    crate::provider::codex_public_model_catalog_response(
-        route,
-        state.provider_state.route_store(),
-        &headers,
-        uri.query().unwrap_or_default(),
-        &crate::provider::codex_upstream_base_url(),
-        &codex_client_version,
-    )
-    .await
-}
-
-/// Route through the active Codex account with the most remaining quota, used
-/// for account-independent catalog fetches.
-pub(crate) async fn select_public_codex_route(
-    public_status_store: &dyn PublicStatusStore,
-    admin_codex_account_store: &dyn AdminCodexAccountStore,
-) -> anyhow::Result<Option<ProviderCodexRoute>> {
-    let status = public_status_store.codex_rate_limit_status().await?;
-    let Some(account_name) = preferred_public_codex_account_name(&status) else {
-        return Ok(None);
-    };
-    admin_codex_account_store
-        .resolve_admin_codex_account_route(&account_name)
-        .await
-}
-
-fn preferred_public_codex_account_name(status: &CodexRateLimitStatus) -> Option<String> {
-    let mut accounts = status
-        .accounts
-        .iter()
-        .filter(|account| account.status == "active")
-        .filter_map(public_codex_account_candidate)
-        .collect::<Vec<_>>();
-    accounts.sort_by(|left, right| {
-        public_codex_account_cmp(left, right).then_with(|| left.0.cmp(&right.0))
-    });
-    accounts.into_iter().next().map(|account| account.0)
-}
-
-fn public_codex_account_candidate(
-    account: &CodexPublicAccountStatus,
-) -> Option<(String, f64, f64, bool)> {
-    let (primary, primary_invalid) = sanitize_remaining_percent(account.primary_remaining_percent);
-    let (secondary, secondary_invalid) =
-        sanitize_remaining_percent(account.secondary_remaining_percent);
-    if primary <= 0.0 || secondary <= 0.0 {
-        return None;
-    }
-    Some((account.name.clone(), primary, secondary, primary_invalid || secondary_invalid))
-}
-
-fn sanitize_remaining_percent(value: Option<f64>) -> (f64, bool) {
-    match value {
-        Some(value) if value.is_finite() => (value, false),
-        Some(_) => (100.0, true),
-        None => (100.0, false),
-    }
-}
-
-fn public_codex_account_cmp(
-    left: &(String, f64, f64, bool),
-    right: &(String, f64, f64, bool),
-) -> std::cmp::Ordering {
-    match (left.3, right.3) {
-        (false, true) => return std::cmp::Ordering::Less,
-        (true, false) => return std::cmp::Ordering::Greater,
-        _ => {},
-    }
-    right
-        .1
-        .partial_cmp(&left.1)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| {
-            right
-                .2
-                .partial_cmp(&left.2)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-}
-
-pub(crate) async fn get_llm_gateway_status(State(state): State<HttpState>) -> Response {
-    match state.public_status_store.codex_rate_limit_status().await {
-        Ok(status) => Json(status.active_only()).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "public status store error").into_response(),
-    }
 }
 
 pub(crate) async fn post_llm_gateway_public_usage_query(
@@ -605,14 +453,6 @@ where
     })
 }
 
-pub(crate) async fn get_llm_gateway_account_contributions(
-    State(state): State<HttpState>,
-) -> Response {
-    match build_llm_gateway_account_contributions_response(&state).await {
-        Ok(response) => Json(response).into_response(),
-        Err(err) => public_endpoint_error(err),
-    }
-}
 
 pub(crate) async fn get_llm_gateway_sponsors(State(state): State<HttpState>) -> Response {
     match build_llm_gateway_sponsors_response(&state).await {
@@ -650,7 +490,7 @@ async fn build_llm_gateway_access_response(
         .map(LlmGatewayPublicKeyView::from)
         .collect();
     let gateway_path = "/api/llm-gateway/v1".to_string();
-    let model_catalog_path = "/api/llm-gateway/model-catalog.json".to_string();
+    let model_catalog_path = "/api/kiro-gateway/v1/models".to_string();
     let base_url = external_origin(headers)
         .map(|origin| format!("{origin}{gateway_path}"))
         .unwrap_or_else(|| gateway_path.clone());
@@ -665,22 +505,6 @@ async fn build_llm_gateway_access_response(
     })
 }
 
-async fn build_llm_gateway_account_contributions_response(
-    state: &HttpState,
-) -> PublicEndpointResult<PublicLlmGatewayAccountContributionsResponse> {
-    let contributions = state
-        .public_community_store
-        .list_public_account_contributions(MAX_PUBLIC_ACCOUNT_CONTRIBUTIONS)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "public community store error"))?
-        .into_iter()
-        .map(PublicLlmGatewayAccountContributionView::from)
-        .collect();
-    Ok(PublicLlmGatewayAccountContributionsResponse {
-        contributions,
-        generated_at: now_ms(),
-    })
-}
 
 async fn build_llm_gateway_sponsors_response(
     state: &HttpState,
@@ -884,28 +708,10 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use llm_access_core::store::KEY_STATUS_ACTIVE;
+
 
     use super::*;
 
-    fn sample_public_account(
-        name: &str,
-        primary_remaining_percent: Option<f64>,
-        secondary_remaining_percent: Option<f64>,
-        usage_error_message: Option<&str>,
-    ) -> CodexPublicAccountStatus {
-        CodexPublicAccountStatus {
-            name: name.to_string(),
-            status: KEY_STATUS_ACTIVE.to_string(),
-            plan_type: Some("Pro".to_string()),
-            primary_remaining_percent,
-            secondary_remaining_percent,
-            rate_limit_reset_credits_available: None,
-            last_usage_checked_at: Some(100),
-            last_usage_success_at: Some(100),
-            usage_error_message: usage_error_message.map(str::to_string),
-        }
-    }
 
     fn sample_admin_usage_event() -> AdminUsageEventView {
         AdminUsageEventView {
@@ -983,43 +789,5 @@ mod tests {
             .expect("public JSON")
             .get("provider_type")
             .is_none());
-    }
-
-    #[test]
-    fn preferred_public_codex_account_name_uses_cached_status_snapshot() {
-        let status = CodexRateLimitStatus {
-            status: "ready".to_string(),
-            refresh_interval_seconds: 300,
-            last_checked_at: Some(100),
-            last_success_at: Some(100),
-            source_url: "https://chatgpt.com/backend-api/wham/usage".to_string(),
-            error_message: None,
-            accounts: vec![
-                sample_public_account("beta", Some(85.0), Some(91.0), Some("bad refresh value")),
-                sample_public_account("alpha", Some(93.0), Some(94.0), None),
-                sample_public_account("gamma", Some(0.0), Some(80.0), None),
-            ],
-            buckets: Vec::new(),
-        };
-
-        let selected = preferred_public_codex_account_name(&status);
-
-        assert_eq!(selected.as_deref(), Some("alpha"));
-    }
-
-    #[test]
-    fn preferred_public_codex_account_name_skips_exhausted_accounts() {
-        let status = CodexRateLimitStatus {
-            status: "ready".to_string(),
-            refresh_interval_seconds: 300,
-            last_checked_at: Some(100),
-            last_success_at: Some(100),
-            source_url: "https://chatgpt.com/backend-api/wham/usage".to_string(),
-            error_message: None,
-            accounts: vec![sample_public_account("alpha", Some(0.0), Some(100.0), None)],
-            buckets: Vec::new(),
-        };
-
-        assert_eq!(preferred_public_codex_account_name(&status), None);
     }
 }

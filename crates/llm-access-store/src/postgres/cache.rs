@@ -1,5 +1,5 @@
 //! Request-path cache lookups that are not snapshots or account views:
-//! runtime proxy configs, authenticated keys, Codex rate-limit status,
+//! runtime proxy configs, authenticated keys,
 //! account auth JSON, and generation-based invalidation.
 //!
 //! Snapshot and account-view loading live in `cache_snapshots` /
@@ -21,16 +21,16 @@
 //!               waiter fail / incomplete → SQL ≤10
 //! ```
 
-use std::{collections::BTreeMap, time::Instant};
+use std::collections::BTreeMap;
 
 use llm_access_core::store::{
     self as core_store, AdminKiroStatusCacheUpdate, AdminProxyBinding, AdminProxyConfig,
-    AuthenticatedKey, CodexRateLimitStatus,
+    AuthenticatedKey,
 };
 
 use super::{
     cache_convert::{authenticated_key_from_cached, cached_authenticated_key_from_value},
-    CachedCodexRateLimitStatus, PostgresControlRepository, CODEX_STATUS_CACHE_TTL,
+    PostgresControlRepository,
 };
 
 impl PostgresControlRepository {
@@ -129,25 +129,7 @@ impl PostgresControlRepository {
         Ok(binding)
     }
 
-    async fn cached_codex_rate_limit_status(&self) -> Option<CodexRateLimitStatus> {
-        let guard = self.codex_status_cache.read().await;
-        let cached = guard.as_ref()?;
-        if cached.loaded_at.elapsed() > CODEX_STATUS_CACHE_TTL {
-            return None;
-        }
-        Some(cached.snapshot.clone())
-    }
 
-    pub(super) async fn store_cached_codex_rate_limit_status(
-        &self,
-        snapshot: Option<CodexRateLimitStatus>,
-    ) {
-        let mut guard = self.codex_status_cache.write().await;
-        *guard = snapshot.map(|snapshot| CachedCodexRateLimitStatus {
-            snapshot,
-            loaded_at: Instant::now(),
-        });
-    }
 
     pub(super) async fn load_authenticated_key_cached(
         &self,
@@ -371,46 +353,12 @@ impl PostgresControlRepository {
         }
     }
 
-    pub(super) async fn invalidate_codex_principal_cache(&self, principal_ids: &[String]) {
-        if principal_ids.is_empty() {
-            return;
-        }
-        let Some(cache) = self.request_cache.as_ref() else {
-            return;
-        };
-        let mut cache_keys = principal_ids
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|principal_id| !principal_id.is_empty())
-            .map(|principal_id| cache.codex_principal_lookup_key(principal_id))
-            .collect::<Vec<_>>();
-        cache_keys.sort();
-        cache_keys.dedup();
-        if cache_keys.is_empty() {
-            return;
-        }
-        let cache_key_refs = cache_keys.iter().map(String::as_str).collect::<Vec<_>>();
-        if let Err(err) = cache.delete_many(cache_key_refs).await {
-            tracing::warn!(error = ?err, "failed to invalidate codex principal cache entries");
-        }
-    }
 
     pub(super) async fn invalidate_all_account_views_for_provider(&self, provider: &str) {
         let Some(cache) = self.request_cache.as_ref() else {
             return;
         };
         let account_names = match provider {
-            core_store::PROVIDER_CODEX => match self.list_codex_route_candidate_rows().await {
-                Ok(rows) => rows
-                    .into_iter()
-                    .map(|row| row.account_name)
-                    .collect::<Vec<_>>(),
-                Err(err) => {
-                    tracing::warn!(provider, error = ?err, "failed to list codex accounts for cache invalidation");
-                    return;
-                },
-            },
             core_store::PROVIDER_KIRO => match self.list_kiro_route_candidate_rows().await {
                 Ok(rows) => rows
                     .into_iter()
@@ -437,65 +385,7 @@ impl PostgresControlRepository {
         }
     }
 
-    pub(super) async fn find_codex_account_name_by_principal_id_cached(
-        &self,
-        principal_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        let principal_id = principal_id.trim();
-        if principal_id.is_empty() {
-            return Ok(None);
-        }
-        let Some(cache) = self.request_cache.as_ref() else {
-            return self
-                .find_codex_account_name_by_principal_id_uncached(principal_id)
-                .await;
-        };
-        let generation = self
-            .current_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
-        let cache_key = cache.codex_principal_lookup_key(principal_id);
-        match cache
-            .get_json::<crate::request_cache::CachedCodexPrincipalLookup>(&cache_key)
-            .await
-        {
-            Ok(Some(lookup)) if lookup.generation == generation => return Ok(lookup.account_name),
-            Ok(Some(_)) => {},
-            Ok(None) => {},
-            Err(err) => {
-                tracing::warn!(
-                    error = ?err,
-                    "request cache codex principal read failed; falling back to postgres"
-                );
-            },
-        }
 
-        let account_name = self
-            .find_codex_account_name_by_principal_id_uncached(principal_id)
-            .await?;
-        let lookup = crate::request_cache::CachedCodexPrincipalLookup {
-            generation,
-            account_name: account_name.clone(),
-        };
-        if let Err(err) = cache
-            .set_json(&cache_key, &lookup, cache.codex_principal_lookup_ttl(principal_id))
-            .await
-        {
-            tracing::warn!(
-                key = %cache_key,
-                error = ?err,
-                "request cache codex principal write failed"
-            );
-        }
-        Ok(account_name)
-    }
-
-    pub(super) async fn load_codex_account_auth_cached(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<Option<crate::request_cache::CachedAccountAuth>> {
-        self.load_account_auth_cached(core_store::PROVIDER_CODEX, account_name)
-            .await
-    }
 
     pub(super) async fn load_kiro_account_auth_cached(
         &self,
@@ -513,13 +403,6 @@ impl PostgresControlRepository {
         let load_row =
             async {
                 Ok(match provider {
-                    core_store::PROVIDER_CODEX => self
-                        .get_codex_account_row(account_name)
-                        .await?
-                        .map(|record| crate::request_cache::CachedAccountAuth {
-                            auth_json: record.auth_json,
-                            updated_at_ms: record.updated_at_ms,
-                        }),
                     core_store::PROVIDER_KIRO => self
                         .get_kiro_account_row(account_name)
                         .await?
@@ -566,54 +449,6 @@ impl PostgresControlRepository {
         Ok(auth)
     }
 
-    pub(super) async fn load_codex_rate_limit_status_cached(
-        &self,
-    ) -> anyhow::Result<Option<CodexRateLimitStatus>> {
-        if let Some(snapshot) = self.cached_codex_rate_limit_status().await {
-            return Ok(Some(snapshot));
-        }
-        if let Some(cache) = self.request_cache.as_ref() {
-            let cache_key = cache.codex_status_key();
-            match cache
-                .get_json::<crate::request_cache::CachedCodexStatusLookup>(&cache_key)
-                .await
-            {
-                Ok(Some(lookup)) => {
-                    self.store_cached_codex_rate_limit_status(lookup.snapshot.clone())
-                        .await;
-                    return Ok(lookup.snapshot);
-                },
-                Ok(None) => {},
-                Err(err) => {
-                    tracing::warn!(
-                        key = %cache_key,
-                        error = ?err,
-                        "request cache codex status read failed; falling back to postgres"
-                    );
-                },
-            }
-        }
-        let snapshot = self.load_codex_rate_limit_status_row().await?;
-        if let Some(cache) = self.request_cache.as_ref() {
-            let cache_key = cache.codex_status_key();
-            let lookup = crate::request_cache::CachedCodexStatusLookup {
-                snapshot: snapshot.clone(),
-            };
-            if let Err(err) = cache
-                .set_json(&cache_key, &lookup, cache.codex_status_ttl())
-                .await
-            {
-                tracing::warn!(
-                    key = %cache_key,
-                    error = ?err,
-                    "request cache codex status write failed"
-                );
-            }
-        }
-        self.store_cached_codex_rate_limit_status(snapshot.clone())
-            .await;
-        Ok(snapshot)
-    }
 }
 
 fn apply_kiro_status_update_to_cached_view(

@@ -3,10 +3,10 @@
 //! # Request scheduling pipeline
 //!
 //! Candidate *loading* (Valkey + Postgres) and in-process *selection*
-//! (permits / leases) are separate clocks. Usage `kiro_route_resolve` /
-//! `codex_route_resolve` cover loading. `routing_wait_ms` is only selection
-//! wait. Stampede waiters never rebuild the full set; they SQL-filter at
-//! most ten currently schedulable accounts and set `route_fallback`.
+//! (permits and leases) are separate clocks. `kiro_route_resolve` measures
+//! loading, `routing_wait_ms` measures selection wait. Stampede waiters never
+//! rebuild the full set; they SQL-filter at most ten currently schedulable
+//! accounts and set `route_fallback`.
 //!
 //! ```text
 //! HTTP request
@@ -30,7 +30,6 @@
 //!   │     │
 //!   │     └─ filter + sort → Vec<Provider*Route>
 //!   │        Kiro:  active, not disabled, remaining > block floor, not 401
-//!   │        Codex: active, usable token, not 401; then quota-rank
 //!   │
 //!   ├─ 3. Select one route            [this module]
 //!   │     skip failed / terminal-auth / account-or-limit cooldown
@@ -43,39 +42,28 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use axum::{
     body::Body,
     http::{header, Request, StatusCode},
     response::{IntoResponse, Response},
 };
-use llm_access_codex::{GPT53_CODEX_MODEL_ID, GPT53_CODEX_SPARK_MODEL_ID};
 use llm_access_core::{
     provider::ProviderType,
-    store::{
-        is_terminal_codex_auth_error, AuthenticatedKey, ProviderCodexRoute, ProviderKiroRoute,
-        ProviderRouteStore,
-    },
+    store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
 };
 use llm_access_kiro::scheduler::{KiroRequestLease, KiroRequestScheduler};
 
 use super::{
-    codex_dispatch::dispatch_codex_proxy,
-    errors::{
-        codex_all_routes_cooling_down_response, codex_all_routes_overloaded_response,
-        proxy_cooldown_key_for_route,
-    },
+    errors::proxy_cooldown_key_for_route,
     kiro_error::{kiro_json_error, AWS_BEDROCK_ALL_ACCOUNTS_COOLING_DOWN_MESSAGE},
-    limiter::wait_for_limit,
     request_fallback::dispatch_kiro_proxy,
     util::now_millis,
-    ActiveCooldown, CodexAccountCooldowns, DefaultProviderDispatcher, LimitPermit, LimitRejection,
-    ProviderDispatchDeps, ProviderDispatcher, RequestLimiter,
+    DefaultProviderDispatcher, ProviderDispatchDeps,
 };
 use crate::kiro_latency::KiroLatencyRanker;
 
@@ -104,394 +92,6 @@ fn shortest_wait(current: Option<Duration>, next: Duration) -> Option<Duration> 
     Some(current.map_or(next, |current| current.min(next)))
 }
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct CodexRouteSelectionDiagnostics {
-    pub reasons: BTreeSet<&'static str>,
-    pub account_cooldown_count: u64,
-    pub model_limit_cooldown_count: u64,
-    pub model_overload_cooldown_count: u64,
-    pub account_concurrency_count: u64,
-    pub account_rpm_count: u64,
-    pub account_pacing_count: u64,
-    pub shortest_cooldown_ms: Option<u64>,
-}
-
-impl CodexRouteSelectionDiagnostics {
-    /// Counts describe observed blockers, not disjoint sets of accounts. A
-    /// route may have several cooldowns, and a waiting selector may inspect
-    /// it again.
-    pub fn blocker_counts(&self) -> BTreeMap<&'static str, u64> {
-        [
-            ("account_cooldown", self.account_cooldown_count),
-            ("model_limit_cooldown", self.model_limit_cooldown_count),
-            ("model_overload_cooldown", self.model_overload_cooldown_count),
-            ("account_concurrency", self.account_concurrency_count),
-            ("account_rpm", self.account_rpm_count),
-            ("account_pacing", self.account_pacing_count),
-        ]
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .collect()
-    }
-
-    pub fn unavailable_message(&self) -> String {
-        let reasons: Vec<_> = self
-            .blocker_counts()
-            .into_iter()
-            .map(|(reason, count)| {
-                let label = match reason {
-                    "account_cooldown" => "account cooldown",
-                    "model_limit_cooldown" => "model quota cooldown",
-                    "model_overload_cooldown" => "model overload cooldown",
-                    "account_concurrency" => "account concurrency limit",
-                    "account_rpm" => "account RPM limit",
-                    "account_pacing" => "account start interval",
-                    _ => reason,
-                };
-                format!("{label}: {count}")
-            })
-            .collect();
-        let message = "No compatible Codex route is currently available";
-        if reasons.is_empty() {
-            message.into()
-        } else {
-            format!("{message}; observed blockers: {}", reasons.join(", "))
-        }
-    }
-
-    pub fn rejection_snapshot(&self) -> serde_json::Value {
-        serde_json::json!({
-            "source": "local_route_selection",
-            "blocker_counts": self.blocker_counts(),
-            "earliest_retry_after_ms": self.shortest_cooldown_ms,
-        })
-    }
-}
-
-pub(super) struct CodexRouteSelectionContext<'a> {
-    pub endpoint: &'a str,
-    pub limit_ids_by_account: &'a HashMap<String, String>,
-    pub requested_model: Option<&'a str>,
-}
-
-pub(super) fn effective_codex_model_for_route<'a>(
-    route: &ProviderCodexRoute,
-    requested_model: Option<&'a str>,
-) -> Option<&'a str> {
-    match requested_model {
-        Some(GPT53_CODEX_MODEL_ID) if route.map_gpt53_codex_to_spark => {
-            Some(GPT53_CODEX_SPARK_MODEL_ID)
-        },
-        model => model,
-    }
-}
-
-pub(super) fn codex_model_overload_for_route<'a>(
-    cooldowns: &CodexAccountCooldowns,
-    route: &ProviderCodexRoute,
-    requested_model: Option<&'a str>,
-) -> Option<(&'a str, ActiveCooldown)> {
-    effective_codex_model_for_route(route, requested_model).and_then(|model| {
-        cooldowns
-            .cooldown_for_model_overload(&route.account_name, model)
-            .map(|cooldown| (model, cooldown))
-    })
-}
-
-fn codex_selection_failure(
-    mut response: Response,
-    diagnostics: &CodexRouteSelectionDiagnostics,
-) -> Response {
-    response.extensions_mut().insert(diagnostics.clone());
-    response
-}
-
-/// Pick one Codex candidate and hold its account permit.
-///
-/// Candidates are already loaded. This loop is the `routing_wait_ms` clock.
-pub async fn select_codex_route_with_account_permit(
-    limiter: &Arc<RequestLimiter>,
-    codex_account_cooldowns: &Arc<CodexAccountCooldowns>,
-    routes: &[ProviderCodexRoute],
-    failed_accounts: &HashSet<String>,
-    preferred_account_name: Option<&str>,
-    session_counts: Option<&HashMap<String, usize>>,
-    context: CodexRouteSelectionContext<'_>,
-) -> Result<(ProviderCodexRoute, LimitPermit, CodexRouteSelectionDiagnostics), Response> {
-    let mut diagnostics = CodexRouteSelectionDiagnostics::default();
-    if routes.is_empty() {
-        return Err(codex_selection_failure(
-            (StatusCode::SERVICE_UNAVAILABLE, "codex route is not configured").into_response(),
-            &diagnostics,
-        ));
-    }
-    loop {
-        let mut saw_limit = false;
-        let mut saw_account_cooldown = false;
-        let mut saw_limit_cooldown = false;
-        let mut saw_model_overload_cooldown = false;
-        let mut saw_terminal_auth_error = false;
-        let mut shortest_rejection: Option<LimitRejection> = None;
-        let mut shortest_cooldown: Option<Duration> = None;
-        if let Some(preferred_route) = preferred_account_name.and_then(|account_name| {
-            routes.iter().find(|route| {
-                route.account_name == account_name && !failed_accounts.contains(&route.account_name)
-            })
-        }) {
-            let has_terminal_auth_error = preferred_route
-                .cached_error_message
-                .as_deref()
-                .is_some_and(is_terminal_codex_auth_error);
-            let has_cooldown = codex_account_cooldowns
-                .cooldown_for_account(&preferred_route.account_name)
-                .is_some();
-            let has_limit_cooldown = context
-                .limit_ids_by_account
-                .get(&preferred_route.account_name)
-                .and_then(|limit_id| {
-                    codex_account_cooldowns
-                        .cooldown_for_limit(&preferred_route.account_name, limit_id)
-                })
-                .is_some();
-            let has_model_overload_cooldown = codex_model_overload_for_route(
-                codex_account_cooldowns.as_ref(),
-                preferred_route,
-                context.requested_model,
-            )
-            .is_some();
-            if !has_terminal_auth_error
-                && !has_cooldown
-                && !has_limit_cooldown
-                && !has_model_overload_cooldown
-            {
-                if let Ok(permit) = limiter.try_acquire(
-                    format!(
-                        "account:{}:{}",
-                        ProviderType::Codex.as_storage_str(),
-                        preferred_route.account_name
-                    ),
-                    preferred_route.account_request_max_concurrency,
-                    preferred_route.account_request_min_start_interval_ms,
-                ) {
-                    return Ok((preferred_route.clone(), permit, diagnostics));
-                }
-            }
-        }
-        let mut ordered_routes = routes.iter().enumerate().collect::<Vec<_>>();
-        if let Some(session_counts) = session_counts {
-            ordered_routes.sort_by(|(left_index, left), (right_index, right)| {
-                session_counts
-                    .get(&left.account_name)
-                    .copied()
-                    .unwrap_or_default()
-                    .cmp(
-                        &session_counts
-                            .get(&right.account_name)
-                            .copied()
-                            .unwrap_or_default(),
-                    )
-                    .then_with(|| left_index.cmp(right_index))
-            });
-        }
-        for (_, route) in ordered_routes {
-            if failed_accounts.contains(&route.account_name) {
-                continue;
-            }
-            if let Some(error) = route
-                .cached_error_message
-                .as_deref()
-                .filter(|message| is_terminal_codex_auth_error(message))
-            {
-                saw_terminal_auth_error = true;
-                tracing::warn!(
-                    account = %route.account_name,
-                    error,
-                    "skipping codex account with terminal auth error"
-                );
-                continue;
-            }
-            if let Some(cooldown) =
-                codex_account_cooldowns.cooldown_for_account(&route.account_name)
-            {
-                saw_account_cooldown = true;
-                diagnostics.reasons.insert("account_cooldown");
-                diagnostics.account_cooldown_count =
-                    diagnostics.account_cooldown_count.saturating_add(1);
-                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
-                diagnostics.shortest_cooldown_ms = Some(
-                    diagnostics
-                        .shortest_cooldown_ms
-                        .unwrap_or(u64::MAX)
-                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
-                );
-                tracing::debug!(
-                    account = %route.account_name,
-                    cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
-                    "skipping codex account on temporary request-path cooldown"
-                );
-                continue;
-            }
-            if let Some((limit_id, cooldown)) = context
-                .limit_ids_by_account
-                .get(&route.account_name)
-                .and_then(|limit_id| {
-                    codex_account_cooldowns
-                        .cooldown_for_limit(&route.account_name, limit_id)
-                        .map(|cooldown| (limit_id, cooldown))
-                })
-            {
-                saw_limit_cooldown = true;
-                diagnostics.reasons.insert("model_limit_cooldown");
-                diagnostics.model_limit_cooldown_count =
-                    diagnostics.model_limit_cooldown_count.saturating_add(1);
-                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
-                diagnostics.shortest_cooldown_ms = Some(
-                    diagnostics
-                        .shortest_cooldown_ms
-                        .unwrap_or(u64::MAX)
-                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
-                );
-                tracing::debug!(
-                    account = %route.account_name,
-                    limit_id,
-                    cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
-                    "skipping codex account/model limit on temporary quota cooldown"
-                );
-                continue;
-            }
-            if let Some((model, cooldown)) = codex_model_overload_for_route(
-                codex_account_cooldowns.as_ref(),
-                route,
-                context.requested_model,
-            ) {
-                saw_model_overload_cooldown = true;
-                diagnostics.reasons.insert("model_overload_cooldown");
-                diagnostics.model_overload_cooldown_count =
-                    diagnostics.model_overload_cooldown_count.saturating_add(1);
-                shortest_cooldown = shortest_wait(shortest_cooldown, cooldown.remaining);
-                diagnostics.shortest_cooldown_ms = Some(
-                    diagnostics
-                        .shortest_cooldown_ms
-                        .unwrap_or(u64::MAX)
-                        .min(cooldown.remaining.as_millis().min(u128::from(u64::MAX)) as u64),
-                );
-                tracing::debug!(
-                    account = %route.account_name,
-                    model,
-                    cooldown_remaining_ms = cooldown.remaining.as_millis() as u64,
-                    "skipping temporarily overloaded Codex account/model route"
-                );
-                continue;
-            }
-            match limiter.try_acquire(
-                format!("account:{}:{}", ProviderType::Codex.as_storage_str(), route.account_name),
-                route.account_request_max_concurrency,
-                route.account_request_min_start_interval_ms,
-            ) {
-                Ok(permit) => return Ok((route.clone(), permit, diagnostics)),
-                Err(rejection) => {
-                    saw_limit = true;
-                    diagnostics.reasons.insert("account_concurrency");
-                    diagnostics.account_concurrency_count =
-                        diagnostics.account_concurrency_count.saturating_add(1);
-                    if shortest_rejection
-                        .as_ref()
-                        .and_then(|current| current.wait)
-                        .map(|current| rejection.wait.unwrap_or(current) < current)
-                        .unwrap_or(true)
-                    {
-                        shortest_rejection = Some(rejection);
-                    }
-                },
-            }
-        }
-        if !failed_accounts.is_empty()
-            && routes
-                .iter()
-                .all(|route| failed_accounts.contains(&route.account_name))
-        {
-            return Err(codex_selection_failure(
-                (StatusCode::BAD_GATEWAY, "all eligible codex accounts failed for this request")
-                    .into_response(),
-                &diagnostics,
-            ));
-        }
-        if saw_limit {
-            wait_for_limit(shortest_rejection.as_ref()).await;
-            continue;
-        }
-        if saw_model_overload_cooldown {
-            return Err(codex_selection_failure(
-                codex_all_routes_overloaded_response(
-                    context.endpoint,
-                    shortest_cooldown.unwrap_or_else(|| Duration::from_secs(1)),
-                    &diagnostics.unavailable_message(),
-                ),
-                &diagnostics,
-            ));
-        }
-        if saw_account_cooldown || saw_limit_cooldown {
-            return Err(codex_selection_failure(
-                codex_all_routes_cooling_down_response(
-                    context.endpoint,
-                    shortest_cooldown.unwrap_or_else(|| Duration::from_secs(1)),
-                    &diagnostics.unavailable_message(),
-                ),
-                &diagnostics,
-            ));
-        }
-        if saw_terminal_auth_error {
-            return Err(codex_selection_failure(
-                (StatusCode::BAD_GATEWAY, "all eligible codex accounts failed for this request")
-                    .into_response(),
-                &diagnostics,
-            ));
-        }
-        return Err(codex_selection_failure(
-            (StatusCode::SERVICE_UNAVAILABLE, "no usable codex account is configured")
-                .into_response(),
-            &diagnostics,
-        ));
-    }
-}
-
-/// Reacquire the exact route selected for a one-shot same-account retry.
-///
-/// This deliberately waits through account concurrency and minimum-start
-/// limits instead of falling through to another account. The retry decision
-/// was made before any cooldown was recorded, so routing cooldowns are not
-/// consulted again until this exact retry has completed.
-pub async fn select_codex_same_account_retry_with_permit(
-    limiter: &Arc<RequestLimiter>,
-    routes: &[ProviderCodexRoute],
-    account_name: &str,
-    rpm_identity: &str,
-) -> Result<(ProviderCodexRoute, LimitPermit, CodexRouteSelectionDiagnostics), Response> {
-    let Some(route) = routes
-        .iter()
-        .find(|route| route.account_name == account_name && route.rpm_identity == rpm_identity)
-    else {
-        return Err(
-            (StatusCode::BAD_GATEWAY, "codex retry route is no longer configured").into_response()
-        );
-    };
-    let mut diagnostics = CodexRouteSelectionDiagnostics::default();
-    loop {
-        match limiter.try_acquire(
-            format!("account:{}:{}", ProviderType::Codex.as_storage_str(), route.account_name),
-            route.account_request_max_concurrency,
-            route.account_request_min_start_interval_ms,
-        ) {
-            Ok(permit) => return Ok((route.clone(), permit, diagnostics)),
-            Err(rejection) => {
-                diagnostics.reasons.insert("account_concurrency");
-                diagnostics.account_concurrency_count =
-                    diagnostics.account_concurrency_count.saturating_add(1);
-                wait_for_limit(Some(&rejection)).await;
-            },
-        }
-    }
-}
 
 /// Cold-account selection is independent of account-pool classification.
 #[derive(Default)]
@@ -670,43 +270,6 @@ pub async fn select_kiro_route_with_account_permit(
     }
 }
 
-/// Load auth JSON for a selected Codex route. Candidate resolve leaves
-/// `auth_json` empty so the hot path does not pull every account secret.
-pub async fn hydrate_codex_route_for_dispatch(
-    route: ProviderCodexRoute,
-    route_store: &dyn ProviderRouteStore,
-) -> Result<ProviderCodexRoute, Response> {
-    if !route.auth_json.is_empty() {
-        return Ok(route);
-    }
-    let account_name = route.account_name.clone();
-    let loaded = route_store
-        .resolve_codex_account_route(&account_name)
-        .await
-        .map_err(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "codex route resolution failed").into_response()
-        })?;
-    let Some(loaded) = loaded else {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "all eligible codex accounts failed for this request",
-        )
-            .into_response());
-    };
-    let mut route = route;
-    route.auth_json = loaded.auth_json;
-    route.installation_id = loaded.installation_id;
-    route.map_gpt53_codex_to_spark = loaded.map_gpt53_codex_to_spark;
-    route.auth_refresh_enabled = loaded.auth_refresh_enabled;
-    route.account_request_max_concurrency = loaded.account_request_max_concurrency;
-    route.account_request_min_start_interval_ms = loaded.account_request_min_start_interval_ms;
-    route.account_codex_image_generation_enabled = loaded.account_codex_image_generation_enabled;
-    route.account_codex_image_generation_max_concurrency =
-        loaded.account_codex_image_generation_max_concurrency;
-    route.cached_error_message = loaded.cached_error_message;
-    route.proxy = loaded.proxy;
-    Ok(route)
-}
 
 /// Load auth JSON for a selected Kiro route. Candidate resolve leaves
 /// `auth_json` empty so the hot path does not pull every account secret.
@@ -1117,17 +680,14 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         .map(|candidate| candidate.route)
         .collect()
 }
-#[async_trait]
-impl ProviderDispatcher for DefaultProviderDispatcher {
+
+impl crate::provider::NativeProviderDispatcher for DefaultProviderDispatcher {
     async fn dispatch(
         &self,
         key: AuthenticatedKey,
         request: Request<Body>,
         deps: ProviderDispatchDeps,
     ) -> Response {
-        if ProviderType::from_storage_str(&key.provider_type) == Some(ProviderType::Codex) {
-            return dispatch_codex_proxy(key, request, deps).await;
-        }
         if ProviderType::from_storage_str(&key.provider_type) == Some(ProviderType::Kiro) {
             return dispatch_kiro_proxy(key, request, deps).await;
         }

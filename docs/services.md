@@ -8,17 +8,41 @@ The workspace pins the MIT-licensed `StaticFlow-AI/jieba-rs` snapshot used by mo
 
 | Binary / Unit | Default Bind | Responsibility |
 |---|---|---|
-| `llm-access` (`llm-access.service`) | `127.0.0.1:19080` | Main Codex/Kiro gateway, shared `/admin/llm-gateway*` & `/admin/kiro-gateway*`, Neon control plane, Valkey request cache, background status refreshers, hot usage journal producer |
+| `llm-access` (`llm-access.service`) | `127.0.0.1:19080` | Kiro gateway, shared `/admin/llm-gateway*` & `/admin/kiro-gateway*`, Neon control plane, Valkey request cache, background status refreshers, hot usage journal producer |
 | `llm-access-usage-worker` (`llm-access-usage-worker.service`) | `127.0.0.1:19081` | Sealed journal consumer, local active DuckDB + JuiceFS archived DuckDB segments, packed detail blobs, usage query endpoints |
-| `llm-access-codex-image` (`llm-access-codex-image.service`) | `127.0.0.1:19082` | Independent Codex image-generation gateway |
 | `llm-access-opencode-gateway` (`llm-access-opencode.service`) | `127.0.0.1:19085` | Typed OpenCode decision gateway (`jev-1.13-free`) for Kiro Thinking Guard review + `/admin/opencode-gateway*` (see [docs/opencode-decision-gateway.md](opencode-decision-gateway.md)) |
-| `llm-access-cursor` (`llm-access-cursor.service`) | `127.0.0.1:19090` | Cursor & Grok Build/Bot data plane (`/api/cursor-gateway/v1/*`) + `/admin/cursor-gateway*` |
+| `llm-access-cursor` (`llm-access-cursor.service`) | `127.0.0.1:19090` | Cursor and Grok Build data plane (`/api/cursor-gateway/v1/*`) + `/admin/cursor-gateway*` |
 | `llm-access-monitor` (`llm-access-monitor.service`) | `127.0.0.1:19092` | Standalone Linux `/proc` + cgroup v2 + PSI + JuiceFS sampler backed by SQLite WAL |
-| `llm-access-antigravity` (`llm-access-antigravity.service`) | `127.0.0.1:19095` | Antigravity data plane (`/api/antigravity-gateway/v1/*`) + `/admin/antigravity-gateway*` |
-| `llm-access-oauth` (`llm-access-oauth.service`) | `127.0.0.1:19194` | Loopback OAuth manager for Codex, Grok, Cursor, and Antigravity credentials + console handoff |
+| `llm-access-oauth` (`llm-access-oauth.service`) | `127.0.0.1:19194` | Loopback manager for Cursor and Grok Build |
 | `llm-access-ai-review` (`sf-ai-review`, local tmux) | `127.0.0.1:19190` | Local AI review workspace backend proxied through `apps/llm-access-frontend` |
 
-### Kiro session identity and cache routing
+## Kiro Responses API
+
+Send `POST /v1/responses` with the same Kiro API key used for Messages.
+The prefixed aliases are `/api/kiro-gateway/v1/responses`,
+`/api/llm-gateway/v1/responses` and `/api/llm-access/v1/responses`.
+
+```bash
+curl -sS http://127.0.0.1:19080/v1/responses \
+  -H "Authorization: Bearer $KIRO_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-6","input":"Reply with OK","store":false}'
+```
+
+Use a string or a list of input items, including the history needed for
+follow-up turns. Function definitions and results, optional instructions,
+reasoning effort, output format and `max_output_tokens` are translated
+before the request enters the Kiro pipeline. Set `stream` to `true` and
+use `curl -N` for named SSE events. The final event is `response.completed`,
+`response.incomplete` or `response.failed`. An interrupted upstream stream
+cannot produce a successful completion.
+
+This endpoint is stateless. Omit `store` or set it to `false`. The API
+rejects server-side conversation references, stored prompts, background
+execution and `previous_response_id` with HTTP 400. Keep history on the
+client. Key limits and usage apply to the entire request, including retries.
+
+## Kiro session identity and cache routing
 
 Kiro preserves IDE conversation and root IDs, including `sess_<uuid>` and
 opaque IDs up to 128 UTF-16 code units. New conversations use `sess_<uuid>`;
@@ -54,7 +78,7 @@ inside a consolidated fallback request. Actual provider cache counters and
 credits retain their existing separate Usage fields.
 
 The standalone [`llm-access-oauth`](../crates/llm-access-oauth/README.md) binary
-provides remote Codex/Grok device authorization, Cursor remote link authorization,
+provides Grok Build device authorization, Cursor remote link authorization,
 quota inspection, and atomic OAuth/account replacement with an embedded Web UI.
 
 ## Cursor Responses interoperability
@@ -85,10 +109,8 @@ upstream counters remain in `cursor_usage`; `cursor_usage_accounting` and
 `cursor_usage_estimation` retain resolved counts and provenance. `usage_missing`
 continues to identify missing upstream input/output or cache breakdowns, even
 when estimated accounting is available. Failed requests do not acquire token
-estimates, and historical records remain unchanged. Codex model-chain source
-keys propagate their own rate through authenticated internal hops; their usage
-details retain the downstream estimation flags. See
-[per-key usage configuration](codex-key-fallback.md#cursor-usage-估算).
+estimates, and historical records remain unchanged. The source key carries the
+configured estimation rate through internal fallback hops.
 
 The model catalog advertises Cursor's hosted web search via
 `supports_backend_search: true`. Responses clients must request
@@ -96,86 +118,6 @@ The model catalog advertises Cursor's hosted web search via
 name stays client-owned. Grok catalog entries retain their model-specific
 search support. Hosted calls use Responses search lifecycle/output items and
 can be replayed in subsequent requests.
-
-## Codex alignment and Astra pricing
-
-See [Codex 会话身份映射与账号路由](codex-identity-routing.md) for the
-source-backed design, seven diagrams, routing calculations, and troubleshooting.
-A [standalone HTML edition](codex-identity-routing.html) includes rendered diagrams.
-
-The bundled catalog tracks `openai/codex` commit
-`78245b47af2a7aafcabe025828ceecca69db4df1` on upstream main (CLI identity
-`0.155.1`, the newest stable release). That release branched before this commit,
-so the catalog includes mainline changes the released CLI does not carry.
-Each version migration advances only the default it supersedes (88, then 103);
-runtime-cache v11 prevents pre-migration cached settings from masking the new
-default after restart.
-GPT-6-Astra uses Responses Lite; local `ultra` resolves to the upstream catalog's
-multi-agent effort (`xhigh` for Astra). Unpublished daybreak models are excluded.
-Account-specific model availability remains controlled by the upstream account.
-
-The mainline catalog retires GPT-5.2 and GPT-5.4-mini. Original image detail is
-normalized according to model capability and removed for Responses Lite.
-Quota handling recognizes upstream credit-balance and organization/project
-limit codes, including `error.type=insufficient_quota`. HTTP clients keep only
-allowlisted ChatGPT infrastructure cookies (including `__oailb`); jars remain
-in memory and follow URL scope, expiry, and the provider client's proxy lifetime.
-
-Admin Codex account responses include `rate_limit_buckets` with primary and
-secondary `resets_at` timestamps in Unix **seconds**, plus `subscription` with
-`active_start`, `active_until`, and `last_checked_at` in Unix **milliseconds**.
-Subscription fields are entitlement metadata from the persisted upstream ID
-token; they do not promise automatic renewal or a next billing date. Missing
-claims remain unknown. The console displays both dates and snapshot timestamps.
-Disabled accounts leave the scheduled refresh queue while retaining the last
-successful quota snapshot and subscription metadata across restarts. Failed
-refreshes retain prior quotas and expose the latest error separately. Anonymous
-public status continues to include active accounts only.
-
-HTTP and WebSocket accept `/v1/guardian` and `/v1/guardian-classifier`, including
-the existing gateway prefixes. They preserve review instructions and
-`client_metadata.parent_response_id`, omit `service_tier`, and support the
-classifier's `tool_choice: "none"`. Parent inference can forward
-`guardian_credits_requested`; upstream determines credit eligibility.
-`persistent` reasoning is sent as `disabled`, and durable `configuration_update`
-items are retained. Astra advertises `supports_experimental_context`.
-
-Subagents prefer the account associated with `parent_thread_id` from Codex turn
-metadata or `x-codex-parent-thread-id`. Request body metadata takes precedence
-over WebSocket handshake metadata. The lookup is scoped to the authenticated
-gateway key and indexes parent threads independently from root session IDs;
-children keep their own thread/cache identity and strict rejection state.
-Affinity remains a preference subject to account availability and concurrency.
-
-Explicit `gpt-reserve` requests are accepted through native Responses and retain
-client-provided model settings. Reserve is advertised only when the upstream
-account catalog includes it; the gateway does not switch models automatically.
-Usage refresh requests reserve quota metadata and preserves bucket `allowed`
-and `normal_model_slug`. The latter is display metadata, never a model rewrite.
-
-[Astra standard prices](https://developers.openai.com/api/docs/models/gpt-6-astra)
-are USD 10 / 1 / 12.5 / 50 per million ordinary-input / cache-read / cache-write /
-output tokens. Account costs separately accumulate raw request pricing buckets:
-Priority 2x, Flex 0.5x; over 272,000 input tokens, all input/cache rates are 2x
-and output is 1.5x, with tier multipliers applied on top. Existing Key quota
-weights and customized model prices are unchanged. Actual upstream response
-`service_tier` is used, not the requested tier or Key multiplier.
-
-Responses `input_tokens_details.cache_write_tokens` is preserved (and mapped to
-Chat Completions / Messages usage), stored in the existing Codex usage metadata,
-and exposed in account costs and the console. Non-read input counters keep their
-historical meaning, including writes; ordinary input cost subtracts writes first.
-Historical rollups without per-request metadata remain standard-priced and are
-not retrospectively split. Public prompt-cache request options are not inferred
-to be supported by the separate ChatGPT Codex backend wire contract.
-
-Migration 78 is additive to the account rollup table. The control-rollup journal
-uses explicit `LLMRJNL2` / schema 2 records; the new reader also accepts V1 files.
-Upgrade rollup consumers before producers. Before downgrading a consumer, drain
-V2 files with the new reader; older readers cannot safely read V2 pricing data.
-In the current deployment the API runtime owns both this backlog's producer and
-consumer, so they upgrade together. The raw usage-event journal format is
-unchanged; this change does not require restarting the separate usage worker.
 
 ## Optional Grok reset service
 

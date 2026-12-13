@@ -346,6 +346,24 @@ pub async fn wrap_anthropic_as_responses_with_functions(
     model: &str,
     function_names: crate::openai::request::FunctionNames,
 ) -> Response {
+    convert_messages_response(response, model, function_names, false).await
+}
+
+/// Convert a Messages reply for clients requiring a terminal upstream event.
+pub async fn wrap_complete_messages_response(
+    response: Response,
+    model: &str,
+    function_names: crate::openai::request::FunctionNames,
+) -> Response {
+    convert_messages_response(response, model, function_names, true).await
+}
+
+async fn convert_messages_response(
+    response: Response,
+    model: &str,
+    function_names: crate::openai::request::FunctionNames,
+    require_stop: bool,
+) -> Response {
     let policy = response
         .extensions()
         .get::<crate::error_policy::ErrorPolicy>()
@@ -406,6 +424,7 @@ pub async fn wrap_anthropic_as_responses_with_functions(
     let model = model.to_string();
     let (parts, mut body) = response.into_parts();
     let mut translator = crate::openai::AnthropicToResponses::new(id, model)
+        .require_message_stop(require_stop)
         .with_error_policy(policy)
         .with_function_names(function_names)
         .with_usage_provenance(usage_provenance);
@@ -418,7 +437,7 @@ pub async fn wrap_anthropic_as_responses_with_functions(
         if let Some(response) = responses_json_error_from_translator(&translator) {
             return response;
         }
-        if translator.should_stop_error_peek() {
+        if translator.should_stop_error_peek() || translator.terminal() {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -455,7 +474,7 @@ pub async fn wrap_anthropic_as_responses_with_functions(
                     (None, body, translator, done),
                 ));
             }
-            if done {
+            if done || translator.terminal() {
                 return None;
             }
             match body.frame().await {
@@ -485,6 +504,7 @@ pub async fn wrap_anthropic_as_responses_with_functions(
         },
     );
     let mut response = Response::from_parts(parts, Body::from_stream(stream));
+    response.headers_mut().remove(http::header::CONTENT_LENGTH);
     response
         .headers_mut()
         .insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("text/event-stream"));

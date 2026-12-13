@@ -1,19 +1,21 @@
 # llm-access frontend
 
-This is the live llm-access operations console. Operators create and edit Codex,
-Kiro, Cursor/Grok, Antigravity, and OpenCode keys, accounts, and groups here,
-not in StaticFlow's Yew `/admin/llm-gateway*` or `/admin/kiro-gateway*` pages.
-Those StaticFlow routes are handoff pages into this app unless the parent was
-built with `STATICFLOW_ENABLE_LEGACY_LLM_ADMIN=1`.
+This React app manages Kiro, Cursor, Grok Build and OpenCode. The StaticFlow
+Yew site links here for provider settings, usage and review.
+
+Use the Kiro key workspace to choose Messages or Responses, toggle streaming,
+and copy an example that uses an environment variable for the key. Edit the
+private review key to configure the optional OpenCode step. The
+[API guide](../../docs/services.md#kiro-responses-api) covers stateless calls.
+
 
 | Operator task | Console path | Source |
 |---|---|---|
 | Create / list Kiro keys | `/console/kiro/keys` | `src/console/pages/InventoryPage.tsx` (`kiro-keys`) |
-| Create / list Codex keys | `/console/codex/keys` | `src/console/pages/InventoryPage.tsx` (`codex-keys`) |
-| Create / list Cursor, Antigravity, OpenCode keys | `/console/{cursor,antigravity,opencode}/keys` | `src/console/pages/InventoryPage.tsx` |
+| Create / list Cursor and OpenCode keys | `/console/{cursor,opencode}/keys` | `src/console/pages/InventoryPage.tsx` |
 | Edit an existing key & fallback routing graph | same pages, key workspace | `src/console/key-editor.tsx`, `src/console/fallback-editor.tsx`, `src/console/fallback-canvas.tsx` |
 | Create-key form widgets | dialog on those pages | `TypedActionDialog` / `TypedValueFields` in `src/console/components.tsx` |
-| Edit provider accounts & quotas | `/console/{codex,kiro,cursor,antigravity,opencode}/accounts` | `src/console/account-editor.tsx` |
+| Edit provider accounts & quotas | `/console/{kiro,cursor,opencode}/accounts` | `src/console/account-editor.tsx` |
 | Host & process resource telemetry | `/console/system/resources` | `src/console/pages/SystemResourcesPage.tsx` |
 | Runtime configuration and fallback credentials | `/console/system/runtime` | `src/console/pages/SettingsPage.tsx` |
 | Per-model token pricing | `/console/system/model-pricing` | `src/console/pages/PricingPage.tsx` |
@@ -39,16 +41,15 @@ control-plane paths to these local services:
 | Path | Default target | Override env var |
 |---|---|---|
 | `/admin/cursor-gateway` | `http://127.0.0.1:19183` | `LLM_ACCESS_CURSOR_ADMIN_TARGET` |
-| `/admin/antigravity-gateway` | `http://127.0.0.1:19195` | `LLM_ACCESS_ANTIGRAVITY_ADMIN_TARGET` |
 | `/admin/opencode-gateway` | `http://127.0.0.1:19196` | `LLM_ACCESS_OPENCODE_ADMIN_TARGET` |
 | `/admin/host-monitor` | `http://127.0.0.1:19092` | `LLM_ACCESS_MONITOR_TARGET` |
 | other `/admin` paths | `http://127.0.0.1:19182` | `LLM_ACCESS_ADMIN_TARGET` |
 | `/healthz`, `/version` | `http://127.0.0.1:19182` | `LLM_ACCESS_TARGET` |
 | `/api/ai-review` | `http://127.0.0.1:19190` | `AI_REVIEW_TARGET` |
 
-Cursor uses a dedicated local pb-mapper subscription (`:19183`), while
-Antigravity (`:19195`), OpenCode (`:19196`), and Host Monitor (`:19092`) use
-dedicated local SSH loopback tunnels (and OAuth handoff uses `:19194`). A remote
+The Vite proxy uses loopback destinations. The OAuth manager uses port
+`19194`. Operators reach remote admin listeners over private connections. A remote
+
 admin token can be entered from the connection indicator; it is held only in the
 current browser tab's `sessionStorage` and sent as `x-admin-token`.
 
@@ -64,13 +65,10 @@ large usage-detail payloads fast over remote pb-mapper links.
 - Observability: traffic/failover metrics (`/console/observability`), host &
   process resource telemetry (`/console/system/resources`), unified multi-provider
   Usage logs (`/console/usage`), and Usage Journal / worker state (`/console/journal`)
-- Codex keys, accounts, account groups, model catalog sync, and contribution/key
-  review queues (`/console/codex/*`)
 - Kiro runtime/cache, keys, accounts, health, groups, models, Thinking Guard
   review chains, and Anthropic upstream channels (`/console/kiro/*`)
-- Cursor / Grok keys, accounts (including optional Grok reset credits), and
+- Cursor and Grok Build keys, accounts (including optional Grok reset credits), and
   account groups (`/console/cursor/*`)
-- Antigravity keys, accounts, and account groups (`/console/antigravity/*`)
 - OpenCode decision keys, accounts, and account groups (`/console/opencode/*`)
 - Policy: moderation categories, blocklist, allowlist, banned sessions
   (`/console/policy/moderation`), and AI Reviewer (`/console/policy/ai-review`)
@@ -87,7 +85,7 @@ are rendered without their username and password components.
 
 ```bash
 pnpm typecheck
-pnpm test:runtime # Node.js 24; pure configuration-editing regression tests
+pnpm test:runtime\npnpm test:usage\n
 pnpm build
 python3 ../../scripts/ci_affected.py self-test
 ```

@@ -1,6 +1,8 @@
+import { useConsoleLoad } from "../use-console-load";
 import { Check, CheckCheck, Copy, Eye, EyeOff, RotateCcw, Save, Search, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import { ConfirmDialog, ErrorNotice, StructuredValueEditor } from "../components";
+import { ReviewerSelect } from "../ReviewerSelect";
 import { gatewayApi } from "../gateway-api";
 import { ModerationFallbackTargets } from "../ModerationFallbackTargets";
 import type { JsonObject, JsonValue } from "../model";
@@ -21,33 +23,25 @@ function structuredJson(key: string, value: JsonValue | undefined): JsonValue | 
 export function SettingsPage() {
   const [source, setSource] = useState<JsonObject>({});
   const [draft, setDraft] = useState<JsonObject>({});
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [section, setSection] = useState<SectionKey>("review");
   const [query, setQuery] = useState("");
   const [onlyChanged, setOnlyChanged] = useState(false);
-  const [secretVisible, setSecretVisible] = useState(true);
+  const [secretVisible, setSecretVisible] = useState(false);
   const [keywordsOpen, setKeywordsOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [confirmation, setConfirmation] = useState<"reload" | "reset" | "clear-secret" | null>(null);
   const [loadedAt, setLoadedAt] = useState<Date | null>(null);
 
   const applySource = useCallback((config: JsonObject) => {
+    setSecretVisible(false);
+    setNotice("");
     setSource(config);
     setDraft(structuredClone(config));
     setLoadedAt(new Date());
   }, []);
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    setNotice("");
-    try { applySource(await gatewayApi.config()); }
-    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
-    finally { setLoading(false); }
-  }, [applySource]);
-  useEffect(() => { void load(); }, [load]);
+  const { load, loading, error, setError } = useConsoleLoad(gatewayApi.config, applySource);
 
   const patch = useMemo(() => settingsPatch(source, draft), [source, draft]);
   const changedKeys = Object.keys(patch);
@@ -131,7 +125,9 @@ export function SettingsPage() {
       </div>
       <code className="runtime-field-key">{key}</code>
       {metadata.description ? <p id={`${id}-hint`} className="runtime-field-hint">{metadata.description}</p> : null}
-      {key === "moderation_fallback_additional_targets" ? <div id={id}><ModerationFallbackTargets value={value} onChange={value => update(key, value)} /></div> : key === KEYWORDS_KEY ? <div id={id}>
+      {key === "kiro_review_key_id" ? <ReviewerSelect id={id} provider="kiro" value={text(value, "")}
+        onChange={id => update(key, id)} />
+        : key === "moderation_fallback_additional_targets" ? <div id={id}><ModerationFallbackTargets value={value} onChange={value => update(key, value)} /></div> : key === KEYWORDS_KEY ? <div id={id}>
         <button className="ghost runtime-keyword-toggle" type="button" aria-expanded={keywordsOpen || Boolean(query.trim()) || Boolean(errors[key])} onClick={() => setKeywordsOpen(current => !current)}>
           {keywordsOpen ? "收起关键词" : "编辑关键词"}<span>{guardCount} 条 · 3 个分类</span>
         </button>
@@ -179,13 +175,13 @@ export function SettingsPage() {
             const templates = fields.filter(([key]) => key.startsWith("kiro_thinking_guard_") && key.includes("_response_"));
             const otherFields = fields.filter(([key]) => !key.startsWith("moderation_fallback_") && !templates.some(([template]) => template === key));
             if (item.id === "review") {
-              const order = ["kiro_thinking_guard_codex_key_id", "kiro_thinking_guard_timeout_ms", KEYWORDS_KEY];
+              const order = ["kiro_review_key_id", "kiro_thinking_guard_timeout_ms", KEYWORDS_KEY];
               otherFields.sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
             }
             return <section className="runtime-section" key={item.id} aria-label={item.title}>
               <header><div><h2>{item.title}</h2><p>{item.description}</p></div><span>{fields.length} 项</span></header>
               {fallbackFields.length ? <div className="runtime-subsection"><div className="runtime-subsection-title"><h3>审核拒绝后转发</h3><span>{text(draft[FALLBACK_SECRET], "") ? "密钥已配置" : "尚未配置密钥"}</span></div><p className="runtime-section-note">仅在原 Key 同时开启审核和 Fallback、且审核明确拒绝时生效。此密钥用于转发，不用于执行审核。</p><div className="runtime-fields">{fallbackFields.sort(([a], [b]) => fallbackOrder.indexOf(a) - fallbackOrder.indexOf(b)).map(renderField)}</div></div> : null}
-              {otherFields.length ? <div className="runtime-subsection">{item.id === "review" ? <div className="runtime-subsection-title"><h3>审核与响应策略</h3><a href="/console/policy/moderation">Codex 关键词管理 ↗</a></div> : null}<div className="runtime-fields">{otherFields.map(renderField)}</div></div> : null}
+              {otherFields.length ? <div className="runtime-subsection">{item.id === "review" ? <div className="runtime-subsection-title"><h3>审核与响应策略</h3><a href="/console/policy/moderation">关键词管理 ↗</a></div> : null}<div className="runtime-fields">{otherFields.map(renderField)}</div></div> : null}
               {templates.length ? <div className="runtime-subsection"><button type="button" className="ghost runtime-template-toggle" aria-expanded={templatesOpen || searching} onClick={() => setTemplatesOpen(current => !current)}>{templatesOpen || searching ? "收起响应模板" : "编辑响应模板"}<span>{templates.length} 项 · 身份与拒绝文案</span></button>{templatesOpen || searching ? <div className="runtime-fields runtime-template-fields">{templates.map(renderField)}</div> : null}</div> : null}
             </section>;
           })}

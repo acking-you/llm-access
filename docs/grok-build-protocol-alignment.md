@@ -3,8 +3,7 @@
 The reference checkout is `xai-org/grok-build` at
 `2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8` (CLI `1.0.45`). This audit covers
 the managed Grok Build inference path, including the gateway's Messages
-translation and native Responses forwarding. Grok Bot and the consumer billing
-reset RPC are separate protocols.
+translation and native Responses forwarding.
 
 ## Contract and implementation
 
@@ -67,70 +66,13 @@ byte-fragmented BOM/SSE, model-header consistency, final function arguments,
 native X-search history versus explicitly declared client tools, premature EOF,
 retry vetoes at both adapter and shared-dispatch boundaries, and resource limits.
 
+## Fallback
 
-## Cross-provider fallback and replay
-
-Both native Responses output (JSON, output-item events and completion snapshots)
-and Messages thinking signatures carry `grok_reasoning_v1:` plus base64 of the
-original bounded item. This is a source/format marker, not encryption or an
-authorization credential. The original Grok ciphertext remains opaque.
-
-On a later Grok turn the adapter restores the original id, content and ciphertext.
-The authenticated internal fallback's plaintext conversion now recognizes Grok
-state and retains it until the Grok boundary. A turn returning to native Codex
-(HTTP or WebSocket) or Kiro instead retains readable assistant context and removes
-the foreign opaque state. Ciphertext with no readable summary cannot reconstruct
-missing history. Only protocol reasoning fields are inspected; application data
-inside tool arguments/results does not acquire special meaning from a prefix.
-No persistent replay map or session cache is introduced.
-
-Every Codex-to-external-provider dispatch checks for upstream-owned
-`previous_response_id`, `conversation`, stored prompt ids, item references and
-file ids, including automatic error fallback. These require complete inline
-history or the owning native route; the gateway does not invent missing state.
-
-Managed `/v1/responses/compact` uses the existing portable summary operation,
-under the same authentication, moderation, key admission and usage path. It
-returns a `response.compaction` with `llm_access_compaction_v1:` only after a
-complete, nonempty summary. The checkpoint is explicitly a plaintext summary,
-restored as user-level continuation context on both managed and native Codex
-requests. Failed/incomplete summaries never become checkpoints.
-
-Messages adaptations added for this boundary:
-
-- Adaptive/enabled thinking uses the requested effort or the model default;
-  conflicting effort controls are invalid. `thinking.display: omitted` maps to
-  explicit null summary. `thinking.display: updates` also hides reasoning
-  summaries while preserving ordinary text and tool output: Grok has no
-  separate Anthropic progress-update block channel. Unknown display values
-  remain invalid. Fixed token budgets map to reasoning effort rather than a
-  token cap; disabled thinking has no supported Grok equivalent and fails explicitly.
-- Inline UTF-8 text/base64 documents preserve text and title/context metadata.
-  Binary documents, remote document sources and citation-coordinate requests
-  require a provider that supports them. There is no implicit network fetch.
-- Explicit custom function declarations accept `strict`, `input_examples`,
-  direct `allowed_callers` and `defer_loading`. Deferred functions become
-  available when a client ToolSearch result references them; missing declarations
-  are rejected, and the reference names remain in tool-result history. Native
-  server tool discovery and non-direct execution are not emulated.
-- Nonempty stop sequences, `top_k`, server containers and MCP-server execution
-  are explicit unsupported capabilities, not silently discarded parameters.
-  Unsupported capabilities return 422 with `x-should-retry: false`; malformed
-  requests return 400 with that same retry veto. Further fallback follows node
-  policy; these failures do not consume an upstream account attempt.
-
-Limits: replay items 512 KiB decoded, SSE frames 1 MiB, buffered native responses
-8 MiB, inline text documents and portable summaries 4 MiB decoded. Encoded input
-sizes are checked before decoding. Existing node/review deadlines and account
-permits still apply.
-
-`provider/tests/key_fallback/grok.rs` exercises the outer Codex and Kiro gateways,
-authenticated managed context, shared protocol conversion, the actual Grok
-adapter and local HTTP upstream. It covers two-turn reasoning/tool replay,
-foreign-state removal from native Kiro requests, portable compaction and one
-source Usage record per turn. Focused boundary regressions additionally cover
-native Codex HTTP/WebSocket replay, JSON/SSE provenance, malformed/oversized
-markers, capability errors, source-owned history rejection and retry vetoes.
+Grok Build participates in the Cursor gateway pool and Kiro's managed
+fallback graph. Each attempt carries its own provider, account and usage
+evidence. Replay only supported history items. See the
+[fallback contract](fallback-routing-graph.md) for stream commitment and
+accounting rules.
 
 ## 2026-11-16 production parameter audit
 

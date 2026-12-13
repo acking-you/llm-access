@@ -4,8 +4,6 @@ const { chromium } = await import(
   process.env.PLAYWRIGHT_MODULE ?? "playwright"
 );
 import assert from "node:assert/strict";
-const provider = process.env.FALLBACK_TEST_PROVIDER ?? "codex";
-const providerLabel = provider === "kiro" ? "Kiro" : "Codex";
 const browser = await chromium.launch({
   headless: true,
   ...(process.env.PLAYWRIGHT_EXECUTABLE
@@ -57,7 +55,7 @@ await import('/src/styles.css'); await import('/src/console/console.css'); await
 const a=newNode('custom');a.id='custom';a.name='Custom A';a.service_id='s';a.models=Array.from({length:40},(_,i)=>({model:'selected-'+i,upstream_model:null,enabled:true,weight:null}));
 const b=newNode('cursor'); b.id='cursor';b.name='Managed B';
 const graph={entry:'a',continue_after_stream_failure:true,stages:[{id:'a',name:'Custom first',strategy:'ordered',next:'b',nodes:[a]},{id:'b',name:'Managed next',strategy:'ordered',next:null,nodes:[b]}]};
-createRoot(document.getElementById('root')).render(React.createElement(Editor,{provider:${JSON.stringify(provider)},initial:graph,legacy:false,onClose:()=>window.editorClosed=true,onApply:g=>window.applied=g}));
+createRoot(document.getElementById('root')).render(React.createElement(Editor,{initial:graph,review:{status:"disabled"},legacy:false,onClose:()=>window.editorClosed=true,onApply:g=>window.applied=g}));
 </script></body></html>`,
   }),
 );
@@ -77,9 +75,9 @@ await page.getByRole("button", { name: "选择筛选结果", exact: true }).clic
 await page.getByRole("button", { name: "移除筛选结果", exact: true }).click();
 await page.getByLabel("筛选可选模型").fill("model-099");
 await options.getByRole("checkbox").check();
-await page.screenshot({ path: `/tmp/fallback-${provider}-interaction-desktop.png` });
+await page.screenshot({ path: `/tmp/fallback-kiro-interaction-desktop.png` });
 // Drag API output directly to custom input. The native pool must be retained after it.
-const source = page.getByLabel(`连接 ${providerLabel} API`, { exact: true });
+const source = page.getByLabel(`连接 Kiro API`, { exact: true });
 const target = page.getByLabel("连接到 Custom first", { exact: true });
 await page.locator(".fb-canvas").evaluate((e) => (e.scrollTop = 0));
 const from = await source.boundingBox(),
@@ -99,7 +97,7 @@ await page.mouse.up();
 await page.getByRole("button", { name: "应用到 Key 草稿" }).click();
 let result = await page.evaluate(() => window.applied);
 assert.equal(result.entry, "a");
-assert.equal(result.stages[1].nodes[0].provider_type, provider);
+assert.equal(result.stages[1].nodes[0].provider_type, "kiro");
 assert.equal(result.stages[2].id, "b");
 assert.ok(
   result.stages[0].nodes[0].models.some(
@@ -119,7 +117,7 @@ const overflow = await page.evaluate(
   () => document.documentElement.scrollWidth > window.innerWidth,
 );
 assert.equal(overflow, false);
-await page.screenshot({ path: `/tmp/fallback-${provider}-interaction-mobile.png` });
+await page.screenshot({ path: `/tmp/fallback-kiro-interaction-mobile.png` });
 assert.deepEqual(errors, []);
 console.log(
   JSON.stringify({

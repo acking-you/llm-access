@@ -1,4 +1,4 @@
-//! Per-key request snapshots for Codex and Kiro candidate resolution.
+//! Per-key request snapshots for Kiro candidate resolution.
 //!
 //! Used by non-API processes (usage-worker, image gateway). The API request
 //! path reads the in-process replica instead. A snapshot is the key's routing
@@ -10,7 +10,7 @@
 use std::time::Instant;
 
 use anyhow::Context;
-use llm_access_core::store::{self as core_store, CodexRouteResolveTiming, KiroRouteResolveTiming};
+use llm_access_core::store::{self as core_store, KiroRouteResolveTiming};
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::{
@@ -27,13 +27,6 @@ trait CachedRequestSnapshot: Serialize + DeserializeOwned + Clone + Send + Sync 
     fn generation(&self) -> i64;
 }
 
-impl CachedRequestSnapshot for crate::request_cache::CachedCodexRequestSnapshot {
-    const PROVIDER: &'static str = core_store::PROVIDER_CODEX;
-
-    fn generation(&self) -> i64 {
-        self.generation
-    }
-}
 
 impl CachedRequestSnapshot for crate::request_cache::CachedKiroRequestSnapshot {
     const PROVIDER: &'static str = core_store::PROVIDER_KIRO;
@@ -44,44 +37,6 @@ impl CachedRequestSnapshot for crate::request_cache::CachedKiroRequestSnapshot {
 }
 
 impl PostgresControlRepository {
-    pub(super) async fn load_codex_request_snapshot_cached(
-        &self,
-        key_id: &str,
-        timing: &mut CodexRouteResolveTiming,
-    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
-        if self.request_cache.is_none() {
-            return self.build_codex_request_snapshot(key_id, 0).await;
-        }
-        let generation = self
-            .current_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
-        if let Some(snapshot) = self
-            .read_request_snapshot_if_current::<crate::request_cache::CachedCodexRequestSnapshot>(
-                key_id, generation,
-            )
-            .await?
-        {
-            return Ok(Some(snapshot));
-        }
-        match self
-            .rebuilds
-            .codex_snapshots
-            .clone()
-            .run(format!("codex-snap:{key_id}:{generation}"), || async {
-                self.rebuild_and_store_request_snapshot(key_id, generation, || async {
-                    self.build_codex_request_snapshot(key_id, generation).await
-                })
-                .await
-            })
-            .await
-        {
-            Ok(coalesced) => Ok(coalesced.value.snapshot),
-            Err(err) => {
-                self.fallback_codex_request_snapshot(key_id, generation, timing, err)
-                    .await
-            },
-        }
-    }
 
     /// Snapshot load with generation GET / cache GET / coalesce / SQL fallback
     /// timings recorded on `KiroRouteResolveTiming`.
@@ -147,67 +102,7 @@ impl PostgresControlRepository {
         }
     }
 
-    async fn build_codex_request_snapshot(
-        &self,
-        key_id: &str,
-        generation: i64,
-    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
-        let Some((bundle, runtime_config, selected_account_names)) = self
-            .load_snapshot_inputs(core_store::PROVIDER_CODEX, key_id, None)
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(self.codex_request_snapshot_from_bundle(
-            bundle,
-            runtime_config,
-            generation,
-            selected_account_names,
-        )))
-    }
 
-    fn codex_request_snapshot_from_bundle(
-        &self,
-        bundle: crate::records::KeyBundle,
-        runtime_config: crate::records::RuntimeConfigRecord,
-        generation: i64,
-        selected_account_names: Vec<String>,
-    ) -> crate::request_cache::CachedCodexRequestSnapshot {
-        crate::request_cache::CachedCodexRequestSnapshot {
-            key: cached_authenticated_key_from_bundle(&bundle),
-            generation,
-            key_updated_at_ms: bundle.key.updated_at_ms,
-            route_strategy: bundle
-                .route
-                .route_strategy
-                .clone()
-                .unwrap_or_else(|| "auto".to_string()),
-            account_group_id_at_event: bundle.route.account_group_id.clone(),
-            selected_account_names,
-            request_max_concurrency: bundle
-                .route
-                .request_max_concurrency
-                .and_then(non_negative_i64_to_u64),
-            request_min_start_interval_ms: bundle
-                .route
-                .request_min_start_interval_ms
-                .and_then(non_negative_i64_to_u64),
-            moderation_enabled: bundle.route.moderation_enabled,
-            codex_fast_enabled: bundle.route.codex_fast_enabled,
-            codex_fast_mode: bundle.route.codex_fast_mode,
-            codex_strict_session_rejection_enabled: bundle
-                .route
-                .codex_strict_session_rejection_enabled,
-            codex_image_generation_enabled: bundle.route.codex_image_generation_enabled,
-            codex_image_direct_generation_enabled: bundle
-                .route
-                .codex_image_direct_generation_enabled,
-            codex_weight_free: runtime_config.codex_weight_free,
-            codex_weight_plus: runtime_config.codex_weight_plus,
-            codex_weight_pro5x: runtime_config.codex_weight_pro5x,
-            codex_weight_pro20x: runtime_config.codex_weight_pro20x,
-        }
-    }
 
     async fn build_kiro_request_snapshot(
         &self,
@@ -407,37 +302,6 @@ impl PostgresControlRepository {
         })
     }
 
-    async fn fallback_codex_request_snapshot(
-        &self,
-        key_id: &str,
-        generation: i64,
-        timing: &mut CodexRouteResolveTiming,
-        err: CoalesceError,
-    ) -> anyhow::Result<Option<crate::request_cache::CachedCodexRequestSnapshot>> {
-        let started = Instant::now();
-        timing.route_fallback = true;
-        timing.route_fallback_reason = err.snapshot_reason().to_string();
-        let Some((bundle, runtime_config, selected_account_names)) = self
-            .load_snapshot_inputs(
-                core_store::PROVIDER_CODEX,
-                key_id,
-                Some(ROUTE_FALLBACK_ACCOUNT_LIMIT),
-            )
-            .await?
-        else {
-            timing.route_fallback_ms = elapsed_ms(started);
-            return Ok(None);
-        };
-        timing.route_fallback_account_count = selected_account_names.len() as u64;
-        let snapshot = self.codex_request_snapshot_from_bundle(
-            bundle,
-            runtime_config,
-            generation,
-            selected_account_names,
-        );
-        timing.route_fallback_ms = elapsed_ms(started);
-        Ok(Some(snapshot))
-    }
 
     async fn fallback_kiro_request_snapshot(
         &self,
@@ -519,13 +383,6 @@ impl PostgresControlRepository {
 
     async fn list_active_account_names(&self, provider: &str) -> anyhow::Result<Vec<String>> {
         match provider {
-            core_store::PROVIDER_CODEX => Ok(self
-                .list_codex_route_candidate_rows()
-                .await?
-                .into_iter()
-                .filter(|row| row.status == core_store::KEY_STATUS_ACTIVE)
-                .map(|row| row.account_name)
-                .collect()),
             core_store::PROVIDER_KIRO => Ok(self
                 .list_kiro_route_candidate_rows()
                 .await?
@@ -544,12 +401,6 @@ impl PostgresControlRepository {
         limit: i64,
     ) -> anyhow::Result<Vec<String>> {
         match provider {
-            core_store::PROVIDER_CODEX => Ok(self
-                .list_codex_schedulable_route_candidate_rows(filter, limit)
-                .await?
-                .into_iter()
-                .map(|row| row.account_name)
-                .collect()),
             core_store::PROVIDER_KIRO => Ok(self
                 .list_kiro_schedulable_route_candidate_rows(filter, limit)
                 .await?

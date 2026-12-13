@@ -1,10 +1,8 @@
+import { useConsoleLoad } from "../use-console-load";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
-import { CodexAttemptUsage } from "../codex-attempts";
-import { codexUsageEvidence, codexUsageSummary, codexReasonLabels } from "../usage-codex";
-import { CodexSessionUsage } from "../codex-capacity";
 import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -20,7 +18,7 @@ import {
   RefreshButton,
   StatStrip,
 } from "../components";
-import { gatewayApi } from "../gateway-api";
+import { gatewayApi, inventoryProviders, isInventoryProvider, type InventoryProvider } from "../gateway-api";
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
@@ -47,7 +45,7 @@ import {
 } from "../model";
 
 interface UsageFilters {
-  provider: "" | "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
+  provider: "" | InventoryProvider;
   keyId: string;
   model: string;
   account: string;
@@ -94,7 +92,6 @@ interface DispatchTracePresentation {
 }
 
 interface ReviewPresentation {
-  kind: "kiro" | "codex";
   eventRole: "source" | "review";
   reviewId: string;
   sourceKeyId: string;
@@ -493,8 +490,7 @@ function dispatchTraceFromResolve(resolve: JsonObject): DispatchTracePresentatio
 function dispatchTrace(row: JsonObject): DispatchTracePresentation | null {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const kiro = asObject(diagnostics.kiro_route_resolve);
-  const codex = asObject(diagnostics.codex_route_resolve);
-  return dispatchTraceFromResolve(Object.keys(kiro).length > 0 ? kiro : codex);
+  return dispatchTraceFromResolve(kiro);
 }
 
 function stringList(value: unknown): string[] {
@@ -530,21 +526,16 @@ function reviewRequestMetadata(row: JsonObject): { cacheKey: string; payload: Js
 
 function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPresentation | null {
   const specialType = text(diagnostics.special_request_type, "");
-  const isReviewEvent = specialType === "kiro_thinking_guard_review" || specialType === "codex_content_review";
+  const isReviewEvent = specialType === "kiro_thinking_guard_review";
   const kiro = asObject(diagnostics.kiro_thinking_guard);
-  const codex = asObject(diagnostics.codex_content_review);
-  const codexMatched = boolValue(codex.matched);
-  const sourceData = codexMatched ? codex : boolValue(kiro.matched) ? kiro : null;
+  const sourceData = boolValue(kiro.matched) ? kiro : null;
   if (!isReviewEvent && !sourceData) return null;
 
-  const kind: "kiro" | "codex" = specialType === "codex_content_review" || codexMatched ? "codex" : "kiro";
   const data = isReviewEvent ? diagnostics : sourceData ?? {};
   const request = isReviewEvent ? reviewRequestMetadata(row) : { cacheKey: "", payload: {} };
   const response = isReviewEvent ? parseJsonObject(row.response_body) : {};
   const outcome = text(data.review_outcome, text(response.outcome, ""));
-  const upstreamAllowed = kind === "kiro"
-    ? optionalBoolean(data.kiro_upstream_allowed)
-    : optionalBoolean(data.codex_upstream_allowed);
+  const upstreamAllowed = optionalBoolean(data.kiro_upstream_allowed);
   const action = normalizedReviewAction(
     outcome,
     text(data.review_action, text(response.action, "")),
@@ -562,7 +553,6 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
   const completedValue = optionalBoolean(data.review_completed);
 
   return {
-    kind,
     eventRole: isReviewEvent ? "review" : "source",
     reviewId: text(data.review_id, text(diagnostics.review_id, "")),
     sourceKeyId: text(diagnostics.source_key_id, ""),
@@ -877,16 +867,6 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const compaction = asObject(diagnostics.kiro_context_compaction);
   if (compaction.outcome === "compacted") badges.push({ label: "自动预算压缩", tone: "info", title: `${compactNumber(asObject(compaction.before).estimated_input_tokens)} → ${compactNumber(asObject(compaction.after).estimated_input_tokens)} 估算 tokens；无需摘要模型调用` });
   if (compaction.outcome === "cannot_fit") badges.push({ label: "预算压缩后仍超限", tone: "danger", title: "受保护内容无法缩减，返回客户端压缩错误" });
-  const capacity = asObject(diagnostics.codex_session_capacity);
-  const assignment = asObject(capacity.assignment);
-  const codex = codexUsageEvidence(diagnostics);
-  if (codex.queued) badges.push({ label: `账号排队 ${formatDuration(codex.waitMs)}`, tone: "info" });
-  if (codex.precommitFailures) badges.push({ label: `输出前失败 ${codex.precommitFailures}`, tone: "warning" });
-  if (codex.stopReason) badges.push({ label: codexReasonLabels[codex.stopReason] ?? codex.stopReason, tone: "warning" });
-  if (codex.rotations) badges.push({ label: "根开始排空", tone: "info" });
-  if (boolValue(assignment.synthetic_subagent)) badges.push({ label: "子线程挂载", tone: "warning", title: `${text(capacity.account)} · ${text(assignment.session_id)} → ${text(assignment.thread_id)} · parent ${text(assignment.parent_thread_id)}` });
-  else if (text(capacity.decision, "") === "expanded_root") badges.push({ label: "扩容根会话", tone: "info" });
-  else if (text(capacity.decision, "") === "new_root") badges.push({ label: "新根会话", tone: "info" });
   const moderation = moderationFallback(row);
   if (moderation) badges.push({
     label: moderation.label,
@@ -905,7 +885,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (safeguards.synthetic_response === true || legacyAutoMode.synthetic_response === true) badges.push({ label: "Claude Code 判定 · 直接允许", tone: "warning", title: "此 Key 配置为直接允许，未调用判定模型。" });
   if (decisionGroups.length) badges.push({ label: `Auto mode · ${decisionGroups.reduce((sum, run) => sum + run.calls.length, 0)} 次尝试${decisionSwitches ? ` · ${decisionSwitches} 次换号` : ""}`, tone: decisionSwitches ? "warning" : "info", title: "判定用量已合并到本请求，详情展示账号重试链、停止原因与每次消耗。" });
   if (review) {
-    const policy = review.kind === "kiro" ? "Kiro Guard" : "Codex 内容审查";
+    const policy = "Kiro Guard";
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
     const result = review.failureKind
       ? `失败 · ${review.failureKind}`
@@ -958,35 +938,9 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
       title: codes,
     });
   }
-  const codexUsage = asObject(diagnostics.codex_usage);
-  const cacheWrites = numberValue(codexUsage.cache_write_input_tokens);
-  if (cacheWrites > 0) badges.push({ label: `缓存写入 ${compactNumber(cacheWrites)}`, tone: "info", title: "上游报告的 cache_write_tokens，包含在真实输入中" });
-  const preSubtraction = asObject(diagnostics.codex_usage_pre_subtraction);
-  const configured = numberValue(
-    codexUsage.pre_subtraction_configured_tokens,
-    numberValue(preSubtraction.configured_tokens),
-  );
-  const applied = numberValue(codexUsage.pre_subtraction_applied_tokens);
-  if (applied > 0) {
-    badges.push({
-      label: `Usage 预减 −${compactNumber(applied)}`,
-      tone: "info",
-      title: `真实输入 ${compactNumber(numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens))} · 下游报告少 ${compactNumber(applied)}${configured > 0 ? `（设置 ${compactNumber(configured)}）` : ""}`,
-    });
-  }
   return badges;
 }
 
-function codexUsagePreSubtraction(row: JsonObject): { rawInput: number; applied: number; reportedInput: number } {
-  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
-  const codexUsage = asObject(diagnostics.codex_usage);
-  const applied = Math.max(0, numberValue(codexUsage.pre_subtraction_applied_tokens));
-  const rawInput = Math.max(
-    0,
-    numberValue(row.input_uncached_tokens) + numberValue(row.input_cached_tokens),
-  );
-  return { rawInput, applied, reportedInput: Math.max(0, rawInput - applied) };
-}
 
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
@@ -1145,7 +1099,7 @@ const CURSOR_REQUEST_PHASE_LABELS: Record<string, string> = {
 const CURSOR_REQUEST_PHASE_ORDER = Object.keys(CURSOR_REQUEST_PHASE_LABELS);
 
 function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
-  if (!["cursor-agent-run", "grok-build-responses", "grok-bot-inference", "antigravity-cloud-code", "opencode-system-one"].includes(text(props.diagnostics.protocol, ""))) return null;
+  if (!["cursor-agent-run", "grok-build-responses", "opencode-system-one"].includes(text(props.diagnostics.protocol, ""))) return null;
   const phases = asObject(props.diagnostics.timing_phases_ms);
   const keys = [
     ...CURSOR_REQUEST_PHASE_ORDER.filter((key) => typeof phases[key] === "number" && Number.isFinite(phases[key])),
@@ -1157,7 +1111,7 @@ function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: J
   const total = Math.max(1, numberValue(props.detail.latency_ms));
   return (
     <section className="console-usage-section">
-      <div className="console-section-head"><h3>{props.detail.provider_type === "antigravity" ? "Antigravity 请求链路" : props.detail.provider_type === "opencode" ? "OpenCode 请求链路" : "Cursor / Grok 请求链路"}</h3></div>
+      <div className="console-section-head"><h3>{props.detail.provider_type === "opencode" ? "OpenCode 请求链路" : "Cursor / Grok 请求链路"}</h3></div>
       <p className="console-muted">{props.detail.provider_type === "opencode" ? "展示鉴权、路由、账号准入及响应阶段的已记录耗时；审核关联校验可能查询共享配置。" : "从本地鉴权、Snapshot 路由、账号准入到上游首包和下游完成的逐段耗时；全程不查询请求路径上的 PostgreSQL 或 Valkey。"}</p>
       <div className="console-timing-list series-olive">
         {keys.map((key) => {
@@ -1177,13 +1131,9 @@ function CursorRequestChainBreakdown(props: { detail: JsonObject; diagnostics: J
 
 function RouteResolveBreakdown(props: { detail: JsonObject; diagnostics: JsonObject }) {
   const kiro = asObject(props.diagnostics.kiro_route_resolve);
-  const codex = asObject(props.diagnostics.codex_route_resolve);
   const isKiro = hasTelemetryValue(kiro.total_ms) || hasTelemetryValue(kiro.account_view_selected_count);
-  const isCodex = hasTelemetryValue(codex.total_ms) || boolValue(codex.route_fallback);
-  if (!isKiro && !isCodex) {
-    return null;
-  }
-  const resolve = isKiro ? kiro : codex;
+  if (!isKiro) return null;
+  const resolve = kiro;
   const totalMs = props.detail.route_resolve_ms ?? resolve.total_ms;
   const total = Math.max(1, numberValue(totalMs));
   const rows: Array<{ label: string; value: unknown }> = [
@@ -1312,7 +1262,7 @@ function DetailSection(props: { title: string; children: ReactNode }) {
 function ReviewDetail(props: { review: ReviewPresentation }) {
   const review = props.review;
   const tone = reviewTone(review);
-  const policy = review.kind === "kiro" ? "Kiro Thinking Guard" : "Codex 内容审查";
+  const policy = "Kiro Thinking Guard";
   const recordRole = review.eventRole === "review" ? "Review 模型调用" : "触发审核的源请求";
   const result = review.failureKind
     ? "审核调用失败"
@@ -1362,13 +1312,7 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         { label: "命中分类", value: review.categories.join("、") || "—" },
         { label: "选中选项", value: reviewOutcomeLabel(review.outcome), tone: decisionTone },
         { label: "风险等级", value: reviewRiskLabel(review.riskLevel), tone: review.riskLevel === "high" || review.riskLevel === "critical" ? "danger" : review.riskLevel ? "success" : "neutral" },
-        ...(review.kind === "codex" ? [
-          { label: "策略相关动作", value: review.policyRelevantAction === undefined ? "—" : review.policyRelevantAction ? "是" : "否", tone: review.policyRelevantAction ? "danger" as Tone : "success" as Tone },
-          { label: "可疑操作环境", value: review.suspiciousOperationalContext === undefined ? "—" : review.suspiciousOperationalContext ? "是" : "否", tone: review.suspiciousOperationalContext ? "danger" as Tone : "success" as Tone },
-          { label: "自述安全包装", value: review.selfDeclaredSafeContext === undefined ? "—" : review.selfDeclaredSafeContext ? "是（不构成免责）" : "否", tone: review.selfDeclaredSafeContext ? "warning" as Tone : "neutral" as Tone },
-          { label: "策略强制覆盖", value: review.policyOverride ? "是（模型 allow 已改为 block）" : "否", tone: review.policyOverride ? "danger" as Tone : "neutral" as Tone },
-          { label: "审核期间策略变更", value: review.policyChanged ? "是（旧结论未执行）" : "否", tone: review.policyChanged ? "warning" as Tone : "neutral" as Tone },
-        ] : []),
+        ...([]),
         { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
         ...(review.httpStatus === undefined ? [] : [
           { label: "审核 HTTP 状态", value: String(review.httpStatus), tone: "warning" as Tone },
@@ -1515,7 +1459,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     : 0;
   const stream = streamPresentation(detail);
   const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
-  const usageAdjustment = codexUsagePreSubtraction(detail);
+  const inputTokens = numberValue(detail.input_uncached_tokens) + numberValue(detail.input_cached_tokens);
   const cursorTokens = cursorUsageTokens(detail);
   const timeouts = kiroTimeoutPresentation(detail);
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
@@ -1550,12 +1494,10 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
-      {diagnostics.codex_request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.codex_request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
-      {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.codex_request_chain ? asObject(diagnostics.codex_request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
+      {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
+      {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
       <UsageAccountAttempts detail={detail} />
-      <CodexAttemptUsage diagnostics={diagnostics} />
-      <CodexSessionUsage diagnostics={diagnostics} />
       <KiroSessionUsage diagnostics={diagnostics} />
       <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
@@ -1643,14 +1585,12 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
-          <div><span>真实 Input</span><strong>{cursorTokens ? cursorTokens.input === null ? "未报告" : compactNumber(cursorTokens.input) : compactNumber(usageAdjustment.rawInput)}</strong></div>
-          {!cursorTokens ? <div><span>下游报告 Input</span><strong>{compactNumber(usageAdjustment.reportedInput)}</strong></div> : null}
+          <div><span>真实 Input</span><strong>{cursorTokens ? cursorTokens.input === null ? "未报告" : compactNumber(cursorTokens.input) : compactNumber(inputTokens)}</strong></div>
           <div><span>{cursorTokens ? "Cache read" : "Input cached"}</span><strong>{cursorTokens ? cursorTokens.read === null ? "未报告" : compactNumber(cursorTokens.read) : compactNumber(detail.input_cached_tokens)}</strong></div>
-          <div><span>Cache write</span><strong>{cursorTokens ? cursorTokens.write === null ? "未报告" : compactNumber(cursorTokens.write) : compactNumber(pathValue(diagnostics, "codex_usage.cache_write_input_tokens"))}</strong></div>
+          {cursorTokens && <div><span>Cache write</span><strong>{cursorTokens.write === null ? "未报告" : compactNumber(cursorTokens.write)}</strong></div>}
           <div><span>Output</span><strong>{cursorTokens ? cursorTokens.output === null ? "未报告" : compactNumber(cursorTokens.output) : compactNumber(detail.output_tokens)}</strong></div>
           <div><span>Billable</span><strong>{cursorTokens && !cursorTokens.complete ? "计数不完整" : compactNumber(detail.billable_tokens)}</strong></div>
           {cursorTokens ? <><div><span>计数来源</span><strong>{cursorTokens.source}</strong></div><div><span>估算 Input / Output（不计入真实用量）</span><strong>{cursorTokens.estimatedInput === null ? "—" : compactNumber(cursorTokens.estimatedInput)} / {cursorTokens.estimatedOutput === null ? "—" : compactNumber(cursorTokens.estimatedOutput)}</strong></div></> : null}
-          <div><span>Usage 预减</span><strong>{usageAdjustment.applied > 0 ? `−${compactNumber(usageAdjustment.applied)}` : "—"}</strong></div>
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
           {detail.provider_type === "opencode" ? <div><span>上游费用（USD）</span><strong>{typeof asObject(diagnostics.provider_usage_body).cost === "number" ? `$${numberValue(asObject(diagnostics.provider_usage_body).cost).toFixed(6)}` : "未报告"}</strong></div> : null}
           <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
@@ -1704,7 +1644,7 @@ function initialUsageFilters(): UsageFilters {
   const provider = params.get("provider") ?? window.location.pathname.split("/")[3];
   return {
     ...DEFAULT_FILTERS,
-    provider: provider === "codex" || provider === "kiro" || provider === "cursor" || provider === "antigravity" || provider === "opencode" ? provider : "",
+    provider: isInventoryProvider(provider) ? provider : "",
     keyId: params.get("key") ?? "",
     model: params.get("model") ?? "",
     account: params.get("account") ?? "",
@@ -1727,8 +1667,6 @@ export function UsagePage() {
     const value = Number(new URLSearchParams(window.location.search).get("offset"));
     return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
   });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<JsonObject | null>(null);
   const [detail, setDetail] = useState<JsonObject | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -1739,32 +1677,21 @@ export function UsagePage() {
   const detailPanel = useRef<HTMLElement>(null);
   const keyCache = useRef<Record<string, JsonObject[]>>({});
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setSnapshot(await gatewayApi.usage({
-        provider: applied.provider,
-        limit: PAGE_SIZE,
-        offset,
-        key_id: applied.keyId,
-        model: applied.model,
-        account_name: applied.account,
-        endpoint: applied.endpoint,
-        status_code: applied.statusCode || undefined,
-        status_kind: applied.statusKind,
-        source: applied.source,
-        start_ms: timestamp(applied.start),
-        end_ms: timestamp(applied.end),
-      }));
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
-  }, [applied, offset]);
-
-  useEffect(() => void load(), [load]);
+  const fetchUsage = useCallback((signal: AbortSignal) => gatewayApi.usage({
+    provider: applied.provider,
+    limit: PAGE_SIZE,
+    offset,
+    key_id: applied.keyId,
+    model: applied.model,
+    account_name: applied.account,
+    endpoint: applied.endpoint,
+    status_code: applied.statusCode || undefined,
+    status_kind: applied.statusKind,
+    source: applied.source,
+    start_ms: timestamp(applied.start),
+    end_ms: timestamp(applied.end),
+  }, signal), [applied, offset]);
+  const { load, loading, error, setError } = useConsoleLoad(fetchUsage, setSnapshot);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -1784,7 +1711,7 @@ export function UsagePage() {
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
   }, [applied, offset, selected?.id]);
 
-  const loadKeys = useCallback(async (providers: Array<"codex" | "kiro" | "cursor" | "antigravity" | "opencode">) => {
+  const loadKeys = useCallback(async (providers: readonly InventoryProvider[]) => {
     const missing = providers.filter((provider) => !keyCache.current[provider]);
     if (!missing.length) return;
     const snapshots = await Promise.all(missing.map(async (provider) => [provider, await gatewayApi.keys(provider, "?limit=200&offset=0").catch(() => ({}))] as const));
@@ -1818,10 +1745,7 @@ export function UsagePage() {
     setDetail(row);
     setDetailLoading(true);
     try {
-      const next = await gatewayApi.usageDetail(
-        (text(row.provider_type) || applied.provider) as "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "",
-        text(row.id, ""),
-      );
+      const next = await gatewayApi.usageDetail(text(row.id, ""));
       if (detailRequest.current === requestId) setDetail(next);
     } catch (detailError) {
       if (detailRequest.current === requestId) {
@@ -1865,11 +1789,15 @@ export function UsagePage() {
   const cacheTraceAvgUs = cacheTraceTotalUs / Math.max(1, cacheTraces.length);
   const cacheTraceMaxUs = Math.max(0, ...cacheTraces.map((trace) => trace.totalUs));
   const kiroRetries = kiroRetrySummary(events);
-  const codexRetries = codexUsageSummary(events);
   const total = numberValue(snapshot.total);
   const modelOptions = optionValues(filterOptions.models);
   const accountOptions = optionValues(filterOptions.accounts);
   const endpointOptions = optionValues(filterOptions.endpoints);
+  if (!draft.provider || draft.provider === "kiro") {
+    for (const path of ["/v1/responses", "/v1/messages"]) {
+      if (!endpointOptions.includes(path)) endpointOptions.push(path);
+    }
+  }
   const activeFilterCount = usageFilterCount(applied);
   const draftFilterCount = usageFilterCount(draft);
   const advancedDraftCount = [draft.endpoint, draft.statusKind, draft.statusCode, draft.source !== "hot" ? draft.source : ""].filter(Boolean).length;
@@ -1907,7 +1835,7 @@ export function UsagePage() {
       <PageHeader
         eyebrow="USAGE LOG EXPLORER"
         title="整体 Usage 日志"
-        description="汇总 Codex、Kiro 与 Anthropic 路由的请求总账；完整筛选、颜色延迟、状态标记、Token/Credit 分项和请求响应详情都集中在这里。"
+        description="汇总 Kiro、Cursor、Grok Build 和 OpenCode 的请求与用量；完整筛选、颜色延迟、状态标记、Token/Credit 分项和请求响应详情都集中在这里。"
         meta={
           <div className="console-usage-live-metrics">
             <span className="console-usage-live-metric rpm" aria-label={`当前 ${compactNumber(snapshot.current_rpm)} RPM`}>
@@ -1944,16 +1872,6 @@ export function UsagePage() {
         { label: "Credits", value: numberValue(pathValue(snapshot, "totals.credit_total")).toFixed(4), hint: `${compactNumber(pathValue(snapshot, "totals.credit_missing_events"))} missing`, tone: numberValue(pathValue(snapshot, "totals.credit_missing_events")) > 0 ? "warning" : "neutral" },
       ]} />
 
-      {codexRetries.requests > 0 ? <Panel title="本页 Codex 调度与重试" meta={<span>仅统计本页已记录的诊断；历史无记录不推断为未发生</span>}>
-        <StatStrip loading={loading} items={[
-          { label: "Codex 请求", value: compactNumber(codexRetries.requests) },
-          { label: "排队请求", value: compactNumber(codexRetries.queued), hint: `累计 ${formatDuration(codexRetries.waitMs)}` },
-          { label: "输出前失败", value: compactNumber(codexRetries.precommitFailures), tone: "warning" },
-          { label: "换号决策", value: compactNumber(codexRetries.failovers), tone: "info" },
-          { label: "停止重试 / 准入拒绝", value: compactNumber(codexRetries.stopped), tone: "warning" },
-          { label: "启动根排空", value: compactNumber(codexRetries.rotations) },
-        ]} />
-      </Panel> : null}
 
       {kiroRetries.requests > 0 ? (
         <Panel title="本页 Kiro 重试与错误" meta={<span>只统计当前页 {events.length} 条 Usage 中可识别的 Kiro 请求</span>}>
@@ -1982,8 +1900,8 @@ export function UsagePage() {
         <form className="console-usage-filter" onSubmit={applyFilters}>
           <div className="console-usage-filter-primary">
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
-            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></div>
-            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(["codex", "kiro", "cursor", "antigravity", "opencode"]); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
+            <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></div>
+            <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(inventoryProviders); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
             <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
             <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
             <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>

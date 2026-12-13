@@ -795,17 +795,11 @@
   flex-shrink: 0;
 }
 
-.fb-provider-dot.codex {
-  background: var(--chart-1);
-}
 
 .fb-provider-dot.kiro {
   background: var(--chart-2);
 }
 
-.fb-provider-dot.antigravity {
-  background: var(--chart-3);
-}
 
 .fb-provider-dot.custom {
   background: var(--chart-4);

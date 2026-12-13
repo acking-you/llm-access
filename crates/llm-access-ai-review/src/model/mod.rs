@@ -16,7 +16,7 @@ mod rig_tools;
 use std::{error::Error, fmt};
 
 use anyhow::Context;
-use async_trait::async_trait;
+
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 
@@ -112,33 +112,36 @@ impl fmt::Display for ModelRespondedWithoutAction {
 impl Error for ModelRespondedWithoutAction {}
 
 /// Provider-agnostic model adapter.
-#[async_trait]
-pub trait AiReviewModel: Send + Sync {
+#[llm_access_erased::erased(AiReviewModel)]
+pub trait NativeAiReviewModel: Send + Sync {
     /// Complete one plain prompt (used by the profile readiness probe).
-    async fn complete(
+    fn complete(
         &self,
         profile: &ModelProfile,
         prompt: &str,
-    ) -> anyhow::Result<ModelCompletion>;
+    ) -> impl std::future::Future<Output = anyhow::Result<ModelCompletion>> + Send;
 
     /// List model ids when the provider supports it.
-    async fn list_models(&self, profile: &ModelProfile) -> anyhow::Result<Vec<String>>;
+    fn list_models(
+        &self,
+        profile: &ModelProfile,
+    ) -> impl std::future::Future<Output = anyhow::Result<Vec<String>>> + Send;
 
     /// Run one review as a rig agent that must call an action tool.
-    async fn review_with_tools(
+    fn review_with_tools(
         &self,
         profile: &ModelProfile,
         prompt: &str,
         context: ReviewToolContext,
-    ) -> anyhow::Result<ModelReviewCompletion>;
+    ) -> impl std::future::Future<Output = anyhow::Result<ModelReviewCompletion>> + Send;
 }
 
 /// Rig-backed model adapter.
 #[derive(Debug, Clone, Default)]
 pub struct RigModelAdapter;
 
-#[async_trait]
-impl AiReviewModel for RigModelAdapter {
+
+impl crate::model::NativeAiReviewModel for RigModelAdapter {
     async fn complete(
         &self,
         profile: &ModelProfile,

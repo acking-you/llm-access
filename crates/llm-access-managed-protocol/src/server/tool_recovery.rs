@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use super::dispatch::{RecoverySelection, RecoveryTarget};
 use crate::{
     monitor::{CompletedRequest, EndpointKind, MonitorHandle, OpenAiResponsesUsageTracker},
-    openai::compatibility::recovery::CustomToolRecovery,
 };
 
 const MAX_RECOVERIES: usize = 2;
@@ -58,8 +57,8 @@ impl ToolRecovery {
     }
 }
 
-#[async_trait::async_trait]
-impl CustomToolRecovery for ToolRecovery {
+
+impl crate::openai::compatibility::recovery::NativeCustomToolRecovery for ToolRecovery {
     async fn regenerate(&mut self, call: &Value, visible: &[Value], error: &str) -> Result<String> {
         if self.attempts == MAX_RECOVERIES {
             bail!("custom-tool correction budget exhausted: {error}");

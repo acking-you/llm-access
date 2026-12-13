@@ -13,8 +13,7 @@ export async function openOAuthManagerWindow(provider: InventoryProvider, accoun
     target.searchParams.set("provider", provider);
     if (autoLogin) target.searchParams.set("action", "login");
     if (account) target.searchParams.set("account", account);
-    const adminRoot = provider === "codex" ? "llm" : provider;
-    const grant = await gatewayApi.request<JsonObject>(`/admin/${adminRoot}-gateway/oauth/browser-session`, {
+    const grant = await gatewayApi.request<JsonObject>(`/admin/${provider}-gateway/oauth/browser-session`, {
       method: "POST", body: JSON.stringify({ audience: target.origin }),
     }, { trackRoute: false });
     if (typeof grant.ticket !== "string" || !grant.ticket) throw new Error("无法取得 OAuth 管理入口，请重试。");

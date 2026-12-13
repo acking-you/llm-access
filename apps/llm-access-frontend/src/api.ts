@@ -131,7 +131,7 @@ export const api = {
     order?: "asc" | "desc";
     limit?: number;
     offset?: number;
-  }) => {
+  }, signal?: AbortSignal) => {
     const q = new URLSearchParams();
     q.set("status", params.status ?? "banned");
     q.set("reviewed", params.reviewed ?? "all");
@@ -140,7 +140,7 @@ export const api = {
     q.set("offset", String(params.offset ?? 0));
     if (params.search) q.set("search", params.search);
     if (params.group) q.set("group", params.group);
-    return request<ReviewedSessionsPage>(`/api/ai-review/banned-sessions?${q.toString()}`);
+    return request<ReviewedSessionsPage>(`/api/ai-review/banned-sessions?${q.toString()}`, { signal });
   },
   sessionGroups: (params: {
     status?: string;
@@ -183,9 +183,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ content }),
     }),
-  moderationKeywords: (limit: number, offset: number, q: string) =>
+  moderationKeywords: (limit: number, offset: number, q: string, signal?: AbortSignal) =>
     request<ModerationKeywordsPage>(
       `/api/ai-review/moderation/keywords?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}`,
+      { signal },
     ),
   importKeywords2: (body: { content: string; format: string; note?: string; categories: string[] }) =>
     request<{ inserted: number; duplicates: number; parsed: number }>(
@@ -194,9 +195,10 @@ export const api = {
     ),
   deleteKeyword: (id: number) =>
     request<{ deleted: boolean }>(`/api/ai-review/moderation/keywords/${id}`, { method: "DELETE" }),
-  moderationAllowlist: (limit: number, offset: number, q: string) =>
+  moderationAllowlist: (limit: number, offset: number, q: string, signal?: AbortSignal) =>
     request<ModerationAllowlistKeywordsPage>(
       `/api/ai-review/moderation/allowlist?limit=${limit}&offset=${offset}&q=${encodeURIComponent(q)}`,
+      { signal },
     ),
   importAllowlist: (body: { content: string; format: string; note?: string }) =>
     request<{ inserted: number; duplicates: number; parsed: number }>(
@@ -207,8 +209,8 @@ export const api = {
     request<{ deleted: boolean }>(`/api/ai-review/moderation/allowlist/${id}`, {
       method: "DELETE",
     }),
-  moderationCategories: () =>
-    request<ModerationCategoriesResponse>("/api/ai-review/moderation/categories"),
+  moderationCategories: (signal?: AbortSignal) =>
+    request<ModerationCategoriesResponse>("/api/ai-review/moderation/categories", { signal }),
   addCategories: (
     categories: { code: string; label: string; description?: string; severity?: string }[],
   ) =>

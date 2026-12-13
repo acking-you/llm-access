@@ -8,8 +8,8 @@ use serde_json::Value;
 use super::*;
 
 struct Pool;
-#[async_trait::async_trait]
-impl ManagedAccountPool for Pool {
+
+impl llm_access_managed_protocol::provider::NativeManagedAccountPool for Pool {
     fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
         assert_eq!(upstream, ManagedAccountProvider::Grok);
         vec![ManagedCredential {
@@ -19,7 +19,6 @@ impl ManagedAccountPool for Pool {
             selected_team_id: None,
             refresh_token: None,
             api_key: None,
-            grok_bot_inference_renewal_credential: None,
             expires_at_ms: None,
             issuer: None,
             client_id: None,
@@ -70,7 +69,7 @@ async fn authenticated_fixture(
         cursor_usage_event_id: "managed".into(),
         review_id: String::new(),
         source_key_id: "key".into(),
-        source_provider: "codex".into(),
+        source_provider: "kiro".into(),
     };
     let context = ManagedRequestContext::new(
         ManagedRouteMetadata {
@@ -115,25 +114,14 @@ async fn serve(app: Router) -> (String, tokio::task::JoinHandle<()>) {
 fn native_reasoning() -> Value {
     json!({"type":"reasoning","id":"rs_native","summary":[{"type":"summary_text","text":"read file"}],"encrypted_content":"grok-native-cipher"})
 }
-async fn call(
-    state: super::super::super::ProviderState,
-    kiro: bool,
-    compact: bool,
-    body: Value,
-) -> Value {
-    let endpoint = if kiro {
-        "/api/kiro-gateway/v1/messages"
-    } else if compact {
-        "/v1/responses/compact"
-    } else {
-        "/v1/responses"
-    };
+async fn call(state: super::super::super::ProviderState, body: Value) -> Value {
+    let endpoint = "/api/kiro-gateway/v1/messages";
     let request = Request::builder()
         .method("POST")
         .uri(endpoint)
         .header(
             header::AUTHORIZATION,
-            if kiro { "Bearer valid-secret" } else { "Bearer codex-secret" },
+            "Bearer valid-secret",
         )
         .header(header::CONTENT_TYPE, "application/json")
         .header("session-id", "grok-replay-session")
@@ -156,7 +144,7 @@ async fn call(
 }
 
 #[tokio::test]
-async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() {
+async fn kiro_replays_grok_tools_and_reasoning_through_real_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("valid replay fixture");
@@ -210,10 +198,9 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
     ))
     .await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", native_base);
-    for kiro in [false, true] {
         let store = Arc::new(RecordingControlStore::default());
-        store
-            .codex_fallback
+    store
+            .fallback
             .lock()
             .expect("valid replay fixture")
             .enabled = true;
@@ -228,7 +215,6 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
                 },
             }),
         );
-        if kiro {
             state.route_store = Arc::new(StaticRouteStore {
                 // Keep the native account unavailable beyond the affinity wait
                 // budget so every replay turn exercises the fallback protocol.
@@ -236,20 +222,16 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
                     rate_limit_cooldown_seconds: 300,
                     ..static_kiro_route()
                 },
-                codex_route: codex_route_for_account("unused", "unused"),
             });
-        }
         let gate = crate::moderation::ModerationGate::new(store.clone());
         gate.reload().await.expect("valid replay fixture");
         state.set_moderation_gate(gate);
-        let mut body = if kiro {
+    let mut body =
             json!({"model":"claude-sonnet-4-6","max_tokens":16384,"stream":false,"thinking":{"type":"enabled","budget_tokens":8192},"messages":[{"role":"user","content":"read file"}],"tools":[{"name":"view","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]})
-        } else {
-            json!({"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"read file"}],"tools":[{"type":"function","name":"view","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]})
-        };
-        let first = call(state.clone(), kiro, false, body.clone()).await;
-        let content = &first[if kiro { "content" } else { "output" }];
-        let signature = &content[0][if kiro { "signature" } else { "encrypted_content" }];
+        ;
+    let first = call(state.clone(), body.clone()).await;
+    let content = &first["content"];
+    let signature = &content[0]["signature"];
         assert!(
             signature
                 .as_str()
@@ -257,21 +239,11 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
                 .starts_with("grok_reasoning_v1:"),
             "{first}"
         );
-        if kiro {
             body["messages"].as_array_mut().expect("valid replay fixture").extend([
                 json!({"role":"assistant","content":content}),
                 json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_native","content":"file text"}]})
             ]);
-        } else {
-            body["input"]
-                .as_array_mut()
-                .expect("valid replay fixture")
-                .extend(content.as_array().expect("valid replay fixture").clone());
-            body["input"].as_array_mut().expect("valid replay fixture").push(
-                json!({"type":"function_call_output","call_id":"call_native","output":"file text"}),
-            );
-        }
-        let second = call(state.clone(), kiro, false, body).await;
+    let second = call(state.clone(), body).await;
         assert!(second.to_string().contains("portable result"), "{second}");
         wait_for_usage_event_count(&store, 2).await;
         let events = store
@@ -283,8 +255,9 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         assert!(events
             .iter()
             .all(|event| event.status_code == 200 && event.output_tokens == 5));
-        assert!(events.iter().all(|event| event.model.as_deref()
-            == Some(if kiro { "claude-sonnet-4-6" } else { "gpt-5.5" })));
+    assert!(events
+        .iter()
+        .all(|event| event.model.as_deref() == Some("claude-sonnet-4-6")));
         let upstream = observed
             .lock()
             .expect("valid replay fixture")
@@ -295,7 +268,6 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
         assert_eq!(upstream["input"][2]["call_id"], "call_native");
         assert_eq!(upstream["input"][3]["call_id"], "call_native");
         assert_eq!(upstream["input"][3]["output"], "file text");
-        if kiro {
             assert_eq!(upstream["reasoning"]["effort"], "medium");
             assert!(upstream.get("thinking").is_none());
             let native = native_seen
@@ -307,22 +279,6 @@ async fn codex_and_kiro_replay_grok_tools_and_reasoning_through_real_fallback() 
             assert!(!native.contains("grok_reasoning_v1:"));
             assert!(!native.contains("grok-native-cipher"));
             assert!(native.contains("read file"));
-        } else {
-            let compact = call(
-                state,
-                false,
-                true,
-                json!({"model":"gpt-5.5","input":[{"role":"user","content":"summarize this"}]}),
-            )
-            .await;
-            assert_eq!(compact["object"], "response.compaction");
-            assert_eq!(compact["output"][0]["type"], "compaction");
-            assert!(compact["output"][0]["encrypted_content"]
-                .as_str()
-                .expect("valid replay fixture")
-                .starts_with("llm_access_compaction_v1:"));
-        }
-    }
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     upstream_task.abort();
     managed_task.abort();

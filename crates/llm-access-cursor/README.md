@@ -1,6 +1,6 @@
-# llm-access Cursor/Grok data plane
+# llm-access Cursor and Grok Build data plane
 
-This binary owns the Cursor/Grok HTTP boundary: both the provider data plane
+This binary owns the Cursor and Grok Build HTTP boundary: both the provider data plane
 and `/admin/cursor-gateway/*`. It does not own a second persistence or policy
 implementation; the administration surface and request path use the same
 shared store traits and Neon control repository as llm-access.
@@ -11,8 +11,6 @@ flowchart TD
     Gate --> Route[Shared key route, group, account policy and proxy resolution]
     Route --> Cursor[Cursor-specific selection and AgentService/Run]
     Route --> Grok[Grok-specific selection and xAI Responses request]
-    Route --> Bot[Grok Bot InferenceService/Stream]
-    Bot --> Monitor[Terminal request monitor]
     Cursor --> Monitor[Terminal request monitor]
     Grok --> Monitor
     Monitor --> Journal[Shared usage journal]
@@ -24,7 +22,7 @@ flowchart TD
 ```
 
 The shared `cursor` provider type is the control-plane and usage identity. Each
-account also has an `upstream_provider` (`cursor`, `grok`, or `grok_bot`) so the adapters
+account also has an `upstream_provider` (`cursor` or `grok` for Grok Build) so the adapters
 can filter candidates and implement their own rotation, refresh, retry, and
 wire protocol. A retryable Grok transport failure switches to another account;
 the only same-account replay is a request after a successful OAuth token
@@ -35,156 +33,6 @@ resolves each account's `inherit`, `none`, or `fixed` mode into a
 `ProviderProxyConfig`, and the shared reqwest helper applies that resolved
 value. The Cursor process has no provider-specific proxy environment switch or
 second proxy configuration format.
-
-## Grok Bot OAuth inference
-
-Grok Bot runs in this same `llm-access-cursor` binary. Its implementation is
-`llm-access-cursor-protocol/src/providers/grok_bot`; accounts, keys, groups,
-concurrency/RPM limits, proxies, refresh persistence and usage journals reuse
-the existing Cursor control plane. Register an account with
-`upstream_provider: "grok_bot"`, or log in through the existing
-`llm-access-oauth` binary and bind that login to a Bot account. Migration 85
-must be applied by the service first.
-
-Desktop OAuth authenticates identity/dashboard calls. Current Host inference
-requires the separately issued `grokBotToken` (`type: grok_bot`), renewed using
-the account's official box credential at `/sand-box/inference-credential`.
-Bind that server-issued renewal credential with
-`POST /admin/cursor-gateway/oauth/sessions/{id}/inference-credential` and body
-`{"renewal_credential":"<secret>"}`. The endpoint verifies the renewed tokens'
-subject against the OAuth identity before a compare-and-swap update, retaining
-the OAuth ID and sole credential owner. It never returns tokens. Provisioning
-or retrieving the official box credential is separate from browser OAuth;
-the service does not scrape a desktop or cloud process environment. Rebind
-after the official box is replaced or its renewal credential is revoked.
-
-The existing account auth JSON stores it as
-`grok_bot_inference_renewal_credential`. Short-lived tokens are cached only in
-memory, isolated by account, OAuth, renewal credential, endpoint and proxy,
-with singleflight renewal two minutes before expiry. Inference uses the Bot
-token; hosted tools use the corresponding short-lived session token. OAuth
-refresh preserves this separate field. Login without it remains saved but is
-shown as needing an inference identity, rather than claiming inference works.
-The Bot checksum follows the official JavaScript 32-bit shift and base64url
-semantics; the existing Cursor Agent checksum is unchanged.
-
-Use `grok-bot:<model id>` to pin the transport in mixed pools. The public
-catalog and request routing accept the ten inference-verified IDs listed below.
-Unverified IDs from the shared `AiService/AvailableModels` response are filtered,
-including old persisted snapshots. A Bot-only key also accepts unprefixed
-verified IDs. The catalog entry's `name` is the request ID; parameters are
-separate from that ID.
-
-Ordinary `grok-4.7` / `grok-4.6` requests include Bot's named `grok-4.6` model in the
-shared quota-aware account pool described below. For other configured models,
-authenticated moderation/per-key fallback exhausts the eligible Cursor/Grok
-accounts before trying `grok-bot:grok-4.6` with the same key/group's Bot accounts.
-If those fail, the outer configured chain continues. Explicit transport prefixes
-remain pins. This does not authorize accounts outside a key's group or bypass
-formal review, RPM or concurrency policy.
-
-Both interfaces support streaming and buffered JSON:
-
-```json
-{"model":"grok-bot:grok-4.6","max_tokens":1024,"stream":true,
- "messages":[{"role":"user","content":"Hello"}]}
-```
-
-POST this body to `/v1/messages`. The corresponding `/v1/responses` body is:
-
-```json
-{"model":"grok-bot:grok-4.6","max_output_tokens":2048,"stream":true,
- "grok_bot":{"parameters":{"effort":"low"}},
- "input":"Hello","tools":[{"type":"web_search"}]}
-```
-
-Text, inline UTF-8 text documents, images (including tool-result images), signed reasoning and native function call/result history use
-InferenceService protobuf fields. Hosted web search/fetch call the official
-AiService methods using the selected OAuth account, append their results,
-and continue inference with that same account. Client functions return to the
-caller for execution. Responses custom/namespaced tools use the shared reversible
-compatibility bridge; schema-less Anthropic text-editor/bash tools receive their
-client-side schemas. Binary/remote documents must be supplied as extracted text.
-Tool IDs are reversibly encoded for the public APIs.
-Up to eight hosted-tool rounds are allowed per request; `max_uses` is enforced
-per hosted tool. Tool failures return typed tool errors that the model can handle.
-Responses `parallel_tool_calls` and Messages `tool_choice.disable_parallel_tool_use`
-are accepted as compatibility hints. InferenceService exposes no parallel-tool
-control, so it may still return multiple calls; the adapter preserves every call
-and records the requested setting and `upstream_default` control in diagnostics.
-Unsupported domain/location constraints, constrained output formats, other
-unsupported tool restrictions, forced tool choices and state-only
-`previous_response_id` requests return a request error; send the full conversation
-history.
-
-The catalog proves inference access, not identical tool support on every model.
-Bot defaults to the named `grok-4.6` model, including new console route presets.
-On 2026-09-25, direct Bot inference resolved it to `cursor-grok-4.6-high-fast`
-and returned a native function call. Direct `grok-4.7` tool inference returned
-`ERROR_PROVIDER_ERROR` with an inner provider status of 422, so the shared
-`grok-4.7` alias maps to Bot's verified `grok-4.6` model. Cursor and Grok Build
-retain their own Grok 4.7 mapping.
-A local canary with real authorized accounts also completed buffered Responses,
-streaming Messages, and full function-call/result round trips on both APIs using
-the bare `grok-4.7` pool entry. Account usage identified the Grok Bot account and
-resolved model `cursor-grok-4.6-medium-fast`.
-Explicit `grok-bot:default` still requests the upstream-selected model. Its
-tool-bearing requests returned upstream 429 on 2026-09-21 and 2026-09-25;
-ordinary text requests succeeded. These errors remain visible to the configured
-outer fallback chain. Existing route configurations are not rewritten.
-
-Optional `grok_bot: {"max_mode":true,"parameters":{"context":"1m"}}`
-sets `RequestedModel` (the example context parameter belongs to GPT-5.6 Luna).
-Explicit parameters must match the verified catalog and override generic hints.
-Grok uses `effort`; GPT uses `reasoning`; Haiku supports the `thinking` switch.
-Generic effort is bounded to the model's supported levels. Models such as
-`default` without a published effort parameter retain upstream defaults, with
-requested hints and effective parameters recorded in conversion diagnostics.
-Authenticated cross-provider fallback retains reasoning text but omits foreign
-opaque signatures/redacted content and records that conversion.
-
-Usage comes only from upstream basic/extended snapshots, aggregated across
-hosted-tool invocations. Input, output, cache read/write counts, resolved
-model and web-tool request counts enter the existing journal/console. The
-`transport_attempts` trace includes the next model; `responses_adaptation.grok_bot`
-records conversion choices; `provider_usage_body` retains inference invocation
-IDs, round counts and hosted-tool durations/errors/results. Missing
-fields remain unknown. InferenceService does not expose a reasoning-token
-counter, so the existing strict Responses usage contract can return
-`usage: null`; the available raw token fields remain observable in the usage
-detail. Truncated streams fail instead of becoming successful zero-usage
-requests. Bot account allowance reads DashboardService `GetSandUsageStatus`,
-including its own period/reset time and usage percentage; Cursor billing
-amounts are not substituted for Bot allowance.
-
-The weekly included percentage, `hasAvailableUsage`, enterprise-pool flag and
-on-demand enablement are separate observations. In particular, an upstream
-`hasAvailableUsage: true` does not override an inference `sand_included_limit`
-error. No account-link operation or paid on-demand setting is changed by login
-or by inference-credential binding.
-
-Source: Grok Bot desktop **0.57.1** (commit
-`c4074f405d36a56b406f11cc6485404ff8b395eb`) and the official host bundle
-[`sand-host-bundle-d31e22f.tgz`](https://public-asphr-vm-daemon-bucket.s3.us-east-1.amazonaws.com/sand-host-bundle/sand-host-bundle-d31e22f.tgz)
-(SHA-256 `6c973cc0eede053c93d378c1edf32eb2d1bd482e96ef35d0800d2b1d5c44414e`).
-Relevant host symbols: `InferenceStreamRequest`, `ProtoPromptExecutor`,
-`createSandInferenceInterceptor`, `InferenceCredentialStore`,
-`renewSandBoxInferenceCredential`, `fetchSandModelCatalog`, and
-`GetSandUsageStatusResponse`. This host still obtains its renewable box
-identity from `SAND_INFERENCE_RENEWAL_CREDENTIAL`; browser OAuth does not
-return that credential. Inference uses the renewed Bot bearer, while model
-catalog and dashboard calls use the appropriate session bearer.
-HTTP/protobuf/OAuth fixtures verify the implementation locally; live model
-entitlement and inference access require an actual authorized upstream account.
-
-A live authorized check on 2026-09-20 returned 38 entries from this catalog.
-Ten IDs accepted inference: `default`, `grok-4.6`, `composer-2.5`, `grok-4.5`,
-`gpt-5.6-luna`, `gemini-3.1-pro`, `gpt-5.4-mini`, `claude-haiku-4-5`,
-`gemini-3-flash`, and `gemini-2.5-flash`. The other 28 returned HTTP 403;
-`claude-opus-5` and `gpt-5.6-sol` explicitly reported
-`ERROR_NOT_HIGH_ENOUGH_PERMISSIONS` / model unavailable for Grok Bot inference.
-This is a dated account observation, not a permanent model allow-list.
-Catalog visibility therefore does not establish Bot inference permission.
 
 ## Web tool ownership and execution
 
@@ -293,8 +141,7 @@ endpoint otherwise rejects even on a search-free continuation.
 String-valued upstream validation errors are also retained in diagnostics.
 
 The bare `grok-4.7` model (and legacy `grok-4.6` alias) shares the
-key-authorized Cursor, Grok Build and Grok Bot account pool. Bot calls use
-the named `grok-4.6` model. Fixed-account and group restrictions still apply.
+key-authorized Cursor and Grok Build account pool. Fixed-account and group restrictions still apply.
 Known exhausted accounts are skipped. The highest remaining-allowance band wins;
 within the same ten-percentage-point band a key/session/account hash keeps
 selection stable, without storing conversation data. Unknown or expired quota
@@ -304,7 +151,7 @@ Account RPM/concurrency and credentials remain enforced by each adapter.
 Pre-output replay-safe failures can exhaust the other authorized transports;
 committed output and nonportable continuations cannot switch transports.
 
-Use `cursor:grok-4.7`, `grok:grok-4.7`, or `grok-bot:grok-4.6` to pin a
+Use `cursor:grok-4.7` or `grok:grok-4.7` to pin a
 transport. Prefixes never bypass account eligibility. Cursor resolves the shared
 alias to its catalog model and effort tier. Messages and Responses use the same
 transport resolver.
@@ -318,14 +165,9 @@ BiDi tool exchanges and reconnect state remain owned by their live driver until
 it finishes; account affinity is independent of retention. When enabled, the
 existing TTL, memory budget and durable continuation behavior apply.
 
-Codex Responses Lite requests can begin with one developer `additional_tools`
-item instead of top-level `tools`. Grok rejects that item with HTTP 422 and the
-old Cursor converter silently lost its tools. Both paths now reuse
-`openai::request::normalize_request`, which lifts the leading declaration and
-removes Lite-only `reasoning.context`. It preserves all developer messages,
-tool schemas, call IDs, results, and the remaining history. Later or conflicting
-declarations are rejected explicitly because hoisting them would change tool
-visibility. See the [Responses tool declaration contract](https://developers.openai.com/api/docs/guides/tools-tool-search#add-tools-at-a-specific-point-in-the-input).
+The Responses converter accepts a single leading developer `additional_tools`
+item and moves it to top-level `tools`. It rejects later or conflicting declarations
+to preserve tool visibility and retains tool schemas, call IDs and results.
 
 Cursor's bridge keeps structured tool-result text/images and rejects malformed
 function arguments or unknown history item types instead of erasing them.
@@ -378,7 +220,7 @@ reachable only through the dedicated local pb-mapper subscription.
 sequenceDiagram
     participant Client
     participant Gate as shared policy gate
-    participant Adapter as Cursor/Grok adapter
+    participant Adapter as Cursor and Grok Build adapter
     participant Upstream
     Client->>Gate: headers + JSON body
     Gate->>Gate: shared credential/status/route/quota validation
@@ -391,7 +233,7 @@ sequenceDiagram
 ```
 
 `llm-access-support` owns the provider-neutral pieces used by the primary
-Codex/Kiro service and this process: credential parsing and key authorization,
+Kiro service and this process: credential parsing and key authorization,
 proxy application, and bounded SSE framing. The Cursor boundary stores the
 already validated bytes and JSON value in a request extension, so its protocol
 router does not buffer and parse the same client body again. Protocol-specific

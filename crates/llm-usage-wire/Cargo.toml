@@ -1,0 +1,18 @@
+[package]
+name = "llm-usage-wire"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Versioned journal encoding shared by durable writers and PostgreSQL rollup checks"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+llm-access-core = { path = "../llm-access-core", default-features = false }
+
+[dev-dependencies]
+serde_json = { workspace = true }

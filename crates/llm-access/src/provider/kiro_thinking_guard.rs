@@ -111,9 +111,6 @@ impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
         REVIEW_CLASSIFIER_PROMPT
     }
 
-    fn schema_name(&self) -> &'static str {
-        "kiro_thinking_guard_review"
-    }
 
     fn output_schema(&self) -> Value {
         json!({
@@ -171,7 +168,6 @@ impl MatchedSignals {
 /// source usage event; a rejection is a complete synthetic Anthropic response.
 #[derive(Clone, Copy)]
 pub(super) struct KiroThinkingGuardInput<'a> {
-    pub source_session_id: &'a str,
     pub payload: &'a MessagesRequest,
     pub method: &'a Method,
     pub uri: &'a Uri,
@@ -437,13 +433,6 @@ async fn review_request(
         StructuredReviewRequest {
             review_id,
             source_key: context.key,
-            // Kiro has one conversation identity rather than Codex's
-            // root/thread pair, so the source conversation is the parent
-            // thread anchor for its Guardian-compatible reviewer.
-            source_identity: super::structured_review::ReviewSourceIdentity {
-                session_id: context.request.source_session_id,
-                parent_thread_id: context.request.source_session_id,
-            },
             transcript: ReviewTranscript::latest_user(context.review_text),
             signals: ReviewSignals {
                 keywords: signals.keywords.clone(),
@@ -451,7 +440,6 @@ async fn review_request(
                 category_definitions: Vec::new(),
                 matched_context: None,
             },
-            excluded_codex_account_name: None,
         },
         &KiroThinkingGuardReviewPolicy,
         config,

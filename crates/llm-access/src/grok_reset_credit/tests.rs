@@ -61,7 +61,7 @@ fn missing_stale_disabled_wrong_provider_and_invalid_usage_never_reset() {
     a.auto_reset_rate_limit_enabled = false;
     cases.push(a);
     let mut a = fixture.clone();
-    a.upstream_provider = ManagedAccountProvider::GrokBot;
+    a.upstream_provider = ManagedAccountProvider::Cursor;
     cases.push(a);
     let mut a = fixture.clone();
     a.upstream_snapshot_error = Some("failed".into());

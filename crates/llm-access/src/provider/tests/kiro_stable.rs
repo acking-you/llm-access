@@ -75,7 +75,6 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                 let state = super::super::ProviderState::new(
                     store.clone(),
                     Arc::new(StaticMultiKiroRouteStore {
-                        codex_route: codex_route_for_account("codex-a", "upstream-token"),
                         kiro_routes: routes.to_vec(),
                     }),
                 );
@@ -346,7 +345,6 @@ async fn kiro_short_429_recovers_on_fourth_call_without_changing_account() {
     let state = super::super::ProviderState::new(
         store.clone(),
         Arc::new(StaticMultiKiroRouteStore {
-            codex_route: codex_route_for_account("codex-a", "upstream-token"),
             kiro_routes: vec![kiro_route_for_account("recover", "kiro-rate-recover-token")],
         }),
     );
@@ -428,7 +426,6 @@ async fn retry_across_accounts(success_on: Option<usize>) -> (StatusCode, String
     let state = super::super::ProviderState::new(
         Arc::new(RecordingControlStore::default()),
         Arc::new(StaticMultiKiroRouteStore {
-            codex_route: codex_route_for_account("codex-a", "upstream-token"),
             kiro_routes: routes.to_vec(),
         }),
     );

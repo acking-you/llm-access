@@ -1,5 +1,6 @@
-//! Exercise Kiro native faults through the same model-chain and Usage owner as
-//! Codex.
+//! Exercise Kiro native faults through the shared fallback chain and usage
+//! recorder.
+
 use llm_access_core::provider::ProviderType;
 
 use super::*;
@@ -224,7 +225,7 @@ async fn exercise_with_targets(
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", url);
     let managed = fixture.calls.clone();
     let (mut state, store, fallback) = setup(fixture).await;
-    store.codex_fallback.lock().expect("key config").enabled = enabled;
+    store.fallback.lock().expect("key config").enabled = enabled;
     let mut route = static_kiro_route();
     route.model_name_map_json = r#"{"claude-opus-5.5":"claude-opus-4-6"}"#.into();
     route.upstream_headers_timeout_ms = 50;
@@ -234,7 +235,6 @@ async fn exercise_with_targets(
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
-        codex_route: codex_route_for_account("unused", "unused"),
     });
     let mut body = json!({
         "model":"claude-opus-5.5", "max_tokens":4096, "stream":stream,
@@ -433,7 +433,7 @@ async fn kiro_disabled_thinking_keeps_waiting_for_native_output() {
 }
 
 #[tokio::test]
-async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() {
+async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_secondary_chain() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     for fault in [
         Fault::Http(429, "rate limit exceeded"),
@@ -451,7 +451,7 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_gemini_chain() 
                 .iter()
                 .map(|body| body["model"].as_str().expect("model"))
                 .collect::<Vec<_>>(),
-            vec!["grok-4.7", "gemini-3.8-flash-tiered"],
+            vec!["grok-4.7", "grok-4.6"],
             "{body}"
         );
         assert_eq!(
@@ -648,7 +648,6 @@ async fn kiro_admission_and_client_cancellation_do_not_enter_fallback() {
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
-        codex_route: codex_route_for_account("unused", "unused"),
     });
     let request = |valid| {
         Request::builder().method("POST").uri("/api/kiro-gateway/v1/messages")
@@ -769,7 +768,7 @@ fn kiro_request(stream: bool) -> Request<Body> {
         .expect("request")
 }
 
-fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> CodexFallbackConfig {
+fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> FallbackConfig {
     let mut stages = vec![
         json!({"id":"first","name":"First","next":if native {"native"} else {"last"},
         "nodes":[{"id":"cursor","name":"Cursor","provider_type":"cursor",
@@ -781,8 +780,8 @@ fn explicit_kiro_graph(native: bool, first_status_retry: bool) -> CodexFallbackC
         "nodes":[{"id":"kiro","name":"Kiro","provider_type":"kiro","models":[{"model":"*"}]}]}));
     }
     stages.push(
-        json!({"id":"last","name":"Last","nodes":[{"id":"gemini","provider_type":"antigravity",
-        "models":[{"model":"*","upstream_model":"gemini-3.8-flash-tiered"}]}]}),
+        json!({"id":"last","name":"Last","nodes":[{"id":"secondary","provider_type":"cursor",
+        "models":[{"model":"*","upstream_model":"grok-4.6"}]}]}),
     );
     serde_json::from_value(json!({"enabled":false,"targets":[],"graph":{"start_from_graph":true,
         "entry":"first","stages":stages}}))
@@ -808,11 +807,10 @@ async fn kiro_budget_compaction_exhaustion_stops_native_and_graph_fallback() {
                 .kiro_context_compaction_enabled
                 .store(true, Ordering::SeqCst);
             if graph {
-                *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(true, false);
+                *store.fallback.lock().expect("config") = explicit_kiro_graph(true, false);
             }
             state.route_store = Arc::new(StaticRouteStore {
                 kiro_route: static_kiro_route(),
-                codex_route: codex_route_for_account("unused", "unused"),
             });
             let (parts, _) = kiro_request(stream).into_parts();
             let response = super::super::super::provider_entry(
@@ -896,12 +894,11 @@ async fn kiro_graph_orders_external_native_external_and_preserves_billing() {
     };
     let calls = fixture.calls.clone();
     let (mut state, store, server) = setup(fixture).await;
-    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(true, false);
+    *store.fallback.lock().expect("config") = explicit_kiro_graph(true, false);
     let mut route = static_kiro_route();
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
-        codex_route: codex_route_for_account("unused", "unused"),
     });
     let response = super::super::super::provider_entry(state, kiro_request(false)).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -942,11 +939,10 @@ async fn kiro_explicit_entry_keeps_route_validation_and_key_admission() {
         };
         let calls = fixture.calls.clone();
         let (mut state, store, server) = setup(fixture).await;
-        *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, false);
+        *store.fallback.lock().expect("config") = explicit_kiro_graph(false, false);
         if valid_route {
             state.route_store = Arc::new(StaticRouteStore {
                 kiro_route: static_kiro_route(),
-                codex_route: codex_route_for_account("unused", "unused"),
             });
         }
         let response = super::super::super::provider_entry(state, kiro_request(false)).await;
@@ -971,12 +967,11 @@ async fn kiro_explicit_entry_rejects_invalid_requests_and_holds_one_key_permit()
     };
     let calls = fixture.calls.clone();
     let (mut state, store, server) = setup(fixture).await;
-    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, false);
+    *store.fallback.lock().expect("config") = explicit_kiro_graph(false, false);
     let mut route = static_kiro_route();
     route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: route,
-        codex_route: codex_route_for_account("unused", "unused"),
     });
     let mut invalid = kiro_request(true);
     *invalid.body_mut() = Body::from("{}");
@@ -1010,10 +1005,9 @@ async fn kiro_403_uses_configured_node_retry_before_advancing() {
     };
     let calls = fixture.calls.clone();
     let (mut state, store, server) = setup(fixture).await;
-    *store.codex_fallback.lock().expect("config") = explicit_kiro_graph(false, true);
+    *store.fallback.lock().expect("config") = explicit_kiro_graph(false, true);
     state.route_store = Arc::new(StaticRouteStore {
         kiro_route: static_kiro_route(),
-        codex_route: codex_route_for_account("unused", "unused"),
     });
     let response = super::super::super::provider_entry(state, kiro_request(false)).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -1060,7 +1054,6 @@ async fn kiro_direct_channels_preserve_each_attempt_and_final_usage() {
     let mut second = first.clone();
     second.channel_name = "second".into();
     state.route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_route: static_kiro_route(),
         anthropic_pool_mode: "only".into(),
         anthropic_model_channel_preferences: Default::default(),
@@ -1123,7 +1116,6 @@ async fn kiro_direct_channel_failure_then_native_has_distinct_usage_and_one_perm
     let mut native_route = static_kiro_route();
     native_route.request_max_concurrency = Some(1);
     state.route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_route: native_route,
         anthropic_pool_mode: mode.into(),
         anthropic_model_channel_preferences: Default::default(),
@@ -1175,7 +1167,6 @@ async fn kiro_stream_timeout_after_text_does_not_change_account_or_model() {
         })
         .collect();
     state.route_store = Arc::new(StaticMultiKiroRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_routes: routes,
     });
     let response = super::super::super::provider_entry(state, kiro_request(true)).await;
@@ -1208,7 +1199,7 @@ async fn exercise_native_pool(
 
 #[derive(Default)]
 struct NativePoolConfig {
-    fallback: Option<CodexFallbackConfig>,
+    fallback: Option<FallbackConfig>,
     account_limit: Option<u64>,
     failure_status: Option<i64>,
 }
@@ -1276,7 +1267,7 @@ async fn exercise_native_pool_with_config(
     let managed_calls = fixture.calls.clone();
     let (mut state, store, fallback) = setup(fixture).await;
     if let Some(config) = config.fallback {
-        *store.codex_fallback.lock().expect("fallback config") = config;
+        *store.fallback.lock().expect("fallback config") = config;
     }
     if let Some(limit) = config.account_limit {
         let mut runtime = state
@@ -1307,7 +1298,6 @@ async fn exercise_native_pool_with_config(
         })
         .collect();
     state.route_store = Arc::new(StaticMultiKiroRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_routes: routes,
     });
     let response = tokio::time::timeout(
@@ -1374,7 +1364,7 @@ async fn kiro_preoutput_stream_failure_rotates_without_model_fallback_config() {
         faults.push(Fault::Success);
         let (native, managed, usage) =
             exercise_native_pool_with_config(faults, 0, kiro_request(true), NativePoolConfig {
-                fallback: Some(CodexFallbackConfig {
+                fallback: Some(FallbackConfig {
                     enabled: false,
                     targets: vec![],
                     ..Default::default()
@@ -1404,7 +1394,7 @@ async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
             0,
             kiro_request(true),
             NativePoolConfig {
-                fallback: Some(CodexFallbackConfig {
+                fallback: Some(FallbackConfig {
                     enabled: false,
                     targets: vec![],
                     ..Default::default()
@@ -1453,7 +1443,7 @@ async fn kiro_preoutput_account_rotation_does_not_reset_limits() {
             0,
             kiro_request(true),
             NativePoolConfig {
-                fallback: Some(CodexFallbackConfig {
+                fallback: Some(FallbackConfig {
                     targets: vec![],
                     ..Default::default()
                 }),

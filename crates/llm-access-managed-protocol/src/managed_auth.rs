@@ -52,9 +52,6 @@ fn decode_credential(
         access_token,
         refresh_token,
         api_key: json_string(value, &["apiKey", "api_key"]),
-        grok_bot_inference_renewal_credential: json_string(value, &[
-            "grok_bot_inference_renewal_credential",
-        ]),
         expires_at_ms,
         issuer,
         client_id,

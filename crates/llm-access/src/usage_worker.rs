@@ -1420,8 +1420,7 @@ mod tests {
         };
         #[derive(Default)]
         struct Quota(std::sync::Mutex<std::collections::HashMap<String, UsageRollupBatch>>);
-        #[async_trait::async_trait]
-        impl UsageRollupBatchSink for Quota {
+        impl llm_access_core::store::native::UsageRollupBatchSink for Quota {
             async fn apply_usage_rollup_batches(
                 &self,
                 batches: &[UsageRollupBatch],

@@ -8,28 +8,26 @@ publish = false
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
-base64 = "0.22"
-bytes = { workspace = true }
+llm-access-kiro-import = { path = "../llm-access-kiro-import" }
+llm-access-kiro-accounts = { path = "../llm-access-kiro-accounts" }
+llm-access-kiro-cache = { path = "../llm-access-kiro-cache" }
+llm-access-kiro-wire = { path = "../llm-access-kiro-wire" }
+base64 = { workspace = true }
 chrono = { workspace = true }
-crc = "3.3"
-flate2 = "1.1"
-hex = "0.4"
+crc = { workspace = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false }
 llm-access-support = { path = "../llm-access-support" }
 lru = { workspace = true }
-parking_lot = "0.12"
-rusqlite = { version = "0.40", features = ["bundled"] }
+parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
 uuid = { version = "1.24", features = ["v4", "v7"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
+hex = { workspace = true }
+anyhow = { workspace = true }
 jsonschema = { version = "0.58", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }

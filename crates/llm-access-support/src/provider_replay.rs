@@ -16,8 +16,6 @@ pub const MAX_ITEM_BYTES: usize = 512 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Upstream that owns an opaque replay item.
 pub enum Source {
-    /// Native Codex Responses.
-    Codex,
     /// Native Kiro conversation history.
     Kiro,
     /// Grok Build Responses.
@@ -28,7 +26,6 @@ impl Source {
     /// Versioned wire prefix for this provider.
     pub const fn prefix(self) -> &'static str {
         match self {
-            Self::Codex => "codex_reasoning_v1:",
             Self::Kiro => "kiro_reasoning_v1:",
             Self::Grok => GROK_PREFIX,
         }
@@ -45,7 +42,7 @@ pub fn encode(source: Source, item: &Value) -> Result<String> {
 
 /// Decode a recognized envelope once; reject malformed or oversized data.
 pub fn decode(signature: &str) -> Result<Option<(Source, Value)>> {
-    let Some((source, data)) = [Source::Codex, Source::Kiro, Source::Grok]
+    let Some((source, data)) = [Source::Kiro, Source::Grok]
         .into_iter()
         .find_map(|source| {
             signature
@@ -75,7 +72,7 @@ pub fn decode(signature: &str) -> Result<Option<(Source, Value)>> {
 
 /// Whether a value uses one of the reserved gateway provenance prefixes.
 pub fn is_tagged(value: &str) -> bool {
-    [Source::Codex, Source::Kiro, Source::Grok]
+    [Source::Kiro, Source::Grok]
         .into_iter()
         .any(|source| value.starts_with(source.prefix()))
 }
@@ -105,11 +102,6 @@ pub fn plaintext(item: &Value) -> Option<Value> {
     (!content.is_empty()).then(|| json!({"type":"message","role":"assistant","content":content}))
 }
 
-fn is_antigravity_replay(value: &str) -> bool {
-    ["ag_call_v1:", "ag_search_v1:", "ag_content_v1:"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
-}
 
 /// Unwrap native state and lower foreign state before upstream validation.
 /// Returns the count of foreign opaque items removed (including those whose
@@ -125,16 +117,6 @@ pub fn adapt_responses(root: &mut Map<String, Value>, destination: Source) -> Re
         }
         if matches!(item["type"].as_str(), Some("reasoning" | "compaction" | "context_compaction"))
         {
-            if item["encrypted_content"]
-                .as_str()
-                .is_some_and(is_antigravity_replay)
-            {
-                omitted += 1;
-                if let Some(readable) = plaintext(&item) {
-                    out.push(readable);
-                }
-                continue;
-            }
             if let Some((source, native)) = item["encrypted_content"]
                 .as_str()
                 .map(decode)
@@ -165,11 +147,6 @@ pub fn foreign_thinking(block: &Value, destination: Source) -> Result<Option<Val
         Some("redacted_thinking") => block["data"].as_str(),
         _ => return Ok(None),
     };
-    // Antigravity owns these versioned tool/search replay envelopes. They are
-    // not native encrypted reasoning bytes for any of the destinations here.
-    if opaque.is_some_and(is_antigravity_replay) {
-        return Ok(Some(json!({"type":"text", "text":block["thinking"].as_str().unwrap_or("")})));
-    }
     let Some((source, native)) = opaque.map(decode).transpose()?.flatten() else {
         return Ok(None);
     };
@@ -228,7 +205,7 @@ pub fn tag_response(value: &mut Value, source: Source) -> Result<()> {
 }
 
 /// Portable compaction is explicitly a plaintext summary, never a ciphertext.
-/// Restoring it before native validation also makes a later Codex turn safe.
+/// Restoring it before native validation keeps subsequent turns portable.
 pub fn portable_compaction(item: &Value) -> Result<Option<Value>> {
     if item["type"] != "compaction" {
         return Ok(None);
@@ -292,55 +269,6 @@ pub fn validate_portable_history(value: &Value) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn antigravity_replay_is_not_native_thinking_for_other_providers() {
-        for destination in [Source::Codex, Source::Kiro, Source::Grok] {
-            for prefix in ["ag_call_v1:", "ag_search_v1:", "ag_content_v1:"] {
-                let data = format!("{prefix}opaque");
-                let mut responses = json!({"input":[
-                    {"type":"reasoning","encrypted_content":data,"summary":[{"type":"summary_text","text":"visible context"}]},
-                    {"type":"reasoning","encrypted_content":data},
-                    {"type":"function_call","arguments":{"data":data}},
-                    {"role":"user","content":data}
-                ]});
-                assert_eq!(
-                    adapt_responses(
-                        responses.as_object_mut().expect("response object"),
-                        destination
-                    )
-                    .expect("foreign Antigravity reasoning"),
-                    2
-                );
-                assert_eq!(responses["input"].as_array().expect("input array").len(), 3);
-                assert_eq!(responses["input"][0]["content"][0]["text"], "visible context");
-                assert_eq!(responses["input"][1]["arguments"]["data"], data);
-                assert_eq!(responses["input"][2]["content"], data);
-                assert_eq!(
-                    foreign_thinking(&json!({"type":"redacted_thinking","data":data}), destination)
-                        .expect("valid provider replay"),
-                    Some(json!({"type":"text","text":""}))
-                );
-                assert_eq!(
-                    foreign_thinking(
-                        &json!({"type":"thinking","thinking":"visible context","signature":data}),
-                        destination
-                    )
-                    .expect("valid provider replay"),
-                    Some(json!({"type":"text","text":"visible context"}))
-                );
-                for block in [
-                    json!({"type":"text","text":data}),
-                    json!({"type":"tool_use","input":{"data":data}}),
-                    json!({"type":"tool_result","content":data}),
-                    json!({"type":"redacted_thinking","data":"bmF0aXZlKz0="}),
-                ] {
-                    assert!(foreign_thinking(&block, destination)
-                        .expect("valid provider replay")
-                        .is_none());
-                }
-            }
-        }
-    }
 
     #[test]
     fn tagged_redacted_state_is_only_replayed_to_its_owner() {
@@ -362,7 +290,7 @@ mod tests {
         let mut response = json!({"output":[native.clone()]});
         tag_response(&mut response, Source::Grok).expect("tag");
         let tagged = response["output"][0].clone();
-        for source in [Source::Codex, Source::Kiro, Source::Grok] {
+        for source in [Source::Kiro, Source::Grok] {
             let mut root = json!({"input":[tagged.clone(),{"type":"function_call_output","call_id":"c","output":{"encrypted_content":"application data"}}]});
             let count =
                 adapt_responses(root.as_object_mut().expect("root"), source).expect("replay");

@@ -1,6 +1,8 @@
 //! External connections never receive the trusted managed-provider headers.
 mod chat;
+use std::collections::BTreeMap;
 
+use eventsource_stream::Eventsource;
 use llm_access_core::store::FallbackServiceProtocol;
 
 use super::*;
@@ -17,7 +19,7 @@ pub(super) struct Prepared {
 pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<Prepared, String> {
     let node = input.config.node.as_ref().expect("custom node context");
     let protocol = node.protocol.expect("custom protocol");
-    let endpoint = input.response_adapter.upstream_endpoint(&input.endpoint);
+    let endpoint = input.endpoint.as_str();
     if !matches!(endpoint, "/v1/responses" | "/v1/messages" | "/cc/v1/messages") {
         if protocol == FallbackServiceProtocol::Responses && endpoint == "/v1/responses/compact" {
             return Ok(Prepared {
@@ -54,7 +56,7 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
         FallbackServiceProtocol::Responses => {
             if messages_downstream {
                 let (object, names) =
-                    llm_access_codex::anthropic_messages::adapt_anthropic_messages_request(
+                    llm_access_responses::messages::adapt_anthropic_messages_request(
                         value.as_object().ok_or("request must be an object")?,
                     )
                     .map_err(|error| error.message)?;
@@ -98,7 +100,7 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
         FallbackServiceProtocol::ChatCompletions => {
             if messages_downstream {
                 let (object, names) =
-                    llm_access_codex::anthropic_messages::adapt_anthropic_messages_request(
+                    llm_access_responses::messages::adapt_anthropic_messages_request(
                         value.as_object().ok_or("request must be an object")?,
                     )
                     .map_err(|error| error.message)?;
@@ -179,7 +181,7 @@ pub(super) async fn adapt(response: Response, prepared: Prepared, model: &str) -
             serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())
         }) {
             Ok(value) => {
-                axum::Json(llm_access_codex::anthropic_messages::map_response_to_anthropic_message(
+                axum::Json(llm_access_responses::messages::map_response_to_anthropic_message(
                     &value,
                     Some(&prepared.restore_names),
                 ))
@@ -194,12 +196,12 @@ pub(super) async fn adapt(response: Response, prepared: Prepared, model: &str) -
     }
     let stream = stream! {
         let mut events = response.into_body().into_data_stream().eventsource();
-        let mut metadata = llm_access_codex::anthropic_messages::AnthropicStreamMetadata::default();
+        let mut metadata = llm_access_responses::messages::AnthropicStreamMetadata::default();
         while let Some(event) = events.next().await {
             match event {
                 Ok(event) => {
 
-                    for chunk in llm_access_codex::anthropic_messages::convert_response_event_to_anthropic_sse_chunks(
+                    for chunk in llm_access_responses::messages::convert_response_event_to_anthropic_sse_chunks(
                         &event, Some(&prepared.restore_names), &mut metadata, None, None) {
                         yield Ok::<Bytes, io::Error>(chunk);
                     }

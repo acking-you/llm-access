@@ -7,24 +7,11 @@ use axum::{
 use futures_util::StreamExt;
 use llm_access_core::client_instructions::{self, Normalization};
 
-use super::{
-    codex_auth::normalized_codex_gateway_path, kiro_protocol::normalized_kiro_messages_path,
-};
+use super::kiro_protocol::normalized_kiro_messages_path;
 
 pub(super) fn supports(request: &Request<Body>) -> bool {
     request.method() == Method::POST
-        && (normalized_kiro_messages_path(request.uri().path()).is_some()
-            || matches!(
-                normalized_codex_gateway_path(request.uri().path()).as_deref(),
-                Some(
-                    "/v1/messages"
-                        | "/v1/chat/completions"
-                        | "/v1/responses"
-                        | "/v1/responses/compact"
-                        | "/v1/guardian"
-                        | "/v1/guardian-classifier"
-                )
-            ))
+        && normalized_kiro_messages_path(request.uri().path()).is_some()
 }
 
 /// Retain the original only for Usage. Every dispatch sees `body` after
@@ -156,8 +143,6 @@ mod tests {
         for path in [
             "/cc/v1/messages",
             "/api/kiro-gateway/v1/messages",
-            "/api/codex-gateway/v1/responses",
-            "/v1/chat/completions",
         ] {
             let request = Request::builder()
                 .method("POST")

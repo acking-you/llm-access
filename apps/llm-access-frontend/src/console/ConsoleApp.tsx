@@ -18,29 +18,47 @@ import {
   ShieldCheck,
   Sparkles,
   Sun,
-  Users,
   X,
   type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { Component, lazy, Suspense, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { App as AiReviewConsole } from "../App";
 import { abortPendingRouteRequests } from "../request-lifecycle";
 import { useTheme } from "../theme";
 import { gatewayApi } from "./gateway-api";
-import { CodexModelsPage } from "./pages/CodexModelsPage";
-import { InventoryPage, type InventoryKind } from "./pages/InventoryPage";
-import { JournalPage } from "./pages/JournalPage";
-import { KiroRuntimePage } from "./pages/KiroRuntimePage";
-import { ModerationPage } from "./pages/ModerationPage";
-import { MonitorPage } from "./pages/MonitorPage";
+import type { InventoryKind } from "./pages/InventoryPage";
 import { OverviewPage } from "./pages/OverviewPage";
-import { ProxiesPage } from "./pages/ProxiesPage";
-import { PricingPage } from "./pages/PricingPage";
-import { RequestsPage } from "./pages/RequestsPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { SystemResourcesPage } from "./pages/SystemResourcesPage";
-import { UsagePage } from "./pages/UsagePage";
+
+const AiReviewConsole = lazy(() => import("../App").then(module => ({ default: module.App })));
+const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => ({ default: module.InventoryPage })));
+const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
+const KiroRuntimePage = lazy(() => import("./pages/KiroRuntimePage").then(module => ({ default: module.KiroRuntimePage })));
+const ModerationPage = lazy(() => import("./pages/ModerationPage").then(module => ({ default: module.ModerationPage })));
+const MonitorPage = lazy(() => import("./pages/MonitorPage").then(module => ({ default: module.MonitorPage })));
+const ProxiesPage = lazy(() => import("./pages/ProxiesPage").then(module => ({ default: module.ProxiesPage })));
+const PricingPage = lazy(() => import("./pages/PricingPage").then(module => ({ default: module.PricingPage })));
+const RequestsPage = lazy(() => import("./pages/RequestsPage").then(module => ({ default: module.RequestsPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then(module => ({ default: module.SettingsPage })));
+const SystemResourcesPage = lazy(() => import("./pages/SystemResourcesPage").then(module => ({ default: module.SystemResourcesPage })));
+const UsagePage = lazy(() => import("./pages/UsagePage").then(module => ({ default: module.UsagePage })));
+
+// A failed page chunk should leave navigation and the connection dialog usable.
+class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <section className="console-page" role="alert">
+      <h2>页面暂时无法显示</h2>
+      <p>可以重新加载当前页，或从侧栏切换到其他功能。</p>
+      <div><button className="ghost" type="button" onClick={() => location.reload()}>重新加载</button></div>
+    </section>;
+  }
+}
 
 type RouteId =
   | "dashboard"
@@ -48,10 +66,6 @@ type RouteId =
   | "resources"
   | "usage"
   | "journal"
-  | "codex-keys"
-  | "codex-accounts"
-  | "codex-groups"
-  | "codex-models"
   | "requests"
   | "kiro-runtime"
   | "kiro-accounts"
@@ -63,9 +77,6 @@ type RouteId =
   | "cursor-keys"
   | "cursor-accounts"
   | "cursor-groups"
-  | "antigravity-keys"
-  | "antigravity-groups"
-  | "antigravity-accounts"
   | "opencode-keys"
   | "opencode-accounts"
   | "opencode-groups"
@@ -81,7 +92,7 @@ interface RouteDefinition {
   label: string;
   description: string;
   icon: LucideIcon;
-  group: "概览" | "可观测性" | "Codex" | "Kiro" | "Cursor" | "Antigravity" | "OpenCode" | "策略" | "系统";
+  group: "概览" | "可观测性" | "Kiro" | "Cursor" | "OpenCode" | "策略" | "系统";
 }
 
 const ROUTES: RouteDefinition[] = [
@@ -90,11 +101,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "resources", path: "/console/system/resources", label: "主机与进程", description: "整机资源与 llm-access 进程指标", icon: Cpu, group: "可观测性" },
   { id: "usage", path: "/console/usage", label: "Usage 日志", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
   { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
-  { id: "codex-keys", path: "/console/codex/keys", label: "Codex Keys", description: "额度、路由和能力开关", icon: KeyRound, group: "Codex" },
-  { id: "codex-accounts", path: "/console/codex/accounts", label: "Codex 账号池", description: "套餐、健康、限流与代理", icon: Users, group: "Codex" },
-  { id: "codex-groups", path: "/console/codex/groups", label: "Codex 账号组", description: "Key 使用的稳定账号集合", icon: Boxes, group: "Codex" },
-  { id: "codex-models", path: "/console/codex/models", label: "模型目录", description: "上游模型目录同步与路由注册", icon: Sparkles, group: "Codex" },
-  { id: "requests", path: "/console/codex/requests", label: "申请与贡献", description: "Key、账号贡献与赞助队列", icon: ShieldCheck, group: "Codex" },
+  { id: "requests", path: "/console/requests", label: "申请与赞助", description: "审核 Kiro 密钥申请与赞助记录", icon: ShieldCheck, group: "Kiro" },
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
   { id: "kiro-accounts", path: "/console/kiro/accounts", label: "Kiro 账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
   { id: "kiro-status", path: "/console/kiro/health", label: "Kiro 账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
@@ -105,9 +112,6 @@ const ROUTES: RouteDefinition[] = [
   { id: "cursor-keys", path: "/console/cursor/keys", label: "Cursor Keys", description: "额度、路由和审核开关", icon: KeyRound, group: "Cursor" },
   { id: "cursor-accounts", path: "/console/cursor/accounts", label: "Cursor 账号池", description: "凭据、限流与共享代理", icon: Bot, group: "Cursor" },
   { id: "cursor-groups", path: "/console/cursor/groups", label: "Cursor 账号组", description: "Cursor 路由候选集合", icon: Boxes, group: "Cursor" },
-  { id: "antigravity-keys", path: "/console/antigravity/keys", label: "Antigravity Keys", description: "额度、账号绑定和日志开关", icon: KeyRound, group: "Antigravity" },
-  { id: "antigravity-groups", path: "/console/antigravity/groups", label: "Antigravity 账号组", description: "Antigravity 路由候选集合", icon: Boxes, group: "Antigravity" },
-  { id: "antigravity-accounts", path: "/console/antigravity/accounts", label: "Antigravity 账号池", description: "Google OAuth、额度与自动路由", icon: Bot, group: "Antigravity" },
   { id: "opencode-keys", path: "/console/opencode/keys", label: "OpenCode Keys", description: "额度、路由和审核入口", icon: KeyRound, group: "OpenCode" },
   { id: "opencode-accounts", path: "/console/opencode/accounts", label: "OpenCode 账号池", description: "个人密钥、并发和代理", icon: Bot, group: "OpenCode" },
   { id: "opencode-groups", path: "/console/opencode/groups", label: "OpenCode 账号组", description: "Key 可用账号集合", icon: Boxes, group: "OpenCode" },
@@ -118,11 +122,11 @@ const ROUTES: RouteDefinition[] = [
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
-const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Codex", "Kiro", "Cursor", "Antigravity", "OpenCode", "策略", "系统"];
+const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Kiro", "Cursor", "OpenCode", "策略", "系统"];
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
-  if (normalized === "/console/usage/codex" || normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/antigravity" || normalized === "/console/usage/opencode") return "usage";
+  if (normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/opencode") return "usage";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -132,9 +136,9 @@ function routeDefinition(id: RouteId): RouteDefinition {
 
 function inventoryKind(route: RouteId): InventoryKind | null {
   const inventoryRoutes: InventoryKind[] = [
-    "codex-keys", "codex-accounts", "codex-groups", "kiro-keys", "kiro-accounts",
+    "kiro-keys", "kiro-accounts",
     "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams", "cursor-keys",
-    "cursor-accounts", "cursor-groups", "antigravity-keys", "antigravity-groups", "antigravity-accounts", "opencode-keys", "opencode-accounts", "opencode-groups",
+    "cursor-accounts", "cursor-groups", "opencode-keys", "opencode-accounts", "opencode-groups",
   ];
   return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
 }
@@ -152,9 +156,11 @@ export function ConsoleApp() {
 
   const navigate = useCallback((id: string) => {
     const next = routeDefinition(id as RouteId);
-    abortPendingRouteRequests();
-    window.history.pushState({}, "", next.path);
-    setRoute(next.id);
+    if (routeFromPath(window.location.pathname) !== next.id) {
+      abortPendingRouteRequests();
+      window.history.pushState({}, "", next.path);
+      setRoute(next.id);
+    }
     setSidebarOpen(false);
     setSearchOpen(false);
     setQuery("");
@@ -348,7 +354,13 @@ export function ConsoleApp() {
         </aside>
 
         <main className={`console-main ${route === "ai-review" ? "embedded-review" : ""}`} id="main-content">
-          <div className="console-route" key={route}>{renderRoute(route, navigate)}</div>
+          <div className="console-route" key={route}>
+            <PageBoundary>
+              <Suspense fallback={<div className="console-route-loading" role="status">正在加载{activeDefinition.label}…</div>}>
+                {renderRoute(route, navigate)}
+              </Suspense>
+            </PageBoundary>
+          </div>
         </main>
       </div>
 
@@ -478,7 +490,6 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;
     case "model-pricing": return <PricingPage />;
-    case "codex-models": return <CodexModelsPage />;
     case "proxies": return <ProxiesPage />;
     default: return <OverviewPage onNavigate={navigate} />;
   }

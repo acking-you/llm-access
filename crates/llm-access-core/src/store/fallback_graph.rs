@@ -206,7 +206,7 @@ impl Default for FallbackNodePolicy {
 pub struct FallbackManagedRoute {
     /// Stable route identity for diagnostics and editing.
     pub id: String,
-    /// cursor, grok (Grok Build), grok_bot, or antigravity.
+    /// One concrete transport within the shared Cursor / Grok Build pool.
     pub provider: String,
     /// Model within this transport, optionally with its matching prefix.
     pub model: String,
@@ -224,7 +224,6 @@ impl FallbackManagedRoute {
         let prefix = match self.provider.as_str() {
             "cursor" => "cursor:",
             "grok" => "grok:",
-            "grok_bot" => "grok-bot:",
             _ => "",
         };
         if self.model.contains(':') || prefix.is_empty() {
@@ -255,8 +254,7 @@ impl FallbackManagedRouting {
         let mut models = BTreeSet::new();
         for route in &self.routes {
             let valid_provider = match provider {
-                "cursor" => matches!(route.provider.as_str(), "cursor" | "grok" | "grok_bot"),
-                "antigravity" => route.provider == "antigravity",
+                "cursor" => matches!(route.provider.as_str(), "cursor" | "grok"),
                 _ => false,
             };
             let valid_prefix = match route.model.split_once(':') {
@@ -269,7 +267,6 @@ impl FallbackManagedRouting {
                                 "cursor" | "cursor-agent" | "cursor-plan" | "cursor-ask"
                             ),
                             "grok" => prefix == "grok",
-                            "grok_bot" => prefix == "grok-bot",
                             _ => false,
                         }
                 },
@@ -299,7 +296,7 @@ pub struct FallbackNode {
     pub id: String,
     /// Operator-facing display name.
     pub name: String,
-    /// codex/kiro (native account pool), cursor, antigravity, or custom.
+    /// Kiro account pool, managed Cursor / Grok Build pool, or custom service.
     pub provider_type: String,
     /// Reusable connection ID for custom nodes only.
     pub service_id: Option<String>,
@@ -449,13 +446,13 @@ impl FallbackGraph {
                 }
                 if !matches!(
                     node.provider_type.as_str(),
-                    "codex" | "kiro" | "cursor" | "antigravity" | "custom"
+                    "kiro" | "cursor" | "custom"
                 ) {
                     return Err(
-                        "fallback provider must be codex, kiro, cursor, antigravity or custom"
+                        "fallback provider must be kiro, cursor or custom"
                     );
                 }
-                if matches!(node.provider_type.as_str(), "codex" | "kiro") {
+                if node.provider_type == "kiro" {
                     native_nodes += 1;
                     if !self.start_from_graph
                         || native_nodes > 1
@@ -611,7 +608,7 @@ mod tests {
         graph.start_from_graph = true;
         graph.stages[0].next = Some("native".into());
         graph.stages.push(serde_json::from_value(serde_json::json!({
-            "id":"native","name":"Codex","nodes":[{"id":"native-node","provider_type":"codex","models":[{"model":"*"}]}]
+            "id":"native","name":"Kiro","nodes":[{"id":"native-node","provider_type":"kiro","models":[{"model":"*"}]}]
         })).expect("native fixture"));
         graph.validate().expect("custom then native");
         let saved = serde_json::to_string(&graph).expect("serialize");
@@ -694,7 +691,7 @@ mod managed_tests {
             .routes[0];
         route.model = "cursor:grok-4.6".into();
         assert!(graph.validate().is_err(), "Grok Build cannot use a Cursor pin");
-        graph.stages[0].nodes[0].provider_type = "antigravity".into();
+        graph.stages[0].nodes[0].provider_type = "custom".into();
         assert!(graph.validate().is_err(), "wrong pool");
     }
 }

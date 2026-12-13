@@ -1,0 +1,23 @@
+[package]
+name = "llm-access-dispatch"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Read-optimized routing replica, invalidation and background reconciliation"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+arc-swap = { workspace = true }
+hashbrown = { workspace = true }
+lru = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+llm-access-kiro-cache = { path = "../llm-access-kiro-cache" }
+llm-access-store-model = { path = "../llm-access-store-model" }
+llm-access-core = { path = "../llm-access-core", default-features = false }

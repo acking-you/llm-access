@@ -77,7 +77,7 @@ jobs:
       - name: Install native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y protobuf-compiler unzip postgresql-client
+          sudo apt-get install -y protobuf-compiler unzip postgresql postgresql-client
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -108,52 +108,31 @@ jobs:
           CRATES: ${{ needs.changes.outputs.clippy_crates }}
         run: python3 -B scripts/ci_affected.py run-clippy
 
-      - name: Validate Neon CI configuration
-        env:
-          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
-          NEON_PROJECT_ID: ${{ vars.NEON_PROJECT_ID }}
+      - name: Check the gateway without optional providers or analytics
+        if: needs.changes.outputs.mode == 'all' || contains(format(' {0} ', needs.changes.outputs.test_crates), ' llm-access ')
         run: |
-          test -n "$NEON_API_KEY"
-          test -n "$NEON_PROJECT_ID"
+          set -euo pipefail
+          cargo tree -p llm-access --locked --no-default-features -e normal --prefix none > "$RUNNER_TEMP/gateway-deps"
+          if grep -E '^(duckdb|libduckdb-sys|llm-access-cursor-protocol) ' "$RUNNER_TEMP/gateway-deps"; then
+            echo "::error::An optional dependency entered the minimal gateway build"
+            exit 1
+          fi
+          cargo clippy --locked -p llm-access --no-default-features --all-targets --no-deps --jobs 4 -- -D warnings
 
-      - name: Compute Neon branch expiration
-        run: echo "NEON_BRANCH_EXPIRES_AT=$(date -u --date '+1 day' +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
-
-      - name: Create Neon test branch
-        id: create-neon-branch
-        uses: neondatabase/create-branch-action@v6
-        with:
-          project_id: ${{ vars.NEON_PROJECT_ID }}
-          api_key: ${{ secrets.NEON_API_KEY }}
-          branch_name: ci-${{ github.run_id }}-${{ github.run_attempt }}
-          database: llm_access_control
-          role: llm_access_owner
-          branch_type: schema-only
-          expires_at: ${{ env.NEON_BRANCH_EXPIRES_AT }}
-
-      - name: Export Neon test database URL
-        env:
-          DB_URL: ${{ steps.create-neon-branch.outputs.db_url }}
+      - name: Start isolated PostgreSQL for the migration and storage suite
         run: |
-          test -n "$DB_URL"
-          echo "::add-mask::$DB_URL"
-          printf 'TEST_POSTGRES_URL=%s\n' "$DB_URL" >> "$GITHUB_ENV"
-
-      # A schema-only branch copies current DDL but no migration ledger rows.
-      # Replay the full migration chain on an empty schema in this disposable
-      # branch, rather than replaying old seed INSERTs against newer constraints.
-      - name: Initialize empty schema in temporary Neon branch
-        env:
-          TEST_BRANCH_ID: ${{ steps.create-neon-branch.outputs.branch_id }}
-        run: |
-          test -n "$TEST_BRANCH_ID"
-          test -n "$TEST_POSTGRES_URL"
-          psql "$TEST_POSTGRES_URL" --no-psqlrc --set=ON_ERROR_STOP=1 <<'SQL'
-          BEGIN;
-          DROP SCHEMA public CASCADE;
-          CREATE SCHEMA public;
-          COMMIT;
-          SQL
+          set -euo pipefail
+          pg_bin="$(dirname "$(find /usr/lib/postgresql -type f -name pg_ctl | sort -Vr | head -1)")"
+          test -x "$pg_bin/initdb"
+          pg_root="$(mktemp -d "$RUNNER_TEMP/llm-postgres.XXXXXXXX")"
+          mkdir -m 700 "$pg_root/socket"
+          "$pg_bin/initdb" -D "$pg_root/data" --encoding=UTF8 --locale=C --auth-local=trust --auth-host=reject
+          "$pg_bin/pg_ctl" -D "$pg_root/data" -l "$pg_root/server.log" \
+            -o "-c listen_addresses='' -k $pg_root/socket -c unix_socket_permissions=0700" -w start
+          echo "TEST_PG_BIN=$pg_bin" >> "$GITHUB_ENV"
+          echo "TEST_PG_ROOT=$pg_root" >> "$GITHUB_ENV"
+          "$pg_bin/createdb" -h "$pg_root/socket" llmtest
+          echo "TEST_POSTGRES_URL=postgresql://localhost/llmtest?host=$pg_root/socket&sslmode=disable" >> "$GITHUB_ENV"
 
       - name: Run tests for changed crates and dependents
         env:
@@ -163,13 +142,9 @@ jobs:
           test -n "$TEST_POSTGRES_URL"
           python3 -B scripts/ci_affected.py run-test
 
-      - name: Delete Neon test branch
-        if: always() && steps.create-neon-branch.outputs.branch_id != ''
-        uses: neondatabase/delete-branch-action@v3
-        with:
-          project_id: ${{ vars.NEON_PROJECT_ID }}
-          api_key: ${{ secrets.NEON_API_KEY }}
-          branch: ${{ steps.create-neon-branch.outputs.branch_id }}
+      - name: Stop isolated PostgreSQL
+        if: always() && env.TEST_PG_ROOT != ''
+        run: '"$TEST_PG_BIN/pg_ctl" -D "$TEST_PG_ROOT/data" -m fast -w stop'
 
   llm-access-frontend:
     name: llm-access frontend
@@ -205,8 +180,7 @@ jobs:
         working-directory: apps/llm-access-frontend
         run: |
           pnpm typecheck
-          pnpm test:runtime
-          pnpm test:usage
+          pnpm test
           pnpm build
 
       - name: Test OAuth inventory synchronization

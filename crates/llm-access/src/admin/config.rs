@@ -16,6 +16,9 @@ struct RuntimeConfigResponse {
 }
 
 fn runtime_config_response(mut config: AdminRuntimeConfig) -> Response {
+    config
+        .moderation_fallback_additional_targets
+        .retain(|t| t.provider_type == "cursor");
     // Return the same resolved defaults used by dispatch, including new fields
     // absent from persisted JSON, so operators can edit or disable them.
     config.kiro_cache_policy_json =
@@ -125,6 +128,24 @@ pub(crate) async fn post_llm_gateway_config(
         Ok(config) => config,
         Err(_) => return internal_error("Failed to load llm gateway config").into_response(),
     };
+    if let Some(id) = request
+        .kiro_review_key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && Some(*id) != current.kiro_review_key_id.as_deref())
+    {
+        match state.admin_key_store.get_admin_key(id).await {
+            Ok(Some(key)) if key.id == id && key.is_kiro_reviewer() => {},
+            Ok(_) => {
+                return bad_request(
+                    "Choose an active private Kiro review key with moderation, logging, thinking \
+                     guard and auto-approval disabled",
+                )
+                .into_response()
+            },
+            Err(_) => return internal_error("Failed to validate Kiro reviewer").into_response(),
+        }
+    }
     let config = match apply_runtime_config_update(current, request) {
         Ok(config) => config,
         Err(response) => return response.into_response(),
@@ -191,113 +212,6 @@ pub(crate) fn apply_runtime_config_update(
         MAX_RUNTIME_ACCOUNT_FAILURE_RETRY_LIMIT,
     )?;
 
-    let codex_client_version = match request.codex_client_version.as_deref() {
-        Some(value) => normalize_codex_client_version(value)
-            .ok_or_else(|| bad_request("codex_client_version is invalid"))?,
-        None => current.codex_client_version,
-    };
-    let codex_upstream_error_cooldown_seconds = request
-        .codex_upstream_error_cooldown_seconds
-        .unwrap_or(current.codex_upstream_error_cooldown_seconds);
-    validate_range(
-        "codex_upstream_error_cooldown_seconds",
-        codex_upstream_error_cooldown_seconds,
-        MIN_RUNTIME_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS,
-        MAX_RUNTIME_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS,
-    )?;
-
-    let codex_status_refresh_min_interval_seconds = request
-        .codex_status_refresh_min_interval_seconds
-        .unwrap_or(current.codex_status_refresh_min_interval_seconds);
-    let codex_status_refresh_max_interval_seconds = request
-        .codex_status_refresh_max_interval_seconds
-        .unwrap_or(current.codex_status_refresh_max_interval_seconds);
-    validate_runtime_refresh_window(
-        codex_status_refresh_min_interval_seconds,
-        codex_status_refresh_max_interval_seconds,
-    )?;
-    let codex_status_account_jitter_max_seconds = request
-        .codex_status_account_jitter_max_seconds
-        .unwrap_or(current.codex_status_account_jitter_max_seconds);
-    validate_max(
-        "codex_status_account_jitter_max_seconds",
-        codex_status_account_jitter_max_seconds,
-        MAX_RUNTIME_STATUS_ACCOUNT_JITTER_SECONDS,
-    )?;
-    let codex_weight_free = request
-        .codex_weight_free
-        .unwrap_or(current.codex_weight_free);
-    let codex_weight_plus = request
-        .codex_weight_plus
-        .unwrap_or(current.codex_weight_plus);
-    let codex_weight_pro5x = request
-        .codex_weight_pro5x
-        .unwrap_or(current.codex_weight_pro5x);
-    let codex_weight_pro20x = request
-        .codex_weight_pro20x
-        .unwrap_or(current.codex_weight_pro20x);
-    validate_max("codex_weight_free", codex_weight_free, u64::MAX)?;
-    validate_max("codex_weight_plus", codex_weight_plus, u64::MAX)?;
-    validate_max("codex_weight_pro5x", codex_weight_pro5x, u64::MAX)?;
-    validate_max("codex_weight_pro20x", codex_weight_pro20x, u64::MAX)?;
-    let codex_usage_pre_subtraction_enabled = request
-        .codex_usage_pre_subtraction_enabled
-        .unwrap_or(current.codex_usage_pre_subtraction_enabled);
-    let codex_usage_pre_subtraction_tokens = request
-        .codex_usage_pre_subtraction_tokens
-        .unwrap_or(current.codex_usage_pre_subtraction_tokens);
-    validate_max(
-        "codex_usage_pre_subtraction_tokens",
-        codex_usage_pre_subtraction_tokens,
-        1_000_000,
-    )?;
-
-    let codex_session_affinity_enabled = request
-        .codex_session_affinity_enabled
-        .unwrap_or(current.codex_session_affinity_enabled);
-    let codex_session_affinity_max_entries = request
-        .codex_session_affinity_max_entries
-        .unwrap_or(current.codex_session_affinity_max_entries);
-    validate_max(
-        "codex_session_affinity_max_entries",
-        codex_session_affinity_max_entries,
-        MAX_RUNTIME_CODEX_AFFINITY_MAX_ENTRIES,
-    )?;
-    let codex_session_affinity_ttl_seconds = request
-        .codex_session_affinity_ttl_seconds
-        .unwrap_or(current.codex_session_affinity_ttl_seconds);
-    validate_max(
-        "codex_session_affinity_ttl_seconds",
-        codex_session_affinity_ttl_seconds,
-        MAX_RUNTIME_CODEX_AFFINITY_TTL_SECONDS,
-    )?;
-    let codex_fallback_affinity_enabled = request
-        .codex_fallback_affinity_enabled
-        .unwrap_or(current.codex_fallback_affinity_enabled);
-    let codex_fallback_affinity_ttl_seconds = request
-        .codex_fallback_affinity_ttl_seconds
-        .unwrap_or(current.codex_fallback_affinity_ttl_seconds);
-    validate_max(
-        "codex_fallback_affinity_ttl_seconds",
-        codex_fallback_affinity_ttl_seconds,
-        MAX_RUNTIME_CODEX_AFFINITY_TTL_SECONDS,
-    )?;
-    let codex_fallback_affinity_prefix_bytes = request
-        .codex_fallback_affinity_prefix_bytes
-        .unwrap_or(current.codex_fallback_affinity_prefix_bytes);
-    validate_max(
-        "codex_fallback_affinity_prefix_bytes",
-        codex_fallback_affinity_prefix_bytes,
-        MAX_RUNTIME_CODEX_FALLBACK_PREFIX_BYTES,
-    )?;
-    let codex_fallback_affinity_min_body_bytes = request
-        .codex_fallback_affinity_min_body_bytes
-        .unwrap_or(current.codex_fallback_affinity_min_body_bytes);
-    validate_max(
-        "codex_fallback_affinity_min_body_bytes",
-        codex_fallback_affinity_min_body_bytes,
-        MAX_RUNTIME_CODEX_FALLBACK_PREFIX_BYTES,
-    )?;
 
     let kiro_status_refresh_min_interval_seconds = request
         .kiro_status_refresh_min_interval_seconds
@@ -617,11 +531,11 @@ pub(crate) fn apply_runtime_config_update(
         kiro_cache_snapshot_max_anchor_entries,
         MAX_RUNTIME_KIRO_CACHE_SNAPSHOT_CAP,
     )?;
-    let kiro_thinking_guard_codex_key_id = request
-        .kiro_thinking_guard_codex_key_id
+    let kiro_review_key_id = request
+        .kiro_review_key_id
         .as_deref()
         .map(normalize_optional_string)
-        .unwrap_or(current.kiro_thinking_guard_codex_key_id);
+        .unwrap_or(current.kiro_review_key_id);
     let moderation_fallback_base_url = match request.moderation_fallback_base_url {
         Some(value) => normalize_moderation_fallback_base_url(&value)?,
         None => current.moderation_fallback_base_url,
@@ -643,14 +557,14 @@ pub(crate) fn apply_runtime_config_update(
     }
     let mut moderation_fallback_additional_targets = request
         .moderation_fallback_additional_targets
-        .unwrap_or(current.moderation_fallback_additional_targets);
+        .unwrap_or_else(||current.moderation_fallback_additional_targets.into_iter().filter(|t|t.provider_type=="cursor").collect());
     if moderation_fallback_additional_targets.len() > 8 {
         return Err(bad_request("moderation fallback supports at most 8 additional targets"));
     }
     for target in &mut moderation_fallback_additional_targets {
         target.provider_type = target.provider_type.trim().to_string();
-        if !matches!(target.provider_type.as_str(), "cursor" | "antigravity") {
-            return Err(bad_request("fallback target provider_type must be cursor or antigravity"));
+        if target.provider_type != "cursor" {
+            return Err(bad_request("fallback provider must be cursor"));
         }
         target.base_url = normalize_moderation_fallback_base_url(&target.base_url)?;
         target.model = target.model.trim().to_string();
@@ -710,24 +624,6 @@ pub(crate) fn apply_runtime_config_update(
         auth_cache_ttl_seconds,
         max_request_body_bytes,
         account_failure_retry_limit,
-        codex_client_version,
-        codex_upstream_error_cooldown_seconds,
-        codex_status_refresh_min_interval_seconds,
-        codex_status_refresh_max_interval_seconds,
-        codex_status_account_jitter_max_seconds,
-        codex_weight_free,
-        codex_weight_plus,
-        codex_weight_pro5x,
-        codex_weight_pro20x,
-        codex_usage_pre_subtraction_enabled,
-        codex_usage_pre_subtraction_tokens,
-        codex_session_affinity_enabled,
-        codex_session_affinity_max_entries,
-        codex_session_affinity_ttl_seconds,
-        codex_fallback_affinity_enabled,
-        codex_fallback_affinity_ttl_seconds,
-        codex_fallback_affinity_prefix_bytes,
-        codex_fallback_affinity_min_body_bytes,
         kiro_status_refresh_min_interval_seconds,
         kiro_status_refresh_max_interval_seconds,
         kiro_status_account_jitter_max_seconds,
@@ -770,7 +666,7 @@ pub(crate) fn apply_runtime_config_update(
         kiro_cache_snapshot_ttl_seconds,
         kiro_cache_snapshot_max_tokens,
         kiro_cache_snapshot_max_anchor_entries,
-        kiro_thinking_guard_codex_key_id,
+        kiro_review_key_id,
         moderation_fallback_base_url,
         moderation_fallback_api_key_configured: !moderation_fallback_api_key.is_empty(),
         moderation_fallback_api_key,
@@ -873,9 +769,9 @@ mod runtime_response_tests {
 
     fn additional_target() -> llm_access_core::store::ModerationFallbackTarget {
         llm_access_core::store::ModerationFallbackTarget {
-            provider_type: "antigravity".into(),
+            provider_type: "cursor".into(),
             base_url: "http://127.0.0.1:19095".into(),
-            model: "gemini-3.8-flash-tiered".into(),
+            model: "grok-4.6".into(),
             api_key: "additional-secret".into(),
         }
     }
@@ -906,7 +802,7 @@ mod runtime_response_tests {
                 value["moderation_fallback_additional_targets"][0]["api_key"],
                 "additional-secret"
             );
-            assert!(value.get("codex_client_version").is_some());
+            assert!(value.get("codex_client_version").is_none());
             assert!(value.get("config").is_none());
         }
     }
@@ -924,7 +820,6 @@ mod runtime_response_tests {
             })
             .expect("valid runtime fallback configuration");
         let config = apply_runtime_config_update(config, UpdateAdminRuntimeConfig {
-            codex_client_version: Some("0.155.1".into()),
             ..Default::default()
         })
         .expect("valid runtime fallback configuration");
@@ -973,7 +868,6 @@ mod runtime_response_tests {
             ..Default::default()
         };
         let updated = apply_runtime_config_update(current, UpdateAdminRuntimeConfig {
-            codex_client_version: Some("0.153.0".to_string()),
             ..Default::default()
         })
         .expect("update client version without changing the secret");

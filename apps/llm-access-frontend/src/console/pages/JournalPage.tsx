@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useConsoleLoad } from "../use-console-load";
+import { useCallback, useState } from "react";
 import {
   type Column,
   DataTable,
@@ -43,28 +44,17 @@ const EVENT_COLUMNS: Column[] = [
 export function JournalPage() {
   const [status, setStatus] = useState<JsonObject>({});
   const [preview, setPreview] = useState<JsonObject>({});
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<JsonObject | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [nextStatus, nextPreview] = await Promise.all([
-        gatewayApi.journalStatus(),
-        gatewayApi.journalPreview(50, 0),
-      ]);
-      setStatus(nextStatus);
-      setPreview(nextPreview);
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
-    }
+  const fetchPage = useCallback((signal: AbortSignal) => Promise.all([
+    gatewayApi.journalStatus(signal),
+    gatewayApi.journalPreview(50, 0, signal),
+  ]), []);
+  const applyPage = useCallback(([first, second]: [JsonObject, JsonObject]) => {
+    setStatus(first);
+    setPreview(second);
   }, []);
-
-  useEffect(() => void load(), [load]);
+  const { load, loading, error } = useConsoleLoad(fetchPage, applyPage);
 
   const worker = asObject(status.worker);
   const progress = numberValue(worker.progress_percent);

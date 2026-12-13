@@ -8,13 +8,18 @@ pub mod reader;
 pub mod recovery;
 pub mod retention;
 pub mod rollup;
+pub mod sink;
 pub mod state;
 pub mod status;
-pub mod wire;
-pub mod wire_rollup_v2;
-pub mod wire_rollup_v3;
-pub mod wire_usage_v2;
-pub mod wire_usage_v3;
+pub use llm_usage_wire::{wire, wire_rollup_v2};
+#[cfg(test)]
+mod wire_rollup_v2_tests;
+pub use llm_usage_wire::wire_rollup_v3;
+#[cfg(test)]
+mod wire_rollup_v3_tests;
+pub use llm_usage_wire::{wire_usage_v2, wire_usage_v3};
+#[cfg(test)]
+mod wire_usage_v3_tests;
 pub mod writer;
 pub mod writer_state;
 

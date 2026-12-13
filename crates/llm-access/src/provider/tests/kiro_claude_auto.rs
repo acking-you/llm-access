@@ -129,7 +129,6 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
             let state = super::super::ProviderState::new(
                 store.clone(),
                 Arc::new(StaticRouteStore {
-                    codex_route: codex_route_for_account("codex-a", "token"),
                     kiro_route: route,
                 }),
             );
@@ -179,7 +178,6 @@ async fn auto_mode_keeps_authentication_and_key_concurrency_limits() {
     let state = super::super::ProviderState::new(
         store.clone(),
         Arc::new(StaticRouteStore {
-            codex_route: codex_route_for_account("codex-a", "unused"),
             kiro_route: route,
         }),
     );

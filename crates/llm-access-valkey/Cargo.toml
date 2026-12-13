@@ -1,0 +1,20 @@
+[package]
+name = "llm-access-valkey"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared Valkey transport, TTLs, key namespaces and bounded change tracking"
+
+[lints]
+workspace = true
+
+[features]
+catalog = []
+
+[dependencies]
+anyhow = { workspace = true }
+redis = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }

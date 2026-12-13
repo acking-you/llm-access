@@ -1,14 +1,16 @@
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use llm_access_core::store::ManagedAccountProvider;
-use llm_access_managed_protocol::provider::*;
+use llm_access_managed_protocol::provider::{
+    ManagedAccountPoolError, ManagedCredential, ManagedRequestContext, ManagedRequestLease,
+    ManagedRequestMetadata, ManagedRouteMetadata, NativeProvider, RequestContext,
+};
 
 struct BusyPool {
     attempts: Mutex<Vec<String>>,
 }
-#[async_trait]
-impl ManagedAccountPool for BusyPool {
+
+impl llm_access_managed_protocol::provider::NativeManagedAccountPool for BusyPool {
     fn model_catalog(&self, _: &str) -> Option<Arc<[String]>> {
         None
     }
@@ -20,7 +22,6 @@ impl ManagedAccountPool for BusyPool {
                 access_token: "expired".into(),
                 refresh_token: None,
                 api_key: None,
-                grok_bot_inference_renewal_credential: None,
                 expires_at_ms: Some(0),
                 issuer: None,
                 client_id: None,
@@ -57,15 +58,9 @@ impl ManagedAccountPool for BusyPool {
 }
 
 #[tokio::test]
-async fn busy_accounts_do_not_hide_the_next_available_account_in_either_channel() {
-    let providers: Vec<(Box<dyn Provider>, &str)> = vec![
-        (Box::new(llm_access_cursor_protocol::providers::grok::GrokProvider::new()), "grok-4.6"),
-        (
-            Box::new(llm_access_antigravity_protocol::AntigravityProvider::new()),
-            "gemini-3.8-flash-tiered",
-        ),
-    ];
-    for (provider, model) in providers {
+async fn busy_accounts_do_not_hide_the_next_available_account() {
+    let provider = llm_access_cursor_protocol::providers::grok::GrokProvider::new();
+    let model = "grok-4.6";
         let pool = Arc::new(BusyPool {
             attempts: Mutex::new(Vec::new()),
         });
@@ -106,5 +101,4 @@ async fn busy_accounts_do_not_hide_the_next_available_account_in_either_channel(
             axum::http::StatusCode::UNAUTHORIZED,
             "expired test credential"
         );
-    }
 }

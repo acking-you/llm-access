@@ -1,5 +1,5 @@
 use llm_access_core::store::{
-    AccountScope, AdminKeyPatch, ManagedAccountProvider, ManagedAccountStore, NewAdminKey,
+    native::ManagedAccountStore, AccountScope, AdminKeyPatch, ManagedAccountProvider, NewAdminKey,
     NewManagedAccount,
 };
 
@@ -87,8 +87,7 @@ async fn opencode_control_plane_is_isolated_and_usage_is_counted_once() {
         kiro_claude_auto_approve_enabled: false,
         kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
@@ -108,10 +107,10 @@ async fn opencode_control_plane_is_isolated_and_usage_is_counted_once() {
         .await
         .expect("get")
         .expect("review key")
-        .codex_fallback;
+        .fallback;
     fallback.review_opencode_key_id = Some("opencode-test-key".into());
     repo.patch_admin_key("key-1", AdminKeyPatch {
-        codex_fallback: Some(fallback.clone()),
+        fallback: Some(fallback.clone()),
         updated_at_ms: 3,
         ..Default::default()
     })
@@ -127,7 +126,7 @@ async fn opencode_control_plane_is_isolated_and_usage_is_counted_once() {
             .await
             .expect("auth")
             .expect("review key")
-            .codex_fallback,
+            .fallback,
         fallback
     );
     let row = sqlx_core::query::query(

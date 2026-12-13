@@ -1,4 +1,4 @@
-//! Reusable custom-service connections for the Codex routing canvas.
+//! Custom services for Kiro routing policies.
 use serde_json::json;
 
 use super::*;
@@ -97,7 +97,7 @@ pub(crate) async fn probe_fallback_models(
 
 pub(super) async fn validate_graph_services(
     state: &HttpState,
-    policy: &core_store::CodexFallbackConfig,
+    policy: &core_store::FallbackConfig,
 ) -> Result<(), AdminHttpError> {
     if let Some(key_id) = policy.review_opencode_key_id.as_deref() {
         let key = state
@@ -106,38 +106,10 @@ pub(super) async fn validate_graph_services(
             .await
             .map_err(|_| internal_error("Failed to validate OpenCode review key"))?
             .ok_or_else(|| bad_request("OpenCode review key does not exist"))?;
-        if key.provider_type != core_store::PROVIDER_OPENCODE
-            || key.status != KEY_STATUS_ACTIVE
-            || key.public_visible
-            || key.moderation_enabled
-            || key.codex_full_request_logging_enabled
-            || key.kiro_full_request_logging_enabled
-        {
+        if !key.is_opencode_reviewer() {
             return Err(bad_request(
                 "OpenCode review key must be active and private, with moderation and request \
                  logging disabled",
-            ));
-        }
-    }
-    if let Some(key_id) = policy.review_kiro_key_id.as_deref() {
-        let key = state
-            .admin_key_store
-            .get_admin_key(key_id)
-            .await
-            .map_err(|_| internal_error("Failed to validate Kiro review key"))?
-            .ok_or_else(|| bad_request("Kiro review key does not exist"))?;
-        if key.provider_type != PROVIDER_KIRO
-            || key.status != KEY_STATUS_ACTIVE
-            || key.public_visible
-        {
-            return Err(bad_request("Kiro review key must be active and private"));
-        }
-        if key.moderation_enabled
-            || key.kiro_thinking_guard_enabled
-            || key.kiro_claude_auto_approve_enabled
-        {
-            return Err(bad_request(
-                "Kiro review key must not enable nested moderation or synthetic approvals",
             ));
         }
     }
@@ -176,8 +148,8 @@ pub(crate) async fn probe_managed_fallback_models(
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
     }
-    if !matches!(provider.as_str(), "cursor" | "antigravity") {
-        return bad_request("Managed provider must be cursor or antigravity").into_response();
+    if provider != "cursor" {
+        return bad_request("Managed provider must be cursor").into_response();
     }
     let config = match state.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => config,
@@ -199,14 +171,10 @@ pub(crate) async fn probe_managed_fallback_models(
         .iter()
         .filter_map(|row| {
             let model = row.get("id")?.as_str()?;
-            let owner = if provider == "antigravity" {
-                "antigravity"
-            } else {
-                row.get("owned_by")?.as_str()?
-            };
+            let owner=row.get("owned_by")?.as_str()?;
             (!model.is_empty()
                 && model.len() <= 200
-                && matches!(owner, "cursor" | "grok" | "grok_bot" | "antigravity"))
+                && matches!(owner, "cursor" | "grok"))
             .then_some((owner, model))
         })
         .collect();

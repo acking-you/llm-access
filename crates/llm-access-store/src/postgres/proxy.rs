@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    self as core_store, default_proxy_bindings, AdminLegacyKiroProxyMigration, AdminProxyBinding,
-    AdminProxyConfig, AdminProxyConfigPatch, AdminProxyEndpointCheckUpdate, AdminProxyStore,
-    AdminProxyTrafficSnapshot, NewAdminProxyConfig, ProxyTrafficTotals,
+    self as core_store, default_proxy_bindings, native::AdminProxyStore,
+    AdminLegacyKiroProxyMigration, AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch,
+    AdminProxyEndpointCheckUpdate, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
+    ProxyTrafficTotals,
 };
 
 use super::{
@@ -346,12 +346,10 @@ impl PostgresControlRepository {
             .await
             .context("patch postgres proxy config node override")?;
         self.invalidate_proxy_metadata_cache().await;
-        self.invalidate_all_account_views_for_provider(core_store::PROVIDER_CODEX)
-            .await;
+
         self.invalidate_all_account_views_for_provider(core_store::PROVIDER_KIRO)
             .await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
+
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
         self.get_admin_proxy_config_row(proxy_id).await
@@ -474,7 +472,6 @@ impl PostgresControlRepository {
         })
     }
 }
-#[async_trait]
 impl AdminProxyStore for PostgresControlRepository {
     async fn list_admin_proxy_configs(&self) -> anyhow::Result<Vec<AdminProxyConfig>> {
         self.load_admin_proxy_configs_cached().await
@@ -515,8 +512,7 @@ impl AdminProxyStore for PostgresControlRepository {
             .await
             .context("create postgres proxy config")?;
         self.invalidate_proxy_metadata_cache().await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
+
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
         self.get_admin_proxy_config_row(&proxy.id)
@@ -573,12 +569,10 @@ impl AdminProxyStore for PostgresControlRepository {
             .await
             .context("patch postgres proxy config")?;
         self.invalidate_proxy_metadata_cache().await;
-        self.invalidate_all_account_views_for_provider(core_store::PROVIDER_CODEX)
-            .await;
+
         self.invalidate_all_account_views_for_provider(core_store::PROVIDER_KIRO)
             .await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
+
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
         self.get_admin_proxy_config_row(proxy_id).await
@@ -588,10 +582,7 @@ impl AdminProxyStore for PostgresControlRepository {
         &self,
         update: AdminProxyEndpointCheckUpdate,
     ) -> anyhow::Result<Option<AdminProxyConfig>> {
-        if update.provider_type != core_store::PROVIDER_CODEX
-            && update.provider_type != core_store::PROVIDER_KIRO
-            && update.provider_type != core_store::PROVIDER_CURSOR
-        {
+        if !core_store::PROXY_PROVIDERS.contains(&update.provider_type.as_str()) {
             anyhow::bail!("unsupported proxy endpoint check provider `{}`", update.provider_type);
         }
         if self
@@ -707,12 +698,10 @@ impl AdminProxyStore for PostgresControlRepository {
             .await
             .context("delete postgres proxy config")?;
         self.invalidate_proxy_metadata_cache().await;
-        self.invalidate_all_account_views_for_provider(core_store::PROVIDER_CODEX)
-            .await;
+
         self.invalidate_all_account_views_for_provider(core_store::PROVIDER_KIRO)
             .await;
-        self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
+
         self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
             .await;
         Ok(Some(proxy))
@@ -736,12 +725,10 @@ impl AdminProxyStore for PostgresControlRepository {
                 .await
                 .context("reset postgres proxy config node override")?;
             self.invalidate_proxy_metadata_cache().await;
-            self.invalidate_all_account_views_for_provider(core_store::PROVIDER_CODEX)
-                .await;
+
             self.invalidate_all_account_views_for_provider(core_store::PROVIDER_KIRO)
                 .await;
-            self.bump_dispatch_generation(core_store::PROVIDER_CODEX)
-                .await;
+
             self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
                 .await;
         }
@@ -750,12 +737,7 @@ impl AdminProxyStore for PostgresControlRepository {
 
     async fn list_admin_proxy_bindings(&self) -> anyhow::Result<Vec<AdminProxyBinding>> {
         let mut bindings = Vec::new();
-        for provider in [
-            core_store::PROVIDER_CODEX,
-            core_store::PROVIDER_KIRO,
-            core_store::PROVIDER_CURSOR,
-            core_store::PROVIDER_ANTIGRAVITY,
-        ] {
+        for provider in core_store::PROXY_PROVIDERS {
             bindings.push(self.load_admin_proxy_binding_cached(provider).await?);
         }
         Ok(bindings)
@@ -767,6 +749,10 @@ impl AdminProxyStore for PostgresControlRepository {
         proxy_config_id: Option<String>,
     ) -> anyhow::Result<AdminProxyBinding> {
         self.ensure_connection_alive()?;
+        anyhow::ensure!(
+            core_store::PROXY_PROVIDERS.contains(&provider_type),
+            "unsupported proxy provider `{provider_type}`"
+        );
         match proxy_config_id {
             Some(proxy_config_id) => {
                 self.client

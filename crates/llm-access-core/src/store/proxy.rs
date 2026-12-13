@@ -3,10 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    usage::ProxyTrafficTotals, PROVIDER_ANTIGRAVITY, PROVIDER_CODEX, PROVIDER_CURSOR,
-    PROVIDER_KIRO, PROVIDER_OPENCODE,
-};
+use super::{usage::ProxyTrafficTotals, PROVIDER_CURSOR, PROVIDER_KIRO, PROVIDER_OPENCODE};
 
 /// Admin-facing projection of one reusable upstream proxy config.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,9 +36,6 @@ pub struct AdminProxyConfig {
     /// Whether this caller may edit slot metadata such as name/create/delete.
     #[serde(default)]
     pub can_edit_slot_metadata: bool,
-    /// Latest Codex endpoint check observed from this node scope.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_codex_check: Option<AdminProxyEndpointCheck>,
     /// Latest Kiro endpoint check observed from this node scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_kiro_check: Option<AdminProxyEndpointCheck>,
@@ -166,9 +160,11 @@ pub struct AdminProxyBinding {
     pub error_message: Option<String>,
 }
 
+/// Proxy bindings supported by the gateway and its administration UI.
+pub const PROXY_PROVIDERS: [&str; 3] = [PROVIDER_KIRO, PROVIDER_CURSOR, PROVIDER_OPENCODE];
 /// Return the default unbound proxy binding views for supported providers.
 pub fn default_proxy_bindings() -> Vec<AdminProxyBinding> {
-    [PROVIDER_CODEX, PROVIDER_KIRO, PROVIDER_CURSOR, PROVIDER_ANTIGRAVITY, PROVIDER_OPENCODE]
+    PROXY_PROVIDERS
         .into_iter()
         .map(default_proxy_binding)
         .collect()
@@ -208,7 +204,6 @@ mod tests {
             effective_source: "core".to_string(),
             has_node_override: false,
             can_edit_slot_metadata: true,
-            latest_codex_check: None,
             latest_kiro_check: None,
             latest_cursor_check: None,
             latest_opencode_check: None,

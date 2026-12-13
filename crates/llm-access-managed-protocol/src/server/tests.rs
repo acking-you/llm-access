@@ -534,10 +534,10 @@ mod request_memory_tests {
         }
     }
     struct ProbeProvider(Arc<AtomicBool>);
-    #[async_trait::async_trait]
-    impl Provider for ProbeProvider {
+
+    impl crate::provider::NativeProvider for ProbeProvider {
         fn name(&self) -> &'static str {
-            "antigravity"
+            "probe"
         }
         fn supported_models(&self) -> Vec<String> {
             vec!["gemini-3-flash".into()]
@@ -564,7 +564,7 @@ mod request_memory_tests {
             body: MessagesRequest,
             ctx: RequestContext,
         ) -> axum::response::Response {
-            self.handle_messages(body, ctx).await
+            crate::provider::NativeProvider::handle_messages(self, body, ctx).await
         }
     }
     struct Registry(Arc<dyn Provider>);
@@ -573,7 +573,7 @@ mod request_memory_tests {
             Some(self.0.clone())
         }
         fn all_supported_models(&self) -> Vec<(String, String)> {
-            vec![("gemini-3-flash".into(), "antigravity".into())]
+            vec![("gemini-3-flash".into(), "probe".into())]
         }
         fn provider_for_model(&self, _model: &str) -> Option<Arc<dyn Provider>> {
             Some(self.0.clone())

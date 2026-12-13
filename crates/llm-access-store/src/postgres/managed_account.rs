@@ -1,13 +1,12 @@
 //! Scoped managed-account CRUD and request-route resolution.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     provider::RouteStrategy,
     store::{
-        self as core_store, AuthenticatedKey, ManagedAccount, ManagedAccountCredential,
-        ManagedAccountPatch, ManagedAccountProvider, ManagedAccountRoute, ManagedAccountSnapshot,
-        ManagedAccountStore, NewManagedAccount,
+        self as core_store, native::ManagedAccountStore, AuthenticatedKey, ManagedAccount,
+        ManagedAccountCredential, ManagedAccountPatch, ManagedAccountProvider, ManagedAccountRoute,
+        ManagedAccountSnapshot, NewManagedAccount,
     },
 };
 
@@ -157,7 +156,6 @@ impl PostgresControlRepository {
     }
 }
 
-#[async_trait]
 impl ManagedAccountStore for PostgresControlRepository {
     async fn list_managed_accounts(&self) -> anyhow::Result<Vec<ManagedAccount>> {
         Ok(self
@@ -184,13 +182,7 @@ impl ManagedAccountStore for PostgresControlRepository {
             return Ok(None);
         };
         let proxy_context = self
-            .load_provider_proxy_resolution_context(
-                if record.upstream_provider == ManagedAccountProvider::Antigravity {
-                    core_store::PROVIDER_ANTIGRAVITY
-                } else {
-                    core_store::PROVIDER_CURSOR
-                },
-            )
+            .load_provider_proxy_resolution_context(self.managed_account_scope.provider_type().as_storage_str())
             .await?;
         let proxy = resolve_provider_proxy_config_from_context(
             &record.proxy_mode,
@@ -397,7 +389,6 @@ impl PostgresControlRepository {
     ) -> anyhow::Result<Vec<ManagedAccountRoute>> {
         if ![
             core_store::PROVIDER_CURSOR,
-            core_store::PROVIDER_ANTIGRAVITY,
             core_store::PROVIDER_OPENCODE,
         ]
         .contains(&key.provider_type.as_str())
@@ -420,12 +411,7 @@ impl PostgresControlRepository {
                             account.upstream_provider,
                             core_store::ManagedAccountProvider::Cursor
                                 | core_store::ManagedAccountProvider::Grok
-                                | core_store::ManagedAccountProvider::GrokBot
                         ),
-                        core_store::PROVIDER_ANTIGRAVITY => {
-                            account.upstream_provider
-                                == core_store::ManagedAccountProvider::Antigravity
-                        },
                         core_store::PROVIDER_OPENCODE => {
                             account.upstream_provider
                                 == core_store::ManagedAccountProvider::Opencode

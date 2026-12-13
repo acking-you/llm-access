@@ -4,8 +4,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use llm_access_core::{
-    provider::{ProtocolFamily, ProviderType},
-    store::{AdminRuntimeConfig, AuthenticatedKey, KEY_STATUS_ACTIVE, PROVIDER_KIRO},
+    store::{AdminRuntimeConfig, AuthenticatedKey},
     usage::UsageEvent,
 };
 use serde::Serialize;
@@ -17,8 +16,7 @@ use super::{
     kiro_usage::kiro_usage_event_from_meta,
     limiter::try_acquire_key_permit,
     route_selection::{select_kiro_route_with_account_permit, KiroSelectionPolicy},
-    structured_review::{review_model, StructuredReviewPolicy, StructuredReviewRequest},
-    util::now_millis,
+    structured_review::{StructuredReviewPolicy, StructuredReviewRequest},
     LimitPermit, ProviderDispatchDeps, ProviderUsageMetadata, StructuredReviewKind,
 };
 
@@ -166,50 +164,8 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     };
 
     let setup = tokio::time::timeout_at(deadline, async {
-        let admin = input
-            .deps
-            .admin_key_store
-            .get_admin_key(&input.key_id)
-            .await
-            .map_err(|_| (503, "review_kiro_key_lookup_failed"))?
-            .ok_or((503, "review_kiro_key_missing"))?;
-        if admin.provider_type != PROVIDER_KIRO
-            || admin.status != KEY_STATUS_ACTIVE
-            || admin.public_visible
-            || admin.moderation_enabled
-            || admin.kiro_thinking_guard_enabled
-            || admin.kiro_claude_auto_approve_enabled
-        {
-            return Err((503, "review_kiro_key_invalid"));
-        }
-        let key = input
-            .deps
-            .independent_control_store
-            .authenticate_bearer_secret(&admin.secret)
-            .await
-            .map_err(|_| (503, "review_kiro_authentication_failed"))?
-            .ok_or((503, "review_kiro_authentication_failed"))?;
-        if key.key_id != input.key_id
-            || key.provider_type != PROVIDER_KIRO
-            || key.status != KEY_STATUS_ACTIVE
-            || key.kiro_thinking_guard_enabled
-            || key.kiro_claude_auto_approve_enabled
-        {
-            return Err((503, "review_kiro_key_invalid"));
-        }
-        if key.remaining_billable() <= 0 {
-            return Err((403, "review_kiro_quota_exhausted"));
-        }
-        if input.review_key.remaining_billable() <= 0 {
-            return Err((403, "review_key_quota_exhausted"));
-        }
+        let key = &input.review_key;
         let reservation = input
-            .deps
-            .independent_control_store
-            .reserve_usage_request_wait(0)
-            .await
-            .map_err(|_| (503, "review_kiro_usage_unavailable"))?;
-        let review_reservation = input
             .deps
             .independent_control_store
             .reserve_usage_request_wait(0)
@@ -218,7 +174,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         let routes = input
             .deps
             .route_store
-            .resolve_kiro_route_candidates(&key)
+            .resolve_kiro_route_candidates(key)
             .await
             .map_err(|_| (503, "review_kiro_route_lookup_failed"))?
             .routes;
@@ -226,13 +182,6 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         let multipliers =
             parse_kiro_billable_model_multipliers_json(&first.billable_model_multipliers_json)
                 .map_err(|_| (503, "review_kiro_pricing_invalid"))?;
-        let key_permit = try_acquire_key_permit(
-            &input.deps.request_limiter,
-            &key,
-            first.request_max_concurrency,
-            first.request_min_start_interval_ms,
-        )
-        .map_err(|_| (429, "review_kiro_key_limit"))?;
         let (route, account_permit) = select_kiro_route_with_account_permit(
             &input.deps.kiro_request_scheduler,
             &routes,
@@ -249,26 +198,20 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         .await
         .map_err(|_| (503, "review_kiro_account_unavailable"))?;
         Ok((
-            key,
             routes,
             route,
-            key_permit,
             account_permit,
             reservation,
-            review_reservation,
             multipliers,
         ))
     })
     .await;
 
     let (
-        key,
         routes,
         route,
-        _key_permit,
         _account_permit,
         reservation,
-        review_reservation,
         multipliers,
     ) = match setup.unwrap_or(Err((504, "review_kiro_timeout"))) {
         Ok(result) => result,
@@ -279,10 +222,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
             return KiroReviewOutcome::Failed(attempt);
         },
     };
-
-    // A structured review is an independent internal request. Keep the
-    // shared admission fail-closed and carry its slot into the old chain if
-    // the native node needs to fall back.
+    let key = &input.review_key;
     if !input.global_admitted {
         let admission =
             tokio::time::timeout_at(deadline, input.deps.global_request_limiter.admit())
@@ -333,24 +273,29 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         Err(DecisionError::Upstream) => Some("review_kiro_upstream_error"),
     };
     let mut meta = meta;
-    meta.routing_diagnostics_json = Some(
-        json!({
-            "special_request_type": input.kind.special_request_type(),
-            "review_id": input.review_id,
-            "source_key_id": input.source_key_id,
-            "review_key_id": input.review_key.key_id,
-            "review_opencode_attempt": input.opencode_attempt,
-            "review_kiro_attempts": usage.attempts,
-            "review_kiro_routing": usage.routing,
-        })
-        .to_string(),
-    );
+    let mut diagnostics = json!({
+        "special_request_type": input.kind.special_request_type(),
+        "review_id":input.review_id,
+        "source_key_id": input.source_key_id,
+        "review_key_id": key.key_id,
+        "review_opencode_attempt": input.opencode_attempt,
+        "review_kiro_attempts": usage.attempts,
+        "review_kiro_routing": usage.routing,
+    });
+    if let Ok(value) = &decision {
+        if let (Some(fields), Some(details)) =
+            (diagnostics.as_object_mut(), input.policy.decision_diagnostics(value).as_object())
+        {
+            fields.extend(details.clone());
+        }
+    }
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
     let mut event = UsageEvent {
         usage_missing: false,
         credit_usage_missing: false,
         error_class: attempt.error_class.map(str::to_string),
         ..kiro_usage_event_from_meta(
-            &key,
+            key,
             None,
             "/internal/kiro-review",
             Some(kiro_decision::MODEL.to_string()),
@@ -360,7 +305,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     };
     let accounted = kiro_decision::accounting::add_record_usage(
         &mut event,
-        &key,
+        key,
         &multipliers,
         &usage.attempts.iter().collect::<Vec<_>>(),
     );
@@ -391,52 +336,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         return KiroReviewOutcome::AccountingFailed;
     }
     match decision {
-        Ok(value) => {
-            // This request record belongs to the review key; its actual model
-            // usage is recorded only once, on the dedicated Kiro key above.
-            let mut diagnostics = json!({
-                "special_request_type": input.kind.special_request_type(),
-                "review_id": input.review_id,
-                "source_key_id": input.source_key_id,
-                "review_kiro_attempt": attempt,
-                "review_opencode_attempt": input.opencode_attempt,
-                "usage_accounted_on_kiro_key": true,
-                "billing_scope": "request",
-            });
-            if let (Some(target), Some(policy)) =
-                (diagnostics.as_object_mut(), input.policy.decision_diagnostics(&value).as_object())
-            {
-                target.extend(policy.clone());
-            }
-            let review_event = UsageEvent {
-                event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
-                created_at_ms: now_millis(),
-                provider_type: ProviderType::Codex,
-                protocol_family: ProtocolFamily::OpenAi,
-                key_id: input.review_key.key_id.clone(),
-                key_name: input.review_key.key_name.clone(),
-                request_method: "POST".into(),
-                request_url: "/v1/responses".into(),
-                endpoint: "/v1/responses".into(),
-                model: Some(review_model().into()),
-                mapped_model: Some(kiro_decision::MODEL.into()),
-                status_code: 200,
-                usage_missing: false,
-                credit_usage_missing: false,
-                routing_diagnostics_json: Some(diagnostics.to_string()),
-                ..UsageEvent::default()
-            };
-            if input
-                .deps
-                .independent_control_store
-                .apply_usage_rollup_reserved(review_event, review_reservation)
-                .await
-                .is_err()
-            {
-                return KiroReviewOutcome::AccountingFailed;
-            }
-            KiroReviewOutcome::Success(value)
-        },
+        Ok(value) => KiroReviewOutcome::Success(value),
         Err(_) => KiroReviewOutcome::Failed(attempt),
     }
 }

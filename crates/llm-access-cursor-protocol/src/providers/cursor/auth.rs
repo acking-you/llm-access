@@ -118,7 +118,6 @@ pub async fn refresh_managed_cursor_credential(
         access_token,
         refresh_token: rotated_refresh,
         api_key: credential.api_key,
-        grok_bot_inference_renewal_credential: credential.grok_bot_inference_renewal_credential,
         expires_at_ms,
         issuer: credential.issuer,
         client_id: credential.client_id,
@@ -148,7 +147,7 @@ async fn refresh_desktop_cursor_credential_at(
 ) -> anyhow::Result<Option<ManagedCredential>> {
     if !matches!(
         credential.upstream,
-        ManagedAccountProvider::Cursor | ManagedAccountProvider::GrokBot
+        ManagedAccountProvider::Cursor
     ) {
         anyhow::bail!("attempted Cursor Desktop refresh for a non-Cursor account");
     }
@@ -170,7 +169,7 @@ async fn refresh_desktop_cursor_credential_at(
         .post(format!("{}/oauth/token", base.trim_end_matches('/')))
         .header(
             "x-cursor-client-type",
-            if credential.upstream == ManagedAccountProvider::GrokBot { "sand" } else { "ide" },
+            "ide",
         )
         .json(&serde_json::json!({
             "grant_type": "refresh_token", "client_id": "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB",
@@ -193,11 +192,7 @@ async fn refresh_desktop_cursor_credential_at(
         .ok_or_else(|| anyhow::anyhow!("Cursor Desktop refresh returned no access token"))?;
     credential.expires_at_ms = token_expiry_ms(&access);
     // Desktop explicitly calls storeAccessRefreshToken(access_token, access_token).
-    credential.refresh_token = if credential.upstream == ManagedAccountProvider::GrokBot {
-        json_string(&response, &["refresh_token"]).or(credential.refresh_token)
-    } else {
-        Some(access.clone())
-    };
+    credential.refresh_token = Some(access.clone());
     credential.access_token = access;
     Ok(Some(credential))
 }
@@ -311,7 +306,6 @@ mod tests {
             access_token: "access".into(),
             refresh_token: Some("refresh".into()),
             api_key: None,
-            grok_bot_inference_renewal_credential: None,
             expires_at_ms: None,
             issuer: None,
             client_id: None,
@@ -340,13 +334,13 @@ mod bot_refresh_tests {
     use super::*;
 
     #[tokio::test]
-    async fn grok_bot_keeps_rotated_refresh_token_and_team_while_desktop_uses_access() {
+    async fn desktop_keeps_access_and_selected_team_after_refresh() {
         async fn token(
             State(rotate): State<bool>,
             headers: HeaderMap,
             Json(body): Json<Value>,
         ) -> Json<Value> {
-            assert!(matches!(headers["x-cursor-client-type"].to_str().unwrap(), "sand" | "ide"));
+            assert_eq!(headers["x-cursor-client-type"], "ide");
             assert_eq!(body["refresh_token"], "old-refresh");
             assert_eq!(body["client_id"], "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB");
             Json(if rotate {
@@ -368,7 +362,8 @@ mod bot_refresh_tests {
                 .await
                 .unwrap();
             });
-            for upstream in [ManagedAccountProvider::GrokBot, ManagedAccountProvider::Cursor] {
+            {
+                let upstream = ManagedAccountProvider::Cursor;
                 let credential = ManagedCredential {
                     upstream,
                     account_name: "refresh-test".into(),
@@ -376,7 +371,6 @@ mod bot_refresh_tests {
                     refresh_token: Some("old-refresh".into()),
                     selected_team_id: Some(42),
                     api_key: None,
-                    grok_bot_inference_renewal_credential: None,
                     expires_at_ms: None,
                     issuer: None,
                     client_id: None,
@@ -387,13 +381,7 @@ mod bot_refresh_tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(refreshed.selected_team_id, Some(42));
-                let expected = if upstream == ManagedAccountProvider::Cursor {
-                    "new-access"
-                } else if rotate {
-                    "new-refresh"
-                } else {
-                    "old-refresh"
-                };
+                let expected = "new-access";
                 assert_eq!(refreshed.refresh_token.as_deref(), Some(expected));
             }
             server.abort();

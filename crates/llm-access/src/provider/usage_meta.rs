@@ -6,13 +6,12 @@ use axum::{
     body::Bytes,
     http::{HeaderMap, Method, StatusCode},
 };
-use llm_access_codex::{
-    request::{
+use llm_access_core::{
+    headers::{
         extract_client_ip_from_headers, resolve_request_url_from_headers, serialize_headers_json,
     },
-    types::PreparedGatewayRequest,
+    usage::{UsageRetryDetails, UsageStreamDetails, UsageTiming},
 };
-use llm_access_core::usage::{UsageRetryDetails, UsageStreamDetails, UsageTiming};
 use serde_json::Value;
 
 use super::{
@@ -78,13 +77,11 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
-            structured_review_context: None,
             kiro_safeguard_usage: Vec::new(),
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
             kiro_model_fallback_header: None,
             kiro_upstream_request_id: None,
-            session_lease: None,
         }
     }
 
@@ -137,13 +134,11 @@ impl ProviderUsageMetadata {
             response_body: None,
             request_activity: None,
             activity_key_id: None,
-            structured_review_context: None,
             kiro_safeguard_usage: Vec::new(),
             kiro_safeguard_synthetic_usage: None,
             kiro_classifier_request: false,
             kiro_model_fallback_header: None,
             kiro_upstream_request_id: None,
-            session_lease: None,
         }
     }
 
@@ -178,11 +173,6 @@ impl ProviderUsageMetadata {
         }
     }
 
-    /// Mark this event as belonging to a permanently rejected Codex session
-    /// (the fatal `cyber_policy` strict-session block).
-    pub(super) fn mark_session_blocked(&mut self) {
-        self.session_blocked = true;
-    }
 
     pub(super) fn elapsed_ms(&self) -> i64 {
         self.started_at.elapsed().as_millis().min(i64::MAX as u128) as i64
@@ -194,11 +184,6 @@ impl ProviderUsageMetadata {
         self
     }
 
-    pub(super) fn with_declared_request_body(mut self, declared_len: u64, read_ms: i64) -> Self {
-        self.request_body_bytes = Some(i64::try_from(declared_len).unwrap_or(i64::MAX));
-        self.request_body_read_ms = Some(read_ms);
-        self
-    }
 
     pub(super) fn mark_pre_handler_done(&mut self, parse_ms: i64) {
         self.request_json_parse_ms = Some(parse_ms);
@@ -215,24 +200,6 @@ impl ProviderUsageMetadata {
         merge_routing_diagnostics_json(self, &timing.to_diagnostics_json());
     }
 
-    pub(super) fn record_codex_route_resolve(
-        &mut self,
-        timing: &llm_access_core::store::CodexRouteResolveTiming,
-    ) {
-        let combined = match self
-            .routing_diagnostics_json
-            .as_deref()
-            .and_then(llm_access_core::store::CodexRouteResolveTiming::from_diagnostics_json)
-        {
-            Some(mut previous) => {
-                previous.accumulate(timing);
-                previous
-            },
-            None => timing.clone(),
-        };
-        self.route_resolve_ms = Some(combined.total_ms);
-        merge_routing_diagnostics_json(self, &combined.to_diagnostics_json());
-    }
 
     pub(super) fn mark_upstream_headers(&mut self) {
         self.upstream_headers_ms = Some(self.elapsed_ms());
@@ -438,9 +405,6 @@ pub async fn send_upstream_request(
         request.headers(),
     );
     meta.record_upstream_start();
-    if let Some(lease) = &meta.session_lease {
-        lease.mark_sent(Instant::now());
-    }
     if let Some(rpm_reservation) = rpm_reservation {
         rpm_reservation.commit();
     }
@@ -499,118 +463,14 @@ pub fn merge_routing_diagnostics_json(meta: &mut ProviderUsageMetadata, diagnost
     meta.routing_diagnostics_json = Some(Value::Object(merged).to_string());
 }
 
-/// Append one bounded structured diagnostic event without replacing routing
-/// timings or diagnostics captured by an earlier route attempt.
-pub fn append_routing_diagnostic_event(meta: &mut ProviderUsageMetadata, key: &str, event: Value) {
-    let mut diagnostics = meta
-        .routing_diagnostics_json
-        .as_deref()
-        .and_then(|value| serde_json::from_str::<Value>(value).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    let mut events = diagnostics
-        .remove(key)
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default();
-    // A single request should not be able to create unbounded usage metadata
-    // when an upstream keeps returning transient failures.
-    if events.len() < 64 {
-        events.push(event);
-    }
-    diagnostics.insert(key.to_string(), Value::Array(events));
-    meta.routing_diagnostics_json = Some(Value::Object(diagnostics).to_string());
-}
-pub fn capture_codex_account_installation_id(
-    meta: &mut ProviderUsageMetadata,
-    installation_id: &str,
-) {
-    merge_routing_diagnostics_json(
-        meta,
-        &serde_json::json!({
-            "codex_installation_id": installation_id,
-            "codex_installation_id_source": "account_managed",
-        })
-        .to_string(),
-    );
-}
-pub fn capture_codex_dispatch_request_json(
-    meta: &mut ProviderUsageMetadata,
-    client_body: &Bytes,
-    prepared: &PreparedGatewayRequest,
-) {
-    if meta.client_request_body_json.is_none() {
-        meta.client_request_body_json = Some(client_body.clone());
-    }
-    meta.upstream_request_body_json = Some(prepared.request_body.clone());
-}
-pub fn capture_codex_prepared_request_json(
-    meta: &mut ProviderUsageMetadata,
-    prepared: &PreparedGatewayRequest,
-) {
-    if meta.client_request_body_json.is_none() {
-        meta.client_request_body_json = Some(prepared.client_request_body_or_upstream().clone());
-    }
-    // The latest non-empty attempt wins. This is important for account-specific
-    // rewrites (including environment context) and stream preflight failover.
-    // A later call with the memory-trimmed streaming placeholder must not erase
-    // the body captured immediately before streaming began.
-    if !prepared.request_body.is_empty() {
-        meta.upstream_request_body_json = Some(prepared.request_body.clone());
+
+impl ProviderUsageMetadata {
+    pub(super) fn mark_session_blocked(&mut self) {
+        self.session_blocked = true;
     }
 }
-pub fn strip_codex_stream_request_bodies(
-    mut prepared: PreparedGatewayRequest,
-) -> PreparedGatewayRequest {
-    prepared.client_request_body = None;
-    prepared.request_body = Bytes::new();
-    prepared
-}
+
 pub fn captured_body_json(body: &Option<Bytes>) -> Option<llm_access_core::usage::UsageBody> {
     body.as_ref()
         .map(|bytes| llm_access_core::usage::UsageBody::from_bytes(bytes.clone()))
-}
-pub fn extract_model_from_json_body(body: &Bytes) -> Option<String> {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| value.get("model").cloned())
-        .and_then(|value| value.as_str().map(str::trim).map(str::to_string))
-        .filter(|value| !value.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use llm_access_core::store::CodexRouteResolveTiming;
-
-    use super::super::ProviderUsageMetadata;
-
-    #[test]
-    fn record_codex_route_resolve_accumulates_two_passes() {
-        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/responses");
-        meta.record_codex_route_resolve(&CodexRouteResolveTiming {
-            total_ms: 40,
-            candidate_count: 8,
-            route_fallback: true,
-            route_fallback_reason: "account_view_wait_timeout".to_string(),
-            route_fallback_ms: 12,
-            route_fallback_account_count: 10,
-            ..CodexRouteResolveTiming::default()
-        });
-        meta.record_codex_route_resolve(&CodexRouteResolveTiming {
-            total_ms: 5,
-            candidate_count: 6,
-            ..CodexRouteResolveTiming::default()
-        });
-        assert_eq!(meta.route_resolve_ms, Some(45));
-        let recorded = CodexRouteResolveTiming::from_diagnostics_json(
-            meta.routing_diagnostics_json
-                .as_deref()
-                .expect("diagnostics"),
-        )
-        .expect("codex resolve diagnostics");
-        assert_eq!(recorded.total_ms, 45);
-        assert_eq!(recorded.candidate_count, 6);
-        assert!(recorded.route_fallback);
-        assert_eq!(recorded.route_fallback_reason, "account_view_wait_timeout");
-        assert_eq!(recorded.route_fallback_ms, 12);
-    }
 }

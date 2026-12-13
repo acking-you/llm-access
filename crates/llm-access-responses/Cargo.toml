@@ -1,0 +1,18 @@
+[package]
+name = "llm-access-responses"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Messages to Responses conversion and usage accounting for gateway fallback services"
+
+[lints]
+workspace = true
+
+[dependencies]
+llm-access-sse = { path = "../llm-access-sse" }
+base64 = "0.22"
+bytes = { workspace = true }
+eventsource-stream = "0.2"
+http = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

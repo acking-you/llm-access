@@ -367,20 +367,20 @@ mod tests {
         let now = Instant::now();
 
         limiter
-            .try_reserve("codex:a", 2, now)
+            .try_reserve("kiro:a", 2, now)
             .expect("first reservation")
             .commit_at(now);
         limiter
-            .try_reserve("codex:a", 2, now)
+            .try_reserve("kiro:a", 2, now)
             .expect("second reservation")
             .commit_at(now);
         limiter
-            .try_reserve("codex:b", 2, now)
+            .try_reserve("kiro:b", 2, now)
             .expect("independent scope")
             .commit_at(now);
         assert_eq!(
             limiter
-                .try_reserve("codex:a", 2, now)
+                .try_reserve("kiro:a", 2, now)
                 .expect_err("third reservation must exceed the RPM limit"),
             RpmLimitRejection {
                 limit: 2,
@@ -444,27 +444,27 @@ mod tests {
         let limiter = RpmLimiter::default();
         let start = Instant::now();
         let pending = limiter
-            .try_reserve("codex:a", 1, start)
-            .expect("valid Codex regression fixture");
+            .try_reserve("kiro:a", 1, start)
+            .expect("valid Kiro regression fixture");
         let send = start + RPM_WINDOW * 2;
-        assert!(limiter.try_reserve("codex:a", 1, send).is_err());
+        assert!(limiter.try_reserve("kiro:a", 1, send).is_err());
         pending.commit_at(send);
         assert!(limiter
-            .try_reserve("codex:a", 1, send + RPM_WINDOW - Duration::from_millis(1))
+            .try_reserve("kiro:a", 1, send + RPM_WINDOW - Duration::from_millis(1))
             .is_err());
-        assert!(limiter.try_reserve("codex:a", 1, send + RPM_WINDOW).is_ok());
+        assert!(limiter.try_reserve("kiro:a", 1, send + RPM_WINDOW).is_ok());
     }
 
     #[test]
     fn rolls_back_an_uncommitted_reservation() {
         let limiter = RpmLimiter::default();
         let now = Instant::now();
-        let reservation = limiter.try_reserve("codex:a", 1, now).expect("reservation");
-        assert!(limiter.try_reserve("codex:a", 1, now).is_err());
+        let reservation = limiter.try_reserve("kiro:a", 1, now).expect("reservation");
+        assert!(limiter.try_reserve("kiro:a", 1, now).is_err());
 
         drop(reservation);
 
-        assert!(limiter.try_reserve("codex:a", 1, now).is_ok());
+        assert!(limiter.try_reserve("kiro:a", 1, now).is_ok());
     }
 
     #[test]
@@ -472,20 +472,20 @@ mod tests {
         let limiter = RpmLimiter::default();
         let now = Instant::now();
         let rolled_back = limiter
-            .try_reserve("codex:a", 2, now)
+            .try_reserve("kiro:a", 2, now)
             .expect("rollback reservation");
         limiter
-            .try_reserve("codex:a", 2, now)
+            .try_reserve("kiro:a", 2, now)
             .expect("committed reservation")
             .commit_at(now);
 
         drop(rolled_back);
 
         limiter
-            .try_reserve("codex:a", 2, now)
+            .try_reserve("kiro:a", 2, now)
             .expect("one slot should be free")
             .commit_at(now);
-        assert!(limiter.try_reserve("codex:a", 2, now).is_err());
+        assert!(limiter.try_reserve("kiro:a", 2, now).is_err());
     }
 
     #[test]

@@ -290,30 +290,16 @@ def self_test() -> None:
     store = classify(["crates/llm-access-store/src/request_cache.rs"])
     assert store.mode == "subset"
     assert store.clippy_crates == frozenset({"llm-access-store"})
-    assert store.test_crates == frozenset(
-        {
-            "llm-access",
-            "llm-access-ai-review",
-            "llm-access-antigravity",
-            "llm-access-codex-image",
-            "llm-access-cursor",
-            "llm-access-oauth",
-            "llm-access-opencode-gateway",
-            "llm-access-store",
-        }
-    )
-    codex = classify(["crates/llm-access-codex/src/request/mod.rs"])
-    assert codex.test_crates == frozenset(
-        {
-            "llm-access",
-            "llm-access-codex",
-            "llm-access-antigravity",
-            "llm-access-codex-image",
-            "llm-access-cursor",
-            "llm-access-oauth",
-            "llm-access-opencode-gateway",
-        }
-    )
+    assert {"llm-access", "llm-access-store", "llm-access-ai-review"} <= store.test_crates
+    assert "llm-access-kiro-wire" not in store.test_crates
+    for package, callers in [
+        ("llm-access-kiro-responses", {"llm-access"}),
+        ("llm-access-kiro-wire", {"llm-access-kiro", "llm-access-kiro-cache"}),
+        ("llm-usage-wire", {"llm-access-store", "llm-usage-journal"}),
+    ]:
+        plan = classify([f"crates/{package}/src/lib.rs"])
+        assert plan.mode == "subset" and plan.clippy_crates == {package}
+        assert {package, *callers} <= plan.test_crates
     print("affected-crate selector self-test passed")
 
 

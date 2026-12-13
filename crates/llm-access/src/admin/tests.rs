@@ -1,12 +1,11 @@
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 use super::*;
 
 #[test]
 fn normalize_model_token_price_preserves_four_rates() {
     let price = normalize_upsert_model_token_price(UpsertModelTokenPriceRequest {
-        provider_type: " codex ".to_string(),
-        model: " gpt-5.6-sol ".to_string(),
+        provider_type:  " kiro ".to_string(),
+        model: " claude-sonnet-4-6 ".to_string(),
         input_price_per_million_usd: 5.0,
         cached_input_price_per_million_usd: 0.5,
         cache_write_input_price_per_million_usd: 6.25,
@@ -14,8 +13,8 @@ fn normalize_model_token_price_preserves_four_rates() {
     })
     .expect("valid model price");
 
-    assert_eq!(price.provider_type, ProviderType::Codex);
-    assert_eq!(price.model, "gpt-5.6-sol");
+    assert_eq!(price.provider_type, ProviderType::Kiro);
+    assert_eq!(price.model, "claude-sonnet-4-6");
     assert_eq!(price.input_price_per_million_usd, 5.0);
     assert_eq!(price.cached_input_price_per_million_usd, 0.5);
     assert_eq!(price.cache_write_input_price_per_million_usd, 6.25);
@@ -89,22 +88,6 @@ fn reset_credit_actor_fingerprint_never_contains_admin_secret() {
     );
 }
 
-#[test]
-fn reset_credit_client_ip_trusts_forwarded_headers_only_from_loopback_peer() {
-    let mut headers = HeaderMap::new();
-    headers.insert("x-forwarded-for", header::HeaderValue::from_static("198.51.100.40, 127.0.0.1"));
-
-    let remote_peer = "203.0.113.9:43210".parse::<SocketAddr>().expect("peer");
-    assert_eq!(reset_credit_client_ip(&headers, Some(remote_peer)).as_deref(), Some("203.0.113.9"));
-
-    let loopback_peer = "127.0.0.1:43210".parse::<SocketAddr>().expect("peer");
-    assert_eq!(
-        reset_credit_client_ip(&headers, Some(loopback_peer)).as_deref(),
-        Some("198.51.100.40")
-    );
-
-    assert_eq!(reset_credit_client_ip(&headers, None), None);
-}
 
 #[test]
 fn reset_credit_consume_access_requires_valid_token_or_loopback_socket_peer() {
@@ -142,57 +125,6 @@ fn reset_credit_consume_access_requires_valid_token_or_loopback_socket_peer() {
     .is_ok());
 }
 
-#[tokio::test]
-async fn reset_credit_terminal_error_response_preserves_replayed_flag() {
-    let response =
-        codex_reset_credit_service_error_response(ResetCreditConsumeServiceError::Upstream {
-            error: "Codex reset-credit upstream returned HTTP 400".to_string(),
-            replayed: true,
-            retryable: false,
-        });
-
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("response body");
-    let value: serde_json::Value = serde_json::from_slice(&body).expect("JSON response");
-    assert_eq!(value["replayed"], true);
-    assert_eq!(value["retryable"], false);
-}
-
-fn test_jwt(payload: serde_json::Value) -> String {
-    let encoded =
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("serialize test jwt payload"));
-    format!("header.{encoded}.sig")
-}
-
-fn sample_account_contribution_request(
-    requester_email: &str,
-) -> core_store::AdminAccountContributionRequest {
-    core_store::AdminAccountContributionRequest {
-        request_id: "req-1".to_string(),
-        account_name: "codex-alpha".to_string(),
-        account_id: Some("acct-alpha".to_string()),
-        id_token: "id-token".to_string(),
-        access_token: "access-token".to_string(),
-        refresh_token: "refresh-token".to_string(),
-        requester_email: requester_email.to_string(),
-        contributor_message: "thanks".to_string(),
-        github_id: Some("octocat".to_string()),
-        frontend_page_url: Some("https://example.com/llm-access".to_string()),
-        status: core_store::PUBLIC_ACCOUNT_CONTRIBUTION_STATUS_VALIDATED.to_string(),
-        client_ip: "127.0.0.1".to_string(),
-        ip_region: "Local".to_string(),
-        admin_note: None,
-        failure_reason: None,
-        imported_account_name: Some("codex-alpha".to_string()),
-        issued_key_id: Some("llm-key-1".to_string()),
-        issued_key_name: Some("contrib-req-1".to_string()),
-        created_at: 10,
-        updated_at: 10,
-        processed_at: Some(10),
-    }
-}
 
 fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
     PatchLlmGatewayKeyRequest {
@@ -215,20 +147,20 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
         request_min_start_interval_ms_unlimited: false,
         moderation_enabled: None,
         moderation_fallback_enabled: None,
-        codex_fallback: None,
+        fallback: None,
         cursor_cache_hit_rate_bps: None,
         reasoning_effort: None,
         reasoning_mode: None,
-        codex_fast_enabled: None,
-        codex_fast_mode: None,
-        codex_responses_lite_enabled: None,
-        codex_strip_encrypted_content: None,
-        codex_full_request_logging_enabled: None,
-        codex_account_rpm_exempt: None,
-        codex_strict_session_rejection_enabled: None,
-        codex_image_generation_enabled: None,
-        codex_image_standalone_generation_enabled: None,
-        codex_image_direct_generation_enabled: None,
+
+
+
+
+        full_request_logging_enabled: None,
+
+
+
+
+
         kiro_request_validation_enabled: None,
         kiro_cache_estimation_enabled: None,
         kiro_zero_cache_debug_enabled: None,
@@ -262,9 +194,6 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         usage_output_tokens: 0,
         usage_credit_total: 0.0,
         usage_credit_missing_events: 0,
-        codex_image_usage_tokens: 0,
-        codex_image_usage_missing_events: 0,
-        codex_image_last_used_at: None,
         remaining_billable: 1_000_000,
         last_used_at: None,
         created_at: 10,
@@ -281,20 +210,11 @@ fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey
         request_min_start_interval_ms: None,
         moderation_enabled: true,
         moderation_fallback_enabled: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
-        codex_fast_enabled: true,
-        codex_fast_mode: llm_access_core::store::CodexFastMode::Passthrough,
-        codex_responses_lite_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_full_request_logging_enabled: false,
-        codex_account_rpm_exempt: false,
-        codex_strict_session_rejection_enabled: false,
-        codex_image_generation_enabled: false,
-        codex_image_standalone_generation_enabled: false,
-        codex_image_direct_generation_enabled: false,
+        full_request_logging_enabled: false,
         kiro_request_validation_enabled: true,
         kiro_cache_estimation_enabled: true,
         kiro_zero_cache_debug_enabled: false,
@@ -551,17 +471,6 @@ fn normalize_key_patch_accepts_kiro_policy_fallback_settings() {
     assert_eq!(patch.kiro_policy_fallback_model.as_deref(), Some("claude-opus-4-6"));
 }
 
-#[test]
-fn normalize_key_patch_accepts_codex_full_request_logging_toggle() {
-    let mut request = empty_key_patch_request();
-    request.codex_full_request_logging_enabled = Some(true);
-    request.codex_account_rpm_exempt = Some(true);
-
-    let patch = normalize_key_patch(request).expect("Codex full request logging toggle");
-
-    assert_eq!(patch.codex_full_request_logging_enabled, Some(true));
-    assert_eq!(patch.codex_account_rpm_exempt, Some(true));
-}
 
 #[test]
 fn normalize_key_patch_accepts_moderation_toggle() {
@@ -618,148 +527,10 @@ fn kiro_auto_approval_defaults_off_and_is_patchable() {
     }
 }
 
-#[test]
-fn normalize_account_patch_accepts_auto_refresh_toggle() {
-    let patch = normalize_account_patch(PatchLlmGatewayAccountRequest {
-        installation_id: None,
-        regenerate_installation_id: false,
-        status: None,
-        route_weight_tier: None,
-        proxy_mode: None,
-        proxy_config_id: None,
-        map_gpt53_codex_to_spark: None,
-        auto_refresh_enabled: Some(false),
-        default_environment: None,
-        session_capacity: None,
-        auto_reset_rate_limit_enabled: Some(true),
-        auto_reset_rate_limit_threshold_percent: Some(3),
-        request_max_concurrency: None,
-        request_rpm_limit: None,
-        request_min_start_interval_ms: None,
-        request_max_concurrency_unlimited: false,
-        request_min_start_interval_ms_unlimited: false,
-        codex_image_generation_enabled: None,
-        codex_fast_enabled: None,
-        codex_image_generation_max_concurrency: None,
-    })
-    .expect("auto refresh toggle should be accepted");
 
-    assert_eq!(patch.auto_refresh_enabled, Some(false));
-    assert_eq!(patch.auto_reset_rate_limit_enabled, Some(true));
-    assert_eq!(patch.auto_reset_rate_limit_threshold_percent, Some(3));
-}
 
-#[test]
-fn normalize_account_patch_rejects_invalid_auto_reset_threshold() {
-    let result = normalize_account_patch(PatchLlmGatewayAccountRequest {
-        installation_id: None,
-        regenerate_installation_id: false,
-        status: None,
-        route_weight_tier: None,
-        proxy_mode: None,
-        proxy_config_id: None,
-        map_gpt53_codex_to_spark: None,
-        auto_refresh_enabled: None,
-        default_environment: None,
-        session_capacity: None,
-        auto_reset_rate_limit_enabled: Some(true),
-        auto_reset_rate_limit_threshold_percent: Some(101),
-        request_max_concurrency: None,
-        request_rpm_limit: None,
-        request_min_start_interval_ms: None,
-        request_max_concurrency_unlimited: false,
-        request_min_start_interval_ms_unlimited: false,
-        codex_image_generation_enabled: None,
-        codex_fast_enabled: None,
-        codex_image_generation_max_concurrency: None,
-    });
 
-    assert!(result.is_err());
-}
 
-#[test]
-fn normalize_account_patch_canonicalizes_or_regenerates_installation_id() {
-    let mut request: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
-        "installation_id": "F930DA16-C89F-4D3C-B5D0-58B50F5D71E8"
-    }))
-    .expect("patch request");
-    let patch = normalize_account_patch(request).expect("explicit installation id");
-    assert_eq!(patch.installation_id.as_deref(), Some("f930da16-c89f-4d3c-b5d0-58b50f5d71e8"));
-
-    request = serde_json::from_value(serde_json::json!({
-        "regenerate_installation_id": true
-    }))
-    .expect("patch request");
-    let patch = normalize_account_patch(request).expect("regenerated installation id");
-    let generated = uuid::Uuid::parse_str(
-        patch
-            .installation_id
-            .as_deref()
-            .expect("generated installation id"),
-    )
-    .expect("generated UUID");
-    assert_eq!(generated.get_version_num(), 4);
-}
-
-#[test]
-fn normalize_account_patch_distinguishes_environment_omit_replace_and_clear() {
-    let omitted: PatchLlmGatewayAccountRequest =
-        serde_json::from_value(serde_json::json!({})).expect("omitted environment patch");
-    assert_eq!(
-        normalize_account_patch(omitted)
-            .expect("omitted environment")
-            .default_environment,
-        None
-    );
-
-    let replacement: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
-        "default_environment": {
-            "version": 1,
-            "cwd": " /workspace/ws-abcd/source/ ",
-            "workspace_roots": ["/workspace/ws-abcd/"],
-            "shell": " bash ",
-            "timezone": "Asia/Singapore"
-        }
-    }))
-    .expect("replacement environment patch");
-    let replacement = normalize_account_patch(replacement)
-        .expect("replacement environment")
-        .default_environment
-        .expect("field should be present")
-        .expect("environment should not be cleared");
-    assert_eq!(replacement.cwd, "/workspace/ws-abcd/source");
-    assert_eq!(replacement.workspace_roots, ["/workspace/ws-abcd"]);
-    assert_eq!(replacement.shell, "bash");
-
-    let cleared: PatchLlmGatewayAccountRequest = serde_json::from_value(serde_json::json!({
-        "default_environment": null
-    }))
-    .expect("clear environment patch");
-    assert_eq!(
-        normalize_account_patch(cleared)
-            .expect("clear environment")
-            .default_environment,
-        Some(None)
-    );
-}
-
-#[test]
-fn generated_default_environment_uses_anonymous_unique_workspaces() {
-    let first = generate_codex_default_environment();
-    let second = generate_codex_default_environment();
-
-    assert!(first.cwd.starts_with("/workspace/ws-"));
-    assert_eq!(first.workspace_roots.as_slice(), std::slice::from_ref(&first.cwd));
-    assert_eq!(first.shell, "bash");
-    assert_eq!(first.timezone, "Asia/Singapore");
-    assert_ne!(first.cwd, second.cwd);
-    let suffix = first
-        .cwd
-        .strip_prefix("/workspace/ws-")
-        .expect("generated workspace prefix");
-    assert_eq!(suffix.len(), 32);
-    assert!(suffix.bytes().all(|byte| byte.is_ascii_hexdigit()));
-}
 
 #[test]
 fn effective_kiro_policy_merges_partial_override_with_global_policy() {
@@ -936,29 +707,6 @@ fn runtime_config_update_rejects_zero_usage_analytics_retention_days() {
     assert!(err.message.contains("usage_analytics_retention_days"));
 }
 
-#[test]
-fn runtime_config_update_accepts_codex_affinity_settings() {
-    let updated =
-        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            codex_session_affinity_enabled: Some(false),
-            codex_session_affinity_max_entries: Some(12_345),
-            codex_session_affinity_ttl_seconds: Some(7_200),
-            codex_fallback_affinity_enabled: Some(false),
-            codex_fallback_affinity_ttl_seconds: Some(900),
-            codex_fallback_affinity_prefix_bytes: Some(2_048),
-            codex_fallback_affinity_min_body_bytes: Some(64),
-            ..UpdateAdminRuntimeConfig::default()
-        })
-        .expect("codex affinity settings should be valid");
-
-    assert!(!updated.codex_session_affinity_enabled);
-    assert_eq!(updated.codex_session_affinity_max_entries, 12_345);
-    assert_eq!(updated.codex_session_affinity_ttl_seconds, 7_200);
-    assert!(!updated.codex_fallback_affinity_enabled);
-    assert_eq!(updated.codex_fallback_affinity_ttl_seconds, 900);
-    assert_eq!(updated.codex_fallback_affinity_prefix_bytes, 2_048);
-    assert_eq!(updated.codex_fallback_affinity_min_body_bytes, 64);
-}
 
 #[test]
 fn runtime_config_update_accepts_moderation_fallback_target_and_secret() {
@@ -992,44 +740,18 @@ fn runtime_config_update_rejects_moderation_fallback_url_with_path() {
         .contains("without credentials, path, query, or fragment"));
 }
 
-#[test]
-fn runtime_config_update_accepts_codex_upstream_error_cooldown() {
-    let updated =
-        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            codex_upstream_error_cooldown_seconds: Some(1_800),
-            ..UpdateAdminRuntimeConfig::default()
-        })
-        .expect("codex upstream error cooldown should be valid");
 
-    assert_eq!(updated.codex_upstream_error_cooldown_seconds, 1_800);
-}
-
-#[test]
-fn runtime_config_update_accepts_zero_codex_upstream_error_cooldown() {
-    let updated =
-        apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            codex_upstream_error_cooldown_seconds: Some(0),
-            ..UpdateAdminRuntimeConfig::default()
-        })
-        .expect("zero codex upstream error cooldown should be valid");
-
-    assert_eq!(updated.codex_upstream_error_cooldown_seconds, 0);
-}
 
 #[test]
 fn runtime_config_update_accepts_30_second_status_refresh_floor() {
     let updated =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            codex_status_refresh_min_interval_seconds: Some(30),
-            codex_status_refresh_max_interval_seconds: Some(240),
             kiro_status_refresh_min_interval_seconds: Some(30),
             kiro_status_refresh_max_interval_seconds: Some(240),
             ..UpdateAdminRuntimeConfig::default()
         })
         .expect("30 second status refresh floor should be accepted");
 
-    assert_eq!(updated.codex_status_refresh_min_interval_seconds, 30);
-    assert_eq!(updated.codex_status_refresh_max_interval_seconds, 240);
     assert_eq!(updated.kiro_status_refresh_min_interval_seconds, 30);
     assert_eq!(updated.kiro_status_refresh_max_interval_seconds, 240);
 }
@@ -1038,8 +760,8 @@ fn runtime_config_update_accepts_30_second_status_refresh_floor() {
 fn runtime_config_update_rejects_status_refresh_below_30_seconds() {
     let error =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            codex_status_refresh_min_interval_seconds: Some(29),
-            codex_status_refresh_max_interval_seconds: Some(240),
+            kiro_status_refresh_min_interval_seconds: Some(29),
+            kiro_status_refresh_max_interval_seconds: Some(240),
             ..UpdateAdminRuntimeConfig::default()
         })
         .expect_err("status refresh below 30 seconds should be rejected");
@@ -1199,14 +921,14 @@ fn runtime_config_update_accepts_thinking_guard_config() {
     keywords.insert("kiro_environment_probe".to_string(), vec!["kiro".to_string()]);
     let updated =
         apply_runtime_config_update(AdminRuntimeConfig::default(), UpdateAdminRuntimeConfig {
-            kiro_thinking_guard_codex_key_id: Some(" review-key ".to_string()),
+            kiro_review_key_id: Some(" review-key ".to_string()),
             kiro_thinking_guard_keywords: Some(keywords.clone()),
             kiro_thinking_guard_timeout_ms: Some(15_000),
             ..UpdateAdminRuntimeConfig::default()
         })
         .expect("thinking guard config should be valid");
 
-    assert_eq!(updated.kiro_thinking_guard_codex_key_id.as_deref(), Some("review-key"));
+    assert_eq!(updated.kiro_review_key_id.as_deref(), Some("review-key"));
     assert_eq!(updated.kiro_thinking_guard_keywords, keywords);
     assert_eq!(updated.kiro_thinking_guard_timeout_ms, 15_000);
 }
@@ -1422,419 +1144,20 @@ fn proxy_traffic_refresh_query_uses_retained_window_capped_at_30d() {
     assert_eq!(capped.start_ms, aligned_end_ms - 30 * 24 * 60 * 60 * 1000);
 }
 
-#[test]
-fn admin_codex_accounts_include_cached_rate_limits_and_usage_errors() {
-    let accounts = vec![core_store::AdminCodexAccount {
-        rate_limit_buckets: Vec::new(),
-        subscription: None,
-        name: "alpha".to_string(),
-        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
-        status: "active".to_string(),
-        account_id: Some("acct-alpha".to_string()),
-        email: Some("alpha@example.com".to_string()),
-        plan_type: None,
-        route_weight_tier: "auto".to_string(),
-        primary_remaining_percent: None,
-        secondary_remaining_percent: None,
-        rate_limit_reset_credits_available: None,
-        auto_reset_rate_limit_enabled: false,
-        auto_reset_rate_limit_threshold_percent:
-            core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-        map_gpt53_codex_to_spark: false,
-        auto_refresh_enabled: true,
-        default_environment: None,
-        session_capacity: Default::default(),
-        request_max_concurrency: Some(3),
-        request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-        request_min_start_interval_ms: Some(1000),
-        codex_image_generation_enabled: false,
-        codex_fast_enabled: false,
-        codex_image_generation_max_concurrency:
-            core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-        proxy_mode: "inherit".to_string(),
-        proxy_config_id: None,
-        effective_proxy_source: "binding".to_string(),
-        effective_proxy_url: Some("http://127.0.0.1:11118".to_string()),
-        effective_proxy_config_name: Some("us-home1".to_string()),
-        last_refresh: Some(900),
-        access_token_expires_at: Some(1_800),
-        auth_refresh_error_message: None,
-        last_usage_checked_at: None,
-        last_usage_success_at: None,
-        usage_error_message: None,
-    }];
-    let status = core_store::CodexRateLimitStatus {
-        status: "degraded".to_string(),
-        refresh_interval_seconds: 300,
-        last_checked_at: Some(1200),
-        last_success_at: Some(1100),
-        source_url: "https://chatgpt.com/backend-api/wham/usage".to_string(),
-        error_message: None,
-        accounts: vec![core_store::CodexPublicAccountStatus {
-            name: "alpha".to_string(),
-            status: "active".to_string(),
-            plan_type: Some("Pro".to_string()),
-            primary_remaining_percent: Some(62.0),
-            secondary_remaining_percent: Some(39.0),
-            rate_limit_reset_credits_available: Some(4),
-            last_usage_checked_at: Some(1200),
-            last_usage_success_at: Some(1100),
-            usage_error_message: Some("upstream 503".to_string()),
-        }],
-        buckets: Vec::new(),
-    };
 
-    let accounts = apply_cached_codex_status_to_admin_accounts(accounts, Some(status));
 
-    assert_eq!(accounts[0].plan_type.as_deref(), Some("Pro"));
-    assert_eq!(accounts[0].primary_remaining_percent, Some(62.0));
-    assert_eq!(accounts[0].secondary_remaining_percent, Some(39.0));
-    assert_eq!(accounts[0].last_refresh, Some(900));
-    assert_eq!(accounts[0].last_usage_checked_at, Some(1200));
-    assert_eq!(accounts[0].last_usage_success_at, Some(1100));
-    assert_eq!(accounts[0].rate_limit_reset_credits_available, Some(4));
-    assert_eq!(accounts[0].usage_error_message.as_deref(), Some("upstream 503"));
-}
 
-#[test]
-fn disabled_admin_codex_accounts_keep_cached_rate_limits() {
-    let accounts = vec![core_store::AdminCodexAccount {
-        rate_limit_buckets: Vec::new(),
-        subscription: None,
-        name: "alpha".to_string(),
-        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
-        status: "disabled".to_string(),
-        account_id: Some("acct-alpha".to_string()),
-        email: Some("alpha@example.com".to_string()),
-        plan_type: None,
-        route_weight_tier: "auto".to_string(),
-        primary_remaining_percent: None,
-        secondary_remaining_percent: None,
-        rate_limit_reset_credits_available: None,
-        auto_reset_rate_limit_enabled: false,
-        auto_reset_rate_limit_threshold_percent:
-            core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-        map_gpt53_codex_to_spark: false,
-        auto_refresh_enabled: true,
-        default_environment: None,
-        session_capacity: Default::default(),
-        request_max_concurrency: Some(3),
-        request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-        request_min_start_interval_ms: Some(1000),
-        codex_image_generation_enabled: false,
-        codex_fast_enabled: false,
-        codex_image_generation_max_concurrency:
-            core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-        proxy_mode: "inherit".to_string(),
-        proxy_config_id: None,
-        effective_proxy_source: "binding".to_string(),
-        effective_proxy_url: Some("http://127.0.0.1:11118".to_string()),
-        effective_proxy_config_name: Some("us-home1".to_string()),
-        last_refresh: Some(900),
-        access_token_expires_at: Some(1_800),
-        auth_refresh_error_message: None,
-        last_usage_checked_at: None,
-        last_usage_success_at: None,
-        usage_error_message: None,
-    }];
-    let status = core_store::CodexRateLimitStatus {
-        status: "ready".to_string(),
-        refresh_interval_seconds: 300,
-        last_checked_at: Some(1200),
-        last_success_at: Some(1100),
-        source_url: "https://chatgpt.com/backend-api/wham/usage".to_string(),
-        error_message: None,
-        accounts: vec![core_store::CodexPublicAccountStatus {
-            name: "alpha".to_string(),
-            status: "active".to_string(),
-            plan_type: Some("Pro".to_string()),
-            primary_remaining_percent: Some(62.0),
-            secondary_remaining_percent: Some(39.0),
-            rate_limit_reset_credits_available: None,
-            last_usage_checked_at: Some(1200),
-            last_usage_success_at: Some(1100),
-            usage_error_message: None,
-        }],
-        buckets: Vec::new(),
-    };
 
-    let accounts = apply_cached_codex_status_to_admin_accounts(accounts, Some(status));
 
-    assert_eq!(accounts[0].status, "disabled");
-    assert_eq!(accounts[0].plan_type.as_deref(), Some("Pro"));
-    assert_eq!(accounts[0].primary_remaining_percent, Some(62.0));
-    assert_eq!(accounts[0].secondary_remaining_percent, Some(39.0));
-    assert_eq!(accounts[0].last_usage_success_at, Some(1100));
-}
 
-#[test]
-fn admin_codex_accounts_keep_newer_local_error_until_status_catches_up() {
-    let accounts = vec![core_store::AdminCodexAccount {
-        rate_limit_buckets: Vec::new(),
-        subscription: None,
-        name: "alpha".to_string(),
-        installation_id: "f930da16-c89f-4d3c-b5d0-58b50f5d71e8".to_string(),
-        status: "active".to_string(),
-        account_id: Some("acct-alpha".to_string()),
-        email: Some("alpha@example.com".to_string()),
-        plan_type: None,
-        route_weight_tier: "auto".to_string(),
-        primary_remaining_percent: None,
-        secondary_remaining_percent: None,
-        rate_limit_reset_credits_available: None,
-        auto_reset_rate_limit_enabled: false,
-        auto_reset_rate_limit_threshold_percent:
-            core_store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-        map_gpt53_codex_to_spark: false,
-        auto_refresh_enabled: true,
-        default_environment: None,
-        session_capacity: Default::default(),
-        request_max_concurrency: Some(3),
-        request_rpm_limit: core_store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-        request_min_start_interval_ms: Some(1000),
-        codex_image_generation_enabled: false,
-        codex_fast_enabled: false,
-        codex_image_generation_max_concurrency:
-            core_store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-        proxy_mode: "inherit".to_string(),
-        proxy_config_id: None,
-        effective_proxy_source: "binding".to_string(),
-        effective_proxy_url: Some("http://127.0.0.1:11118".to_string()),
-        effective_proxy_config_name: Some("us-home1".to_string()),
-        last_refresh: Some(1300),
-        access_token_expires_at: Some(1_800),
-        auth_refresh_error_message: Some(
-            "codex refresh token returned 401 Unauthorized: \
-             {\"error\":{\"code\":\"refresh_token_reused\"}}"
-                .to_string(),
-        ),
-        last_usage_checked_at: None,
-        last_usage_success_at: None,
-        usage_error_message: None,
-    }];
-    let status = core_store::CodexRateLimitStatus {
-        status: "ready".to_string(),
-        refresh_interval_seconds: 300,
-        last_checked_at: Some(1200),
-        last_success_at: Some(1200),
-        source_url: "https://chatgpt.com/backend-api/wham/usage".to_string(),
-        error_message: None,
-        accounts: vec![core_store::CodexPublicAccountStatus {
-            name: "alpha".to_string(),
-            status: "active".to_string(),
-            plan_type: Some("Pro".to_string()),
-            primary_remaining_percent: Some(62.0),
-            secondary_remaining_percent: Some(39.0),
-            rate_limit_reset_credits_available: None,
-            last_usage_checked_at: Some(1200),
-            last_usage_success_at: Some(1200),
-            usage_error_message: None,
-        }],
-        buckets: Vec::new(),
-    };
 
-    let accounts = apply_cached_codex_status_to_admin_accounts(accounts, Some(status));
 
-    assert_eq!(accounts[0].plan_type.as_deref(), Some("Pro"));
-    assert_eq!(accounts[0].last_refresh, Some(1300));
-    assert_eq!(accounts[0].usage_error_message, None);
-    assert_eq!(
-        accounts[0].auth_refresh_error_message.as_deref(),
-        Some(
-            "codex refresh token returned 401 Unauthorized: \
-             {\"error\":{\"code\":\"refresh_token_reused\"}}"
-        )
-    );
-}
 
-#[test]
-fn imported_codex_auth_accepts_partial_and_preserves_raw_json() {
-    let raw = serde_json::json!({
-        "tokens": {
-            "refreshToken": " refresh-token ",
-            "accountId": "acct-1"
-        },
-        "device_id": "device-1"
-    });
 
-    let auth = normalize_imported_codex_auth(Some(raw), None).expect("normalize auth json");
-    let stored: serde_json::Value =
-        serde_json::from_str(&auth.auth_json).expect("stored auth json");
 
-    assert_eq!(auth.account_id.as_deref(), Some("acct-1"));
-    assert_eq!(auth.refresh_token.as_deref(), Some("refresh-token"));
-    assert_eq!(auth.id_token, None);
-    assert_eq!(auth.access_token, None);
-    assert_eq!(stored["device_id"], "device-1");
-    assert_eq!(stored["tokens"]["refreshToken"], " refresh-token ");
-}
 
-#[test]
-fn imported_codex_auth_extracts_principal_id_from_jwt_claims() {
-    let auth = normalize_imported_codex_auth(
-        Some(serde_json::json!({
-            "id_token": test_jwt(serde_json::json!({
-                "sub": "subject-1"
-            })),
-            "access_token": test_jwt(serde_json::json!({
-                "sub": "subject-2"
-            })),
-            "account_id": "acct-1"
-        })),
-        None,
-    )
-    .expect("normalize auth json");
 
-    assert_eq!(auth.principal_id.as_deref(), Some("subject-1"));
-}
 
-#[test]
-fn codex_import_validation_prefers_present_access_token() {
-    let auth = normalize_imported_codex_auth(
-        Some(serde_json::json!({
-            "access_token": "access-token",
-            "refresh_token": "refresh-token",
-            "account_id": "acct-1"
-        })),
-        None,
-    )
-    .expect("normalize auth json");
-
-    assert!(should_validate_codex_access_token_directly(&auth));
-}
-
-#[test]
-fn codex_access_token_validation_requires_models_payload() {
-    validate_codex_models_probe_payload(&serde_json::json!({
-        "models": [{"slug": "gpt-5.5"}]
-    }))
-    .expect("models payload should validate");
-
-    let err = validate_codex_models_probe_payload(&serde_json::json!({"models": []}))
-        .expect_err("empty models should not validate");
-    assert!(err.to_string().contains("models array"));
-}
-
-#[test]
-fn codex_batch_import_request_rejects_empty_items() {
-    let err = normalize_codex_batch_import_request(CreateCodexBatchImportJobRequest {
-        provider_type: "codex".to_string(),
-        source_type: "local_json".to_string(),
-        validate_before_import: false,
-        items: Vec::new(),
-    })
-    .expect_err("empty items must fail");
-
-    assert_eq!(err.status, StatusCode::BAD_REQUEST);
-    assert!(err.message.contains("items"));
-}
-
-#[test]
-fn codex_batch_import_item_reuses_auth_json_normalization() {
-    let normalized = normalize_codex_batch_import_request(CreateCodexBatchImportJobRequest {
-        provider_type: "codex".to_string(),
-        source_type: "local_json".to_string(),
-        validate_before_import: false,
-        items: vec![CreateCodexBatchImportJobItemRequest {
-            name: "codex_primary".to_string(),
-            tokens: None,
-            auth_json: Some(serde_json::json!({
-                "tokens": {
-                    "refreshToken": " refresh-token ",
-                    "accountId": "acct-1"
-                },
-                "device_id": "device-1"
-            })),
-        }],
-    })
-    .expect("normalize batch request");
-
-    assert_eq!(normalized.items.len(), 1);
-    assert_eq!(normalized.items[0].requested_name, "codex_primary");
-    assert_eq!(normalized.items[0].requested_account_id.as_deref(), Some("acct-1"));
-    assert!(normalized.items[0].raw_auth_json.contains("device_id"));
-}
-
-#[test]
-fn codex_batch_import_normalization_distinguishes_same_account_id_by_principal() {
-    let normalized = normalize_codex_batch_import_request(CreateCodexBatchImportJobRequest {
-        provider_type: "codex".to_string(),
-        source_type: "local_json".to_string(),
-        validate_before_import: false,
-        items: vec![
-            CreateCodexBatchImportJobItemRequest {
-                name: "codex_alpha".to_string(),
-                tokens: None,
-                auth_json: Some(serde_json::json!({
-                    "account_id": "acct-shared",
-                    "access_token": test_jwt(serde_json::json!({
-                        "sub": "subject-alpha"
-                    }))
-                })),
-            },
-            CreateCodexBatchImportJobItemRequest {
-                name: "codex_beta".to_string(),
-                tokens: None,
-                auth_json: Some(serde_json::json!({
-                    "account_id": "acct-shared",
-                    "access_token": test_jwt(serde_json::json!({
-                        "sub": "subject-beta"
-                    }))
-                })),
-            },
-        ],
-    })
-    .expect("normalize batch request");
-
-    assert_eq!(normalized.items[0].requested_account_id.as_deref(), Some("acct-shared"));
-    assert_eq!(normalized.items[1].requested_account_id.as_deref(), Some("acct-shared"));
-    assert_eq!(normalized.items[0].auth.principal_id.as_deref(), Some("subject-alpha"));
-    assert_eq!(normalized.items[1].auth.principal_id.as_deref(), Some("subject-beta"));
-}
-
-#[test]
-fn account_contribution_issue_email_policy_skips_blank_recipient() {
-    let request = sample_account_contribution_request("   ");
-
-    assert_eq!(
-        account_contribution_issue_email_policy(&request, false),
-        AccountContributionIssueEmailPolicy::SkipNoRecipient
-    );
-}
-
-#[test]
-fn account_contribution_issue_email_policy_skips_when_notifier_missing() {
-    let request = sample_account_contribution_request("user@example.com");
-
-    assert_eq!(
-        account_contribution_issue_email_policy(&request, false),
-        AccountContributionIssueEmailPolicy::SkipNoNotifier
-    );
-}
-
-#[test]
-fn account_contribution_issue_email_policy_sends_when_recipient_and_notifier_exist() {
-    let request = sample_account_contribution_request("user@example.com");
-
-    assert_eq!(
-        account_contribution_issue_email_policy(&request, true),
-        AccountContributionIssueEmailPolicy::Send
-    );
-}
-
-#[test]
-fn account_contribution_access_artifacts_skip_blank_recipient() {
-    let request = sample_account_contribution_request("   ");
-
-    assert!(!should_issue_account_contribution_access_artifacts(&request));
-}
-
-#[test]
-fn account_contribution_access_artifacts_keep_email_backed_issue_flow() {
-    let request = sample_account_contribution_request("user@example.com");
-
-    assert!(should_issue_account_contribution_access_artifacts(&request));
-}
 
 #[test]
 fn normalize_kiro_key_patch_accepts_preferred_pool_strategy() {
@@ -1953,38 +1276,24 @@ fn normalize_kiro_key_patch_preserves_shared_moderation_toggle() {
     let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
         moderation_enabled: Some(false),
         moderation_fallback_enabled: Some(true),
-        codex_fallback: None,
+        fallback: None,
         cursor_cache_hit_rate_bps: None,
         reasoning_effort: None,
         reasoning_mode: None,
-        codex_fast_enabled: Some(true),
-        codex_responses_lite_enabled: Some(false),
-        codex_strip_encrypted_content: Some(false),
-        codex_full_request_logging_enabled: Some(true),
-        codex_account_rpm_exempt: Some(true),
+
+
+
+        full_request_logging_enabled: Some(true),
+
         ..empty_key_patch_request()
     })
     .expect("kiro key patch should normalize");
 
     assert_eq!(patch.moderation_enabled, Some(false));
     assert_eq!(patch.moderation_fallback_enabled, Some(true));
-    assert_eq!(patch.codex_fast_enabled, None);
-    assert_eq!(patch.codex_responses_lite_enabled, None);
-    assert_eq!(patch.codex_full_request_logging_enabled, None);
-    assert_eq!(patch.codex_account_rpm_exempt, None);
+    assert_eq!(patch.full_request_logging_enabled, None);
 }
 
-#[test]
-fn normalize_codex_key_patch_preserves_disabled_responses_lite() {
-    let patch = normalize_key_patch(PatchLlmGatewayKeyRequest {
-        codex_responses_lite_enabled: Some(false),
-        codex_strip_encrypted_content: Some(false),
-        ..empty_key_patch_request()
-    })
-    .expect("Codex key patch should normalize");
-
-    assert_eq!(patch.codex_responses_lite_enabled, Some(false));
-}
 
 #[test]
 fn normalize_kiro_key_patch_rejects_invalid_direct_anthropic_pool_mode() {
@@ -2314,7 +1623,7 @@ fn kiro_auth_from_import_request_preserves_import_metadata() {
 #[test]
 fn normalize_kiro_key_patch_accepts_native_only_graph_and_rejects_codex_pool() {
     for provider in ["kiro", "codex"] {
-        let fallback: core_store::CodexFallbackConfig = serde_json::from_value(serde_json::json!({
+        let fallback: core_store::FallbackConfig = serde_json::from_value(serde_json::json!({
             "enabled":false,"targets":[],"graph":{
                 "start_from_graph":true,"entry":"native","stages":[{
                     "id":"native","name":"Native pool","nodes":[{
@@ -2326,13 +1635,13 @@ fn normalize_kiro_key_patch_accepts_native_only_graph_and_rejects_codex_pool() {
         }))
         .expect("native graph fixture");
         let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
-            codex_fallback: Some(fallback.clone()),
+            fallback: Some(fallback.clone()),
             kiro_policy_fallback_enabled: Some(false),
             ..empty_key_patch_request()
         });
         if provider == "kiro" {
             let patch = patch.expect("Kiro native-only routing must be accepted");
-            assert_eq!(patch.codex_fallback, Some(fallback));
+            assert_eq!(patch.fallback, Some(fallback));
             assert_eq!(patch.kiro_policy_fallback_enabled, Some(false));
         } else {
             assert!(patch.is_err(), "Kiro keys must still reject a Codex native pool");
@@ -2340,28 +1649,28 @@ fn normalize_kiro_key_patch_accepts_native_only_graph_and_rejects_codex_pool() {
     }
     assert!(normalize_kiro_key_patch(empty_key_patch_request())
         .expect("sparse patch")
-        .codex_fallback
+        .fallback
         .is_none());
 }
 
 #[test]
 fn normalize_kiro_key_patch_preserves_fallback_and_validates_deadline() {
-    let config = llm_access_core::store::CodexFallbackConfig {
+    let config = llm_access_core::store::FallbackConfig {
         enabled: true,
         ..Default::default()
     };
     let patch = normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
-        codex_fallback: Some(config.clone()),
+        fallback: Some(config.clone()),
         ..empty_key_patch_request()
     })
     .expect("valid Kiro fallback");
-    assert_eq!(patch.codex_fallback, Some(config.clone()));
-    let invalid = llm_access_core::store::CodexFallbackConfig {
+    assert_eq!(patch.fallback, Some(config.clone()));
+    let invalid = llm_access_core::store::FallbackConfig {
         first_output_timeout_seconds: Some(0),
         ..config
     };
     assert!(normalize_kiro_key_patch(PatchLlmGatewayKeyRequest {
-        codex_fallback: Some(invalid),
+        fallback: Some(invalid),
         ..empty_key_patch_request()
     })
     .is_err());

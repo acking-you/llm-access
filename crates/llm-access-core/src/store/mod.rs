@@ -8,28 +8,19 @@
 
 mod account_usage;
 mod anthropic_upstream;
-mod codex_account;
-mod codex_session_capacity;
-pub use codex_session_capacity::CodexSessionCapacityConfig;
-mod codex_session_snapshot;
-pub use codex_session_snapshot::{
-    CodexIdentityAlias, CodexSessionSnapshot, CodexSessionSnapshotKind,
-};
-mod codex_fallback;
+mod fallback;
 mod fallback_graph;
 pub use fallback_graph::{
     normalize_fallback_services, FallbackGraph, FallbackManagedRoute, FallbackManagedRouting,
     FallbackModelRule, FallbackNode, FallbackNodePolicy, FallbackRoutingStrategy, FallbackService,
     FallbackServiceProtocol, FallbackStage,
 };
-mod codex_reset_credit;
-mod codex_status;
 mod config;
 mod empty;
 mod grok_reset_credit;
 mod groups;
 mod keys;
-pub use codex_fallback::{CodexFallbackConfig, CodexFallbackTarget};
+pub use fallback::{FallbackConfig, FallbackTarget};
 mod kiro_account;
 mod kiro_model_profile;
 mod kiro_model_routing;
@@ -69,23 +60,6 @@ pub use anthropic_upstream::{
     DEFAULT_ANTHROPIC_UPSTREAM_MIN_START_INTERVAL_MS, DEFAULT_ANTHROPIC_UPSTREAM_RPM_LIMIT,
     DEFAULT_ANTHROPIC_UPSTREAM_WEIGHT, MAX_ANTHROPIC_CACHE_HIT_RATE_LIMITS,
 };
-pub use codex_account::{
-    AdminAccountsSummary, AdminCodexAccount, AdminCodexAccountPageQuery, AdminCodexAccountPatch,
-    AdminCodexAccountSortMode, AdminCodexAccountsPage, AdminCodexImportJobDetail,
-    AdminCodexImportJobItem, AdminCodexImportJobItemResult, AdminCodexImportJobSummary,
-    CodexDefaultEnvironment, CodexStatusRefreshTarget, CodexSubscription, NewAdminCodexAccount,
-    NewAdminCodexImportJob, NewAdminCodexImportJobItem, CODEX_DEFAULT_ENVIRONMENT_VERSION,
-};
-pub use codex_reset_credit::{
-    CodexResetCreditAttemptResult, CodexResetCreditAttemptState, CodexResetCreditClaimOutcome,
-    CodexResetCreditClaimRequest, CodexResetCreditFinishOutcome, CodexResetCreditFinishRequest,
-    CODEX_RESET_CREDIT_CREDIT_ID_MAX_BYTES, CODEX_RESET_CREDIT_IDEMPOTENCY_KEY_MAX_BYTES,
-    MAX_CODEX_RESET_CREDIT_LEASE_MS,
-};
-pub use codex_status::{
-    CodexCredits, CodexPublicAccountStatus, CodexRateLimitBucket, CodexRateLimitStatus,
-    CodexRateLimitWindow,
-};
 pub use config::{
     compute_billable_tokens, compute_kiro_billable_tokens, default_global_request_rpm_limit,
     default_kiro_billable_model_multipliers, default_kiro_billable_model_multipliers_json,
@@ -102,13 +76,12 @@ pub use config::{
 };
 pub use empty::{
     EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
-    EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
-    EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModelCatalogStore,
-    EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-    EmptyCodexResetCreditStore, EmptyManagedAccountStore, EmptyProviderRouteStore,
-    EmptyPublicAccessStore, EmptyPublicCommunityStore, EmptyPublicStatusStore,
-    EmptyPublicSubmissionStore, EmptyPublicUsageStore, EmptyUsageAnalyticsStore,
-    NoopUsageEventSink, NoopUsageRollupBatchSink,
+    EmptyAdminConfigStore, EmptyAdminKeyStore, EmptyAdminKiroAccountStore,
+    EmptyAdminKiroModelStore, EmptyAdminModelCatalogStore, EmptyAdminModerationStore,
+    EmptyAdminProxyStore, EmptyAdminReviewQueueStore, EmptyManagedAccountStore,
+    EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
+    EmptyPublicStatusStore, EmptyPublicSubmissionStore, EmptyPublicUsageStore,
+    EmptyUsageAnalyticsStore, NoopUsageEventSink, NoopUsageRollupBatchSink,
 };
 pub use grok_reset_credit::*;
 pub use groups::{
@@ -120,11 +93,12 @@ pub use keys::{
     AdminKiroKeyCandidateCreditSummary, AdminPageRequest, NewAdminKey,
 };
 pub use kiro_account::{
-    classify_admin_kiro_account_issue, kiro_error_is_auth_401, AdminKiroAccount,
-    AdminKiroAccountIssue, AdminKiroAccountPageQuery, AdminKiroAccountPatch, AdminKiroAccountsPage,
-    AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate, KiroStatusRefreshTarget,
-    NewAdminKiroAccount, ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
-    ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
+    classify_admin_kiro_account_issue, kiro_error_is_auth_401, AdminAccountsSummary,
+    AdminKiroAccount, AdminKiroAccountIssue, AdminKiroAccountPageQuery, AdminKiroAccountPatch,
+    AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate,
+    KiroStatusRefreshTarget, NewAdminKiroAccount, ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL,
+    ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401, ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED,
+    ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
 };
 pub use kiro_model_profile::{
     AdminKiroModelProfile, KiroSystemPromptTokenOffset, UpsertAdminKiroModelProfile,
@@ -159,31 +133,51 @@ pub use moderation::{
 pub use proxy::{
     default_proxy_bindings, AdminProxyBinding, AdminProxyConfig, AdminProxyConfigPatch,
     AdminProxyEndpointCheck, AdminProxyEndpointCheckUpdate, AdminProxyTrafficSnapshot,
-    NewAdminProxyConfig,
+    NewAdminProxyConfig, PROXY_PROVIDERS,
 };
 pub use public::{
-    AdminAccountContributionRequest, AdminAccountContributionRequestsPage, AdminReviewQueueAction,
-    AdminReviewQueueQuery, AdminSponsorRequest, AdminSponsorRequestsPage, AdminTokenRequest,
-    AdminTokenRequestsPage, NewPublicAccountContributionRequest, NewPublicSponsorRequest,
-    NewPublicTokenRequest, PublicAccessKey, PublicAccountContribution, PublicSponsor,
-    PublicUsageLookupKey,
+    AdminReviewQueueAction, AdminReviewQueueQuery, AdminSponsorRequest, AdminSponsorRequestsPage,
+    AdminTokenRequest, AdminTokenRequestsPage, NewPublicSponsorRequest, NewPublicTokenRequest,
+    PublicAccessKey, PublicSponsor, PublicUsageLookupKey,
 };
 pub use routes::{
-    codex_access_token_expires_at_ms, codex_auth_access_token_expires_at_ms,
-    codex_auth_principal_id, codex_auth_subscription, codex_id_token_subscription,
-    is_terminal_codex_auth_error, jwt_expiry_unix_ms, AuthenticatedKey, CodexFastMode,
-    CodexFileOwner, CodexRouteResolveReport, CodexRouteResolveTiming, DispatchLayerSample,
-    DispatchResolvePass, KiroRouteResolveReport, KiroRouteResolveTiming, ProviderCodexAuthUpdate,
-    ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
+    jwt_expiry_unix_ms, AuthenticatedKey, DispatchLayerSample, DispatchResolvePass,
+    KiroRouteResolveReport, KiroRouteResolveTiming, ProviderKiroAuthUpdate, ProviderKiroRoute,
+    ProviderProxyConfig,
 };
+/// Statically dispatched store contracts for concrete implementations.
+/// The parent module keeps object-safe names for runtime-selected stores.
+pub mod native {
+    pub use super::{
+        grok_reset_credit::NativeGrokResetCreditStore as GrokResetCreditStore,
+        traits::{
+            AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
+            AdminConfigStore, AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore,
+            AdminModelCatalogStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+            ControlStore, ManagedAccountStore, ProviderRouteStore, PublicAccessStore,
+            PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+            UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+        },
+    };
+}
 pub use traits::{
-    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
-    AdminReviewQueueStore, CodexResetCreditStore, ControlStore, ManagedAccountStore,
-    ProviderRouteStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
-    PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore, UsageEventSink,
-    UsageRequestLease, UsageRollupBatchSink,
+    ErasedAdminAccountGroupStore as AdminAccountGroupStore,
+    ErasedAdminAccountUsageStore as AdminAccountUsageStore,
+    ErasedAdminAnthropicUpstreamStore as AdminAnthropicUpstreamStore,
+    ErasedAdminConfigStore as AdminConfigStore, ErasedAdminKeyStore as AdminKeyStore,
+    ErasedAdminKiroAccountStore as AdminKiroAccountStore,
+    ErasedAdminKiroModelStore as AdminKiroModelStore,
+    ErasedAdminModelCatalogStore as AdminModelCatalogStore,
+    ErasedAdminModerationStore as AdminModerationStore, ErasedAdminProxyStore as AdminProxyStore,
+    ErasedAdminReviewQueueStore as AdminReviewQueueStore, ErasedControlStore as ControlStore,
+    ErasedManagedAccountStore as ManagedAccountStore,
+    ErasedProviderRouteStore as ProviderRouteStore, ErasedPublicAccessStore as PublicAccessStore,
+    ErasedPublicCommunityStore as PublicCommunityStore,
+    ErasedPublicStatusStore as PublicStatusStore,
+    ErasedPublicSubmissionStore as PublicSubmissionStore,
+    ErasedPublicUsageStore as PublicUsageStore, ErasedUsageAnalyticsStore as UsageAnalyticsStore,
+    ErasedUsageEventSink as UsageEventSink, ErasedUsageRollupBatchSink as UsageRollupBatchSink,
+    UsageRequestLease,
 };
 pub use upstream_model_catalog::UpstreamModelCatalog;
 pub use usage::{
@@ -216,61 +210,10 @@ pub const DEFAULT_MODERATION_FALLBACK_MODEL: &str = "grok-4.7";
 
 /// Default public auth-cache TTL used when no runtime config row exists yet.
 pub const DEFAULT_AUTH_CACHE_TTL_SECONDS: u64 = 60;
-/// Default Codex status refresh interval used before runtime config is
-/// imported.
-pub const DEFAULT_CODEX_STATUS_REFRESH_SECONDS: u64 = 300;
 /// Default maximum request body size enforced by provider request handlers.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 8 * 1024 * 1024;
 /// Default consecutive upstream failure threshold before an account is skipped.
 pub const DEFAULT_ACCOUNT_FAILURE_RETRY_LIMIT: u64 = 10;
-/// Default rolling request starts per minute for one Codex account.
-pub const DEFAULT_CODEX_ACCOUNT_RPM_LIMIT: u64 = 20;
-/// Default remaining rate-limit percentage that triggers automatic reset-credit
-/// use.
-pub const DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 3;
-/// Largest accepted automatic reset-credit threshold percentage.
-pub const MAX_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT: u64 = 100;
-/// Default Codex client version sent to upstream requests. Keep this aligned
-/// with the newest released `codex-cli` tag; the upstream development branch
-/// intentionally uses `0.0.0` and is not a wire version.
-pub const DEFAULT_CODEX_CLIENT_VERSION: &str = "0.162.0";
-/// Default account cooldown after a real Codex upstream error.
-pub const DEFAULT_CODEX_UPSTREAM_ERROR_COOLDOWN_SECONDS: u64 = 60;
-/// Default lower bound for randomized Codex status refresh.
-pub const DEFAULT_CODEX_STATUS_REFRESH_MIN_INTERVAL_SECONDS: u64 = 30;
-/// Default upper bound for randomized Codex status refresh.
-pub const DEFAULT_CODEX_STATUS_REFRESH_MAX_INTERVAL_SECONDS: u64 = 240;
-/// Default maximum Codex account refresh jitter.
-pub const DEFAULT_CODEX_STATUS_ACCOUNT_JITTER_MAX_SECONDS: u64 = 10;
-/// Default weighted auto-routing multiplier for Free Codex accounts.
-pub const DEFAULT_CODEX_WEIGHT_FREE: u64 = 1;
-/// Default weighted auto-routing multiplier for Plus Codex accounts.
-pub const DEFAULT_CODEX_WEIGHT_PLUS: u64 = 10;
-/// Default weighted auto-routing multiplier for Pro 5x Codex accounts.
-pub const DEFAULT_CODEX_WEIGHT_PRO5X: u64 = 50;
-/// Default weighted auto-routing multiplier for Pro 20x Codex accounts.
-pub const DEFAULT_CODEX_WEIGHT_PRO20X: u64 = 200;
-/// Whether eligible Codex usage responses subtract the managed prompt
-/// allowance.
-pub const DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_ENABLED: bool = true;
-/// Default managed Codex prompt allowance exposed to downstream OpenAI usage.
-pub const DEFAULT_CODEX_USAGE_PRE_SUBTRACTION_TOKENS: u64 = 3_560;
-/// Whether Codex account affinity is enabled by default.
-pub const DEFAULT_CODEX_SESSION_AFFINITY_ENABLED: bool = true;
-/// Default in-process Codex account affinity LRU capacity.
-pub const DEFAULT_CODEX_SESSION_AFFINITY_MAX_ENTRIES: u64 = 20_000;
-/// Default TTL for explicit Codex session affinity entries.
-pub const DEFAULT_CODEX_SESSION_AFFINITY_TTL_SECONDS: u64 = 6 * 60 * 60;
-/// Whether body-prefix fallback affinity is enabled by default.
-pub const DEFAULT_CODEX_FALLBACK_AFFINITY_ENABLED: bool = true;
-/// Default TTL for body-prefix fallback Codex affinity entries.
-pub const DEFAULT_CODEX_FALLBACK_AFFINITY_TTL_SECONDS: u64 = 30 * 60;
-/// Default byte count sampled from request bodies for fallback affinity.
-pub const DEFAULT_CODEX_FALLBACK_AFFINITY_PREFIX_BYTES: u64 = 4_096;
-/// Default minimum request body size before fallback affinity is used.
-pub const DEFAULT_CODEX_FALLBACK_AFFINITY_MIN_BODY_BYTES: u64 = 128;
-/// Default per-account concurrency for Codex image generation/edit requests.
-pub const DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY: u64 = 3;
 /// Default lower bound for randomized Kiro status refresh.
 pub const DEFAULT_KIRO_STATUS_REFRESH_MIN_INTERVAL_SECONDS: u64 = 30;
 /// Default upper bound for randomized Kiro status refresh.
@@ -377,11 +320,8 @@ pub const KIRO_POOL_STRATEGY_CREDIT_FIRST: &str = "credit_first";
 /// Supported Kiro account-pool strategies in deterministic fallback order.
 pub const KIRO_POOL_STRATEGIES: [&str; 2] =
     [KIRO_POOL_STRATEGY_BALANCED, KIRO_POOL_STRATEGY_CREDIT_FIRST];
-/// Pending status used by public token/account contribution requests.
+/// Pending status used by public token requests.
 pub const PUBLIC_TOKEN_REQUEST_STATUS_PENDING: &str = "pending";
-/// Validated status used by account contribution requests after auth refresh
-/// checks.
-pub const PUBLIC_ACCOUNT_CONTRIBUTION_STATUS_VALIDATED: &str = "validated";
 /// Submitted status used by public sponsor requests before payment email.
 pub const PUBLIC_SPONSOR_REQUEST_STATUS_SUBMITTED: &str = "submitted";
 /// Sponsor status used after payment instructions were sent.
@@ -390,14 +330,12 @@ pub const PUBLIC_SPONSOR_REQUEST_STATUS_PAYMENT_EMAIL_SENT: &str = "payment_emai
 pub const KEY_STATUS_ACTIVE: &str = "active";
 /// Disabled managed key status.
 pub const KEY_STATUS_DISABLED: &str = "disabled";
-/// Codex provider string used by current admin key records.
+/// Historical provider tag for resolving one legacy review link.
 pub const PROVIDER_CODEX: &str = "codex";
 /// Kiro provider string used by current admin key records.
 pub const PROVIDER_KIRO: &str = "kiro";
 /// Cursor provider string used by managed key and account records.
 pub const PROVIDER_CURSOR: &str = "cursor";
-/// Google Antigravity control-plane provider.
-pub const PROVIDER_ANTIGRAVITY: &str = "antigravity";
 /// OpenCode Console control-plane provider.
 pub const PROVIDER_OPENCODE: &str = "opencode";
 /// OpenAI-compatible protocol family.

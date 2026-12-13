@@ -19,7 +19,7 @@ async fn run() -> anyhow::Result<()> {
     )?;
     match Cli::parse().command {
         Command::Serve(config) => {
-            service::serve(config, llm_access::oauth::OAuthAdminPlane::Cursor).await
+            service::serve(config).await
         },
     }
 }

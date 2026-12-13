@@ -381,7 +381,6 @@ export function App() {
             runs={runs}
             focusedRunId={effectiveRunId}
             following={following}
-            loopCurrentRunId={loop?.current_run_id ?? null}
             onPick={(id) => void openRun(id).catch((err) => setError(String(err)))}
             onFollow={() => {
               setFocusedRunId(null);
@@ -975,7 +974,6 @@ function TimelineRail({
   runs,
   focusedRunId,
   following,
-  loopCurrentRunId,
   onPick,
   onFollow,
 }: {
@@ -983,7 +981,6 @@ function TimelineRail({
   runs: ReviewRun[];
   focusedRunId: string | null;
   following: boolean;
-  loopCurrentRunId: string | null;
   onPick: (id: string) => void;
   onFollow: () => void;
 }) {
@@ -1395,11 +1392,11 @@ type ProfileDraft = Pick<
 };
 
 const defaultProfileDraft: ProfileDraft = {
-  name: "local-antigravity",
-  provider: "openai-compatible",
-  base_url: "http://127.0.0.1:8045/v1",
-  model: "gemini-3.8-flash-tiered",
-  api_key_env: "ANTIGRAVITY_MANAGER_API_KEY",
+  name: "local-kiro",
+  provider: "anthropic",
+  base_url: "http://127.0.0.1:19080/v1",
+  model: "claude-sonnet-4-6",
+  api_key_env: "KIRO_API_KEY",
   api_key_source: "environment",
   api_key: "",
   has_stored_api_key: false,
@@ -1973,7 +1970,7 @@ function usePagedList<P extends PagedResponse, T>(opts: {
   useEffect(() => setOffset(0), [status, reviewed, order, query]);
 
   useEffect(() => {
-    const { fetchPage, itemsOf, idOf, onError } = cb.current;
+    const { fetchPage, itemsOf, idOf } = cb.current;
     const s = ++seq.current;
     setLoading(true);
     fetchPage({ status, search: query, reviewed, order, limit: PAGE, offset })

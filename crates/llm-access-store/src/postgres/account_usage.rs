@@ -1,11 +1,10 @@
 //! Durable upstream-account usage views and configurable model prices.
 
 use anyhow::{anyhow, Context};
-use async_trait::async_trait;
 use llm_access_core::{
     provider::ProviderType,
     store::{
-        AccountPricingTokens, AdminAccountModelUsage, AdminAccountUsageStore,
+        native::AdminAccountUsageStore, AccountPricingTokens, AdminAccountModelUsage,
         AdminAccountUsageSummary, AdminModelTokenPrice, AdminUsageCost, UpsertAdminModelTokenPrice,
     },
 };
@@ -285,7 +284,6 @@ fn decode_model_price_row(row: &sqlx_postgres::PgRow) -> anyhow::Result<AdminMod
         .ok_or_else(|| anyhow!("model price row unexpectedly has null rates"))
 }
 
-#[async_trait]
 impl AdminAccountUsageStore for PostgresControlRepository {
     async fn get_admin_account_usage(
         &self,

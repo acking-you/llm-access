@@ -1,9 +1,8 @@
 //! Global Kiro model-profile persistence.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    AdminKiroModelProfile, AdminKiroModelStore, UpsertAdminKiroModelProfile,
+    native::AdminKiroModelStore, AdminKiroModelProfile, UpsertAdminKiroModelProfile,
 };
 
 use super::{PgRow, PostgresControlRepository};
@@ -27,7 +26,6 @@ fn profile_from_row(row: &PgRow) -> AdminKiroModelProfile {
     }
 }
 
-#[async_trait]
 impl AdminKiroModelStore for PostgresControlRepository {
     async fn list_admin_kiro_model_profiles(&self) -> anyhow::Result<Vec<AdminKiroModelProfile>> {
         self.ensure_connection_alive()?;

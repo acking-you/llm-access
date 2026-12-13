@@ -17,10 +17,10 @@ use axum::{
     Router,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use llm_access_codex::request::{
-    extract_client_ip_from_headers, resolve_request_url_from_headers, serialize_headers_json,
-};
 use llm_access_core::{
+    headers::{
+        extract_client_ip_from_headers, resolve_request_url_from_headers, serialize_headers_json,
+    },
     provider::{ProtocolFamily, ProviderType},
     store::{AdminConfigStore, AuthenticatedKey},
     usage::{
@@ -327,37 +327,6 @@ async fn shared_policy_gate(
         },
         key_reasoning_effort: Some(reasoning_effort),
         key_reasoning_mode: reasoning_mode,
-        account_model_fallbacks: if moderation_fallback.is_some()
-            && state.admin.scope().provider_type() == ProviderType::Antigravity
-        {
-            match request.headers().get("x-llm-access-account-models") {
-                Some(value) => match value
-                    .to_str()
-                    .ok()
-                    .filter(|value| value.len() <= 4096)
-                    .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
-                {
-                    Some(models)
-                        if models.len() <= 8
-                            && models
-                                .iter()
-                                .all(|model| !model.trim().is_empty() && model.len() <= 256) =>
-                    {
-                        models
-                    },
-                    _ => {
-                        return (
-                            axum::http::StatusCode::BAD_REQUEST,
-                            "invalid account model chain",
-                        )
-                            .into_response();
-                    },
-                },
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        },
         cursor_cache_hit_rate_bps,
         usage_event_id: moderation_fallback
             .as_ref()
@@ -380,7 +349,7 @@ async fn shared_policy_gate(
         // A trusted request chain retains its payload at the source usage ID.
         // Ordinary managed requests keep their own key logging policy.
         full_request_logging_enabled: state.admin.scope() != crate::AccountScope::Opencode
-            && key.codex_full_request_logging_enabled
+            && key.full_request_logging_enabled
             && !moderation_fallback
                 .as_ref()
                 .is_some_and(|trace| trace.request_chain.is_some()),
@@ -422,7 +391,7 @@ async fn trusted_opencode_review_admission(
     if state.admin.scope() != crate::AccountScope::Opencode
         || header_text(headers, "x-llm-review-global-admitted") != Some("1")
         || moderation_enabled
-        || key.codex_full_request_logging_enabled
+        || key.full_request_logging_enabled
     {
         return false;
     }
@@ -437,30 +406,12 @@ async fn trusted_opencode_review_admission(
     else {
         return false;
     };
-    if config.kiro_thinking_guard_codex_key_id.as_deref() != Some(review_key_id.as_str()) {
-        return false;
-    }
-    let Ok(Some(review_key)) = state
+    state
         .admin
         .admin_key_store
-        .get_admin_key(&review_key_id)
+        .matches_review_link(config.kiro_review_key_id.as_deref(), &review_key_id, &key.key_id)
         .await
-    else {
-        return false;
-    };
-    let Ok(Some(provider_key)) = state.admin.admin_key_store.get_admin_key(&key.key_id).await
-    else {
-        return false;
-    };
-    review_key.status == "active"
-        && review_key.provider_type == "codex"
-        && review_key.codex_fallback.review_opencode_key_id.as_deref() == Some(key.key_id.as_str())
-        && provider_key.provider_type == "opencode"
-        && provider_key.status == "active"
-        && !provider_key.public_visible
-        && !provider_key.moderation_enabled
-        && !provider_key.codex_full_request_logging_enabled
-        && !provider_key.kiro_full_request_logging_enabled
+        .unwrap_or(false)
 }
 
 // Read the shared current config only for a complete internal trace, after key
@@ -510,12 +461,11 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
             None | Some("moderation") => "moderation",
             Some("key_route") => "key_route",
             Some("key_route_review") => "key_route_review",
-            Some("codex_primary_error") => "codex_primary_error",
             Some("kiro_primary_error") => "kiro_primary_error",
             _ => return None,
         };
     let review_id =
-        if !matches!(trigger, "key_route" | "codex_primary_error" | "kiro_primary_error") {
+        if !matches!(trigger, "key_route" | "kiro_primary_error") {
             bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER)?
         } else {
             bounded_trace_header(headers, MODERATION_FALLBACK_REVIEW_HEADER).unwrap_or_default()
@@ -523,7 +473,7 @@ fn moderation_fallback_trace(headers: &HeaderMap) -> Option<ModerationFallbackTr
     let source_key_id = bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_KEY_HEADER)?;
     let source_provider =
         bounded_trace_header(headers, MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER)?;
-    if !matches!(source_provider.as_str(), "codex" | "kiro") {
+    if source_provider != "kiro" {
         return None;
     }
     let request_chain = match header_text(headers, llm_access_core::usage::REQUEST_CHAIN_HEADER) {
@@ -922,14 +872,14 @@ mod tests {
         trusted_moderation_fallback_trace, ProviderType,
     };
 
+    #[cfg(feature = "cursor-providers")]
     #[test]
     fn key_defaults_respect_provider_reasoning_capability() {
         use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode};
         use serde_json::json;
         let registry = llm_access_cursor_protocol::Registry::new();
-        for (messages, model) in [false, true].into_iter().flat_map(|messages| {
-            ["grok-bot:default", "grok-pool:auto"].map(|model| (messages, model))
-        }) {
+        for messages in [false, true] {
+            let model = "grok-pool:auto";
             let original = json!({"model":model,"input":"hello"});
             let mut body = original.clone();
             super::apply_reasoning_policy(
@@ -978,20 +928,17 @@ mod tests {
             request_min_start_interval_ms: None,
             key_id: "key-a".into(),
             key_name: "A".into(),
-            provider_type: "codex".into(),
+            provider_type: "kiro".into(),
             protocol_family: "openai".into(),
             status: "active".into(),
             quota_billable_limit: 100,
             billable_tokens_used: 0,
             moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
+            fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
-            codex_responses_lite_enabled: false,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
+            full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
@@ -1029,7 +976,7 @@ mod tests {
             (MODERATION_FALLBACK_CURSOR_USAGE_HEADER, "llm-usage-cursor"),
             (MODERATION_FALLBACK_REVIEW_HEADER, "review-1"),
             (MODERATION_FALLBACK_SOURCE_KEY_HEADER, "source-key"),
-            (MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, "codex"),
+            (MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, "kiro"),
         ] {
             headers.insert(name, HeaderValue::from_static(value));
         }
@@ -1067,8 +1014,7 @@ mod tests {
     #[derive(Default)]
     struct ConfigStore(std::sync::Mutex<Option<AdminRuntimeConfig>>);
 
-    #[async_trait::async_trait]
-    impl AdminConfigStore for ConfigStore {
+    impl llm_access_core::store::native::AdminConfigStore for ConfigStore {
         async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
             self.0
                 .lock()
@@ -1142,10 +1088,10 @@ mod tests {
         let mut config = AdminRuntimeConfig {
             moderation_fallback_api_key: "grok-secret".into(),
             moderation_fallback_additional_targets: vec![ModerationFallbackTarget {
-                provider_type: "antigravity".into(),
-                base_url: "http://127.0.0.1:19095".into(),
-                api_key: "ag-secret".into(),
-                model: "gemini-3.8-flash-tiered".into(),
+                provider_type: "opencode".into(),
+                base_url: "http://127.0.0.1:19100".into(),
+                api_key: "opencode-secret".into(),
+                model: "review-model".into(),
             }],
             ..Default::default()
         };
@@ -1169,7 +1115,7 @@ mod tests {
             "moderation",
             "key_route",
             "key_route_review",
-            "codex_primary_error",
+            "kiro_primary_error",
             "kiro_primary_error",
         ] {
             headers.insert(
@@ -1178,11 +1124,11 @@ mod tests {
             );
             for (provider, key, expected) in [
                 (ProviderType::Cursor, "grok-secret", true),
-                (ProviderType::Antigravity, "ag-secret", true),
-                (ProviderType::Antigravity, "grok-secret", false),
-                (ProviderType::Cursor, "ag-secret", false),
-                (ProviderType::Antigravity, "ordinary-user-key", false),
-                (ProviderType::Antigravity, "", false),
+                (ProviderType::Opencode, "opencode-secret", true),
+                (ProviderType::Opencode, "grok-secret", false),
+                (ProviderType::Cursor, "opencode-secret", false),
+                (ProviderType::Opencode, "ordinary-user-key", false),
+                (ProviderType::Opencode, "", false),
             ] {
                 let trace = trusted_moderation_fallback_trace(&store, provider, key, &headers)
                     .await
@@ -1198,14 +1144,14 @@ mod tests {
                 }
             }
         }
-        config.moderation_fallback_additional_targets[0].api_key = "rotated-ag-secret".into();
+        config.moderation_fallback_additional_targets[0].api_key = "rotated-opencode-secret".into();
         store
             .update_admin_runtime_config(config)
             .await
             .expect("rotate key");
-        for (key, expected) in [("ag-secret", false), ("rotated-ag-secret", true)] {
+        for (key, expected) in [("opencode-secret", false), ("rotated-opencode-secret", true)] {
             let trace =
-                trusted_moderation_fallback_trace(&store, ProviderType::Antigravity, key, &headers)
+                trusted_moderation_fallback_trace(&store, ProviderType::Opencode, key, &headers)
                     .await
                     .expect("load rotated config");
             assert_eq!(trace.is_some(), expected);
@@ -1217,7 +1163,7 @@ mod tests {
         let store = ConfigStore::default();
         assert!(trusted_moderation_fallback_trace(
             &store,
-            ProviderType::Antigravity,
+            ProviderType::Opencode,
             "secret",
             &HeaderMap::new(),
         )
@@ -1226,7 +1172,7 @@ mod tests {
         .is_none());
         assert!(trusted_moderation_fallback_trace(
             &store,
-            ProviderType::Antigravity,
+            ProviderType::Opencode,
             "secret",
             &fallback_headers(),
         )

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{routes::CodexFastMode, KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
+use super::{KEY_STATUS_ACTIVE, KEY_STATUS_DISABLED};
 
 const fn default_true() -> bool {
     true
@@ -40,15 +40,6 @@ pub struct AdminKey {
     pub usage_credit_total: f64,
     /// Number of events missing credit usage.
     pub usage_credit_missing_events: u64,
-    /// Accumulated Codex image-generation tokens reported by upstream.
-    #[serde(default)]
-    pub codex_image_usage_tokens: u64,
-    /// Number of successful Codex image responses missing upstream usage.
-    #[serde(default)]
-    pub codex_image_usage_missing_events: u64,
-    /// Last successful Codex image usage timestamp.
-    #[serde(default)]
-    pub codex_image_last_used_at: Option<i64>,
     /// Remaining billable tokens.
     pub remaining_billable: i64,
     /// Last usage timestamp.
@@ -87,9 +78,10 @@ pub struct AdminKey {
     /// Cursor-compatible target.
     #[serde(default)]
     pub moderation_fallback_enabled: bool,
-    /// Per-key managed-provider chain, independent of Codex accounts.
+    /// Managed pool and custom service routes for a Kiro key.
     #[serde(default)]
-    pub codex_fallback: crate::store::CodexFallbackConfig,
+    #[serde(rename = "fallback", alias = "codex_fallback")]
+    pub fallback: crate::store::FallbackConfig,
     /// Managed-provider cache estimate in basis points; only fills missing
     /// upstream cache usage.
     #[serde(default = "super::default_managed_cache_hit_rate_bps")]
@@ -101,40 +93,11 @@ pub struct AdminKey {
     /// How requests use the selected reasoning effort.
     #[serde(default)]
     pub reasoning_mode: crate::store::KeyReasoningMode,
-    /// Whether Codex fast/priority requests are allowed for this key.
-    pub codex_fast_enabled: bool,
-    /// How this key handles Codex fast/priority service tiers.
-    #[serde(default)]
-    pub codex_fast_mode: CodexFastMode,
-    /// Whether model profiles may activate Responses Lite for this key.
-    #[serde(default = "default_true")]
-    pub codex_responses_lite_enabled: bool,
-    /// Remove encrypted replay state before upstream dispatch.
-    #[serde(default)]
-    pub codex_strip_encrypted_content: bool,
-    /// Whether every Codex request should retain full request payload
+    /// Whether each managed request should retain full request payload
     /// diagnostics.
     #[serde(default)]
-    pub codex_full_request_logging_enabled: bool,
-    /// Skip account RPM admission and accounting for this Codex key.
-    #[serde(default)]
-    pub codex_account_rpm_exempt: bool,
-    /// Whether repeated fatal Codex errors for the same session are rejected
-    /// early for this key.
-    #[serde(default)]
-    pub codex_strict_session_rejection_enabled: bool,
-    /// Deprecated compatibility alias for the standalone Codex image gateway
-    /// switch.
-    #[serde(default = "default_true")]
-    pub codex_image_generation_enabled: bool,
-    /// Whether Codex image generation/edit requests are enabled through the
-    /// standalone image gateway for this key.
-    #[serde(default = "default_true")]
-    pub codex_image_standalone_generation_enabled: bool,
-    /// Whether Codex image generation/edit requests are enabled directly
-    /// through the main Codex API service for this key.
-    #[serde(default)]
-    pub codex_image_direct_generation_enabled: bool,
+    #[serde(rename = "full_request_logging_enabled", alias = "codex_full_request_logging_enabled")]
+    pub full_request_logging_enabled: bool,
     /// Whether Kiro request validation is enabled.
     pub kiro_request_validation_enabled: bool,
     /// Whether Kiro cache estimation is enabled.
@@ -189,6 +152,31 @@ pub struct AdminKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kiro_candidate_credit_summary: Option<AdminKiroKeyCandidateCreditSummary>,
 }
+
+impl AdminKey {
+    fn private_reviewer(&self) -> bool {
+        self.status == KEY_STATUS_ACTIVE
+            && !self.secret.trim().is_empty()
+            && !self.public_visible
+            && !self.moderation_enabled
+            && !self.full_request_logging_enabled
+            && !self.kiro_full_request_logging_enabled
+    }
+
+    /// A private Kiro classifier cannot invoke its own review gates.
+    pub fn is_kiro_reviewer(&self) -> bool {
+        self.provider_type == super::PROVIDER_KIRO
+            && self.private_reviewer()
+            && !self.kiro_thinking_guard_enabled
+            && !self.kiro_claude_auto_approve_enabled
+    }
+
+    /// An OpenCode reviewer must be a private decision-only key.
+    pub fn is_opencode_reviewer(&self) -> bool {
+        self.provider_type == super::PROVIDER_OPENCODE && self.private_reviewer()
+    }
+}
+
 
 /// Admin-facing candidate-credit summary for one Kiro key.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
@@ -274,10 +262,6 @@ pub struct AdminKeysSummary {
     pub usage_credit_total: f64,
     /// Sum of events missing credit usage.
     pub usage_credit_missing_events: u64,
-    /// Sum of Codex image-generation tokens reported by upstream.
-    pub codex_image_usage_tokens_sum: u64,
-    /// Sum of successful Codex image responses missing upstream usage.
-    pub codex_image_usage_missing_events: u64,
 }
 
 /// Admin key list query shared by paginated inventory screens.
@@ -342,12 +326,6 @@ pub fn summarize_admin_keys(keys: &[AdminKey]) -> AdminKeysSummary {
         summary.usage_credit_missing_events = summary
             .usage_credit_missing_events
             .saturating_add(key.usage_credit_missing_events);
-        summary.codex_image_usage_tokens_sum = summary
-            .codex_image_usage_tokens_sum
-            .saturating_add(key.codex_image_usage_tokens);
-        summary.codex_image_usage_missing_events = summary
-            .codex_image_usage_missing_events
-            .saturating_add(key.codex_image_usage_missing_events);
     }
     summary
 }
@@ -410,10 +388,8 @@ pub struct NewAdminKey {
     pub kiro_image_pruning_enabled: bool,
     /// Prefer low live load after Kiro session/cache affinity.
     pub kiro_low_load_routing_enabled: bool,
-    /// Remove encrypted replay state before upstream dispatch.
-    pub codex_strip_encrypted_content: bool,
     /// Per-key managed-provider chain.
-    pub codex_fallback: crate::store::CodexFallbackConfig,
+    pub fallback: crate::store::FallbackConfig,
     /// Cursor cache estimate in basis points; only fills missing upstream cache
     /// usage.
     pub cursor_cache_hit_rate_bps: u16,
@@ -481,8 +457,8 @@ pub struct AdminKeyPatch {
     pub moderation_enabled: Option<bool>,
     /// New AI-reviewed moderation fallback toggle.
     pub moderation_fallback_enabled: Option<bool>,
-    /// Per-key managed-provider chain, independent of Codex accounts.
-    pub codex_fallback: Option<crate::store::CodexFallbackConfig>,
+    /// Managed pool and custom service routes for a Kiro key.
+    pub fallback: Option<crate::store::FallbackConfig>,
     /// Cursor cache estimate in basis points (0..=10000).
     pub cursor_cache_hit_rate_bps: Option<u16>,
     /// Selected reasoning effort; Each provider applies it according to
@@ -490,27 +466,8 @@ pub struct AdminKeyPatch {
     pub reasoning_effort: Option<crate::store::KeyReasoningEffort>,
     /// How requests use the selected reasoning effort.
     pub reasoning_mode: Option<crate::store::KeyReasoningMode>,
-    /// New Codex fast toggle.
-    pub codex_fast_enabled: Option<bool>,
-    /// New per-key Codex fast handling mode.
-    pub codex_fast_mode: Option<CodexFastMode>,
-    /// New Codex Responses Lite toggle.
-    pub codex_responses_lite_enabled: Option<bool>,
-    /// Remove encrypted replay state before upstream dispatch.
-    pub codex_strip_encrypted_content: Option<bool>,
-    /// New Codex full request logging toggle.
-    pub codex_full_request_logging_enabled: Option<bool>,
-    /// Skip account RPM admission and accounting for this Codex key.
-    pub codex_account_rpm_exempt: Option<bool>,
-    /// New Codex strict session-rejection toggle.
-    pub codex_strict_session_rejection_enabled: Option<bool>,
-    /// Deprecated compatibility alias for the standalone Codex image gateway
-    /// switch.
-    pub codex_image_generation_enabled: Option<bool>,
-    /// New standalone Codex image generation/edit toggle.
-    pub codex_image_standalone_generation_enabled: Option<bool>,
-    /// New direct Codex image generation/edit toggle.
-    pub codex_image_direct_generation_enabled: Option<bool>,
+    /// New managed request logging toggle.
+    pub full_request_logging_enabled: Option<bool>,
     /// New Kiro request-validation toggle.
     pub kiro_request_validation_enabled: Option<bool>,
     /// New Kiro cache-estimation toggle.
@@ -546,94 +503,4 @@ pub struct AdminKeyPatch {
     pub kiro_anthropic_upstream_pool_mode: Option<String>,
     /// Update timestamp.
     pub updated_at_ms: i64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn admin_key_with_codex_image_usage(id: &str, image_tokens: u64, missing: u64) -> AdminKey {
-        AdminKey {
-            id: id.to_string(),
-            name: id.to_string(),
-            secret: "secret".to_string(),
-            key_hash: "hash".to_string(),
-            status: KEY_STATUS_ACTIVE.to_string(),
-            provider_type: "codex".to_string(),
-            public_visible: true,
-            quota_billable_limit: 1_000,
-            usage_input_uncached_tokens: 0,
-            usage_input_cached_tokens: 0,
-            usage_output_tokens: 0,
-            usage_credit_total: 0.0,
-            usage_credit_missing_events: 0,
-            codex_image_usage_tokens: image_tokens,
-            codex_image_usage_missing_events: missing,
-            codex_image_last_used_at: Some(1_700_000_000_000),
-            remaining_billable: 1_000,
-            last_used_at: None,
-            created_at: 1,
-            updated_at: 1,
-            route_strategy: None,
-            account_group_id: None,
-            fixed_account_name: None,
-            auto_account_names: None,
-            preferred_pool_strategy: "balanced".to_string(),
-            model_name_map: None,
-            kiro_model_group_preferences: BTreeMap::new(),
-            kiro_model_channel_preferences: BTreeMap::new(),
-            request_max_concurrency: None,
-            request_min_start_interval_ms: None,
-            moderation_enabled: true,
-            moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
-            cursor_cache_hit_rate_bps: 0,
-            reasoning_effort: Default::default(),
-            reasoning_mode: Default::default(),
-            codex_fast_enabled: false,
-            codex_fast_mode: CodexFastMode::ForceOff,
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
-            codex_strict_session_rejection_enabled: false,
-            codex_image_generation_enabled: true,
-            codex_image_standalone_generation_enabled: true,
-            codex_image_direct_generation_enabled: false,
-            kiro_request_validation_enabled: false,
-            kiro_cache_estimation_enabled: false,
-            kiro_zero_cache_debug_enabled: false,
-            kiro_full_request_logging_enabled: false,
-            kiro_policy_fallback_enabled: false,
-            kiro_policy_fallback_model: crate::store::default_kiro_policy_fallback_model(),
-            kiro_remote_media_resolution_enabled: false,
-            kiro_latency_routing_enabled: true,
-            kiro_thinking_guard_enabled: false,
-            kiro_context_compaction_enabled: false,
-            kiro_claude_auto_approve_enabled: false,
-            kiro_image_pruning_enabled: false,
-            kiro_low_load_routing_enabled: true,
-            kiro_cache_policy_override_json: None,
-            kiro_billable_model_multipliers_override_json: None,
-            kiro_anthropic_upstream_pool_mode: crate::store::default_anthropic_upstream_pool_mode(),
-            effective_kiro_cache_policy_json: "{}".to_string(),
-            uses_global_kiro_cache_policy: true,
-            effective_kiro_billable_model_multipliers_json: "{}".to_string(),
-            uses_global_kiro_billable_model_multipliers: true,
-            kiro_candidate_credit_summary: None,
-        }
-    }
-
-    #[test]
-    fn summarize_admin_keys_accumulates_codex_image_usage() {
-        let keys = vec![
-            admin_key_with_codex_image_usage("key-a", 10, 1),
-            admin_key_with_codex_image_usage("key-b", 15, 2),
-        ];
-
-        let summary = summarize_admin_keys(&keys);
-
-        assert_eq!(summary.codex_image_usage_tokens_sum, 25);
-        assert_eq!(summary.codex_image_usage_missing_events, 3);
-    }
 }

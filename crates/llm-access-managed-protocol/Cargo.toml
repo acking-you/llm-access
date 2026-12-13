@@ -7,16 +7,16 @@ publish = false
 description = "Provider-neutral Messages and Responses protocol kernel"
 
 [dependencies]
+llm-access-erased = { path = "../llm-access-erased" }
 jsonschema = { version = "0.58", default-features = false }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 futures-util = "0.3"
 http = { workspace = true }
 http-body-util = "0.1"
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false }
 llm-access-support = { path = "../llm-access-support" }
 parking_lot = { workspace = true }
 reqwest = { workspace = true, features = ["stream"] }

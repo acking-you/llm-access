@@ -2,6 +2,12 @@ import type { JsonObject, JsonValue } from "./model";
 import { queryString } from "./model";
 import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
+export type Reviewer = {
+  id: string;
+  name: string;
+  review_opencode_key_id: string | null;
+};
+
 const ADMIN_TOKEN_KEY = "llm-access-console-admin-token";
 // A Kiro sync may try several accounts, each bounded server-side at 30 seconds.
 const MODEL_CATALOG_SYNC_TIMEOUT_MS = 130_000;
@@ -24,8 +30,8 @@ function isProxyCheckPath(path: string): boolean {
 }
 
 function includesCursorAccountRefresh(path: string, init?: RequestInit): boolean {
-  return (path.startsWith("/admin/cursor-gateway/accounts") || path.startsWith("/admin/antigravity-gateway/accounts")) && (
-    path.includes("/rate-limit-reset-credits") || init?.method === "POST" || init?.method === "PATCH"
+  return path.startsWith("/admin/cursor-gateway/accounts") && (
+    init?.method === "POST" || init?.method === "PATCH"
   );
 }
 
@@ -45,8 +51,6 @@ async function request<T extends JsonValue>(
     },
   }, {
     ...options,
-    // Grok may acquire a browser clearance before the billing read, renew once
-    // after a challenge, and refresh allowance after a redemption.
     timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS
       : includesCursorAccountRefresh(path, init) ? 300_000 : undefined),
   });
@@ -73,7 +77,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
-  provider?: "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "";
+  provider?: "kiro" | "cursor" | "opencode" | "";
   limit?: number;
   offset?: number;
   key_id?: string;
@@ -87,11 +91,11 @@ export interface UsageQuery {
   end_ms?: number;
 }
 
-export type InventoryProvider = "codex" | "kiro" | "cursor" | "antigravity" | "opencode";
+export const inventoryProviders = ["kiro", "cursor", "opencode"] as const;
+export type InventoryProvider = (typeof inventoryProviders)[number];
 
-export function providerAdminRoot(provider: InventoryProvider): string {
-  if (provider === "codex") return "llm";
-  return provider;
+export function isInventoryProvider(value: unknown): value is InventoryProvider {
+  return inventoryProviders.some((provider) => value === provider);
 }
 
 export const gatewayApi = {
@@ -103,38 +107,39 @@ export const gatewayApi = {
   },
   getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
-  config: () => request<JsonObject>("/admin/llm-gateway/config"),
+  config: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/config", { signal }),
+  reviewKeys: (
+    signal: AbortSignal,
+    options: { provider?: "kiro" | "opencode"; id?: string; q?: string; offset?: number } = {},
+  ) => request<{
+    selected: Reviewer | null;
+    choices: Reviewer[];
+    next_offset: number | null;
+  }>(`/admin/llm-gateway/review-keys${queryString(options)}`, { signal }),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),
   keys: (provider: InventoryProvider, query = "") => {
     const params = new URLSearchParams(query);
     params.set("provider_type", provider);
-    return request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/keys?${params}`);
+    return request<JsonObject>(`/admin/${provider}-gateway/keys?${params}`);
   },
   accounts: (provider: InventoryProvider, query = "") =>
-    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/accounts${query}`),
+    request<JsonObject>(`/admin/${provider}-gateway/accounts${query}`),
   accountUsage: (provider: InventoryProvider, accountName: string) =>
     request<JsonObject>(
-      `/admin/${providerAdminRoot(provider)}-gateway/accounts/${encodeURIComponent(accountName)}/usage-rollup`,
+      `/admin/${provider}-gateway/accounts/${encodeURIComponent(accountName)}/usage-rollup`,
     ),
-  modelPrices: () => request<JsonObject>("/admin/llm-access/model-prices"),
+  modelPrices: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-access/model-prices", { signal }),
   accountStatuses: (query = "") =>
     request<JsonObject>(`/admin/kiro-gateway/accounts/statuses${query}`),
   groups: (provider: InventoryProvider, query = "") =>
-    request<JsonObject>(`/admin/${providerAdminRoot(provider)}-gateway/account-groups${query}`),
+    request<JsonObject>(`/admin/${provider}-gateway/account-groups${query}`),
   groupOptions: (provider: InventoryProvider) =>
-    request<JsonValue>(`/admin/${providerAdminRoot(provider)}-gateway/account-group-options`),
-  proxyConfigs: () => request<JsonObject>("/admin/llm-gateway/proxy-configs"),
-  proxyBindings: () => request<JsonObject>("/admin/llm-gateway/proxy-bindings"),
+    request<JsonValue>(`/admin/${provider}-gateway/account-group-options`),
+  proxyConfigs: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/proxy-configs", { signal }),
+  proxyBindings: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/proxy-bindings", { signal }),
   models: () => request<JsonObject>("/admin/kiro-gateway/models"),
-  codexModelCatalog: () => request<JsonObject>("/admin/llm-gateway/model-catalog"),
-  syncCodexModelCatalog: (accountName = "") =>
-    request<JsonObject>(
-      `/admin/llm-gateway/model-catalog/sync${queryString({ account_name: accountName.trim() })}`,
-      json("POST"),
-      { timeoutMs: MODEL_CATALOG_SYNC_TIMEOUT_MS },
-    ),
-  kiroModelCatalog: () => request<JsonObject>("/admin/kiro-gateway/model-catalog"),
+  kiroModelCatalog: (signal?: AbortSignal) => request<JsonObject>("/admin/kiro-gateway/model-catalog", { signal }),
   syncKiroModelCatalog: (accountName = "") =>
     request<JsonObject>(
       `/admin/kiro-gateway/model-catalog/sync${queryString({ account_name: accountName.trim() })}`,
@@ -144,9 +149,9 @@ export const gatewayApi = {
   model: (modelId: string) =>
     request<JsonObject>(`/admin/kiro-gateway/models/${encodeURIComponent(modelId)}`),
   upstreams: () => request<JsonObject>("/admin/kiro-gateway/anthropic-upstreams"),
-  cacheStats: () => request<JsonObject>("/admin/kiro-gateway/cache-stats"),
+  cacheStats: (signal?: AbortSignal) => request<JsonObject>("/admin/kiro-gateway/cache-stats", { signal }),
   dispatchCache: () => request<JsonObject>("/admin/llm-gateway/dispatch-cache"),
-  usage: (query: UsageQuery) => {
+  usage: (query: UsageQuery, signal?: AbortSignal) => {
     return request<JsonObject>(
       `/admin/llm-gateway/usage${queryString({
         limit: query.limit ?? 50,
@@ -162,15 +167,16 @@ export const gatewayApi = {
         end_ms: query.end_ms,
         provider_type: query.provider || undefined,
       })}`,
+      { signal },
     );
   },
-  usageDetail: (_provider: "codex" | "kiro" | "cursor" | "antigravity" | "opencode" | "" | undefined, id: string) =>
+  usageDetail: (id: string) =>
     request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),
   usageFilters: (provider: UsageQuery["provider"] = "") =>
     request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({ provider_type: provider || undefined })}`),
-  metrics: (providerType: string, source: string, window: string) =>
+  metrics: (providerType: string, source: string, window: string, signal?: AbortSignal) =>
     request<JsonObject>(
       `/admin/llm-gateway/usage/metrics${queryString({
         provider_type: providerType === "all" ? undefined : providerType,
@@ -178,6 +184,7 @@ export const gatewayApi = {
         window,
         top_limit: 10,
       })}`,
+      { signal },
     ),
   proxyTraffic: (args: {
     providerType: string;
@@ -186,7 +193,7 @@ export const gatewayApi = {
     endMs: number;
     bucketMs: number;
     proxyConfigId?: string;
-  }) =>
+  }, signal?: AbortSignal) =>
     request<JsonObject>(
       `/admin/llm-gateway/usage/proxy-traffic${queryString({
         provider_type: args.providerType === "all" ? undefined : args.providerType,
@@ -196,16 +203,15 @@ export const gatewayApi = {
         bucket_ms: args.bucketMs,
         proxy_config_id: args.proxyConfigId,
       })}`,
+      { signal },
     ),
-  journalStatus: () => request<JsonObject>("/admin/llm-access/usage-journal/status"),
-  journalPreview: (limit = 50, offset = 0) =>
-    request<JsonObject>(`/admin/llm-access/usage-journal/preview${queryString({ limit, offset })}`),
-  tokenRequests: (query = "") =>
-    request<JsonObject>(`/admin/llm-gateway/token-requests${query}`),
-  contributionRequests: (query = "") =>
-    request<JsonObject>(`/admin/llm-gateway/account-contribution-requests${query}`),
-  sponsorRequests: (query = "") =>
-    request<JsonObject>(`/admin/llm-gateway/sponsor-requests${query}`),
+  journalStatus: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-access/usage-journal/status", { signal }),
+  journalPreview: (limit = 50, offset = 0, signal?: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-access/usage-journal/preview${queryString({ limit, offset })}`, { signal }),
+  tokenRequests: (query = "", signal?: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/token-requests${query}`, { signal }),
+  sponsorRequests: (query = "", signal?: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/sponsor-requests${query}`, { signal }),
   mutate: (path: string, method: "POST" | "PATCH" | "DELETE", body?: JsonValue) =>
     request<JsonObject>(path, json(method, body)),
 };

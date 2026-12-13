@@ -1,0 +1,14 @@
+[package]
+name = "llm-access-store-model"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Control-plane records and normalized runtime policy"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+llm-access-core = { path = "../llm-access-core", default-features = false }

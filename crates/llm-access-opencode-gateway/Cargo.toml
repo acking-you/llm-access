@@ -16,7 +16,7 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 llm-access = { path = "../llm-access", default-features = false }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false }
 llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }
 llm-access-opencode = { path = "../llm-access-opencode" }
 llm-access-support = { path = "../llm-access-support" }
@@ -29,7 +29,7 @@ tracing = { workspace = true }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-llm-access-store = { path = "../llm-access-store" }
+llm-access-store = { path = "../llm-access-store", default-features = false }
 llm-usage-journal = { path = "../llm-usage-journal" }
 sha2 = { workspace = true }
 tempfile = "3"

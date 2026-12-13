@@ -34,7 +34,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use async_trait::async_trait;
 use axum::{
     Json,
     response::{IntoResponse, Response},
@@ -50,7 +49,7 @@ use crate::{
         schema::{CountTokensResponse, MessagesRequest},
     },
     logging::create_logger,
-    provider::{ManagedCredential, ManagedRequestContext, Provider, RequestContext},
+    provider::{ManagedCredential, ManagedRequestContext, RequestContext},
     providers::{
         cursor::{
             auth::{CursorAuth, cursor_account_digest, expired_auth_message},
@@ -3670,7 +3669,7 @@ fn spawn_live_events_with_late_retries(
                     .is_some_and(|trace| {
                         matches!(
                             trace.trigger.as_str(),
-                            "key_route" | "codex_primary_error" | "kiro_primary_error"
+                            "key_route" | "responses_primary_error" | "kiro_primary_error"
                         )
                     }),
             };
@@ -4221,8 +4220,8 @@ impl CursorProvider {
     }
 }
 
-#[async_trait]
-impl Provider for CursorProvider {
+
+impl llm_access_managed_protocol::provider::NativeProvider for CursorProvider {
     fn error_policy(&self) -> llm_access_managed_protocol::error_policy::ErrorPolicy {
         llm_access_managed_protocol::error_policy::ErrorPolicy(
             crate::retry::classify_proxy_error_status,
@@ -5387,8 +5386,11 @@ fn map_cursor_decode_error_to_response(err: &CursorDecodeError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::cursor::live::{
-        live_error_allows_fresh_conversation, live_error_is_kv_blob_overflow,
+    use crate::{
+        provider::NativeProvider,
+        providers::cursor::live::{
+            live_error_allows_fresh_conversation, live_error_is_kv_blob_overflow,
+        },
     };
 
     static POLICY_RATE_LIMIT_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));

@@ -1,12 +1,7 @@
 import "./editorial-pages.css";
-import { defaultCodexFallback } from "../key-fallback";
-import { AntigravityQuotaSummary } from "../antigravity-quota";
-import { quotaResetTime, quotaWindowLabel, snapshotTime } from "../codex-account-snapshot";
-import { CodexCapacityCell, CapacityFreshness, useCodexAccountRuntime } from "../codex-capacity";
-// Live Codex/Kiro inventory and create-key UI. StaticFlow Yew
-// `/admin/{llm,kiro}-gateway*` pages are handoff-only by default.
-import { Activity, ArrowLeft, ListChecks, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { defaultKiroFallback } from "../key-fallback";
+import { Activity, ArrowLeft, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type Column,
   ConfirmDialog,
@@ -24,15 +19,13 @@ import {
   Pill,
   RefreshButton,
   StatStrip,
-  ProgressBar,
   StatusCell,
   Toolbar,
 } from "../components";
-import { gatewayApi, type InventoryProvider } from "../gateway-api";
+import { gatewayApi, isInventoryProvider, type InventoryProvider } from "../gateway-api";
 import { ModelCatalogSyncPanel } from "../model-catalog-sync";
 import { openOAuthManagerWindow } from "../oauth-manager";
 import { AccountEditor } from "../account-editor";
-import { GrokBotQuotaSummary } from "../grok-bot-quota";
 import { GrokAccountQuota } from "../grok-account-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
@@ -52,9 +45,6 @@ import {
 } from "../model";
 
 export type InventoryKind =
-  | "codex-keys"
-  | "codex-accounts"
-  | "codex-groups"
   | "kiro-keys"
   | "kiro-accounts"
   | "kiro-status"
@@ -64,9 +54,6 @@ export type InventoryKind =
   | "cursor-keys"
   | "cursor-accounts"
   | "cursor-groups"
-  | "antigravity-keys"
-  | "antigravity-groups"
-  | "antigravity-accounts"
   | "opencode-keys"
   | "opencode-accounts"
   | "opencode-groups";
@@ -139,100 +126,7 @@ function kiroKeyColumns(accounts: JsonObject[], groups: JsonObject[]): Column[] 
   ];
 }
 
-function CodexQuotaCell({ account }: { account: JsonObject }) {
-  const bucket = listAt(account, "rate_limit_buckets").find((value) => value.is_primary === true);
-  const windows = (["primary", "secondary"] as const).flatMap((key) => {
-    const window = bucket?.[key];
-    const value = isObject(window) ? window.remaining_percent : account[`${key}_remaining_percent`];
-    if (typeof value !== "number" || !Number.isFinite(value)) return [];
-    return [{ key, value, label: isObject(window) ? quotaWindowLabel(window.window_duration_mins, key === "primary" ? "主窗口" : "次窗口") : key === "primary" ? "主窗口" : "次窗口", reset: isObject(window) ? quotaResetTime(window) : null }];
-  });
-  return <div className="codex-pool-quota">{windows.length ? windows.map((window) => <div key={window.key}>
-    <span>{window.label}<strong>{formatPercent(window.value)}</strong></span>
-    <ProgressBar value={window.value} tone={window.value <= 10 ? "danger" : window.value <= 25 ? "warning" : "success"} />
-    <small title={snapshotTime(window.reset)}>{window.reset ? `${new Date(window.reset).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} 重置` : "重置时间未提供"}</small>
-  </div>) : <span className="muted">暂无额度快照</span>}</div>;
-}
-
 const configs: Record<InventoryKind, ResourceConfig> = {
-  "codex-keys": {
-    eyebrow: "CODEX ACCESS",
-    title: "Codex Keys",
-    description: "管理额度、路由策略、账号组、并发、Responses Lite、图像能力与审核开关。",
-    basePath: "/admin/llm-gateway/keys",
-    listKey: "keys",
-    idField: "id",
-    columns: keyColumns,
-    supportsServerSearch: true,
-    patchable: true,
-    deletable: true,
-    create: {
-      label: "创建 Key",
-      path: "/admin/llm-gateway/keys",
-      description: "服务端生成 secret；创建结果会直接显示完整 Key 并提供复制按钮。",
-      template: { name: "", codex_strip_encrypted_content: false, reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, public_visible: false, request_max_concurrency: null, request_min_start_interval_ms: null, codex_fallback: defaultCodexFallback(), cursor_cache_hit_rate_bps: 8000 },
-    },
-  },
-  "codex-accounts": {
-    eyebrow: "CODEX POOL",
-    title: "Codex 账号池",
-    description: "查看套餐、限流窗口、Token 生命周期、健康状态、路由权重、并发与代理策略。",
-    basePath: "/admin/llm-gateway/accounts",
-    listKey: "accounts",
-    idField: "name",
-    supportsServerSearch: true,
-    patchable: true,
-    deletable: true,
-    columns: [
-      nameColumn,
-      statusColumn,
-      { key: "plan_type", label: "套餐", render: (row) => <Pill tone="info">{text(row.plan_type)}</Pill> },
-      { key: "rate_limit_buckets", label: "剩余额度", render: (row) => <CodexQuotaCell account={row} /> },
-      { key: "subscription", label: "订阅有效至", render: (row) => <span className="mono small">{snapshotTime(pathValue(row, "subscription.active_until"))}</span> },
-      { key: "route_weight_tier", label: "权重", render: (row) => text(row.route_weight_tier) },
-      { key: "runtime", label: "实时容量", render: (row) => <CodexCapacityCell runtime={isObject(row.runtime) ? row.runtime : undefined} /> },
-      { key: "effective_proxy_config_name", label: "代理", render: (row) => text(row.effective_proxy_config_name, text(row.effective_proxy_source)) },
-      { key: "last_usage_success_at", label: "Usage 刷新", render: (row) => <span className="mono small">{formatTime(row.last_usage_success_at)}</span> },
-    ],
-    create: {
-      label: "导入账号",
-      path: "/admin/llm-gateway/accounts",
-      description: "支持 tokens 或完整 auth_json；提交字段与服务端响应都在管理端完整展示。",
-      template: { name: "", tokens: { access_token: "", refresh_token: "", id_token: "", account_id: "" }, auth_json: null },
-    },
-    secondaryCreates: [
-      {
-        label: "批量导入作业",
-        path: "/admin/llm-gateway/accounts/import-jobs",
-        description: "创建可跟踪的 Codex 批量导入作业。",
-        template: { provider_type: "codex", source_type: "local_json", validate_before_import: true, items: [] },
-      },
-    ],
-    actions: [
-      { label: "刷新 Auth", path: (row) => `/admin/llm-gateway/accounts/${encodeURIComponent(text(row.name))}/refresh-auth`, method: "POST", template: {}, description: "使用 refresh token 更新上游身份。", icon: "refresh" },
-      { label: "刷新 Usage", path: (row) => `/admin/llm-gateway/accounts/${encodeURIComponent(text(row.name))}/refresh-usage`, method: "POST", template: {}, description: "读取上游限流与订阅状态。", icon: "refresh" },
-      { label: "同步账号", path: (row) => `/admin/llm-gateway/accounts/${encodeURIComponent(text(row.name))}/refresh`, method: "POST", template: {}, description: "依次刷新账号认证与上游使用状态。", icon: "refresh" },
-      { label: "探测模型", path: (row) => `/admin/llm-gateway/accounts/${encodeURIComponent(text(row.name))}/probe-models`, method: "POST", template: {}, description: "对这个账号执行模型能力探测。", icon: "probe" },
-      { label: "重建设备 ID", path: (row) => `/admin/llm-gateway/accounts/${encodeURIComponent(text(row.name))}`, method: "PATCH", template: { regenerate_installation_id: true }, description: "为账号生成新的 installation_id。" },
-    ],
-  },
-  "codex-groups": {
-    eyebrow: "CODEX ROUTING",
-    title: "Codex 账号组",
-    description: "以稳定的账号集合承载 Key 路由，避免在 Key 上重复维护账号名单。",
-    basePath: "/admin/llm-gateway/account-groups",
-    listKey: "groups",
-    idField: "id",
-    patchable: true,
-    deletable: true,
-    columns: [
-      nameColumn,
-      { key: "account_names", label: "成员", className: "num", render: (row) => <span>{Array.isArray(row.account_names) ? row.account_names.length : 0} accounts</span> },
-      { key: "provider_type", label: "Provider", render: (row) => <Pill tone="info">{text(row.provider_type)}</Pill> },
-      timeColumn,
-    ],
-    create: { label: "创建账号组", path: "/admin/llm-gateway/account-groups", description: "账号名必须已存在于 Codex 池。", template: { name: "", account_names: [] } },
-  },
   "kiro-keys": {
     eyebrow: "KIRO ACCESS",
     title: "Kiro Keys",
@@ -244,7 +138,7 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     supportsServerSearch: false,
     patchable: true,
     deletable: true,
-    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "high", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, kiro_image_pruning_enabled: false, kiro_claude_auto_approve_enabled: false, kiro_low_load_routing_enabled: true, codex_fallback: defaultCodexFallback() } },
+    create: { label: "创建 Key", path: "/admin/kiro-gateway/keys", description: "服务端生成 Kiro Key secret，创建结果会直接显示完整值。", template: { name: "", reasoning_mode: "default", reasoning_effort: "high", quota_billable_limit: 0, public_visible: false, kiro_context_compaction_enabled: false, kiro_image_pruning_enabled: false, kiro_claude_auto_approve_enabled: false, kiro_low_load_routing_enabled: true, fallback: defaultKiroFallback() } },
   },
   "kiro-accounts": {
     eyebrow: "KIRO POOL",
@@ -373,14 +267,14 @@ const configs: Record<InventoryKind, ResourceConfig> = {
     create: {
       label: "创建 Key",
       path: "/admin/cursor-gateway/keys",
-      description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent、Grok Build 与 Grok Bot。",
+      description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent 与 Grok Build。",
       template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null },
     },
   },
   "cursor-accounts": {
     eyebrow: "CURSOR POOL",
     title: "Cursor / Grok 账号池",
-    description: "Cursor Agent、Grok Build 与 Grok Bot 共用账号策略、限流和代理，分别请求各自上游。",
+    description: "Cursor Agent 与 Grok Build 共用账号策略、限流和代理，分别请求各自上游。",
     basePath: "/admin/cursor-gateway/accounts",
     listKey: "accounts",
     idField: "name",
@@ -394,10 +288,6 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { key: "email", label: "Email", render: (row) => text(row.email, "—") },
       { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
         if (row.upstream_provider === "grok") return <GrokAccountQuota account={row} />;
-        if (row.upstream_provider === "grok_bot") {
-          const usage = pathValue(row, "upstream_snapshot.usage");
-          return <GrokBotQuotaSummary usage={isObject(usage) ? usage : {}} />;
-        }
         const used = numberValue(
           pathValue(row, "upstream_snapshot.usage.total_percent_used"),
           Number.NaN,
@@ -421,68 +311,10 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       template: { name: "", upstream_provider: "cursor", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", apiKey: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     },
     secondaryCreates: [{
-      label: "导入 Grok Bot",
-      path: "/admin/cursor-gateway/accounts",
-      description: "导入 Grok Bot 的 Cursor OAuth 凭据（包含 selectedTeamId）；通过 grok-bot:模型名选择 Bot 推理。已关联 Grok 订阅的账号使用同一入口。",
-      template: { name: "", upstream_provider: "grok_bot", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", oauth_client: "grok_bot", selectedTeamId: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
-    }, {
       label: "导入 Grok Build",
       path: "/admin/cursor-gateway/accounts",
       description: "Grok 与 Cursor 复用账号策略、组、Key 和代理；仅凭据与上游请求实现独立。",
       template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
-    }],
-  },
-  "antigravity-keys": {
-    eyebrow: "ANTIGRAVITY ACCESS", title: "Antigravity Keys",
-    description: "管理 Antigravity Key 的配额、账号绑定、并发、审核与完整请求日志。",
-    basePath: "/admin/antigravity-gateway/keys", listKey: "keys", idField: "id",
-    columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
-    create: { label: "创建 Key", path: "/admin/antigravity-gateway/keys",
-      description: "服务端生成 Antigravity Key，可用于 Messages 和 Responses；创建后可配置账号绑定。",
-      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null } },
-  },
-  "antigravity-groups": {
-    eyebrow: "ANTIGRAVITY ROUTING", title: "Antigravity 账号组",
-    description: "将 Antigravity 账号集合绑定到 Key。",
-    basePath: "/admin/antigravity-gateway/account-groups", listKey: "groups", idField: "id",
-    patchable: true, deletable: true, columns: configsPlaceholderGroups(),
-    create: { label: "创建账号组", path: "/admin/antigravity-gateway/account-groups",
-      description: "选择 Antigravity 账号池中的账号。", template: { name: "", account_names: [] } },
-  },
-  "antigravity-accounts": {
-    eyebrow: "ANTIGRAVITY POOL",
-    title: "Antigravity 账号池",
-    description: "统一管理 Google OAuth 账号、Cloud Code 状态、并发、代理与自动路由。",
-    basePath: "/admin/antigravity-gateway/accounts",
-    listKey: "accounts",
-    idField: "name",
-    supportsServerSearch: true,
-    patchable: true,
-    deletable: true,
-    columns: [
-      nameColumn,
-      { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "antigravity")}</Pill> },
-      statusColumn,
-      { key: "upstream_snapshot.models", label: "上游剩余额度", render: (row) => <AntigravityQuotaSummary account={row} /> },
-      { key: "email", label: "Email", render: (row) => text(row.email, "—") },
-      { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
-      { key: "upstream_snapshot_at_ms", label: "上游刷新", render: (row) => <span className="mono small">{formatTime(row.upstream_snapshot_at_ms)}</span> },
-      { key: "request_max_concurrency", label: "并发", className: "num", render: (row) => text(row.request_max_concurrency, "∞") },
-      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
-      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
-    ],
-    create: {
-      label: "Google OAuth 登录",
-      path: "/admin/antigravity-gateway/accounts",
-      description: "打开 OAuth 管理完成 Google 授权，登录成功后自动保存为 Antigravity 账号。",
-      template: {},
-      oauthProvider: "antigravity",
-    },
-    secondaryCreates: [{
-      label: "手动导入凭据",
-      path: "/admin/antigravity-gateway/accounts",
-      description: "仅在已有 Google OAuth 凭据时使用；凭据不会回显在列表中。",
-      template: { name: "", upstream_provider: "antigravity", label: null, email: null, user_id: null, auth_json: { access_token: "", refresh_token: "", expires_at_ms: null, project_id: null }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
     }],
   },
   "opencode-keys": {
@@ -540,74 +372,8 @@ function configsPlaceholderGroups(): Column[] {
 }
 
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
-  if (kind === "codex-keys" || kind === "kiro-keys" || kind === "cursor-keys" || kind === "antigravity-keys" || kind === "opencode-keys") {
-    return {
-      name: row.name ?? "",
-      status: row.status ?? "active",
-      public_visible: row.public_visible ?? false,
-      quota_billable_limit: row.quota_billable_limit ?? 0,
-      route_strategy: row.route_strategy ?? "auto",
-      account_group_id: row.account_group_id ?? null,
-      fixed_account_name: row.fixed_account_name ?? null,
-      auto_account_names: row.auto_account_names ?? [],
-      preferred_pool_strategy: row.preferred_pool_strategy ?? "balanced",
-      kiro_anthropic_upstream_pool_mode: row.kiro_anthropic_upstream_pool_mode ?? "disabled",
-      model_name_map: row.model_name_map ?? {},
-      kiro_model_group_preferences: row.kiro_model_group_preferences ?? {},
-      kiro_model_channel_preferences: row.kiro_model_channel_preferences ?? {},
-      request_max_concurrency: row.request_max_concurrency ?? null,
-      request_min_start_interval_ms: row.request_min_start_interval_ms ?? null,
-      request_max_concurrency_unlimited: row.request_max_concurrency === null,
-      request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
-      moderation_enabled: row.moderation_enabled ?? false,
-      moderation_fallback_enabled: row.moderation_fallback_enabled ?? false,
-      reasoning_effort: row.reasoning_effort ?? (kind === "kiro-keys" ? "high" : "medium"),
-      reasoning_mode: row.reasoning_mode ?? "default",
-      ...(kind === "cursor-keys" || kind === "codex-keys" || kind === "antigravity-keys" || kind === "opencode-keys" ? { cursor_cache_hit_rate_bps: row.cursor_cache_hit_rate_bps ?? 8000 } : {}),
-      ...(kind === "codex-keys" || kind === "kiro-keys" ? { codex_fallback: row.codex_fallback ?? defaultCodexFallback() } : {}),
-      ...(kind === "codex-keys" ? { codex_fast_mode: row.codex_fast_mode ?? "force_off" } : {}),
-      codex_strip_encrypted_content: row.codex_strip_encrypted_content ?? false,
-      codex_responses_lite_enabled: row.codex_responses_lite_enabled ?? false,
-      codex_full_request_logging_enabled: row.codex_full_request_logging_enabled ?? false,
-      ...(kind === "codex-keys" ? { codex_account_rpm_exempt: row.codex_account_rpm_exempt ?? false } : {}),
-      codex_strict_session_rejection_enabled: row.codex_strict_session_rejection_enabled ?? false,
-      codex_image_generation_enabled: row.codex_image_generation_enabled ?? false,
-      codex_image_standalone_generation_enabled: row.codex_image_standalone_generation_enabled ?? false,
-      codex_image_direct_generation_enabled: row.codex_image_direct_generation_enabled ?? false,
-      kiro_request_validation_enabled: row.kiro_request_validation_enabled ?? false,
-      kiro_cache_estimation_enabled: row.kiro_cache_estimation_enabled ?? false,
-      kiro_zero_cache_debug_enabled: row.kiro_zero_cache_debug_enabled ?? false,
-      kiro_full_request_logging_enabled: row.kiro_full_request_logging_enabled ?? false,
-      kiro_policy_fallback_enabled: row.kiro_policy_fallback_enabled ?? false,
-      kiro_policy_fallback_model: row.kiro_policy_fallback_model ?? null,
-      kiro_remote_media_resolution_enabled: row.kiro_remote_media_resolution_enabled ?? false,
-      kiro_latency_routing_enabled: row.kiro_latency_routing_enabled ?? false,
-      kiro_thinking_guard_enabled: row.kiro_thinking_guard_enabled ?? false,
-      kiro_context_compaction_enabled: row.kiro_context_compaction_enabled ?? false,
-      kiro_image_pruning_enabled: row.kiro_image_pruning_enabled ?? false,
-      kiro_claude_auto_approve_enabled: row.kiro_claude_auto_approve_enabled ?? false,
-      kiro_low_load_routing_enabled: row.kiro_low_load_routing_enabled ?? true,
-      kiro_cache_policy_override_json: row.kiro_cache_policy_override_json ?? null,
-      kiro_billable_model_multipliers_override_json: row.kiro_billable_model_multipliers_override_json ?? null,
-    };
-  }
-  if (kind === "codex-groups" || kind === "kiro-groups" || kind === "cursor-groups" || kind === "antigravity-groups" || kind === "opencode-groups") {
+  if (kind === "kiro-groups" || kind === "cursor-groups" || kind === "opencode-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
-  }
-  if (kind === "cursor-accounts" || kind === "antigravity-accounts" || kind === "opencode-accounts") {
-    return {
-      label: row.label ?? null,
-      email: row.email ?? null,
-      user_id: row.user_id ?? null,
-      status: row.status ?? "active",
-      request_max_concurrency: row.request_max_concurrency ?? null,
-      request_min_start_interval_ms: row.request_min_start_interval_ms ?? null,
-      request_rpm_limit: row.request_rpm_limit ?? 30,
-      request_max_concurrency_unlimited: row.request_max_concurrency === null,
-      request_min_start_interval_ms_unlimited: row.request_min_start_interval_ms === null,
-      proxy_mode: row.proxy_mode ?? "inherit",
-      proxy_config_id: row.proxy_config_id ?? null,
-    };
   }
   if (kind === "kiro-models") {
     return {
@@ -677,60 +443,26 @@ async function fetchAllGroups(provider: InventoryProvider): Promise<JsonObject[]
 
 export function InventoryPage(props: { kind: InventoryKind }) {
   const config = configs[props.kind];
-  const pageRef = useRef<HTMLDivElement>(null);
-  const listPosition = useRef({ top: 0, account: "" });
-  const scrollTarget = useRef<number | null>(null);
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
   const [search, setSearch] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("q") ?? ((props.kind === "codex-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts") ? linkedAccount.current ?? "" : "");
+    return params.get("q") ?? ((props.kind === "cursor-accounts" || props.kind === "opencode-accounts") ? linkedAccount.current ?? "" : "");
   });
   const [offset, setOffset] = useState(() => {
     const value = Number(new URLSearchParams(window.location.search).get("offset"));
     return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
   });
   const [selected, setSelected] = useState<JsonObject | null>(null);
-  const openSelected = (row: JsonObject) => {
-    if (props.kind === "codex-accounts") {
-      if (!selected) listPosition.current = { top: pageRef.current?.closest(".console-main")?.scrollTop ?? 0, account: text(row.name) };
-      scrollTarget.current = 0;
-    }
-    setSelected(row);
-  };
-  const returnToAccounts = () => {
-    scrollTarget.current = listPosition.current.top;
-    setSelected(null);
-  };
-  useLayoutEffect(() => {
-    if (scrollTarget.current === null) return;
-    const scroller = pageRef.current?.closest(".console-main");
-    if (scroller) scroller.scrollTop = scrollTarget.current;
-    scrollTarget.current = null;
-    if (selected) pageRef.current?.querySelector<HTMLElement>(".codex-workspace-head h1")?.focus({ preventScroll: true });
-    else {
-      const row = [...(pageRef.current?.querySelectorAll<HTMLElement>(".console-table tbody tr") ?? [])].find((row) => row.querySelector("td")?.textContent === listPosition.current.account);
-      row?.focus({ preventScroll: true });
-    }
-  }, [selected?.name]);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogPending, setDialogPending] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [mutationResult, setMutationResult] = useState<JsonValue | null>(null);
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
   const [deletePending, setDeletePending] = useState(false);
-  const [activeOnly, setActiveOnly] = useState(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get("active") === "1" || (props.kind === "codex-accounts" && params.get("active") !== "0");
-  });
-  const [unhealthyOnly, setUnhealthyOnly] = useState(() => new URLSearchParams(window.location.search).get("unhealthy") === "1");
-  const [sort, setSort] = useState(() => new URLSearchParams(window.location.search).get("sort") ?? "");
   const [issue, setIssue] = useState(() => new URLSearchParams(window.location.search).get("issue") ?? "");
-  const [importJobs, setImportJobs] = useState<JsonObject>({});
-  const [selectedImportJob, setSelectedImportJob] = useState<JsonValue | null>(null);
-  const [importJobPending, setImportJobPending] = useState(false);
   const [resetCredits, setResetCredits] = useState<{ accountName: string; basePath: string; details: JsonObject } | null>(null);
   const [resetCreditsPending, setResetCreditsPending] = useState(false);
   const [consumeCredit, setConsumeCredit] = useState<{ accountName: string; basePath: string; idempotencyKey: string; creditId: JsonValue } | null>(null);
@@ -744,91 +476,64 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [oauthError, setOAuthError] = useState<string | null>(null);
   const limit = 100;
 
+  const loadRevision = useRef(0);
   const load = useCallback(async () => {
+    const revision = ++loadRevision.current;
     setLoading(true);
     setError(null);
-    try {
-      const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-      if (config.supportsServerSearch && search.trim()) query.set("q", search.trim());
-      if (props.kind === "codex-keys" || props.kind === "codex-accounts") {
-        if (activeOnly) query.set("active_only", "true");
-        if (sort) query.set("sort", sort);
-      }
-      if (props.kind === "codex-accounts" && unhealthyOnly) query.set("unhealthy_only", "true");
-      if (props.kind === "kiro-status" && issue) query.set("issue", issue);
-      const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
-      const resourceRequest = keyProvider
-        ? gatewayApi.keys(keyProvider, query.toString())
-        : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`);
-      // Key editor options are loaded only after an editor is opened. The list
-      // itself only needs the paged Key response and remains fast on large pools.
-      if (props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" || props.kind === "opencode-groups") {
-        const provider = props.kind === "codex-groups" ? "codex" : props.kind === "kiro-groups" ? "kiro" : props.kind === "antigravity-groups" ? "antigravity" : props.kind === "opencode-groups" ? "opencode" : "cursor";
-        try {
-          const accountInventory = await fetchAllAccountOptions(provider);
-          setKeyAccountOptions(accountInventory.accounts);
-          setKeyAccountSummary(accountInventory.summary);
-        } catch (optionError) {
-          if (optionError instanceof Error && (optionError.name === "AbortError" || optionError.message.includes("aborted"))) return;
-          setKeyAccountOptions([]);
-          setKeyAccountSummary({});
-          const detail = optionError instanceof Error ? optionError.message : String(optionError);
-          setError(`账号组已加载，但账号选项暂时不可用：${detail}`);
-        }
-      }
-      if (props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams") {
-        try {
-          setProxyConfigs(listAt(await gatewayApi.proxyConfigs(), "proxy_configs"));
-        } catch (proxyError) {
-          if (proxyError instanceof Error && (proxyError.name === "AbortError" || proxyError.message.includes("aborted"))) return;
-          setProxyConfigs([]);
-          const detail = proxyError instanceof Error ? proxyError.message : String(proxyError);
-          setError(`账号库存已加载，但代理槽位暂时不可用：${detail}`);
-        }
-      }
-      if (props.kind === "codex-accounts") {
-        setSnapshot(await resourceRequest);
-        try {
-          setImportJobs(
-            await gatewayApi.request<JsonObject>("/admin/llm-gateway/accounts/import-jobs?limit=20"),
-          );
-        } catch (jobsError) {
-          if (jobsError instanceof Error && (jobsError.name === "AbortError" || jobsError.message.includes("aborted"))) return;
-          setImportJobs({ jobs: [] });
-          const detail = jobsError instanceof Error ? jobsError.message : String(jobsError);
-          setError(`账号库存已加载，但批量导入作业暂时不可用：${detail}`);
-        }
-      } else {
-        const next = await resourceRequest;
-        setSnapshot(next);
-        if (props.kind === "cursor-accounts") {
-          setSelected((current) => current
-            ? listAt(next, config.listKey).find((account) => account.name === current.name) ?? current
-            : null);
-        }
-      }
-    } catch (loadError) {
-      if (loadError instanceof Error && (loadError.name === "AbortError" || loadError.message.includes("aborted"))) return;
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setLoading(false);
+    const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (config.supportsServerSearch && search.trim()) query.set("q", search.trim());
+    if (props.kind === "kiro-status" && issue) query.set("issue", issue);
+    const [provider, resource] = props.kind.split("-");
+    const keys = resource === "keys" && isInventoryProvider(provider);
+    const groups = resource === "groups" && isInventoryProvider(provider);
+    const proxies = resource === "accounts" || props.kind === "kiro-upstreams";
+    // Attach handlers to every request before awaiting. Navigation can cancel
+    // the inventory and its optional editor data in either order.
+    const [inventory, options, bindings] = await Promise.allSettled([
+      keys ? gatewayApi.keys(provider, query.toString())
+        : gatewayApi.request<JsonObject>(`${config.basePath}?${query.toString()}`),
+      groups ? fetchAllAccountOptions(provider) : null,
+      proxies ? gatewayApi.proxyConfigs() : null,
+    ]);
+    if (revision !== loadRevision.current) return;
+    setLoading(false);
+    if (inventory.status === "rejected") {
+      setError(inventory.reason instanceof Error ? inventory.reason.message : String(inventory.reason));
+      return;
     }
-  }, [activeOnly, config, issue, offset, props.kind, search, sort, unhealthyOnly]);
+    const next = inventory.value;
+    setSnapshot(next);
+    if (resource === "accounts") {
+      setSelected((current) => current
+        ? listAt(next, config.listKey).find((account) => account.name === current.name) ?? current
+        : null);
+    }
+    if (groups) {
+      const data = options.status === "fulfilled" ? options.value : null;
+      setKeyAccountOptions(data?.accounts ?? []);
+      setKeyAccountSummary(data?.summary ?? {});
+      if (!data) setError("账号组已加载，账号选项暂时不可用。请重试后再编辑成员。");
+    }
+    if (proxies) {
+      setProxyConfigs(bindings.status === "fulfilled" ? listAt(bindings.value, "proxy_configs") : []);
+      if (bindings.status === "rejected") setError("列表已加载，代理槽位暂时不可用。请重试后再编辑代理。");
+    }
+  }, [config, issue, offset, props.kind, search]);
 
-  useEffect(() => void load(), [load]);
+  useEffect(() => {
+    void load();
+    return () => { loadRevision.current += 1; };
+  }, [load]);
 
   useEffect(() => {
     const params = new URLSearchParams();
     if (search.trim()) params.set("q", search.trim());
     if (offset > 0) params.set("offset", String(offset));
-    if (activeOnly) params.set("active", "1");
-    if (unhealthyOnly) params.set("unhealthy", "1");
-    if (sort) params.set("sort", sort);
     if (issue) params.set("issue", issue);
-    if (props.kind === "codex-accounts" && selected) params.set("account", text(selected.name));
     const next = params.toString();
     window.history.replaceState({}, "", `${window.location.pathname}${next ? `?${next}` : ""}`);
-  }, [activeOnly, issue, offset, search, sort, unhealthyOnly, props.kind, selected?.name]);
+  }, [issue, offset, search, props.kind, selected?.name]);
 
   const loadEditorOptions = useCallback(async (provider: InventoryProvider) => {
     try {
@@ -855,7 +560,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, []);
 
   useEffect(() => {
-    const provider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
+    const provider = props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "opencode-keys" ? "opencode" : null;
     if (provider && selected) void loadEditorOptions(provider);
   }, [loadEditorOptions, props.kind, selected]);
 
@@ -866,11 +571,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     return all.filter((row) => JSON.stringify(row).toLowerCase().includes(query));
   }, [config.listKey, config.supportsServerSearch, search, snapshot]);
 
-  const capacityRuntime = useCodexAccountRuntime(props.kind === "codex-accounts", [...rows.map((row) => text(row.name)), ...(selected ? [text(selected.name)] : [])]);
-  const displayRows = props.kind === "codex-accounts" ? rows.map((row) => ({ ...row, runtime: capacityRuntime.accounts[text(row.name)] ?? null })) : rows;
+  const displayRows = rows;
   const total = numberValue(snapshot.total, rows.length);
   useEffect(() => {
-    if (!linkedAccount.current || (props.kind !== "codex-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" && props.kind !== "opencode-accounts")) return;
+    if (!linkedAccount.current || (props.kind !== "cursor-accounts" && props.kind !== "opencode-accounts")) return;
     const account = rows.find((row) => text(row.name) === linkedAccount.current);
     if (account) {
       linkedAccount.current = null;
@@ -882,7 +586,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     upstream_provider: [
       { value: "cursor", label: "Cursor Agent" },
       { value: "grok", label: "Grok Build" },
-      { value: "grok_bot", label: "Grok Bot" },
     ],
     account_group_id: [
       { value: "", label: "不绑定账号组" },
@@ -914,13 +617,11 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }), [keyAccountOptions]);
   const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
-  const accountProvider: InventoryProvider | null = props.kind === "codex-accounts" ? "codex" : props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "antigravity-accounts" ? "antigravity" : props.kind === "opencode-accounts" ? "opencode" : null;
-  const keyProvider = props.kind === "codex-keys" ? "codex" : props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "antigravity-keys" ? "antigravity" : props.kind === "opencode-keys" ? "opencode" : null;
+  const accountProvider: InventoryProvider | null = props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "opencode-accounts" ? "opencode" : null;
+  const keyProvider = props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "opencode-keys" ? "opencode" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
-  const codexWorkspaceOpen = props.kind === "codex-accounts" && accountWorkspaceOpen;
-  const selectedAccountIndex = rows.findIndex((row) => row.name === selected?.name);
   const tableColumns = useMemo(
     () => props.kind === "kiro-keys" ? kiroKeyColumns(keyAccountOptions, keyGroupOptions) : config.columns,
     [config.columns, keyAccountOptions, keyGroupOptions, props.kind],
@@ -1001,25 +702,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     }
   };
 
-  const openImportJob = async (row: JsonObject) => {
-    setImportJobPending(true);
-    setError(null);
-    try {
-      setSelectedImportJob(
-        await gatewayApi.request<JsonObject>(
-          `/admin/llm-gateway/accounts/import-jobs/${encodeURIComponent(text(row.job_id))}`,
-        ),
-      );
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setImportJobPending(false);
-    }
-  };
-
   const openResetCredits = async (row: JsonObject) => {
     const accountName = text(row.name);
-    const basePath = `/admin/${props.kind === "cursor-accounts" ? "cursor" : "llm"}-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits`;
+    const basePath = `/admin/cursor-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits`;
     setResetCreditsPending(true);
     setError(null);
     try {
@@ -1064,8 +749,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "codex-accounts" || props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" ? (
-        <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => openSelected(row)}>
+      {props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "opencode-accounts" ? (
+        <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
           <Pencil size={15} />
         </button>
       ) : config.actions?.slice(0, 2).map((action) => (
@@ -1080,7 +765,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "codex-accounts" && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "antigravity-accounts" && props.kind !== "opencode-accounts" ? (
+      {config.patchable && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "opencode-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>
@@ -1094,12 +779,12 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   );
 
   return (
-    <div ref={pageRef} className={`console-page ${props.kind === "codex-accounts" ? "codex-pool" : ""}`} >
-      {!codexWorkspaceOpen ? <PageHeader
+    <div className="console-page">
+      <PageHeader
         eyebrow={resourceWorkspaceOpen ? `${keyProvider ?? accountProvider} · ${keyWorkspaceOpen ? "Keys" : "账号池"}` : config.eyebrow}
         title={resourceWorkspaceOpen ? text(selected?.[config.idField], config.title) : config.title}
         description={resourceWorkspaceOpen ? (keyWorkspaceOpen ? "Key 的额度、实际启用候选、路由、模型策略与能力配置。" : "账号的完整状态、额度、调度、代理与操作配置。所有区域随页面自然滚动。") : config.description}
-        meta={resourceWorkspaceOpen ? <><Pill tone="info">{keyWorkspaceOpen ? "Key 配置工作区" : "账号工作区"}</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : props.kind === "codex-accounts" ? <span>选择账号编辑配置，返回时保留筛选与位置</span> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
+        meta={resourceWorkspaceOpen ? <><Pill tone="info">{keyWorkspaceOpen ? "Key 配置工作区" : "账号工作区"}</Pill><span className="mono">{text(selected?.[config.idField])}</span></> : config.readOnly ? <Pill tone="neutral">read only view</Pill> : <Pill tone="info">server-side validation</Pill>}
         actions={
           resourceWorkspaceOpen ? (
             <>
@@ -1108,34 +793,25 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             </>
           ) : (
             <>
-              {oauthError && props.kind === "antigravity-accounts" ? <InlineNotice tone="warning">{oauthError}</InlineNotice> : null}
               <RefreshButton loading={loading} onClick={() => void load()} />
             </>
           )
         }
-      /> : null}
+      />
 
+      {oauthError ? <ErrorNotice error={oauthError} /> : null}
       {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
-      {props.kind === "codex-accounts" && !codexWorkspaceOpen ? <CapacityFreshness generatedAt={capacityRuntime.generatedAt} instanceId={capacityRuntime.instanceId} uptimeMs={capacityRuntime.uptimeMs} error={capacityRuntime.error} /> : null}
 
       {accountWorkspaceOpen && selected ? (
         <section className="console-account-workspace" aria-label={`${text(selected[config.idField])} 账号配置`}>
           <AccountEditor
             key={`${accountProvider}:${text(selected.name)}`}
-            navigation={codexWorkspaceOpen ? {
-              onBack: returnToAccounts,
-              onPrevious: selectedAccountIndex > 0 ? () => openSelected(rows[selectedAccountIndex - 1]) : undefined,
-              onNext: selectedAccountIndex >= 0 && selectedAccountIndex < rows.length - 1 ? () => openSelected(rows[selectedAccountIndex + 1]) : undefined,
-              position: selectedAccountIndex + 1,
-              total: rows.length,
-            } : undefined}
             provider={accountProvider}
             account={selected}
-            runtime={capacityRuntime.accounts[text(selected.name)]}
             proxies={proxyConfigs}
             onUpdated={setSelected}
             onReload={load}
-            onOpenResetCredits={accountProvider === "codex" || (accountProvider === "cursor" && text(selected.upstream_provider) === "grok") ? (account) => void openResetCredits(account) : undefined}
+            onOpenResetCredits={(accountProvider === "cursor" && text(selected.upstream_provider) === "grok") ? (account) => void openResetCredits(account) : undefined}
           />
         </section>
       ) : keyWorkspaceOpen && selected && keyProvider ? (
@@ -1163,29 +839,17 @@ export function InventoryPage(props: { kind: InventoryKind }) {
               { label: "其中不可用", value: Object.keys(keyAccountSummary).length ? compactNumber(keyAccountSummary.unavailable_count) : "—", hint: "需要检查", tone: numberValue(keyAccountSummary.unavailable_count) > 0 ? "danger" : "neutral" },
             ] : [
               { label: "总数", value: compactNumber(total), hint: `${rows.length} loaded`, tone: "info" },
-              { label: props.kind === "codex-accounts" ? "已启用" : "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
-              { label: props.kind === "codex-accounts" ? "已停用" : "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
-              { label: props.kind === "codex-accounts" ? "不可用" : "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
+              { label: "Active", value: compactNumber(summary?.active_count), hint: "当前可路由", tone: "success" },
+              { label: "Disabled", value: compactNumber(summary?.disabled_count), hint: "已停用", tone: numberValue(summary?.disabled_count) > 0 ? "warning" : "neutral" },
+              { label: "Unavailable", value: compactNumber(summary?.unavailable_count), hint: "不可用", tone: numberValue(summary?.unavailable_count) > 0 ? "danger" : "neutral" },
             ]}
           />
 
-          {props.kind === "kiro-models" ? <ModelCatalogSyncPanel provider="kiro" collapsible onSynced={() => void load()} /> : null}
+          {props.kind === "kiro-models" ? <ModelCatalogSyncPanel collapsible onSynced={() => void load()} /> : null}
 
           <Panel flush>
         <Toolbar search={search} searchPlaceholder="搜索名称、状态、模型或账号" onSearch={(value) => { setSearch(value); setOffset(0); }}>
           <div className="console-filter-chips">
-            {props.kind === "codex-keys" || props.kind === "codex-accounts" ? (
-              <label className={`console-filter-chip ${activeOnly ? "is-active" : ""}`}>
-                <input type="checkbox" checked={activeOnly} onChange={(event) => { setActiveOnly(event.target.checked); setOffset(0); }} />
-                仅 Active
-              </label>
-            ) : null}
-            {props.kind === "codex-accounts" ? (
-              <label className={`console-filter-chip is-warn ${unhealthyOnly ? "is-active" : ""}`}>
-                <input type="checkbox" checked={unhealthyOnly} onChange={(event) => { setUnhealthyOnly(event.target.checked); setOffset(0); }} />
-                仅异常
-              </label>
-            ) : null}
             {props.kind === "kiro-status" ? (
               <>
                 <button type="button" className={`console-filter-chip ${issue === "" ? "is-active" : ""}`} aria-pressed={issue === ""} onClick={() => { setIssue(""); setOffset(0); }}>
@@ -1195,12 +859,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                   仅异常
                 </button>
               </>
-            ) : null}
-            {props.kind === "codex-keys" ? (
-              <label className="console-sort-chip"><span>排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="quota_asc">额度升序</option><option value="quota_desc">额度降序</option><option value="usage_asc">用量升序</option><option value="usage_desc">用量降序</option></select></label>
-            ) : null}
-            {props.kind === "codex-accounts" ? (
-              <label className="console-sort-chip"><span>限流排序</span><select value={sort} onChange={(event) => { setSort(event.target.value); setOffset(0); }}><option value="">最新</option><option value="primary_asc">主窗口升序</option><option value="primary_desc">主窗口降序</option><option value="secondary_asc">次窗口升序</option><option value="secondary_desc">次窗口降序</option></select></label>
             ) : null}
           </div>
           {config.secondaryCreates?.length || config.create ? (
@@ -1221,33 +879,10 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             </div>
           ) : null}
         </Toolbar>
-        <DataTable rows={displayRows} columns={tableColumns} onSelect={openSelected} rowActions={config.readOnly ? undefined : actions} />
+        <DataTable rows={displayRows} columns={tableColumns} onSelect={setSelected} rowActions={config.readOnly ? undefined : actions} />
         {total > limit ? <Pager offset={offset} limit={limit} total={total} onChange={setOffset} /> : null}
           </Panel>
 
-          {props.kind === "codex-accounts" ? (
-            <Panel
-              title="最近批量导入作业"
-              actions={<button type="button" className="ghost" disabled={loading || importJobPending} onClick={() => void load()}><ListChecks size={15} />刷新作业</button>}
-              flush
-            >
-              <DataTable
-                rows={listAt(importJobs, "jobs")}
-                columns={[
-                  { key: "job_id", label: "Job ID", className: "strong", render: (row) => <span className="mono small">{text(row.job_id)}</span> },
-                  { key: "status", label: "状态", render: (row) => <StatusCell value={row.status} /> },
-                  { key: "progress", label: "进度", className: "num", render: (row) => `${compactNumber(row.completed_count)} / ${compactNumber(row.total_count)}` },
-                  { key: "succeeded_count", label: "成功", className: "num", render: (row) => compactNumber(row.succeeded_count) },
-                  { key: "skipped_count", label: "跳过", className: "num", render: (row) => compactNumber(row.skipped_count) },
-                  { key: "failed_count", label: "失败", className: "num", render: (row) => compactNumber(row.failed_count) },
-                  { key: "created_at_ms", label: "创建时间", render: (row) => <span className="mono small">{formatTime(row.created_at_ms)}</span> },
-                ]}
-                onSelect={(row) => void openImportJob(row)}
-                emptyTitle="暂无批量导入作业"
-                emptyDescription="通过页面顶部的“批量导入作业”创建第一条作业。"
-              />
-            </Panel>
-          ) : null}
         </>
       )}
 
@@ -1263,32 +898,15 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                 ))}
               </div>
             ) : null}
-            {props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "opencode-keys" ? (
-              <section className="console-account-section">
-                <div className="console-section-head">
-                  <h3>完整 Key</h3>
-                </div>
-                <CopyValue value={selected.secret} label="Key" />
-              </section>
-            ) : null}
             <JsonInspector value={selected} title="完整服务端字段" />
           </div>
         ) : null}
       </Drawer>
 
-      <Drawer
-        open={selectedImportJob !== null}
-        title="批量导入作业明细"
-        description="逐项结果由 llm-access 服务端持久化并按服务端返回内容完整展示。"
-        onClose={() => setSelectedImportJob(null)}
-        wide
-      >
-        {selectedImportJob ? <JsonInspector value={selectedImportJob} /> : null}
-      </Drawer>
 
       <Drawer
         open={resetCredits !== null}
-        title={`${resetCredits?.accountName ?? "Codex"} · Reset credits`}
+        title={`${resetCredits?.accountName ?? "Grok Build"} · Reset credits`}
         description="使用 reset credit 会调用上游并重置该账号的可重置限流窗口。"
         onClose={() => setResetCredits(null)}
         wide
@@ -1324,20 +942,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
                   </div>
                 );
               })}
-              {props.kind === "codex-accounts" && resetCreditRows.length === 0 && numberValue(resetCredits.details.available_count) > 0 ? (
-                <div>
-                  <span><strong>服务端可用 credit</strong><small>旧版上游只返回数量，不提供可选 credit ID。</small></span>
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => {
-                      setConsumeCredit({ accountName: resetCredits.accountName, basePath: resetCredits.basePath, idempotencyKey: window.crypto.randomUUID(), creditId: null });
-                    }}
-                  >
-                    <RotateCcw size={15} />使用
-                  </button>
-                </div>
-              ) : null}
             </div>
             <JsonInspector value={resetCredits.details} />
           </div>
@@ -1351,9 +955,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "codex-keys" || props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "antigravity-keys" || props.kind === "opencode-keys" || props.kind === "cursor-accounts" || props.kind === "antigravity-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
-        fieldMultiOptions={props.kind === "codex-groups" || props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "antigravity-groups" || props.kind === "opencode-groups" ? dialogFieldMultiOptions : undefined}
-        wide={props.kind !== "codex-groups" && props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "antigravity-groups" && props.kind !== "opencode-groups"}
+        fieldOptions={props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "opencode-keys" || props.kind === "cursor-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "opencode-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "opencode-groups"}
         sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}
@@ -1390,7 +994,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       />
       <ConfirmDialog
         open={consumeCredit !== null}
-        title={`使用 ${consumeCredit?.accountName ?? "Codex"} 的 Reset Credit？`}
+        title={`使用 ${consumeCredit?.accountName ?? "Grok Build"} 的 Reset Credit？`}
         description="确认后直接调用上游重置限流窗口；幂等键由前端自动生成，无需填写任何参数。"
         pending={resetCreditsPending}
         confirmLabel="确认使用"

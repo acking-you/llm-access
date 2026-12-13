@@ -8,12 +8,11 @@ use std::{
 };
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     store::{
-        self as core_store, AdminKiroBalanceView, AdminKiroCacheView, AdminProxyBinding,
-        AdminProxyConfig, AdminProxyEndpointCheck, AnthropicUpstreamChannelUsageDelta,
-        AuthenticatedKey, CodexRateLimitStatus, ControlStore, KeyUsageRollupDelta,
+        self as core_store, native::ControlStore, AdminKiroBalanceView, AdminKiroCacheView,
+        AdminProxyBinding, AdminProxyConfig, AdminProxyEndpointCheck,
+        AnthropicUpstreamChannelUsageDelta, AuthenticatedKey, KeyUsageRollupDelta,
     },
     usage::UsageEvent,
 };
@@ -23,7 +22,7 @@ use sqlx_core::{
     row::Row as SqlxRowTrait, sql_str::AssertSqlSafe, types::Type,
 };
 use sqlx_postgres::{PgArguments, PgPool, PgPoolOptions, PgRow as SqlxPgRow, Postgres};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 
 use crate::request_cache::{RequestCache, RequestCacheConfig};
 
@@ -33,11 +32,8 @@ mod cache;
 mod cache_account_views;
 mod cache_coalesce;
 mod cache_convert;
-pub(crate) use cache_convert::effective_kiro_cache_policy_json;
+pub use llm_access_store_model::UsageProxyAttribution;
 mod cache_snapshots;
-mod codex_account;
-mod codex_reset_credit;
-pub(crate) mod codex_routing;
 mod config;
 mod decode;
 mod dispatch;
@@ -125,7 +121,6 @@ impl PgRow {
 const POSTGRES_MAX_BIND_PARAMS: usize = 65_535;
 const USAGE_ROLLUP_PARAMS_PER_ROW: usize = 9;
 const USAGE_ROLLUP_BATCH_ROW_LIMIT: usize = POSTGRES_MAX_BIND_PARAMS / USAGE_ROLLUP_PARAMS_PER_ROW;
-const CODEX_STATUS_CACHE_TTL: Duration = Duration::from_secs(10);
 /// Missing-view count that switches a stampede fill from "only these names"
 /// to "every account for this generation".
 const ACCOUNT_VIEW_STAMPEDE_FILL_ALL_THRESHOLD: usize = 16;
@@ -136,17 +131,6 @@ pub(crate) fn elapsed_ms(started: Instant) -> i64 {
     started.elapsed().as_millis().min(i64::MAX as u128) as i64
 }
 
-#[derive(Debug, Clone)]
-struct CodexRouteCandidateRow {
-    account_name: String,
-    installation_id: String,
-    account_id: Option<String>,
-    status: String,
-    settings_json: String,
-    last_refresh_at_ms: Option<i64>,
-    last_error: Option<String>,
-    access_token: Option<String>,
-}
 
 #[derive(Debug, Clone)]
 struct KiroRouteCandidateRow {
@@ -394,7 +378,6 @@ impl<'a> SqlxTransaction<'a> {
 /// Async Postgres-backed control-plane repository.
 pub struct PostgresControlRepository {
     client: SqlxClient,
-    codex_status_cache: Arc<RwLock<Option<CachedCodexRateLimitStatus>>>,
     request_cache: Option<RequestCache>,
     local_dispatch: OnceLock<Arc<crate::local_dispatch_cache::LocalDispatchCache>>,
     rebuilds: RequestCacheRebuilds,
@@ -415,12 +398,6 @@ struct RequestCacheRebuilds {
     kiro_account_views: cache_coalesce::Singleflight<
         cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedKiroAccountView>,
     >,
-    codex_snapshots: cache_coalesce::Singleflight<
-        cache_coalesce::CachedSnapshotFill<crate::request_cache::CachedCodexRequestSnapshot>,
-    >,
-    codex_account_views: cache_coalesce::Singleflight<
-        cache_coalesce::CachedAccountViewFill<crate::request_cache::CachedCodexAccountView>,
-    >,
 }
 
 impl RequestCacheRebuilds {
@@ -428,34 +405,11 @@ impl RequestCacheRebuilds {
         Self {
             kiro_snapshots: cache_coalesce::Singleflight::new(),
             kiro_account_views: cache_coalesce::Singleflight::new(),
-            codex_snapshots: cache_coalesce::Singleflight::new(),
-            codex_account_views: cache_coalesce::Singleflight::new(),
         }
     }
 }
 
-/// Proxy attribution resolved for one consumed usage event.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageProxyAttribution {
-    /// Provider type that owns the account.
-    pub provider_type: String,
-    /// Account name used by the upstream request.
-    pub account_name: String,
-    /// Effective proxy source (`fixed`, `binding`, `none`, ...).
-    pub proxy_source: String,
-    /// Effective proxy config id when known.
-    pub proxy_config_id: Option<String>,
-    /// Effective proxy config name when known.
-    pub proxy_config_name: Option<String>,
-    /// Effective proxy URL when known.
-    pub proxy_url: Option<String>,
-}
 
-#[derive(Debug, Clone)]
-struct CachedCodexRateLimitStatus {
-    snapshot: CodexRateLimitStatus,
-    loaded_at: Instant,
-}
 
 type KiroCachedStatusParts = (Option<AdminKiroBalanceView>, AdminKiroCacheView);
 
@@ -466,10 +420,6 @@ struct KiroAdminAccountViewContext {
     kiro_proxy_binding: AdminProxyBinding,
 }
 
-struct CodexAdminAccountViewContext {
-    proxy_configs_by_id: BTreeMap<String, AdminProxyConfig>,
-    codex_proxy_binding: AdminProxyBinding,
-}
 
 struct ProviderProxyResolutionContext {
     proxy_configs_by_id: BTreeMap<String, AdminProxyConfig>,
@@ -530,39 +480,6 @@ struct ProxyEndpointCheckRow {
     check: AdminProxyEndpointCheck,
 }
 
-#[derive(Debug, Clone)]
-struct CodexAdminAccountListRow {
-    id_token: Option<String>,
-    account_name: String,
-    installation_id: String,
-    account_id: Option<String>,
-    email: Option<String>,
-    status: String,
-    map_gpt53_codex_to_spark: bool,
-    auth_refresh_enabled: bool,
-    route_weight_tier: Option<String>,
-    proxy_mode: String,
-    proxy_config_id: Option<String>,
-    request_max_concurrency: Option<i64>,
-    request_min_start_interval_ms: Option<i64>,
-    request_rpm_limit: i64,
-    codex_fast_enabled: bool,
-    codex_image_generation_enabled: bool,
-    codex_image_generation_max_concurrency: i64,
-    last_refresh_at_ms: Option<i64>,
-    last_error: Option<String>,
-    access_token: Option<String>,
-    plan_type: Option<String>,
-    primary_remaining_percent: Option<f64>,
-    secondary_remaining_percent: Option<f64>,
-    last_usage_checked_at_ms: Option<i64>,
-    last_usage_success_at_ms: Option<i64>,
-    usage_error_message: Option<String>,
-    auto_reset_rate_limit_enabled: bool,
-    auto_reset_rate_limit_threshold_percent: i64,
-    default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
-    session_capacity: llm_access_core::store::CodexSessionCapacityConfig,
-}
 
 #[derive(Debug, Clone)]
 struct KiroAdminAccountListRow {
@@ -601,49 +518,7 @@ struct KiroAdminAccountListRow {
     last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(default)]
-struct CodexAccountSettings {
-    map_gpt53_codex_to_spark: bool,
-    auth_refresh_enabled: bool,
-    default_environment: Option<llm_access_core::store::CodexDefaultEnvironment>,
-    session_capacity: llm_access_core::store::CodexSessionCapacityConfig,
-    auto_reset_rate_limit_enabled: bool,
-    auto_reset_rate_limit_threshold_percent: u64,
-    route_weight_tier: Option<String>,
-    proxy_mode: String,
-    proxy_config_id: Option<String>,
-    request_max_concurrency: Option<u64>,
-    request_min_start_interval_ms: Option<u64>,
-    request_rpm_limit: u64,
-    codex_fast_enabled: bool,
-    codex_image_generation_enabled: bool,
-    codex_image_generation_max_concurrency: u64,
-}
 
-impl Default for CodexAccountSettings {
-    fn default() -> Self {
-        Self {
-            map_gpt53_codex_to_spark: false,
-            auth_refresh_enabled: true,
-            default_environment: None,
-            session_capacity: Default::default(),
-            auto_reset_rate_limit_enabled: false,
-            auto_reset_rate_limit_threshold_percent:
-                llm_access_core::store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-            route_weight_tier: None,
-            proxy_mode: "inherit".to_string(),
-            proxy_config_id: None,
-            request_max_concurrency: None,
-            request_min_start_interval_ms: None,
-            request_rpm_limit: llm_access_core::store::DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-            codex_fast_enabled: false,
-            codex_image_generation_enabled: false,
-            codex_image_generation_max_concurrency:
-                llm_access_core::store::DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-        }
-    }
-}
 
 impl PostgresControlRepository {
     /// Restrict managed-account reads, writes and route resolution in this
@@ -734,46 +609,6 @@ impl PostgresControlRepository {
         )
     }
 
-    /// Verify that Codex image gateway columns have already been migrated.
-    pub async fn verify_codex_image_gateway_schema(&self) -> anyhow::Result<()> {
-        let row = self
-            .client
-            .query_one(
-                "SELECT
-                    (
-                        SELECT COUNT(*) = 2
-                        FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'llm_key_route_config'
-                          AND column_name IN (
-                              'codex_image_generation_enabled',
-                              'codex_image_direct_generation_enabled'
-                          )
-                    ) AS route_toggle_exists,
-                    (
-                        SELECT COUNT(*) = 3
-                        FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                          AND table_name = 'llm_key_usage_rollups'
-                          AND column_name IN (
-                              'codex_image_usage_tokens',
-                              'codex_image_usage_missing_events',
-                              'codex_image_last_used_at_ms'
-                          )
-                    ) AS usage_rollup_exists",
-                &[],
-            )
-            .await
-            .context("inspect codex image gateway schema")?;
-        let route_toggle_exists: bool = row.get("route_toggle_exists");
-        let usage_rollup_exists: bool = row.get("usage_rollup_exists");
-        anyhow::ensure!(
-            route_toggle_exists && usage_rollup_exists,
-            "missing codex image gateway schema columns; run llm-access Postgres migrations 0030 \
-             through 0032 before starting llm-access-codex-image"
-        );
-        Ok(())
-    }
 
     fn from_sqlx_client(
         client: SqlxClient,
@@ -783,7 +618,6 @@ impl PostgresControlRepository {
         let request_cache = request_cache_config.map(RequestCache::new).transpose()?;
         Ok(Self {
             client,
-            codex_status_cache: Arc::new(RwLock::new(None)),
             request_cache,
             local_dispatch: OnceLock::new(),
             rebuilds: RequestCacheRebuilds::new(),
@@ -792,9 +626,6 @@ impl PostgresControlRepository {
         })
     }
 
-    async fn connect_fresh_client(&self) -> anyhow::Result<SqlxClient> {
-        Ok(self.client.clone())
-    }
 
     /// Attach the always-on in-process replica. `connect*` never attaches this.
     pub fn attach_local_dispatch(
@@ -818,14 +649,13 @@ impl PostgresControlRepository {
         };
         let scope = self.proxy_scope.cache_key_segment();
         let configs_key = cache.proxy_configs_key(scope);
-        let codex_binding_key = cache.proxy_binding_key(core_store::PROVIDER_CODEX, scope);
-        let kiro_binding_key = cache.proxy_binding_key(core_store::PROVIDER_KIRO, scope);
+        let binding_keys =
+            core_store::PROXY_PROVIDERS.map(|provider| cache.proxy_binding_key(provider, scope));
         if let Err(err) = cache
-            .delete_many([
-                configs_key.as_str(),
-                codex_binding_key.as_str(),
-                kiro_binding_key.as_str(),
-            ])
+            .delete_many(
+                std::iter::once(configs_key.as_str())
+                    .chain(binding_keys.iter().map(String::as_str)),
+            )
             .await
         {
             tracing::warn!(error = %err, "failed to invalidate proxy metadata cache");
@@ -833,13 +663,8 @@ impl PostgresControlRepository {
     }
 
     async fn current_proxy_metadata_generation(&self) -> i64 {
-        let codex = self
-            .current_dispatch_generation(core_store::PROVIDER_CODEX)
-            .await;
-        let kiro = self
-            .current_dispatch_generation(core_store::PROVIDER_KIRO)
-            .await;
-        codex.max(kiro)
+        self.current_dispatch_generation(core_store::PROVIDER_KIRO)
+            .await
     }
 
     fn ensure_connection_alive(&self) -> anyhow::Result<()> {
@@ -933,94 +758,9 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-#[async_trait]
 impl ControlStore for PostgresControlRepository {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[core_store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<core_store::CodexIdentityAlias>> {
-        anyhow::ensure!(proposed.len() <= 4096, "too many Codex identity aliases");
-        if proposed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let payload = serde_json::to_value(proposed)?;
-        let client = self.connect_fresh_client().await?;
-        // Sort inserts to avoid lock-order inversions between overlapping
-        // batches. A separate SELECT sees concurrent conflict winners after
-        // INSERT waits for them; a single CTE would use an older MVCC snapshot.
-        client
-            .execute(
-                "INSERT INTO llm_codex_identity_aliases (fingerprint, id)
-             SELECT fingerprint, id::uuid FROM jsonb_to_recordset($1::jsonb)
-             AS proposed(fingerprint TEXT, id TEXT) ORDER BY fingerprint
-             ON CONFLICT (fingerprint) DO NOTHING",
-                &[&payload],
-            )
-            .await?;
-        Ok(client
-            .query(
-                "SELECT aliases.fingerprint, aliases.id::text AS id
-             FROM llm_codex_identity_aliases aliases
-             JOIN jsonb_to_recordset($1::jsonb) AS proposed(fingerprint TEXT)
-             USING (fingerprint) ORDER BY aliases.fingerprint",
-                &[&payload],
-            )
-            .await?
-            .into_iter()
-            .map(|row| core_store::CodexIdentityAlias {
-                fingerprint: row.get("fingerprint"),
-                id: row.get("id"),
-            })
-            .collect())
-    }
 
-    async fn load_codex_session_snapshots(
-        &self,
-    ) -> anyhow::Result<Vec<core_store::CodexSessionSnapshot>> {
-        let client = self.connect_fresh_client().await?;
-        Ok(client
-            .query(
-                "SELECT kind, account_identity, state_json, updated_at_ms FROM \
-                 llm_codex_session_snapshots",
-                &[],
-            )
-            .await?
-            .into_iter()
-            .map(|row| core_store::CodexSessionSnapshot {
-                kind: if row.get::<_, &str>("kind") == "identity_cache" {
-                    core_store::CodexSessionSnapshotKind::IdentityCache
-                } else {
-                    core_store::CodexSessionSnapshotKind::Account
-                },
-                account_identity: row.get("account_identity"),
-                state: row.get("state_json"),
-                updated_at_ms: row.get("updated_at_ms"),
-            })
-            .collect())
-    }
 
-    async fn save_codex_session_snapshots(
-        &self,
-        snapshots: &[core_store::CodexSessionSnapshot],
-    ) -> anyhow::Result<()> {
-        let client = self.connect_fresh_client().await?;
-        let tx = client.transaction().await?;
-        // One live API owns this process-local pool. Replace the retained set
-        // atomically, including deleted/expired identities, with two statements.
-        tx.execute("DELETE FROM llm_codex_session_snapshots", &[])
-            .await?;
-        let payload = serde_json::to_value(snapshots)?;
-        tx.execute(
-            "INSERT INTO llm_codex_session_snapshots (kind, account_identity, state_json, \
-             updated_at_ms)
-            SELECT kind, account_identity, state, updated_at_ms FROM jsonb_to_recordset($1::jsonb)
-            AS rows(kind TEXT, account_identity TEXT, state JSONB, updated_at_ms BIGINT)",
-            &[&payload],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
-    }
 
     async fn authenticate_bearer_secret(
         &self,
@@ -1052,20 +792,6 @@ impl ControlStore for PostgresControlRepository {
             .await
     }
 
-    async fn record_codex_image_key_usage(
-        &self,
-        key_id: &str,
-        usage_tokens: Option<u64>,
-        used_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        PostgresControlRepository::record_codex_image_key_usage(
-            self,
-            key_id,
-            usage_tokens,
-            used_at_ms,
-        )
-        .await
-    }
 
     async fn record_anthropic_upstream_channel_usage(
         &self,
@@ -1096,67 +822,48 @@ impl ControlStore for PostgresControlRepository {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
-    mod antigravity_control_tests;
     mod astra_pricing_tests;
-    mod codex_snapshot_tests;
     mod key_compaction_tests;
     mod key_fallback_tests;
-    mod key_fast_mode_tests;
     mod key_image_pruning_tests;
     mod key_low_load_tests;
     mod kiro_credit_usage_tests;
     mod model_catalog_tests;
     mod opencode_control_tests;
     mod protocol_alignment_tests;
-    mod rpm_exemption_tests;
-    mod session_capacity_tests;
     use std::{collections::HashSet, sync::OnceLock};
 
     use anyhow::Context;
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType, RouteStrategy},
         store::{
-            AccountModelUsageRollupDelta, AdminAccountUsageStore,
-            AdminAnthropicUpstreamChannelPatch, AdminAnthropicUpstreamModelsStatusUpdate,
-            AdminAnthropicUpstreamStore, AdminAnthropicUpstreamTestStatusUpdate,
-            AdminCodexAccountPageQuery, AdminCodexAccountSortMode, AdminCodexAccountStore,
-            AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
+            native::{
+                AdminAccountUsageStore, AdminAnthropicUpstreamStore, AdminConfigStore,
+                AdminKeyStore, AdminKiroAccountStore, AdminModerationStore, AdminProxyStore,
+                ControlStore, ProviderRouteStore, PublicUsageStore, UsageEventSink,
+                UsageRollupBatchSink,
+            },
+            AccountModelUsageRollupDelta, AdminAnthropicUpstreamChannelPatch,
+            AdminAnthropicUpstreamModelsStatusUpdate, AdminAnthropicUpstreamTestStatusUpdate,
             AdminModerationBannedSessionPageQuery, AdminModerationKeywordPageQuery,
-            AdminModerationStore, AdminPageRequest, AdminProxyConfigPatch, AdminProxyStore,
-            AdminProxyTrafficSnapshot, AdminReviewQueueStore, AnthropicCacheHitRateLimit,
-            AnthropicUpstreamChannelUsageDelta, CodexResetCreditAttemptState,
-            CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest,
-            CodexResetCreditFinishOutcome, CodexResetCreditFinishRequest, CodexResetCreditStore,
-            ControlStore, KeyUsageRollupDelta, NewAdminAnthropicUpstreamChannel,
-            NewAdminProxyConfig, NewModerationAllowlistKeyword, NewModerationBannedSession,
-            NewModerationCategory, NewModerationKeyword, NewPublicAccountContributionRequest,
-            ProviderRouteStore, ProxyTrafficTotals, PublicSubmissionStore, PublicUsageStore,
-            UsageEventSink, UsageRollupBatch, UsageRollupBatchSink,
-            MODERATION_SESSION_STATUS_UNBANNED,
+            AdminPageRequest, AdminProxyConfigPatch, AdminProxyTrafficSnapshot,
+            AnthropicCacheHitRateLimit, AnthropicUpstreamChannelUsageDelta, KeyUsageRollupDelta,
+            NewAdminAnthropicUpstreamChannel, NewAdminProxyConfig, NewModerationAllowlistKeyword,
+            NewModerationBannedSession, NewModerationCategory, NewModerationKeyword,
+            ProxyTrafficTotals, UsageRollupBatch, MODERATION_SESSION_STATUS_UNBANNED,
         },
     };
     use serde::Serialize;
     use sha2::{Digest, Sha256};
 
-    use super::{CodexAccountSettings, SqlxClient};
+    use super::SqlxClient;
 
     static TEST_DB_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     static TEST_DB_INITIALIZED: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
 
-    #[test]
-    fn legacy_codex_account_settings_default_auto_reset_to_disabled_at_three_percent() {
-        let settings: CodexAccountSettings =
-            serde_json::from_str(r#"{"auth_refresh_enabled":true}"#)
-                .expect("decode legacy Codex account settings");
-
-        assert!(!settings.auto_reset_rate_limit_enabled);
-        assert_eq!(
-            settings.auto_reset_rate_limit_threshold_percent,
-            llm_access_core::store::DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT
-        );
-    }
 
     pub(super) async fn test_db_guard() -> tokio::sync::MutexGuard<'static, ()> {
         TEST_DB_LOCK
@@ -1262,307 +969,13 @@ mod tests {
         ));
     }
 
-    fn reset_credit_claim_request(
-        idempotency_key: &str,
-        credit_id: Option<&str>,
-        lease_duration_ms: i64,
-    ) -> CodexResetCreditClaimRequest {
-        CodexResetCreditClaimRequest {
-            idempotency_key: idempotency_key.to_string(),
-            account_name: "codex-primary".to_string(),
-            account_id: Some("account-1".to_string()),
-            credit_id: credit_id.map(str::to_string),
-            actor_fingerprint: "sha256:actor".to_string(),
-            client_ip: Some("127.0.0.1".to_string()),
-            request_id: Some(format!("request-{idempotency_key}")),
-            trace_id: Some("trace-1".to_string()),
-            lease_duration_ms,
-        }
-    }
 
-    fn completed_reset_credit_finish(
-        idempotency_key: &str,
-        claim_token: String,
-    ) -> CodexResetCreditFinishRequest {
-        CodexResetCreditFinishRequest {
-            idempotency_key: idempotency_key.to_string(),
-            claim_token,
-            state: CodexResetCreditAttemptState::Completed,
-            upstream_request_id: Some("upstream-request-1".to_string()),
-            result_code: Some("success".to_string()),
-            windows_reset: Some(2),
-            sanitized_error: None,
-        }
-    }
 
-    async fn expire_reset_credit_lease(
-        database_url: &str,
-        idempotency_key: &str,
-    ) -> anyhow::Result<()> {
-        let client = SqlxClient::connect(database_url)
-            .await
-            .context("connect postgres test database")?;
-        client
-            .execute(
-                "UPDATE llm_codex_reset_credit_attempts
-                 SET lease_expires_at_ms = 0
-                 WHERE idempotency_key = $1",
-                &[&idempotency_key],
-            )
-            .await
-            .context("expire postgres reset-credit test lease")?;
-        client.close().await;
-        Ok(())
-    }
 
-    fn expect_claimed(outcome: CodexResetCreditClaimOutcome) -> (String, u64) {
-        match outcome {
-            CodexResetCreditClaimOutcome::Claimed {
-                claim_token,
-                upstream_attempt_count,
-                ..
-            } => (claim_token, upstream_attempt_count),
-            other => panic!("expected claimed outcome, got {other:?}"),
-        }
-    }
 
-    #[tokio::test]
-    async fn postgres_reset_credit_concurrent_duplicate_has_one_owner() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-        let request = reset_credit_claim_request("concurrent-key", Some("credit-1"), 60_000);
 
-        let (left, right) = tokio::join!(
-            repo.claim_codex_reset_credit_attempt(request.clone()),
-            repo.claim_codex_reset_credit_attempt(request)
-        );
-        let outcomes = [left.expect("left claim"), right.expect("right claim")];
-        assert_eq!(
-            outcomes
-                .iter()
-                .filter(|outcome| matches!(outcome, CodexResetCreditClaimOutcome::Claimed { .. }))
-                .count(),
-            1
-        );
-        assert_eq!(
-            outcomes
-                .iter()
-                .filter(|outcome| matches!(outcome, CodexResetCreditClaimOutcome::Busy { .. }))
-                .count(),
-            1
-        );
-    }
 
-    #[tokio::test]
-    async fn postgres_reset_credit_terminal_result_replays_and_binding_conflicts() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-        let request = reset_credit_claim_request("replay-key", Some("credit-1"), 60_000);
-        let (claim_token, attempt_count) = expect_claimed(
-            repo.claim_codex_reset_credit_attempt(request.clone())
-                .await
-                .expect("claim reset credit"),
-        );
-        assert_eq!(attempt_count, 1);
 
-        let finished = repo
-            .finish_codex_reset_credit_attempt(completed_reset_credit_finish(
-                "replay-key",
-                claim_token,
-            ))
-            .await
-            .expect("finish reset credit");
-        assert!(matches!(
-            finished,
-            CodexResetCreditFinishOutcome::Finished(ref result)
-                if result.state == CodexResetCreditAttemptState::Completed
-                    && result.result_code.as_deref() == Some("success")
-                    && result.windows_reset == Some(2)
-                    && result.upstream_request_id.as_deref() == Some("upstream-request-1")
-        ));
-
-        let replay = repo
-            .claim_codex_reset_credit_attempt(request.clone())
-            .await
-            .expect("replay reset credit");
-        assert!(matches!(
-            replay,
-            CodexResetCreditClaimOutcome::Replay(ref result)
-                if result.state == CodexResetCreditAttemptState::Completed
-                    && result.result_code.as_deref() == Some("success")
-                    && result.windows_reset == Some(2)
-                    && result.upstream_request_id.as_deref() == Some("upstream-request-1")
-        ));
-
-        let conflict = repo
-            .claim_codex_reset_credit_attempt(CodexResetCreditClaimRequest {
-                credit_id: Some("credit-2".to_string()),
-                ..request
-            })
-            .await
-            .expect("conflicting reset credit");
-        assert_eq!(conflict, CodexResetCreditClaimOutcome::Conflict);
-    }
-
-    #[tokio::test]
-    async fn postgres_reset_credit_busy_until_database_lease_expiry_and_old_owner_cas() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-        let request = reset_credit_claim_request("takeover-key", Some("credit-1"), 60_000);
-        let (old_token, attempt_count) = expect_claimed(
-            repo.claim_codex_reset_credit_attempt(request.clone())
-                .await
-                .expect("initial claim"),
-        );
-        assert_eq!(attempt_count, 1);
-
-        let busy = repo
-            .claim_codex_reset_credit_attempt(request.clone())
-            .await
-            .expect("busy claim");
-        assert!(matches!(busy, CodexResetCreditClaimOutcome::Busy {
-            remaining_lease_ms,
-            upstream_attempt_count: 1,
-            ..
-        } if remaining_lease_ms > 0 && remaining_lease_ms <= 60_000));
-
-        expire_reset_credit_lease(&database_url, "takeover-key")
-            .await
-            .expect("expire reset-credit lease in database");
-
-        let (new_token, attempt_count) = expect_claimed(
-            repo.claim_codex_reset_credit_attempt(request)
-                .await
-                .expect("lease takeover"),
-        );
-        assert_ne!(new_token, old_token);
-        assert_eq!(attempt_count, 2);
-
-        let old_finish = repo
-            .finish_codex_reset_credit_attempt(completed_reset_credit_finish(
-                "takeover-key",
-                old_token,
-            ))
-            .await
-            .expect("old owner finish");
-        assert_eq!(old_finish, CodexResetCreditFinishOutcome::LostClaim);
-
-        let new_finish = repo
-            .finish_codex_reset_credit_attempt(completed_reset_credit_finish(
-                "takeover-key",
-                new_token,
-            ))
-            .await
-            .expect("new owner finish");
-        assert!(matches!(new_finish, CodexResetCreditFinishOutcome::Finished(_)));
-    }
-
-    #[tokio::test]
-    async fn postgres_reset_credit_retryable_reclaims_and_failed_replays() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-        let request = reset_credit_claim_request("retryable-key", None, 60_000);
-        let (first_token, _) = expect_claimed(
-            repo.claim_codex_reset_credit_attempt(request.clone())
-                .await
-                .expect("initial claim"),
-        );
-        let retryable = repo
-            .finish_codex_reset_credit_attempt(CodexResetCreditFinishRequest {
-                idempotency_key: "retryable-key".to_string(),
-                claim_token: first_token.clone(),
-                state: CodexResetCreditAttemptState::Retryable,
-                upstream_request_id: Some("upstream-retry".to_string()),
-                result_code: None,
-                windows_reset: None,
-                sanitized_error: Some("upstream timeout".to_string()),
-            })
-            .await
-            .expect("release retryable claim");
-        assert!(matches!(
-            retryable,
-            CodexResetCreditFinishOutcome::Finished(ref result)
-                if result.state == CodexResetCreditAttemptState::Retryable
-        ));
-
-        let (second_token, attempt_count) = expect_claimed(
-            repo.claim_codex_reset_credit_attempt(request)
-                .await
-                .expect("retryable reclaim"),
-        );
-        assert_ne!(second_token, first_token);
-        assert_eq!(attempt_count, 2);
-
-        let failed = repo
-            .finish_codex_reset_credit_attempt(CodexResetCreditFinishRequest {
-                idempotency_key: "retryable-key".to_string(),
-                claim_token: second_token,
-                state: CodexResetCreditAttemptState::Failed,
-                upstream_request_id: Some("upstream-failed".to_string()),
-                result_code: Some("credit_not_available".to_string()),
-                windows_reset: Some(0),
-                sanitized_error: Some("credit unavailable".to_string()),
-            })
-            .await
-            .expect("finish failed claim");
-        assert!(matches!(
-            failed,
-            CodexResetCreditFinishOutcome::Finished(ref result)
-                if result.state == CodexResetCreditAttemptState::Failed
-        ));
-
-        let replay = repo
-            .claim_codex_reset_credit_attempt(reset_credit_claim_request(
-                "retryable-key",
-                None,
-                60_000,
-            ))
-            .await
-            .expect("replay failed claim");
-        assert!(matches!(
-            replay,
-            CodexResetCreditClaimOutcome::Replay(ref result)
-                if result.state == CodexResetCreditAttemptState::Failed
-                    && result.result_code.as_deref() == Some("credit_not_available")
-                    && result.sanitized_error.as_deref() == Some("credit unavailable")
-        ));
-    }
 
     async fn seed_test_key_bundle(database_url: &str) -> anyhow::Result<()> {
         let client = SqlxClient::connect(database_url)
@@ -1575,7 +988,7 @@ mod tests {
                     key_id, name, secret, key_hash, status, provider_type, protocol_family,
                     public_visible, quota_billable_limit, created_at_ms, updated_at_ms
                  ) VALUES (
-                    'key-1', 'external', 'secret', $1, 'active', 'codex', 'openai',
+                    'key-1', 'external', 'secret', $1, 'active', 'kiro', 'anthropic',
                     TRUE, 1000, 1700000000000, 1700000000000
                  )",
                 &[&key_hash],
@@ -1747,94 +1160,6 @@ mod tests {
         Ok(())
     }
 
-    async fn seed_test_codex_account_page_fixture(database_url: &str) -> anyhow::Result<()> {
-        let client = SqlxClient::connect(database_url)
-            .await
-            .context("connect postgres test database")?;
-        client
-            .batch_execute(
-                r#"
-                INSERT INTO llm_codex_accounts (
-                    account_name, account_id, email, status, auth_json, settings_json,
-                    last_refresh_at_ms, last_error, created_at_ms, updated_at_ms
-                ) VALUES
-                    (
-                        'codex-new', 'acct-new', NULL, 'active',
-                        '{"access_token":"token-new"}'::jsonb,
-                        '{"auth_refresh_enabled":true,"map_gpt53_codex_to_spark":false,
-                          "route_weight_tier":"auto","proxy_mode":"inherit",
-                          "default_environment":{"version":1,
-                            "cwd":"/workspace/ws-new","workspace_roots":["/workspace/ws-new"],
-                            "shell":"bash","timezone":"UTC"}}'::jsonb,
-                        290, NULL, 300, 300
-                    ),
-                    (
-                        'codex-mid', 'acct-mid', NULL, 'disabled',
-                        '{"access_token":"token-mid"}'::jsonb,
-                        '{"auth_refresh_enabled":true,"map_gpt53_codex_to_spark":false,
-                          "route_weight_tier":"free","proxy_mode":"inherit"}'::jsonb,
-                        190, NULL, 200, 200
-                    ),
-                    (
-                        'codex-old', 'acct-old', NULL, 'active',
-                        '{"access_token":"token-old"}'::jsonb,
-                        '{"auth_refresh_enabled":true,"map_gpt53_codex_to_spark":false,
-                          "route_weight_tier":"plus","proxy_mode":"inherit"}'::jsonb,
-                        90, 'refresh failed', 100, 100
-                    );
-                INSERT INTO llm_codex_status_cache (id, snapshot_json, updated_at_ms)
-                VALUES (
-                    'default',
-                    '{
-                        "status":"ready",
-                        "refresh_interval_seconds":300,
-                        "last_checked_at":400,
-                        "last_success_at":400,
-                        "source_url":"https://chatgpt.com/backend-api/codex/models",
-                        "error_message":null,
-                        "accounts":[
-                            {
-                                "name":"codex-new",
-                                "status":"active",
-                                "plan_type":"Pro",
-                                "primary_remaining_percent":70.0,
-                                "secondary_remaining_percent":80.0,
-                                "last_usage_checked_at":400,
-                                "last_usage_success_at":400,
-                                "usage_error_message":null
-                            },
-                            {
-                                "name":"codex-mid",
-                                "status":"active",
-                                "plan_type":"Pro",
-                                "primary_remaining_percent":55.0,
-                                "secondary_remaining_percent":60.0,
-                                "last_usage_checked_at":400,
-                                "last_usage_success_at":400,
-                                "usage_error_message":null
-                            },
-                            {
-                                "name":"codex-old",
-                                "status":"active",
-                                "plan_type":"Plus",
-                                "primary_remaining_percent":20.0,
-                                "secondary_remaining_percent":10.0,
-                                "last_usage_checked_at":400,
-                                "last_usage_success_at":400,
-                                "usage_error_message":null
-                            }
-                        ],
-                        "buckets":[]
-                    }'::jsonb,
-                    400
-                );
-                "#,
-            )
-            .await
-            .context("seed postgres codex account page fixture")?;
-        client.close().await;
-        Ok(())
-    }
 
     #[tokio::test]
     async fn connect_without_migrations_does_not_attach_dispatch_cache() {
@@ -1874,10 +1199,6 @@ mod tests {
             .get_admin_runtime_config()
             .await
             .expect("runtime config");
-        assert_eq!(
-            config.codex_client_version.as_str(),
-            super::core_store::DEFAULT_CODEX_CLIENT_VERSION
-        );
         assert_eq!(config.global_request_rpm_limit, 240);
         assert_eq!(config.kiro_rate_limit_cooldown_seconds, 30);
 
@@ -1894,10 +1215,10 @@ mod tests {
         config.global_request_rpm_limit = 317;
         config.kiro_rate_limit_cooldown_seconds = 61;
         let fallback_targets = vec![super::core_store::ModerationFallbackTarget {
-            provider_type: "antigravity".into(),
+provider_type:"cursor".into(),
             base_url: "http://127.0.0.1:19095".into(),
             api_key: "test-fallback-secret".into(),
-            model: "gemini-3.8-flash-tiered".into(),
+model:"cursor-test".into(),
         }];
         config.moderation_fallback_additional_targets = fallback_targets.clone();
         repo.update_admin_runtime_config(config)
@@ -1929,38 +1250,6 @@ mod tests {
                 .moderation_fallback_additional_targets,
             fallback_targets
         );
-        let migration = llm_access_migrations::postgres_migrations()
-            .iter()
-            .find(|migration| migration.version == 81)
-            .expect("CLI version migration");
-        let pool = sqlx_postgres::PgPool::connect(&database_url)
-            .await
-            .expect("test pool");
-        for (before, after) in [
-            ("0.153.0", "0.153.4"),
-            ("0.153.4", "0.153.4"),
-            ("0.154.0", "0.154.0"),
-            ("0.155.1", "0.155.1"),
-            ("custom-build", "custom-build"),
-        ] {
-            sqlx_core::query::query("UPDATE llm_runtime_config SET codex_client_version = $1")
-                .bind(before)
-                .execute(&pool)
-                .await
-                .expect("set test version");
-            sqlx_core::raw_sql::raw_sql(migration.sql)
-                .execute(&pool)
-                .await
-                .expect("migrate version");
-            let actual: String = sqlx_core::query_scalar::query_scalar(
-                "SELECT codex_client_version FROM llm_runtime_config LIMIT 1",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("read migrated version");
-            assert_eq!(actual, after);
-        }
-        pool.close().await;
     }
 
     #[tokio::test]
@@ -2333,42 +1622,6 @@ mod tests {
         assert!((usage.total_cost_usd.expect("fully priced") - 0.000_227_5).abs() < 1e-12);
     }
 
-    #[tokio::test]
-    async fn postgres_repository_records_codex_image_usage_separately() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        seed_test_key_bundle(&database_url)
-            .await
-            .expect("seed postgres test key bundle");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-
-        repo.record_codex_image_key_usage("key-1", Some(42), 1_700_000_000_100)
-            .await
-            .expect("record image token usage");
-        repo.record_codex_image_key_usage("key-1", None, 1_700_000_000_120)
-            .await
-            .expect("record missing image usage");
-
-        let key = repo
-            .get_admin_key("key-1")
-            .await
-            .expect("load admin key")
-            .expect("key exists");
-        assert_eq!(key.codex_image_usage_tokens, 42);
-        assert_eq!(key.codex_image_usage_missing_events, 1);
-        assert_eq!(key.codex_image_last_used_at, Some(1_700_000_000_120));
-        assert_eq!(key.usage_input_uncached_tokens, 0);
-        assert_eq!(key.usage_output_tokens, 0);
-        assert_eq!(key.remaining_billable, 1000);
-    }
 
     #[tokio::test]
     async fn postgres_repository_accepts_legacy_json_rollup_marker_digest() {
@@ -2574,30 +1827,6 @@ mod tests {
         assert!(empty.is_empty());
     }
 
-    #[tokio::test]
-    async fn postgres_schedulable_codex_fallback_query_accepts_limit() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-        let rows = repo
-            .list_codex_schedulable_route_candidate_rows(None, 10)
-            .await
-            .expect("list schedulable codex accounts");
-        assert!(rows.len() <= 10);
-        let empty = repo
-            .list_codex_schedulable_route_candidate_rows(Some(&[]), 10)
-            .await
-            .expect("empty name filter");
-        assert!(empty.is_empty());
-    }
 
     #[tokio::test]
     async fn postgres_repository_resolves_proxy_configs_per_node_scope() {
@@ -2671,11 +1900,11 @@ mod tests {
         assert_eq!(core_after_override.effective_source, "core");
 
         edge_repo
-            .update_admin_proxy_binding("codex", Some("proxy-slot-1".to_string()))
+            .update_admin_proxy_binding("kiro", Some("proxy-slot-1".to_string()))
             .await
-            .expect("bind codex proxy slot");
+            .expect("bind kiro proxy slot");
         let edge_context = edge_repo
-            .load_provider_proxy_resolution_context("codex")
+            .load_provider_proxy_resolution_context("kiro")
             .await
             .expect("load edge proxy context");
         let fixed_proxy = super::resolve_provider_proxy_config_from_context(
@@ -2742,8 +1971,8 @@ mod tests {
             .record_admin_proxy_endpoint_check(
                 llm_access_core::store::AdminProxyEndpointCheckUpdate {
                     proxy_config_id: "proxy-slot-1".to_string(),
-                    provider_type: "codex".to_string(),
-                    target_url: "https://chatgpt.com/backend-api/codex/models".to_string(),
+                    provider_type: "kiro".to_string(),
+                    target_url: "https://kiro.test/models".to_string(),
                     reachable: true,
                     status_code: Some(401),
                     latency_ms: 1234,
@@ -2752,13 +1981,13 @@ mod tests {
                 },
             )
             .await
-            .expect("record core codex check");
+            .expect("record core kiro check");
         edge_repo
             .record_admin_proxy_endpoint_check(
                 llm_access_core::store::AdminProxyEndpointCheckUpdate {
                     proxy_config_id: "proxy-slot-1".to_string(),
-                    provider_type: "codex".to_string(),
-                    target_url: "https://chatgpt.com/backend-api/codex/models".to_string(),
+                    provider_type: "kiro".to_string(),
+                    target_url: "https://kiro.test/models".to_string(),
                     reachable: true,
                     status_code: Some(200),
                     latency_ms: 321,
@@ -2767,7 +1996,7 @@ mod tests {
                 },
             )
             .await
-            .expect("record edge codex check");
+            .expect("record edge kiro check");
 
         let core_checked = core_repo
             .get_admin_proxy_config("proxy-slot-1")
@@ -2776,7 +2005,7 @@ mod tests {
             .expect("core proxy exists");
         assert_eq!(
             core_checked
-                .latest_codex_check
+                .latest_kiro_check
                 .as_ref()
                 .map(|check| check.latency_ms),
             Some(1234)
@@ -2789,7 +2018,7 @@ mod tests {
             .expect("edge proxy exists");
         assert_eq!(
             edge_checked
-                .latest_codex_check
+                .latest_kiro_check
                 .as_ref()
                 .map(|check| check.latency_ms),
             Some(321)
@@ -3586,49 +2815,6 @@ mod tests {
         assert_eq!(key.last_used_at_ms, Some(1_700_000_000_001));
     }
 
-    #[tokio::test]
-    async fn postgres_repository_creates_account_contribution_request() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-
-        repo.create_public_account_contribution_request(NewPublicAccountContributionRequest {
-            request_id: "req-1".to_string(),
-            account_name: "acct-1".to_string(),
-            account_id: Some("acct-id-1".to_string()),
-            id_token: "id-token".to_string(),
-            access_token: "access-token".to_string(),
-            refresh_token: "refresh-token".to_string(),
-            requester_email: "user@example.com".to_string(),
-            contributor_message: "hello".to_string(),
-            github_id: None,
-            frontend_page_url: None,
-            show_on_public_wall: true,
-            fingerprint: "fp".to_string(),
-            client_ip: "127.0.0.1".to_string(),
-            ip_region: "local".to_string(),
-            created_at_ms: 1_700_000_000_100,
-        })
-        .await
-        .expect("create account contribution request");
-
-        let created = repo
-            .get_admin_account_contribution_request("req-1")
-            .await
-            .expect("load request")
-            .expect("request row");
-        assert_eq!(created.status, "pending");
-        assert_eq!(created.account_name, "acct-1");
-        assert_eq!(created.account_id.as_deref(), Some("acct-id-1"));
-    }
 
     #[test]
     fn aggregate_usage_rollup_deltas_merges_events() {
@@ -4056,113 +3242,5 @@ mod tests {
             filtered.accounts[0].pool_strategy,
             llm_access_core::store::KIRO_POOL_STRATEGY_CREDIT_FIRST
         );
-    }
-
-    #[tokio::test]
-    async fn postgres_repository_lists_filtered_codex_account_pages() {
-        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping postgres integration test: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let _guard = test_db_guard().await;
-        reset_test_db(&database_url)
-            .await
-            .expect("reset postgres test database");
-        seed_test_codex_account_page_fixture(&database_url)
-            .await
-            .expect("seed postgres codex account page fixture");
-        let repo = super::PostgresControlRepository::connect(&database_url, None)
-            .await
-            .expect("connect postgres repository");
-
-        let default_page = repo
-            .list_admin_codex_accounts_page(llm_access_core::store::AdminPageRequest {
-                limit: 2,
-                offset: 0,
-            })
-            .await
-            .expect("list default codex accounts page");
-        assert_eq!(default_page.total, 3);
-        assert!(default_page.has_more);
-        assert_eq!(
-            default_page
-                .accounts
-                .iter()
-                .map(|account| account.name.as_str())
-                .collect::<Vec<_>>(),
-            ["codex-new", "codex-mid"]
-        );
-        assert_eq!(
-            default_page.accounts[0]
-                .default_environment
-                .as_ref()
-                .map(|environment| environment.cwd.as_str()),
-            Some("/workspace/ws-new")
-        );
-
-        let primary_sorted = repo
-            .list_admin_codex_accounts_filtered_page(
-                &AdminCodexAccountPageQuery {
-                    sort: AdminCodexAccountSortMode::PrimaryAsc,
-                    ..AdminCodexAccountPageQuery::default()
-                },
-                llm_access_core::store::AdminPageRequest {
-                    limit: 2,
-                    offset: 0,
-                },
-            )
-            .await
-            .expect("list codex accounts sorted by primary remaining");
-        assert_eq!(primary_sorted.total, 3);
-        assert!(primary_sorted.has_more);
-        assert_eq!(
-            primary_sorted
-                .accounts
-                .iter()
-                .map(|account| account.name.as_str())
-                .collect::<Vec<_>>(),
-            ["codex-old", "codex-mid"]
-        );
-        assert_eq!(primary_sorted.accounts[0].plan_type.as_deref(), Some("Plus"));
-        assert_eq!(primary_sorted.accounts[0].primary_remaining_percent, Some(20.0));
-
-        let unhealthy_only = repo
-            .list_admin_codex_accounts_filtered_page(
-                &AdminCodexAccountPageQuery {
-                    unhealthy_only: true,
-                    ..AdminCodexAccountPageQuery::default()
-                },
-                llm_access_core::store::AdminPageRequest {
-                    limit: 8,
-                    offset: 0,
-                },
-            )
-            .await
-            .expect("list unhealthy codex accounts");
-        assert_eq!(unhealthy_only.total, 2);
-        assert_eq!(
-            unhealthy_only
-                .accounts
-                .iter()
-                .map(|account| account.name.as_str())
-                .collect::<Vec<_>>(),
-            ["codex-mid", "codex-old"]
-        );
-
-        let searched = repo
-            .list_admin_codex_accounts_filtered_page(
-                &AdminCodexAccountPageQuery {
-                    search: Some("plus".to_string()),
-                    ..AdminCodexAccountPageQuery::default()
-                },
-                llm_access_core::store::AdminPageRequest {
-                    limit: 8,
-                    offset: 0,
-                },
-            )
-            .await
-            .expect("search codex accounts by plan type");
-        assert_eq!(searched.total, 1);
-        assert_eq!(searched.accounts[0].name, "codex-old");
     }
 }

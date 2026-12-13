@@ -195,7 +195,6 @@ async fn credit_floor_wire_and_record_agree_for_streaming_and_buffered_requests(
                     policy.anthropic_cache_creation_input_ratio = 0.8;
                     route.cache_policy_json = serde_json::to_string(&policy).expect("policy JSON");
                     let routes = Arc::new(StaticRouteStore {
-                        codex_route: codex_route_for_account("codex-a", "upstream-token"),
                         kiro_route: route,
                     });
                     let store = Arc::new(RecordingControlStore::default());

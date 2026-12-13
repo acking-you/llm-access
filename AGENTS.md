@@ -6,9 +6,9 @@ Read [the Rust standard](docs/RUST.md) before touching Rust and follow
 
 ## Boundaries
 
-- This private workspace owns providers, routing, policy, persistence, analytics,
+- This workspace owns providers, routing, policy, persistence, analytics,
   OAuth, monitoring and the live React console in `apps/llm-access-frontend`.
-  Keep it independent of StaticFlow's Cargo workspace and public source.
+  Keep its build independent of StaticFlow’s workspace and HTTP adapters.
   StaticFlow owns HTTP consumers, Yew handoffs and release orchestration.
 - Trace a request through its caller, provider and storage boundary. Preserve
   status, usage and error provenance. Change and verify both sides of an HTTP
@@ -43,12 +43,11 @@ Use only an isolated `TEST_POSTGRES_URL`. Report any skipped database checks.
 
 ## Integration and release
 
-- Until the owner confirms private Actions capacity is restored, work on `main`
-  and perform local review and all local checks. Read the exact diff for
+- Run local checks before publishing. Review the exact diff for
   correctness, security, provider and HTTP compatibility, failure behavior
-  and coverage. Resolve findings before publication. Do not open a PR for CI.
+  and coverage. Resolve findings before publication.
 - Fetch `origin/main` and check for divergence. Push only with authorization.
-  Keep hosted CI off for private direct pushes. Verify the remote tip before
+  Verify the remote tip and Linux CI before
   StaticFlow records this commit. Follow the [integration order](docs/development.md#integration)
   for coordinated work.
 - Deployment needs separate authorization. Follow the

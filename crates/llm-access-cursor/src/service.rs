@@ -8,10 +8,7 @@ use llm_access_cursor_protocol::registry::Registry;
 
 use crate::config::ServeConfig;
 /// Start the Cursor/Grok data plane and its own maintenance tasks.
-pub async fn serve(
-    config: ServeConfig,
-    oauth_plane: llm_access::oauth::OAuthAdminPlane,
-) -> anyhow::Result<()> {
+pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let (mut state, repository, interval) = llm_access::managed_data_plane::service::initialize(
         &config,
         llm_access::AccountScope::Cursor,
@@ -34,7 +31,7 @@ pub async fn serve(
         llm_access::AccountScope::Cursor.allowed_upstreams(),
     ));
     let admin = llm_access::cursor_admin_router(state.admin.clone())
-        .merge(llm_access::oauth::router(repository, oauth_plane));
+        .merge(llm_access::oauth::router(repository));
     let usage = state.usage.clone();
     let router =
         llm_access::managed_data_plane::http::router(state, admin, Arc::new(Registry::new()));

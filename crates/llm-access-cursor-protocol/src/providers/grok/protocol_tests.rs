@@ -17,13 +17,16 @@ use super::{GrokProvider, protocol};
 use crate::{
     anthropic::schema::MessagesRequest,
     monitor::{EndpointKind, MonitorHandle},
-    provider::*,
+    provider::{
+        ManagedAccountPoolError, ManagedCredential, ManagedRequestContext, ManagedRequestLease,
+        ManagedRouteMetadata, NativeProvider, RequestContext,
+    },
 };
 
 struct Pool;
 
-#[async_trait::async_trait]
-impl ManagedAccountPool for Pool {
+
+impl llm_access_managed_protocol::provider::NativeManagedAccountPool for Pool {
     fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
         if upstream != ManagedAccountProvider::Grok {
             return vec![];
@@ -37,7 +40,6 @@ impl ManagedAccountPool for Pool {
                 selected_team_id: None,
                 refresh_token: None,
                 api_key: None,
-                grok_bot_inference_renewal_credential: None,
                 expires_at_ms: None,
                 issuer: None,
                 client_id: None,

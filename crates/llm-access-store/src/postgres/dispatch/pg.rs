@@ -2,17 +2,11 @@
 //! no-Valkey incremental-token fallback.
 
 use anyhow::Context;
-use llm_access_core::store::{PROVIDER_CODEX, PROVIDER_KIRO};
+use llm_access_core::store::PROVIDER_KIRO;
 
 use super::{
-    super::{
-        cache_convert::{build_cached_kiro_account_view, cached_codex_account_view_from_row},
-        PostgresControlRepository,
-    },
-    convert::{
-        codex_entry_from_view, key_entry_from_bundle, kiro_entry_from_view,
-        stamp_account_clocks_from_tokens,
-    },
+    super::{cache_convert::build_cached_kiro_account_view, PostgresControlRepository},
+    convert::{key_entry_from_bundle, kiro_entry_from_view, stamp_account_clocks_from_tokens},
 };
 use crate::local_dispatch_cache::{
     AccountAuthRow, AnthropicChannelEntry, DispatchReplica, GroupEntry, TokenEntry, TokenPlane,
@@ -38,7 +32,6 @@ impl PostgresControlRepository {
         replica.routing.last_hydrate_started_at_ms = started_at_ms;
         replica.routing.hydrated_at_ms = super::super::now_ms();
         replica.routing.runtime = self.load_runtime_config_record().await?.unwrap_or_default();
-        replica.routing.codex_rate_limit = self.load_codex_rate_limit_status_row().await?;
         replica.routing.groups_by_id = self.load_dispatch_groups().await?;
         replica.routing.anthropic_channels = self
             .load_dispatch_anthropic_channels(&proxy_context)
@@ -51,40 +44,18 @@ impl PostgresControlRepository {
                 .kiro_accounts
                 .insert(view.account_name.clone(), kiro_entry_from_view(view));
         }
-        let codex_proxy = self
-            .load_provider_proxy_resolution_context(PROVIDER_CODEX)
-            .await?;
-        for row in self
-            .list_codex_route_candidate_rows()
-            .await?
-            .into_iter()
-            .filter(|row| row.status == llm_access_core::store::KEY_STATUS_ACTIVE)
-        {
-            let view = cached_codex_account_view_from_row(&row, 0, &codex_proxy)?;
-            replica
-                .routing
-                .codex_accounts
-                .insert(view.account_name.clone(), codex_entry_from_view(view));
-        }
         let mut kiro_names = replica
             .routing
             .kiro_accounts
             .keys()
             .cloned()
             .collect::<Vec<_>>();
-        let mut codex_names = replica
-            .routing
-            .codex_accounts
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>();
         kiro_names.sort_unstable();
-        codex_names.sort_unstable();
         for bundle in self.list_key_bundles().await? {
             let defaults = if bundle.key.provider_type == PROVIDER_KIRO {
                 kiro_names.clone()
             } else {
-                codex_names.clone()
+Vec::new()
             };
             let mut selected = self
                 .resolve_route_account_names(&bundle.key.provider_type, &bundle.route, defaults)
@@ -92,13 +63,7 @@ impl PostgresControlRepository {
                 .with_context(|| {
                     format!("resolve dispatch accounts for key {}", bundle.key.key_id)
                 })?;
-            selected.retain(|name| {
-                if bundle.key.provider_type == PROVIDER_KIRO {
-                    replica.routing.kiro_accounts.contains_key(name)
-                } else {
-                    replica.routing.codex_accounts.contains_key(name)
-                }
-            });
+selected.retain(|name| replica.routing.kiro_accounts.contains_key(name));
             let entry = key_entry_from_bundle(
                 &bundle,
                 selected,
@@ -152,34 +117,12 @@ impl PostgresControlRepository {
                 apply_seq: 0,
             });
         }
-        let codex_rows = self
-            .client
-            .query(
-                "SELECT account_name, auth_json::text, updated_at_ms
-                 FROM llm_codex_accounts
-                 WHERE updated_at_ms >= $1 AND status = 'active'",
-                &[&since_ms],
-            )
-            .await
-            .context("load codex token delta")?;
-        for row in codex_rows {
-            let name: String = row.get("account_name");
-            plane.codex_auth.insert(name, TokenEntry {
-                auth_json: row
-                    .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default()
-                    .into(),
-                updated_at_ms: row.get("updated_at_ms"),
-                apply_seq: 0,
-            });
-        }
         Ok(plane)
     }
 
     pub(super) async fn load_dispatch_token_delta_for_names(
         &self,
         kiro_names: &[String],
-        codex_names: &[String],
     ) -> anyhow::Result<TokenPlane> {
         let mut plane = TokenPlane::default();
         if !kiro_names.is_empty() {
@@ -210,43 +153,18 @@ impl PostgresControlRepository {
                 });
             }
         }
-        if !codex_names.is_empty() {
-            let rows = self
-                .client
-                .query(
-                    "SELECT account_name, auth_json::text, updated_at_ms
-                     FROM llm_codex_accounts
-                     WHERE account_name = ANY($1) AND status = 'active'",
-                    &[&codex_names],
-                )
-                .await
-                .context("load codex token delta by names")?;
-            for row in rows {
-                let name: String = row.get("account_name");
-                plane.codex_auth.insert(name, TokenEntry {
-                    auth_json: row
-                        .get::<_, Option<String>>("auth_json")
-                        .unwrap_or_default()
-                        .into(),
-                    updated_at_ms: row.get("updated_at_ms"),
-                    apply_seq: 0,
-                });
-            }
-        }
         Ok(plane)
     }
 
     async fn load_dispatch_groups(&self) -> anyhow::Result<hashbrown::HashMap<String, GroupEntry>> {
         let mut groups = hashbrown::HashMap::new();
-        for provider in [PROVIDER_KIRO, PROVIDER_CODEX] {
-            for group in self.list_admin_account_groups_rows(provider).await? {
+        for group in self.list_admin_account_groups_rows(PROVIDER_KIRO).await? {
                 groups.insert(group.id, GroupEntry {
                     account_names: group.account_names,
                     updated_at_ms: group.updated_at,
                     apply_seq: 0,
                 });
             }
-        }
         Ok(groups)
     }
 
@@ -296,16 +214,11 @@ impl PostgresControlRepository {
         provider: &str,
         account: &str,
     ) -> anyhow::Result<Option<AccountAuthRow>> {
-        let sql = if provider == PROVIDER_KIRO {
-            "SELECT account_name, auth_json::text, updated_at_ms, status, last_error,
-                    last_refresh_at_ms, profile_arn, user_id, CAST(NULL AS text) AS account_id
-             FROM llm_kiro_accounts WHERE account_name = $1"
-        } else {
-            "SELECT account_name, auth_json::text, updated_at_ms, status, last_error,
-                    last_refresh_at_ms, CAST(NULL AS text) AS profile_arn,
-                    CAST(NULL AS text) AS user_id, account_id
-             FROM llm_codex_accounts WHERE account_name = $1"
-        };
+        if provider != PROVIDER_KIRO {
+            return Ok(None);
+        }
+        let sql = "SELECT account_name, auth_json::text, updated_at_ms, status, last_error,
+last_refresh_at_ms, profile_arn, user_id FROM llm_kiro_accounts WHERE account_name = $1";
         let account_name = account.to_string();
         let row = self.client.query_opt(sql, &[&account_name]).await?;
         let Some(row) = row else {
@@ -323,7 +236,6 @@ impl PostgresControlRepository {
             last_refresh_at_ms: row.get("last_refresh_at_ms"),
             profile_arn: row.get("profile_arn"),
             user_id: row.get("user_id"),
-            account_id: row.get("account_id"),
         }))
     }
 
@@ -347,26 +259,6 @@ impl PostgresControlRepository {
         for row in kiro_rows {
             let name: String = row.get("account_name");
             replica.tokens.kiro_auth.insert(name, TokenEntry {
-                auth_json: row
-                    .get::<_, Option<String>>("auth_json")
-                    .unwrap_or_default()
-                    .into(),
-                updated_at_ms: row.get("updated_at_ms"),
-                apply_seq: 0,
-            });
-        }
-        let codex_rows = self
-            .client
-            .query(
-                "SELECT account_name, auth_json::text, updated_at_ms
-                 FROM llm_codex_accounts WHERE status = 'active'",
-                &[],
-            )
-            .await
-            .context("load codex auth plane")?;
-        for row in codex_rows {
-            let name: String = row.get("account_name");
-            replica.tokens.codex_auth.insert(name, TokenEntry {
                 auth_json: row
                     .get::<_, Option<String>>("auth_json")
                     .unwrap_or_default()

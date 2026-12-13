@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use llm_access_core::store::{ManagedAccountCredential, ManagedAccountPatch, ManagedAccountStore};
 use llm_access_managed_protocol::{
     managed_auth::{decode_admin_credential, encode_refreshed_auth_json},
@@ -11,18 +10,19 @@ use llm_access_managed_protocol::{
 };
 use tokio::sync::Mutex;
 
-#[async_trait]
-trait CredentialRefreshBackend: Send + Sync {
-    async fn refresh(
+/// Backend selected at compile time for managed account refresh.
+pub trait CredentialRefreshBackend: Send + Sync {
+    /// Refresh one managed provider credential.
+    fn refresh(
         &self,
         credential: ManagedCredential,
         original_auth_json: &str,
-    ) -> anyhow::Result<Option<ManagedCredential>>;
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<ManagedCredential>>> + Send;
 }
 
-struct ProviderCredentialRefreshBackend;
+/// Production refresh implementation for managed providers.
+pub struct ProviderCredentialRefreshBackend;
 
-#[async_trait]
 impl CredentialRefreshBackend for ProviderCredentialRefreshBackend {
     async fn refresh(
         &self,
@@ -31,10 +31,6 @@ impl CredentialRefreshBackend for ProviderCredentialRefreshBackend {
     ) -> anyhow::Result<Option<ManagedCredential>> {
         if credential.upstream == llm_access_core::store::ManagedAccountProvider::Opencode {
             return Ok(None);
-        }
-        if credential.upstream == llm_access_core::store::ManagedAccountProvider::Antigravity {
-            return llm_access_antigravity_protocol::managed_auth::refresh_credential(credential)
-                .await;
         }
         #[cfg(feature = "cursor-providers")]
         {
@@ -64,9 +60,9 @@ pub struct RefreshedManagedCredential {
 
 /// Small process-local coordinator; Postgres is touched only during token
 /// rotation.
-pub struct ManagedCredentialRefresher {
+pub struct ManagedCredentialRefresher<B = ProviderCredentialRefreshBackend> {
     store: Arc<dyn ManagedAccountStore>,
-    backend: Arc<dyn CredentialRefreshBackend>,
+    backend: Arc<B>,
 }
 
 impl ManagedCredentialRefresher {
@@ -74,11 +70,10 @@ impl ManagedCredentialRefresher {
     pub fn new(store: Arc<dyn ManagedAccountStore>) -> Arc<Self> {
         Self::with_backend(store, Arc::new(ProviderCredentialRefreshBackend))
     }
+}
 
-    fn with_backend(
-        store: Arc<dyn ManagedAccountStore>,
-        backend: Arc<dyn CredentialRefreshBackend>,
-    ) -> Arc<Self> {
+impl<B: CredentialRefreshBackend> ManagedCredentialRefresher<B> {
+    fn with_backend(store: Arc<dyn ManagedAccountStore>, backend: Arc<B>) -> Arc<Self> {
         Arc::new(Self {
             store,
             backend,
@@ -196,9 +191,6 @@ fn credential_needs_refresh(credential: &ManagedCredential) -> bool {
     if credential.upstream == llm_access_core::store::ManagedAccountProvider::Opencode {
         return false;
     }
-    if credential.upstream == llm_access_core::store::ManagedAccountProvider::Antigravity {
-        return llm_access_antigravity_protocol::managed_auth::credential_needs_refresh(credential);
-    }
     #[cfg(feature = "cursor-providers")]
     {
         llm_access_cursor_protocol::managed_auth::credential_needs_refresh(credential)
@@ -261,8 +253,7 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl ManagedAccountStore for MemoryAccountStore {
+    impl llm_access_core::store::native::ManagedAccountStore for MemoryAccountStore {
         async fn list_managed_accounts(&self) -> anyhow::Result<Vec<ManagedAccount>> {
             Ok(vec![self.account()])
         }
@@ -315,7 +306,6 @@ mod tests {
         calls: AtomicUsize,
     }
 
-    #[async_trait]
     impl CredentialRefreshBackend for RecordingRefreshBackend {
         async fn refresh(
             &self,

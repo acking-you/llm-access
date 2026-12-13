@@ -361,8 +361,8 @@ fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests;
 
-#[async_trait::async_trait]
-impl crate::managed_snapshot_refresh::AccountSnapshotRefresh for GrokResetService {
+
+impl crate::managed_snapshot_refresh::NativeAccountSnapshotRefresh for GrokResetService {
     async fn refresh(
         &self,
         name: &str,

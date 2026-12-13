@@ -3,18 +3,20 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    self as core_store, AdminKey, AdminKeyPageQuery, AdminKeyPatch, AdminKeySortMode,
-    AdminKeyStore, AdminKeysPage, AdminPageRequest, AuthenticatedKey, NewAdminKey,
+    self as core_store, native::AdminKeyStore, AdminKey, AdminKeyPageQuery, AdminKeyPatch,
+    AdminKeySortMode, AdminKeysPage, AdminPageRequest, AuthenticatedKey, NewAdminKey,
 };
 
 use super::{
-    decode::{admin_key_from_bundle, decode_key_bundle_row, decode_kiro_admin_key_row},
-    PostgresControlRepository, SqlxClient,
+    decode::{
+        admin_key_from_bundle, decode_fallback, decode_key_bundle_row, decode_kiro_admin_key_row,
+    },
+    PostgresControlRepository,
 };
-use crate::records::{KeyBundle, KeyRecord, KeyRouteConfig, KeyUsageRollup};
+use crate::records::{KeyBundle, KeyRecord, KeyRouteConfig};
 
+const KEY_COLUMNS: &str = include_str!("key_projection.sql");
 impl PostgresControlRepository {
     pub(super) async fn load_authenticated_key_by_hash(
         &self,
@@ -25,76 +27,62 @@ impl PostgresControlRepository {
             .client
             .query_opt(
                 "SELECT
-                    k.key_id,
-                    k.name,
-                    k.provider_type,
-                    k.protocol_family,
-                    k.status,
-                    k.quota_billable_limit,
-                    COALESCE(u.billable_tokens, 0),
-                    COALESCE(r.codex_responses_lite_enabled, TRUE),
-                    COALESCE(r.codex_full_request_logging_enabled, FALSE),
-                    COALESCE(r.kiro_thinking_guard_enabled, FALSE),
-                    COALESCE(r.moderation_fallback_enabled, FALSE),
-                    COALESCE(r.codex_account_rpm_exempt, FALSE),
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
-                 END)::text AS codex_fallback,
+                    k.key_id, k.name, k.provider_type, k.protocol_family, k.status,
+                    k.quota_billable_limit, COALESCE(u.billable_tokens, 0) AS billable_tokens_used,
+                    COALESCE(r.codex_full_request_logging_enabled, FALSE) AS full_request_logging_enabled,
+                    COALESCE(r.kiro_thinking_guard_enabled, FALSE) AS kiro_thinking_guard_enabled,
+                    COALESCE(r.moderation_fallback_enabled, FALSE) AS moderation_fallback_enabled,
+                    (COALESCE(r.codex_fallback, '{}'::jsonb)
+                        || jsonb_strip_nulls(jsonb_build_object(
+                            'review_kiro_key_id', r.review_kiro_key_id,
+                            'review_opencode_key_id', r.review_opencode_key_id
+                        )))::text AS fallback,
                     r.request_max_concurrency, r.request_min_start_interval_ms,
-                    COALESCE(r.cursor_cache_hit_rate_bps, 8000),
-                    COALESCE(r.reasoning_effort, 'medium'), \
-                 COALESCE(r.codex_strip_encrypted_content, FALSE),
-                    COALESCE(r.reasoning_mode, 'default'), \
-                 COALESCE(r.kiro_context_compaction_enabled, FALSE),
-                 COALESCE(r.kiro_low_load_routing_enabled, TRUE),
-                 COALESCE(r.kiro_claude_auto_approve_enabled, FALSE),
-                 COALESCE(r.kiro_image_pruning_enabled, FALSE)
+                    COALESCE(r.cursor_cache_hit_rate_bps, 8000) AS cursor_cache_hit_rate_bps,
+                    COALESCE(r.reasoning_effort, 'medium') AS reasoning_effort,
+                    COALESCE(r.reasoning_mode, 'default') AS reasoning_mode,
+                    COALESCE(r.kiro_context_compaction_enabled, FALSE) AS kiro_context_compaction_enabled,
+                    COALESCE(r.kiro_low_load_routing_enabled, TRUE) AS kiro_low_load_routing_enabled,
+                    COALESCE(r.kiro_claude_auto_approve_enabled, FALSE) AS kiro_claude_auto_approve_enabled,
+                    COALESCE(r.kiro_image_pruning_enabled, FALSE) AS kiro_image_pruning_enabled
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 WHERE k.key_hash = $1",
+                 WHERE k.key_hash = $1 AND k.provider_type IN ('kiro', 'cursor', 'opencode')",
                 &[&key_hash],
             )
             .await
             .context("load authenticated key by hash")?;
         row.map(|row| {
             Ok(AuthenticatedKey {
-                cursor_cache_hit_rate_bps: u16::try_from(row.get::<_, i32>(15))?,
-                reasoning_mode: core_store::KeyReasoningMode::parse(row.get::<_, &str>(18))
+                cursor_cache_hit_rate_bps: u16::try_from(row.get::<_, i32>("cursor_cache_hit_rate_bps"))?,
+                reasoning_mode: core_store::KeyReasoningMode::parse(row.get::<_, &str>("reasoning_mode"))
                     .context("decode Kiro reasoning mode")?,
                 reasoning_effort: llm_access_core::store::KeyReasoningEffort::parse(
-                    row.get::<_, &str>(16),
+                    row.get::<_, &str>("reasoning_effort"),
                 )
                 .context("decode key reasoning effort")?,
                 request_max_concurrency: row
-                    .get::<_, Option<i64>>(13)
+                    .get::<_, Option<i64>>("request_max_concurrency")
                     .and_then(|v| u64::try_from(v).ok()),
                 request_min_start_interval_ms: row
-                    .get::<_, Option<i64>>(14)
+                    .get::<_, Option<i64>>("request_min_start_interval_ms")
                     .and_then(|v| u64::try_from(v).ok()),
-                key_id: row.get(0),
-                key_name: row.get(1),
-                provider_type: row.get(2),
-                protocol_family: row.get(3),
-                status: row.get(4),
-                quota_billable_limit: row.get(5),
-                billable_tokens_used: row.get::<_, i64>(6),
-                codex_responses_lite_enabled: row.get(7),
-                codex_strip_encrypted_content: row.get(17),
-                codex_full_request_logging_enabled: row.get(8),
-                codex_account_rpm_exempt: row.get(11),
-                kiro_thinking_guard_enabled: row.get(9),
-                kiro_context_compaction_enabled: row.get(19),
-                kiro_claude_auto_approve_enabled: row.get(21),
-                kiro_image_pruning_enabled: row.get(22),
-                kiro_low_load_routing_enabled: row.get(20),
-                moderation_fallback_enabled: row.get(10),
-                codex_fallback: serde_json::from_str(
-                    row.get::<_, Option<&str>>(12).unwrap_or("{}"),
-                )?,
+                key_id: row.get("key_id"),
+                key_name: row.get("name"),
+                provider_type: row.get("provider_type"),
+                protocol_family: row.get("protocol_family"),
+                status: row.get("status"),
+                quota_billable_limit: row.get("quota_billable_limit"),
+                billable_tokens_used: row.get::<_, i64>("billable_tokens_used"),
+                full_request_logging_enabled: row.get("full_request_logging_enabled"),
+                kiro_thinking_guard_enabled: row.get("kiro_thinking_guard_enabled"),
+                kiro_context_compaction_enabled: row.get("kiro_context_compaction_enabled"),
+                kiro_claude_auto_approve_enabled: row.get("kiro_claude_auto_approve_enabled"),
+                kiro_image_pruning_enabled: row.get("kiro_image_pruning_enabled"),
+                kiro_low_load_routing_enabled: row.get("kiro_low_load_routing_enabled"),
+                moderation_fallback_enabled: row.get("moderation_fallback_enabled"),
+                fallback: decode_fallback(row.get("fallback"))?,
             })
         })
         .transpose()
@@ -132,69 +120,11 @@ impl PostgresControlRepository {
         let row = self
             .client
             .query_opt(
-                "SELECT
-                    k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                    k.protocol_family, k.public_visible, k.quota_billable_limit,
-                    k.created_at_ms, k.updated_at_ms,
-                    r.route_strategy, r.fixed_account_name, r.auto_account_names_json::text,
-                    r.account_group_id, r.model_name_map_json::text,
-                    r.request_max_concurrency, r.request_min_start_interval_ms,
-                    r.codex_fast_enabled, r.codex_strict_session_rejection_enabled,
-                    r.codex_image_generation_enabled,
-                    r.codex_image_direct_generation_enabled,
-                    r.kiro_request_validation_enabled,
-                    r.kiro_cache_estimation_enabled,
-                    r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                    r.kiro_remote_media_resolution_enabled,
-                    r.kiro_cache_policy_override_json::text,
-                    r.kiro_billable_model_multipliers_override_json::text,
-                    COALESCE(u.input_uncached_tokens, 0),
-                    COALESCE(u.input_cached_tokens, 0),
-                    COALESCE(u.output_tokens, 0),
-                    COALESCE(u.billable_tokens, 0),
-                    COALESCE(u.credit_total, '0'),
-                    COALESCE(u.credit_missing_events, 0),
-                    COALESCE(u.codex_image_usage_tokens, 0),
-                    COALESCE(u.codex_image_usage_missing_events, 0),
-                    u.codex_image_last_used_at_ms,
-                    u.last_used_at_ms,
-                    COALESCE(u.updated_at_ms, 0),
-                    r.preferred_pool_strategy AS preferred_pool_strategy,
-                    r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    r.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                    r.kiro_anthropic_upstream_pool_mode
-                        AS kiro_anthropic_upstream_pool_mode,
-                    r.kiro_model_group_preferences_json::text
-                        AS kiro_model_group_preferences_json,
-                    r.kiro_model_channel_preferences_json::text
-                        AS kiro_model_channel_preferences_json,
-                    r.moderation_enabled AS moderation_enabled,
-                    r.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
-                 END)::text AS codex_fallback,
-                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    r.reasoning_effort::text AS reasoning_effort,
-                    r.reasoning_mode::text AS reasoning_mode,
-                    r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    r.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
-                 codex_strip_encrypted_content
+                concat!("SELECT ", include_str!("key_projection.sql"), "
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 WHERE k.key_id = $1",
+                 WHERE k.key_id = $1"),
                 &[&key_id],
             )
             .await
@@ -207,69 +137,12 @@ impl PostgresControlRepository {
         let rows = self
             .client
             .query(
-                "SELECT
-                    k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                    k.protocol_family, k.public_visible, k.quota_billable_limit,
-                    k.created_at_ms, k.updated_at_ms,
-                    r.route_strategy, r.fixed_account_name, r.auto_account_names_json::text,
-                    r.account_group_id, r.model_name_map_json::text,
-                    r.request_max_concurrency, r.request_min_start_interval_ms,
-                    r.codex_fast_enabled, r.codex_strict_session_rejection_enabled,
-                    r.codex_image_generation_enabled,
-                    r.codex_image_direct_generation_enabled,
-                    r.kiro_request_validation_enabled,
-                    r.kiro_cache_estimation_enabled,
-                    r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                    r.kiro_remote_media_resolution_enabled,
-                    r.kiro_cache_policy_override_json::text,
-                    r.kiro_billable_model_multipliers_override_json::text,
-                    COALESCE(u.input_uncached_tokens, 0),
-                    COALESCE(u.input_cached_tokens, 0),
-                    COALESCE(u.output_tokens, 0),
-                    COALESCE(u.billable_tokens, 0),
-                    COALESCE(u.credit_total, '0'),
-                    COALESCE(u.credit_missing_events, 0),
-                    COALESCE(u.codex_image_usage_tokens, 0),
-                    COALESCE(u.codex_image_usage_missing_events, 0),
-                    u.codex_image_last_used_at_ms,
-                    u.last_used_at_ms,
-                    COALESCE(u.updated_at_ms, k.updated_at_ms),
-                    r.preferred_pool_strategy AS preferred_pool_strategy,
-                    r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    r.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                    r.kiro_anthropic_upstream_pool_mode
-                        AS kiro_anthropic_upstream_pool_mode,
-                    r.kiro_model_group_preferences_json::text
-                        AS kiro_model_group_preferences_json,
-                    r.kiro_model_channel_preferences_json::text
-                        AS kiro_model_channel_preferences_json,
-                    r.moderation_enabled AS moderation_enabled,
-                    r.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
-                 END)::text AS codex_fallback,
-                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    r.reasoning_effort::text AS reasoning_effort,
-                    r.reasoning_mode::text AS reasoning_mode,
-                    r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    r.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
-                 codex_strip_encrypted_content
+                concat!("SELECT ", include_str!("key_projection.sql"), "
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 ORDER BY k.created_at_ms DESC, k.key_id DESC",
+                 WHERE k.provider_type IN ('kiro', 'cursor', 'opencode')
+                 ORDER BY k.created_at_ms DESC, k.key_id DESC"),
                 &[],
             )
             .await
@@ -301,12 +174,10 @@ impl PostgresControlRepository {
                     COALESCE(SUM(u.output_tokens), 0)::BIGINT,
                     COALESCE(SUM(u.billable_tokens), 0)::BIGINT,
                     COALESCE(SUM((u.credit_total)::DOUBLE PRECISION), 0)::DOUBLE PRECISION,
-                    COALESCE(SUM(u.credit_missing_events), 0)::BIGINT,
-                    COALESCE(SUM(u.codex_image_usage_tokens), 0)::BIGINT,
-                    COALESCE(SUM(u.codex_image_usage_missing_events), 0)::BIGINT
+                    COALESCE(SUM(u.credit_missing_events), 0)::BIGINT
                  FROM llm_keys k
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 WHERE ($1::text IS NULL OR k.provider_type = $1)",
+                 WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR k.provider_type = $1)",
                 &[&provider],
             )
             .await
@@ -324,8 +195,6 @@ impl PostgresControlRepository {
             usage_billable_tokens_sum: row.get::<_, i64>(9).max(0) as u64,
             usage_credit_total: row.get(10),
             usage_credit_missing_events: row.get::<_, i64>(11).max(0) as u64,
-            codex_image_usage_tokens_sum: row.get::<_, i64>(12).max(0) as u64,
-            codex_image_usage_missing_events: row.get::<_, i64>(13).max(0) as u64,
         })
     }
 
@@ -346,7 +215,7 @@ impl PostgresControlRepository {
             .query_one(
                 "SELECT COUNT(*)
                  FROM llm_keys k
-                 WHERE ($1::text IS NULL OR k.provider_type = $1)",
+                 WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR k.provider_type = $1)",
                 &[&provider],
             )
             .await
@@ -358,71 +227,13 @@ impl PostgresControlRepository {
         let rows = self
             .client
             .query(
-                "SELECT
-                    k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                    k.protocol_family, k.public_visible, k.quota_billable_limit,
-                    k.created_at_ms, k.updated_at_ms,
-                    r.route_strategy, r.fixed_account_name, r.auto_account_names_json::text,
-                    r.account_group_id, r.model_name_map_json::text,
-                    r.request_max_concurrency, r.request_min_start_interval_ms,
-                    r.codex_fast_enabled, r.codex_strict_session_rejection_enabled,
-                    r.codex_image_generation_enabled,
-                    r.codex_image_direct_generation_enabled,
-                    r.kiro_request_validation_enabled,
-                    r.kiro_cache_estimation_enabled,
-                    r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                    r.kiro_remote_media_resolution_enabled,
-                    r.kiro_cache_policy_override_json::text,
-                    r.kiro_billable_model_multipliers_override_json::text,
-                    COALESCE(u.input_uncached_tokens, 0),
-                    COALESCE(u.input_cached_tokens, 0),
-                    COALESCE(u.output_tokens, 0),
-                    COALESCE(u.billable_tokens, 0),
-                    COALESCE(u.credit_total, '0'),
-                    COALESCE(u.credit_missing_events, 0),
-                    COALESCE(u.codex_image_usage_tokens, 0),
-                    COALESCE(u.codex_image_usage_missing_events, 0),
-                    u.codex_image_last_used_at_ms,
-                    u.last_used_at_ms,
-                    COALESCE(u.updated_at_ms, k.updated_at_ms),
-                    r.preferred_pool_strategy AS preferred_pool_strategy,
-                    r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    r.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                    r.kiro_anthropic_upstream_pool_mode
-                        AS kiro_anthropic_upstream_pool_mode,
-                    r.kiro_model_group_preferences_json::text
-                        AS kiro_model_group_preferences_json,
-                    r.kiro_model_channel_preferences_json::text
-                        AS kiro_model_channel_preferences_json,
-                    r.moderation_enabled AS moderation_enabled,
-                    r.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
-                 END)::text AS codex_fallback,
-                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    r.reasoning_effort::text AS reasoning_effort,
-                    r.reasoning_mode::text AS reasoning_mode,
-                    r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    r.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
-                 codex_strip_encrypted_content
+                concat!("SELECT ", include_str!("key_projection.sql"), "
                  FROM llm_keys k
                  LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-                 WHERE ($1::text IS NULL OR k.provider_type = $1)
+                 WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR k.provider_type = $1)
                  ORDER BY k.created_at_ms DESC, k.key_id DESC
-                 LIMIT $2 OFFSET $3",
+                 LIMIT $2 OFFSET $3"),
                 &[&provider, &(limit as i64), &(offset as i64)],
             )
             .await
@@ -458,65 +269,9 @@ impl PostgresControlRepository {
         let rows = self
             .client
             .query(
-                "WITH page_keys AS (
-                    SELECT
-                        k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                        k.protocol_family, k.public_visible, k.quota_billable_limit,
-                        k.created_at_ms, k.updated_at_ms,
-                        r.route_strategy, r.fixed_account_name, r.auto_account_names_json,
-                        r.account_group_id, r.model_name_map_json,
-                        r.request_max_concurrency, r.request_min_start_interval_ms,
-                        r.codex_fast_enabled, r.codex_fast_mode, r.codex_responses_lite_enabled, \
-                 r.codex_strip_encrypted_content,
-                        r.codex_full_request_logging_enabled,
-                        r.codex_account_rpm_exempt,
-                        r.codex_strict_session_rejection_enabled,
-                        r.codex_image_generation_enabled,
-                        r.codex_image_direct_generation_enabled,
-                        r.kiro_request_validation_enabled,
-                        r.kiro_cache_estimation_enabled,
-                        r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                        r.kiro_policy_fallback_enabled, r.kiro_policy_fallback_model,
-                        r.kiro_remote_media_resolution_enabled,
-                        r.kiro_latency_routing_enabled,
-                        r.kiro_thinking_guard_enabled,
-                        r.kiro_context_compaction_enabled,
-                        r.kiro_claude_auto_approve_enabled,
-                        r.kiro_image_pruning_enabled,
-                        r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                        r.kiro_cache_policy_override_json,
-                        r.kiro_billable_model_multipliers_override_json,
-                        COALESCE(u.input_uncached_tokens, 0) AS input_uncached_tokens,
-                        COALESCE(u.input_cached_tokens, 0) AS input_cached_tokens,
-                        COALESCE(u.output_tokens, 0) AS output_tokens,
-                        COALESCE(u.billable_tokens, 0) AS billable_tokens,
-                        COALESCE(u.credit_total, '0') AS credit_total,
-                        COALESCE(u.credit_missing_events, 0) AS credit_missing_events,
-                        COALESCE(u.codex_image_usage_tokens, 0) AS codex_image_usage_tokens,
-                        COALESCE(u.codex_image_usage_missing_events, 0)
-                            AS codex_image_usage_missing_events,
-                        u.codex_image_last_used_at_ms,
-                        u.last_used_at_ms,
-                        COALESCE(u.updated_at_ms, k.updated_at_ms) AS rollup_updated_at_ms,
-                        CASE COALESCE(NULLIF(BTRIM(r.preferred_pool_strategy), ''), 'balanced')
-                            WHEN 'credit_first' THEN 'credit_first'
-                            ELSE 'balanced'
-                        END AS preferred_pool_strategy,
-                        COALESCE(
-                            NULLIF(r.kiro_anthropic_upstream_pool_mode, ''),
-                            'disabled'
-                        ) AS kiro_anthropic_upstream_pool_mode,
-                        r.kiro_model_group_preferences_json,
-                        r.kiro_model_channel_preferences_json,
-                        r.moderation_enabled,
-                        r.moderation_fallback_enabled,
-                        (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) END) AS \
-                 codex_fallback, r.cursor_cache_hit_rate_bps, r.reasoning_effort, \
-                 r.reasoning_mode,
+                concat!("WITH page_keys AS (
+                    SELECT ", include_str!("key_projection.sql"), ",
+                        r.auto_account_names_json AS group_candidates,
                         g.account_names_json AS group_account_names_json,
                         COALESCE(NULLIF(r.route_strategy, ''), 'auto') AS route_strategy_norm
                     FROM llm_keys k
@@ -558,13 +313,13 @@ impl PostgresControlRepository {
                         candidate.account_name AS account_name
                     FROM page_keys
                     CROSS JOIN LATERAL jsonb_array_elements_text(
-                        COALESCE(page_keys.auto_account_names_json, '[]'::jsonb)
+                        COALESCE(page_keys.group_candidates, '[]'::jsonb)
                     ) AS candidate(account_name)
                     WHERE page_keys.route_strategy_norm = 'auto'
                       AND page_keys.group_account_names_json IS NULL
                       AND COALESCE(
-                            jsonb_typeof(page_keys.auto_account_names_json) = 'array'
-                            AND jsonb_array_length(page_keys.auto_account_names_json) > 0,
+                            jsonb_typeof(page_keys.group_candidates) = 'array'
+                            AND jsonb_array_length(page_keys.group_candidates) > 0,
                             FALSE
                         )
                  ),
@@ -577,8 +332,8 @@ impl PostgresControlRepository {
                     WHERE page_keys.route_strategy_norm = 'auto'
                       AND page_keys.group_account_names_json IS NULL
                       AND NOT COALESCE(
-                            jsonb_typeof(page_keys.auto_account_names_json) = 'array'
-                            AND jsonb_array_length(page_keys.auto_account_names_json) > 0,
+                            jsonb_typeof(page_keys.group_candidates) = 'array'
+                            AND jsonb_array_length(page_keys.group_candidates) > 0,
                             FALSE
                         )
                  ),
@@ -675,75 +430,19 @@ impl PostgresControlRepository {
 	                    GROUP BY candidates.key_id, page_keys.preferred_pool_strategy
                  )
                  SELECT
-                    page_keys.key_id, page_keys.name, page_keys.secret, page_keys.key_hash,
-                    page_keys.status, page_keys.provider_type, page_keys.protocol_family,
-                    page_keys.public_visible, page_keys.quota_billable_limit,
-                    page_keys.created_at_ms, page_keys.updated_at_ms,
-                    page_keys.route_strategy, page_keys.fixed_account_name,
-                    page_keys.auto_account_names_json::text,
-                    page_keys.account_group_id, page_keys.model_name_map_json::text,
-                    page_keys.request_max_concurrency, page_keys.request_min_start_interval_ms,
-                    page_keys.codex_fast_enabled,
-                    page_keys.codex_strict_session_rejection_enabled,
-                    page_keys.codex_image_generation_enabled,
-                    page_keys.codex_image_direct_generation_enabled,
-                    page_keys.kiro_request_validation_enabled,
-                    page_keys.kiro_cache_estimation_enabled,
-                    page_keys.kiro_zero_cache_debug_enabled,
-                    page_keys.kiro_full_request_logging_enabled,
-                    page_keys.kiro_remote_media_resolution_enabled,
-                    page_keys.kiro_cache_policy_override_json::text,
-                    page_keys.kiro_billable_model_multipliers_override_json::text,
-                    page_keys.input_uncached_tokens,
-                    page_keys.input_cached_tokens,
-                    page_keys.output_tokens,
-                    page_keys.billable_tokens,
-                    page_keys.credit_total,
-                    page_keys.credit_missing_events,
-                    page_keys.codex_image_usage_tokens,
-                    page_keys.codex_image_usage_missing_events,
-                    page_keys.codex_image_last_used_at_ms,
-	                    page_keys.last_used_at_ms,
-	                    page_keys.rollup_updated_at_ms,
-	                    COALESCE(summary.candidate_count, 0),
-	                    COALESCE(summary.enabled_candidate_count, 0),
-	                    COALESCE(summary.disabled_candidate_count, 0),
-                        COALESCE(summary.preferred_pool_candidate_count, 0),
-	                    COALESCE(summary.loaded_balance_count, 0),
-                    COALESCE(summary.missing_balance_count, 0),
-                    COALESCE(summary.total_limit, 0.0),
-                    COALESCE(summary.total_remaining, 0.0),
-                    page_keys.preferred_pool_strategy AS preferred_pool_strategy,
-                    page_keys.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    page_keys.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    page_keys.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    page_keys.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    page_keys.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    page_keys.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                    page_keys.kiro_anthropic_upstream_pool_mode
-                        AS kiro_anthropic_upstream_pool_mode,
-                    page_keys.kiro_model_group_preferences_json::text
-                        AS kiro_model_group_preferences_json,
-                    page_keys.kiro_model_channel_preferences_json::text
-                        AS kiro_model_channel_preferences_json,
-                    page_keys.moderation_enabled AS moderation_enabled,
-                    page_keys.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    page_keys.codex_fallback::text AS codex_fallback,
-                    page_keys.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    page_keys.reasoning_effort::text AS reasoning_effort,
-                    page_keys.reasoning_mode::text AS reasoning_mode,
-                    page_keys.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    page_keys.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    page_keys.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    page_keys.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    page_keys.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    page_keys.codex_fast_mode AS codex_fast_mode, \
-                 page_keys.codex_strip_encrypted_content AS codex_strip_encrypted_content
+                    page_keys.*,
+                    COALESCE(summary.candidate_count, 0) AS candidate_count,
+                    COALESCE(summary.enabled_candidate_count, 0) AS enabled_candidate_count,
+                    COALESCE(summary.disabled_candidate_count, 0) AS disabled_candidate_count,
+                    COALESCE(summary.preferred_pool_candidate_count, 0) AS preferred_pool_candidate_count,
+                    COALESCE(summary.loaded_balance_count, 0) AS loaded_balance_count,
+                    COALESCE(summary.missing_balance_count, 0) AS missing_balance_count,
+                    COALESCE(summary.total_limit, 0.0) AS total_limit,
+                    COALESCE(summary.total_remaining, 0.0) AS total_remaining
                  FROM page_keys
                  LEFT JOIN key_candidate_summary summary
                    ON summary.key_id = page_keys.key_id
-                 ORDER BY page_keys.created_at_ms DESC, page_keys.key_id DESC",
+                 ORDER BY page_keys.created_at_ms DESC, page_keys.key_id DESC"),
                 &[&provider, &(limit as i64), &(offset as i64)],
             )
             .await
@@ -771,65 +470,7 @@ impl PostgresControlRepository {
         let row = self
             .client
             .query_opt(
-                "SELECT
-                    k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                    k.protocol_family, k.public_visible, k.quota_billable_limit,
-                    k.created_at_ms, k.updated_at_ms,
-                    r.route_strategy, r.fixed_account_name, r.auto_account_names_json::text,
-                    r.account_group_id, r.model_name_map_json::text,
-                    r.request_max_concurrency, r.request_min_start_interval_ms,
-                    r.codex_fast_enabled, r.codex_strict_session_rejection_enabled,
-                    r.codex_image_generation_enabled,
-                    r.codex_image_direct_generation_enabled,
-                    r.kiro_request_validation_enabled,
-                    r.kiro_cache_estimation_enabled,
-                    r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                    r.kiro_remote_media_resolution_enabled,
-                    r.kiro_cache_policy_override_json::text,
-                    r.kiro_billable_model_multipliers_override_json::text,
-                    COALESCE(u.input_uncached_tokens, 0),
-                    COALESCE(u.input_cached_tokens, 0),
-                    COALESCE(u.output_tokens, 0),
-                    COALESCE(u.billable_tokens, 0),
-                    COALESCE(u.credit_total, '0'),
-                    COALESCE(u.credit_missing_events, 0),
-                    COALESCE(u.codex_image_usage_tokens, 0),
-                    COALESCE(u.codex_image_usage_missing_events, 0),
-                    u.codex_image_last_used_at_ms,
-                    u.last_used_at_ms,
-                    COALESCE(u.updated_at_ms, k.updated_at_ms),
-                    r.preferred_pool_strategy AS preferred_pool_strategy,
-                    r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                    r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    r.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                    r.kiro_anthropic_upstream_pool_mode
-                        AS kiro_anthropic_upstream_pool_mode,
-                    r.kiro_model_group_preferences_json::text
-                        AS kiro_model_group_preferences_json,
-                    r.kiro_model_channel_preferences_json::text
-                        AS kiro_model_channel_preferences_json,
-                    r.moderation_enabled AS moderation_enabled,
-                    r.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-                 r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-                 r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-                 jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) \
-                 END)::text AS codex_fallback,
-                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    r.reasoning_effort::text AS reasoning_effort,
-                    r.reasoning_mode::text AS reasoning_mode,
-                    r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    r.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
-                 codex_strip_encrypted_content
+                concat!("SELECT ", include_str!("key_projection.sql"), "
                  FROM llm_keys k
                  JOIN llm_key_route_config r ON r.key_id = k.key_id
                  LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
@@ -848,7 +489,7 @@ impl PostgresControlRepository {
                         )
                    )
                  ORDER BY k.created_at_ms DESC, k.key_id DESC
-                 LIMIT 1",
+                 LIMIT 1"),
                 &[&provider_type, &group_id],
             )
             .await
@@ -858,21 +499,31 @@ impl PostgresControlRepository {
             .map(|bundle| bundle.map(|bundle| admin_key_from_bundle(&bundle)))
     }
 
-    async fn upsert_key_bundle_client(
-        client: &SqlxClient,
+    pub(super) async fn save_key_settings(
+        &self,
         key: &KeyRecord,
         route: &KeyRouteConfig,
-        rollup: &KeyUsageRollup,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.client.pool.begin().await.context("begin key update")?;
+        Self::write_key(&mut tx, key, route, false).await?;
+        tx.commit().await.context("commit key settings")?;
+        Ok(())
+    }
+
+    async fn write_key(
+        tx: &mut sqlx_postgres::PgTransaction<'_>,
+        key: &KeyRecord,
+        route: &KeyRouteConfig,
+        create_only: bool,
     ) -> anyhow::Result<()> {
         // Older independent provider binaries read all keys and reject unknown
         // fields in codex_fallback. Store this new selector in its own column.
-        let mut stored_fallback = route.codex_fallback.clone();
+        let mut stored_fallback = route.fallback.clone();
         let review_kiro_key_id = stored_fallback.review_kiro_key_id.take();
         let review_opencode_key_id = stored_fallback.review_opencode_key_id.take();
         let stored_fallback_json = serde_json::to_string(&stored_fallback)?;
-        client
-            .execute(
-                "INSERT INTO llm_keys (
+        let saved = sqlx_core::query::query(
+            "INSERT INTO llm_keys (
                     key_id, name, secret, key_hash, status, provider_type, protocol_family,
                     public_visible, quota_billable_limit, created_at_ms, updated_at_ms
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -886,226 +537,231 @@ impl PostgresControlRepository {
                     public_visible = EXCLUDED.public_visible,
                     quota_billable_limit = EXCLUDED.quota_billable_limit,
                     created_at_ms = EXCLUDED.created_at_ms,
-                    updated_at_ms = EXCLUDED.updated_at_ms",
-                &[
-                    &key.key_id,
-                    &key.name,
-                    &key.secret,
-                    &key.key_hash,
-                    &key.status,
-                    &key.provider_type,
-                    &key.protocol_family,
-                    &key.public_visible,
-                    &key.quota_billable_limit,
-                    &key.created_at_ms,
-                    &key.updated_at_ms,
-                ],
-            )
-            .await
-            .context("upsert postgres llm key")?;
-        client
-            .execute(
-                "INSERT INTO llm_key_route_config (
-                    key_id, route_strategy, fixed_account_name, auto_account_names_json,
-                    account_group_id, preferred_pool_strategy, model_name_map_json,
-                    request_max_concurrency,
-                    request_min_start_interval_ms, codex_fast_enabled,
-                    codex_responses_lite_enabled,
-                    moderation_enabled,
-                    moderation_fallback_enabled,
-                    codex_strict_session_rejection_enabled,
-                    codex_image_generation_enabled,
-                    codex_image_direct_generation_enabled,
-                    kiro_request_validation_enabled, kiro_cache_estimation_enabled,
-                    kiro_zero_cache_debug_enabled, kiro_full_request_logging_enabled,
-                    kiro_remote_media_resolution_enabled, kiro_latency_routing_enabled,
-                    kiro_thinking_guard_enabled,
-                    kiro_cache_policy_override_json,
-                    kiro_billable_model_multipliers_override_json,
-                    kiro_anthropic_upstream_pool_mode,
-                    kiro_model_group_preferences_json,
-                    kiro_model_channel_preferences_json,
-                    codex_full_request_logging_enabled,
-                    kiro_policy_fallback_enabled,
-                    kiro_policy_fallback_model, codex_account_rpm_exempt, codex_fallback, \
-                 cursor_cache_hit_rate_bps, reasoning_effort, codex_fast_mode, \
-                 codex_strip_encrypted_content, reasoning_mode, kiro_context_compaction_enabled, \
-                 kiro_low_load_routing_enabled, kiro_claude_auto_approve_enabled, \
-                 review_kiro_key_id, review_opencode_key_id, kiro_image_pruning_enabled
-                 ) VALUES (
-                    $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12,
-                    $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
-                    $24::jsonb, $25::jsonb, $26, COALESCE($27::jsonb, '{}'::jsonb),
-                    COALESCE($28::jsonb, '{}'::jsonb), $29, $30, $31, $32, $33::jsonb, $34, $35, \
-                 $36, $37, $38, $39, $40, $41, $42, $43, $44
-                 )
-                 ON CONFLICT(key_id) DO UPDATE SET
-                    route_strategy = EXCLUDED.route_strategy,
-                    fixed_account_name = EXCLUDED.fixed_account_name,
-                    auto_account_names_json = EXCLUDED.auto_account_names_json,
-                    account_group_id = EXCLUDED.account_group_id,
-                    preferred_pool_strategy = EXCLUDED.preferred_pool_strategy,
-                    model_name_map_json = EXCLUDED.model_name_map_json,
-                    request_max_concurrency = EXCLUDED.request_max_concurrency,
-                    request_min_start_interval_ms = EXCLUDED.request_min_start_interval_ms,
-                    codex_fast_enabled = EXCLUDED.codex_fast_enabled,
-                    codex_responses_lite_enabled = EXCLUDED.codex_responses_lite_enabled,
-                    moderation_enabled = EXCLUDED.moderation_enabled,
-                    moderation_fallback_enabled = EXCLUDED.moderation_fallback_enabled,
-                    codex_strict_session_rejection_enabled =
-                        EXCLUDED.codex_strict_session_rejection_enabled,
-                    codex_image_generation_enabled =
-                        EXCLUDED.codex_image_generation_enabled,
-                    codex_image_direct_generation_enabled =
-                        EXCLUDED.codex_image_direct_generation_enabled,
-                    kiro_request_validation_enabled = EXCLUDED.kiro_request_validation_enabled,
-                    kiro_cache_estimation_enabled = EXCLUDED.kiro_cache_estimation_enabled,
-                    kiro_zero_cache_debug_enabled = EXCLUDED.kiro_zero_cache_debug_enabled,
-                    kiro_full_request_logging_enabled =
-                        EXCLUDED.kiro_full_request_logging_enabled,
-                    kiro_remote_media_resolution_enabled =
-                        EXCLUDED.kiro_remote_media_resolution_enabled,
-                    kiro_latency_routing_enabled =
-                        EXCLUDED.kiro_latency_routing_enabled,
-                    kiro_thinking_guard_enabled =
-                        EXCLUDED.kiro_thinking_guard_enabled,
-                    kiro_cache_policy_override_json =
-                        EXCLUDED.kiro_cache_policy_override_json,
-                    kiro_billable_model_multipliers_override_json =
-                        EXCLUDED.kiro_billable_model_multipliers_override_json,
-                    kiro_anthropic_upstream_pool_mode =
-                        EXCLUDED.kiro_anthropic_upstream_pool_mode,
-                    kiro_model_group_preferences_json =
-                        EXCLUDED.kiro_model_group_preferences_json,
-                    kiro_model_channel_preferences_json =
-                        EXCLUDED.kiro_model_channel_preferences_json,
-                    codex_full_request_logging_enabled =
-                        EXCLUDED.codex_full_request_logging_enabled,
-                    kiro_policy_fallback_enabled =
-                        EXCLUDED.kiro_policy_fallback_enabled,
-                    kiro_policy_fallback_model =
-                        EXCLUDED.kiro_policy_fallback_model,
-                    codex_account_rpm_exempt = EXCLUDED.codex_account_rpm_exempt,
-                    codex_fallback = EXCLUDED.codex_fallback,
-                    cursor_cache_hit_rate_bps = EXCLUDED.cursor_cache_hit_rate_bps,
-                    reasoning_effort = EXCLUDED.reasoning_effort,
-                    reasoning_mode = EXCLUDED.reasoning_mode,
-                    codex_fast_mode = EXCLUDED.codex_fast_mode,
-                    codex_strip_encrypted_content = EXCLUDED.codex_strip_encrypted_content,
-                    kiro_context_compaction_enabled = EXCLUDED.kiro_context_compaction_enabled,
-                    kiro_low_load_routing_enabled = EXCLUDED.kiro_low_load_routing_enabled,
-                    kiro_claude_auto_approve_enabled = EXCLUDED.kiro_claude_auto_approve_enabled,
-                    review_kiro_key_id = EXCLUDED.review_kiro_key_id,
-                    review_opencode_key_id = EXCLUDED.review_opencode_key_id,
-                    kiro_image_pruning_enabled = EXCLUDED.kiro_image_pruning_enabled",
-                &[
-                    &route.key_id,
-                    &route.route_strategy,
-                    &route.fixed_account_name,
-                    &route.auto_account_names_json,
-                    &route.account_group_id,
-                    &route.preferred_pool_strategy,
-                    &route.model_name_map_json,
-                    &route.request_max_concurrency,
-                    &route.request_min_start_interval_ms,
-                    &route.codex_fast_enabled,
-                    &route.codex_responses_lite_enabled,
-                    &route.moderation_enabled,
-                    &route.moderation_fallback_enabled,
-                    &route.codex_strict_session_rejection_enabled,
-                    &route.codex_image_generation_enabled,
-                    &route.codex_image_direct_generation_enabled,
-                    &route.kiro_request_validation_enabled,
-                    &route.kiro_cache_estimation_enabled,
-                    &route.kiro_zero_cache_debug_enabled,
-                    &route.kiro_full_request_logging_enabled,
-                    &route.kiro_remote_media_resolution_enabled,
-                    &route.kiro_latency_routing_enabled,
-                    &route.kiro_thinking_guard_enabled,
-                    &route.kiro_cache_policy_override_json,
-                    &route.kiro_billable_model_multipliers_override_json,
-                    &route.kiro_anthropic_upstream_pool_mode,
-                    &route.kiro_model_group_preferences_json,
-                    &route.kiro_model_channel_preferences_json,
-                    &route.codex_full_request_logging_enabled,
-                    &route.kiro_policy_fallback_enabled,
-                    &route.kiro_policy_fallback_model,
-                    &route.codex_account_rpm_exempt,
-                    &stored_fallback_json,
-                    &i32::from(route.cursor_cache_hit_rate_bps),
-                    &route.reasoning_effort.as_str(),
-                    &route.codex_fast_mode.as_str(),
-                    &route.codex_strip_encrypted_content,
-                    &route.reasoning_mode.as_str(),
-                    &route.kiro_context_compaction_enabled,
-                    &route.kiro_low_load_routing_enabled,
-                    &route.kiro_claude_auto_approve_enabled,
-                    &review_kiro_key_id,
-                    &review_opencode_key_id,
-                    &route.kiro_image_pruning_enabled,
-                ],
-            )
-            .await
-            .context("upsert postgres key route config")?;
-        client
-            .execute(
-                "INSERT INTO llm_key_usage_rollups (
-                    key_id, input_uncached_tokens, input_cached_tokens, output_tokens,
-                    billable_tokens, credit_total, credit_missing_events,
-                    codex_image_usage_tokens, codex_image_usage_missing_events,
-                    codex_image_last_used_at_ms, last_used_at_ms, updated_at_ms
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                 ON CONFLICT(key_id) DO UPDATE SET
-                    input_uncached_tokens = EXCLUDED.input_uncached_tokens,
-                    input_cached_tokens = EXCLUDED.input_cached_tokens,
-                    output_tokens = EXCLUDED.output_tokens,
-                    billable_tokens = EXCLUDED.billable_tokens,
-                    credit_total = EXCLUDED.credit_total,
-                    credit_missing_events = EXCLUDED.credit_missing_events,
-                    codex_image_usage_tokens = EXCLUDED.codex_image_usage_tokens,
-                    codex_image_usage_missing_events =
-                        EXCLUDED.codex_image_usage_missing_events,
-                    codex_image_last_used_at_ms = EXCLUDED.codex_image_last_used_at_ms,
-                    last_used_at_ms = EXCLUDED.last_used_at_ms,
-                    updated_at_ms = EXCLUDED.updated_at_ms",
-                &[
-                    &rollup.key_id,
-                    &rollup.input_uncached_tokens,
-                    &rollup.input_cached_tokens,
-                    &rollup.output_tokens,
-                    &rollup.billable_tokens,
-                    &rollup.credit_total.to_string(),
-                    &rollup.credit_missing_events,
-                    &rollup.codex_image_usage_tokens,
-                    &rollup.codex_image_usage_missing_events,
-                    &rollup.codex_image_last_used_at_ms,
-                    &rollup.last_used_at_ms,
-                    &rollup.updated_at_ms,
-                ],
-            )
-            .await
-            .context("upsert postgres key usage rollup")?;
+                    updated_at_ms = EXCLUDED.updated_at_ms
+             WHERE NOT $12",
+        )
+        .bind(&key.key_id)
+        .bind(&key.name)
+        .bind(&key.secret)
+        .bind(&key.key_hash)
+        .bind(&key.status)
+        .bind(&key.provider_type)
+        .bind(&key.protocol_family)
+        .bind(key.public_visible)
+        .bind(key.quota_billable_limit)
+        .bind(key.created_at_ms)
+        .bind(key.updated_at_ms)
+        .bind(create_only)
+        .execute(&mut **tx)
+        .await
+        .context("upsert key")?;
+        anyhow::ensure!(saved.rows_affected() == 1, "key id already exists");
+        sqlx_core::query::query(
+            "INSERT INTO llm_key_route_config (
+                key_id, route_strategy, fixed_account_name, auto_account_names_json, \
+             account_group_id,
+                preferred_pool_strategy, model_name_map_json, request_max_concurrency,
+                request_min_start_interval_ms, moderation_enabled, moderation_fallback_enabled,
+                kiro_request_validation_enabled, kiro_cache_estimation_enabled,
+                kiro_zero_cache_debug_enabled, kiro_full_request_logging_enabled,
+                kiro_remote_media_resolution_enabled, kiro_latency_routing_enabled,
+                kiro_thinking_guard_enabled, kiro_cache_policy_override_json,
+                kiro_billable_model_multipliers_override_json, kiro_anthropic_upstream_pool_mode,
+                kiro_model_group_preferences_json, kiro_model_channel_preferences_json,
+                codex_full_request_logging_enabled, kiro_policy_fallback_enabled,
+                kiro_policy_fallback_model, codex_fallback, cursor_cache_hit_rate_bps, \
+             reasoning_effort,
+                reasoning_mode, kiro_context_compaction_enabled, kiro_low_load_routing_enabled,
+                kiro_claude_auto_approve_enabled, review_kiro_key_id, review_opencode_key_id,
+                kiro_image_pruning_enabled
+             ) VALUES (
+                $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, \
+             $16, $17,
+                $18, $19::jsonb, $20::jsonb, $21, COALESCE($22::jsonb, '{}'::jsonb),
+                COALESCE($23::jsonb, '{}'::jsonb), $24, $25, $26, $27::jsonb, $28, $29, $30, $31, \
+             $32,
+                $33, $34, $35, $36
+             )
+             ON CONFLICT(key_id) DO UPDATE SET
+                route_strategy = EXCLUDED.route_strategy,
+                fixed_account_name = EXCLUDED.fixed_account_name,
+                auto_account_names_json = EXCLUDED.auto_account_names_json,
+                account_group_id = EXCLUDED.account_group_id,
+                preferred_pool_strategy = EXCLUDED.preferred_pool_strategy,
+                model_name_map_json = EXCLUDED.model_name_map_json,
+                request_max_concurrency = EXCLUDED.request_max_concurrency,
+                request_min_start_interval_ms = EXCLUDED.request_min_start_interval_ms,
+                moderation_enabled = EXCLUDED.moderation_enabled,
+                moderation_fallback_enabled = EXCLUDED.moderation_fallback_enabled,
+                kiro_request_validation_enabled = EXCLUDED.kiro_request_validation_enabled,
+                kiro_cache_estimation_enabled = EXCLUDED.kiro_cache_estimation_enabled,
+                kiro_zero_cache_debug_enabled = EXCLUDED.kiro_zero_cache_debug_enabled,
+                kiro_full_request_logging_enabled = EXCLUDED.kiro_full_request_logging_enabled,
+                kiro_remote_media_resolution_enabled = \
+             EXCLUDED.kiro_remote_media_resolution_enabled,
+                kiro_latency_routing_enabled = EXCLUDED.kiro_latency_routing_enabled,
+                kiro_thinking_guard_enabled = EXCLUDED.kiro_thinking_guard_enabled,
+                kiro_cache_policy_override_json = EXCLUDED.kiro_cache_policy_override_json,
+                kiro_billable_model_multipliers_override_json = \
+             EXCLUDED.kiro_billable_model_multipliers_override_json,
+                kiro_anthropic_upstream_pool_mode = EXCLUDED.kiro_anthropic_upstream_pool_mode,
+                kiro_model_group_preferences_json = EXCLUDED.kiro_model_group_preferences_json,
+                kiro_model_channel_preferences_json = EXCLUDED.kiro_model_channel_preferences_json,
+                codex_full_request_logging_enabled = EXCLUDED.codex_full_request_logging_enabled,
+                kiro_policy_fallback_enabled = EXCLUDED.kiro_policy_fallback_enabled,
+                kiro_policy_fallback_model = EXCLUDED.kiro_policy_fallback_model,
+                codex_fallback = EXCLUDED.codex_fallback,
+                cursor_cache_hit_rate_bps = EXCLUDED.cursor_cache_hit_rate_bps,
+                reasoning_effort = EXCLUDED.reasoning_effort,
+                reasoning_mode = EXCLUDED.reasoning_mode,
+                kiro_context_compaction_enabled = EXCLUDED.kiro_context_compaction_enabled,
+                kiro_low_load_routing_enabled = EXCLUDED.kiro_low_load_routing_enabled,
+                kiro_claude_auto_approve_enabled = EXCLUDED.kiro_claude_auto_approve_enabled,
+                review_kiro_key_id = EXCLUDED.review_kiro_key_id,
+                review_opencode_key_id = EXCLUDED.review_opencode_key_id,
+                kiro_image_pruning_enabled = EXCLUDED.kiro_image_pruning_enabled",
+        )
+        .bind(&route.key_id)
+        .bind(&route.route_strategy)
+        .bind(&route.fixed_account_name)
+        .bind(&route.auto_account_names_json)
+        .bind(&route.account_group_id)
+        .bind(&route.preferred_pool_strategy)
+        .bind(&route.model_name_map_json)
+        .bind(route.request_max_concurrency)
+        .bind(route.request_min_start_interval_ms)
+        .bind(route.moderation_enabled)
+        .bind(route.moderation_fallback_enabled)
+        .bind(route.kiro_request_validation_enabled)
+        .bind(route.kiro_cache_estimation_enabled)
+        .bind(route.kiro_zero_cache_debug_enabled)
+        .bind(route.kiro_full_request_logging_enabled)
+        .bind(route.kiro_remote_media_resolution_enabled)
+        .bind(route.kiro_latency_routing_enabled)
+        .bind(route.kiro_thinking_guard_enabled)
+        .bind(&route.kiro_cache_policy_override_json)
+        .bind(&route.kiro_billable_model_multipliers_override_json)
+        .bind(&route.kiro_anthropic_upstream_pool_mode)
+        .bind(&route.kiro_model_group_preferences_json)
+        .bind(&route.kiro_model_channel_preferences_json)
+        .bind(route.full_request_logging_enabled)
+        .bind(route.kiro_policy_fallback_enabled)
+        .bind(&route.kiro_policy_fallback_model)
+        .bind(&stored_fallback_json)
+        .bind(i32::from(route.cursor_cache_hit_rate_bps))
+        .bind(route.reasoning_effort.as_str())
+        .bind(route.reasoning_mode.as_str())
+        .bind(route.kiro_context_compaction_enabled)
+        .bind(route.kiro_low_load_routing_enabled)
+        .bind(route.kiro_claude_auto_approve_enabled)
+        .bind(&review_kiro_key_id)
+        .bind(&review_opencode_key_id)
+        .bind(route.kiro_image_pruning_enabled)
+        .execute(&mut **tx)
+        .await
+        .context("upsert key route")?;
+        // Rollups are owned by the usage writer. A stale read during a
+        // configuration update must never overwrite a concurrent debit.
+        sqlx_core::query::query(
+            "INSERT INTO llm_key_usage_rollups (key_id, updated_at_ms) VALUES ($1, $2)
+             ON CONFLICT(key_id) DO NOTHING",
+        )
+        .bind(&key.key_id)
+        .bind(key.updated_at_ms)
+        .execute(&mut **tx)
+        .await
+        .context("initialize key usage")?;
         Ok(())
     }
 
-    pub(super) async fn disable_admin_key_if_present(
-        &self,
-        key_id: &str,
-        updated_at_ms: i64,
+    /// Key issuance and approval must share the caller's transaction.
+    pub(super) async fn insert_new_key(
+        tx: &mut sqlx_postgres::PgTransaction<'_>,
+        key: &NewAdminKey,
     ) -> anyhow::Result<()> {
-        // `patch_admin_key` already returns `Ok(None)` for a missing key without
-        // side effects, so the prior `load_key_bundle_by_id` presence check was a
-        // redundant round-trip. Discard the returned row as before.
-        self.patch_admin_key(key_id, AdminKeyPatch {
-            status: Some(core_store::KEY_STATUS_DISABLED.to_string()),
-            updated_at_ms,
-            ..AdminKeyPatch::default()
-        })
-        .await?;
-        Ok(())
+        anyhow::ensure!(
+            key.cursor_cache_hit_rate_bps <= 10_000,
+            "cursor_cache_hit_rate_bps must be between 0 and 10000"
+        );
+        let key_record = KeyRecord {
+            key_id: key.id.clone(),
+            name: key.name.clone(),
+            secret: key.secret.clone(),
+            key_hash: key.key_hash.clone(),
+            status: core_store::KEY_STATUS_ACTIVE.to_string(),
+            provider_type: key.provider_type.clone(),
+            protocol_family: key.protocol_family.clone(),
+            public_visible: key.public_visible,
+            quota_billable_limit: key.quota_billable_limit as i64,
+            created_at_ms: key.created_at_ms,
+            updated_at_ms: key.created_at_ms,
+        };
+        let route = KeyRouteConfig {
+            key_id: key.id.clone(),
+            route_strategy: None,
+            fixed_account_name: None,
+            auto_account_names_json: None,
+            account_group_id: None,
+            preferred_pool_strategy: core_store::default_kiro_pool_strategy(),
+            model_name_map_json: None,
+            kiro_model_group_preferences_json: Some("{}".to_string()),
+            kiro_model_channel_preferences_json: Some("{}".to_string()),
+            request_max_concurrency: key.request_max_concurrency.map(|value| value as i64),
+            request_min_start_interval_ms: key
+                .request_min_start_interval_ms
+                .map(|value| value as i64),
+            moderation_enabled: true,
+            moderation_fallback_enabled: false,
+            fallback: key.fallback.clone(),
+            cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
+            reasoning_effort: key.reasoning_effort,
+            reasoning_mode: key.reasoning_mode,
+            full_request_logging_enabled: false,
+            kiro_request_validation_enabled: true,
+            kiro_cache_estimation_enabled: true,
+            kiro_zero_cache_debug_enabled: false,
+            kiro_full_request_logging_enabled: false,
+            kiro_policy_fallback_enabled: false,
+            kiro_policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
+            kiro_remote_media_resolution_enabled: false,
+            kiro_latency_routing_enabled: true,
+            kiro_thinking_guard_enabled: false,
+            kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
+            kiro_claude_auto_approve_enabled: key.kiro_claude_auto_approve_enabled,
+            kiro_image_pruning_enabled: key.kiro_image_pruning_enabled,
+            kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
+            kiro_cache_policy_override_json: None,
+            kiro_billable_model_multipliers_override_json: None,
+            kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),
+        };
+        Self::write_key(tx, &key_record, &route, true).await
+    }
+
+    pub(super) async fn publish_key_change(&self, bundle: &KeyBundle) {
+        self.apply_local_key_upsert(bundle);
+        // The committed bundle already carries the exact hash; avoid an
+        // otherwise redundant lookup before invalidating the bearer entry.
+        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
+            &bundle.key.key_hash,
+        ))
+        .await;
+        self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
+            .await;
+        self.bump_dispatch_generation(&bundle.key.provider_type)
+            .await;
+    }
+
+    pub(super) async fn publish_created_key(&self, id: &str) -> anyhow::Result<AdminKey> {
+        let created = self
+            .load_key_bundle_by_id(id)
+            .await?
+            .context("created postgres admin key disappeared")?;
+        self.apply_local_key_upsert(&created);
+        self.bump_dispatch_generation(&created.key.provider_type)
+            .await;
+        Ok(admin_key_from_bundle(&created))
     }
 }
-#[async_trait]
 impl AdminKeyStore for PostgresControlRepository {
     async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
         Ok(self
@@ -1157,7 +813,7 @@ impl AdminKeyStore for PostgresControlRepository {
             .query_one(
                 "SELECT COUNT(*)
                  FROM llm_keys k
-                 WHERE ($1::text IS NULL OR k.provider_type = $1)
+                 WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR k.provider_type = $1)
                    AND ($2::text IS NULL
                         OR lower(k.key_id) LIKE $2
                         OR lower(k.name) LIKE $2
@@ -1188,69 +844,12 @@ impl AdminKeyStore for PostgresControlRepository {
             },
         };
         let sql = format!(
-            "SELECT
-                k.key_id, k.name, k.secret, k.key_hash, k.status, k.provider_type,
-                k.protocol_family, k.public_visible, k.quota_billable_limit,
-                k.created_at_ms, k.updated_at_ms,
-                r.route_strategy, r.fixed_account_name, r.auto_account_names_json::text,
-                r.account_group_id, r.model_name_map_json::text,
-                r.request_max_concurrency, r.request_min_start_interval_ms,
-                    r.codex_fast_enabled, r.codex_strict_session_rejection_enabled,
-                    r.codex_image_generation_enabled,
-                    r.codex_image_direct_generation_enabled,
-                    r.kiro_request_validation_enabled,
-                r.kiro_cache_estimation_enabled,
-                r.kiro_zero_cache_debug_enabled, r.kiro_full_request_logging_enabled,
-                r.kiro_remote_media_resolution_enabled,
-                r.kiro_cache_policy_override_json::text,
-                r.kiro_billable_model_multipliers_override_json::text,
-                COALESCE(u.input_uncached_tokens, 0),
-                COALESCE(u.input_cached_tokens, 0),
-                COALESCE(u.output_tokens, 0),
-                COALESCE(u.billable_tokens, 0),
-                COALESCE(u.credit_total, '0'),
-                COALESCE(u.credit_missing_events, 0),
-                COALESCE(u.codex_image_usage_tokens, 0),
-                COALESCE(u.codex_image_usage_missing_events, 0),
-                u.codex_image_last_used_at_ms,
-                u.last_used_at_ms,
-                COALESCE(u.updated_at_ms, k.updated_at_ms),
-                r.preferred_pool_strategy AS preferred_pool_strategy,
-                r.kiro_latency_routing_enabled AS kiro_latency_routing_enabled,
-                r.kiro_thinking_guard_enabled AS kiro_thinking_guard_enabled,
-                    r.kiro_context_compaction_enabled AS kiro_context_compaction_enabled,
-                    r.kiro_claude_auto_approve_enabled AS kiro_claude_auto_approve_enabled,
-                    r.kiro_image_pruning_enabled AS kiro_image_pruning_enabled,
-                    r.kiro_low_load_routing_enabled AS kiro_low_load_routing_enabled,
-                r.kiro_anthropic_upstream_pool_mode
-                    AS kiro_anthropic_upstream_pool_mode,
-                r.kiro_model_group_preferences_json::text
-                    AS kiro_model_group_preferences_json,
-                r.kiro_model_channel_preferences_json::text
-                    AS kiro_model_channel_preferences_json,
-                r.moderation_enabled AS moderation_enabled,
-                r.moderation_fallback_enabled AS moderation_fallback_enabled,
-                    (COALESCE(r.codex_fallback, jsonb_build_object()) || CASE WHEN \
-             r.review_kiro_key_id IS NULL THEN jsonb_build_object() ELSE \
-             jsonb_build_object('review_kiro_key_id', r.review_kiro_key_id) END || CASE WHEN \
-             r.review_opencode_key_id IS NULL THEN jsonb_build_object() ELSE \
-             jsonb_build_object('review_opencode_key_id', r.review_opencode_key_id) END)::text AS \
-             codex_fallback,
-                    r.cursor_cache_hit_rate_bps::text AS cursor_cache_hit_rate_bps,
-                    r.reasoning_effort::text AS reasoning_effort,
-                    r.reasoning_mode::text AS reasoning_mode,
-                r.codex_responses_lite_enabled AS codex_responses_lite_enabled,
-                    r.codex_full_request_logging_enabled
-                        AS codex_full_request_logging_enabled,
-                    r.codex_account_rpm_exempt AS codex_account_rpm_exempt,
-                    r.kiro_policy_fallback_enabled AS kiro_policy_fallback_enabled,
-                    r.kiro_policy_fallback_model AS kiro_policy_fallback_model,
-                    r.codex_fast_mode AS codex_fast_mode, r.codex_strip_encrypted_content AS \
-             codex_strip_encrypted_content
+            "SELECT {KEY_COLUMNS}
                  FROM llm_keys k
              LEFT JOIN llm_key_route_config r ON r.key_id = k.key_id
              LEFT JOIN llm_key_usage_rollups u ON u.key_id = k.key_id
-             WHERE ($1::text IS NULL OR k.provider_type = $1)
+             WHERE k.provider_type IN ('kiro', 'cursor', 'opencode') AND ($1::text IS NULL OR \
+             k.provider_type = $1)
                AND ($2::text IS NULL
                     OR lower(k.key_id) LIKE $2
                     OR lower(k.name) LIKE $2
@@ -1297,91 +896,15 @@ impl AdminKeyStore for PostgresControlRepository {
     }
 
     async fn create_admin_key(&self, key: NewAdminKey) -> anyhow::Result<AdminKey> {
-        anyhow::ensure!(
-            key.cursor_cache_hit_rate_bps <= 10_000,
-            "cursor_cache_hit_rate_bps must be between 0 and 10000"
-        );
-        let key_record = KeyRecord {
-            key_id: key.id.clone(),
-            name: key.name.clone(),
-            secret: key.secret.clone(),
-            key_hash: key.key_hash.clone(),
-            status: core_store::KEY_STATUS_ACTIVE.to_string(),
-            provider_type: key.provider_type.clone(),
-            protocol_family: key.protocol_family.clone(),
-            public_visible: key.public_visible,
-            quota_billable_limit: key.quota_billable_limit as i64,
-            created_at_ms: key.created_at_ms,
-            updated_at_ms: key.created_at_ms,
-        };
-        let route = KeyRouteConfig {
-            key_id: key.id.clone(),
-            route_strategy: None,
-            fixed_account_name: None,
-            auto_account_names_json: None,
-            account_group_id: None,
-            preferred_pool_strategy: core_store::default_kiro_pool_strategy(),
-            model_name_map_json: None,
-            kiro_model_group_preferences_json: Some("{}".to_string()),
-            kiro_model_channel_preferences_json: Some("{}".to_string()),
-            request_max_concurrency: key.request_max_concurrency.map(|value| value as i64),
-            request_min_start_interval_ms: key
-                .request_min_start_interval_ms
-                .map(|value| value as i64),
-            moderation_enabled: true,
-            moderation_fallback_enabled: false,
-            codex_fallback: key.codex_fallback.clone(),
-            cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
-            reasoning_effort: key.reasoning_effort,
-            reasoning_mode: key.reasoning_mode,
-            codex_fast_enabled: false,
-            codex_fast_mode: core_store::CodexFastMode::ForceOff,
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: key.codex_strip_encrypted_content,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
-            codex_strict_session_rejection_enabled: false,
-            codex_image_generation_enabled: true,
-            codex_image_direct_generation_enabled: false,
-            kiro_request_validation_enabled: true,
-            kiro_cache_estimation_enabled: true,
-            kiro_zero_cache_debug_enabled: false,
-            kiro_full_request_logging_enabled: false,
-            kiro_policy_fallback_enabled: false,
-            kiro_policy_fallback_model: core_store::default_kiro_policy_fallback_model(),
-            kiro_remote_media_resolution_enabled: false,
-            kiro_latency_routing_enabled: true,
-            kiro_thinking_guard_enabled: false,
-            kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
-            kiro_claude_auto_approve_enabled: key.kiro_claude_auto_approve_enabled,
-            kiro_image_pruning_enabled: key.kiro_image_pruning_enabled,
-            kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
-            kiro_cache_policy_override_json: None,
-            kiro_billable_model_multipliers_override_json: None,
-            kiro_anthropic_upstream_pool_mode: core_store::default_anthropic_upstream_pool_mode(),
-        };
-        let rollup = KeyUsageRollup {
-            key_id: key.id.clone(),
-            input_uncached_tokens: 0,
-            input_cached_tokens: 0,
-            output_tokens: 0,
-            billable_tokens: 0,
-            credit_total: 0.0,
-            credit_missing_events: 0,
-            codex_image_usage_tokens: 0,
-            codex_image_usage_missing_events: 0,
-            codex_image_last_used_at_ms: None,
-            last_used_at_ms: None,
-            updated_at_ms: key.created_at_ms,
-        };
-        Self::upsert_key_bundle_client(&self.client, &key_record, &route, &rollup).await?;
-        let created = self
-            .load_key_bundle_by_id(&key.id)
-            .await?
-            .context("created postgres admin key disappeared")?;
-        self.apply_local_key_upsert(&created);
-        self.bump_dispatch_generation(&key.provider_type).await;
-        Ok(admin_key_from_bundle(&created))
+        let mut tx = self
+            .client
+            .pool
+            .begin()
+            .await
+            .context("begin key creation")?;
+        Self::insert_new_key(&mut tx, &key).await?;
+        tx.commit().await.context("commit key creation")?;
+        self.publish_created_key(&key.id).await
     }
 
     async fn patch_admin_key(
@@ -1464,53 +987,18 @@ impl AdminKeyStore for PostgresControlRepository {
             );
             bundle.route.cursor_cache_hit_rate_bps = value;
         }
-        if let Some(value) = patch.codex_fallback {
+        if let Some(value) = patch.fallback {
             anyhow::ensure!(
-                matches!(bundle.key.provider_type.as_str(), "codex" | "kiro"),
-                "codex_fallback is only supported for Codex and Kiro keys"
+                bundle.key.provider_type == core_store::PROVIDER_KIRO,
+                "fallback is only supported for Kiro keys"
             );
-            bundle.route.codex_fallback =
-                if bundle.key.provider_type == core_store::PROVIDER_KIRO {
-                    value.normalize_for_kiro()
-                } else {
-                    value.normalize()
-                }
-                .map_err(anyhow::Error::msg)?;
+            bundle.route.fallback = value.normalize().map_err(anyhow::Error::msg)?;
         }
         if let Some(value) = patch.moderation_fallback_enabled {
             bundle.route.moderation_fallback_enabled = value;
         }
-        if let Some(value) = patch.codex_fast_enabled {
-            bundle.route.codex_fast_enabled = value;
-            bundle.route.codex_fast_mode = core_store::CodexFastMode::from_legacy_enabled(value);
-        }
-        if let Some(value) = patch.codex_fast_mode {
-            bundle.route.codex_fast_mode = value;
-            bundle.route.codex_fast_enabled = value.allows_requested_tier();
-        }
-        if let Some(value) = patch.codex_strip_encrypted_content {
-            bundle.route.codex_strip_encrypted_content = value;
-        }
-        if let Some(value) = patch.codex_responses_lite_enabled {
-            bundle.route.codex_responses_lite_enabled = value;
-        }
-        if let Some(value) = patch.codex_full_request_logging_enabled {
-            bundle.route.codex_full_request_logging_enabled = value;
-        }
-        if let Some(value) = patch.codex_account_rpm_exempt {
-            bundle.route.codex_account_rpm_exempt = value;
-        }
-        if let Some(value) = patch.codex_strict_session_rejection_enabled {
-            bundle.route.codex_strict_session_rejection_enabled = value;
-        }
-        if let Some(value) = patch
-            .codex_image_standalone_generation_enabled
-            .or(patch.codex_image_generation_enabled)
-        {
-            bundle.route.codex_image_generation_enabled = value;
-        }
-        if let Some(value) = patch.codex_image_direct_generation_enabled {
-            bundle.route.codex_image_direct_generation_enabled = value;
+        if let Some(value) = patch.full_request_logging_enabled {
+            bundle.route.full_request_logging_enabled = value;
         }
         if let Some(value) = patch.kiro_request_validation_enabled {
             bundle.route.kiro_request_validation_enabled = value;
@@ -1561,20 +1049,8 @@ impl AdminKeyStore for PostgresControlRepository {
             bundle.route.kiro_billable_model_multipliers_override_json = value.clone();
         }
         bundle.key.updated_at_ms = patch.updated_at_ms;
-        bundle.rollup.updated_at_ms = bundle.rollup.updated_at_ms.max(patch.updated_at_ms);
-        Self::upsert_key_bundle_client(&self.client, &bundle.key, &bundle.route, &bundle.rollup)
-            .await?;
-        self.apply_local_key_upsert(&bundle);
-        // The committed bundle already carries the exact hash; avoid an
-        // otherwise redundant lookup before invalidating the bearer entry.
-        self.invalidate_authenticated_key_cache_by_hashes(std::slice::from_ref(
-            &bundle.key.key_hash,
-        ))
-        .await;
-        self.invalidate_request_snapshot_cache(&bundle.key.provider_type, &bundle.key.key_id)
-            .await;
-        self.bump_dispatch_generation(&bundle.key.provider_type)
-            .await;
+        self.save_key_settings(&bundle.key, &bundle.route).await?;
+        self.publish_key_change(&bundle).await;
         Ok(Some(admin_key_from_bundle(&bundle)))
     }
 

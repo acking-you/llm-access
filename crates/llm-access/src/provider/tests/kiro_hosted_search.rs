@@ -144,7 +144,6 @@ async fn setup(
         gateway::ProviderState::new(
             store.clone(),
             Arc::new(StaticRouteStore {
-                codex_route: codex_route_for_account("codex-a", "token"),
                 kiro_route: route,
             }),
         ),

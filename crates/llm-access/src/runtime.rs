@@ -8,8 +8,7 @@ use std::{
 };
 
 use anyhow::{anyhow, Context};
-use async_trait::async_trait;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 use llm_access_core::store::{
     AdminKey, AdminKeyPatch, AdminKeysPage, AdminPageRequest, AuthenticatedKey, NewAdminKey,
     PublicAccessKey, PublicUsageLookupKey,
@@ -18,19 +17,16 @@ use llm_access_core::{
     provider::ProviderType,
     store::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
-        AdminReviewQueueStore, AdminRuntimeConfig, CodexResetCreditStore, ControlStore,
-        EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore, EmptyAdminAnthropicUpstreamStore,
-        EmptyAdminCodexAccountStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
+        AdminConfigStore, AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore,
+        AdminModelCatalogStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+        AdminRuntimeConfig, ControlStore, EmptyAdminAccountGroupStore, EmptyAdminAccountUsageStore,
+        EmptyAdminAnthropicUpstreamStore, EmptyAdminConfigStore, EmptyAdminKeyStore,
         EmptyAdminKiroAccountStore, EmptyAdminKiroModelStore, EmptyAdminModelCatalogStore,
         EmptyAdminModerationStore, EmptyAdminProxyStore, EmptyAdminReviewQueueStore,
-        EmptyCodexResetCreditStore, EmptyProviderRouteStore, EmptyPublicAccessStore,
-        EmptyPublicCommunityStore, EmptyPublicStatusStore, EmptyPublicSubmissionStore,
-        EmptyPublicUsageStore, KeyUsageRollupDelta, ProviderRouteStore, PublicAccessStore,
-        PublicCommunityStore, PublicStatusStore, PublicSubmissionStore, PublicUsageStore,
+        EmptyProviderRouteStore, EmptyPublicAccessStore, EmptyPublicCommunityStore,
+        EmptyPublicSubmissionStore, EmptyPublicUsageStore, KeyUsageRollupDelta, ProviderRouteStore,
+        PublicAccessStore, PublicCommunityStore, PublicSubmissionStore, PublicUsageStore,
         UsageEventSink, UsageRollupBatch, UsageRollupBatchSink, UsageRollupDigestMismatch,
-        DEFAULT_CODEX_CLIENT_VERSION,
     },
     usage::UsageEvent,
 };
@@ -61,9 +57,8 @@ const USAGE_EVENT_LOG_SAMPLE_LIMIT: usize = 8;
 /// Runtime dependencies shared by provider routes.
 #[derive(Clone)]
 pub struct LlmAccessRuntime {
-    pub(crate) oauth_repository: Option<Arc<PostgresControlRepository>>,
     control_store: Arc<dyn ControlStore>,
-    codex_reset_credit_store: Arc<dyn CodexResetCreditStore>,
+
     cluster_state: Option<Arc<crate::cluster::ClusterRuntimeState>>,
     geoip: GeoIpResolver,
     provider_route_store: Arc<dyn ProviderRouteStore>,
@@ -72,7 +67,7 @@ pub struct LlmAccessRuntime {
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
-    admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
+
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
@@ -84,15 +79,13 @@ pub struct LlmAccessRuntime {
     public_community_store: Arc<dyn PublicCommunityStore>,
     public_usage_store: Arc<dyn PublicUsageStore>,
     public_submission_store: Arc<dyn PublicSubmissionStore>,
-    public_status_store: Arc<dyn PublicStatusStore>,
     email_notifier: Option<Arc<crate::email::EmailNotifier>>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
-    codex_image_log_config: llm_access_codex_image::logging::ImageLogConfig,
-    codex_client_version: String,
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+
+    #[cfg(feature = "duckdb-runtime")]
     usage_journal_sink: Option<Arc<JournalUsageEventSink>>,
     usage_journal_dir: Option<PathBuf>,
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     usage_event_flusher: Option<Arc<UsageEventFlusherHandle>>,
 }
 
@@ -100,7 +93,7 @@ pub struct LlmAccessRuntime {
 /// standalone service grows.
 struct LlmAccessStores {
     control_store: Arc<dyn ControlStore>,
-    codex_reset_credit_store: Arc<dyn CodexResetCreditStore>,
+
     cluster_state: Option<Arc<crate::cluster::ClusterRuntimeState>>,
     geoip: GeoIpResolver,
     provider_route_store: Arc<dyn ProviderRouteStore>,
@@ -109,7 +102,7 @@ struct LlmAccessStores {
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
-    admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
+
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn AdminKiroModelStore>,
     kiro_model_registry: Arc<crate::kiro_models::KiroModelRegistry>,
@@ -121,159 +114,14 @@ struct LlmAccessStores {
     public_community_store: Arc<dyn PublicCommunityStore>,
     public_usage_store: Arc<dyn PublicUsageStore>,
     public_submission_store: Arc<dyn PublicSubmissionStore>,
-    public_status_store: Arc<dyn PublicStatusStore>,
     email_notifier: Option<Arc<crate::email::EmailNotifier>>,
     kiro_latency_ranker: Arc<KiroLatencyRanker>,
-    codex_image_log_config: llm_access_codex_image::logging::ImageLogConfig,
-    codex_client_version: String,
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+
+    #[cfg(feature = "duckdb-runtime")]
     usage_journal_sink: Option<Arc<JournalUsageEventSink>>,
     usage_journal_dir: Option<PathBuf>,
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     usage_event_flusher: Option<Arc<UsageEventFlusherHandle>>,
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-trait RuntimeRepository:
-    ControlStore
-    + CodexResetCreditStore
-    + ProviderRouteStore
-    + AdminConfigStore
-    + AdminKeyStore
-    + AdminAccountGroupStore
-    + AdminAccountUsageStore
-    + AdminProxyStore
-    + AdminCodexAccountStore
-    + AdminKiroAccountStore
-    + AdminKiroModelStore
-    + AdminModelCatalogStore
-    + AdminAnthropicUpstreamStore
-    + AdminModerationStore
-    + AdminReviewQueueStore
-    + PublicAccessStore
-    + PublicCommunityStore
-    + PublicUsageStore
-    + PublicSubmissionStore
-    + PublicStatusStore
-    + UsageRollupBatchSink
-    + Send
-    + Sync
-{
-}
-
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-impl<T> RuntimeRepository for T where
-    T: ControlStore
-        + CodexResetCreditStore
-        + ProviderRouteStore
-        + AdminConfigStore
-        + AdminKeyStore
-        + AdminAccountGroupStore
-        + AdminAccountUsageStore
-        + AdminProxyStore
-        + AdminCodexAccountStore
-        + AdminKiroAccountStore
-        + AdminKiroModelStore
-        + AdminModelCatalogStore
-        + AdminAnthropicUpstreamStore
-        + AdminModerationStore
-        + AdminReviewQueueStore
-        + PublicAccessStore
-        + PublicCommunityStore
-        + PublicUsageStore
-        + PublicSubmissionStore
-        + PublicStatusStore
-        + UsageRollupBatchSink
-        + Send
-        + Sync
-{
-}
-
-#[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
-trait RuntimeRepository:
-    ControlStore
-    + CodexResetCreditStore
-    + ProviderRouteStore
-    + AdminConfigStore
-    + AdminKeyStore
-    + AdminAccountGroupStore
-    + AdminAccountUsageStore
-    + AdminProxyStore
-    + AdminCodexAccountStore
-    + AdminKiroAccountStore
-    + AdminKiroModelStore
-    + AdminModelCatalogStore
-    + AdminAnthropicUpstreamStore
-    + AdminModerationStore
-    + AdminReviewQueueStore
-    + PublicAccessStore
-    + PublicCommunityStore
-    + PublicUsageStore
-    + PublicSubmissionStore
-    + PublicStatusStore
-    + Send
-    + Sync
-{
-}
-
-#[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
-impl<T> RuntimeRepository for T where
-    T: ControlStore
-        + CodexResetCreditStore
-        + ProviderRouteStore
-        + AdminConfigStore
-        + AdminKeyStore
-        + AdminAccountGroupStore
-        + AdminAccountUsageStore
-        + AdminProxyStore
-        + AdminCodexAccountStore
-        + AdminKiroAccountStore
-        + AdminKiroModelStore
-        + AdminModelCatalogStore
-        + AdminAnthropicUpstreamStore
-        + AdminModerationStore
-        + AdminReviewQueueStore
-        + PublicAccessStore
-        + PublicCommunityStore
-        + PublicUsageStore
-        + PublicSubmissionStore
-        + PublicStatusStore
-        + Send
-        + Sync
-{
-}
-
-fn default_codex_image_log_config(
-    log_dir: PathBuf,
-) -> llm_access_codex_image::logging::ImageLogConfig {
-    llm_access_codex_image::logging::ImageLogConfig {
-        log_dir,
-        max_file_bytes: llm_access_core::store::DEFAULT_USAGE_JOURNAL_MAX_FILE_BYTES,
-        max_file_age_ms: llm_access_core::store::DEFAULT_USAGE_JOURNAL_MAX_FILE_AGE_MS,
-        max_files: usize::try_from(llm_access_core::store::DEFAULT_USAGE_JOURNAL_MAX_FILES)
-            .unwrap_or(usize::MAX),
-    }
-}
-
-/// Build the integrated Codex image gateway's log config from runtime settings.
-///
-/// `log_dir` defaults to `state_root/codex-image-logs`, the same relative path
-/// the standalone binary uses. `ImageLogWriter` rotation is process-local (no
-/// cross-process file lock), so the integrated and standalone gateways must not
-/// point at the same directory on the same host — give each a distinct
-/// `state_root` (or `--image-log-dir`) when both run together. This log is
-/// separate from the usage journal, which lives in its own directory.
-fn image_log_config_from_runtime(
-    log_dir: PathBuf,
-    runtime_config: &llm_access_core::store::AdminRuntimeConfig,
-) -> llm_access_codex_image::logging::ImageLogConfig {
-    llm_access_codex_image::logging::ImageLogConfig {
-        log_dir,
-        max_file_bytes: runtime_config.usage_journal_max_file_bytes,
-        max_file_age_ms: runtime_config.usage_journal_max_file_age_ms,
-        max_files: usize::try_from(runtime_config.usage_journal_max_files.max(1))
-            .unwrap_or(usize::MAX),
-    }
 }
 
 fn attach_local_dispatch(repository: &PostgresControlRepository) -> Arc<LocalDispatchCache> {
@@ -287,7 +135,7 @@ impl LlmAccessRuntime {
     pub fn new(control_store: Arc<dyn ControlStore>) -> Self {
         Self::with_stores(LlmAccessStores {
             control_store,
-            codex_reset_credit_store: Arc::new(EmptyCodexResetCreditStore),
+
             cluster_state: None,
             geoip: GeoIpResolver::disabled(),
             provider_route_store: Arc::new(EmptyProviderRouteStore),
@@ -296,7 +144,7 @@ impl LlmAccessRuntime {
             admin_account_group_store: Arc::new(EmptyAdminAccountGroupStore),
             admin_account_usage_store: Arc::new(EmptyAdminAccountUsageStore),
             admin_proxy_store: Arc::new(EmptyAdminProxyStore),
-            admin_codex_account_store: Arc::new(EmptyAdminCodexAccountStore),
+
             admin_kiro_account_store: Arc::new(EmptyAdminKiroAccountStore),
             admin_kiro_model_store: Arc::new(EmptyAdminKiroModelStore),
             kiro_model_registry: Arc::new(crate::kiro_models::KiroModelRegistry::default()),
@@ -308,17 +156,12 @@ impl LlmAccessRuntime {
             public_community_store: Arc::new(EmptyPublicCommunityStore),
             public_usage_store: Arc::new(EmptyPublicUsageStore),
             public_submission_store: Arc::new(EmptyPublicSubmissionStore),
-            public_status_store: Arc::new(EmptyPublicStatusStore),
             email_notifier: None,
             kiro_latency_ranker: Arc::new(KiroLatencyRanker::default()),
-            codex_image_log_config: default_codex_image_log_config(
-                std::env::temp_dir().join("llm-access-codex-image-logs"),
-            ),
-            codex_client_version: DEFAULT_CODEX_CLIENT_VERSION.to_string(),
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+            #[cfg(feature = "duckdb-runtime")]
             usage_journal_sink: None,
             usage_journal_dir: None,
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+            #[cfg(feature = "duckdb-runtime")]
             usage_event_flusher: None,
         })
     }
@@ -326,9 +169,8 @@ impl LlmAccessRuntime {
     /// Create runtime dependencies from explicit storage adapters.
     fn with_stores(stores: LlmAccessStores) -> Self {
         Self {
-            oauth_repository: None,
             control_store: stores.control_store,
-            codex_reset_credit_store: stores.codex_reset_credit_store,
+
             cluster_state: stores.cluster_state,
             geoip: stores.geoip,
             provider_route_store: stores.provider_route_store,
@@ -337,7 +179,7 @@ impl LlmAccessRuntime {
             admin_account_group_store: stores.admin_account_group_store,
             admin_account_usage_store: stores.admin_account_usage_store,
             admin_proxy_store: stores.admin_proxy_store,
-            admin_codex_account_store: stores.admin_codex_account_store,
+
             admin_kiro_account_store: stores.admin_kiro_account_store,
             admin_kiro_model_store: stores.admin_kiro_model_store,
             kiro_model_registry: stores.kiro_model_registry,
@@ -349,15 +191,14 @@ impl LlmAccessRuntime {
             public_community_store: stores.public_community_store,
             public_usage_store: stores.public_usage_store,
             public_submission_store: stores.public_submission_store,
-            public_status_store: stores.public_status_store,
             email_notifier: stores.email_notifier,
             kiro_latency_ranker: stores.kiro_latency_ranker,
-            codex_image_log_config: stores.codex_image_log_config,
-            codex_client_version: stores.codex_client_version,
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+
+
+            #[cfg(feature = "duckdb-runtime")]
             usage_journal_sink: stores.usage_journal_sink,
             usage_journal_dir: stores.usage_journal_dir,
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+            #[cfg(feature = "duckdb-runtime")]
             usage_event_flusher: stores.usage_event_flusher,
         }
     }
@@ -388,7 +229,7 @@ impl LlmAccessRuntime {
             Arc::new(PostgresDispatchSource::from_repo(&repository)),
             DispatchCacheConfig::default(),
         );
-        let mut runtime = Self::from_open_repository(
+        let runtime = Self::from_open_repository(
             config,
             cluster_state,
             geoip,
@@ -396,7 +237,6 @@ impl LlmAccessRuntime {
             repository.clone(),
         )
         .await?;
-        runtime.oauth_repository = Some(repository);
         if let Ok(cfg) = runtime
             .admin_config_store()
             .get_admin_runtime_config()
@@ -407,58 +247,43 @@ impl LlmAccessRuntime {
         Ok(runtime)
     }
 
-    async fn from_open_repository<R>(
+    async fn from_open_repository(
         config: &StorageConfig,
         cluster_state: Option<Arc<crate::cluster::ClusterRuntimeState>>,
         geoip: GeoIpResolver,
         email_notifier: Option<Arc<crate::email::EmailNotifier>>,
-        repository: Arc<R>,
-    ) -> anyhow::Result<Self>
-    where
-        R: RuntimeRepository + 'static,
-    {
-        let initial_runtime_config = repository.get_admin_runtime_config().await?;
-        crate::model_catalog_sync::restore_codex_model_catalog(
-            repository
-                .get_upstream_model_catalog(ProviderType::Codex)
-                .await?
-                .as_ref(),
-        )?;
+        repository: Arc<PostgresControlRepository>,
+    ) -> anyhow::Result<Self> {
+        use llm_access_core::store::native;
+        #[cfg(feature = "duckdb-runtime")]
+        let initial_runtime_config =
+            native::AdminConfigStore::get_admin_runtime_config(&*repository).await?;
         let kiro_model_registry = Arc::new(crate::kiro_models::KiroModelRegistry::new(
-            repository.list_admin_kiro_model_profiles().await?,
+            native::AdminKiroModelStore::list_admin_kiro_model_profiles(&*repository).await?,
             crate::model_catalog_sync::persisted_kiro_upstream_models(
-                repository
-                    .get_upstream_model_catalog(ProviderType::Kiro)
+                native::AdminModelCatalogStore::get_upstream_model_catalog(&*repository, ProviderType::Kiro)
                     .await?
                     .as_ref(),
             )?,
         )?);
-        let codex_image_log_config = image_log_config_from_runtime(
-            config.state_root.join("codex-image-logs"),
-            &initial_runtime_config,
-        );
-        let codex_client_version = llm_access_codex::request::normalize_codex_client_version(
-            &initial_runtime_config.codex_client_version,
-        )
-        .unwrap_or_else(|| DEFAULT_CODEX_CLIENT_VERSION.to_string());
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let runtime_config = Arc::new(RwLock::new(initial_runtime_config.clone()));
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let journal_usage = Arc::new(JournalUsageEventSink::open(
             config.usage_journal_dir.clone(),
             &initial_runtime_config,
         )?);
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let journal_usage_for_status = journal_usage.clone();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let rollup_backlog =
             UsageRollupBacklog::open(config.usage_journal_dir.clone(), &initial_runtime_config)?;
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let initial_pending_rollups = PendingUsageRollups::default();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let initial_pending_rollup_report = rollup_backlog
             .for_each_pending_batch(|batch| initial_pending_rollups.add_batch(batch))?;
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         if initial_pending_rollup_report.loaded_batch_count > 0
             || initial_pending_rollup_report.quarantined_file_count > 0
         {
@@ -471,12 +296,12 @@ impl LlmAccessRuntime {
                 "loaded durable control rollup backlog into pending quota overlay"
             );
         }
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let source_node_id = config
             .node_identity
             .as_ref()
             .map(|identity| identity.node_id.clone());
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let (usage_accounting, usage_event_flusher) = UsageAccounting::new(
             repository.clone(),
             journal_usage.clone(),
@@ -486,34 +311,32 @@ impl LlmAccessRuntime {
             initial_pending_rollups,
             source_node_id,
         )?;
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let control_store: Arc<dyn ControlStore> = Arc::new(UsageAccountingControlStore::new(
             repository.clone(),
             usage_accounting.clone(),
         ));
-        #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+        #[cfg(not(feature = "duckdb-runtime"))]
         let control_store: Arc<dyn ControlStore> = repository.clone();
         let provider_route_store: Arc<dyn ProviderRouteStore> = repository.clone();
-        let codex_reset_credit_store: Arc<dyn CodexResetCreditStore> = repository.clone();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let admin_config_store: Arc<dyn AdminConfigStore> = Arc::new(RecordingAdminConfigStore {
             admin_config_store: repository.clone(),
             runtime_config: runtime_config.clone(),
             budget: usage_accounting.budget.clone(),
         });
-        #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+        #[cfg(not(feature = "duckdb-runtime"))]
         let admin_config_store: Arc<dyn AdminConfigStore> = repository.clone();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let admin_key_store: Arc<dyn AdminKeyStore> = Arc::new(UsageAccountingAdminKeyStore {
             admin_key_store: repository.clone(),
             usage_accounting: usage_accounting.clone(),
         });
-        #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+        #[cfg(not(feature = "duckdb-runtime"))]
         let admin_key_store: Arc<dyn AdminKeyStore> = repository.clone();
         let admin_account_group_store: Arc<dyn AdminAccountGroupStore> = repository.clone();
         let admin_account_usage_store: Arc<dyn AdminAccountUsageStore> = repository.clone();
         let admin_proxy_store: Arc<dyn AdminProxyStore> = repository.clone();
-        let admin_codex_account_store: Arc<dyn AdminCodexAccountStore> = repository.clone();
         let admin_kiro_account_store: Arc<dyn AdminKiroAccountStore> = repository.clone();
         let admin_kiro_model_store: Arc<dyn AdminKiroModelStore> = repository.clone();
         let admin_model_catalog_store: Arc<dyn AdminModelCatalogStore> = repository.clone();
@@ -521,28 +344,27 @@ impl LlmAccessRuntime {
             repository.clone();
         let admin_moderation_store: Arc<dyn AdminModerationStore> = repository.clone();
         let admin_review_queue_store: Arc<dyn AdminReviewQueueStore> = repository.clone();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let public_access_store: Arc<dyn PublicAccessStore> =
             Arc::new(UsageAccountingPublicAccessStore {
                 public_access_store: repository.clone(),
                 usage_accounting: usage_accounting.clone(),
             });
-        #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+        #[cfg(not(feature = "duckdb-runtime"))]
         let public_access_store: Arc<dyn PublicAccessStore> = repository.clone();
         let public_community_store: Arc<dyn PublicCommunityStore> = repository.clone();
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         let public_usage_store: Arc<dyn PublicUsageStore> =
             Arc::new(UsageAccountingPublicUsageStore {
                 public_usage_store: repository.clone(),
                 usage_accounting,
             });
-        #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+        #[cfg(not(feature = "duckdb-runtime"))]
         let public_usage_store: Arc<dyn PublicUsageStore> = repository.clone();
         let public_submission_store: Arc<dyn PublicSubmissionStore> = repository.clone();
-        let public_status_store: Arc<dyn PublicStatusStore> = repository;
         Ok(Self::with_stores(LlmAccessStores {
             control_store,
-            codex_reset_credit_store,
+
             cluster_state,
             geoip,
             provider_route_store,
@@ -551,7 +373,7 @@ impl LlmAccessRuntime {
             admin_account_group_store,
             admin_account_usage_store,
             admin_proxy_store,
-            admin_codex_account_store,
+
             admin_kiro_account_store,
             admin_kiro_model_store,
             kiro_model_registry,
@@ -563,15 +385,14 @@ impl LlmAccessRuntime {
             public_community_store,
             public_usage_store,
             public_submission_store,
-            public_status_store,
             email_notifier,
             kiro_latency_ranker: Arc::new(KiroLatencyRanker::default()),
-            codex_image_log_config,
-            codex_client_version,
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+
+
+            #[cfg(feature = "duckdb-runtime")]
             usage_journal_sink: Some(journal_usage_for_status),
             usage_journal_dir: Some(config.usage_journal_dir.clone()),
-            #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+            #[cfg(feature = "duckdb-runtime")]
             usage_event_flusher: Some(usage_event_flusher),
         }))
     }
@@ -581,16 +402,7 @@ impl LlmAccessRuntime {
         Arc::clone(&self.control_store)
     }
 
-    /// Durable claim/replay store for explicit Codex reset-credit actions.
-    pub fn codex_reset_credit_store(&self) -> Arc<dyn CodexResetCreditStore> {
-        Arc::clone(&self.codex_reset_credit_store)
-    }
 
-    /// Override reset-credit persistence for isolated service tests.
-    pub fn with_codex_reset_credit_store(mut self, store: Arc<dyn CodexResetCreditStore>) -> Self {
-        self.codex_reset_credit_store = store;
-        self
-    }
 
     /// Shared cluster state when this deployment participates in multi-node
     /// mode.
@@ -617,15 +429,7 @@ impl LlmAccessRuntime {
         Arc::clone(&self.kiro_latency_ranker)
     }
 
-    /// Image request log config used by the integrated Codex image gateway.
-    pub(crate) fn codex_image_log_config(&self) -> llm_access_codex_image::logging::ImageLogConfig {
-        self.codex_image_log_config.clone()
-    }
 
-    /// Codex client version used by provider-side Codex requests.
-    pub(crate) fn codex_client_version(&self) -> String {
-        self.codex_client_version.clone()
-    }
 
     /// Admin key store used by local admin endpoints.
     pub fn admin_key_store(&self) -> Arc<dyn AdminKeyStore> {
@@ -647,10 +451,6 @@ impl LlmAccessRuntime {
         Arc::clone(&self.admin_proxy_store)
     }
 
-    /// Admin Codex account store used by local admin endpoints.
-    pub fn admin_codex_account_store(&self) -> Arc<dyn AdminCodexAccountStore> {
-        Arc::clone(&self.admin_codex_account_store)
-    }
 
     /// Admin Kiro account store used by local admin endpoints.
     pub fn admin_kiro_account_store(&self) -> Arc<dyn AdminKiroAccountStore> {
@@ -709,7 +509,7 @@ impl LlmAccessRuntime {
     }
 
     /// Producer-side journal sink used for live status views.
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     pub(crate) fn usage_journal_sink(&self) -> Option<Arc<JournalUsageEventSink>> {
         self.usage_journal_sink.clone()
     }
@@ -719,17 +519,13 @@ impl LlmAccessRuntime {
         Arc::clone(&self.public_submission_store)
     }
 
-    /// Public status store used by unauthenticated public endpoints.
-    pub fn public_status_store(&self) -> Arc<dyn PublicStatusStore> {
-        Arc::clone(&self.public_status_store)
-    }
 
     pub(crate) fn email_notifier(&self) -> Option<Arc<crate::email::EmailNotifier>> {
         self.email_notifier.clone()
     }
 
     /// Flush queued usage events before shutdown.
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     pub async fn shutdown_usage_events(&self) {
         if let Some(flusher) = &self.usage_event_flusher {
             flusher.shutdown().await;
@@ -737,7 +533,7 @@ impl LlmAccessRuntime {
     }
 
     /// No-op when DuckDB usage persistence is not compiled in.
-    #[cfg(not(any(feature = "duckdb-runtime", feature = "duckdb-bundled")))]
+    #[cfg(not(feature = "duckdb-runtime"))]
     pub async fn shutdown_usage_events(&self) {}
 }
 
@@ -898,7 +694,7 @@ impl PendingUsageRollups {
         Ok(())
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled", test))]
+    #[cfg(feature = "duckdb-runtime")]
     fn delta_for_key(&self, key_id: &str) -> Option<KeyUsageRollupDelta> {
         self.inner
             .read()
@@ -1104,7 +900,7 @@ impl UsageAccounting {
         ))
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn overlay_authenticated_key(&self, mut key: AuthenticatedKey) -> AuthenticatedKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.billable_tokens_used = key
@@ -1114,7 +910,7 @@ impl UsageAccounting {
         key
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn overlay_admin_key(&self, mut key: AdminKey) -> AdminKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.id) {
             key.usage_input_uncached_tokens =
@@ -1131,7 +927,7 @@ impl UsageAccounting {
         key
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn overlay_public_access_key(&self, mut key: PublicAccessKey) -> PublicAccessKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.usage_input_uncached_tokens =
@@ -1146,7 +942,7 @@ impl UsageAccounting {
         key
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn overlay_public_usage_key(&self, mut key: PublicUsageLookupKey) -> PublicUsageLookupKey {
         if let Some(delta) = self.pending_rollups.delta_for_key(&key.key_id) {
             key.usage_input_uncached_tokens =
@@ -1275,8 +1071,7 @@ fn take_usage_batch(
     (batch, bytes)
 }
 
-#[async_trait]
-impl UsageEventSink for UsageAccounting {
+impl llm_access_core::store::native::UsageEventSink for UsageAccounting {
     async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
         self.enqueue_events(events.to_vec()).await
     }
@@ -1286,12 +1081,12 @@ impl UsageEventSink for UsageAccounting {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 fn add_i64_to_u64(value: u64, delta: i64) -> u64 {
     value.saturating_add(delta.max(0) as u64)
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 fn max_optional_ms(current: Option<i64>, next: Option<i64>) -> Option<i64> {
     match (current, next) {
         (Some(current), Some(next)) => Some(current.max(next)),
@@ -1923,16 +1718,15 @@ fn push_unique_sample(samples: &mut Vec<String>, value: &str) {
     samples.push(value.to_string());
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 struct RecordingAdminConfigStore {
     admin_config_store: Arc<dyn AdminConfigStore>,
     runtime_config: Arc<RwLock<AdminRuntimeConfig>>,
     budget: Arc<crate::usage_budget::UsageBudget>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[async_trait]
-impl AdminConfigStore for RecordingAdminConfigStore {
+#[cfg(feature = "duckdb-runtime")]
+impl llm_access_core::store::native::AdminConfigStore for RecordingAdminConfigStore {
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
         Ok(self
             .runtime_config
@@ -1958,13 +1752,13 @@ impl AdminConfigStore for RecordingAdminConfigStore {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 struct UsageAccountingControlStore {
     control_store: Arc<dyn ControlStore>,
     usage_accounting: Arc<UsageAccounting>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 impl UsageAccountingControlStore {
     fn new(control_store: Arc<dyn ControlStore>, usage_accounting: Arc<UsageAccounting>) -> Self {
         Self {
@@ -1974,17 +1768,8 @@ impl UsageAccountingControlStore {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[async_trait]
-impl ControlStore for UsageAccountingControlStore {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[llm_access_core::store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-        self.control_store
-            .resolve_codex_identity_aliases(proposed)
-            .await
-    }
+#[cfg(feature = "duckdb-runtime")]
+impl llm_access_core::store::native::ControlStore for UsageAccountingControlStore {
     fn reserve_usage_request(
         &self,
         bytes: usize,
@@ -2010,19 +1795,6 @@ impl ControlStore for UsageAccountingControlStore {
             .await
     }
 
-    async fn load_codex_session_snapshots(
-        &self,
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-        self.control_store.load_codex_session_snapshots().await
-    }
-    async fn save_codex_session_snapshots(
-        &self,
-        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-    ) -> anyhow::Result<()> {
-        self.control_store
-            .save_codex_session_snapshots(snapshots)
-            .await
-    }
 
     async fn authenticate_bearer_secret(
         &self,
@@ -2045,16 +1817,6 @@ impl ControlStore for UsageAccountingControlStore {
             .await
     }
 
-    async fn record_codex_image_key_usage(
-        &self,
-        key_id: &str,
-        usage_tokens: Option<u64>,
-        used_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        self.control_store
-            .record_codex_image_key_usage(key_id, usage_tokens, used_at_ms)
-            .await
-    }
 
     async fn record_anthropic_upstream_channel_usage(
         &self,
@@ -2078,15 +1840,14 @@ impl ControlStore for UsageAccountingControlStore {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 struct UsageAccountingAdminKeyStore {
     admin_key_store: Arc<dyn AdminKeyStore>,
     usage_accounting: Arc<UsageAccounting>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[async_trait]
-impl AdminKeyStore for UsageAccountingAdminKeyStore {
+#[cfg(feature = "duckdb-runtime")]
+impl llm_access_core::store::native::AdminKeyStore for UsageAccountingAdminKeyStore {
     async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
         Ok(self
             .admin_key_store
@@ -2155,15 +1916,14 @@ impl AdminKeyStore for UsageAccountingAdminKeyStore {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 struct UsageAccountingPublicAccessStore {
     public_access_store: Arc<dyn PublicAccessStore>,
     usage_accounting: Arc<UsageAccounting>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[async_trait]
-impl PublicAccessStore for UsageAccountingPublicAccessStore {
+#[cfg(feature = "duckdb-runtime")]
+impl llm_access_core::store::native::PublicAccessStore for UsageAccountingPublicAccessStore {
     async fn auth_cache_ttl_seconds(&self) -> anyhow::Result<u64> {
         self.public_access_store.auth_cache_ttl_seconds().await
     }
@@ -2179,15 +1939,14 @@ impl PublicAccessStore for UsageAccountingPublicAccessStore {
     }
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 struct UsageAccountingPublicUsageStore {
     public_usage_store: Arc<dyn PublicUsageStore>,
     usage_accounting: Arc<UsageAccounting>,
 }
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-#[async_trait]
-impl PublicUsageStore for UsageAccountingPublicUsageStore {
+#[cfg(feature = "duckdb-runtime")]
+impl llm_access_core::store::native::PublicUsageStore for UsageAccountingPublicUsageStore {
     async fn get_public_usage_key_by_secret(
         &self,
         secret: &str,
@@ -2211,7 +1970,6 @@ pub fn validate_state_root(config: &StorageConfig) -> anyhow::Result<()> {
     validate_usage_journal_dir(&config.usage_journal_dir)?;
     for dir in [
         &config.kiro_auths_dir,
-        &config.codex_auths_dir,
         &config.logs_dir,
         &config.usage_journal_dir,
     ] {
@@ -2253,23 +2011,23 @@ fn validate_usage_journal_dir(path: &std::path::Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     use std::{
         sync::{Arc, RwLock},
         time::{Duration, Instant},
     };
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     use llm_access_core::{
         provider::{ProtocolFamily, ProviderType},
         store::{
             AdminRuntimeConfig, AnthropicUpstreamChannelUsageDelta, AuthenticatedKey, ControlStore,
             KeyUsageRollupDelta, UsageEventSink, UsageRollupApplyReport, UsageRollupBatch,
-            UsageRollupBatchSink, UsageRollupDigestMismatch,
+            UsageRollupDigestMismatch,
         },
         usage::UsageEvent,
     };
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     use tokio::sync::Mutex;
 
 
@@ -2291,7 +2049,6 @@ mod tests {
             usage_journal_dir: root.join("usage-journal"),
             duckdb_tiered: None,
             kiro_auths_dir: root.join("auths/kiro"),
-            codex_auths_dir: root.join("auths/codex"),
             logs_dir: root.join("logs"),
         }
     }
@@ -2306,7 +2063,6 @@ mod tests {
         super::validate_state_root(&config).expect("validate root");
 
         assert!(config.kiro_auths_dir.is_dir());
-        assert!(config.codex_auths_dir.is_dir());
         assert!(config.logs_dir.is_dir());
         assert!(config.usage_journal_dir.is_dir());
         std::fs::remove_dir_all(&root).expect("cleanup");
@@ -2345,17 +2101,20 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[derive(Default)]
     struct RecordingUsageEventSink {
         batches: Mutex<Vec<Vec<String>>>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageEventSink for RecordingUsageEventSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageEventSink for RecordingUsageEventSink {
         async fn append_usage_event(&self, event: &UsageEvent) -> anyhow::Result<()> {
-            self.append_usage_events(std::slice::from_ref(event)).await
+            llm_access_core::store::native::UsageEventSink::append_usage_events(
+                self,
+                std::slice::from_ref(event),
+            )
+            .await
         }
 
         async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
@@ -2367,17 +2126,20 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[derive(Default)]
     struct FailingUsageEventSink {
         attempts: Mutex<usize>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageEventSink for FailingUsageEventSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageEventSink for FailingUsageEventSink {
         async fn append_usage_event(&self, event: &UsageEvent) -> anyhow::Result<()> {
-            self.append_usage_events(std::slice::from_ref(event)).await
+            llm_access_core::store::native::UsageEventSink::append_usage_events(
+                self,
+                std::slice::from_ref(event),
+            )
+            .await
         }
 
         async fn append_usage_events(&self, _events: &[UsageEvent]) -> anyhow::Result<()> {
@@ -2386,16 +2148,15 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[derive(Default)]
     struct RecordingUsageRollupSink {
         batches: Mutex<Vec<Vec<String>>>,
         pruned_before_ms: Mutex<Vec<i64>>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageRollupBatchSink for RecordingUsageRollupSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageRollupBatchSink for RecordingUsageRollupSink {
         async fn apply_usage_rollup_batches(
             &self,
             batches: &[UsageRollupBatch],
@@ -2420,15 +2181,14 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[derive(Default)]
     struct FailingUsageRollupSink {
         attempts: Mutex<usize>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageRollupBatchSink for FailingUsageRollupSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageRollupBatchSink for FailingUsageRollupSink {
         async fn apply_usage_rollup_batches(
             &self,
             _batches: &[UsageRollupBatch],
@@ -2438,15 +2198,14 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[derive(Default)]
     struct DigestMismatchUsageRollupSink {
         attempts: Mutex<usize>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageRollupBatchSink for DigestMismatchUsageRollupSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageRollupBatchSink for DigestMismatchUsageRollupSink {
         async fn apply_usage_rollup_batches(
             &self,
             batches: &[UsageRollupBatch],
@@ -2463,14 +2222,14 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     struct RecoveringUsageRollupSink {
         fail_remaining: Mutex<usize>,
         attempts: Mutex<usize>,
         batches: Mutex<Vec<Vec<String>>>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     impl RecoveringUsageRollupSink {
         fn new(failures: usize) -> Self {
             Self {
@@ -2481,9 +2240,8 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl UsageRollupBatchSink for RecoveringUsageRollupSink {
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::UsageRollupBatchSink for RecoveringUsageRollupSink {
         async fn apply_usage_rollup_batches(
             &self,
             batches: &[UsageRollupBatch],
@@ -2507,34 +2265,14 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     struct StaticControlStore {
         key: AuthenticatedKey,
         anthropic_channel_usage: Arc<Mutex<Vec<(String, AnthropicUpstreamChannelUsageDelta)>>>,
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
-    #[async_trait::async_trait]
-    impl ControlStore for StaticControlStore {
-        async fn resolve_codex_identity_aliases(
-            &self,
-            proposed: &[llm_access_core::store::CodexIdentityAlias],
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-            Ok(proposed.to_vec())
-        }
-        async fn load_codex_session_snapshots(
-            &self,
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-            Ok(Vec::new())
-        }
-        async fn save_codex_session_snapshots(
-            &self,
-            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-        ) -> anyhow::Result<()> {
-            let _ = snapshots;
-            Ok(())
-        }
-
+    #[cfg(feature = "duckdb-runtime")]
+    impl llm_access_core::store::native::ControlStore for StaticControlStore {
         async fn authenticate_bearer_secret(
             &self,
             secret: &str,
@@ -2546,14 +2284,6 @@ mod tests {
             anyhow::bail!("usage rollups must be persisted by the accounting flusher")
         }
 
-        async fn record_codex_image_key_usage(
-            &self,
-            _key_id: &str,
-            _usage_tokens: Option<u64>,
-            _used_at_ms: i64,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
 
         async fn record_anthropic_upstream_channel_usage(
             &self,
@@ -2568,7 +2298,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn sample_usage_event(event_id: &str) -> UsageEvent {
         UsageEvent {
             event_id: event_id.to_string(),
@@ -2619,7 +2349,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     async fn wait_for_recorded_batches(sink: &RecordingUsageEventSink, expected: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2633,7 +2363,7 @@ mod tests {
         .expect("usage event batch was not flushed");
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     async fn wait_for_recorded_rollup_batches(sink: &RecordingUsageRollupSink, expected: usize) {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
@@ -2647,18 +2377,18 @@ mod tests {
         .expect("usage rollup batch was not flushed");
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn test_journal_sink() -> (tempfile::TempDir, Arc<crate::usage_journal::JournalUsageEventSink>)
     {
         let root = tempfile::tempdir().expect("tempdir");
         let sink = Arc::new(
-            crate::usage_journal::JournalUsageEventSink::open_for_tests(root.path().to_path_buf())
+            crate::usage_journal::JournalUsageEventSink::open(root.path().to_path_buf(), &Default::default())
                 .expect("journal sink"),
         );
         (root, sink)
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn test_rollup_backlog() -> (tempfile::TempDir, super::UsageRollupBacklog) {
         let root = tempfile::tempdir().expect("tempdir");
         let backlog = super::UsageRollupBacklog::open_for_tests(root.path().to_path_buf())
@@ -2666,7 +2396,7 @@ mod tests {
         (root, backlog)
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[test]
     fn pending_rollups_restores_previous_last_used_after_newer_batch_subtract() {
         let pending_rollups = super::PendingUsageRollups::default();
@@ -2722,7 +2452,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[test]
     fn pending_rollups_subtracts_all_last_used_timestamps_in_aggregated_batch() {
         let pending_rollups = super::PendingUsageRollups::default();
@@ -2756,7 +2486,7 @@ mod tests {
         assert_eq!(pending_rollups.delta_for_key("key-runtime"), None);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     fn sample_authenticated_key() -> AuthenticatedKey {
         AuthenticatedKey {
             request_max_concurrency: None,
@@ -2769,14 +2499,11 @@ mod tests {
             quota_billable_limit: 100,
             billable_tokens_used: 5,
             moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
+            fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
+            full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
@@ -2785,7 +2512,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn failed_journal_flush_retains_events_and_does_not_publish_rollups() {
         let rollup_sink = RecordingUsageRollupSink::default();
@@ -2831,7 +2558,7 @@ mod tests {
         assert_eq!(rollup_backlog.sealed_file_count().expect("sealed"), 0);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[test]
     fn usage_buffer_counts_response_and_error_payloads() {
         let mut event = sample_usage_event("evt-large-response");
@@ -2841,7 +2568,7 @@ mod tests {
         assert_eq!(super::estimate_usage_event_bytes(&event) - before, 1536 * 1024);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn failure_bodies_are_removed_before_budget_and_disk_write() {
         #[derive(Debug, Default)]
@@ -2925,7 +2652,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_preserves_events_larger_than_flush_threshold() {
         let analytics_sink = Arc::new(RecordingUsageEventSink::default());
@@ -2955,7 +2682,7 @@ mod tests {
         ]]);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_stops_when_shutdown_handle_is_dropped() {
         let (_journal_root, journal_sink) = test_journal_sink();
@@ -2978,7 +2705,7 @@ mod tests {
             .expect("flusher exits cleanly");
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_keeps_sync_journal_work_off_request_runtime() {
         struct BlockingSink {
@@ -2986,8 +2713,7 @@ mod tests {
             release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
             timed_out: std::sync::atomic::AtomicBool,
         }
-        #[async_trait::async_trait]
-        impl UsageEventSink for BlockingSink {
+        impl llm_access_core::store::native::UsageEventSink for BlockingSink {
             async fn append_usage_events(&self, _events: &[UsageEvent]) -> anyhow::Result<()> {
                 self.started.notify_one();
                 let timed_out = self
@@ -3039,7 +2765,7 @@ mod tests {
             .load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_parks_rollup_after_bounded_failures() {
         let rollup_sink = Arc::new(FailingUsageRollupSink::default());
@@ -3086,7 +2812,7 @@ mod tests {
         handle.shutdown().await;
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_retries_parked_rollup_without_new_live_events() {
         let rollup_sink =
@@ -3131,7 +2857,7 @@ mod tests {
         handle.shutdown().await;
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn rollup_marker_prune_waits_until_backlog_is_drained() {
         let rollup_sink = RecordingUsageRollupSink::default();
@@ -3180,7 +2906,7 @@ mod tests {
         assert_eq!(last_prune_at, Some(now));
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn parked_rollup_backlog_quarantines_digest_mismatch() {
         let rollup_sink = DigestMismatchUsageRollupSink::default();
@@ -3234,7 +2960,7 @@ mod tests {
         assert!(pending_rollups.delta_for_key("key-runtime").is_none());
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_flusher_keeps_accepting_events_when_rollup_retries_fail() {
         let rollup_sink = Arc::new(FailingUsageRollupSink::default());
@@ -3283,7 +3009,7 @@ mod tests {
         handle.shutdown().await;
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn parked_rollup_backlog_recovers_after_live_rollup_succeeds() {
         let rollup_sink = RecoveringUsageRollupSink::new(1);
@@ -3382,7 +3108,7 @@ mod tests {
         assert_eq!(rollup_sink.batches.lock().await.len(), 2);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_accounting_buffers_rollups_and_overlays_auth_until_flush() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3441,7 +3167,7 @@ mod tests {
         ]]);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_accounting_control_store_forwards_anthropic_channel_usage() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3484,7 +3210,7 @@ mod tests {
         assert_eq!(recorded_usage.lock().await.as_slice(), &[("yl".to_string(), delta)]);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_accounting_loads_initial_rollup_backlog_into_overlay() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3541,7 +3267,7 @@ mod tests {
         assert_eq!(key.billable_tokens_used, 17);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn batched_usage_sink_flushes_when_batch_size_reached() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3581,7 +3307,7 @@ mod tests {
         assert_eq!(batches.as_slice(), &[vec!["evt-1".to_string(), "evt-2".to_string()]]);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn batched_usage_sink_flushes_remaining_events_when_sender_closes() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3614,7 +3340,7 @@ mod tests {
         assert_eq!(batches.as_slice(), &[vec!["evt-1".to_string()]]);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn batched_usage_sink_flushes_remaining_events_on_shutdown_signal() {
         let rollup_sink = Arc::new(RecordingUsageRollupSink::default());
@@ -3645,7 +3371,7 @@ mod tests {
         let batches = analytics_sink.batches.lock().await;
         assert_eq!(batches.as_slice(), &[vec!["evt-1".to_string()]]);
     }
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_batch_flush_triggers_are_independent() {
         for trigger in ["count", "time", "bytes"] {
@@ -3692,7 +3418,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_byte_budget_includes_in_progress_disk_write_and_queued_records() {
         struct SlowDisk {
@@ -3700,8 +3426,7 @@ mod tests {
             release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
             writes: std::sync::atomic::AtomicUsize,
         }
-        #[async_trait::async_trait]
-        impl UsageEventSink for SlowDisk {
+        impl llm_access_core::store::native::UsageEventSink for SlowDisk {
             async fn append_usage_events(&self, _events: &[UsageEvent]) -> anyhow::Result<()> {
                 if self
                     .writes
@@ -3766,7 +3491,7 @@ mod tests {
         assert_eq!(disk.writes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn usage_local_batches_continue_while_remote_rollup_is_blocked() {
         struct SlowRemote {
@@ -3774,8 +3499,7 @@ mod tests {
             release: tokio::sync::Notify,
             first: std::sync::atomic::AtomicBool,
         }
-        #[async_trait::async_trait]
-        impl UsageRollupBatchSink for SlowRemote {
+        impl llm_access_core::store::native::UsageRollupBatchSink for SlowRemote {
             async fn apply_usage_rollup_batches(
                 &self,
                 _batches: &[UsageRollupBatch],
@@ -3830,7 +3554,7 @@ mod tests {
             "remote retries never rewrite full payloads"
         );
     }
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn byte_pressure_flushes_before_the_next_record_can_fit() {
         let disk = Arc::new(RecordingUsageEventSink::default());
@@ -3870,7 +3594,7 @@ mod tests {
         assert_eq!(batches.len(), 2);
         assert!(batches.iter().all(|batch| batch.len() == 1));
     }
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn producer_wait_forces_flush_before_normal_timer_and_reuses_released_capacity() {
         let analytics = Arc::new(RecordingUsageEventSink::default());
@@ -3916,7 +3640,7 @@ mod tests {
         assert_eq!(sink.budget.used(), 0);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reserved_completions_keep_health_responsive_and_bound_pending_producers() {
         struct SlowDisk {
@@ -3924,8 +3648,7 @@ mod tests {
             gate: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
             calls: std::sync::atomic::AtomicUsize,
         }
-        #[async_trait::async_trait]
-        impl UsageEventSink for SlowDisk {
+        impl llm_access_core::store::native::UsageEventSink for SlowDisk {
             async fn append_usage_events(&self, _: &[UsageEvent]) -> anyhow::Result<()> {
                 if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                     self.started.notify_one();
@@ -4008,13 +3731,12 @@ mod tests {
         assert_eq!(sink.budget.used(), 0);
     }
 
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     #[tokio::test]
     async fn crash_after_usage_commit_keeps_recoverable_quota_in_the_same_block() {
         if let Ok(root) = std::env::var("LLM_USAGE_TEST_CRASH_ROOT") {
             struct CrashSink(Arc<crate::usage_journal::JournalUsageEventSink>);
-            #[async_trait::async_trait]
-            impl UsageEventSink for CrashSink {
+            impl llm_access_core::store::native::UsageEventSink for CrashSink {
                 async fn append_usage_events(&self, _: &[UsageEvent]) -> anyhow::Result<()> {
                     panic!("accounted entrypoint required")
                 }
@@ -4023,7 +3745,7 @@ mod tests {
                     events: &[UsageEvent],
                     rollup: &UsageRollupBatch,
                 ) -> anyhow::Result<()> {
-                    self.0.append_accounted_usage_events(events, rollup).await?;
+                    llm_access_core::store::native::UsageEventSink::append_accounted_usage_events(&*self.0, events,rollup).await?;
                     std::process::exit(0);
                 }
             }

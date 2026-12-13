@@ -27,10 +27,6 @@ pub enum ManagedAccountProvider {
     Cursor,
     /// xAI Grok CLI proxy.
     Grok,
-    /// Grok Bot InferenceService, authenticated by a Cursor OAuth session.
-    GrokBot,
-    /// Google Antigravity Cloud Code / Gemini transport.
-    Antigravity,
     /// OpenCode Console inference API.
     Opencode,
 }
@@ -41,8 +37,6 @@ impl ManagedAccountProvider {
         match self {
             Self::Cursor => "cursor",
             Self::Grok => "grok",
-            Self::GrokBot => "grok_bot",
-            Self::Antigravity => "antigravity",
             Self::Opencode => "opencode",
         }
     }
@@ -52,8 +46,6 @@ impl ManagedAccountProvider {
         match value.trim().to_ascii_lowercase().as_str() {
             "cursor" => Some(Self::Cursor),
             "grok" => Some(Self::Grok),
-            "grok_bot" => Some(Self::GrokBot),
-            "antigravity" => Some(Self::Antigravity),
             "opencode" => Some(Self::Opencode),
             _ => None,
         }
@@ -183,17 +175,6 @@ pub struct ManagedAccountPlan {
 pub struct ManagedAccountUsage {
     /// Cursor included-usage percentage across all named/Auto buckets.
     pub total_percent_used: Option<f64>,
-    /// Grok Bot's advisory availability flag, not an inference entitlement
-    /// check.
-    pub has_available_usage: Option<bool>,
-    /// Whether Grok Bot grants a nonzero included allowance.
-    pub has_non_zero_included_limit: Option<bool>,
-    /// Pooled enterprise usage must not be presented as an individual
-    /// percentage.
-    pub uses_pooled_enterprise_allowance: Option<bool>,
-    /// Provider-reported on-demand setting; eligibility alone is not
-    /// enablement.
-    pub on_demand_enabled: Option<bool>,
     /// Cursor Auto bucket usage percentage.
     pub auto_percent_used: Option<f64>,
     /// Cursor named/API bucket usage percentage.
@@ -386,10 +367,8 @@ pub struct ManagedAccountRoute {
 pub enum AccountScope {
     /// Internal control-plane access to all managed providers.
     All,
-    /// Cursor, Grok, and Grok Bot account namespace.
+    /// Cursor and Grok Build namespace.
     Cursor,
-    /// Google Antigravity account namespace.
-    Antigravity,
     /// OpenCode Console account namespace.
     Opencode,
 }
@@ -399,7 +378,6 @@ impl AccountScope {
     pub const fn provider_type(self) -> crate::provider::ProviderType {
         match self {
             Self::All | Self::Cursor => crate::provider::ProviderType::Cursor,
-            Self::Antigravity => crate::provider::ProviderType::Antigravity,
             Self::Opencode => crate::provider::ProviderType::Opencode,
         }
     }
@@ -411,42 +389,25 @@ impl AccountScope {
             Self::All => &[
                 ManagedAccountProvider::Cursor,
                 ManagedAccountProvider::Grok,
-                ManagedAccountProvider::GrokBot,
-                ManagedAccountProvider::Antigravity,
                 ManagedAccountProvider::Opencode,
             ],
             Self::Cursor => &[
                 ManagedAccountProvider::Cursor,
                 ManagedAccountProvider::Grok,
-                ManagedAccountProvider::GrokBot,
             ],
-            Self::Antigravity => &[ManagedAccountProvider::Antigravity],
             Self::Opencode => &[ManagedAccountProvider::Opencode],
         }
     }
 
     /// Test whether a persisted account belongs to this gateway namespace.
-    pub const fn allows(self, upstream: crate::store::ManagedAccountProvider) -> bool {
-        match self {
-            Self::All => true,
-            Self::Cursor => matches!(
-                upstream,
-                crate::store::ManagedAccountProvider::Cursor
-                    | crate::store::ManagedAccountProvider::Grok
-                    | crate::store::ManagedAccountProvider::GrokBot
-            ),
-            Self::Antigravity => {
-                matches!(upstream, crate::store::ManagedAccountProvider::Antigravity)
-            },
-            Self::Opencode => matches!(upstream, crate::store::ManagedAccountProvider::Opencode),
-        }
+    pub fn allows(self, upstream: ManagedAccountProvider) -> bool {
+        self.allowed_upstreams().contains(&upstream)
     }
 
-    /// Return the persisted upstream discriminator for this scope.
+    /// Map a storage scope to its default upstream.
     pub const fn upstream(self) -> crate::store::ManagedAccountProvider {
         match self {
             Self::All | Self::Cursor => crate::store::ManagedAccountProvider::Cursor,
-            Self::Antigravity => crate::store::ManagedAccountProvider::Antigravity,
             Self::Opencode => crate::store::ManagedAccountProvider::Opencode,
         }
     }
@@ -460,11 +421,7 @@ mod managed_account_scope_tests {
     #[test]
     fn scopes_map_to_disjoint_upstreams() {
         assert_eq!(AccountScope::Cursor.upstream(), ManagedAccountProvider::Cursor);
-        assert_eq!(AccountScope::Antigravity.upstream(), ManagedAccountProvider::Antigravity);
         assert!(AccountScope::Cursor.allows(ManagedAccountProvider::Grok));
-        assert!(AccountScope::Cursor.allows(ManagedAccountProvider::GrokBot));
-        assert!(!AccountScope::Cursor.allows(ManagedAccountProvider::Antigravity));
-        assert!(!AccountScope::Antigravity.allows(ManagedAccountProvider::Cursor));
-        assert_ne!(AccountScope::Cursor.upstream(), AccountScope::Antigravity.upstream());
+        assert!(!AccountScope::Cursor.allows(ManagedAccountProvider::Opencode));
     }
 }

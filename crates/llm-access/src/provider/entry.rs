@@ -16,8 +16,7 @@ use llm_access_support::provider_auth::{
 };
 
 use super::{
-    codex_auth::normalized_codex_gateway_path, errors::dispatch_cache_not_ready_response,
-    kiro_error::kiro_json_error, ProviderState,
+    errors::dispatch_cache_not_ready_response, kiro_error::kiro_json_error, ProviderState,
 };
 
 /// Axum entrypoint for provider requests.
@@ -29,6 +28,16 @@ pub async fn provider_entry_handler(
 }
 /// Authenticate a provider request before handing it to provider dispatch.
 pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Response {
+    let responses = llm_access_core::routes::is_responses_path(request.uri().path());
+    let response = scoped_entry(state, request).await;
+    if responses {
+        llm_access_kiro_responses::normalize_error(response).await
+    } else {
+        response
+    }
+}
+
+async fn scoped_entry(state: ProviderState, request: Request<Body>) -> Response {
     if let Ok(context) = super::request_usage::CURRENT.try_with(std::sync::Arc::clone) {
         return provider_entry_inner(state, request, context).await;
     }
@@ -37,7 +46,7 @@ pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Res
     let response = super::request_usage::CURRENT
         .scope(context.clone(), provider_entry_inner(state, request, context.clone()))
         .await;
-    super::request_usage::attach(response, context.id.clone()).await
+    context.attach_response(response).await
 }
 async fn provider_entry_inner(
     state: ProviderState,
@@ -61,7 +70,7 @@ async fn provider_entry_inner(
         },
     };
     let key = authenticated.key;
-    let secret = authenticated.secret;
+    drop(authenticated.secret);
     if request.method() == axum::http::Method::POST {
         if let Err(error) = context
             .reserve(
@@ -89,10 +98,7 @@ async fn provider_entry_inner(
 
 
     let mut request = request;
-    request
-        .extensions_mut()
-        .insert(super::CodexCallerCredential(secret));
-    if request.method() == axum::http::Method::POST && key.provider_type != "codex" {
+    if request.method() == axum::http::Method::POST {
         if let Err(rejection) = state.global_request_limiter.admit().await {
             let response = rejection.into_response();
             context
@@ -102,7 +108,9 @@ async fn provider_entry_inner(
         }
     }
     let _activity_guard = state.request_activity.start(&key.key_id);
-    if super::instructions::supports(&request) {
+    let responses = llm_access_core::routes::is_responses_path(request.uri().path());
+    let mut reply = None;
+    if responses || super::instructions::supports(&request) {
         let config = match state.admin_config_store.get_admin_runtime_config().await {
             Ok(config) => config,
             Err(_) => {
@@ -116,9 +124,28 @@ async fn provider_entry_inner(
             },
         };
         let normalization_started = std::time::Instant::now();
+        let limit = super::resolve_max_request_body_bytes(config.max_request_body_bytes);
+        if responses {
+            match llm_access_kiro_responses::prepare(request, limit).await {
+                Ok((messages, adapter)) => {
+                    request = messages;
+                    reply = Some(adapter);
+                },
+                Err(response) => {
+                    context
+                        .record_unhandled(
+                            state.control_store.clone(),
+                            Some(&key),
+                            response.status(),
+                        )
+                        .await;
+                    return response;
+                },
+            }
+        }
         let (prepared, audit) = super::instructions::prepare(
             request,
-            super::resolve_max_request_body_bytes(config.max_request_body_bytes),
+            limit,
             (key.provider_type == "kiro" && key.kiro_image_pruning_enabled).then(|| {
                 super::resolve_max_request_body_bytes(config.max_request_body_bytes)
                     .min(super::MAX_PROVIDER_PROXY_BODY_BYTES)
@@ -148,6 +175,10 @@ async fn provider_entry_inner(
         key_id: key.key_id.clone(),
     });
     let response = state.dispatcher.dispatch(key.clone(), request, deps).await;
+    let response = match reply {
+        Some(adapter) => adapter.finish(response, context.id.clone()).await,
+        None => response,
+    };
     if !response.status().is_success() {
         context
             .record_unhandled(state.control_store.clone(), Some(&key), response.status())
@@ -205,22 +236,19 @@ fn access_requirement(path: &str) -> ProviderAccessRequirement {
     let route = provider_route_requirement(path);
     ProviderAccessRequirement {
         provider_type: route.map(|route| route.provider_type),
-        protocol_family: route.map(|route| route.protocol_family),
+        // Kiro credentials retain their stored Anthropic family for both client formats.
+        protocol_family: route.map(|_| llm_access_core::provider::ProtocolFamily::Anthropic),
         allow_x_api_key: accepts_anthropic_api_key_header(path),
     }
 }
 fn accepts_anthropic_api_key_header(path: &str) -> bool {
     path == "/v1/models"
         || is_kiro_data_plane_route(path)
-        || is_codex_anthropic_messages_route(path)
 }
 fn is_kiro_data_plane_route(path: &str) -> bool {
     provider_route_requirement(path)
         .map(|requirement| requirement.provider_type == ProviderType::Kiro)
         .unwrap_or(false)
-}
-fn is_codex_anthropic_messages_route(path: &str) -> bool {
-    normalized_codex_gateway_path(path).as_deref() == Some("/v1/messages")
 }
 pub fn is_active_key(key: &AuthenticatedKey) -> bool {
     key.status == "active"

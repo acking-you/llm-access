@@ -12,16 +12,13 @@
     `scripts/release_llm_access_cloud_api_only.sh`
   - Usage worker (`llm-access-usage-worker.service`, `127.0.0.1:19081`):
     `scripts/release_llm_access_cloud_worker_only.sh`
-  - Codex image gateway (`llm-access-codex-image.service`, `127.0.0.1:19082`):
-    `scripts/release_llm_access_cloud_codex_image_only.sh`
   - OpenCode decision gateway (`llm-access-opencode.service`, `127.0.0.1:19085`):
     `scripts/release_llm_access_cloud_opencode_only.sh`
   - Cursor / Grok gateway (`llm-access-cursor.service`, `127.0.0.1:19090`):
     `scripts/release_llm_access_cloud_cursor_only.sh`
-  - Antigravity gateway (`llm-access-antigravity.service`, `127.0.0.1:19095`)
-    and standalone OAuth manager (`llm-access-oauth.service`, `127.0.0.1:19194`):
-    `scripts/release_llm_access_cloud_antigravity_only.sh` (when OAuth is
-    unaffected, replace only `llm-access-antigravity` without bouncing OAuth)
+  - Standalone OAuth manager (`llm-access-oauth.service`, `127.0.0.1:19194`)
+    is a separate loopback service. Leave it running when only a gateway changes.
+
   - Host & process monitor (`llm-access-monitor.service`, `127.0.0.1:19092`):
     independent binary reading `/proc` and cgroup v2 into local SQLite WAL
 - Never expose provider `/admin/*` or `:19194` OAuth endpoints on public Caddy

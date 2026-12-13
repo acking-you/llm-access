@@ -7,19 +7,18 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["moderation"]
+moderation = ["dep:llm-access-moderation"]
+
 [dependencies]
-aho-corasick = { workspace = true }
+llm-access-erased = { path = "../llm-access-erased" }
+llm-access-protocol = { path = "../llm-access-protocol" }
+llm-access-moderation = { path = "../llm-access-moderation", optional = true }
 anyhow = { workspace = true }
-async-trait = { workspace = true }
-base64 = "0.22"
-bytes = { workspace = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
-chrono-tz = { workspace = true }
-http = { workspace = true }
-icu_segmenter = { workspace = true }
-jieba-rs = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-unicode-normalization = { workspace = true }
 url = "2.5"

@@ -1,4 +1,4 @@
-//! Bidirectional lowering of Codex Responses extensions for both transports.
+//! Bidirectional lowering of Responses API extensions for both transports.
 //!
 //! ```text
 //! client namespace / custom / tool_search + agent history
@@ -220,7 +220,7 @@ impl ResponsesCompatibility {
         if compaction::restore_input(item)? {
             return Ok(());
         }
-        // Codex's optional null is equivalent to omission. Grok's sequence
+        // Responses API's optional null is equivalent to omission. Grok's sequence
         // decoder accepts omission but rejects explicit null reasoning content.
         if item["type"] == "reasoning" {
             let object = item.as_object_mut().expect("reasoning item");
@@ -312,7 +312,7 @@ impl ResponsesCompatibility {
                 item.as_object_mut().expect("tool item").remove("namespace");
             },
             "function_call_output" if item.get("call_id").is_none_or(Value::is_null) => {
-                // Codex permits named external tool events without a paired
+                // Responses API permits named external tool events without a paired
                 // call (for example app notifications). Other providers require
                 // paired tool results, so carry the event as attributed user
                 // context. Never invent a call or reuse the output's item ID.
@@ -343,7 +343,7 @@ impl ResponsesCompatibility {
             },
             "tool_search_call" => {
                 if item["execution"] != "client" {
-                    bail!("only client-executed Codex tool_search history can be converted");
+                    bail!("only client-executed Responses API tool_search history can be converted");
                 }
                 required_string(item, "call_id")?;
                 let wire = self.tools.search_history_name()?;
@@ -361,7 +361,7 @@ impl ResponsesCompatibility {
             },
             "tool_search_output" => {
                 if item["execution"] != "client" {
-                    bail!("only client-executed Codex tool_search output can be converted");
+                    bail!("only client-executed Responses API tool_search output can be converted");
                 }
                 let call_id = required_string(item, "call_id")?.to_string();
                 let tools = item["tools"].clone();

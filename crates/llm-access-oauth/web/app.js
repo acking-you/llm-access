@@ -1,7 +1,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const state = { sessions: [], errors: [], failedProviders: new Set(), consoleUrl: "", login: null, loginStarting: false, poll: null, loading: false, lastSync: null, syncFailed: false };
-const names = { codex: "Codex", cursor: "Cursor", grok: "Grok Build", grok_bot: "Grok Bot", antigravity: "Antigravity (Google)" };
+const names = { cursor: "Cursor", grok: "Grok Build" };
 const availabilityNames = { available: "可用", unavailable: "不可用", disabled: "已停用", unknown: "待确认" };
 const availabilityReasons = {
   account_active: "llm-access 账号当前可用", account_disabled: "llm-access 已停用此账号", account_unavailable: "llm-access 标记账号不可用",
@@ -51,27 +51,13 @@ function quotaLine(label, remaining, reset) {
     reset ? node("div", { className: "muted" }, `重置 ${date(reset * 1000)}`) : null);
 }
 function quota(session) {
-  const m = session.metadata, q = m.quota || {}, bucket = q.buckets?.find((b) => b.is_primary) || q.buckets?.[0];
+  const m = session.metadata, q = m.quota || {};
   const content = node("div", {}, node("div", { className: "plan" }, m.plan || q.plan?.name || q.identity?.subscription_tier || "订阅待读取"));
-  if (session.provider === "codex") {
-    content.append(quotaLine("短周期", bucket?.primary?.remaining_percent ?? q.primary_remaining_percent, bucket?.primary?.resets_at),
-      quotaLine("长周期", bucket?.secondary?.remaining_percent ?? q.secondary_remaining_percent, bucket?.secondary?.resets_at));
-    if (q.reset_credits_available != null) content.append(node("div", { className: "muted" }, `重置次数 ${q.reset_credits_available}`));
-  } else {
-    const used = session.provider === "grok" ? q.usage?.credit_usage_percent : q.usage?.total_percent_used;
-    if (session.provider === "grok_bot") {
-      const usage = q.usage || {};
-      if (usage.uses_pooled_enterprise_allowance === true) content.append(node("div", {}, "企业共享额度"));
-      else if (usage.has_non_zero_included_limit === false) content.append(node("div", {}, "无套餐内额度"));
-      else content.append(quotaLine("周套餐内额度", typeof used === "number" ? Math.max(0, Math.min(100, 100 - used)) : null));
-      content.append(node("div", { className: "muted" }, usage.has_available_usage === true ? "上游额度标志：可用" : usage.has_available_usage === false ? "上游额度标志：不可用" : "可用额度待刷新"));
-      if (usage.has_available_usage === true && used >= 100) content.append(node("div", { className: "muted" }, "套餐内已用尽，实际推理仍可能受限"));
-      content.append(node("div", { className: "muted" }, `按需付费：${usage.on_demand_enabled === true ? "已启用" : usage.on_demand_enabled === false ? "未启用" : "未知"}`));
-    } else content.append(quotaLine("账期额度", typeof used === "number" ? 100 - used : null));
-    if (q.usage?.period_end) content.append(node("div", {className: "muted"}, `重置 ${new Date(q.usage.period_end).toLocaleString("zh-CN", {hour12: false})}`));
-    if (q.usage?.prepaid_balance_cents != null) content.append(node("div", { className: "muted" }, `预付余额 $${(q.usage.prepaid_balance_cents / 100).toFixed(2)}`));
-    if (q.usage?.total_cost_cents != null) content.append(node("div", { className: "muted" }, `账期用量 $${(q.usage.total_cost_cents / 100).toFixed(2)}`));
-  }
+  const used = session.provider === "grok" ? q.usage?.credit_usage_percent : q.usage?.total_percent_used;
+  content.append(quotaLine("账期额度", typeof used === "number" ? Math.min(100, Math.max(0, 100 - used)) : null));
+  if (q.usage?.period_end) content.append(node("div", {className: "muted"}, `重置 ${new Date(q.usage.period_end).toLocaleString("zh-CN", {hour12: false})}`));
+  if (q.usage?.prepaid_balance_cents != null) content.append(node("div", { className: "muted" }, `预付余额 $${(q.usage.prepaid_balance_cents / 100).toFixed(2)}`));
+  if (q.usage?.total_cost_cents != null) content.append(node("div", { className: "muted" }, `账期用量 $${(q.usage.total_cost_cents / 100).toFixed(2)}`));
   content.append(node("div", { className: "muted" }, `更新 ${date(session.checked_at_ms)}`));
   if (session.last_error) content.append(node("div", { className: "muted" }, "额度读取失败，保留上次结果"));
   if (session.status === "active") content.append(node("button", { className: "link-button", onclick: (event) => observe(session, event.currentTarget) }, "读取最新额度"));
@@ -79,8 +65,7 @@ function quota(session) {
 }
 function accountLink(session, previous = false) {
   const account = previous ? session.last_account_name : session.binding?.account_name;
-  const section = session.provider === "codex" ? "codex" : session.provider === "antigravity" ? "antigravity" : "cursor";
-  const url = new URL(`/console/${section}/accounts`, state.consoleUrl);
+  const url = new URL(`/console/cursor/accounts`, state.consoleUrl);
   url.searchParams.set("account", account);
   return node("a", { className: "account-link", href: url.href, target: "_blank", rel: "noreferrer" }, previous ? `原账号：${account}` : account);
 }
@@ -103,18 +88,13 @@ function render() {
       node("div", { className: "muted" }, availabilityReasons[usable.reason] || "查看账号详情了解当前状态"),
       usable.updated_at_ms ? node("div", { className: "muted" }, `状态更新 ${date(usable.updated_at_ms)}`) : null,
       node("div", { className: "muted" }, `登录状态：${label}`),
-      session.provider === "grok_bot" ? node("div", { className: "muted" }, m.has_inference_renewal_credential ? "Legacy Box credential: saved (optional)" : "Agent API uses OAuth; no Box credential required") : null,
       node("div", { className: "muted" }, off ? (session.binding ? "账号记录保留" : "登录记录保留") : `到期 ${m.expires_at_ms ? date(m.expires_at_ms) : "未提供"}`),
       node("div", { className: "muted" }, off ? ({ revoked: "上游已确认撤销", local_only: "管理凭据已清除", failed: "上游撤销失败", pending: "上游撤销待确认" }[session.revocation] || "") : (m.has_refresh_token ? "含刷新凭据" : "无刷新凭据")));
     const actions = node("div", { className: "actions" });
-    if (session.provider === "antigravity" && !session.binding && !off && !missing) actions.append(node("button", { onclick: () => createManagedAccountDialog(session) }, "创建账号"));
-    if (session.provider === "grok_bot" && !off && !missing) actions.append(node("button", { onclick: () => inferenceCredentialDialog(session) }, "Legacy Box credential"));
     if (session.binding || (!off && !missing)) actions.append(node("button", { onclick: () => replaceDialog(session) }, "替换 OAuth"));
     if (!off) actions.append(node("button", { className: "link-button", onclick: () => logoutDialog(session) }, "登出"));
     return node("tr", {}, node("td", {}, node("div", { className: "provider-tag" }, names[session.provider]), node("div", { className: "identity" }, title(session)),
-      node("div", { className: "mono", title: session.id }, `OAuth ${session.id}`),
-      session.provider === "grok_bot" ? node("div", { className: "muted" }, "Cursor 登录 · Grok/X 权益可关联") : null,
-      session.provider === "grok_bot" && m.subject ? node("div", { className: "mono", title: m.subject }, `上游身份 ${m.subject}`) : null), node("td", {}, quota(session)), node("td", {}, binding), node("td", {}, status), node("td", {}, actions));
+      node("div", { className: "mono", title: session.id }, `OAuth ${session.id}`)), node("td", {}, quota(session)), node("td", {}, binding), node("td", {}, status), node("td", {}, actions));
   }));
   $("empty").hidden = rows.length > 0;
   $("empty").textContent = state.loading ? "正在读取 OAuth 信息…" : state.errors.length ? "部分管理接口不可用，请查看上方连接信息。" : all.length ? "没有匹配的 OAuth。" : "暂无 OAuth。登录后将显示为未绑定账号。";
@@ -185,22 +165,6 @@ function replaceDialog(session) {
     !options.length ? node("p", {}, replacingBound ? "尚无同提供商的未绑定 OAuth，请先登录新的 OAuth。" : "尚无同提供商的 llm-access 账号。请先在账号控制台中配置账号。") : null,
     node("div", { className: "dialog-error", role: "alert" }), node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
 }
-function inferenceCredentialDialog(session) {
-  const input = node("input", { type: "password", autocomplete: "off", "aria-label": "Bot 推理续期凭据" });
-  const submit = node("button", { className: "primary", onclick: async () => {
-    if (!input.value.trim()) { dialogError("请输入此账号的官方 Bot 云端推理续期凭据。"); return; }
-    submit.disabled = true;
-    try {
-      await post(`/api/sessions/${session.id}/inference-credential`, { provider: session.provider, renewal_credential: input.value });
-      input.value = ""; closeDialog(); notice("Bot 推理身份已验证并绑定，OAuth ID 保留。", "success"); await load();
-    } catch (error) { dialogError(error); submit.disabled = false; }
-  } }, "验证并绑定");
-  showDialog(node("h2", {}, "绑定 Grok Bot 推理身份"),
-    node("p", {}, "高级配置：使用此账号官方 Bot 云端电脑签发的推理续期凭据。普通 Cursor/Grok 登录 Token 不能代替；服务会验证上游身份一致后保存，并自动续期短期推理 Token。"),
-    node("p", {}, "绑定不会增加额度或启用按需付费。官方云端电脑重建或凭据撤销后，需要重新绑定。"),
-    node("label", {}, "推理续期凭据", input), node("div", { className: "dialog-error", role: "alert" }),
-    node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "取消"), submit));
-}
 function newLoginDialog() {
   const provider = node("select", { "aria-label": "登录提供商" }, ...Object.entries(names).map(([value, label]) => node("option", { value }, label)));
   const method = node("select", { "aria-label": "授权方式" }, node("option", {value: "authorization_code"}, "授权码（可远程粘贴回调）"), node("option", {value: "remote"}, "设备码"));
@@ -211,21 +175,19 @@ function newLoginDialog() {
   if (requestedProvider && Object.hasOwn(names, requestedProvider)) provider.value = requestedProvider;
   provider.onchange = () => {
     methodField.hidden = provider.value !== "grok";
-    description.textContent = provider.value === "antigravity" ? "登录完成后会自动创建 Antigravity 账号并加入路由，可直接调用模型。" : "登录完成后独立保存为未绑定状态。你可以随后将它用于替换账号 OAuth。";
-    if (provider.value === "antigravity") {
-      method.value = "authorization_code";
-      hint.textContent = "Google OAuth 授权：点击登录链接，在浏览器完成授权后会自动回调并保存账号，无需复制地址或配置 OAuth。";
-    } else {
-      hint.textContent = provider.value === "grok_bot" ? "使用 Cursor 账号在浏览器授权；已绑定 Grok 订阅的账号也从此登录。无需本机回调，完成后自动获取登录结果。" : provider.value === "grok" ? "授权码模式：浏览器完成授权后，复制地址栏中的完整 localhost 回调地址，即使页面无法打开，也可粘贴回来。" : "在浏览器完成授权后自动获取登录结果。";
-    }
+    description.textContent = "登录后独立保存为未绑定状态，随后可用于替换同一提供商的账号登录。";
+    hint.textContent = provider.value === "grok" && method.value === "authorization_code"
+      ? "在浏览器完成授权，然后粘贴地址栏中的完整 localhost 回调地址。"
+      : "请在浏览器中确认授权。此页会自动刷新登录结果。";
   };
+  method.onchange = provider.onchange;
   provider.onchange();
   const cancel = node("button", { onclick: closeDialog }, "取消");
   const submit = node("button", { className: "primary", onclick: async () => {
     state.loginStarting = true; submit.disabled = true; cancel.disabled = true; provider.disabled = true;
     submit.replaceChildren(node("span", { className: "login-spinner", "aria-hidden": "true" }), "准备登录…"); dialogError("");
     try {
-      const flow = await post("/api/login", { provider: provider.value, method: (provider.value === "grok" || provider.value === "antigravity") ? method.value : "remote" });
+      const flow = await post("/api/login", { provider: provider.value, method: provider.value === "grok" ? method.value : "remote" });
       sessionStorage.setItem("oauth_login_id", flow.id); await updateLogin(flow);
     } catch (error) { dialogError(error); submit.disabled = false; cancel.disabled = false; provider.disabled = false; submit.textContent = "开始登录"; }
     finally { state.loginStarting = false; }
@@ -249,16 +211,6 @@ function loginCopyButton(field, label, feedback) {
   } }, `复制${label}`);
   return button;
 }
-function createManagedAccountDialog(session) {
-  const name = node("input", { value: `antigravity-${session.id}`, "aria-label": "账号名", autocomplete: "off" });
-  const submit = node("button", { className: "primary", onclick: async () => {
-    submit.disabled = true;
-    try { await post(`/api/sessions/${session.id}/managed-account`, {provider: "antigravity", account_name: name.value}); await load(); closeDialog(); }
-    catch (error) { dialogError(error); submit.disabled = false; }
-  } }, "保存账号");
-  showDialog(node("h2", {}, "使用已保存的 OAuth 创建账号"), node("p", {}, "无需再次登录。账号将使用并发 4、每分钟 60 次请求和继承代理；保存后可在账号页调整。"), name,
-    node("div", { className: "dialog-error", role: "alert" }), node("div", { className: "dialog-actions" }, node("button", {onclick: closeDialog}, "取消"), submit));
-}
 function waitingForLogin(flow) { return ["pending", "ready", "saving"].includes(flow.phase); }
 function scheduleLoginPoll(flow, delay = 1000) {
   clearTimeout(state.poll);
@@ -272,7 +224,7 @@ function showLogin(flow) {
     pending: ["等待你完成登录", "请保持此窗口打开。在其他浏览器完成授权后，这里会自动更新。"],
     ready: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
     saving: ["授权已完成", "正在保存这份 OAuth，请稍候…"],
-    saved: ["登录成功", flow.provider === "antigravity" ? "Antigravity OAuth 已保存并自动导入账号，现在可以直接调用模型。" : `${names[flow.provider]} OAuth 已保存，当前未绑定账号。`],
+    saved: ["登录成功", `${names[flow.provider]} OAuth 已保存，当前未绑定账号。`],
     save_failed: ["授权已完成，尚未保存", "请重试保存，无需再次登录提供商。"],
     error: ["登录未完成", "本次登录已结束，请关闭后重新发起登录。"],
   };
@@ -307,7 +259,7 @@ function showLogin(flow) {
     node("div", {}, node("strong", {}, heading), node("p", {}, description))));
   if (flow.phase === "pending" && flow.expires_at_ms) children.push(node("p", { className: "login-expiry" }, `有效期至 ${date(flow.expires_at_ms)}`));
   if (saved) {
-    children.push(node("p", {}, flow.provider === "antigravity" ? "账号已自动导入并启用路由；可以在 Antigravity 账号页面调整并发、RPM 和代理。" : "现在可以在列表中选择这份 OAuth，用于替换已有账号的登录。"),
+    children.push(node("p", {}, "现在可以在列表中选择这份 OAuth，用于替换已有账号的登录。"),
       node("div", { className: "mono" }, `OAuth ${flow.id}`),
       node("div", { className: "dialog-actions" }, node("button", { onclick: closeDialog }, "完成"),
         node("button", { className: "primary", onclick: () => {
@@ -342,7 +294,7 @@ function showLogin(flow) {
 async function updateLogin(flow) {
   state.login = flow;
   if (flow.phase === "saved") {
-    sessionStorage.removeItem("oauth_login_id"); state.login = null; showLogin(flow); notice(flow.provider === "antigravity" ? "Antigravity 登录成功，账号已自动导入并启用路由。" : `${names[flow.provider]} 登录成功，OAuth 已保存为未绑定账号。`, "success"); await load();
+    sessionStorage.removeItem("oauth_login_id"); state.login = null; showLogin(flow); notice(`${names[flow.provider]} 登录成功，OAuth 已保存为未绑定账号。`, "success"); await load();
     const session = state.sessions.find((s) => s.id === flow.id); if (session) { await post(`/api/sessions/${session.id}/refresh`, { provider: session.provider }).catch(() => {}); await load(); }
   } else if (flow.phase === "error") { sessionStorage.removeItem("oauth_login_id"); showLogin(flow); }
   else if (!$("dialog").open || flow.phase !== $("dialog").dataset.phase || flow.id !== $("dialog").dataset.loginId) showLogin(flow);

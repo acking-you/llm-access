@@ -61,7 +61,7 @@ mod tests {
             hit_key: "hit".to_string(),
             session_key: "session".to_string(),
             session_id: "sid".to_string(),
-            provider: "codex".to_string(),
+            provider: "kiro".to_string(),
             key_id: "key".to_string(),
             key_name: "Key".to_string(),
             matched_keyword: keyword.to_string(),

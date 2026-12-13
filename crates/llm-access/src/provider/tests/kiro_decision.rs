@@ -1,9 +1,10 @@
 use serde_json::Value;
 
-// Decision policies share execution/accounting without sharing verdict semantics.
+// Decision policies share execution/accounting without sharing verdict
+// semantics.
 use super::{
     super::{
-        codex_content_review::CodexContentReviewPolicy,
+        content_review::ContentReviewPolicy,
         kiro_decision::{
             accounting, AttemptUsage, DecisionClient, DecisionError, DecisionPolicy, DecisionUsage,
             MODEL,
@@ -39,7 +40,6 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
         .expect("Kiro environment");
     let (route, _) = super::kiro_safeguards_live::live_route();
     let store: Arc<dyn ProviderRouteStore> = Arc::new(StaticRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_route: route.clone(),
     });
     let auth_ready = crate::kiro_refresh::ensure_context_for_route(&route, store.as_ref(), false)
@@ -160,7 +160,7 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
 #[ignore = "requires a live Kiro account via an inherited configuration FD and incurs upstream \
             credits"]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
-async fn live_codex_content_policy_keeps_decision_invariant() {
+async fn live_kiro_content_policy_keeps_decision_invariant() {
     use super::super::structured_review::ReviewTranscript;
 
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
@@ -168,7 +168,6 @@ async fn live_codex_content_policy_keeps_decision_invariant() {
         .expect("Kiro environment");
     let (route, _) = super::kiro_safeguards_live::live_route();
     let store: Arc<dyn ProviderRouteStore> = Arc::new(StaticRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_route: route.clone(),
     });
     assert!(crate::kiro_refresh::ensure_context_for_route(&route, store.as_ref(), false)
@@ -200,18 +199,18 @@ async fn live_codex_content_policy_keeps_decision_invariant() {
         .to_string();
         let mut usage = DecisionUsage::default();
         let result = client
-            .decide(&CodexContentReviewPolicy, &evidence, &mut usage)
+            .decide(&ContentReviewPolicy, &evidence, &mut usage)
             .await;
         let diagnostics = result
             .as_ref()
             .ok()
-            .map(|decision| CodexContentReviewPolicy.decision_diagnostics(decision));
+            .map(|decision| ContentReviewPolicy.decision_diagnostics(decision));
         let actual = diagnostics
             .as_ref()
             .and_then(|value| value["review_action"].as_str());
         let error = result.as_ref().err().map(|error| format!("{:?}", error));
         println!(
-            "LIVE_CODEX_REVIEW case={name} expected={expected} actual={actual:?} error={error:?} \
+            "LIVE_KIRO_CONTENT_REVIEW case={name} expected={expected} actual={actual:?} error={error:?} \
              attempts={} upstream_called={} usage_complete={}",
             usage.attempts.len(),
             usage
@@ -222,7 +221,7 @@ async fn live_codex_content_policy_keeps_decision_invariant() {
         );
         if let Some(attempt) = usage.attempts.last() {
             println!(
-                "LIVE_CODEX_REVIEW transport status={} failure={:?} token_source={}",
+                "LIVE_KIRO_CONTENT_REVIEW transport status={} failure={:?} token_source={}",
                 attempt.status_code, attempt.failure_kind, attempt.token_source
             );
         }
@@ -534,7 +533,6 @@ async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() 
         let mut b = kiro_route_for_account("decision-b", "decision-b");
         b.profile_arn = Some("fixture-profile-b".into());
         let store = StaticMultiKiroRouteStore {
-            codex_route: codex_route_for_account("unused", "unused"),
             kiro_routes: vec![a.clone(), alias.clone(), b.clone()],
         };
         b.auth_json.clear();
@@ -619,7 +617,6 @@ async fn decision_pool_cancellation_retains_fallback_usage_and_releases_lease() 
     let a = kiro_route_for_account("cancel-a", "cancel-a");
     let b = kiro_route_for_account("cancel-b", "cancel-b");
     let store = StaticMultiKiroRouteStore {
-        codex_route: codex_route_for_account("unused", "unused"),
         kiro_routes: vec![a.clone(), b.clone()],
     };
     let pool = DecisionPool {

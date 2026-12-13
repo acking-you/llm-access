@@ -1,4 +1,4 @@
-//! Codex/Kiro model-catalog and cross-provider token-price administration.
+//! Kiro model-catalog and cross-provider token-price administration.
 
 use super::*;
 use crate::model_catalog_sync::{self, ModelCatalogSyncError};
@@ -28,46 +28,7 @@ impl ModelCatalogSyncQuery {
     }
 }
 
-pub(crate) async fn get_admin_codex_model_catalog(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = ensure_admin_access(&headers) {
-        return response.into_response();
-    }
-    match model_catalog_sync::codex_model_catalog_view(state.admin_model_catalog_store.as_ref())
-        .await
-    {
-        Ok(view) => Json(view).into_response(),
-        Err(err) => {
-            tracing::error!(error = %format!("{err:#}"), "failed to load the Codex model catalog");
-            internal_error("Failed to load the Codex model catalog").into_response()
-        },
-    }
-}
 
-pub(crate) async fn sync_admin_codex_model_catalog(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-    Query(query): Query<ModelCatalogSyncQuery>,
-) -> Response {
-    if let Err(response) = ensure_admin_access(&headers) {
-        return response.into_response();
-    }
-    let outcome =
-        match model_catalog_sync::sync_codex_model_catalog(&state, query.account_name()).await {
-            Ok(outcome) => outcome,
-            Err(err) => return model_catalog_sync_error(err).into_response(),
-        };
-    match model_catalog_sync::codex_model_catalog_view(state.admin_model_catalog_store.as_ref())
-        .await
-    {
-        Ok(catalog) => {
-            Json(serde_json::json!({ "result": outcome, "catalog": catalog })).into_response()
-        },
-        Err(_) => internal_error("Failed to load the Codex model catalog").into_response(),
-    }
-}
 
 pub(crate) async fn get_admin_kiro_model_catalog(
     State(state): State<HttpState>,
@@ -456,9 +417,14 @@ fn normalize_admin_kiro_system_prompt_token_offset(value: u64) -> Result<u64, Ad
 
 
 pub(crate) fn normalize_model_price_provider(value: &str) -> Result<ProviderType, AdminHttpError> {
-    ProviderType::from_storage_str(value.trim()).ok_or_else(|| {
-        bad_request("provider_type must be `codex`, `kiro`, `cursor`, `antigravity`, or `opencode`")
-    })
+    match ProviderType::from_storage_str(value.trim()) {
+        Some(active @ (ProviderType::Kiro | ProviderType::Cursor | ProviderType::Opencode)) => {
+            Ok(active)
+        },
+        Some(ProviderType::Codex | ProviderType::Antigravity) | None => {
+            Err(bad_request("provider_type must be `kiro`, `cursor` or `opencode`"))
+        },
+    }
 }
 
 pub(crate) fn normalize_model_price_model(value: &str) -> Result<String, AdminHttpError> {

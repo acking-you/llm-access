@@ -1,3 +1,4 @@
+import { useConsoleLoad } from "../use-console-load";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { gatewayApi } from "../gateway-api";
 import type { JsonObject } from "../model";
@@ -78,17 +79,12 @@ export function MonitorPage() {
   const [traffic, setTraffic] = useState<JsonObject>({});
   const [dispatchCache, setDispatchCache] = useState<JsonObject>({});
   const [dispatchLoading, setDispatchLoading] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const fetchMetrics = useCallback((signal: AbortSignal) => {
     const endMs = Date.now();
     const span = WINDOWS[windowKey] ?? WINDOWS["1h"];
     const bucketMs = Math.max(60_000, Math.floor(span / 48));
-    const results = await Promise.allSettled([
-      gatewayApi.metrics(provider, source, windowKey),
+    return Promise.allSettled([
+      gatewayApi.metrics(provider, source, windowKey, signal),
       gatewayApi.proxyTraffic({
         providerType: provider,
         source,
@@ -96,17 +92,17 @@ export function MonitorPage() {
         endMs,
         bucketMs,
         proxyConfigId: proxyConfigId.trim() || undefined,
-      }),
+      }, signal),
     ]);
-    if (results[0].status === "fulfilled") setMetrics(results[0].value);
-    if (results[1].status === "fulfilled") setTraffic(results[1].value);
-    const errors = results.filter((result) => result.status === "rejected");
-    if (errors.length > 0) {
-      const first = errors[0] as PromiseRejectedResult;
-      setError(first.reason instanceof Error ? first.reason.message : String(first.reason));
-    }
-    setLoading(false);
   }, [provider, proxyConfigId, source, windowKey]);
+
+  const applyMetrics = useCallback((results: PromiseSettledResult<JsonObject>[]) => {
+    setMetrics(results[0].status === "fulfilled" ? results[0].value : {});
+    setTraffic(results[1].status === "fulfilled" ? results[1].value : {});
+    const failure = results.find(item => item.status === "rejected");
+    if (failure) throw failure.reason;
+  }, []);
+  const { load, loading, error, setError } = useConsoleLoad(fetchMetrics, applyMetrics);
 
   const loadDispatchCache = useCallback(async () => {
     setDispatchLoading(true);
@@ -119,7 +115,6 @@ export function MonitorPage() {
     }
   }, []);
 
-  useEffect(() => void load(), [load]);
   useEffect(() => {
     const timer = window.setInterval(() => void load(), 15_000);
     return () => window.clearInterval(timer);
@@ -186,7 +181,7 @@ export function MonitorPage() {
             ))}
           </div>
         </div>
-        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="codex">Codex</option><option value="kiro">Kiro</option><option value="cursor">Cursor</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option></select></label>
+        <label className="console-compact-field"><span>Provider</span><select value={provider} onChange={(event) => setProvider(event.target.value)}><option value="all">全部</option><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></label>
         <label className="console-compact-field"><span>Source</span><select value={source} onChange={(event) => setSource(event.target.value)}><option value="all">全部</option><option value="journal">Journal</option><option value="analytics">Analytics</option></select></label>
         <label className="console-compact-field"><span>Proxy ID</span><input value={proxyConfigId} onChange={(event) => setProxyConfigId(event.target.value)} placeholder="全部出口" /></label>
       </Toolbar>
@@ -310,12 +305,10 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
     ["Key 路由对象", "key_bytes"],
     ["Key hash 索引", "key_hash_index_bytes"],
     ["Kiro 账号视图", "kiro_account_bytes"],
-    ["Codex 账号视图", "codex_account_bytes"],
     ["账号组", "group_bytes"],
     ["Anthropic channels", "anthropic_channel_bytes"],
     ["Tombstones", "tombstone_bytes"],
     ["Runtime config", "runtime_bytes"],
-    ["Codex rate limit", "codex_rate_limit_bytes"],
     ["Replica 固定结构", "base_bytes"],
   ].map(([label, key]) => ({ label, bytes: numberValue(memory[key]) }));
   const resolveLayers = listAt(stats, "resolve_layers");
@@ -417,11 +410,11 @@ function DispatchCachePanel(props: { payload: JsonObject; loading: boolean; onRe
           <KeyValueGrid
             items={[
               { label: "Pinned", value: text(algorithm.pinned, "key_hashes") },
-              { label: "可淘汰", value: Array.isArray(algorithm.evicts) ? algorithm.evicts.join(" / ") : "kiro_token / codex_token / kiro_view / codex_view" },
+              { label: "可淘汰", value: Array.isArray(algorithm.evicts) ? algorithm.evicts.join(" / ") : "kiro_token / kiro_view" },
               { label: "上次淘汰", value: text(algorithm.last_evicted_kind ?? stats.last_evicted_kind, "—") },
               { label: "淘汰原因", value: text(algorithm.last_eviction_reason ?? stats.last_eviction_reason, "—") },
               { label: "淘汰时间", value: formatTime(algorithm.last_eviction_at_ms ?? stats.last_eviction_at_ms) },
-              { label: "keys / kiro / codex / tokens", value: `${compactNumber(stats.keys)} / ${compactNumber(stats.kiro_accounts)} / ${compactNumber(stats.codex_accounts)} / ${compactNumber(stats.tokens)}` },
+              { label: "keys / kiro / tokens", value: `${compactNumber(stats.keys)} / ${compactNumber(stats.kiro_accounts)} / ${compactNumber(stats.tokens)}` },
             ]}
           />
         </Panel>

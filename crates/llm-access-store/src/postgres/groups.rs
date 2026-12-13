@@ -1,10 +1,9 @@
 //! Account-group row reads + the `AdminAccountGroupStore` impl.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
-    self as core_store, AdminAccountGroup, AdminAccountGroupOption, AdminAccountGroupPatch,
-    AdminAccountGroupStore, AdminPageRequest, NewAdminAccountGroup,
+    self as core_store, native::AdminAccountGroupStore, AdminAccountGroup, AdminAccountGroupOption,
+    AdminAccountGroupPatch, AdminPageRequest, NewAdminAccountGroup,
 };
 
 use super::{decode::decode_admin_account_group_row, PostgresControlRepository};
@@ -96,7 +95,6 @@ impl PostgresControlRepository {
         row.map(decode_admin_account_group_row).transpose()
     }
 }
-#[async_trait]
 impl AdminAccountGroupStore for PostgresControlRepository {
     async fn list_admin_account_groups(
         &self,

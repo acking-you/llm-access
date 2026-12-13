@@ -1,6 +1,6 @@
 # Usage memory bounds and crash recovery
 
-The API, Cursor, and Antigravity data planes share the usage writer. Its flush
+The API, Cursor, and OpenCode data planes share the usage writer. Its flush
 triggers remain independently configurable: 15 seconds, 256 events, or 8 MiB by
 default. Reaching any trigger writes a batch. The byte budget covers accepted
 records, including the batch currently being written. One oversized event can
@@ -68,7 +68,7 @@ work detached by dropping a response body.
 HTTP 429 and 503 usage records retain status, error reason, routing, timing, and
 billing counters, but no request, last-message, response, or error body. This
 policy overrides full request logging and applies before completion queuing and
-journal byte accounting, including intermediate Codex fallback attempts.
+journal byte accounting, including intermediate Kiro fallback attempts.
 Authentication and quota failures (401/402 or explicit provider machine codes)
 also omit request bodies; their upstream error remains available. Successful
 requests and request-dependent validation/moderation failures keep their existing
@@ -103,7 +103,7 @@ original accounting may already have been applied under older batch IDs.
 
 ## Release ordering
 
-Deploy the V2-capable usage worker **before** upgrading any API/Cursor/Antigravity
+Deploy the V2-capable usage worker **before** upgrading any API/Cursor/OpenCode
 producer. It can consume existing V1 files. Old workers reject V2 magic and must
 not be used while V2 files remain pending. Keep a V2-capable worker during a
 producer rollback and drain its pending journals before downgrading that worker.

@@ -32,7 +32,6 @@ async fn rejects_invalid_documents_before_upstream_even_without_strict_validatio
                 let mut route = static_kiro_route();
                 route.request_validation_enabled = validation;
                 let routes = Arc::new(StaticRouteStore {
-                    codex_route: codex_route_for_account("codex-a", "upstream-token"),
                     kiro_route: route,
                 });
                 let store = Arc::new(RecordingControlStore::default());

@@ -1,15 +1,10 @@
-//! Ordered model failover before any thinking, text, or tool output is sent.
-//! Attempts share invocation identity. The outer Codex recorder consolidates
-//! source observations while managed providers retain their actual cost
-//! records.
-
+//! Per-invocation retry and failover across configured moderation targets.
 use super::*;
 
 const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 struct Chain {
-    graph_enabled: bool,
     continue_after_stream_failure: bool,
     node_attempt: u8,
     managed_index: usize,
@@ -30,15 +25,6 @@ struct Chain {
 }
 
 impl Chain {
-    fn review_deadline(&self) -> Option<tokio::time::Instant> {
-        self.input
-            .usage_meta
-            .structured_review_context
-            .as_ref()
-            .and_then(|context| context.node_timeout)
-            .map(|timeout| self.node_started + timeout)
-    }
-
     fn new(mut input: ModerationFallbackInput) -> Self {
         let diagnostics: Value = input
             .usage_meta
@@ -49,7 +35,6 @@ impl Chain {
         let last_compatible_failure = [
             "request_chain_previous_failure",
             "graph_previous_failure",
-            "codex_primary_failure",
             "kiro_primary_failure",
         ]
         .into_iter()
@@ -60,12 +45,11 @@ impl Chain {
                 .filter(|status| (400..=599).contains(status))? as u16;
             Some((status, failure["usage_event_id"].as_str()?.to_owned()))
         });
-        let graph_enabled = input.config.graph.is_some();
         // The resolved plan is the only routing state needed during dispatch.
         // Drop the full model catalog before cloning the per-attempt input.
         let continue_after_stream_failure = input
             .key
-            .codex_fallback
+            .fallback
             .graph
             .take()
             .is_none_or(|graph| graph.continue_after_stream_failure);
@@ -86,7 +70,6 @@ impl Chain {
             .collect()
         });
         Self {
-            graph_enabled,
             continue_after_stream_failure,
             node_attempt: 0,
             managed_index: 0,
@@ -181,26 +164,6 @@ impl Chain {
         let resolved = &self.targets[self.active_index];
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
-        // One Antigravity account owns independent model allowances. Give its
-        // data plane the contiguous, key-authorized chain so it can select the
-        // funded model before dispatch and avoid retrying account/model pairs.
-        let mut group_end = self.active_index + 1;
-        if !self.graph_enabled
-            && self.review_deadline().is_none()
-            && self.input.key.codex_fallback.enabled
-            && target.provider_type == "antigravity"
-        {
-            while let Some(next) = self.targets.get(group_end) {
-                let next = &next.target;
-                if next.provider_type != target.provider_type
-                    || next.base_url != target.base_url
-                    || next.api_key != target.api_key
-                {
-                    break;
-                }
-                group_end += 1;
-            }
-        }
         let mut input = self.input.clone();
         let mut node = self.targets[self.active_index].node.clone();
         if let Some(node) = &mut node {
@@ -217,7 +180,7 @@ impl Chain {
                 }
             }
             if let Some(seconds) = node.policy.headers_timeout_seconds {
-                input.key.codex_fallback.first_output_timeout_seconds = Some(seconds);
+                input.key.fallback.first_output_timeout_seconds = Some(seconds);
             }
             merge_routing_diagnostics_json(&mut input.usage_meta, &json!({"fallback_graph": {
                 "stage_id":node.stage_id, "node_id":node.node_id, "node_name":node.name,
@@ -237,10 +200,7 @@ impl Chain {
             api_key: target.api_key.clone(),
             model: target.model.clone(),
             provider_type: target.provider_type.clone(),
-            additional_targets: self.targets[self.active_index + 1..group_end]
-                .iter()
-                .map(|entry| entry.target.clone())
-                .collect(),
+            additional_targets:Vec::new(),
         };
         if let Some(mut chain) = input
             .usage_meta
@@ -249,7 +209,7 @@ impl Chain {
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|diag| {
                 serde_json::from_value::<llm_access_core::usage::UsageRequestChain>(
-                    diag["codex_request_chain"].clone(),
+                    diag["request_chain"].clone(),
                 )
                 .ok()
             })
@@ -265,7 +225,7 @@ impl Chain {
                 .cloned();
             merge_routing_diagnostics_json(
                 &mut input.usage_meta,
-                &json!({"codex_request_chain":chain}).to_string(),
+                &json!({"request_chain":chain}).to_string(),
             );
         }
         self.executed_attempts += 1;
@@ -281,7 +241,7 @@ impl Chain {
         }
         trace.invocation_id.clone_from(&self.invocation_id);
         if retry.is_none() {
-            self.next_index = group_end;
+            self.next_index=self.active_index+1;
         }
         merge_routing_diagnostics_json(
             &mut input.usage_meta,
@@ -292,7 +252,7 @@ impl Chain {
                     "account_model_chain": std::iter::once(target.model.clone()).chain(input.config.additional_targets.iter().map(|target| target.model.clone())).collect::<Vec<_>>(),
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,
-                    "first_output_timeout_seconds": input.key.codex_fallback.first_output_timeout_seconds,
+                    "first_output_timeout_seconds": input.key.fallback.first_output_timeout_seconds,
                     "first_output_timeout_scope": "account_upstream_http_headers",
                     "speculative_buffer_limit_bytes": MAX_PRELUDE_BYTES,
                 }
@@ -300,33 +260,7 @@ impl Chain {
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        if let Some(deadline) = self.review_deadline() {
-            // Keep the entire buffered exchange inside the deadline, including
-            // body conversion and managed account selection. Retries/routes
-            // within this node reuse node_started instead of resetting it.
-            match tokio::time::timeout_at(
-                deadline,
-                dispatch_fallback_attempt(input.clone(), trace.clone()),
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(_) => {
-                    let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
-                    fallback_preflight_failure(
-                        &mut input,
-                        protocol,
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "Review node total deadline exceeded",
-                        "review_node_timeout",
-                        &trace,
-                    )
-                    .await
-                },
-            }
-        } else {
             dispatch_fallback_attempt(input, trace).await
-        }
     }
 
     fn failed(
@@ -357,15 +291,6 @@ impl Chain {
             "node_attempt": self.node_attempt + 1,
             "managed_route_id": managed_route.map(|route| &route.id),
         }));
-        if self
-            .review_deadline()
-            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-        {
-            // A spent review budget always advances to the next node, even if
-            // the node's ordinary inference policy retries or stops on 504.
-            self.next_managed_route = false;
-            return;
-        }
         if self.input.provider_type == ProviderType::Kiro
             && !super::super::request_fallback::kiro::allows_failure(status, &message)
         {
@@ -373,12 +298,6 @@ impl Chain {
             if let Some(stopped) = &self.input.config.stopped {
                 stopped.store(true, std::sync::atomic::Ordering::Release);
             }
-            return;
-        }
-        if self.input.provider_type == ProviderType::Codex && status == 403 {
-            // Both inference and the dedicated review Key must leave a
-            // forbidden upstream node, regardless of its retry/status lists.
-            self.next_managed_route = false;
             return;
         }
         if let Some(node) = &self.targets[self.active_index].node {
@@ -395,7 +314,6 @@ impl Chain {
                 .max(retry_after.unwrap_or_default());
                 let at = tokio::time::Instant::now() + delay.min(Duration::from_secs(3600));
                 if delay <= Duration::from_secs(3600)
-                    && self.review_deadline().is_none_or(|deadline| at < deadline)
                     && policy
                         .total_timeout_seconds
                         .is_none_or(|seconds| at < self.node_started + Duration::from_secs(seconds))
@@ -677,14 +595,14 @@ mod tests {
             "nodes":(0..4).map(|node| json!({"id":format!("node-{stage}-{node}"),"provider_type":"cursor","models":models})).collect::<Vec<_>>()
         })).collect();
         let mut key = test_key();
-        key.codex_fallback.graph = Some(
+        key.fallback.graph = Some(
             serde_json::from_value(
                 json!({"entry":"stage-0","continue_after_stream_failure":false,"stages":stages}),
             )
             .expect("graph fixture"),
         );
-        key.codex_fallback.targets.clear();
-        key.codex_fallback
+        key.fallback.targets.clear();
+        key.fallback
             .graph
             .as_ref()
             .expect("graph")
@@ -696,14 +614,13 @@ mod tests {
         ModerationFallbackInput {
             key,
             config,
-            provider_type: ProviderType::Codex,
+            provider_type: ProviderType::Opencode,
             endpoint: "/v1/responses".into(),
             query: None,
             original_model: Some("model-0".into()),
             request_headers: HeaderMap::new(),
             client_body: Bytes::new(),
             body: Bytes::new(),
-            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             capture_success_details: false,
             permit: Arc::new(
                 limiter
@@ -722,9 +639,8 @@ mod tests {
         let chain = Chain::new(catalog_input());
         assert_eq!(chain.targets.len(), 64);
         assert!(chain.input.config.graph.is_none());
-        assert!(chain.input.key.codex_fallback.graph.is_none());
+        assert!(chain.input.key.fallback.graph.is_none());
         assert!(!chain.continue_after_stream_failure);
-        assert!(chain.graph_enabled);
     }
 
     #[test]
@@ -734,7 +650,7 @@ mod tests {
         {
             let mut input = catalog_input();
             input.provider_type = ProviderType::Kiro;
-            input.key.codex_fallback.enabled = false;
+            input.key.fallback.enabled = false;
             let mut chain = Chain::new(input);
             chain.next_index = 1;
             chain.trace = Some(new_moderation_fallback_trace(&chain.input));
@@ -791,7 +707,7 @@ mod tests {
         }
     }
 
-    const MODELS: [&str; 3] = ["grok-4.7", "gemini-3.8-flash-tiered", "claude-sonnet-4-6"];
+    const MODELS: [&str; 3] = ["grok-4.7", "grok-4.6", "claude-sonnet-4-6"];
 
     #[derive(Clone)]
     enum Reply {
@@ -809,7 +725,6 @@ mod tests {
         SlowHeaders,
         ThinkingOnly,
         HeartbeatOnly,
-        ChatHeartbeatOnly,
         SlowFirstPacket,
         TextThenSlowEnd,
         IntermediateCursor,
@@ -851,11 +766,10 @@ mod tests {
             Reply::ThinkingOnly
                 | Reply::TextThenSlowEnd
                 | Reply::HeartbeatOnly
-                | Reply::ChatHeartbeatOnly
                 | Reply::SlowFirstPacket
         ) {
-            let text_first = matches!(reply, Reply::TextThenSlowEnd | Reply::ChatHeartbeatOnly);
-            let heartbeat_only = matches!(reply, Reply::HeartbeatOnly | Reply::ChatHeartbeatOnly);
+            let text_first = matches!(reply, Reply::TextThenSlowEnd);
+            let heartbeat_only = matches!(reply, Reply::HeartbeatOnly);
             let slow_first = matches!(reply, Reply::SlowFirstPacket);
             let responses = state.responses;
             let frames = stream! {
@@ -1058,19 +972,6 @@ mod tests {
         consume: bool,
         key_route: bool,
     ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
-        exercise_route_grouped(replies, responses, streaming, consume, key_route, false).await
-    }
-
-    async fn exercise_route_grouped(
-        replies: Vec<Reply>,
-        responses: bool,
-        streaming: bool,
-        consume: bool,
-        key_route: bool,
-        grouped: bool,
-    ) -> (StatusCode, HeaderMap, String, Vec<Value>, Vec<UsageEvent>) {
-        let chat = matches!(replies.first(), Some(Reply::ChatHeartbeatOnly));
-        let intermediate_cursor = matches!(replies.get(1), Some(Reply::IntermediateCursor));
         let short_deadline = replies.iter().any(|reply| {
             matches!(
                 reply,
@@ -1078,7 +979,6 @@ mod tests {
                     | Reply::ThinkingOnly
                     | Reply::TextThenSlowEnd
                     | Reply::HeartbeatOnly
-                    | Reply::ChatHeartbeatOnly
                     | Reply::SlowFirstPacket
             )
         });
@@ -1110,9 +1010,7 @@ mod tests {
         let permit = limiter
             .try_acquire("chain".into(), None, None)
             .expect("valid fallback chain fixture");
-        let endpoint = if chat {
-            "/v1/chat/completions"
-        } else if responses {
+        let endpoint = if responses {
             "/v1/responses"
         } else {
             "/v1/messages"
@@ -1125,40 +1023,28 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, model)| ModerationFallbackTarget {
-                    provider_type: if intermediate_cursor && index == 0 {
-                        "cursor"
-                    } else {
-                        "antigravity"
-                    }
-                    .into(),
+                    provider_type:"cursor".into(),
                     base_url: url.clone(),
-                    api_key: format!("antigravity-secret-{}", if grouped { 0 } else { index }),
+                    api_key: format!("secondary-secret-{index}"),
                     model: (*model).into(),
                 })
                 .collect(),
             ..Default::default()
         };
         let mut key = test_key();
-        key.codex_fallback.enabled = key_route;
+        key.fallback.enabled = key_route;
         if short_deadline {
-            key.codex_fallback.first_output_timeout_seconds = Some(1);
+            key.fallback.first_output_timeout_seconds = Some(1);
         }
         let response = dispatch(ModerationFallbackInput {
             key,
-            provider_type: if responses { ProviderType::Codex } else { ProviderType::Kiro },
+            provider_type: if responses { ProviderType::Opencode } else { ProviderType::Kiro },
             endpoint: endpoint.into(),
             query: None,
             original_model: Some("original".into()),
             request_headers: HeaderMap::new(),
             client_body: body.clone(),
             body: body.clone(),
-            response_adapter: if chat {
-                ModerationFallbackResponseAdapter::ResponsesToChat {
-                    tool_name_restore_map: BTreeMap::new(),
-                }
-            } else {
-                ModerationFallbackResponseAdapter::Passthrough
-            },
             config: ModerationFallbackConfig::from(&config),
             capture_success_details: false,
             permit: Arc::new(permit),
@@ -1211,19 +1097,14 @@ mod tests {
             let secret = if index == 0 {
                 "Bearer first-secret".to_owned()
             } else {
-                format!("Bearer antigravity-secret-{}", if grouped { 0 } else { index - 1 })
+                format!("Bearer secondary-secret-{}",index-1)
             };
             assert_eq!(headers[header::AUTHORIZATION], secret);
-            if key_route && (index == 0 || (intermediate_cursor && index == 1)) {
+            if key_route {
                 assert_eq!(
                     headers["x-llm-access-upstream-headers-timeout-ms"],
                     if short_deadline { "1000" } else { "10000" }
                 );
-            }
-            if grouped && index == 1 {
-                assert_eq!(headers["x-llm-access-account-models"], "[\"claude-sonnet-4-6\"]");
-            } else {
-                assert!(!headers.contains_key("x-llm-access-account-models"));
             }
             let current = headers[MODERATION_FALLBACK_INVOCATION_HEADER]
                 .to_str()
@@ -1327,22 +1208,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn upstream_heartbeat_disarms_deadline_even_when_chat_adapter_yields_nothing() {
-        let (status, _, body, requests, events) = exercise_route(
-            vec![Reply::ChatHeartbeatOnly, Reply::Success, Reply::Success],
-            true,
-            true,
-            true,
-            true,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(requests.len(), 1, "internal upstream heartbeat must count");
-        assert!(body.contains("early text"));
-        assert!(body.contains("[DONE]"));
-        assert!(events.iter().all(|event| event.status_code == 200));
-    }
 
     #[tokio::test]
     async fn large_reasoning_streams_without_a_prelude_limit_or_fallback() {
@@ -1379,7 +1244,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn text_commits_before_deadline_and_final_antigravity_has_no_deadline() {
+    async fn text_commits_before_deadline_and_keeps_the_stream_open() {
         for replies in [vec![Reply::TextThenSlowEnd, Reply::Success, Reply::Success], vec![
             Reply::Http(429),
             Reply::ThinkingOnly,
@@ -1392,24 +1257,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn same_antigravity_channel_receives_one_authorized_account_model_chain() {
-        for stream in [false, true] {
-            let (status, _, _, requests, events) = exercise_route_grouped(
-                vec![Reply::Http(429), Reply::Success, Reply::Http(500)],
-                true,
-                stream,
-                true,
-                true,
-                true,
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1]["model"], MODELS[1]);
-            assert_eq!(events.len(), 2);
-        }
-    }
 
     #[tokio::test]
     async fn http_quota_and_provider_errors_visit_targets_in_order() {
@@ -1437,11 +1284,7 @@ mod tests {
                 assert_eq!(success.mapped_model.as_deref(), Some(MODELS[successful]));
                 assert_eq!(
                     success.account_name.as_deref(),
-                    Some(if successful == 0 {
-                        "moderation-fallback/cursor"
-                    } else {
-                        "moderation-fallback/antigravity"
-                    })
+                    Some("moderation-fallback/cursor")
                 );
                 assert_eq!(success.input_uncached_tokens, 11);
                 assert_eq!(success.output_tokens, 5);

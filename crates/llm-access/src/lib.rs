@@ -6,16 +6,13 @@ mod admin;
 pub mod allocator;
 mod anthropic_upstream_probe;
 pub mod cluster;
-mod codex_refresh;
-mod codex_reset_credit;
-mod codex_status;
 /// Command-line and environment configuration.
 pub mod config;
 mod email;
 mod fallback_service;
-mod geoip;
 /// Shared early inference admission across API and Cursor/Grok.
-pub mod global_request_limiter;
+pub use llm_access_admission::global_request_limiter;
+use llm_access_geoip as geoip;
 #[cfg(feature = "cursor-providers")]
 pub mod grok_reset_credit;
 /// Local Kiro endpoints.
@@ -39,7 +36,6 @@ mod process_memory;
 /// Provider request entrypoints.
 pub mod provider;
 mod public;
-mod refresh_scheduler;
 mod request_context;
 pub mod rollup_backlog;
 /// LLM-owned route classification.
@@ -50,40 +46,34 @@ mod submission;
 mod support;
 /// Usage-event helpers.
 pub mod usage;
-mod usage_admission;
+use llm_access_admission::usage_admission;
 mod usage_budget;
 /// Shared producer-side usage journal used by every llm-access data plane.
-pub mod usage_journal;
+pub use llm_usage_journal::sink as usage_journal;
 pub mod usage_query;
 mod usage_retention;
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 pub mod usage_worker;
 
-#[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+#[cfg(feature = "duckdb-runtime")]
 use std::sync::RwLock;
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Context;
 use axum::{
     body::Body,
-    extract::{ws::WebSocketUpgrade, State},
-    http::{HeaderMap, HeaderValue, Request, Uri},
+    extract::State,
+    http::{HeaderValue, Request},
     middleware,
     response::Response,
-    routing::{any, delete, get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use config::{CliCommand, ServeConfig, StorageConfig};
-use llm_access_codex_image::{
-    dispatch::ImageGatewayMode,
-    gateway::{CodexImageGateway, CodexImageGatewayConfig},
-    logging::ImageLogWriter,
-};
 use llm_access_core::store::{
-    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-    AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-    AdminModerationStore, AdminProxyStore, AdminReviewQueueStore, CodexResetCreditStore,
-    ManagedAccountStore, PublicAccessStore, PublicCommunityStore, PublicStatusStore,
+    AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore, AdminConfigStore,
+    AdminKeyStore, AdminKiroAccountStore, AdminModerationStore, AdminProxyStore,
+    AdminReviewQueueStore, ManagedAccountStore, PublicAccessStore, PublicCommunityStore,
     PublicSubmissionStore, PublicUsageStore,
 };
 use moderation::ModerationGate;
@@ -91,8 +81,6 @@ use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 
-#[cfg(test)]
-pub(crate) static CODEX_UPSTREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 pub(crate) static KIRO_UPSTREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -100,7 +88,6 @@ pub(crate) static KIRO_UPSTREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mute
 #[derive(Clone)]
 struct HttpState {
     provider_state: provider::ProviderState,
-    codex_image_gateway: Arc<CodexImageGateway>,
     cluster_state: Option<Arc<crate::cluster::ClusterRuntimeState>>,
     geoip: geoip::GeoIpResolver,
     request_activity: Arc<activity::RequestActivityTracker>,
@@ -109,7 +96,6 @@ struct HttpState {
     admin_account_group_store: Arc<dyn AdminAccountGroupStore>,
     admin_account_usage_store: Arc<dyn AdminAccountUsageStore>,
     admin_proxy_store: Arc<dyn AdminProxyStore>,
-    admin_codex_account_store: Arc<dyn AdminCodexAccountStore>,
     admin_kiro_account_store: Arc<dyn AdminKiroAccountStore>,
     admin_kiro_model_store: Arc<dyn llm_access_core::store::AdminKiroModelStore>,
     kiro_model_registry: Arc<kiro_models::KiroModelRegistry>,
@@ -118,18 +104,16 @@ struct HttpState {
     admin_moderation_store: Arc<dyn AdminModerationStore>,
     moderation_gate: Arc<ModerationGate>,
     admin_review_queue_store: Arc<dyn AdminReviewQueueStore>,
-    codex_reset_credit_store: Arc<dyn CodexResetCreditStore>,
     public_access_store: Arc<dyn PublicAccessStore>,
     public_community_store: Arc<dyn PublicCommunityStore>,
     public_usage_store: Arc<dyn PublicUsageStore>,
     usage_journal_dir: Option<PathBuf>,
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     usage_journal_sink: Option<Arc<usage_journal::JournalUsageEventSink>>,
     admin_usage_query_gate: Arc<Semaphore>,
     admin_usage_http_client: reqwest::Client,
     public_submission_store: Arc<dyn PublicSubmissionStore>,
     public_submit_guard: Arc<submission::PublicSubmitGuard>,
-    public_status_store: Arc<dyn PublicStatusStore>,
     email_notifier: Option<Arc<email::EmailNotifier>>,
 }
 
@@ -228,13 +212,6 @@ pub fn cursor_admin_router(state: ManagedAccountAdminState) -> Router {
     admin::cursor_admin_router(state)
 }
 
-/// Build the Antigravity account administration router.  It intentionally
-/// uses the scoped managed account store and shared policy implementation while
-/// exposing a provider-specific namespace for the standalone Antigravity
-/// binary.
-pub fn antigravity_admin_router(state: ManagedAccountAdminState) -> Router {
-    admin::antigravity_admin_router(state)
-}
 
 /// Build the scoped OpenCode key, account, group and usage admin surface.
 pub fn opencode_admin_router(state: ManagedAccountAdminState) -> Router {
@@ -287,7 +264,7 @@ pub fn bootstrap_usage_worker_storage(config: &StorageConfig) -> anyhow::Result<
 /// Initialize llm-access storage paths, including analytics storage.
 pub fn bootstrap_storage(config: &StorageConfig) -> anyhow::Result<()> {
     bootstrap_api_storage(config)?;
-    #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+    #[cfg(feature = "duckdb-runtime")]
     if let Some(tiered) = &config.duckdb_tiered {
         let database_url =
             std::env::var(&config.control_store.database_url_env).with_context(|| {
@@ -337,13 +314,8 @@ pub fn router_with_simulator(
 fn router_with_global_limiter(
     runtime: runtime::LlmAccessRuntime,
     limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
-) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, provider::CodexSessionPersistence)
+) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, Arc<provider::KiroSessionAffinity>)
 {
-    let oauth_router = runtime
-        .oauth_repository
-        .clone()
-        .map(|repository| oauth::router(repository, oauth::OAuthAdminPlane::Codex))
-        .unwrap_or_default();
     let request_activity = Arc::new(activity::RequestActivityTracker::new());
     let geoip = runtime.geoip();
     let mut provider_state = provider::ProviderState::new_with_config_store_activity_and_latency(
@@ -362,25 +334,10 @@ fn router_with_global_limiter(
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(Arc::clone(&moderation_gate).run_refresh_loop());
     }
-    let codex_image_gateway = Arc::new(
-        CodexImageGateway::new(CodexImageGatewayConfig {
-            mode: ImageGatewayMode::IntegratedCodexApi,
-            control_store: runtime.control_store(),
-            route_store: runtime.provider_route_store(),
-            admin_config_store: runtime.admin_config_store(),
-            rpm_limiter: provider_state.rpm_limiter(),
-            image_log: ImageLogWriter::new(runtime.codex_image_log_config())
-                .expect("create integrated codex image log writer"),
-            upstream_base: llm_access_codex::request::codex_upstream_base_url_from_env(),
-            codex_client_version: runtime.codex_client_version(),
-        })
-        .expect("create integrated codex image gateway"),
-    );
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
-    let session_persistence = provider_state.session_persistence();
+    let session_persistence = provider_state.session_affinity();
     let state = HttpState {
         provider_state,
-        codex_image_gateway,
         cluster_state: runtime.cluster_state(),
         geoip,
         request_activity,
@@ -389,7 +346,6 @@ fn router_with_global_limiter(
         admin_account_group_store: runtime.admin_account_group_store(),
         admin_account_usage_store: runtime.admin_account_usage_store(),
         admin_proxy_store: runtime.admin_proxy_store(),
-        admin_codex_account_store: runtime.admin_codex_account_store(),
         admin_kiro_account_store: runtime.admin_kiro_account_store(),
         admin_kiro_model_store: runtime.admin_kiro_model_store(),
         kiro_model_registry: runtime.kiro_model_registry(),
@@ -398,18 +354,16 @@ fn router_with_global_limiter(
         admin_moderation_store: runtime.admin_moderation_store(),
         moderation_gate,
         admin_review_queue_store: runtime.admin_review_queue_store(),
-        codex_reset_credit_store: runtime.codex_reset_credit_store(),
         public_access_store: runtime.public_access_store(),
         public_community_store: runtime.public_community_store(),
         public_usage_store: runtime.public_usage_store(),
         usage_journal_dir: runtime.usage_journal_dir(),
-        #[cfg(any(feature = "duckdb-runtime", feature = "duckdb-bundled"))]
+        #[cfg(feature = "duckdb-runtime")]
         usage_journal_sink: runtime.usage_journal_sink(),
         admin_usage_query_gate: Arc::new(Semaphore::new(1)),
         admin_usage_http_client: reqwest::Client::new(),
         public_submission_store: runtime.public_submission_store(),
         public_submit_guard: Arc::new(submission::PublicSubmitGuard::default()),
-        public_status_store: runtime.public_status_store(),
         email_notifier: runtime.email_notifier(),
     };
     let app = Router::new()
@@ -429,6 +383,7 @@ fn router_with_global_limiter(
             "/admin/llm-gateway/fallback-managed-models/{provider}",
             post(admin::probe_managed_fallback_models),
         )
+        .route("/admin/llm-gateway/review-keys", get(admin::review_keys))
         .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),
@@ -437,36 +392,11 @@ fn router_with_global_limiter(
             "/admin/llm-access/model-prices",
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
-        .route("/admin/llm-gateway/model-catalog", get(admin::get_admin_codex_model_catalog))
-        .route("/admin/llm-gateway/model-catalog/sync", post(admin::sync_admin_codex_model_catalog))
         .route("/admin/kiro-gateway/model-catalog", get(admin::get_admin_kiro_model_catalog))
         .route("/admin/kiro-gateway/model-catalog/sync", post(admin::sync_admin_kiro_model_catalog))
         .route(
             "/admin/llm-access/model-prices/{provider_type}/{model}",
             delete(admin::delete_admin_model_token_price),
-        )
-        .route(
-            "/admin/llm-gateway/keys",
-            get(admin::list_llm_gateway_keys).post(admin::create_llm_gateway_key),
-        )
-        .route(
-            "/admin/llm-gateway/keys/{key_id}",
-            axum::routing::patch(admin::patch_llm_gateway_key)
-                .delete(admin::delete_llm_gateway_key),
-        )
-        .route(
-            "/admin/llm-gateway/account-groups",
-            get(admin::list_llm_gateway_account_groups)
-                .post(admin::create_llm_gateway_account_group),
-        )
-        .route(
-            "/admin/llm-gateway/account-group-options",
-            get(admin::list_llm_gateway_account_group_options),
-        )
-        .route(
-            "/admin/llm-gateway/account-groups/{group_id}",
-            axum::routing::patch(admin::patch_llm_gateway_account_group)
-                .delete(admin::delete_llm_gateway_account_group),
         )
         .route(
             "/admin/llm-gateway/proxy-configs",
@@ -498,54 +428,6 @@ fn router_with_global_limiter(
             "/admin/llm-gateway/proxy-bindings/{provider_type}",
             post(admin::update_llm_gateway_proxy_binding),
         )
-        .route(
-            "/admin/llm-gateway/accounts",
-            get(admin::list_llm_gateway_accounts).post(admin::import_llm_gateway_account),
-        )
-        .route("/admin/llm-gateway/accounts/runtime", post(admin::codex_accounts_runtime))
-        .route(
-            "/admin/llm-gateway/accounts/import-jobs",
-            get(admin::list_llm_gateway_account_import_jobs)
-                .post(admin::create_llm_gateway_account_import_job),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/import-jobs/{job_id}",
-            get(admin::get_llm_gateway_account_import_job),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}",
-            get(admin::get_llm_gateway_account)
-                .patch(admin::patch_llm_gateway_account)
-                .delete(admin::delete_llm_gateway_account),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/usage-rollup",
-            get(admin::get_llm_gateway_account_usage),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/refresh",
-            post(admin::refresh_llm_gateway_account),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/refresh-auth",
-            post(admin::refresh_llm_gateway_account_auth),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/refresh-usage",
-            post(admin::refresh_llm_gateway_account_usage),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/rate-limit-reset-credits",
-            get(admin::get_llm_gateway_account_rate_limit_reset_credits),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/rate-limit-reset-credits/consume",
-            post(admin::consume_llm_gateway_account_rate_limit_reset_credit),
-        )
-        .route(
-            "/admin/llm-gateway/accounts/{name}/probe-models",
-            post(admin::probe_llm_gateway_account_models),
-        )
         .route("/admin/llm-gateway/usage", get(admin::list_llm_gateway_usage_events))
         .route(
             "/admin/llm-gateway/usage/filter-options",
@@ -566,22 +448,6 @@ fn router_with_global_limiter(
         .route(
             "/admin/llm-gateway/token-requests/{request_id}/reject",
             post(admin::reject_llm_gateway_token_request),
-        )
-        .route(
-            "/admin/llm-gateway/account-contribution-requests",
-            get(admin::list_llm_gateway_account_contribution_requests),
-        )
-        .route(
-            "/admin/llm-gateway/account-contribution-requests/{request_id}/approve-and-issue",
-            post(admin::approve_and_issue_llm_gateway_account_contribution_request),
-        )
-        .route(
-            "/admin/llm-gateway/account-contribution-requests/{request_id}/validate",
-            post(admin::validate_llm_gateway_account_contribution_request),
-        )
-        .route(
-            "/admin/llm-gateway/account-contribution-requests/{request_id}/reject",
-            post(admin::reject_llm_gateway_account_contribution_request),
         )
         .route("/admin/llm-gateway/sponsor-requests", get(admin::list_llm_gateway_sponsor_requests))
         .route(
@@ -719,29 +585,15 @@ fn router_with_global_limiter(
         )
         .route("/api/llm-gateway/access", get(public::get_llm_gateway_access))
         .route("/api/llm-gateway/public-page", get(public::get_llm_gateway_public_page))
-        .route("/api/llm-gateway/model-catalog.json", get(public::get_llm_gateway_model_catalog))
-        .route("/api/llm-gateway/status", get(public::get_llm_gateway_status))
         .route(
             "/api/llm-gateway/public-usage/query",
             post(public::post_llm_gateway_public_usage_query),
         )
         .route("/api/llm-gateway/support-config", get(public::get_llm_gateway_support_config))
-        .route(
-            "/api/llm-gateway/account-contributions",
-            get(public::get_llm_gateway_account_contributions),
-        )
         .route("/api/llm-gateway/sponsors", get(public::get_llm_gateway_sponsors))
         .route(
             "/api/llm-gateway/token-requests/submit",
             post(submission::submit_public_token_request),
-        )
-        .route(
-            "/api/llm-gateway/account-contribution-requests/submit",
-            post(submission::submit_public_account_contribution_request),
-        )
-        .route(
-            "/api/llm-gateway/account-contribution-requests/batch-submit",
-            post(submission::submit_public_account_contribution_batch_request),
         )
         .route(
             "/api/llm-gateway/sponsor-requests/submit",
@@ -752,140 +604,25 @@ fn router_with_global_limiter(
             get(public::get_llm_gateway_support_asset),
         )
         .route("/api/kiro-gateway/access", get(public::get_kiro_gateway_access))
-        .route("/v1/chat/completions", post(provider_entry_handler))
-        .route("/v1/responses", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/v1/guardian", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/v1/guardian-classifier", post(provider_entry_handler).get(codex_websocket_handler))
-        .route(
-            "/api/llm-gateway/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-gateway/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-gateway/v1/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-gateway/v1/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/v1/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/v1/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/v1/guardian",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/v1/guardian-classifier",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route("/v1/responses/compact", post(provider_entry_handler))
         .route("/v1/models", get(provider_entry_handler))
-        .route("/v1/alpha/search", post(provider_entry_handler))
-        .route("/v1/memories/trace_summarize", post(provider_entry_handler))
-        .route("/v1/realtime/calls", post(provider_entry_handler))
-        .route("/v1/realtime", get(codex_websocket_handler))
-        .route("/v1/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/v1/live/{call_id}", get(codex_websocket_handler))
-        .route("/v1/files", post(provider_entry_handler))
-        .route("/v1/files/{file_id}/uploaded", post(provider_entry_handler))
-        .route("/v1/images/generations", any(codex_image_handler))
-        .route("/v1/images/edits", any(codex_image_handler))
+        .route("/v1/responses", post(provider_entry_handler))
+        .route("/api/kiro-gateway/v1/responses", post(provider_entry_handler))
+        .route("/api/llm-gateway/v1/responses", post(provider_entry_handler))
+        .route("/api/llm-access/v1/responses", post(provider_entry_handler))
         .route("/v1/messages", post(provider_entry_handler))
         .route("/v1/messages/count_tokens", post(kiro::count_tokens))
         .route("/cc/v1/messages", post(provider_entry_handler))
         .route("/api/kiro-gateway/v1/models", get(kiro::get_models))
         .route("/api/kiro-gateway/v1/messages/count_tokens", post(kiro::count_tokens))
         .route("/api/kiro-gateway/cc/v1/messages/count_tokens", post(kiro::count_tokens))
-        .route("/api/codex-gateway/images/generations", any(codex_image_handler))
-        .route("/api/codex-gateway/images/edits", any(codex_image_handler))
-        .route("/api/codex-gateway/v1/images/generations", any(codex_image_handler))
-        .route("/api/codex-gateway/v1/images/edits", any(codex_image_handler))
-        .route("/api/llm-gateway/v1/images/generations", any(codex_image_handler))
-        .route("/api/llm-gateway/v1/images/edits", any(codex_image_handler))
-        .route(
-            "/api/llm-gateway/v1/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-gateway/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/v1/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/codex-gateway/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/v1/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route(
-            "/api/llm-access/responses",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route("/api/llm-gateway/v1/realtime", get(codex_websocket_handler))
-        .route("/api/llm-gateway/realtime", get(codex_websocket_handler))
-        .route("/api/codex-gateway/v1/realtime", get(codex_websocket_handler))
-        .route("/api/codex-gateway/realtime", get(codex_websocket_handler))
-        .route("/api/llm-access/v1/realtime", get(codex_websocket_handler))
-        .route("/api/llm-access/realtime", get(codex_websocket_handler))
-        .route(
-            "/api/llm-gateway/v1/live",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route("/api/llm-gateway/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route(
-            "/api/codex-gateway/v1/live",
-            post(provider_entry_handler).get(codex_websocket_handler),
-        )
-        .route("/api/codex-gateway/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/api/llm-access/v1/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/api/llm-access/live", post(provider_entry_handler).get(codex_websocket_handler))
-        .route("/api/llm-gateway/v1/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/llm-gateway/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/codex-gateway/v1/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/codex-gateway/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/llm-access/v1/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/llm-access/live/{call_id}", get(codex_websocket_handler))
-        .route("/api/llm-gateway/{*path}", any(provider_entry_handler))
-        .route("/api/kiro-gateway/{*path}", any(provider_entry_handler))
-        .route("/api/codex-gateway/{*path}", any(provider_entry_handler))
-        .route("/api/llm-access/{*path}", any(provider_entry_handler))
+        .route("/cc/v1/messages/count_tokens", post(provider_entry_handler))
+        .route("/api/kiro-gateway/v1/messages", post(provider_entry_handler))
+        .route("/api/kiro-gateway/cc/v1/messages", post(provider_entry_handler))
         .layer(middleware::from_fn_with_state(
             state.provider_state.clone(),
             provider::request_usage::middleware,
         ))
         .with_state(state)
-        .merge(oauth_router)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
     (app, kiro_cache_simulator, session_persistence)
@@ -940,21 +677,7 @@ async fn provider_entry_handler(
     provider::provider_entry(state.provider_state, request).await
 }
 
-async fn codex_websocket_handler(
-    State(state): State<HttpState>,
-    ws: WebSocketUpgrade,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    provider::codex_websocket_entry(state.provider_state, ws, headers, uri).await
-}
 
-async fn codex_image_handler(State(state): State<HttpState>, request: Request<Body>) -> Response {
-    if let Err(rejection) = state.provider_state.global_request_limiter().admit().await {
-        return axum::response::IntoResponse::into_response(rejection);
-    }
-    state.codex_image_gateway.handle_request(request).await
-}
 
 /// Run the HTTP server until interrupted.
 pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
@@ -981,14 +704,12 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     .await?;
     let (app, kiro_cache_simulator, session_persistence) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
+    let mut status_workers = tokio::task::JoinSet::new();
     if background_enabled {
-        refresh_scheduler::spawn_refresh_scheduler(
-            vec![
-                codex_status::refresh_provider(&service_runtime),
-                kiro_status::refresh_provider(&service_runtime),
-            ],
-            refresh_scheduler::RefreshSchedulerConfig::from_env(),
-        );
+        status_workers.spawn(llm_access_refresh::run(
+            kiro_status::refresh_provider(&service_runtime),
+            llm_access_refresh::RefreshSchedulerConfig::from_env(),
+        ));
         kiro_latency::spawn_kiro_latency_refresher(
             service_runtime.admin_config_store(),
             service_runtime.kiro_latency_ranker(),
@@ -1001,9 +722,8 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     }
 
     if let Some(cache_config) = config::resolve_request_cache_config(&config.storage)? {
-        session_persistence.configure_kiro(&cache_config)?;
+        session_persistence.configure(&cache_config)?;
     }
-    session_persistence.start();
     let snapshot_handle =
         setup_kiro_cache_snapshot(&config.storage, admin_config_store, kiro_cache_simulator).await;
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -1012,15 +732,10 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("llm-access server failed");
+    status_workers.shutdown().await;
     if let Some(handle) = snapshot_handle {
         // Bound the final flush so a stuck Valkey cannot block process exit.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle.shutdown()).await;
-    }
-    match tokio::time::timeout(std::time::Duration::from_secs(5), session_persistence.flush()).await
-    {
-        Ok(Ok(())) => {},
-        Ok(Err(error)) => tracing::warn!(%error, "final Codex session snapshot failed"),
-        Err(_) => tracing::warn!("final Codex session snapshot timed out"),
     }
     shutdown_runtime.shutdown_usage_events().await;
     result
@@ -1201,7 +916,6 @@ async fn readyz() -> axum::response::Response {
                 "max_bytes": stats.max_bytes,
                 "routing_lag_ms": stats.routing_lag_ms,
                 "routing_errors": stats.kiro_routing_errors
-                    .saturating_add(stats.codex_routing_errors)
                     .saturating_add(stats.anthropic_routing_errors),
                 "auth_hits": stats.auth_hits,
                 "auth_misses": stats.auth_misses,
@@ -1239,13 +953,12 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    use async_trait::async_trait;
     use axum::{
         body::{to_bytes, Body},
         extract::connect_info::ConnectInfo,
         http::{header, Request, StatusCode},
     };
-    use llm_access_core::store::{AuthenticatedKey, ControlStore};
+    use llm_access_core::store::AuthenticatedKey;
     use tower::util::ServiceExt;
 
     static SUPPORT_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1253,27 +966,7 @@ mod tests {
     #[derive(Default)]
     struct EmptyStore;
 
-    #[async_trait]
-    impl ControlStore for EmptyStore {
-        async fn resolve_codex_identity_aliases(
-            &self,
-            proposed: &[llm_access_core::store::CodexIdentityAlias],
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-            Ok(proposed.to_vec())
-        }
-        async fn load_codex_session_snapshots(
-            &self,
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-            Ok(Vec::new())
-        }
-        async fn save_codex_session_snapshots(
-            &self,
-            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-        ) -> anyhow::Result<()> {
-            let _ = snapshots;
-            Ok(())
-        }
-
+    impl llm_access_core::store::native::ControlStore for EmptyStore {
         async fn authenticate_bearer_secret(
             &self,
             _secret: &str,
@@ -1288,14 +981,6 @@ mod tests {
             Ok(())
         }
 
-        async fn record_codex_image_key_usage(
-            &self,
-            _key_id: &str,
-            _usage_tokens: Option<u64>,
-            _used_at_ms: i64,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
 
         async fn record_anthropic_upstream_channel_usage(
             &self,
@@ -1321,9 +1006,7 @@ mod tests {
             limiter.admit().await.expect("fill admission budget");
         }
         let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
-        for path in
-            ["/v1/responses", "/v1/chat/completions", "/v1/messages", "/v1/images/generations"]
-        {
+        for path in ["/v1/responses", "/v1/messages", "/api/kiro-gateway/v1/responses"] {
             let stream = futures_util::stream::poll_fn(
                 |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
                     panic!("a rejected request must not poll its body")
@@ -1339,11 +1022,7 @@ mod tests {
                 )
                 .await
                 .expect("response");
-            if path == "/v1/images/generations" {
-                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
-            } else {
-                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
-            }
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
             to_bytes(response.into_body(), 4096).await.expect("body");
         }
         for path in ["/healthz", "/admin/llm-gateway/moderation/keywords?limit=1"] {
@@ -1422,55 +1101,20 @@ mod tests {
             .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
     }
 
+
     #[tokio::test]
-    async fn router_answers_oauth_cors_preflight_and_attaches_shared_response_headers() {
-        let Ok(url) = std::env::var("TEST_POSTGRES_URL") else {
-            eprintln!("skipping OAuth router integration: TEST_POSTGRES_URL is not set");
-            return;
-        };
-        let repository = Arc::new(
-            llm_access_store::postgres::PostgresControlRepository::connect(&url, None)
+    async fn removed_provider_endpoints_have_no_handler() {
+        for path in [
+            "/v1/chat/completions",
+            "/v1/images/generations",
+            "/v1/responses/compact",
+            "/api/llm-gateway/account-contribution-requests/submit",
+        ] {
+            let response = test_router()
+                .oneshot(Request::post(path).body(Body::empty()).expect("request"))
                 .await
-                .expect("isolated database"),
-        );
-        let mut runtime = crate::runtime::LlmAccessRuntime::new(Arc::new(EmptyStore));
-        runtime.oauth_repository = Some(repository);
-        let app = super::router(runtime);
-        for path in
-            ["/admin/llm-gateway/oauth/sessions", "/admin/llm-gateway/oauth/bindings/test-account"]
-        {
-            for method in ["OPTIONS", "GET"] {
-                let response = app
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .method(method)
-                            .uri(path)
-                            .header(header::ORIGIN, "https://acking-you.github.io")
-                            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-                            .header(
-                                header::ACCESS_CONTROL_REQUEST_HEADERS,
-                                "x-admin-token,content-type",
-                            )
-                            .header("x-request-id", "oauth-cors-test")
-                            .body(Body::empty())
-                            .expect("request"),
-                    )
-                    .await
-                    .expect("response");
-                assert!(response
-                    .headers()
-                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
-                if method == "OPTIONS" {
-                    assert_eq!(response.status(), StatusCode::OK);
-                    assert!(response
-                        .headers()
-                        .contains_key(header::ACCESS_CONTROL_ALLOW_HEADERS));
-                } else {
-                    assert_eq!(response.headers()["x-request-id"], "oauth-cors-test");
-                    assert!(response.headers().contains_key("x-trace-id"));
-                }
-            }
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }
     }
 
@@ -1545,59 +1189,7 @@ mod tests {
         assert!(body.contains(r#""input_tokens":"#));
     }
 
-    #[tokio::test]
-    async fn router_routes_v1_image_generation_to_codex_image_gateway() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/images/generations")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"prompt":"draw a test"}"#))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
 
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("error json");
-        assert!(value["error"]["message"]
-            .as_str()
-            .expect("message")
-            .starts_with("missing bearer token (usage id: "));
-    }
-
-    #[tokio::test]
-    async fn router_routes_v1_responses_compact_to_codex_gateway() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/responses/compact")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"model":"gpt-5.6-luna","input":[]}"#))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("error json");
-        assert!(value["error"]["message"]
-            .as_str()
-            .expect("message")
-            .starts_with("missing bearer token (usage id: "));
-        assert!(value["usage_id"]
-            .as_str()
-            .expect("usage id")
-            .starts_with("llm-usage-"));
-    }
 
     #[tokio::test]
     async fn router_serves_kiro_public_access_without_provider_key() {
@@ -1642,7 +1234,7 @@ mod tests {
             .expect("body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains(r#""base_url":"https://example.test/api/llm-gateway/v1""#));
-        assert!(body.contains(r#""model_catalog_path":"/api/llm-gateway/model-catalog.json""#));
+        assert!(body.contains(r#""model_catalog_path":"/api/kiro-gateway/v1/models""#));
         assert!(body.contains(r#""keys":[]"#));
     }
 
@@ -1698,12 +1290,8 @@ mod tests {
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["access"]["base_url"], "https://example.test/api/llm-gateway/v1");
-        assert_eq!(value["access"]["model_catalog_path"], "/api/llm-gateway/model-catalog.json");
+        assert_eq!(value["access"]["model_catalog_path"], "/api/kiro-gateway/v1/models");
         assert!(value["access"]["keys"].as_array().expect("keys").is_empty());
-        assert!(value["account_contributions"]["contributions"]
-            .as_array()
-            .expect("contributions")
-            .is_empty());
         assert!(value["sponsors"]["sponsors"]
             .as_array()
             .expect("sponsors")
@@ -1711,72 +1299,7 @@ mod tests {
         assert_eq!(cache_control.as_deref(), Some("public, max-age=10, stale-while-revalidate=30"));
     }
 
-    #[tokio::test]
-    async fn router_serves_llm_gateway_model_catalog_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/llm-gateway/model-catalog.json")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
 
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some("application/json; charset=utf-8")
-        );
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body: serde_json::Value =
-            serde_json::from_slice(&body).expect("model catalog should be json");
-        let models = body["models"].as_array().expect("models array");
-        let model = models
-            .iter()
-            .find(|model| model["slug"].as_str() == Some("gpt-5.5"))
-            .expect("gpt-5.5 model");
-        assert!(model["model_messages"].is_object());
-        assert!(model.get("base_instructions").is_none());
-        assert_eq!(model["supports_parallel_tool_calls"], true);
-        assert_eq!(model["shell_type"], "shell_command");
-        for slug in ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"] {
-            assert!(models.iter().any(|model| model["slug"] == slug), "model={slug}");
-        }
-    }
-
-    #[tokio::test]
-    async fn router_serves_admin_codex_model_catalog_for_local_request() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/llm-gateway/model-catalog")
-                    .header(header::HOST, "localhost")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        let sol = value["models"]
-            .as_array()
-            .expect("models array")
-            .iter()
-            .find(|model| model["slug"] == "gpt-6-sol")
-            .expect("gpt-6-sol is registered");
-        assert_eq!(sol["minimal_client_version"], "0.155.0");
-        assert!(value["sync"].is_null());
-    }
 
     #[tokio::test]
     async fn router_serves_admin_kiro_model_catalog_for_local_request() {
@@ -1803,9 +1326,7 @@ mod tests {
     #[tokio::test]
     async fn router_model_catalog_sync_requires_an_available_account() {
         for (uri, status) in [
-            ("/admin/llm-gateway/model-catalog/sync", StatusCode::SERVICE_UNAVAILABLE),
             ("/admin/kiro-gateway/model-catalog/sync", StatusCode::SERVICE_UNAVAILABLE),
-            ("/admin/llm-gateway/model-catalog/sync?account_name=missing", StatusCode::NOT_FOUND),
             ("/admin/kiro-gateway/model-catalog/sync?account_name=missing", StatusCode::NOT_FOUND),
         ] {
             let response = test_router()
@@ -1826,9 +1347,7 @@ mod tests {
 
     #[tokio::test]
     async fn router_rejects_remote_admin_model_catalog_sync_without_token() {
-        for uri in
-            ["/admin/llm-gateway/model-catalog/sync", "/admin/kiro-gateway/model-catalog/sync"]
-        {
+        for uri in ["/admin/kiro-gateway/model-catalog/sync"] {
             let response = test_router()
                 .oneshot(
                     Request::builder()
@@ -1846,27 +1365,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn router_serves_llm_gateway_status_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/llm-gateway/status")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""status":"loading""#));
-        assert!(body.contains(r#""accounts":[]"#));
-        assert!(body.contains(r#""buckets":[]"#));
-    }
 
     #[tokio::test]
     async fn router_serves_llm_gateway_support_config_without_provider_key() {
@@ -1917,25 +1415,6 @@ mod tests {
         assert!(body.contains(r#""alipay_qr_url":"/api/llm-gateway/support-assets/alipay_qr.png""#));
     }
 
-    #[tokio::test]
-    async fn router_serves_llm_gateway_account_contributions_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/llm-gateway/account-contributions")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""contributions":[]"#));
-    }
 
     #[tokio::test]
     async fn router_serves_llm_gateway_sponsors_without_provider_key() {
@@ -2032,7 +1511,6 @@ mod tests {
             usage_journal_dir: root.join("usage-journal"),
             duckdb_tiered: None,
             kiro_auths_dir: root.join("auths/kiro"),
-            codex_auths_dir: root.join("auths/codex"),
             logs_dir: root.join("logs"),
         };
 
@@ -2041,7 +1519,6 @@ mod tests {
 
         assert!(config.usage_journal_dir.is_dir());
         assert!(!config.kiro_auths_dir.exists());
-        assert!(!config.codex_auths_dir.exists());
         assert!(!config.logs_dir.exists());
 
         std::fs::remove_dir_all(&root).expect("cleanup state root");
@@ -2068,7 +1545,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 60);
         assert_eq!(value["max_request_body_bytes"], 8 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.162.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "prefix_tree");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 15_000);
     }
@@ -2089,55 +1565,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
-    #[tokio::test]
-    async fn reset_credit_consume_requires_valid_explicit_json_body() {
-        for body in
-            ["", "{}", r#"{"idempotency_key":"   "}"#, r#"{"idempotency_key":"bad\u000akey"}"#]
-        {
-            let mut request = Request::builder()
-                .method("POST")
-                .uri("/admin/llm-gateway/accounts/codex-primary/rate-limit-reset-credits/consume")
-                .header(header::HOST, "localhost")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .expect("request");
-            request.extensions_mut().insert(ConnectInfo(
-                "127.0.0.1:32123"
-                    .parse::<SocketAddr>()
-                    .expect("loopback peer"),
-            ));
-            let response = test_router().oneshot(request).await.expect("response");
 
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "body: {body}");
-            let body = to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            let value: serde_json::Value = serde_json::from_slice(&body).expect("json error");
-            assert_eq!(value["code"], 400);
-            assert!(value["error"].is_string());
-        }
-    }
-
-    #[tokio::test]
-    async fn reset_credit_consume_rejects_remote_peer_with_forged_forwarded_loopback() {
-        let mut request = Request::builder()
-            .method("POST")
-            .uri("/admin/llm-gateway/accounts/codex-primary/rate-limit-reset-credits/consume")
-            .header(header::HOST, "localhost")
-            .header("x-forwarded-for", "127.0.0.1")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"idempotency_key":"request-1"}"#))
-            .expect("request");
-        request.extensions_mut().insert(ConnectInfo(
-            "203.0.113.9:43210"
-                .parse::<SocketAddr>()
-                .expect("remote peer"),
-        ));
-
-        let response = test_router().oneshot(request).await.expect("response");
-
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
 
     #[tokio::test]
     async fn router_serves_admin_kiro_cache_stats_for_local_request() {
@@ -2203,7 +1631,6 @@ mod tests {
                         r#"{
                             "auth_cache_ttl_seconds": 120,
                             "max_request_body_bytes": 2097152,
-                            "codex_client_version": " 0.125.0 ",
                             "kiro_prefix_cache_mode": "formula",
                             "kiro_context_usage_min_request_tokens": 12345
                         }"#,
@@ -2220,7 +1647,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(value["auth_cache_ttl_seconds"], 120);
         assert_eq!(value["max_request_body_bytes"], 2 * 1024 * 1024);
-        assert_eq!(value["codex_client_version"], "0.125.0");
         assert_eq!(value["kiro_prefix_cache_mode"], "formula");
         assert_eq!(value["kiro_context_usage_min_request_tokens"], 12_345);
     }
@@ -2230,7 +1656,7 @@ mod tests {
         let response = test_router()
             .oneshot(
                 Request::builder()
-                    .uri("/admin/llm-gateway/keys")
+                    .uri("/admin/kiro-gateway/keys")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -2257,12 +1683,12 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/llm-gateway/keys")
+                    .uri("/admin/kiro-gateway/keys")
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
                         r#"{
-                            "name": "external codex",
+                            "name": "external kiro",
                             "quota_billable_limit": 1000,
                             "public_visible": true,
                             "request_max_concurrency": 2,
@@ -2279,19 +1705,19 @@ mod tests {
             .await
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert!(value["id"].as_str().expect("id").starts_with("llm-key-"));
-        assert_eq!(value["name"], "external codex");
+        assert!(value["id"].as_str().expect("id").starts_with("kiro-key-"));
+        assert_eq!(value["name"], "external kiro");
         assert!(value["secret"]
             .as_str()
             .expect("secret")
             .starts_with("sfk_"));
         assert_eq!(value["status"], "active");
-        assert_eq!(value["provider_type"], "codex");
-        assert_eq!(value["public_visible"], true);
+        assert_eq!(value["provider_type"], "kiro");
+        assert_eq!(value["public_visible"], false);
         assert_eq!(value["quota_billable_limit"], 1000);
         assert_eq!(value["remaining_billable"], 1000);
-        assert_eq!(value["request_max_concurrency"], 2);
-        assert_eq!(value["request_min_start_interval_ms"], 50);
+        assert!(value["request_max_concurrency"].is_null());
+        assert!(value["request_min_start_interval_ms"].is_null());
     }
 
     #[tokio::test]
@@ -2300,7 +1726,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("PATCH")
-                    .uri("/admin/llm-gateway/keys/missing")
+                    .uri("/admin/kiro-gateway/keys/missing")
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"name":"patched"}"#))
@@ -2314,7 +1740,7 @@ mod tests {
             .await
             .expect("body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains("LLM gateway key not found"));
+        assert!(body.contains("Kiro gateway key not found"));
     }
 
     #[tokio::test]
@@ -2323,7 +1749,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri("/admin/llm-gateway/keys/missing")
+                    .uri("/admin/kiro-gateway/keys/missing")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -2336,7 +1762,7 @@ mod tests {
             .await
             .expect("body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains("LLM gateway key not found"));
+        assert!(body.contains("Kiro gateway key not found"));
     }
 
     #[tokio::test]
@@ -2344,7 +1770,7 @@ mod tests {
         let response = test_router()
             .oneshot(
                 Request::builder()
-                    .uri("/admin/llm-gateway/account-groups")
+                    .uri("/admin/kiro-gateway/account-groups")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -2366,7 +1792,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/llm-gateway/account-groups")
+                    .uri("/admin/kiro-gateway/account-groups")
                     .header(header::HOST, "localhost")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(r#"{"name":"pool","account_names":["beta","alpha","alpha"]}"#))
@@ -2380,8 +1806,8 @@ mod tests {
             .await
             .expect("body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert!(value["id"].as_str().expect("id").starts_with("llm-group-"));
-        assert_eq!(value["provider_type"], "codex");
+        assert!(value["id"].as_str().expect("id").starts_with("kiro-group-"));
+        assert_eq!(value["provider_type"], "kiro");
         assert_eq!(value["account_names"], serde_json::json!(["alpha", "beta"]));
     }
 
@@ -2463,7 +1889,7 @@ mod tests {
         let bindings = value["bindings"].as_array().expect("bindings array");
         assert!(bindings
             .iter()
-            .any(|binding| binding["provider_type"] == "codex"));
+            .any(|binding| binding["provider_type"] == "kiro"));
         assert!(bindings
             .iter()
             .any(|binding| binding["provider_type"] == "kiro"));
@@ -2474,7 +1900,7 @@ mod tests {
         let response = test_router()
             .oneshot(
                 Request::builder()
-                    .uri("/admin/llm-gateway/accounts")
+                    .uri("/admin/kiro-gateway/accounts")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -2500,7 +1926,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/admin/llm-gateway/proxy-configs/missing/check/codex")
+                    .uri("/admin/llm-gateway/proxy-configs/missing/check/kiro")
                     .header(header::HOST, "localhost")
                     .body(Body::empty())
                     .expect("request"),
@@ -2516,47 +1942,11 @@ mod tests {
         assert!(body.contains("LLM gateway proxy config not found"));
     }
 
-    #[tokio::test]
-    async fn router_imports_admin_llm_gateway_account_for_local_request() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/admin/llm-gateway/accounts")
-                    .header(header::HOST, "localhost")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{
-                            "name": "codex_primary",
-                            "tokens": {
-                                "id_token": "id",
-                                "access_token": "access",
-                                "refresh_token": "refresh",
-                                "account_id": "acct-1"
-                            }
-                        }"#,
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(value["name"], "codex_primary");
-        assert_eq!(value["status"], "active");
-        assert_eq!(value["account_id"], "acct-1");
-        assert_eq!(value["proxy_mode"], "inherit");
-    }
 
     #[tokio::test]
     async fn router_serves_admin_llm_gateway_review_queues_for_local_request() {
         for (path, field) in [
             ("/admin/llm-gateway/token-requests", "requests"),
-            ("/admin/llm-gateway/account-contribution-requests", "requests"),
             ("/admin/llm-gateway/sponsor-requests", "requests"),
         ] {
             let response = test_router()
@@ -2585,8 +1975,6 @@ mod tests {
         for path in [
             "/admin/llm-gateway/token-requests/missing/approve-and-issue",
             "/admin/llm-gateway/token-requests/missing/reject",
-            "/admin/llm-gateway/account-contribution-requests/missing/approve-and-issue",
-            "/admin/llm-gateway/account-contribution-requests/missing/reject",
             "/admin/llm-gateway/sponsor-requests/missing/approve",
         ] {
             let response = test_router()
@@ -2629,142 +2017,8 @@ mod tests {
         assert_eq!(value["code"], 404);
     }
 
-    #[tokio::test]
-    async fn router_accepts_llm_gateway_account_contribution_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/llm-gateway/account-contribution-requests/submit")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-real-ip", "198.51.100.11")
-                    .body(Body::from(
-                        r#"{
-                            "account_name": "contributed_account",
-                            "account_id": "acct-1",
-                            "id_token": "id-token",
-                            "access_token": "access-token",
-                            "refresh_token": "refresh-token",
-                            "requester_email": "user@example.com",
-                            "contributor_message": "shared for testing",
-                            "github_id": "acking-you",
-                            "frontend_page_url": "https://example.test/llm-access"
-                        }"#,
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
 
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let body = String::from_utf8(body.to_vec()).expect("utf8 body");
-        assert!(body.contains(r#""request_id":"llmacct-"#));
-        assert!(body.contains(r#""status":"pending""#));
-    }
 
-    #[tokio::test]
-    async fn router_accepts_llm_gateway_account_contribution_batch_without_provider_key() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/llm-gateway/account-contribution-requests/batch-submit")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-real-ip", "198.51.100.15")
-                    .body(Body::from(
-                        r#"{
-                            "requester_email": "user@example.com",
-                            "contributor_message": "shared for testing",
-                            "github_id": "acking-you",
-                            "frontend_page_url": "https://example.test/llm-access",
-                            "items": [
-                                {
-                                    "account_name": "contributed_account_a",
-                                    "auth_json": {
-                                        "account_id": "acct-1",
-                                        "id_token": "id-token-a",
-                                        "access_token": "access-token-a",
-                                        "refresh_token": "refresh-token-a"
-                                    }
-                                },
-                                {
-                                    "account_name": "contributed_account_b",
-                                    "tokens": {
-                                        "refresh_token": "refresh-token-b"
-                                    }
-                                }
-                            ]
-                        }"#,
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(value["total"], 2);
-        assert_eq!(value["created_count"], 2);
-        assert_eq!(value["invalid_count"], 0);
-        assert_eq!(value["conflict_count"], 0);
-        assert_eq!(value["results"][0]["status"], "pending");
-        assert_eq!(value["results"][1]["status"], "pending");
-        assert!(value["results"][0]["request_id"]
-            .as_str()
-            .is_some_and(|value| value.starts_with("llmacct-")));
-    }
-
-    #[tokio::test]
-    async fn router_reports_duplicate_names_in_public_account_contribution_batch() {
-        let response = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/llm-gateway/account-contribution-requests/batch-submit")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-real-ip", "198.51.100.16")
-                    .body(Body::from(
-                        r#"{
-                            "contributor_message": "shared for testing",
-                            "items": [
-                                {
-                                    "account_name": "duplicate_account",
-                                    "tokens": {
-                                        "refresh_token": "refresh-token-a"
-                                    }
-                                },
-                                {
-                                    "account_name": "duplicate_account",
-                                    "tokens": {
-                                        "refresh_token": "refresh-token-b"
-                                    }
-                                }
-                            ]
-                        }"#,
-                    ))
-                    .expect("request"),
-            )
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        let value: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-        assert_eq!(value["total"], 2);
-        assert_eq!(value["created_count"], 1);
-        assert_eq!(value["invalid_count"], 0);
-        assert_eq!(value["conflict_count"], 1);
-        assert_eq!(value["results"][0]["status"], "pending");
-        assert_eq!(value["results"][1]["status"], "conflict");
-    }
 
     #[tokio::test]
     async fn router_accepts_llm_gateway_sponsor_request_without_provider_key() {

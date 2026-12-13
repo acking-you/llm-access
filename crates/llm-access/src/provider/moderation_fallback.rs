@@ -5,7 +5,7 @@ mod chain;
 mod custom_service;
 mod graph;
 
-use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use async_stream::stream;
 use axum::{
@@ -13,16 +13,8 @@ use axum::{
     http::{header, HeaderMap, HeaderName, StatusCode},
     response::{IntoResponse, Response},
 };
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use llm_access_anthropic_pool::{merge_usage, parse_usage_from_value, AnthropicUsageSummary};
-use llm_access_codex::{
-    response::{
-        convert_json_response_to_chat_completion, convert_response_event_to_chat_chunk,
-        encode_json_sse_chunk, extract_usage_from_bytes,
-    },
-    types::{ChatStreamMetadata, UsageBreakdown},
-};
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
     store::{
@@ -36,12 +28,12 @@ use llm_access_core::{
         MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, MODERATION_FALLBACK_SOURCE_USAGE_HEADER,
     },
 };
+use llm_access_responses::usage::{extract_usage_from_bytes, UsageBreakdown};
 use llm_access_support::sse::SseDecoder;
 use serde_json::{json, Value};
 
 use super::{
-    codex_auth::codex_protocol_family_for_endpoint,
-    errors::{anthropic_json_error, codex_surface_error_response},
+    errors::{anthropic_json_error, openai_surface_error_response},
     response_model,
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
@@ -68,7 +60,6 @@ pub(super) struct ModerationFallbackInput {
     pub request_headers: HeaderMap,
     pub client_body: Bytes,
     pub body: Bytes,
-    pub response_adapter: ModerationFallbackResponseAdapter,
     pub config: ModerationFallbackConfig,
     /// Resolved key/review policy for retaining successful fallback payloads.
     pub capture_success_details: bool,
@@ -98,7 +89,7 @@ impl ModerationFallbackConfig {
         key: &AuthenticatedKey,
         model: &str,
     ) -> Self {
-        if key.codex_fallback.graph.is_some() {
+        if key.fallback.graph.is_some() {
             return Self {
                 stopped: None,
                 progress: None,
@@ -119,7 +110,12 @@ impl ModerationFallbackConfig {
             model: global.model,
         }];
         endpoints.extend(global.additional_targets);
-        let mut targets = key.codex_fallback.targets.iter().map(|target| {
+        let mut targets = key
+            .fallback
+            .targets
+            .iter()
+            .filter(|target| target.provider_type == "cursor")
+            .map(|target| {
             let endpoint = endpoints
                 .iter()
                 .find(|entry| {
@@ -142,9 +138,7 @@ impl ModerationFallbackConfig {
             }
         });
         // Stored configs are validated before dispatch.
-        let first = targets
-            .next()
-            .expect("validated fallback chain is nonempty");
+        let Some(first) = targets.next() else { return Self::from(config) };
         Self {
             stopped: None,
             progress: None,
@@ -170,24 +164,7 @@ impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
             api_key: config.moderation_fallback_api_key.clone(),
             model: config.moderation_fallback_model.clone(),
             provider_type: "cursor".into(),
-            additional_targets: config.moderation_fallback_additional_targets.clone(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum ModerationFallbackResponseAdapter {
-    Passthrough,
-    ResponsesToChat { tool_name_restore_map: BTreeMap<String, String> },
-}
-
-impl ModerationFallbackResponseAdapter {
-    fn upstream_endpoint<'a>(&self, client_endpoint: &'a str) -> &'a str {
-        match self {
-            Self::Passthrough => client_endpoint,
-            Self::ResponsesToChat {
-                ..
-            } => "/v1/responses",
+            additional_targets: config.moderation_fallback_additional_targets.iter().filter(|t| t.provider_type=="cursor").cloned().collect(),
         }
     }
 }
@@ -207,7 +184,7 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .unwrap_or_default();
     let request_chain = serde_json::from_value::<llm_access_core::usage::UsageRequestChain>(
-        diagnostics["codex_request_chain"].clone(),
+        diagnostics["request_chain"].clone(),
     )
     .ok();
     let source_usage_event_id = request_chain
@@ -219,15 +196,9 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
                 .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()))
         });
     ModerationFallbackTrace {
-        trigger: match diagnostics["codex_key_route"]["trigger"].as_str() {
-            Some("codex_primary_error") => "codex_primary_error",
+        trigger: match diagnostics["kiro_key_route"]["trigger"].as_str() {
             Some("kiro_primary_error") => "kiro_primary_error",
-            _ if input.key.codex_fallback.enabled
-                && input.usage_meta.structured_review_context.is_some() =>
-            {
-                "key_route_review"
-            },
-            _ if input.key.codex_fallback.enabled => "key_route",
+            _ if input.key.fallback.enabled => "key_route",
             _ => "moderation",
         }
         .into(),
@@ -241,31 +212,8 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
     }
 }
 
-pub(super) async fn dispatch_moderation_fallback(mut input: ModerationFallbackInput) -> Response {
-    if input.provider_type == ProviderType::Codex {
-        if let Err(message) = validate_portable_history(&input.body) {
-            let trace = new_moderation_fallback_trace(&input);
-            let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
-            return Box::pin(fallback_preflight_failure(
-                &mut input,
-                protocol,
-                StatusCode::BAD_REQUEST,
-                message,
-                "nonportable_history",
-                &trace,
-            ))
-            .await;
-        }
-    }
-    // A review can itself dispatch a fallback. Keep the large chain future
-    // off the caller's stack instead of nesting it through Kiro/Codex review.
+pub(super) async fn dispatch_moderation_fallback(input: ModerationFallbackInput) -> Response {
     Box::pin(chain::dispatch(input)).await
-}
-
-pub(super) fn validate_portable_history(body: &[u8]) -> Result<(), &'static str> {
-    let value: Value =
-        serde_json::from_slice(body).map_err(|_| "Invalid cross-provider request JSON")?;
-    llm_access_support::provider_replay::validate_portable_history(&value)
 }
 
 fn invalid_completed_response(body: &[u8]) -> bool {
@@ -318,7 +266,6 @@ async fn dispatch_fallback_attempt(
     let mut upstream_body = match rewrite_request_model(
         &input.body,
         &target_model,
-        input.key.codex_strip_encrypted_content,
         (input.provider_type == ProviderType::Kiro).then_some(input.key.reasoning_mode),
     ) {
         Ok(body) => body,
@@ -334,17 +281,9 @@ async fn dispatch_fallback_attempt(
             .await;
         },
     };
-    // A buffered provider reply may hide its HTTP headers until generation ends.
-    // Request streaming internally for Cursor and bounded review attempts,
-    // then assemble the completed JSON contract inside the node's deadline.
-    let buffer_stream = (input.config.provider_type == "cursor"
-        || input
-            .usage_meta
-            .structured_review_context
-            .as_ref()
-            .is_some_and(|context| context.node_timeout.is_some()))
+    let buffer_stream = input.config.provider_type == "cursor"
         && matches!(
-            input.response_adapter.upstream_endpoint(&input.endpoint),
+            input.endpoint.as_str(),
             "/v1/responses" | "/v1/messages"
         )
         && serde_json::from_slice::<Value>(&input.body)
@@ -396,7 +335,7 @@ async fn dispatch_fallback_attempt(
         .unwrap_or_else(|| {
             fallback_url(
                 &input.config.base_url,
-                input.response_adapter.upstream_endpoint(&input.endpoint),
+                input.endpoint.as_str(),
                 input.query.as_deref(),
             )
         }) {
@@ -456,7 +395,7 @@ async fn dispatch_fallback_attempt(
             );
         }
         if input.config.provider_type == "cursor" {
-            if let Some(seconds) = input.key.codex_fallback.first_output_timeout_seconds {
+            if let Some(seconds) = input.key.fallback.first_output_timeout_seconds {
                 request = request.header(
                     "x-llm-access-upstream-headers-timeout-ms",
                     seconds.saturating_mul(1000),
@@ -468,22 +407,6 @@ async fn dispatch_fallback_attempt(
         request = request
             .header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str())
             .header("x-llm-access-reasoning-mode", input.key.reasoning_mode.as_str());
-        if input.config.provider_type == "antigravity"
-            && !input.config.additional_targets.is_empty()
-        {
-            request = request.header(
-                "x-llm-access-account-models",
-                serde_json::to_string(
-                    &input
-                        .config
-                        .additional_targets
-                        .iter()
-                        .map(|target| &target.model)
-                        .collect::<Vec<_>>(),
-                )
-                .expect("model list JSON"),
-            );
-        }
         if !trace.review_id.is_empty() {
             request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
         }
@@ -611,49 +534,9 @@ async fn dispatch_fallback_attempt(
     if status.is_success() && invalid_completed_response(&response_body) {
         status = StatusCode::BAD_GATEWAY;
     }
-    if let Ok(value) = serde_json::from_slice(&response_body) {
-        super::structured_review::capture_review_usage_decision(&mut input.usage_meta, &value);
-    }
     let usage = NormalizedFallbackUsage::from_body(protocol_family, &response_body);
     let downstream_body = if status.is_success() {
-        match adapt_completed_response(&response_body, &input.response_adapter) {
-            Ok(body) => {
-                response_model::restore_json(&body, input.original_model.as_deref()).unwrap_or(body)
-            },
-            Err(message) => {
-                capture_error_message(&mut input.usage_meta, &message);
-                input
-                    .usage_meta
-                    .capture_error_class("moderation_fallback_response_adaptation");
-                input.usage_meta.mark_post_headers_body();
-                input.usage_meta.mark_stream_finish();
-                capture_response_body(
-                    &mut input.usage_meta,
-                    &String::from_utf8_lossy(&response_body),
-                );
-                merge_fallback_usage_diagnostics(
-                    &mut input.usage_meta,
-                    llm_access_managed_protocol::monitor::provider_usage_details(&response_body),
-                    false,
-                );
-                record_fallback_usage(
-                    &input,
-                    protocol_family,
-                    StatusCode::BAD_GATEWAY,
-                    usage,
-                    &upstream_body,
-                    &target_model,
-                    &trace,
-                )
-                .await;
-                return fallback_error_response(
-                    protocol_family,
-                    &input.endpoint,
-                    StatusCode::BAD_GATEWAY,
-                    &trace.source_usage_event_id,
-                );
-            },
-        }
+        response_model::restore_json(&response_body, input.original_model.as_deref()).unwrap_or_else(|| response_body.clone())
     } else {
         response_body.clone()
     };
@@ -675,7 +558,7 @@ async fn dispatch_fallback_attempt(
                 .node
                 .as_ref()
                 .is_none_or(|node| node.protocol.is_none())
-            && matches!(input.config.provider_type.as_str(), "cursor" | "antigravity")
+            && input.config.provider_type=="cursor"
             && response_headers
                 .get(llm_access_managed_protocol::anthropic::error::UNSUPPORTED_CAPABILITY_HEADER)
                 .is_some_and(|value| value == "tool");
@@ -732,24 +615,6 @@ async fn dispatch_fallback_attempt(
     build_downstream_response(status, &response_headers, Body::from(downstream_body))
 }
 
-fn adapt_completed_response(
-    response_body: &Bytes,
-    adapter: &ModerationFallbackResponseAdapter,
-) -> Result<Bytes, String> {
-    match adapter {
-        ModerationFallbackResponseAdapter::Passthrough => Ok(response_body.clone()),
-        ModerationFallbackResponseAdapter::ResponsesToChat {
-            tool_name_restore_map,
-        } => convert_json_response_to_chat_completion(
-            response_body,
-            Some(tool_name_restore_map),
-            None,
-            None,
-        )
-        .map(Bytes::from),
-    }
-}
-
 struct ModerationFallbackStreamingInput {
     status: StatusCode,
     protocol_family: ProtocolFamily,
@@ -762,13 +627,9 @@ struct ModerationFallbackStreamingInput {
 fn streaming_response(
     response: Response,
     response_headers: HeaderMap,
-    mut streaming: ModerationFallbackStreamingInput,
+    streaming: ModerationFallbackStreamingInput,
 ) -> Response {
-    match std::mem::replace(
-        &mut streaming.input.response_adapter,
-        ModerationFallbackResponseAdapter::Passthrough,
-    ) {
-        ModerationFallbackResponseAdapter::Passthrough => passthrough_streaming_response(
+    passthrough_streaming_response(
             response,
             response_headers,
             streaming.protocol_family,
@@ -779,22 +640,7 @@ fn streaming_response(
                 streaming.target_model,
                 streaming.trace,
             ),
-        ),
-        ModerationFallbackResponseAdapter::ResponsesToChat {
-            tool_name_restore_map,
-        } => chat_streaming_response(
-            response,
-            response_headers,
-            tool_name_restore_map,
-            ModerationFallbackStreamGuard::new(
-                streaming.input,
-                streaming.status,
-                streaming.upstream_body,
-                streaming.target_model,
-                streaming.trace,
-            ),
-        ),
-    }
+    )
 }
 
 fn passthrough_streaming_response(
@@ -847,74 +693,6 @@ fn passthrough_streaming_response(
         };
         guard.finish(effective_status).await;
     };
-    build_downstream_response(status, &response_headers, Body::from_stream(body))
-}
-
-fn chat_streaming_response(
-    response: Response,
-    mut response_headers: HeaderMap,
-    tool_name_restore_map: BTreeMap<String, String>,
-    mut guard: ModerationFallbackStreamGuard,
-) -> Response {
-    let status = guard.status;
-    let mut upstream_events = fallback_body_stream(response).eventsource();
-    let body = stream! {
-        let mut observer = FallbackSseObserver::new(ProtocolFamily::OpenAi);
-        let mut chat_metadata = ChatStreamMetadata::default();
-        while let Some(event) = upstream_events.next().await {
-            match event {
-                Ok(event) => {
-                    observer.observe_event(&event.event, &event.data);
-                    guard.update_observer(&observer);
-                    if let Some(chunk) = convert_response_event_to_chat_chunk(
-                        &event,
-                        Some(&tool_name_restore_map),
-                        &mut chat_metadata,
-                        None,
-                        None,
-                    ) {
-                        let chunk = encode_json_sse_chunk(&chunk);
-                        guard.observe_downstream_chunk(&chunk, observer.last_event_type());
-                        yield Ok::<Bytes, io::Error>(chunk);
-                    }
-                },
-                Err(error) => {
-                    let message = format!("moderation fallback stream adaptation failed: {error}");
-                    observer.finish();
-                    guard.update_observer(&observer);
-                    guard.mark_internal_failure(
-                        &message,
-                        "moderation_fallback_response_adaptation",
-                    );
-                    guard.finish(StatusCode::BAD_GATEWAY).await;
-                    yield Err(io::Error::other(message));
-                    return;
-                },
-            }
-        }
-        observer.finish();
-        guard.update_observer(&observer);
-        guard.usage_meta.mark_post_headers_body();
-        if observer.completed_cleanly() {
-            let done = Bytes::from_static(b"data: [DONE]\n\n");
-            guard.observe_downstream_chunk(&done, Some("done"));
-            guard.mark_completed_cleanly();
-            yield Ok::<Bytes, io::Error>(done);
-        } else if !guard.internal_failure {
-            guard.mark_internal_failure(
-                "moderation fallback stream closed before a terminal event",
-                "moderation_fallback_stream",
-            );
-        }
-        let effective_status = if observer.completed_cleanly() {
-            status
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        guard.finish(effective_status).await;
-    };
-    response_headers
-        .insert(header::CONTENT_TYPE, header::HeaderValue::from_static("text/event-stream"));
     build_downstream_response(status, &response_headers, Body::from_stream(body))
 }
 
@@ -1140,8 +918,8 @@ fn merge_fallback_diagnostics(
     merge_routing_diagnostics_json(
         meta,
         &json!({
-            "special_request_type": meta.structured_review_context.as_ref().map(|context| context.kind.special_request_type()).unwrap_or(if trace.trigger == "moderation" { "moderation_fallback" } else if trace.source_provider == "kiro" { "kiro_key_fallback" } else { "codex_key_fallback" }),
-            "billing_scope": if trace.source_provider == "codex" { "fallback_observation" } else { "source_key_fallback" },
+            "special_request_type": if trace.trigger == "moderation" { "moderation_fallback" } else { "kiro_key_fallback" },
+            "billing_scope": "source_key_fallback",
             "moderation_fallback": {
                 "attempted": true,
                 "trigger": trace.trigger,
@@ -1198,19 +976,16 @@ fn merge_fallback_usage_diagnostics(
 }
 
 fn resolved_protocol_family(provider_type: ProviderType, endpoint: &str) -> ProtocolFamily {
-    match provider_type {
-        ProviderType::Codex => codex_protocol_family_for_endpoint(endpoint),
-        ProviderType::Opencode => ProtocolFamily::OpenAi,
-        ProviderType::Kiro | ProviderType::Cursor | ProviderType::Antigravity => {
-            ProtocolFamily::Anthropic
-        },
+    if provider_type == ProviderType::Opencode || endpoint == "/v1/responses" {
+        ProtocolFamily::OpenAi
+    } else {
+        ProtocolFamily::Anthropic
     }
 }
 
 fn rewrite_request_model(
     body: &Bytes,
     target_model: &str,
-    strip_encrypted_content: bool,
     kiro_reasoning_mode: Option<KeyReasoningMode>,
 ) -> Result<Bytes, &'static str> {
     let mut value = serde_json::from_slice::<Value>(body)
@@ -1245,9 +1020,6 @@ fn rewrite_request_model(
     let Some(object) = value.as_object_mut() else {
         return Err("moderation fallback request body must be a JSON object");
     };
-    if strip_encrypted_content {
-        llm_access_codex::request::strip_encrypted_history(object);
-    }
     object.insert("model".to_string(), Value::String(target_model.to_string()));
     serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -1428,7 +1200,7 @@ fn fallback_error_response(
 ) -> Response {
     let message = fallback_public_error(status, usage_id);
     let mut response = match protocol_family {
-        ProtocolFamily::OpenAi => codex_surface_error_response(endpoint, status, &message),
+        ProtocolFamily::OpenAi => openai_surface_error_response(endpoint, status, &message),
         // `kiro_json_error` intentionally normalizes some statuses to a
         // legacy user-facing phrase (for example, 402 -> "Quota exceeded.").
         // Fallback errors need the stable correlation id in the public body,
@@ -1500,7 +1272,7 @@ impl NormalizedFallbackUsage {
             input_uncached_tokens: clamp_u64_to_i64(usage.input_uncached_tokens),
             input_cached_tokens: clamp_u64_to_i64(usage.input_cached_tokens),
             output_tokens: clamp_u64_to_i64(usage.output_tokens),
-            usage_missing: usage.usage_missing,
+            usage_missing: false,
         }
     }
 
@@ -1569,12 +1341,8 @@ async fn persist_fallback_usage(
 ) {
     let key_id = record.key.key_id.as_str();
     let endpoint = record.endpoint;
-    let context = record.meta.structured_review_context.as_ref();
     let event = build_fallback_usage_event(record);
     persist_fallback_usage_event(control_store, event, key_id, endpoint).await;
-    if let Some(context) = context {
-        context.mark_usage_recorded();
-    }
 }
 
 fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> UsageEvent {
@@ -1620,13 +1388,7 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         input_uncached_tokens: record.usage.input_uncached_tokens,
         input_cached_tokens: record.usage.input_cached_tokens,
         output_tokens: record.usage.output_tokens,
-        // Keep actual target tokens observable, but never debit the Codex key
-        // for a managed-provider attempt. Its internal usage owns provider cost.
-        billable_tokens: if record.provider_type == ProviderType::Codex {
-            0
-        } else {
-            record.usage.billable_tokens()
-        },
+        billable_tokens: record.usage.billable_tokens(),
         credit_usage: None,
         usage_missing: record.usage.usage_missing,
         credit_usage_missing: record.provider_type == ProviderType::Kiro,
@@ -1719,6 +1481,7 @@ impl FallbackSseObserver {
         }
     }
 
+    #[cfg(test)]
     fn observe_event(&mut self, event_type: &str, data: &str) {
         self.observe_parsed_event(Some(event_type), data);
     }
@@ -1822,7 +1585,6 @@ impl FallbackSseObserver {
         let mut usage = match self.protocol_family {
             ProtocolFamily::OpenAi => self
                 .openai_usage
-                .clone()
                 .map(NormalizedFallbackUsage::from_openai)
                 .unwrap_or_else(NormalizedFallbackUsage::missing),
             ProtocolFamily::Anthropic => {
@@ -1884,7 +1646,6 @@ fn fallback_provider_usage_value(value: &Value) -> Option<&Value> {
 mod tests {
     use std::sync::Mutex;
 
-    use async_trait::async_trait;
     use axum::{body::to_bytes, extract::State, http::HeaderValue, routing::post, Router};
     use llm_access_core::store::AnthropicUpstreamChannelUsageDelta;
 
@@ -1967,27 +1728,7 @@ mod tests {
         pub(super) events: Mutex<Vec<UsageEvent>>,
     }
 
-    #[async_trait]
-    impl ControlStore for RecordingStore {
-        async fn resolve_codex_identity_aliases(
-            &self,
-            proposed: &[llm_access_core::store::CodexIdentityAlias],
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-            Ok(proposed.to_vec())
-        }
-        async fn load_codex_session_snapshots(
-            &self,
-        ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-            Ok(Vec::new())
-        }
-        async fn save_codex_session_snapshots(
-            &self,
-            snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-        ) -> anyhow::Result<()> {
-            let _ = snapshots;
-            Ok(())
-        }
-
+    impl llm_access_core::store::native::ControlStore for RecordingStore {
         async fn authenticate_bearer_secret(
             &self,
             _secret: &str,
@@ -2000,14 +1741,6 @@ mod tests {
             Ok(())
         }
 
-        async fn record_codex_image_key_usage(
-            &self,
-            _key_id: &str,
-            _usage_tokens: Option<u64>,
-            _used_at_ms: i64,
-        ) -> anyhow::Result<()> {
-            Ok(())
-        }
 
         async fn record_anthropic_upstream_channel_usage(
             &self,
@@ -2054,31 +1787,6 @@ mod tests {
             .expect("response")
     }
 
-    async fn fallback_responses_handler(
-        State(seen): State<SeenRequest>,
-        headers: HeaderMap,
-        body: Bytes,
-    ) -> Response {
-        *seen.headers.lock().expect("headers lock") = Some(headers);
-        *seen.body.lock().expect("body lock") =
-            Some(serde_json::from_slice(&body).expect("request json"));
-        let sse = concat!(
-            "event: response.created\n",
-            r#"data: {"type":"response.created","response":{"id":"resp_1","created_at":123,"model":"grok-4.7"}}"#,
-            "\n\n",
-            "event: response.output_text.delta\n",
-            r#"data: {"type":"response.output_text.delta","response_id":"resp_1","created_at":123,"model":"grok-4.7","delta":"hello"}"#,
-            "\n\n",
-            "event: response.completed\n",
-            r#"data: {"type":"response.completed","response":{"id":"resp_1","created_at":123,"model":"grok-4.7","output":[],"usage":{"input_tokens":11,"output_tokens":6,"output_tokens_details":{"reasoning_tokens":4},"num_sources_used":3,"cost_in_usd_ticks":99}}}"#,
-            "\n\n"
-        );
-        Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Body::from(sse))
-            .expect("response")
-    }
 
     pub(super) fn test_key() -> AuthenticatedKey {
         AuthenticatedKey {
@@ -2092,14 +1800,11 @@ mod tests {
             quota_billable_limit: 10_000,
             billable_tokens_used: 0,
             moderation_fallback_enabled: true,
-            codex_fallback: Default::default(),
+            fallback: Default::default(),
             cursor_cache_hit_rate_bps: 0,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
+            full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
@@ -2119,7 +1824,7 @@ mod tests {
     fn rewrite_preserves_request_and_changes_only_model() {
         let body =
             Bytes::from_static(br#"{"model":"old","stream":true,"tools":[{"name":"web_search"}]}"#);
-        let rewritten = rewrite_request_model(&body, "grok-4.7", false, None).expect("rewrite");
+        let rewritten = rewrite_request_model(&body, "grok-4.7", None).expect("rewrite");
         let value: Value = serde_json::from_slice(&rewritten).expect("json");
         assert_eq!(value["model"], "grok-4.7");
         assert_eq!(value["stream"], true);
@@ -2135,7 +1840,7 @@ mod tests {
         }"#,
         );
         let rewritten =
-            rewrite_request_model(&body, "grok-4.7", false, Some(KeyReasoningMode::Default))
+            rewrite_request_model(&body, "grok-4.7", Some(KeyReasoningMode::Default))
                 .expect("rewrite");
         let value: Value = serde_json::from_slice(&rewritten).expect("json");
         assert_eq!(value["model"], "grok-4.7");
@@ -2195,7 +1900,6 @@ mod tests {
             request_headers: HeaderMap::new(),
             client_body: Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
             body: Bytes::from_static(br#"{"model":"grok-4.7"}"#),
-            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig {
                 stopped: None,
                 progress: None,
@@ -2351,7 +2055,6 @@ mod tests {
             request_headers: headers,
             client_body: original_body.clone(),
             body: original_body.clone(),
-            response_adapter: ModerationFallbackResponseAdapter::Passthrough,
             config: ModerationFallbackConfig::from(&runtime_config),
             capture_success_details: true,
             permit: Arc::new(permit),
@@ -2359,7 +2062,7 @@ mod tests {
             control_store: store.clone(),
             review_id: "review-1".to_string(),
             review_diagnostics: Some(
-                r#"{"codex_content_review":{"review_action":"block"}}"#.to_string(),
+                r#"{"content_review":{"review_action":"block"}}"#.to_string(),
             ),
         })
         .await;
@@ -2485,107 +2188,5 @@ mod tests {
             .expect("captured upstream headers");
         assert!(!upstream_headers.contains("cursor-secret"));
         assert!(!upstream_headers.contains("caller-secret"));
-    }
-
-    #[tokio::test]
-    async fn dispatch_adapts_cursor_responses_stream_back_to_chat_completions() {
-        let seen = SeenRequest::default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind fallback server");
-        let base_url = format!("http://{}", listener.local_addr().expect("local addr"));
-        let app = Router::new()
-            .route("/v1/responses", post(fallback_responses_handler))
-            .with_state(seen.clone());
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("serve fallback test");
-        });
-
-        let store = Arc::new(RecordingStore::default());
-        let limiter = Arc::new(super::super::RequestLimiter::default());
-        let permit = limiter
-            .try_acquire("fallback-chat-test".to_string(), None, None)
-            .expect("permit");
-        let client_body = Bytes::from_static(
-            br#"{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
-        );
-        let upstream_body = Bytes::from_static(
-            br#"{"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}"#,
-        );
-        let runtime_config = AdminRuntimeConfig {
-            moderation_fallback_base_url: base_url,
-            moderation_fallback_api_key: "cursor-secret".to_string(),
-            moderation_fallback_api_key_configured: true,
-            moderation_fallback_model: "grok-4.7".to_string(),
-            ..Default::default()
-        };
-        let usage_meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/chat/completions")
-            .with_request_body(&client_body, 1);
-        let mut key = test_key();
-        key.provider_type = "codex".to_string();
-        key.protocol_family = "openai".to_string();
-        let capture_success_details = key.codex_full_request_logging_enabled;
-
-        let response = dispatch_moderation_fallback(ModerationFallbackInput {
-            key,
-            provider_type: ProviderType::Codex,
-            endpoint: "/v1/chat/completions".to_string(),
-            query: None,
-            original_model: Some("gpt-5.5".to_string()),
-            request_headers: HeaderMap::new(),
-            client_body,
-            body: upstream_body,
-            response_adapter: ModerationFallbackResponseAdapter::ResponsesToChat {
-                tool_name_restore_map: BTreeMap::new(),
-            },
-            config: ModerationFallbackConfig::from(&runtime_config),
-            capture_success_details,
-            permit: Arc::new(permit),
-            usage_meta,
-            control_store: store.clone(),
-            review_id: "review-chat".to_string(),
-            review_diagnostics: None,
-        })
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response_body = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("stream body");
-        let response_body = String::from_utf8(response_body.to_vec()).expect("utf8 stream");
-        assert!(response_body.contains(r#""object":"chat.completion.chunk""#));
-        assert!(response_body.contains(r#""content":"hello""#));
-        assert!(response_body.ends_with("data: [DONE]\n\n"));
-        assert!(!response_body.contains("response.output_text.delta"));
-        let sent_body = seen
-            .body
-            .lock()
-            .expect("body lock")
-            .clone()
-            .expect("captured body");
-        assert_eq!(sent_body["model"], "grok-4.7");
-
-        let events = store.events.lock().expect("events lock");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].input_uncached_tokens, 11);
-        assert_eq!(events[0].output_tokens, 6);
-        assert!(!events[0].usage_missing);
-        assert!(events[0].response_body.is_none());
-        assert!(events[0].client_request_body_json.is_none());
-        assert!(events[0].upstream_request_body_json.is_none());
-        assert!(events[0].full_request_json.is_none());
-        let diagnostics: Value = serde_json::from_str(
-            events[0]
-                .routing_diagnostics_json
-                .as_deref()
-                .expect("fallback diagnostics"),
-        )
-        .expect("diagnostics json");
-        let provider_usage =
-            &diagnostics["moderation_fallback"]["provider_usage_body"]["samples"][0]["usage"];
-        assert_eq!(provider_usage["output_tokens_details"]["reasoning_tokens"], 4);
-        assert_eq!(provider_usage["num_sources_used"], 3);
-        assert_eq!(provider_usage["cost_in_usd_ticks"], 99);
     }
 }

@@ -7,27 +7,23 @@ use std::{
 };
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::store::{
     AdminConfigStore, AdminKiroAccountStore, AdminKiroBalanceView, AdminKiroCacheView,
     AdminKiroStatusCacheUpdate, AdminRuntimeConfig, KiroStatusRefreshTarget, ProviderKiroRoute,
     ProviderRouteStore,
 };
 use llm_access_kiro::wire::UsageLimitsResponse;
+use llm_access_refresh::RefreshSource;
 use rand::Rng;
 
-use crate::{
-    kiro_refresh,
-    refresh_scheduler::{RefreshTask, RefreshTaskProvider},
-    runtime::LlmAccessRuntime,
-};
+use crate::{kiro_refresh, runtime::LlmAccessRuntime};
 
-pub(crate) fn refresh_provider(runtime: &LlmAccessRuntime) -> Arc<dyn RefreshTaskProvider> {
-    Arc::new(KiroStatusRefreshProvider {
+pub(crate) fn refresh_provider(runtime: &LlmAccessRuntime) -> impl RefreshSource {
+    KiroStatusRefreshProvider {
         config_store: runtime.admin_config_store(),
         account_store: runtime.admin_kiro_account_store(),
         route_store: runtime.provider_route_store(),
-    })
+    }
 }
 
 struct KiroStatusRefreshProvider {
@@ -36,13 +32,14 @@ struct KiroStatusRefreshProvider {
     route_store: Arc<dyn ProviderRouteStore>,
 }
 
-#[async_trait]
-impl RefreshTaskProvider for KiroStatusRefreshProvider {
-    fn name(&self) -> &'static str {
-        "kiro"
+impl RefreshSource for KiroStatusRefreshProvider {
+    type Target = KiroStatusRefreshTarget;
+
+    fn key(account: &Self::Target) -> &str {
+        &account.name
     }
 
-    async fn list_tasks(&self) -> anyhow::Result<Vec<RefreshTask>> {
+    async fn list_tasks(&self) -> anyhow::Result<Vec<Self::Target>> {
         match self.config_store.get_admin_runtime_config().await {
             Ok(config) => kiro_refresh::configure_refresh_concurrency(
                 config.kiro_auth_refresh_max_concurrency,
@@ -59,28 +56,22 @@ impl RefreshTaskProvider for KiroStatusRefreshProvider {
             .await
             .context("list Kiro status refresh targets")?;
         tracing::debug!(account_count = accounts.len(), "listed Kiro refresh targets");
-        Ok(accounts
-            .into_iter()
-            .map(|account| RefreshTask::with_payload(self.name(), account.name.clone(), account))
-            .collect())
+        Ok(accounts)
     }
 
-    async fn refresh_task(&self, task: &RefreshTask) -> anyhow::Result<()> {
-        let account = task
-            .payload::<KiroStatusRefreshTarget>()
-            .context("Kiro refresh task payload missing account target")?;
+    async fn refresh_task(&self, account: &Self::Target) -> anyhow::Result<()> {
         tracing::debug!(account_name = %account.name, "refreshing Kiro account status");
         refresh_account_status(account, self.account_store.as_ref(), self.route_store.as_ref())
             .await
     }
 
-    async fn next_delay(&self, task: &RefreshTask) -> anyhow::Result<Duration> {
+    async fn next_delay(&self, account: &Self::Target) -> anyhow::Result<Duration> {
         let config = self
             .config_store
             .get_admin_runtime_config()
             .await
             .context("load Kiro status refresh config")?;
-        Ok(next_kiro_refresh_delay(&config, task.account_name()))
+        Ok(next_kiro_refresh_delay(&config, &account.name))
     }
 }
 

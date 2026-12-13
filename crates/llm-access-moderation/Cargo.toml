@@ -1,0 +1,17 @@
+[package]
+name = "llm-access-moderation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Token-aware keyword matching and moderation text normalization"
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick = { workspace = true }
+anyhow = { workspace = true }
+icu_segmenter = { workspace = true }
+jieba-rs = { workspace = true }
+serde_json = { workspace = true }
+unicode-normalization = { workspace = true }

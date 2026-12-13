@@ -1,0 +1,16 @@
+[package]
+name = "llm-access-protocol"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Request, response, routing and usage contracts without database or provider clients"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+http = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+url = "2.5"

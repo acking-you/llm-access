@@ -591,7 +591,7 @@
   min-height: 36px;
 }
 
-/* Request chain, fallback steps, review detail, Kiro error chain & Codex timeline */
+/* Request chain, fallback steps, review detail, Kiro error chain */
 .console-usage-page .console-chain-outcome {
   align-items: flex-start;
   background: var(--card-2, var(--secondary));

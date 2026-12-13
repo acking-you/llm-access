@@ -7,7 +7,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["postgres"]
+postgres = ["dep:anyhow", "dep:sqlx-core", "dep:sqlx-postgres"]
+
 [dependencies]
-anyhow = { workspace = true }
-sqlx-core = { workspace = true }
-sqlx-postgres = { workspace = true }
+anyhow = { workspace = true, optional = true }
+sqlx-core = { workspace = true, optional = true }
+sqlx-postgres = { workspace = true, optional = true }

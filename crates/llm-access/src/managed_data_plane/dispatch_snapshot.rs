@@ -87,7 +87,6 @@ impl ManagedDispatchSource {
             allowed_upstreams: Arc::from([
                 ManagedAccountProvider::Cursor,
                 ManagedAccountProvider::Grok,
-                ManagedAccountProvider::GrokBot,
             ]),
         }
     }
@@ -151,51 +150,16 @@ impl ManagedDispatchSource {
             let provider = match account.upstream_provider {
                 ManagedAccountProvider::Cursor => "cursor",
                 ManagedAccountProvider::Grok => "grok",
-                ManagedAccountProvider::GrokBot => "grok_bot",
-                ManagedAccountProvider::Antigravity => "antigravity",
                 ManagedAccountProvider::Opencode => "opencode",
             };
             if let Some(upstream) = account.upstream_snapshot {
-                #[cfg(feature = "cursor-providers")]
-                let upstream = {
-                    let mut upstream = upstream;
-                    if account.upstream_provider == ManagedAccountProvider::GrokBot {
-                        // Apply the verified policy to old persisted shared catalogs
-                        // as well as fresh snapshots before account admission.
-                        upstream.models.retain(|model| {
-                            llm_access_cursor_protocol::providers::grok_bot::models::supported(
-                                &model.model_id,
-                            )
-                        });
-                        for model in &mut upstream.models {
-                            model.aliases.retain(|alias| {
-                                llm_access_cursor_protocol::providers::grok_bot::models::supported(
-                                    alias,
-                                )
-                            });
-                        }
-                    }
-                    upstream
-                };
-                if account.upstream_provider != ManagedAccountProvider::Antigravity {
                     if let Some(usage) = upstream.usage.as_ref() {
                         let used = match account.upstream_provider {
                             ManagedAccountProvider::Cursor => {
                                 usage.api_percent_used.or(usage.total_percent_used)
                             },
                             ManagedAccountProvider::Grok => usage.credit_usage_percent,
-                            ManagedAccountProvider::GrokBot
-                                if usage.on_demand_enabled != Some(true) =>
-                            {
-                                if usage.has_available_usage == Some(false) {
-                                    Some(100.0)
-                                } else {
-                                    usage.total_percent_used
-                                }
-                            },
-                            ManagedAccountProvider::GrokBot => None,
-                            ManagedAccountProvider::Antigravity
-                            | ManagedAccountProvider::Opencode => None,
+                            _ => None,
                         };
                         if let Some(used) = used.filter(|value| value.is_finite() && *value >= 0.0)
                         {
@@ -208,7 +172,6 @@ impl ManagedDispatchSource {
                             );
                         }
                     }
-                }
                 snapshot.account_quotas.insert(
                     account.name.clone(),
                     upstream
@@ -236,11 +199,7 @@ impl ManagedDispatchSource {
                 );
                 models.extend(upstream.models.into_iter().map(|model| {
                     (
-                        if provider == "grok_bot" {
-                            format!("grok-bot:{}", model.model_id)
-                        } else {
-                            model.model_id
-                        },
+                        model.model_id,
                         provider.to_string(),
                     )
                 }));
@@ -495,7 +454,7 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
     // Enabling either switch opts the standalone Cursor/Grok process into
     // full payload capture for both of its public protocols.
     let full_request_logging_enabled =
-        key.codex_full_request_logging_enabled || key.kiro_full_request_logging_enabled;
+        key.full_request_logging_enabled || key.kiro_full_request_logging_enabled;
     AuthenticatedKey {
         request_max_concurrency: None,
         request_min_start_interval_ms: None,
@@ -507,14 +466,11 @@ fn authenticated_key(key: AdminKey) -> AuthenticatedKey {
         quota_billable_limit,
         billable_tokens_used: quota_billable_limit.saturating_sub(key.remaining_billable),
         moderation_fallback_enabled: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
         reasoning_effort: key.reasoning_effort,
         reasoning_mode: key.reasoning_mode,
-        codex_responses_lite_enabled: false,
-        codex_strip_encrypted_content: false,
-        codex_full_request_logging_enabled: full_request_logging_enabled,
-        codex_account_rpm_exempt: false,
+        full_request_logging_enabled,
         kiro_thinking_guard_enabled: false,
         kiro_context_compaction_enabled: false,
         kiro_claude_auto_approve_enabled: false,
@@ -560,14 +516,11 @@ mod tests {
             quota_billable_limit: 100,
             billable_tokens_used: 100_i64.saturating_sub(remaining),
             moderation_fallback_enabled: false,
-            codex_fallback: Default::default(),
+            fallback: Default::default(),
             cursor_cache_hit_rate_bps: llm_access_core::store::DEFAULT_MANAGED_CACHE_HIT_RATE_BPS,
             reasoning_effort: Default::default(),
             reasoning_mode: Default::default(),
-            codex_responses_lite_enabled: false,
-            codex_strip_encrypted_content: false,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
+            full_request_logging_enabled: false,
             kiro_thinking_guard_enabled: false,
             kiro_context_compaction_enabled: false,
             kiro_claude_auto_approve_enabled: false,
@@ -590,25 +543,27 @@ mod tests {
     }
 
     #[test]
-    fn cursor_and_antigravity_keys_cannot_cross_gateway_authentication() {
-        let mut ag = snapshot("secret", "active", 20);
-        let original = ag.by_key_id.get("key-1").expect("key");
+    fn cursor_and_opencode_keys_cannot_cross_gateway_authentication() {
+        let mut opencode = snapshot("secret", "active", 20);
+        let original = opencode.by_key_id.get("key-1").expect("key");
         let mut entry = (**original).clone();
-        entry.key.provider_type = llm_access_core::store::PROVIDER_ANTIGRAVITY.into();
+        entry.key.provider_type = llm_access_core::store::PROVIDER_OPENCODE.into();
         let entry = Arc::new(entry);
-        ag.by_hash.insert(sha256_hex(b"secret"), Arc::clone(&entry));
-        ag.by_key_id.insert("key-1".into(), entry);
-        let ag_requirement = ProviderAccessRequirement {
-            provider_type: Some(ProviderType::Antigravity),
+        opencode
+            .by_hash
+            .insert(sha256_hex(b"secret"), Arc::clone(&entry));
+        opencode.by_key_id.insert("key-1".into(), entry);
+        let opencode_requirement = ProviderAccessRequirement {
+            provider_type: Some(ProviderType::Opencode),
             ..requirement()
         };
-        assert!(authenticate_snapshot(&ag, "secret", ag_requirement).is_ok());
+        assert!(authenticate_snapshot(&opencode, "secret", opencode_requirement).is_ok());
         assert!(matches!(
-            authenticate_snapshot(&ag, "secret", requirement()),
+            authenticate_snapshot(&opencode, "secret", requirement()),
             Err(ProviderAuthError::RouteMismatch)
         ));
         assert!(matches!(
-            authenticate_snapshot(&snapshot("secret", "active", 20), "secret", ag_requirement),
+            authenticate_snapshot(&snapshot("secret", "active", 20), "secret", opencode_requirement),
             Err(ProviderAuthError::RouteMismatch)
         ));
     }

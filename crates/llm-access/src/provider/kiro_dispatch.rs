@@ -16,8 +16,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
-use llm_access_codex::request::external_origin;
 use llm_access_core::{
+    headers::external_origin,
     provider::ProviderType,
     store::{AuthenticatedKey, ProviderKiroRoute, ProviderRouteStore},
 };
@@ -46,9 +46,7 @@ use super::{
         maybe_dispatch_anthropic_upstream_pool, AnthropicUpstreamDispatchOutcome,
     },
     client::provider_client,
-    codex_content_review::{
-        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
-    },
+    content_review::{apply_content_reviews, ContentGate, ContentReviewInput},
     errors::{
         anthropic_json_error_body, kiro_chunk_contains_content_length_exceeded,
         kiro_input_content_too_long_message, kiro_proactive_compact_message,
@@ -92,11 +90,10 @@ use super::{
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
     moderation_fallback::{
         dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
-        ModerationFallbackInput, ModerationFallbackResponseAdapter,
+        ModerationFallbackInput,
     },
     route_selection::hydrate_kiro_route_for_dispatch,
     stream_guards::{non_stream_kiro_response, stream_kiro_upstream_response},
-    structured_review::ReviewSourceIdentity,
     usage_meta::{
         capture_client_request_body_json, capture_error_body, capture_error_bytes,
         capture_error_message, capture_response_body, capture_upstream_request_body_json,
@@ -266,7 +263,6 @@ async fn dispatch_kiro_review_fallback(input: KiroReviewFallbackInput<'_>) -> Re
         request_headers: headers.clone(),
         client_body: body.clone(),
         body: body.clone(),
-        response_adapter: ModerationFallbackResponseAdapter::Passthrough,
         config: fallback_config,
         capture_success_details: true,
         permit: Arc::new(permit),
@@ -724,12 +720,7 @@ async fn dispatch_kiro_inner(
         request_limiter,
         rpm_limiter,
         global_request_limiter,
-        codex_session_capacity,
-        codex_account_cooldowns,
         anthropic_channel_cooldowns,
-        codex_session_affinity,
-        codex_session_rejection,
-        structured_review_sessions,
         kiro_request_scheduler,
         kiro_session_affinity,
         kiro_latency_ranker,
@@ -771,9 +762,9 @@ async fn dispatch_kiro_inner(
         merge_routing_diagnostics_json(
             &mut usage_meta,
             &serde_json::json!({
-                "codex_request_chain":automatic.chain,
+                "request_chain":automatic.chain,
                 "kiro_key_route":{"mode":"native_pool", "fallback_enabled":automatic.next_layer_available},
-                "codex_pool_retry":{"next_layer_available":automatic.next_layer_available},
+                "pool_retry":{"next_layer_available":automatic.next_layer_available},
             })
             .to_string(),
         );
@@ -1021,30 +1012,25 @@ async fn dispatch_kiro_inner(
         },
         || moderation_text_for_kiro(&payload),
     );
-    match apply_codex_content_reviews(
+    match apply_content_reviews(
         [moderation_screening],
         &moderation_gate,
         &key,
-        CodexContentReviewInput {
+        ContentReviewInput {
             client_body: &body,
             normalized_body: &body,
-            source_identity: Some(ReviewSourceIdentity {
-                session_id: &moderation_session_id,
-                parent_thread_id: &moderation_session_id,
-            }),
-            excluded_codex_account_name: None,
         },
         &guard_deps,
     )
     .await
     {
-        CodexContentGate::Allow {
+        ContentGate::Allow {
             diagnostics: Some(diagnostics),
         } => merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string()),
-        CodexContentGate::Allow {
+        ContentGate::Allow {
             diagnostics: None,
         } => {},
-        CodexContentGate::Block {
+        ContentGate::Block {
             review_id,
             diagnostics,
             source,
@@ -1095,7 +1081,7 @@ async fn dispatch_kiro_inner(
                 &message,
             ));
         },
-        CodexContentGate::ReviewFailed {
+        ContentGate::ReviewFailed {
             review_id,
             failure,
             diagnostics,
@@ -1334,7 +1320,6 @@ async fn dispatch_kiro_inner(
             &routes[0],
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
-                source_session_id: &moderation_session_id,
                 payload: &thinking_guard_payload,
                 method: &request_method,
                 uri: &request_uri,
@@ -1522,7 +1507,6 @@ async fn dispatch_kiro_inner(
             &routes[0],
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
-                source_session_id: &moderation_session_id,
                 payload: &thinking_guard_payload,
                 method: &request_method,
                 uri: &request_uri,
@@ -1637,12 +1621,7 @@ async fn dispatch_kiro_inner(
                         request_limiter: request_limiter.clone(),
                         rpm_limiter: rpm_limiter.clone(),
                         global_request_limiter,
-                        codex_session_capacity,
-                        codex_account_cooldowns,
                         anthropic_channel_cooldowns,
-                        codex_session_affinity,
-                        codex_session_rejection,
-                        structured_review_sessions,
                         kiro_request_scheduler: kiro_request_scheduler.clone(),
                         kiro_session_affinity: kiro_session_affinity.clone(),
                         kiro_latency_ranker: kiro_latency_ranker.clone(),
@@ -1726,7 +1705,6 @@ async fn dispatch_kiro_inner(
         &routes[0],
         automatic.as_ref(),
         super::kiro_thinking_guard::KiroThinkingGuardInput {
-            source_session_id: &moderation_session_id,
             payload: &thinking_guard_payload,
             method: &request_method,
             uri: &request_uri,
@@ -1753,7 +1731,7 @@ async fn dispatch_kiro_inner(
             .as_ref()
             .is_some_and(|request| request.next_layer_available)
         && key
-            .codex_fallback
+            .fallback
             .graph
             .as_ref()
             .is_none_or(|graph| graph.continue_after_stream_failure)

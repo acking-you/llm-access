@@ -22,7 +22,7 @@ pub fn apply_provider_proxy(
         }
         builder = builder.proxy(configured);
     }
-    Ok(builder.cookie_provider(crate::chatgpt_cookies::shared_chatgpt_cookies(proxy)))
+    Ok(builder)
 }
 
 #[cfg(test)]

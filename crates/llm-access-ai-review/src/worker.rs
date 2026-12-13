@@ -223,7 +223,7 @@ pub enum RunStartValidationError {
 mod tests {
     use std::sync::Mutex;
 
-    use async_trait::async_trait;
+
     use llm_access_core::store::ModerationBannedSessionDetail;
 
     use super::*;
@@ -496,8 +496,8 @@ mod tests {
         complete_error: Option<&'static str>,
     }
 
-    #[async_trait]
-    impl AiReviewModel for MockModel {
+
+    impl crate::model::NativeAiReviewModel for MockModel {
         async fn complete(
             &self,
             _profile: &ModelProfile,
@@ -618,8 +618,8 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl AiReviewModel for SequencedReviewModel {
+
+    impl crate::model::NativeAiReviewModel for SequencedReviewModel {
         async fn complete(
             &self,
             _profile: &ModelProfile,

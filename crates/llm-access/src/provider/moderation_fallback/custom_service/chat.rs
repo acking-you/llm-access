@@ -1,6 +1,10 @@
 //! Chat Completions transport adapted into the gateway's Responses lifecycle.
 use super::*;
 
+fn encode_json_sse_chunk(value: &Value) -> Bytes {
+    llm_access_sse::encode_sse(value["type"].as_str(), &value.to_string())
+}
+
 pub(super) fn request(body: &Value) -> Result<Value, String> {
     let messages = llm_access_managed_protocol::openai::responses_to_messages(body)
         .map_err(|error| error.to_string())?;
@@ -289,6 +293,7 @@ pub(super) async fn response(response: Response, model: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[tokio::test]
     async fn unterminated_sse_frame_is_bounded_before_parsing() {
         let chunk = Bytes::from(vec![b'x'; 1024 * 1024]);

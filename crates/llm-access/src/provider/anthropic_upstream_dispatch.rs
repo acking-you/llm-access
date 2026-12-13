@@ -18,8 +18,8 @@ use llm_access_anthropic_pool::{
     apply_anthropic_auth_headers, build_messages_url, merge_usage, parse_usage_from_value,
     AnthropicUsageSummary, SmoothWeightedRoundRobin, WeightedChannel, ANTHROPIC_VERSION_2023_06_01,
 };
-use llm_access_codex::request::extract_client_ip_from_headers;
 use llm_access_core::{
+    headers::extract_client_ip_from_headers,
     provider::{ProtocolFamily, ProviderType},
     store::{
         self as core_store, AnthropicUpstreamChannelUsageDelta, AuthenticatedKey,
@@ -37,9 +37,7 @@ use super::{
         build_route_payload, prepare_direct_anthropic_payload, DirectAnthropicPreparedPayload,
     },
     client::anthropic_upstream_client,
-    codex_content_review::{
-        apply_codex_content_reviews, CodexContentGate, CodexContentReviewInput,
-    },
+    content_review::{apply_content_reviews, ContentGate, ContentReviewInput},
     errors::anthropic_json_error,
     kiro_error::kiro_json_error,
     kiro_model::{kiro_affinity_session_id, resolve_kiro_request_session},
@@ -48,9 +46,8 @@ use super::{
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
     moderation_fallback::{
         dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
-        ModerationFallbackInput, ModerationFallbackResponseAdapter,
+        ModerationFallbackInput,
     },
-    structured_review::ReviewSourceIdentity,
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_response_body, capture_upstream_request_body_json, captured_body_json,
@@ -121,7 +118,6 @@ impl ReplayableRequest {
 
 struct DirectAnthropicDispatchContext<'a> {
     key: &'a AuthenticatedKey,
-    source_session_id: &'a str,
     endpoint: &'a str,
     model: &'a str,
     effective_model: &'a str,
@@ -467,7 +463,6 @@ async fn dispatch_anthropic_upstream_routes(
     } = prepared;
     let resolved_session =
         resolve_kiro_request_session(&replay.headers, preflight.request.metadata.as_ref());
-    let source_session_id = resolved_session.conversation_id.clone();
     let moderation_session_id = kiro_affinity_session_id(&resolved_session);
     usage_meta = match enforce_direct_anthropic_moderation(
         DirectAnthropicModerationInput {
@@ -475,7 +470,6 @@ async fn dispatch_anthropic_upstream_routes(
             key: &key,
             endpoint: public_path,
             model: &original_model,
-            source_session_id: &source_session_id,
             request_headers: &replay.headers,
             body: &replay.body,
             payload: &preflight.request,
@@ -509,7 +503,6 @@ async fn dispatch_anthropic_upstream_routes(
     let mut automatic = replay.automatic.clone();
     let context = DirectAnthropicDispatchContext {
         key: &key,
-        source_session_id: &source_session_id,
         endpoint: public_path,
         model: &original_model,
         effective_model: &effective_model,
@@ -581,8 +574,8 @@ async fn dispatch_anthropic_upstream_routes(
             }
             merge_routing_diagnostics_json(
                 &mut usage_meta,
-                &serde_json::json!({"codex_request_chain":automatic.chain,
-                    "codex_pool_retry":{"next_layer_available":automatic.next_layer_available}})
+                &serde_json::json!({"request_chain":automatic.chain,
+                    "pool_retry":{"next_layer_available":automatic.next_layer_available}})
                 .to_string(),
             );
         }
@@ -619,7 +612,7 @@ async fn dispatch_anthropic_upstream_routes(
         if automatic
             .as_ref()
             .is_some_and(|request| request.next_layer_available)
-            && super::codex_dispatch::retry::immediate_fallback_status(response.status().as_u16())
+            && matches!(response.status().as_u16(), 403 | 429 | 502 | 503)
         {
             note_direct_channel_failure(
                 &deps,
@@ -822,7 +815,6 @@ struct DirectAnthropicModerationInput<'a> {
     key: &'a AuthenticatedKey,
     endpoint: &'a str,
     model: &'a str,
-    source_session_id: &'a str,
     request_headers: &'a HeaderMap,
     body: &'a Bytes,
     payload: &'a llm_access_kiro::anthropic::types::MessagesRequest,
@@ -855,33 +847,28 @@ async fn enforce_direct_anthropic_moderation(
         },
         || moderation_text_for_kiro(input.payload),
     );
-    match apply_codex_content_reviews(
+    match apply_content_reviews(
         [screening],
         &deps.moderation_gate,
         input.key,
-        CodexContentReviewInput {
+        ContentReviewInput {
             client_body: input.body,
             normalized_body: input.body,
-            source_identity: Some(ReviewSourceIdentity {
-                session_id: input.source_session_id,
-                parent_thread_id: input.source_session_id,
-            }),
-            excluded_codex_account_name: None,
         },
         deps,
     )
     .await
     {
-        CodexContentGate::Allow {
+        ContentGate::Allow {
             diagnostics: Some(diagnostics),
         } => {
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta))
         },
-        CodexContentGate::Allow {
+        ContentGate::Allow {
             diagnostics: None,
         } => DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta)),
-        CodexContentGate::Block {
+        ContentGate::Block {
             review_id,
             diagnostics,
             source,
@@ -925,7 +912,6 @@ async fn enforce_direct_anthropic_moderation(
                     request_headers: input.request_headers.clone(),
                     client_body: input.body.clone(),
                     body: input.body.clone(),
-                    response_adapter: ModerationFallbackResponseAdapter::Passthrough,
                     config: ModerationFallbackConfig::from(&runtime_config),
                     // Retain the moderation audit even if success logging is disabled.
                     capture_success_details: true,
@@ -948,7 +934,7 @@ async fn enforce_direct_anthropic_moderation(
                 &message,
             ))
         },
-        CodexContentGate::ReviewFailed {
+        ContentGate::ReviewFailed {
             review_id,
             failure,
             diagnostics,
@@ -1082,7 +1068,6 @@ async fn dispatch_one_route(
         *thinking_guard_diagnostics = match super::kiro_thinking_guard::inspect_messages(
             context.key,
             super::kiro_thinking_guard::KiroThinkingGuardInput {
-                source_session_id: context.source_session_id,
                 payload: context.guard_request,
                 method: context.request_method,
                 uri: context.request_uri,

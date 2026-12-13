@@ -38,6 +38,15 @@ createRoot(document.getElementById('root')).render(React.createElement(KeyEditor
   const toggle = page.getByRole("checkbox", { name: /自动裁剪旧图片/ });
   await toggle.waitFor();
   assert.equal(await toggle.isChecked(), false, "older keys default off");
+  const example = page.locator(".kiro-example");
+  await example.locator("summary").click();
+  const command = example.locator("code");
+  assert.match(await command.innerText(), /KIRO_BASE_URL\/responses/);
+  await example.getByLabel("流式输出").check();
+  assert.match(await command.innerText(), /"stream": true/);
+  await example.getByRole("button", { name: "Messages" }).click();
+  assert.match(await command.innerText(), /KIRO_BASE_URL\/messages/);
+  assert.equal(patches.length, 0, "protocol previews do not mutate key policy");
   await toggle.check();
   await page.getByRole("button", { name: "保存全部配置" }).click();
   await page.getByText("Key 配置已保存，服务端返回值已经重新载入。").waitFor();
@@ -54,9 +63,10 @@ createRoot(document.getElementById('root')).render(React.createElement(KeyEditor
   await page.reload();
   await toggle.waitFor();
   assert.equal(await toggle.isChecked(), false);
-  await page.goto(`${origin}/__key_image_pruning?provider=codex`);
+  await page.goto(`${origin}/__key_image_pruning?provider=cursor`);
   await page.getByRole("button", { name: "保存全部配置" }).waitFor();
-  assert.equal(await toggle.count(), 0, "Kiro-only policy stays out of the Codex editor");
+  assert.equal(await example.count(), 0);
+  assert.equal(await toggle.count(), 0, "Kiro-only policy stays out of the Cursor editor");
   assert.deepEqual(errors, []);
   console.log("Key image-pruning switch: default, save, reload, disable and provider scope passed");
 } finally {

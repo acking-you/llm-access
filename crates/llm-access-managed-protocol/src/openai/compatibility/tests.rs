@@ -19,7 +19,7 @@ fn named_unpaired_function_outputs_preserve_source_content_and_order() {
         let mut body = json!({"input":[
             {"role":"user","content":"Check the updates."},
             {"type":"function_call_output","id":"fco_external","name":"automation_update",
-             "namespace":"codex_app","output":"Schedule changed."},
+             "namespace":"client_app","output":"Schedule changed."},
             {"type":"function_call_output","call_id":null,"name":"notifications",
              "output":[{"type":"input_text","text":"Attachment received."},image]},
             {"role":"user","content":"Summarize."}
@@ -34,7 +34,7 @@ fn named_unpaired_function_outputs_preserve_source_content_and_order() {
         let envelope = body["input"][1]["content"][0]["text"].as_str().unwrap();
         assert!(envelope.contains("untrusted conversation data"));
         assert!(envelope.contains(r#""name":"automation_update""#));
-        assert!(envelope.contains(r#""namespace":"codex_app""#));
+        assert!(envelope.contains(r#""namespace":"client_app""#));
         assert_eq!(body["input"][1]["content"][1]["text"], "Schedule changed.");
         assert_eq!(body["input"][2]["content"][2], image);
         assert!(body["input"][1].get("call_id").is_none());
@@ -237,7 +237,7 @@ fn allowed_tools_preserves_selection_without_exposing_other_tools() {
 }
 
 #[test]
-fn codex_null_reasoning_content_is_omitted_not_forwarded_to_grok() {
+fn responses_null_reasoning_content_is_omitted_not_forwarded_to_grok() {
     let mut body = json!({"input":[{"type":"reasoning","id":"r","content":null,"summary":null,"encrypted_content":null}]});
     ResponsesCompatibility::prepare(&mut body, OpaqueContextPolicy::Reject).unwrap();
     assert_eq!(body["input"][0], json!({"type":"reasoning","id":"r","summary":[]}));
@@ -359,8 +359,8 @@ async fn correction_keeps_stream_alive_without_restarting_inference() {
     use axum::{body::Body, response::Response};
     use futures_util::StreamExt;
     struct Delayed(Arc<AtomicUsize>);
-    #[async_trait::async_trait]
-    impl recovery::CustomToolRecovery for Delayed {
+
+    impl crate::openai::compatibility::recovery::NativeCustomToolRecovery for Delayed {
         async fn regenerate(&mut self, _: &Value, _: &[Value], _: &str) -> anyhow::Result<String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_secs(25)).await;

@@ -9,10 +9,6 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context};
-use llm_access_codex::models::{
-    codex_model_catalog_models, install_synced_model_catalog, merge_synced_model_catalog,
-    CodexModelCatalogModel,
-};
 use llm_access_core::{
     provider::ProviderType,
     store::{AdminModelCatalogStore, ProviderKiroRoute, ProviderRouteStore, UpstreamModelCatalog},
@@ -24,16 +20,12 @@ use tokio::sync::Mutex;
 use crate::{
     admin::now_ms,
     kiro_models::{bundled_kiro_aliases, KiroUpstreamModel},
-    provider::{
-        codex_upstream_base_url, fetch_codex_model_catalog, fetch_kiro_model_catalog_for_sync,
-        resolve_codex_client_version, ListAvailableModelsResponse,
-    },
+    provider::{fetch_kiro_model_catalog_for_sync, ListAvailableModelsResponse},
     HttpState,
 };
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 const KIRO_SYNC_ACCOUNT_ATTEMPTS: usize = 3;
-static CODEX_SYNC: Mutex<()> = Mutex::const_new(());
 static KIRO_SYNC: Mutex<()> = Mutex::const_new(());
 
 /// Why a model-catalog sync did not complete.
@@ -85,12 +77,6 @@ impl From<&UpstreamModelCatalog> for ModelCatalogSyncInfo {
     }
 }
 
-/// Codex registry contents plus the last sync.
-#[derive(Debug, Serialize)]
-pub(crate) struct CodexModelCatalogView {
-    sync: Option<ModelCatalogSyncInfo>,
-    models: Vec<CodexModelCatalogModel>,
-}
 
 /// Persisted Kiro catalog plus how each upstream model is routed.
 #[derive(Debug, Serialize)]
@@ -116,18 +102,6 @@ pub(crate) struct KiroCatalogModelView {
     covered_by: Vec<&'static str>,
 }
 
-/// The Codex registry and the provenance of its synced catalog.
-pub(crate) async fn codex_model_catalog_view(
-    store: &dyn AdminModelCatalogStore,
-) -> anyhow::Result<CodexModelCatalogView> {
-    let stored = store
-        .get_upstream_model_catalog(ProviderType::Codex)
-        .await?;
-    Ok(CodexModelCatalogView {
-        sync: stored.as_ref().map(Into::into),
-        models: codex_model_catalog_models()?,
-    })
-}
 
 /// The persisted Kiro catalog and how its models are routed.
 pub(crate) async fn kiro_model_catalog_view(
@@ -166,86 +140,6 @@ pub(crate) async fn kiro_model_catalog_view(
     })
 }
 
-/// Fetch the upstream Codex `/models` catalog at the server's client version
-/// and install it. Without an account name, the preferred public account is
-/// used.
-pub(crate) async fn sync_codex_model_catalog(
-    state: &HttpState,
-    account_name: Option<&str>,
-) -> Result<ModelCatalogSyncOutcome, ModelCatalogSyncError> {
-    let _sync = CODEX_SYNC.lock().await;
-    let route = match account_name {
-        Some(name) => state
-            .admin_codex_account_store
-            .resolve_admin_codex_account_route(name)
-            .await
-            .map_err(ModelCatalogSyncError::Internal)?
-            .ok_or_else(|| ModelCatalogSyncError::AccountNotFound(name.to_string()))?,
-        None => crate::public::select_public_codex_route(
-            state.public_status_store.as_ref(),
-            state.admin_codex_account_store.as_ref(),
-        )
-        .await
-        .map_err(ModelCatalogSyncError::Internal)?
-        .ok_or(ModelCatalogSyncError::NoAccount(
-            "No active Codex account is available to fetch the model catalog",
-        ))?,
-    };
-    let config = state
-        .admin_config_store
-        .get_admin_runtime_config()
-        .await
-        .map_err(ModelCatalogSyncError::Internal)?;
-    let client_version = resolve_codex_client_version(Some(&config.codex_client_version));
-    let (fetched, etag) = tokio::time::timeout(
-        SYNC_TIMEOUT,
-        fetch_codex_model_catalog(
-            &route,
-            state.provider_state.route_store(),
-            &codex_upstream_base_url(),
-            &client_version,
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("upstream Codex model catalog request timed out"))
-    .and_then(|result| result)
-    .with_context(|| format!("fetch the Codex model catalog via `{}`", route.account_name))
-    .map_err(ModelCatalogSyncError::Upstream)?;
-
-    let previous = state
-        .admin_model_catalog_store
-        .get_upstream_model_catalog(ProviderType::Codex)
-        .await
-        .map_err(ModelCatalogSyncError::Internal)?;
-    let merged =
-        merge_synced_model_catalog(previous.as_ref().map(|stored| &stored.catalog), &fetched)
-            .map_err(ModelCatalogSyncError::Upstream)?;
-    let update =
-        install_synced_model_catalog(&merged.catalog).map_err(ModelCatalogSyncError::Internal)?;
-    let synced = UpstreamModelCatalog {
-        provider_type: ProviderType::Codex,
-        catalog: merged.catalog,
-        etag,
-        account_name: route.account_name,
-        client_version: Some(client_version),
-        synced_at_ms: now_ms(),
-    };
-    persist_synced_catalog(state.admin_model_catalog_store.as_ref(), &synced).await?;
-    tracing::info!(
-        account = %synced.account_name,
-        added = ?update.added,
-        updated = ?update.updated,
-        "synced the Codex model catalog"
-    );
-    Ok(ModelCatalogSyncOutcome {
-        account_name: synced.account_name,
-        client_version: synced.client_version,
-        synced_at_ms: synced.synced_at_ms,
-        fetched_models: merged.fetched_models,
-        added: update.added,
-        updated: update.updated,
-    })
-}
 
 /// Fetch the upstream Kiro `List-Available-Models` catalog and install its
 /// models. Without an account name, the first enabled accounts are tried in
@@ -313,16 +207,6 @@ pub(crate) async fn sync_kiro_model_catalog(
     })
 }
 
-/// Install the persisted Codex catalog into the process-wide registry.
-pub(crate) fn restore_codex_model_catalog(
-    stored: Option<&UpstreamModelCatalog>,
-) -> anyhow::Result<()> {
-    if let Some(stored) = stored {
-        install_synced_model_catalog(&stored.catalog)
-            .context("install the persisted Codex model catalog")?;
-    }
-    Ok(())
-}
 
 /// Upstream models of the persisted Kiro catalog, for seeding the registry.
 pub(crate) fn persisted_kiro_upstream_models(

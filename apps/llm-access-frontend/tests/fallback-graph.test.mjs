@@ -15,7 +15,7 @@ import {
 } from "../src/console/fallback-graph.ts";
 
 test("Kiro native pools share explicit graph conversion and rewiring", () => {
-  const draft = explicitGraph(graph(), "kiro");
+  const draft = explicitGraph(graph());
   const native = orderedStages(draft)[0];
   assert.equal(native.nodes[0].provider_type, "kiro");
   assert.equal(providerName(native.nodes[0]), "Kiro 账号池");
@@ -109,7 +109,7 @@ test("legacy conversion is explicit and retains forced models as aliases", () =>
     first_output_timeout_seconds: 7,
     targets: [
       { provider_type: "cursor", model: "grok" },
-      { provider_type: "antigravity", model: "gemini" },
+      { provider_type: "cursor", model: "gemini" },
     ],
   });
   assert.deepEqual(graphErrors(policy), []);
@@ -184,8 +184,8 @@ test("managed inner model pins and weights preserve outer routing", async () => 
         enabled: true,
       },
       {
-        id: "bot",
-        provider: "grok_bot",
+        id: "second-build",
+        provider: "grok",
         model: "grok-4.20",
         weight: 0,
         enabled: true,
@@ -220,27 +220,27 @@ test("managed inner model pins and weights preserve outer routing", async () => 
 test("managed ordered/round-robin preview and disabled candidates match dispatch", async () => {
   const { previewManagedRoutes } =
     await import("../src/console/fallback-graph.ts");
-  const n = newNode("antigravity");
+  const n = newNode("cursor");
   n.managed_routing = {
     strategy: "ordered",
     routes: [
       {
         id: "a",
-        provider: "antigravity",
+        provider: "cursor",
         model: "gemini-a",
         weight: 100,
         enabled: false,
       },
       {
         id: "b",
-        provider: "antigravity",
+        provider: "cursor",
         model: "gemini-b",
         weight: 100,
         enabled: true,
       },
       {
         id: "c",
-        provider: "antigravity",
+        provider: "cursor",
         model: "claude-c",
         weight: 100,
         enabled: true,
@@ -268,7 +268,7 @@ test("explicit conversion preserves native-first behavior and rewiring retains e
   const saved = graph();
   const draft = explicitGraph(graphFromConfig({ graph: saved }));
   assert.equal(draft.start_from_graph, true);
-  assert.equal(orderedStages(draft)[0].nodes[0].provider_type, "codex");
+  assert.equal(orderedStages(draft)[0].nodes[0].provider_type, "kiro");
   assert.equal(saved.start_from_graph, undefined);
   const native = draft.entry;
   const customFirst = connectStages(draft, API_ENTRY, "first");

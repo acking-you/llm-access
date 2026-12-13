@@ -1,3 +1,4 @@
+import { useConsoleLoad } from "../use-console-load";
 import "./editorial-pages.css";
 import { CheckCircle2, Plus, ShieldX, Trash2 } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -52,8 +53,6 @@ export function ModerationPage() {
   const [stats, setStats] = useState(EMPTY_KEYWORDS.stats);
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<ReviewedSession | null>(null);
   const [packet, setPacket] = useState<JsonValue | null>(null);
   const [packetLoading, setPacketLoading] = useState(false);
@@ -63,38 +62,28 @@ export function ModerationPage() {
   const [importState, setImportState] = useState<ImportState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: number | string; label: string } | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      if (tab === "sessions") {
-        const [sessionPage, statsPage] = await Promise.all([
-          api.bannedSessions({ status: "banned", search, reviewed: "all", order: "desc", limit: 50, offset }),
-          api.moderationKeywords(1, 0, ""),
-        ]);
-        setSessions(sessionPage);
-        setStats(statsPage.stats);
-      } else if (tab === "keywords") {
-        const page = await api.moderationKeywords(50, offset, search);
-        setKeywords(page);
-        setStats(page.stats);
-      } else if (tab === "allowlist") {
-        const page = await api.moderationAllowlist(50, offset, search);
-        setAllowlist(page);
-        setStats(page.stats);
-      } else {
-        setCategories(await api.moderationCategories());
-      }
-    } catch (loadError) {
-      const detail = loadError instanceof Error ? loadError.message : String(loadError);
-      const label = { sessions: "封禁会话", keywords: "关键词", allowlist: "白名单", categories: "分类" }[tab];
-      setError(`${label}加载失败：${detail}`);
-    } finally {
-      setLoading(false);
+  const fetchTab = useCallback(async (signal: AbortSignal) => {
+    if (tab === "sessions") {
+      const [data, summary] = await Promise.all([
+        api.bannedSessions({ status: "banned", search, reviewed: "all", order: "desc", limit: 50, offset }, signal),
+        api.moderationKeywords(1, 0, "", signal),
+      ]);
+      return { tab, data, stats: summary.stats } as const;
     }
-  }, [offset, search, tab]);
+    if (tab === "keywords") return { tab, data: await api.moderationKeywords(50, offset, search, signal) } as const;
+    if (tab === "allowlist") return { tab, data: await api.moderationAllowlist(50, offset, search, signal) } as const;
+    return { tab, data: await api.moderationCategories(signal) } as const;
+  }, [tab, offset, search]);
 
-  useEffect(() => void load(), [load]);
+  const applyTab = useCallback((result: Awaited<ReturnType<typeof fetchTab>>) => {
+    switch (result.tab) {
+      case "sessions": setSessions(result.data); setStats(result.stats); break;
+      case "keywords": setKeywords(result.data); setStats(result.data.stats); break;
+      case "allowlist": setAllowlist(result.data); setStats(result.data.stats); break;
+      case "categories": setCategories(result.data); break;
+    }
+  }, []);
+  const { load, loading, error, setError } = useConsoleLoad(fetchTab, applyTab);
 
   const sessionRows = useMemo<JsonObject[]>(() => sessions.sessions.map((session) => asJson(session) as JsonObject), [sessions.sessions]);
   const keywordRows = useMemo<JsonObject[]>(() => keywords.keywords.map((keyword) => asJson(keyword) as JsonObject), [keywords.keywords]);
@@ -266,11 +255,11 @@ function ImportPolicyDialog(props: {
 }) {
   const [content, setContent] = useState("");
   const [note, setNote] = useState("");
+  const [error, setError] = useState<string | null>(null);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [severity, setSeverity] = useState("high");
   const [label, setLabel] = useState("");
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!props.state) return;

@@ -383,7 +383,7 @@ impl ChainStore {
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .unwrap_or_else(|| json!({}));
                 if let Some(object) = detail.as_object_mut() {
-                    object.remove("codex_request_chain");
+                    object.remove("request_chain");
                 }
                 // The root contains the cumulative history; repeating it in every
                 // attempt makes diagnostic size quadratic in chain length.
@@ -501,10 +501,10 @@ impl ChainStore {
             event.error_class = error_class
                 .clone()
                 .or_else(|| Some("request_chain_failed".into()));
-            let body = super::super::errors::codex_surface_error_body(
-                &self.base.endpoint,
-                StatusCode::from_u16(outcome.status).expect("validated error status"),
-                outcome.error.as_deref().expect("preserved failure message"),
+            let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let body = super::super::errors::anthropic_json_error_body(
+                llm_access_managed_protocol::error_policy::anthropic_error_kind(status.as_u16()),
+                outcome.error.as_deref().unwrap_or("Request chain failed"),
             );
             event.error_body = Some(body.clone());
             event.response_body = Some(body);
@@ -571,7 +571,7 @@ impl ChainStore {
             accounts: accounting.account_model_deltas,
         })?;
         diagnostics["billing_scope"] = json!("request");
-        diagnostics["codex_request_chain"] = json!({
+        diagnostics["request_chain"] = json!({
             "chain_id": self.root.chain_id,
             "request_usage_event_id": self.root.request_usage_event_id,
             "record_kind": "request",

@@ -1,5 +1,5 @@
-use axum::Json;
-use llm_access_core::store::{AnthropicUpstreamChannelUsageDelta, CodexSessionSnapshot};
+use axum::{response::IntoResponse, Json};
+use llm_access_core::store::AnthropicUpstreamChannelUsageDelta;
 
 use super::*;
 use crate::provider::request_usage::{RequestUsage, RequestUsageStore, CURRENT};
@@ -9,33 +9,12 @@ struct Store {
     events: Mutex<Vec<UsageEvent>>,
     persisted: tokio::sync::Notify,
 }
-#[async_trait]
-impl ControlStore for Store {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[llm_access_core::store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-        Ok(proposed.to_vec())
-    }
-    async fn load_codex_session_snapshots(&self) -> anyhow::Result<Vec<CodexSessionSnapshot>> {
-        Ok(vec![])
-    }
-    async fn save_codex_session_snapshots(&self, _: &[CodexSessionSnapshot]) -> anyhow::Result<()> {
-        Ok(())
-    }
+impl llm_access_core::store::native::ControlStore for Store {
     async fn authenticate_bearer_secret(
         &self,
         _: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
         Ok(None)
-    }
-    async fn record_codex_image_key_usage(
-        &self,
-        _: &str,
-        _: Option<u64>,
-        _: i64,
-    ) -> anyhow::Result<()> {
-        Ok(())
     }
     async fn record_anthropic_upstream_channel_usage(
         &self,
@@ -53,8 +32,7 @@ impl ControlStore for Store {
 
 fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
     let store = Arc::new(Store::default());
-    let context =
-        RequestUsage::new(axum::http::Method::POST, "/v1/responses".parse().expect("uri"));
+    let context = RequestUsage::new(axum::http::Method::POST, "/v1/messages".parse().expect("uri"));
     let root = UsageRequestChain {
         chain_id: "chain".into(),
         request_usage_event_id: context.id.clone(),
@@ -69,7 +47,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
             context: context.clone(),
             key_id: "key".into(),
         }),
-        original: Bytes::from_static(br#"{"model":"gpt-6-astra","input":"hello"}"#),
+        original: Bytes::from_static(br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#),
         key_id: "key".into(),
         planned_ids: Arc::new(Mutex::new(root.attempt_usage_event_ids.clone())),
         root,
@@ -83,11 +61,11 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         base: UsageEvent {
             event_id: context.id.clone(),
             key_id: "key".into(),
-            provider_type: ProviderType::Codex,
-            model: Some("gpt-6-astra".into()),
+            provider_type: ProviderType::Kiro,
+            model: Some("claude-sonnet-4-6".into()),
             created_at_ms: 1,
             request_method: "POST".into(),
-            endpoint: "/v1/responses".into(),
+            endpoint: "/v1/messages".into(),
             ..Default::default()
         },
     });
@@ -161,8 +139,8 @@ async fn exhausted_fallback_returns_and_records_the_native_compaction_error() {
                 .expect("diagnostics"),
         )
         .expect("JSON");
-        assert_eq!(diag["codex_request_chain"]["attempts"][0]["status_code"], 413);
-        assert_eq!(diag["codex_request_chain"]["attempts"][1]["status_code"], status);
+        assert_eq!(diag["request_chain"]["attempts"][0]["status_code"], 413);
+        assert_eq!(diag["request_chain"]["attempts"][1]["status_code"], status);
         assert_eq!(diag["client_compaction_error"]["terminal_attempt_status_code"], status);
     }
 }
@@ -173,7 +151,7 @@ async fn compaction_does_not_replace_success_cancellation_or_non_context_errors(
         (200, "success", 413, ProviderType::Kiro),
         (499, "Client disconnected", 413, ProviderType::Kiro),
         (503, "fallback failed", 400, ProviderType::Kiro),
-        (503, "fallback failed", 413, ProviderType::Codex),
+        (503, "fallback failed", 413, ProviderType::Cursor),
     ] {
         let (store, context, mut collector) = kiro_context_fixture();
         let chain = Arc::get_mut(&mut collector).expect("sole collector");
@@ -430,7 +408,7 @@ async fn retryable_failures_drop_payloads_before_collection_and_final_record() {
                 .expect("diagnostics"),
         )
         .expect("JSON");
-        assert_eq!(diag["codex_request_chain"]["attempts"][0]["status_code"], status);
+        assert_eq!(diag["request_chain"]["attempts"][0]["status_code"], status);
     }
 }
 
@@ -447,13 +425,13 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
     first.output_tokens = 10;
     first.billable_tokens = 280_010;
     first.routing_diagnostics_json =
-        Some(json!({"codex_request_chain":collector.root}).to_string());
+        Some(json!({"request_chain":collector.root}).to_string());
     let mut placeholder = first.clone();
     placeholder.input_uncached_tokens = 0;
     placeholder.output_tokens = 0;
     placeholder.billable_tokens = 0;
     placeholder.routing_diagnostics_json = Some(
-        json!({"codex_request_chain":collector.root, "codex_chain_synthetic":true}).to_string(),
+        json!({"request_chain":collector.root, "chain_synthetic":true}).to_string(),
     );
     collector
         .apply_usage_rollup(&placeholder)
@@ -471,7 +449,7 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
         input_uncached_tokens: 100,
         output_tokens: 20,
         billable_tokens: 120,
-        routing_diagnostics_json: Some(json!({"codex_request_chain":chain}).to_string()),
+        routing_diagnostics_json: Some(json!({"request_chain":chain}).to_string()),
         ..first.clone()
     };
     collector
@@ -512,16 +490,23 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
             .expect("diagnostics"),
     )
     .expect("JSON");
-    assert_eq!(diag["codex_request_chain"]["attempt_count"], 2);
+    assert_eq!(diag["request_chain"]["attempt_count"], 2);
     let batch =
         UsageRollupBatch::from_usage_events("test".into(), None, 2, &[event]).expect("billing");
     assert_eq!(batch.source_event_count, 1);
     assert_eq!(batch.account_model_deltas.len(), 2);
     assert_eq!(batch.deltas[0].billable_tokens, 280_130);
-    assert_ne!(
-        batch.account_model_deltas[0].pricing_tier,
-        batch.account_model_deltas[1].pricing_tier
-    );
+    let accounts: std::collections::BTreeMap<_, _> = batch
+        .account_model_deltas
+        .iter()
+        .map(|delta| (delta.account_name.as_str(), (delta.billable_tokens, delta.output_tokens)))
+        .collect();
+    assert_eq!(accounts.get("a"), Some(&(280_010, 10)));
+    assert_eq!(accounts.get("b"), Some(&(120, 20)));
+    assert!(batch
+        .account_model_deltas
+        .iter()
+        .all(|delta| delta.provider_type == "kiro" && delta.pricing_tier == "standard"));
 }
 
 #[tokio::test]
@@ -611,7 +596,7 @@ async fn large_fallback_payload_is_retained_once_only_when_requested() {
                     response_body: (index == 1 && logging).then(|| "final response".into()),
                     routing_diagnostics_json: Some(
                         json!({
-                            "codex_request_chain":chain,
+                            "request_chain":chain,
                             "moderation_fallback_chain":{"previous_attempts":[{"status_code":413}]}
                         })
                         .to_string(),
@@ -646,7 +631,7 @@ async fn large_fallback_payload_is_retained_once_only_when_requested() {
                 .len(),
             1
         );
-        let attempts = diagnostics["codex_request_chain"]["attempts"]
+        let attempts = diagnostics["request_chain"]["attempts"]
             .as_array()
             .expect("attempts");
         assert_eq!(attempts.len(), 2);

@@ -1,6 +1,6 @@
 //! Project existing llm-access observations; listing never probes an upstream.
 
-use llm_access_core::store::{is_terminal_codex_auth_error, OAuthProvider, OAuthSession};
+use llm_access_core::store::OAuthSession;
 use serde_json::{json, Value};
 
 pub(super) fn view(session: &OAuthSession, account: Option<&Value>, now: i64) -> Value {
@@ -34,13 +34,6 @@ fn classify(
         return ("unavailable", "credentials_missing");
     }
     if let Some(account) = account {
-        if session.provider == OAuthProvider::Codex
-            && account["auth_refresh_error_message"]
-                .as_str()
-                .is_some_and(is_terminal_codex_auth_error)
-        {
-            return ("unavailable", "credentials_rejected");
-        }
         match account["status"].as_str() {
             Some("disabled") => return ("disabled", "account_disabled"),
             Some("unavailable") => return ("unavailable", "account_unavailable"),
@@ -125,16 +118,16 @@ fn nonempty_error(account: &Value, field: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use llm_access_core::store::OAuthBinding;
+    use llm_access_core::store::{OAuthBinding, OAuthProvider};
 
     use super::*;
 
     fn session() -> OAuthSession {
         OAuthSession {
             id: "test-oauth".into(),
-            provider: OAuthProvider::Codex,
+            provider: OAuthProvider::Cursor,
             binding: Some(OAuthBinding {
-                provider: OAuthProvider::Codex,
+                provider: OAuthProvider::Cursor,
                 account_name: "account".into(),
             }),
             last_account_name: None,
@@ -148,20 +141,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bot_agent_api_uses_oauth_without_legacy_box_credential() {
-        let mut session = session();
-        session.provider = OAuthProvider::GrokBot;
-        let account = json!({"status":"active"});
-        assert_eq!(view(&session, Some(&account), 20)["reason"], "account_active");
-        session.metadata["has_inference_renewal_credential"] = json!(true);
-        assert_eq!(view(&session, Some(&account), 20)["reason"], "account_active");
-    }
 
     #[test]
     fn projects_account_updates_without_conflating_login_and_health() {
         let mut session = session();
-        for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+        for provider in [OAuthProvider::Cursor, OAuthProvider::Grok] {
             session.provider = provider;
             for (account, state, reason) in [
                 (json!({"status":"active"}), "available", "account_active"),
@@ -185,11 +169,11 @@ mod tests {
                 assert!(!result.to_string().contains("secret-refresh"));
             }
         }
-        session.provider = OAuthProvider::Codex;
+        session.provider = OAuthProvider::Cursor;
         let rejected = json!({"status":"disabled","auth_refresh_error_message":"refresh_token_invalidated secret-refresh","last_refresh":30});
         let result = view(&session, Some(&rejected), 40);
-        assert_eq!(result["state"], "unavailable");
-        assert_eq!(result["reason"], "credentials_rejected");
+        assert_eq!(result["state"], "disabled");
+        assert_eq!(result["reason"], "account_disabled");
         assert_eq!(result["updated_at_ms"], 30);
         // A successful gateway update supersedes a manager's older failed read.
         session.last_error = Some("old allowance failure".into());
@@ -220,7 +204,7 @@ mod tests {
 
     #[test]
     fn latest_oauth_failure_applies_to_bound_health_until_a_new_gateway_check() {
-        for provider in [OAuthProvider::Codex, OAuthProvider::Cursor, OAuthProvider::Grok] {
+        for provider in [OAuthProvider::Cursor, OAuthProvider::Grok] {
             let mut session = session();
             session.provider = provider;
             session.updated_at_ms = 50;

@@ -31,10 +31,7 @@ export function ManagedRoutesFields({
   // in-flight discovery; it must never replace edited routing configuration.
   useEffect(() => () => controller.current?.abort(), []);
   const routing = node.managed_routing;
-  const providers: ManagedRoute["provider"][] =
-    node.provider_type === "cursor"
-      ? ["grok", "cursor", "grok_bot"]
-      : ["antigravity"];
+  const providers: ManagedRoute["provider"][] = ["grok", "cursor"];
   const discover = async () => {
     controller.current?.abort();
     const request = new AbortController();

@@ -10,14 +10,12 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
-async-trait = { workspace = true }
 axum = { workspace = true }
 better_mimalloc_rs = { workspace = true }
 clap = { workspace = true }
 http-body = "1"
 llm-access = { path = "../llm-access", default-features = false, features = ["cursor-providers"] }
-llm-access-codex = { path = "../llm-access-codex" }
-llm-access-core = { path = "../llm-access-core" }
+llm-access-core = { path = "../llm-access-core", default-features = false }
 llm-access-cursor-protocol = { path = "../llm-access-cursor-protocol" }
 llm-access-store = { path = "../llm-access-store", default-features = false }
 llm-access-support = { path = "../llm-access-support" }

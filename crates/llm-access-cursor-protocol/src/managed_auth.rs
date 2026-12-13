@@ -76,9 +76,6 @@ fn decode_credential(
         access_token,
         refresh_token,
         api_key: json_string(&value, &["apiKey", "api_key"]),
-        grok_bot_inference_renewal_credential: (upstream == ManagedAccountProvider::GrokBot)
-            .then(|| json_string(&value, &["grok_bot_inference_renewal_credential"]))
-            .flatten(),
         expires_at_ms,
         issuer,
         client_id,
@@ -89,7 +86,7 @@ fn decode_credential(
 /// Whether a managed credential should be rotated before dispatch.
 pub fn credential_needs_refresh(credential: &ManagedCredential) -> bool {
     match credential.upstream {
-        ManagedAccountProvider::Cursor | ManagedAccountProvider::GrokBot => {
+        ManagedAccountProvider::Cursor => {
             cursor_credential_needs_refresh(credential)
         },
         ManagedAccountProvider::Grok => grok_credential_needs_refresh(credential),
@@ -104,9 +101,6 @@ pub async fn refresh_managed_credential(
     match credential.upstream {
         ManagedAccountProvider::Cursor => refresh_managed_cursor_credential(credential).await,
         ManagedAccountProvider::Grok => refresh_managed_grok_credential(credential).await,
-        ManagedAccountProvider::GrokBot => {
-            crate::providers::cursor::auth::refresh_desktop_cursor_credential(credential).await
-        },
         _ => anyhow::bail!("account provider is outside the Cursor/Grok scope"),
     }
 }

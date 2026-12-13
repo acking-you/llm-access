@@ -55,7 +55,7 @@ struct Record {
 }
 
 #[derive(Debug)]
-pub(super) struct KiroSessionAffinity {
+pub(crate) struct KiroSessionAffinity {
     records: Mutex<LruCache<String, Record>>,
     locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     backend: OnceLock<store::Store>,
@@ -88,7 +88,7 @@ impl KiroSessionAffinity {
         }
     }
 
-    pub(super) fn configure(&self, config: &RequestCacheConfig) -> anyhow::Result<()> {
+    pub(crate) fn configure(&self, config: &RequestCacheConfig) -> anyhow::Result<()> {
         let store = store::Store::new(config)?;
         self.backend
             .set(store)

@@ -32,7 +32,7 @@ test("aggregates retry evidence and preserves suspended-account scope", () => {
       error_message: "Your User ID is temporarily suspended",
       routing_diagnostics_json: JSON.stringify({ kiro_timeouts: { events: [{ retry_action: "route_failure" }] } }),
     }),
-    row({ provider_type: "codex", status_code: 403, error_message: "temporarily suspended" }),
+    row({ provider_type: "cursor", status_code: 403, error_message: "temporarily suspended" }),
   ]);
 
   assert.deepEqual(summary, {
@@ -53,7 +53,7 @@ test("aggregates retry evidence and preserves suspended-account scope", () => {
 
 test("malformed diagnostics do not create Kiro metrics", () => {
   assert.deepEqual(kiroRetrySummary([
-    { provider_type: "codex", routing_diagnostics_json: "{" },
+    { provider_type: "cursor", routing_diagnostics_json: "{" },
     { routing_diagnostics_json: "[]" },
   ]), {
     requests: 0,

@@ -4,7 +4,6 @@ use std::sync::{
     Arc,
 };
 
-use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body, Bytes},
     http::{header, HeaderMap, Method, StatusCode, Uri},
@@ -27,6 +26,7 @@ pub(super) struct RequestUsage {
     uri: Uri,
     started_at: std::time::Instant,
     admission_wait_ms: AtomicU64,
+    response_bytes: AtomicU64,
     admission_error: std::sync::OnceLock<String>,
     reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
     instruction_normalization: std::sync::OnceLock<(
@@ -37,6 +37,26 @@ pub(super) struct RequestUsage {
     )>,
 }
 impl RequestUsage {
+    /// Measure the actual client-facing SSE frames after translating Messages.
+    /// Drop propagates through the stream so the provider guard still owns the
+    /// single final write.
+    pub(super) async fn attach_response(self: Arc<Self>, response: Response) -> Response {
+        let response = attach(response, self.id.clone()).await;
+        if !llm_access_core::routes::is_responses_path(self.uri.path())
+            || !is_sse(response.headers())
+        {
+            return response;
+        }
+        response.map(|body| {
+            Body::from_stream(body.into_data_stream().inspect(move |chunk| {
+                if let Ok(bytes) = chunk {
+                    self.response_bytes
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
+            }))
+        })
+    }
+
     pub fn new(method: Method, uri: Uri) -> Arc<Self> {
         Arc::new(Self {
             id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
@@ -45,6 +65,7 @@ impl RequestUsage {
             uri,
             started_at: std::time::Instant::now(),
             admission_wait_ms: AtomicU64::new(0),
+            response_bytes: AtomicU64::new(0),
             admission_error: std::sync::OnceLock::new(),
             reservation: std::sync::OnceLock::new(),
             instruction_normalization: std::sync::OnceLock::new(),
@@ -150,16 +171,13 @@ impl RequestUsage {
                 llm_access_core::routes::provider_route_requirement(self.uri.path())
                     .map(|r| r.provider_type)
             })
-            .unwrap_or(ProviderType::Codex);
+            .unwrap_or(ProviderType::Kiro);
         let event = UsageEvent {
             event_id: self.id.clone(),
             created_at_ms: chrono::Utc::now().timestamp_millis(),
             provider_type: provider,
-            protocol_family: if self.uri.path().ends_with("/messages") {
-                ProtocolFamily::Anthropic
-            } else {
-                ProtocolFamily::OpenAi
-            },
+            protocol_family: llm_access_core::routes::provider_route_requirement(self.uri.path())
+                .map_or(ProtocolFamily::Anthropic, |route| route.protocol_family),
             key_id: key.map(|k| k.key_id.clone()).unwrap_or_default(),
             key_name: key
                 .map(|k| k.key_name.clone())
@@ -221,9 +239,12 @@ impl RequestUsage {
 }
 
 fn canonical_endpoint(path: &str) -> String {
-    super::codex_auth::normalized_codex_gateway_path(path)
-        .or_else(|| super::kiro_protocol::normalized_kiro_messages_path(path).map(str::to_owned))
-        .unwrap_or_else(|| path.into())
+    if llm_access_core::routes::is_responses_path(path) {
+        return "/v1/responses".into();
+    }
+    super::kiro_protocol::normalized_kiro_messages_path(path)
+        .unwrap_or(path)
+        .to_owned()
 }
 
 pub(crate) async fn middleware(
@@ -243,7 +264,7 @@ pub(crate) async fn middleware(
             .record_unhandled(state.control_store.clone(), None, response.status())
             .await;
     }
-    attach(response, context.id.clone()).await
+    context.attach_response(response).await
 }
 
 pub(super) fn current_id() -> Option<String> {
@@ -266,25 +287,7 @@ pub(super) struct RequestUsageStore {
     pub context: Arc<RequestUsage>,
     pub key_id: String,
 }
-#[async_trait]
-impl ControlStore for RequestUsageStore {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[llm_access_core::store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-        self.inner.resolve_codex_identity_aliases(proposed).await
-    }
-    async fn load_codex_session_snapshots(
-        &self,
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-        self.inner.load_codex_session_snapshots().await
-    }
-    async fn save_codex_session_snapshots(
-        &self,
-        snapshots: &[llm_access_core::store::CodexSessionSnapshot],
-    ) -> anyhow::Result<()> {
-        self.inner.save_codex_session_snapshots(snapshots).await
-    }
+impl llm_access_core::store::native::ControlStore for RequestUsageStore {
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
@@ -292,12 +295,16 @@ impl ControlStore for RequestUsageStore {
         self.inner.authenticate_bearer_secret(secret).await
     }
     async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
-        self.apply_usage_rollup_owned(event.clone()).await
+        llm_access_core::store::native::ControlStore::apply_usage_rollup_owned(self, event.clone())
+            .await
     }
     async fn apply_usage_rollup_owned(&self, mut event: UsageEvent) -> anyhow::Result<()> {
         let root = event.event_id == self.context.id;
+        let responses = llm_access_core::routes::is_responses_path(self.context.uri.path());
+        let endpoint = canonical_endpoint(&event.endpoint);
         let original = event.key_id == self.key_id
-            && canonical_endpoint(&event.endpoint) == canonical_endpoint(self.context.uri.path())
+            && (endpoint == canonical_endpoint(self.context.uri.path())
+                || (responses && endpoint == "/v1/messages"))
             && event.request_method == self.context.method.as_str();
         if root || (original && !self.context.recorded.load(Ordering::Acquire)) {
             // Chains preallocate their own subsequent IDs; only the root is assigned here.
@@ -308,20 +315,18 @@ impl ControlStore for RequestUsageStore {
                 &mut event,
                 self.context.admission_wait_ms.load(Ordering::Acquire) as i64,
             );
+            if responses && event.key_id == self.key_id {
+                event.protocol_family = ProtocolFamily::OpenAi;
+                event.endpoint = "/v1/responses".into();
+                event.request_url = self.context.uri.to_string();
+                if event.stream.bytes_streamed.is_some() {
+                    event.stream.bytes_streamed=Some(self.context.response_bytes.load(Ordering::Relaxed).min(i64::MAX as u64) as i64);
+                }
+            }
             self.context.annotate_instructions(&mut event);
         }
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
-            .await
-    }
-    async fn record_codex_image_key_usage(
-        &self,
-        key_id: &str,
-        tokens: Option<u64>,
-        at: i64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .record_codex_image_key_usage(key_id, tokens, at)
             .await
     }
     async fn record_anthropic_upstream_channel_usage(
@@ -643,14 +648,7 @@ mod tests {
             pause_audit: AtomicBool,
             resume_audit: tokio::sync::Notify,
         }
-        #[async_trait]
-        impl ControlStore for Store {
-            async fn resolve_codex_identity_aliases(
-                &self,
-                proposed: &[llm_access_core::store::CodexIdentityAlias],
-            ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-                Ok(proposed.to_vec())
-            }
+        impl llm_access_core::store::native::ControlStore for Store {
             async fn reserve_usage_request_wait(
                 &self,
                 bytes: usize,
@@ -661,7 +659,7 @@ mod tests {
                     !self.wait_failed.load(Ordering::Acquire),
                     "capacity wait timed out"
                 );
-                self.reserve_usage_request(bytes)
+                llm_access_core::store::native::ControlStore::reserve_usage_request(self, bytes)
             }
             fn reserve_usage_request(
                 &self,
@@ -670,25 +668,6 @@ mod tests {
             {
                 anyhow::ensure!(!self.saturated.load(Ordering::Acquire), "writer occupied");
                 Ok(None)
-            }
-            async fn load_codex_session_snapshots(
-                &self,
-            ) -> anyhow::Result<Vec<llm_access_core::store::CodexSessionSnapshot>> {
-                Ok(vec![])
-            }
-            async fn save_codex_session_snapshots(
-                &self,
-                _: &[llm_access_core::store::CodexSessionSnapshot],
-            ) -> anyhow::Result<()> {
-                Ok(())
-            }
-            async fn record_codex_image_key_usage(
-                &self,
-                _: &str,
-                _: Option<u64>,
-                _: i64,
-            ) -> anyhow::Result<()> {
-                Ok(())
             }
             async fn record_anthropic_upstream_channel_usage(
                 &self,

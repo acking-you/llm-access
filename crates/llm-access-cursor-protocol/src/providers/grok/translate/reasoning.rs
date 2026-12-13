@@ -1,4 +1,4 @@
-//! Grok-owned replay state, shared with native Codex/Kiro request boundaries.
+//! Grok-owned replay state, shared with native Kiro request boundaries.
 use llm_access_support::provider_replay::{self, Source};
 use serde_json::Value;
 

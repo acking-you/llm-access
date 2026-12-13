@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   Users,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { gatewayApi } from "../gateway-api";
 import { fetchWithLifecycle } from "../../request-lifecycle";
 import type { JsonObject } from "../model";
@@ -37,8 +37,8 @@ import {
 
 interface Snapshot {
   health: JsonObject;
-  codexKeys: JsonObject;
-  codexAccounts: JsonObject;
+  cursorKeys: JsonObject;
+  cursorAccounts: JsonObject;
   kiroKeys: JsonObject;
   kiroAccounts: JsonObject;
   metrics: JsonObject;
@@ -50,8 +50,8 @@ interface Snapshot {
 
 const EMPTY: Snapshot = {
   health: {},
-  codexKeys: {},
-  codexAccounts: {},
+  cursorKeys: {},
+  cursorAccounts: {},
   kiroKeys: {},
   kiroAccounts: {},
   metrics: {},
@@ -84,58 +84,54 @@ export function OverviewPage(props: OverviewPageProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const loadRevision = useRef(0);
   const load = useCallback(async () => {
+    const revision = ++loadRevision.current;
     setLoading(true);
     setError(null);
-    const loadSection = (key: Exclude<keyof Snapshot, "aiReviewHealthy">, request: Promise<JsonObject>) =>
-      request.then((value) => {
-        setSnapshot((current) => ({ ...current, [key]: value }));
-        return value;
-      });
-    const results = await Promise.allSettled([
-      loadSection("health", gatewayApi.health()),
-      loadSection("codexKeys", gatewayApi.keys("codex", "?limit=1&offset=0")),
-      loadSection("codexAccounts", gatewayApi.accounts("codex", "?limit=1&offset=0")),
-      loadSection("kiroKeys", gatewayApi.keys("kiro", "?limit=1&offset=0")),
-      loadSection("kiroAccounts", gatewayApi.accounts("kiro", "?limit=1&offset=0")),
-      loadSection("metrics", gatewayApi.metrics("all", "all", "1h")),
-      loadSection("cache", gatewayApi.cacheStats()),
-      loadSection("journal", gatewayApi.journalStatus()),
-      loadSection("dispatchCache", gatewayApi.dispatchCache()),
-      fetchWithLifecycle("/api/ai-review/health").then(async (response) => {
-        if (!response.ok) throw new Error("AI Review unavailable");
-        const health = (await response.json()) as JsonObject;
-        setSnapshot((current) => ({ ...current, aiReviewHealthy: true }));
-        return health;
-      }),
+    const [health, kiroKeys, kiroAccounts, cursorKeys, cursorAccounts, metrics, cache, journal, dispatchCache, aiReview] = await Promise.allSettled([
+      gatewayApi.health(),
+      gatewayApi.keys("kiro", "limit=1&offset=0"),
+      gatewayApi.accounts("kiro", "?limit=1&offset=0"),
+      gatewayApi.keys("cursor", "limit=1&offset=0"),
+      gatewayApi.accounts("cursor", "?limit=1&offset=0"),
+      gatewayApi.metrics("all", "all", "1h"),
+      gatewayApi.cacheStats(),
+      gatewayApi.journalStatus(),
+      gatewayApi.dispatchCache(),
+      fetchWithLifecycle("/api/ai-review/health"),
     ]);
-    const failures = results.filter((result) => result.status === "rejected");
+    if (revision !== loadRevision.current) return;
+    const aiReviewHealthy = aiReview.status === "fulfilled" && aiReview.value.ok;
+    const sources = { health, kiroKeys, kiroAccounts, cursorKeys, cursorAccounts, metrics, cache, journal, dispatchCache };
+    const failed = Object.values(sources).filter((result) => result.status === "rejected").length + Number(!aiReviewHealthy);
     setSnapshot({
-      health: settledObject(results[0]),
-      codexKeys: settledObject(results[1]),
-      codexAccounts: settledObject(results[2]),
-      kiroKeys: settledObject(results[3]),
-      kiroAccounts: settledObject(results[4]),
-      metrics: settledObject(results[5]),
-      cache: settledObject(results[6]),
-      journal: settledObject(results[7]),
-      dispatchCache: settledObject(results[8]),
-      aiReviewHealthy: results[9].status === "fulfilled",
+      health: settledObject(health),
+      kiroKeys: settledObject(kiroKeys),
+      kiroAccounts: settledObject(kiroAccounts),
+      cursorKeys: settledObject(cursorKeys),
+      cursorAccounts: settledObject(cursorAccounts),
+      metrics: settledObject(metrics),
+      cache: settledObject(cache),
+      journal: settledObject(journal),
+      dispatchCache: settledObject(dispatchCache),
+      aiReviewHealthy,
     });
-    if (failures.length > 0) {
-      setError(`有 ${failures.length} 个数据源暂时不可用，其余区域仍显示最新结果。`);
-    }
+    if (failed > 0) setError(`有 ${failed} 个数据源暂时不可用，其余区域仍显示最新结果。`);
     setLoading(false);
   }, []);
 
-  useEffect(() => void load(), [load]);
+  useEffect(() => {
+    void load();
+    return () => { loadRevision.current += 1; };
+  }, [load]);
 
   const totalRequests = numberValue(pathValue(snapshot.metrics, "summary.total_requests"));
   const okRequests = numberValue(pathValue(snapshot.metrics, "summary.ok_requests"));
   const nonOkRequests = numberValue(pathValue(snapshot.metrics, "summary.non_ok_requests"));
   const successRate = totalRequests > 0 ? (okRequests / totalRequests) * 100 : 100;
-  const activeCodex = numberValue(pathValue(snapshot.codexAccounts, "summary.active_count"));
-  const totalCodex = numberValue(pathValue(snapshot.codexAccounts, "summary.total"));
+  const activeCursor = numberValue(pathValue(snapshot.cursorAccounts, "summary.active_count"));
+  const totalCursor = numberValue(pathValue(snapshot.cursorAccounts, "summary.total"));
   const activeKiro = numberValue(pathValue(snapshot.kiroAccounts, "summary.active_count"));
   const totalKiro = numberValue(pathValue(snapshot.kiroAccounts, "summary.total"));
   const journalProgress = numberValue(pathValue(snapshot.journal, "worker.progress_percent"));
@@ -210,14 +206,14 @@ export function OverviewPage(props: OverviewPageProps) {
         routeLabel: "审核策略",
       });
     }
-    if (totalCodex > 0 && activeCodex === 0) {
+    if (totalCursor > 0 && activeCursor === 0) {
       list.push({
-        id: "codex-empty",
+        id: "cursor-empty",
         tone: "danger",
-        title: "Codex 账号池无可用活跃账号",
+        title: "Cursor 账号池无可用活跃账号",
         detail: "候选池内启用账号为 0，新请求将直接触发回退或拒绝",
-        metric: `0 / ${totalCodex}`,
-        route: "codex-accounts",
+        metric: `0 / ${totalCursor}`,
+        route: "cursor-accounts",
         routeLabel: "检查账号池",
       });
     }
@@ -267,7 +263,7 @@ export function OverviewPage(props: OverviewPageProps) {
     }
     return list;
   }, [
-    activeCodex,
+    activeCursor,
     activeKiro,
     cachePercent,
     dispatchPercent,
@@ -278,14 +274,14 @@ export function OverviewPage(props: OverviewPageProps) {
     snapshot.aiReviewHealthy,
     snapshot.health.status,
     successRate,
-    totalCodex,
+    totalCursor,
     totalKiro,
     totalRequests,
   ]);
 
   const summaryLine = loading && Object.keys(snapshot.metrics).length === 0
     ? "正在读取网关运行信号、1 小时流量快照与多提供商账号池状态…"
-    : `近 1 小时处理 ${compactNumber(totalRequests)} 次请求（成功率 ${successRate.toFixed(2)}%），活跃池 Codex ${activeCodex}/${totalCodex} · Kiro ${activeKiro}/${totalKiro}${anomalies.length > 0 ? ` · ${anomalies.length} 项异常待关注` : " · 核心链路平稳"}。`;
+    : `近 1 小时处理 ${compactNumber(totalRequests)} 次请求${totalRequests ? `（成功率 ${successRate.toFixed(2)}%）` : ""}，活跃池 Kiro ${activeKiro}/${totalKiro} · Cursor ${activeCursor}/${totalCursor}${anomalies.length > 0 ? ` · ${anomalies.length} 项异常待关注` : " · 核心链路平稳"}。`;
 
   const workspaces = [
     {
@@ -295,9 +291,9 @@ export function OverviewPage(props: OverviewPageProps) {
       icon: Gauge,
     },
     {
-      title: "Codex 账号池",
-      description: "套餐窗口、Token 生命周期、权重档位与实时容量。",
-      route: "codex-accounts",
+      title: "Cursor 账号池",
+      description: "管理 Cursor 和 Grok Build 的账号、额度与代理。",
+      route: "cursor-accounts",
       icon: Users,
     },
     {
@@ -374,21 +370,21 @@ export function OverviewPage(props: OverviewPageProps) {
           },
           {
             label: "1 小时成功率",
-            value: `${successRate.toFixed(2)}%`,
+            value: totalRequests ? `${successRate.toFixed(2)}%` : "—",
             hint: `${compactNumber(okRequests)} 成功响应`,
-            tone: successRate >= 99 ? "success" : successRate >= 95 ? "warning" : "danger",
-          },
-          {
-            label: "Codex 账号池",
-            value: `${activeCodex} / ${totalCodex}`,
-            hint: "当前可路由账号",
-            tone: activeCodex > 0 ? "success" : "danger",
+            tone: !totalRequests ? "neutral" : successRate >= 99 ? "success" : successRate >= 95 ? "warning" : "danger",
           },
           {
             label: "Kiro 账号池",
             value: `${activeKiro} / ${totalKiro}`,
             hint: "当前可路由账号",
-            tone: activeKiro > 0 ? "success" : "danger",
+            tone: totalKiro === 0 ? "neutral" : activeKiro > 0 ? "success" : "danger",
+          },
+          {
+            label: "Cursor 账号池",
+            value: `${activeCursor} / ${totalCursor}`,
+            hint: "当前可路由账号",
+            tone: totalCursor === 0 ? "neutral" : activeCursor > 0 ? "success" : "danger",
           },
         ]}
       />
@@ -456,8 +452,8 @@ export function OverviewPage(props: OverviewPageProps) {
           </div>
           <div className="overview-plane-metrics">
             <div className="overview-plane-metric">
-              <span><KeyRound size={15} />Codex Keys</span>
-              <strong>{compactNumber(pathValue(snapshot.codexKeys, "summary.total"))}</strong>
+              <span><KeyRound size={15} />Cursor Keys</span>
+              <strong>{compactNumber(pathValue(snapshot.cursorKeys, "summary.total"))}</strong>
             </div>
             <div className="overview-plane-metric">
               <span><RadioTower size={15} />Kiro Keys</span>

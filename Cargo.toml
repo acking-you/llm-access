@@ -2,37 +2,56 @@
 resolver = "2"
 members = [
     "crates/llm-access",
+    "crates/llm-access-admission",
     "crates/llm-access-ai-review",
+    "crates/llm-access-analytics",
     "crates/llm-access-anthropic-pool",
-    "crates/llm-access-antigravity",
-    "crates/llm-access-antigravity-protocol",
+    "crates/llm-access-dispatch",
+    "crates/llm-access-erased",
+    "crates/llm-access-geoip",
+    "crates/llm-access-kiro-accounts",
+    "crates/llm-access-kiro-cache",
+    "crates/llm-access-kiro-import",
+    "crates/llm-access-kiro-responses",
+    "crates/llm-access-kiro-wire",
     "crates/llm-access-managed-protocol",
-    "crates/llm-access-codex",
-    "crates/llm-access-codex-image",
     "crates/llm-access-core",
     "crates/llm-access-cursor",
     "crates/llm-access-cursor-protocol",
     "crates/llm-access-kiro",
     "crates/llm-access-migrations",
+    "crates/llm-access-moderation",
     "crates/llm-access-monitor",
     "crates/llm-access-opencode",
     "crates/llm-access-opencode-gateway",
     "crates/llm-access-oauth",
+    "crates/llm-access-protocol",
+    "crates/llm-access-refresh",
+    "crates/llm-access-responses",
+    "crates/llm-access-sse",
     "crates/llm-access-store",
+    "crates/llm-access-store-model",
     "crates/llm-access-support",
+    "crates/llm-access-valkey",
     "crates/llm-usage-journal",
+    "crates/llm-usage-wire",
 ]
 
 [workspace.dependencies]
+postcard = { version = "1.1", features = ["use-std"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+hex = "0.4"
+flate2 = "1.1"
+crc = "3.3"
+base64 = "0.22"
 aho-corasick = "1.1"
 anyhow = "1.0"
 arc-swap = "1.7"
-async-trait = "0.1.92"
 axum = "0.8"
 better_mimalloc_rs = { version = "0.1.2", features = ["config"] }
 bytes = "1.12"
 chrono = { version = "0.4.45", features = ["serde"] }
-chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 http = "1"
 hashbrown = "0.17"
@@ -96,7 +115,3 @@ debug = true
 
 [profile.dev.package."*"]
 opt-level = 2
-
-[patch.crates-io]
-tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186" }
-tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f" }

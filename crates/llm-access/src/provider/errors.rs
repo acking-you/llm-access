@@ -1,4 +1,4 @@
-//! Cooldown classification + Anthropic/Codex error-response builders.
+//! Retry classification and provider-facing HTTP errors.
 
 use std::time::Duration;
 
@@ -28,7 +28,6 @@ const AUTH_REFRESH_RETRY_MIN_DELAY_MS: u64 = 200;
 const AUTH_REFRESH_RETRY_MAX_DELAY_MS: u64 = 2_000;
 const RETRYABLE_STATUS_MIN_DELAY_MS: u64 = 500;
 const RETRYABLE_STATUS_MAX_DELAY_MS: u64 = 3_000;
-const CODEX_HTTP_RETRY_BASE_DELAY_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SameAccountRetryReason {
@@ -43,8 +42,6 @@ pub enum SameAccountRetryReason {
     StreamTokenIdleTimeout,
     InvalidThinkingSignature,
     PolicyModelFallback,
-    CodexServerOverloaded,
-    InvalidReasoningContext,
 }
 
 impl SameAccountRetryReason {
@@ -61,8 +58,6 @@ impl SameAccountRetryReason {
             Self::StreamTokenIdleTimeout => "stream_token_idle_timeout",
             Self::InvalidThinkingSignature => "invalid_thinking_signature",
             Self::PolicyModelFallback => "policy_model_fallback",
-            Self::CodexServerOverloaded => "codex_server_overloaded",
-            Self::InvalidReasoningContext => "invalid_reasoning_context",
         }
     }
 }
@@ -165,22 +160,10 @@ pub fn randomized_same_account_retry_delay(reason: SameAccountRetryReason) -> Du
         SameAccountRetryReason::StreamError | SameAccountRetryReason::StreamTokenIdleTimeout => {
             (400, 600)
         },
-        // The Codex HTTP path supplies its own exponential delay; this value
-        // is only a safe fallback for callers that need a reason-only delay.
-        SameAccountRetryReason::CodexServerOverloaded => (200, 200),
-        SameAccountRetryReason::InvalidReasoningContext => (0, 0),
     };
     Duration::from_millis(rand::rng().random_range(min_ms..=max_ms))
 }
 
-/// Codex's HTTP retry policy uses a 200 ms exponential backoff with ±10%
-/// jitter for 5xx responses. `attempt` is one-based (the first retry is 1).
-pub fn codex_http_retry_delay(attempt: u64) -> Duration {
-    let multiplier = 2_u64.saturating_pow(attempt.saturating_sub(1) as u32);
-    let raw_ms = CODEX_HTTP_RETRY_BASE_DELAY_MS.saturating_mul(multiplier);
-    let jitter: f64 = rand::rng().random_range(0.9..1.1);
-    Duration::from_millis((raw_ms as f64 * jitter) as u64)
-}
 pub fn same_account_retry_delay(
     reason: SameAccountRetryReason,
     retry_after: Option<Duration>,
@@ -255,14 +238,14 @@ pub fn anthropic_json_error_with_code(
             (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
         })
 }
-pub fn codex_error_type_for_status(status: StatusCode) -> &'static str {
+pub fn openai_error_type_for_status(status: StatusCode) -> &'static str {
     if status.is_client_error() {
         "invalid_request_error"
     } else {
         "api_error"
     }
 }
-fn codex_json_error_body_with_code(
+fn openai_json_error_body_with_code(
     status: StatusCode,
     message: &str,
     code: Option<&str>,
@@ -270,19 +253,19 @@ fn codex_json_error_body_with_code(
     json!({
         "error": {
             "message": message,
-            "type": codex_error_type_for_status(status),
+            "type": openai_error_type_for_status(status),
             "param": Value::Null,
             "code": code.map_or(Value::Null, Value::from),
         }
     })
     .to_string()
 }
-pub(crate) fn codex_json_error_with_code(
+pub(crate) fn openai_json_error_with_code(
     status: StatusCode,
     message: &str,
     code: Option<&str>,
 ) -> Response {
-    let body = codex_json_error_body_with_code(status, message, code);
+    let body = openai_json_error_body_with_code(status, message, code);
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -292,113 +275,13 @@ pub(crate) fn codex_json_error_with_code(
         })
 }
 
-pub fn codex_all_routes_cooling_down_body(endpoint: &str, message: &str) -> String {
-    let code = "codex_all_routes_cooling_down";
-    if codex_endpoint_prefers_anthropic_errors(endpoint) {
-        json!({
-            "type": "error",
-            "error": {
-                "type": "rate_limit_error",
-                "message": message,
-                "code": code,
-            }
-        })
-        .to_string()
-    } else {
-        json!({
-            "error": {
-                "message": message,
-                "type": "rate_limit_error",
-                "param": Value::Null,
-                "code": code,
-            }
-        })
-        .to_string()
-    }
-}
-
-pub fn codex_all_routes_cooling_down_response(
-    endpoint: &str,
-    shortest_wait: Duration,
-    message: &str,
-) -> Response {
-    let retry_after = shortest_wait
-        .as_secs()
-        .saturating_add(u64::from(shortest_wait.subsec_nanos() > 0))
-        .max(1);
-    Response::builder()
-        .status(StatusCode::TOO_MANY_REQUESTS)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::RETRY_AFTER, retry_after.to_string())
-        .body(Body::from(codex_all_routes_cooling_down_body(endpoint, message)))
-        .unwrap_or_else(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
-        })
-}
-pub fn codex_all_routes_overloaded_body(endpoint: &str, message: &str) -> String {
-    codex_surface_error_body_with_code(
-        endpoint,
-        StatusCode::SERVICE_UNAVAILABLE,
-        message,
-        Some("server_is_overloaded"),
-    )
-}
-pub fn codex_all_routes_overloaded_response(
-    endpoint: &str,
-    shortest_wait: Duration,
-    message: &str,
-) -> Response {
-    let retry_after = shortest_wait
-        .as_secs()
-        .saturating_add(u64::from(shortest_wait.subsec_nanos() > 0))
-        .max(1);
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::RETRY_AFTER, retry_after.to_string())
-        .body(Body::from(codex_all_routes_overloaded_body(endpoint, message)))
-        .unwrap_or_else(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed to build error").into_response()
-        })
-}
-fn codex_endpoint_prefers_anthropic_errors(endpoint: &str) -> bool {
-    endpoint == "/v1/messages" || endpoint.starts_with("/v1/messages?")
-}
-pub fn codex_surface_error_body(endpoint: &str, status: StatusCode, message: &str) -> String {
-    codex_surface_error_body_with_code(endpoint, status, message, None)
-}
-/// Like [`codex_surface_error_body`] but injects an OpenAI-style `error.code`
-/// (e.g. `server_is_overloaded`) so the Codex client can classify the failure
-/// instead of seeing a raw, untagged message. Anthropic-style endpoints keep
-/// their type-based shape and ignore `code`.
-pub fn codex_surface_error_body_with_code(
+pub fn openai_surface_error_response(
     endpoint: &str,
     status: StatusCode,
     message: &str,
-    code: Option<&str>,
-) -> String {
-    if codex_endpoint_prefers_anthropic_errors(endpoint) {
-        anthropic_json_error_body(codex_error_type_for_status(status), message)
-    } else {
-        codex_json_error_body_with_code(status, message, code)
-    }
-}
-pub fn codex_surface_error_response(endpoint: &str, status: StatusCode, message: &str) -> Response {
-    codex_surface_error_response_with_code(endpoint, status, message, None)
-}
-/// See [`codex_surface_error_body_with_code`]: surfaces a classified error with
-/// an explicit OpenAI-style `error.code`.
-pub fn codex_surface_error_response_with_code(
-    endpoint: &str,
-    status: StatusCode,
-    message: &str,
-    code: Option<&str>,
 ) -> Response {
-    if codex_endpoint_prefers_anthropic_errors(endpoint) {
-        anthropic_json_error(status, codex_error_type_for_status(status), message)
-    } else {
-        codex_json_error_with_code(status, message, code)
-    }
+    let _ = endpoint;
+    openai_json_error_with_code(status, message, None)
 }
 /// Legacy 503 mapper. The API replica is always attached and lazy-filled.
 pub fn dispatch_cache_not_ready_response(path: &str) -> Response {
@@ -417,7 +300,7 @@ pub fn dispatch_cache_not_ready_response(path: &str) -> Response {
             Some(CODE),
         )
     } else {
-        codex_json_error_with_code(StatusCode::SERVICE_UNAVAILABLE, MESSAGE, Some(CODE))
+        openai_json_error_with_code(StatusCode::SERVICE_UNAVAILABLE, MESSAGE, Some(CODE))
     }
 }
 

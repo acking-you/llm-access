@@ -38,7 +38,7 @@ mod tests {
         let first = account_refresh_lock("cursor", "account-a").expect("first lock");
         let same = account_refresh_lock("cursor", "account-a").expect("shared lock");
         let other_provider =
-            account_refresh_lock("codex", "account-a").expect("other provider lock");
+            account_refresh_lock("kiro", "account-a").expect("other provider lock");
         let other_account =
             account_refresh_lock("cursor", "account-b").expect("other account lock");
 

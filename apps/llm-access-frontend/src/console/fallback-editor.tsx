@@ -48,7 +48,6 @@ const json = (value: unknown) => value as JsonObject;
 
 export default function GraphEditor({
   initial,
-  provider = "codex",
   review,
   onRetryReview,
   legacy,
@@ -56,14 +55,13 @@ export default function GraphEditor({
   onApply,
 }: {
   initial: RouteGraph;
-  provider?: "codex" | "kiro";
   review: ReviewChainState;
   onRetryReview?: () => void;
   legacy: boolean;
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
 }) {
-  const [graph, setGraph] = useState(() => explicitGraph(initial, provider));
+  const [graph, setGraph] = useState(() => explicitGraph(initial));
   const [selected, setSelected] = useState(
     initial.stages[0]?.nodes[0]?.id ?? "",
   );
@@ -434,7 +432,7 @@ export default function GraphEditor({
               type="button"
               className="ghost"
               onClick={() => {
-                const stage = nativeStage(provider);
+                const stage = nativeStage();
                 const last = ordered.at(-1);
                 setGraph((current) => ({
                   ...current,
@@ -449,7 +447,7 @@ export default function GraphEditor({
                 setStageSelection(stage.id);
               }}
             >
-              添加 {provider === "kiro" ? "Kiro" : "Codex"} 账号池
+              添加 Kiro 账号池
             </button>
           )}
           <label className="fb-toggle">
@@ -480,7 +478,7 @@ export default function GraphEditor({
         )}
         <div className="fb-body">
           <FallbackCanvas
-            entryLabel={provider === "kiro" ? "Kiro API" : "Codex API"}
+            entryLabel="Kiro API"
             graph={graph}
             model={model}
             selected={selected}
@@ -638,7 +636,7 @@ export default function GraphEditor({
                   </button>
                   <Field label="下一 fallback 层">
                     <select
-                      aria-label="Codex 下一 fallback 层"
+                      aria-label="Kiro 下一 fallback 层"
                       value={selectedStage.next ?? ""}
                       onChange={(event) =>
                         event.target.value
@@ -666,7 +664,7 @@ export default function GraphEditor({
                     disabled={graph.stages.length <= 1}
                     onClick={() => removeStage(selectedStage.id)}
                   >
-                    移除 Codex 账号池
+                    移除 Kiro 账号池
                   </button>
                 </div>
               </>
@@ -713,7 +711,7 @@ export default function GraphEditor({
                     [
                       ["models", "服务与模型"],
                       ["routing", "路由与权重"],
-                      ...(node.provider_type !== "custom"
+                      ...(node.provider_type === "cursor"
                         ? [["managed", "节点内路由"] as const]
                         : []),
                       ["policy", "重试与超时"],
@@ -751,7 +749,7 @@ export default function GraphEditor({
                     />
                     启用此节点
                   </label>
-                  {tab === "managed" && node.provider_type !== "custom" && (
+                  {tab === "managed" && node.provider_type === "cursor" && (
                     <ManagedRoutesFields
                       key={node.id}
                       node={node}

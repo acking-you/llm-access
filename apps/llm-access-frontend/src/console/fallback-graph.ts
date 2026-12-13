@@ -23,7 +23,7 @@ export interface NodePolicy {
 export type RoutingStrategy = "weighted" | "ordered" | "round_robin";
 export interface ManagedRoute {
   id: string;
-  provider: "cursor" | "grok" | "grok_bot" | "antigravity";
+  provider: "cursor" | "grok";
   model: string;
   enabled: boolean;
   weight: number;
@@ -35,7 +35,7 @@ export interface ManagedRouting {
 export interface RouteNode {
   id: string;
   name: string;
-  provider_type: "codex" | "kiro" | "custom" | "cursor" | "antigravity";
+  provider_type: "kiro" | "custom" | "cursor";
   service_id: string | null;
   enabled: boolean;
   priority: number;
@@ -83,16 +83,7 @@ export function newNode(
 ): RouteNode {
   return {
     id: graphId("node"),
-    name:
-      provider === "codex"
-        ? "Codex 账号池"
-        : provider === "kiro"
-          ? "Kiro 账号池"
-          : provider === "custom"
-            ? "自定义服务"
-            : provider === "cursor"
-              ? "Cursor"
-              : "Antigravity",
+    name: providerName({ provider_type: provider }),
     provider_type: provider,
     service_id: null,
     enabled: true,
@@ -159,9 +150,7 @@ export function graphFromConfig(value: JsonObject): RouteGraph {
     Array.isArray(value.targets) ? value.targets : []
   ) as JsonObject[];
   const stages = targets.map((target, index): RouteStage => {
-    const node = newNode(
-      target.provider_type === "antigravity" ? "antigravity" : "cursor",
-    );
+    const node = newNode("cursor");
     // Conversion is explicit: the old forced model becomes a visible node alias.
     node.models = [
       {
@@ -238,7 +227,7 @@ export function graphErrors(graph: RouteGraph, services?: Service[]): string[] {
       if (new TextEncoder().encode(node.name).length > 200)
         errors.push(`${label}：节点名称不能超过 200 字节。`);
       if (
-        !["codex", "kiro", "custom", "cursor", "antigravity"].includes(
+        !["kiro", "custom", "cursor"].includes(
           node.provider_type,
         )
       )
@@ -452,24 +441,20 @@ export function parseStatusCodes(value: string): number[] | null {
 }
 
 export function isNativeNode(node: Pick<RouteNode, "provider_type">): boolean {
-  return node.provider_type === "codex" || node.provider_type === "kiro";
+  return node.provider_type === "kiro";
 }
 
 export function providerName(node: Pick<RouteNode, "provider_type">): string {
-  return isNativeNode(node)
-    ? `${node.provider_type === "kiro" ? "Kiro" : "Codex"} 账号池`
-    : node.provider_type === "custom"
-      ? "自定义服务"
-      : node.provider_type === "cursor"
-        ? "Cursor"
-        : "Antigravity";
+  switch (node.provider_type) {
+    case "kiro": return "Kiro 账号池";
+    case "custom": return "自定义服务";
+    case "cursor": return "Cursor / Grok Build";
+  }
 }
 
 export const managedProviderNames = {
   cursor: "Cursor",
   grok: "Grok Build",
-  grok_bot: "Grok Bot",
-  antigravity: "Antigravity",
 };
 export function managedUpstreamModel(
   route: Pick<ManagedRoute, "provider" | "model">,
@@ -477,8 +462,6 @@ export function managedUpstreamModel(
   const prefix = {
     cursor: "cursor:",
     grok: "grok:",
-    grok_bot: "grok-bot:",
-    antigravity: "",
   }[route.provider];
   return route.model.includes(":") ? route.model : prefix + route.model;
 }
@@ -489,11 +472,7 @@ export function newManagedRoute(
     id: graphId("route"),
     provider,
     model:
-      provider === "grok_bot"
-        ? "grok-4.6"
-        : provider === "antigravity"
-          ? ""
-          : "grok-4.7",
+      "grok-4.7",
     enabled: true,
     weight: 100,
   };
@@ -504,7 +483,7 @@ export function managedRoutingErrors(node: RouteNode): string[] {
   const label = node.name || "未命名节点";
   const errors: string[] = [];
   if (
-    node.provider_type === "custom" ||
+    node.provider_type !== "cursor" ||
     !routing.routes.length ||
     routing.routes.length > 8
   )
@@ -515,10 +494,7 @@ export function managedRoutingErrors(node: RouteNode): string[] {
     models = new Set<string>();
   for (const route of routing.routes) {
     const [prefix, model] = route.model.split(":");
-    const allowed =
-      node.provider_type === "cursor"
-        ? ["cursor", "grok", "grok_bot"]
-        : ["antigravity"];
+    const allowed = ["cursor", "grok"];
     const validPrefix =
       !route.model.includes(":") ||
       (!!model &&
@@ -526,8 +502,6 @@ export function managedRoutingErrors(node: RouteNode): string[] {
           {
             cursor: ["cursor", "cursor-agent", "cursor-plan", "cursor-ask"],
             grok: ["grok"],
-            grok_bot: ["grok-bot"],
-            antigravity: [],
           }[route.provider] ?? []
         ).some((value) => value === prefix));
     const identity = `${route.provider}/${managedUpstreamModel(route)}`;
@@ -572,10 +546,9 @@ export function previewManagedRoutes(routing: ManagedRouting) {
 /** Opening an old draft preserves its native-first execution explicitly. */
 export function explicitGraph(
   graph: RouteGraph,
-  provider: "codex" | "kiro" = "codex",
 ): RouteGraph {
   if (graph.start_from_graph) return graph;
-  const stage = nativeStage(provider);
+  const stage = nativeStage();
   stage.next = graph.entry;
   return {
     ...graph,
@@ -584,13 +557,13 @@ export function explicitGraph(
     stages: [stage, ...graph.stages],
   };
 }
-export function nativeStage(provider: "codex" | "kiro" = "codex"): RouteStage {
+export function nativeStage(): RouteStage {
   return {
     id: graphId("stage"),
-    name: providerName({ provider_type: provider }),
+    name: providerName({ provider_type: "kiro" }),
     strategy: "ordered",
     next: null,
-    nodes: [newNode(provider)],
+    nodes: [newNode("kiro")],
   };
 }
 

@@ -1,4 +1,3 @@
-use llm_access_core::store::CodexFileOwner;
 
 use super::{super::PostgresControlRepository, *};
 
@@ -19,7 +18,6 @@ async fn retired_ticket_columns_are_removed_without_changing_runtime_or_key_poli
         .await
         .expect("save runtime");
     repo.patch_admin_key("key-1", AdminKeyPatch {
-        codex_strip_encrypted_content: Some(true),
         reasoning_mode: Some(KeyReasoningMode::Force),
         ..Default::default()
     })
@@ -72,170 +70,116 @@ async fn retired_ticket_columns_are_removed_without_changing_runtime_or_key_poli
         .await
         .expect("authenticate")
         .expect("key");
-    assert!(key.codex_strip_encrypted_content);
     assert_eq!(key.reasoning_mode, KeyReasoningMode::Force);
     assert!(!key.kiro_context_compaction_enabled);
-    restarted
-        .patch_admin_key("key-1", AdminKeyPatch {
-            codex_strip_encrypted_content: Some(false),
-            ..Default::default()
-        })
+    let before = restarted
+        .load_key_bundle_by_id("key-1")
         .await
-        .expect("write key after upgrade");
-    assert!(
-        !restarted
-            .get_admin_key("key-1")
-            .await
-            .expect("read key")
-            .expect("key")
-            .codex_strip_encrypted_content
-    );
+        .expect("query key")
+        .expect("key present");
+    client
+        .batch_execute(
+            "UPDATE llm_key_usage_rollups SET billable_tokens = 19 WHERE key_id = 'key-1';
+         UPDATE llm_key_route_config SET codex_fast_enabled = TRUE WHERE key_id = 'key-1';",
+        )
+        .await
+        .expect("concurrent usage and historical settings");
+    restarted
+        .save_key_settings(&before.key, &before.route)
+        .await
+        .expect("save an earlier read");
+    let after = restarted
+        .get_admin_key("key-1")
+        .await
+        .expect("query key")
+        .expect("key present");
+    assert_eq!(after.reasoning_mode, KeyReasoningMode::Force);
+    assert_eq!(after.remaining_billable, 981);
+    let row = client
+        .query_one("SELECT codex_fast_enabled FROM llm_key_route_config WHERE key_id = 'key-1'", &[
+        ])
+        .await
+        .expect("historical settings");
+    assert!(row.get::<_, bool>(0));
 }
 
 #[tokio::test]
-async fn codex_file_owner_persists_across_connections_and_is_key_scoped() {
-    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
-    let _guard = test_db_guard().await;
-    reset_test_db(&url).await.expect("isolated database");
-    seed_test_key_bundle(&url).await.expect("test key");
-    let repo = PostgresControlRepository::connect(&url, None)
-        .await
-        .expect("repository");
-    let owner = CodexFileOwner {
-        account_name: "upload-account".into(),
-        account_id: Some("workspace".into()),
-        principal_id: Some("user".into()),
+async fn review_claim_and_key_creation_commit_once_or_roll_back_together() -> anyhow::Result<()> {
+    use llm_access_core::store::{
+        native::{AdminReviewQueueStore, PublicSubmissionStore},
+        AdminReviewQueueAction, NewAdminKey, NewPublicTokenRequest,
     };
-    repo.save_codex_file_owner("key-1", "file-test", &owner)
-        .await
-        .expect("save");
-    repo.save_codex_file_owner("key-1", "file-test", &owner)
-        .await
-        .expect("idempotent save");
-    let restarted = PostgresControlRepository::connect(&url, None)
-        .await
-        .expect("reconnect");
-    assert_eq!(
-        restarted
-            .get_codex_file_owner("key-1", "file-test")
-            .await
-            .expect("get"),
-        Some(owner.clone())
-    );
-    assert_eq!(
-        restarted
-            .get_codex_file_owner("other-key", "file-test")
-            .await
-            .expect("scope"),
-        None
-    );
-    let mut other = owner.clone();
-    other.account_id = Some("other-workspace".into());
+
+    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return Ok(()) };
+    let _guard = test_db_guard().await;
+    reset_test_db(&url).await?;
+    let repo = PostgresControlRepository::connect(&url, None).await?;
+    repo.create_public_token_request(NewPublicTokenRequest {
+        request_id: "wish".into(),
+        requester_email: "test@example.invalid".into(),
+        requested_quota_billable_limit: 1000,
+        request_reason: "test".into(),
+        frontend_page_url: None,
+        fingerprint: "test".into(),
+        client_ip: "127.0.0.1".into(),
+        ip_region: String::new(),
+        created_at_ms: 1,
+    })
+    .await?;
+    let action = AdminReviewQueueAction {
+        admin_note: None,
+        updated_at_ms: 2,
+    };
+    let candidate = |id: &str| NewAdminKey {
+        id: id.into(),
+        name: id.into(),
+        secret: format!("fixture-{id}"),
+        key_hash: format!("{:x}", Sha256::digest(format!("fixture-{id}"))),
+        provider_type: "kiro".into(),
+        protocol_family: "anthropic".into(),
+        public_visible: false,
+        quota_billable_limit: 1000,
+        request_max_concurrency: None,
+        request_min_start_interval_ms: None,
+        created_at_ms: 2,
+        kiro_context_compaction_enabled: false,
+        kiro_claude_auto_approve_enabled: false,
+        kiro_image_pruning_enabled: false,
+        kiro_low_load_routing_enabled: true,
+        fallback: Default::default(),
+        cursor_cache_hit_rate_bps: 0,
+        reasoning_effort: Default::default(),
+        reasoning_mode: Default::default(),
+    };
+    let existing = candidate("existing");
+    repo.create_admin_key(existing.clone()).await?;
     assert!(repo
-        .save_codex_file_owner("key-1", "file-test", &other)
+        .issue_admin_token_request("wish", &existing, action.clone())
         .await
         .is_err());
-    let client = SqlxClient::connect(&url).await.expect("client");
-    client
-        .execute("DELETE FROM llm_keys WHERE key_id = $1", &[&"key-1"])
-        .await
-        .expect("delete key");
-    assert_eq!(
-        restarted
-            .get_codex_file_owner("key-1", "file-test")
-            .await
-            .expect("cascade"),
-        None
+    let Some(request) = repo.get_admin_token_request("wish").await? else {
+        anyhow::bail!("request missing")
+    };
+    assert_eq!(request.status, "pending");
+    assert_eq!(request.issued_key_id, None);
+    let (a, b) = (candidate("first"), candidate("second"));
+    let (one, two) = tokio::join!(
+        repo.issue_admin_token_request("wish", &a, action.clone()),
+        repo.issue_admin_token_request("wish", &b, action.clone())
     );
-    let prices = restarted
-        .list_admin_model_token_prices()
-        .await
-        .expect("prices");
-    let price = prices
+    let (one, two) = (one?, two?);
+    assert_ne!(one.is_some(), two.is_some());
+    assert!(repo
+        .reject_admin_token_request("wish", action)
+        .await?
+        .is_none());
+    let rows = repo.list_admin_keys().await?;
+    assert_eq!(rows.len(), 2);
+    let Some(winner) = one.or(two).and_then(|request| request.issued_key_id) else {
+        anyhow::bail!("no winner")
+    };
+    assert!(rows
         .iter()
-        .find(|price| price.model == "gpt-6.1-sol")
-        .expect("new model price");
-    assert_eq!(
-        (
-            price.input_price_per_million_usd,
-            price.cached_input_price_per_million_usd,
-            price.cache_write_input_price_per_million_usd,
-            price.output_price_per_million_usd
-        ),
-        (2.0, 0.1, 2.5, 10.0)
-    );
-}
-
-#[tokio::test]
-async fn protocol_version_migration_advances_old_defaults_and_preserves_operator_pins() {
-    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
-    let _guard = test_db_guard().await;
-    reset_test_db(&url).await.expect("isolated database");
-    let repo = PostgresControlRepository::connect(&url, None)
-        .await
-        .expect("repository");
-    repo.update_admin_runtime_config(llm_access_core::store::AdminRuntimeConfig::default())
-        .await
-        .expect("seed runtime");
-    let client = SqlxClient::connect(&url).await.expect("client");
-    let migration = llm_access_migrations::postgres_migrations()
-        .iter()
-        .find(|migration| migration.version == 115)
-        .expect("protocol migration");
-    for (old, expected) in [("0.155.1", "0.159.1"), ("0.158.0-custom", "0.158.0-custom")] {
-        client
-            .execute("UPDATE llm_runtime_config SET codex_client_version = $1", &[&old])
-            .await
-            .expect("old runtime");
-        client
-            .batch_execute("DROP TABLE llm_codex_file_owners")
-            .await
-            .expect("fixture table");
-        client
-            .batch_execute(migration.sql)
-            .await
-            .expect("migration");
-        assert_eq!(
-            repo.get_admin_runtime_config()
-                .await
-                .expect("runtime")
-                .codex_client_version,
-            expected
-        );
-    }
-}
-
-#[tokio::test]
-async fn codex_0162_migration_advances_only_the_previous_default() {
-    let Ok(url) = std::env::var("TEST_POSTGRES_URL") else { return };
-    let _guard = test_db_guard().await;
-    reset_test_db(&url).await.expect("isolated database");
-    let repo = PostgresControlRepository::connect(&url, None)
-        .await
-        .expect("repository");
-    repo.update_admin_runtime_config(llm_access_core::store::AdminRuntimeConfig::default())
-        .await
-        .expect("seed runtime");
-    let client = SqlxClient::connect(&url).await.expect("client");
-    let migration = llm_access_migrations::postgres_migrations()
-        .iter()
-        .find(|migration| migration.version == 120)
-        .expect("protocol migration");
-    for (old, expected) in [("0.159.1", "0.162.0"), ("0.161.0-custom", "0.161.0-custom")] {
-        client
-            .execute("UPDATE llm_runtime_config SET codex_client_version = $1", &[&old])
-            .await
-            .expect("old runtime");
-        client
-            .batch_execute(migration.sql)
-            .await
-            .expect("migration");
-        assert_eq!(
-            repo.get_admin_runtime_config()
-                .await
-                .expect("valid protocol regression fixture")
-                .codex_client_version,
-            expected
-        );
-    }
+        .any(|key| key.id == winner && key.status == "active"));
+    Ok(())
 }

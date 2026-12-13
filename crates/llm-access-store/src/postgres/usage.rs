@@ -2,15 +2,16 @@
 //! `UsageEventSink` impl.
 
 use anyhow::Context;
-use async_trait::async_trait;
 use llm_access_core::{
     store::{
-        self as core_store, AccountModelUsageRollupDelta, KeyUsageRollupDelta, UsageEventSink,
-        UsageRollupApplyReport, UsageRollupBatch, UsageRollupBatchSink, UsageRollupDigestMismatch,
+        self as core_store,
+        native::{UsageEventSink, UsageRollupBatchSink},
+        AccountModelUsageRollupDelta, KeyUsageRollupDelta, UsageRollupApplyReport,
+        UsageRollupBatch, UsageRollupDigestMismatch,
     },
     usage::UsageEvent,
 };
-use llm_usage_journal::{
+use llm_usage_wire::{
     wire::{encode_rollup_batch_before_account_model_v1, encode_rollup_batch_v1},
     wire_rollup_v2::encode_rollup_batch_v2,
     wire_rollup_v3::encode_rollup_batch_v3,
@@ -21,83 +22,11 @@ use sqlx_core::{query::query, query_builder::QueryBuilder, row::Row};
 use sqlx_postgres::Postgres;
 
 use super::{
-    aggregate_usage_rollup_deltas, decode::decode_codex_account_settings,
-    json::optional_json_string_any, now_ms, PostgresControlRepository, UsageProxyAttribution,
-    USAGE_ROLLUP_BATCH_ROW_LIMIT,
+    aggregate_usage_rollup_deltas, json::optional_json_string_any, now_ms,
+    PostgresControlRepository, UsageProxyAttribution, USAGE_ROLLUP_BATCH_ROW_LIMIT,
 };
 
 impl PostgresControlRepository {
-    /// Accumulate successful Codex image usage for admin visibility without
-    /// affecting normal billable-token quota rollups.
-    pub async fn record_codex_image_key_usage(
-        &self,
-        key_id: &str,
-        usage_tokens: Option<u64>,
-        used_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        self.ensure_connection_alive()?;
-        let usage_missing_events = if usage_tokens.is_none() { 1_i64 } else { 0_i64 };
-        let usage_tokens = usage_tokens
-            .map(i64::try_from)
-            .transpose()
-            .context("codex image usage tokens exceed i64")?
-            .unwrap_or(0);
-        self.client
-            .execute(
-                "INSERT INTO llm_key_usage_rollups (
-                    key_id,
-                    input_uncached_tokens,
-                    input_cached_tokens,
-                    output_tokens,
-                    billable_tokens,
-                    credit_total,
-                    credit_missing_events,
-                    codex_image_usage_tokens,
-                    codex_image_usage_missing_events,
-                    codex_image_last_used_at_ms,
-                    last_used_at_ms,
-                    updated_at_ms
-                 )
-                 SELECT
-                    k.key_id,
-                    0,
-                    0,
-                    0,
-                    0,
-                    '0',
-                    0,
-                    $2,
-                    $3,
-                    $4,
-                    NULL,
-                    $4
-                 FROM llm_keys k
-                 WHERE k.key_id = $1
-                 ON CONFLICT(key_id) DO UPDATE SET
-                    codex_image_usage_tokens =
-                        llm_key_usage_rollups.codex_image_usage_tokens
-                        + EXCLUDED.codex_image_usage_tokens,
-                    codex_image_usage_missing_events =
-                        llm_key_usage_rollups.codex_image_usage_missing_events
-                        + EXCLUDED.codex_image_usage_missing_events,
-                    codex_image_last_used_at_ms = CASE
-                        WHEN llm_key_usage_rollups.codex_image_last_used_at_ms IS NULL THEN
-                            EXCLUDED.codex_image_last_used_at_ms
-                        ELSE GREATEST(
-                            llm_key_usage_rollups.codex_image_last_used_at_ms,
-                            EXCLUDED.codex_image_last_used_at_ms
-                        )
-                    END,
-                    updated_at_ms = GREATEST(
-                        llm_key_usage_rollups.updated_at_ms,
-                        EXCLUDED.updated_at_ms
-                    )",
-                &[&key_id, &usage_tokens, &usage_missing_events, &used_at_ms],
-            )
-            .await
-            .context("record postgres codex image key usage")?;
-        Ok(())
-    }
 
     /// Resolve the effective proxy attribution for one consumed usage event.
     pub async fn resolve_usage_proxy_attribution(
@@ -182,9 +111,6 @@ impl PostgresControlRepository {
         account_name: &str,
     ) -> anyhow::Result<Option<UsageProxyAttribution>> {
         match provider {
-            core_store::PROVIDER_CODEX => {
-                self.build_codex_usage_proxy_attribution(account_name).await
-            },
             core_store::PROVIDER_KIRO => {
                 self.build_kiro_usage_proxy_attribution(account_name).await
             },
@@ -192,30 +118,6 @@ impl PostgresControlRepository {
         }
     }
 
-    async fn build_codex_usage_proxy_attribution(
-        &self,
-        account_name: &str,
-    ) -> anyhow::Result<Option<UsageProxyAttribution>> {
-        let Some(record) = self.get_codex_account_row(account_name).await? else {
-            return Ok(None);
-        };
-        let settings = decode_codex_account_settings(&record.settings_json)?;
-        let context = self.load_codex_admin_account_view_context().await?;
-        let (proxy_source, proxy_url, proxy_config_name) =
-            self.resolve_codex_account_proxy_view_with_context(&settings, &context);
-        let proxy_config_id = match settings.proxy_mode.as_str() {
-            "fixed" => settings.proxy_config_id.clone(),
-            _ => context.codex_proxy_binding.bound_proxy_config_id.clone(),
-        };
-        Ok(Some(UsageProxyAttribution {
-            provider_type: core_store::PROVIDER_CODEX.to_string(),
-            account_name: record.account_name,
-            proxy_source,
-            proxy_config_id,
-            proxy_config_name,
-            proxy_url,
-        }))
-    }
 
     async fn build_kiro_usage_proxy_attribution(
         &self,
@@ -952,7 +854,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-#[async_trait]
 impl UsageEventSink for PostgresControlRepository {
     async fn append_usage_events(&self, events: &[UsageEvent]) -> anyhow::Result<()> {
         self.apply_usage_rollups_batch(events).await
@@ -963,7 +864,6 @@ impl UsageEventSink for PostgresControlRepository {
     }
 }
 
-#[async_trait]
 impl UsageRollupBatchSink for PostgresControlRepository {
     async fn apply_usage_rollup_batches(
         &self,

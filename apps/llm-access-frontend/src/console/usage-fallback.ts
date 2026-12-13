@@ -60,7 +60,7 @@ export function fallbackRouteStep(row: JsonObject, fallback: ModerationFallback,
   }
   const previous = fallback.previousAttempts.find((attempt) => attempt.sourceEventId === id || attempt.providerEventId === id);
   const role = id === fallback.sourceEventId || fallback.previousAttempts.some((attempt) => attempt.sourceEventId === id) ? "source" : "provider";
-  const requestedModel = (object(parsedDiagnostics.codex_request_chain).record_kind === "request" ? string(row.model) : "")
+  const requestedModel = (object(parsedDiagnostics.request_chain).record_kind === "request" ? string(row.model) : "")
     || string(parsedDiagnostics.requested_model) || string(row.model) || (previous?.model ?? "");
   const effectiveModel = string(parsedDiagnostics.effective_model) || string(row.mapped_model) || requestedModel;
   const statusCode = number(row.status_code);
@@ -91,9 +91,9 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     catch { return null; }
   }
   const kind = diagnostics.special_request_type;
-  if (!["moderation_fallback", "moderation_fallback_provider", "codex_key_fallback", "codex_key_fallback_provider", "kiro_key_fallback", "kiro_key_fallback_provider"].includes(String(kind))) return null;
+  if (!["moderation_fallback", "moderation_fallback_provider", "kiro_key_fallback", "kiro_key_fallback_provider"].includes(String(kind))) return null;
 
-  const role = kind === "moderation_fallback" || kind === "codex_key_fallback" || kind === "kiro_key_fallback" ? "source" : "provider";
+  const role = kind === "moderation_fallback" || kind === "kiro_key_fallback" ? "source" : "provider";
   const fallback = object(diagnostics.moderation_fallback);
   const trace = role === "source" ? object(fallback.trace) : fallback;
   const chain = object(diagnostics.moderation_fallback_chain);
@@ -105,12 +105,12 @@ export function moderationFallback(row: JsonObject): ModerationFallback | null {
     graph: string(graph.node_id) ? { stageId: string(graph.stage_id), nodeId: string(graph.node_id), name: string(graph.node_name),
       requestedModel: string(graph.requested_model), upstreamModel: string(graph.upstream_model), weight: number(graph.effective_weight), attempt: number(graph.node_attempt) } : null,
     billingScope: string(diagnostics.billing_scope),
-    label: `${string(trace.trigger) === "kiro_primary_error" ? "Kiro 主链路回退" : string(trace.trigger) === "codex_primary_error" ? "Codex 主链路回退" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("codex_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
+    label: `${string(trace.trigger) === "kiro_primary_error" ? "Kiro 主链路回退" : string(trace.trigger) === "key_route_review" ? "模型链审核" : String(kind).startsWith("kiro_key_fallback") ? "Key 模型链" : "审核 Fallback"} · ${role === "source" ? "源请求" : "内部调用"} → ${targetModel || "目标未记录"}`,
     targetModel,
     targetProvider: string(fallback.target_provider) || (role === "provider" ? string(row.provider_type) : ""),
     trigger: string(trace.trigger) || "moderation",
     reviewId: string(fallback.review_id) || string(trace.review_id),
-    sourceEventId: string(object(diagnostics.codex_request_chain).request_usage_event_id)
+    sourceEventId: string(object(diagnostics.request_chain).request_usage_event_id)
       || string(object(trace.request_chain).request_usage_event_id)
       || string(trace.source_usage_event_id) || (role === "source" ? string(row.id) : ""),
     providerEventId: string(trace.cursor_usage_event_id) || (role === "provider" ? string(row.id) : ""),

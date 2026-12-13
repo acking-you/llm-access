@@ -43,17 +43,13 @@ Repeat with `--check`. Keep unrelated formatting out of the diff. For legacy
 files, use `--unstable-features --file-lines` on just the edited ranges.
 CI checks changed lines with `scripts/ci_changes.py`.
 
-New members inherit `[workspace.lints]`. Three older protocol packages have
-explicit local Clippy rules while their public documentation and historical
-test code are brought up to the workspace standard. The managed and Antigravity
-protocols also enforce documented unsafe blocks. Cursor protocol's existing test
-fixtures still need that audit. Preserve every active lint and require a safety
-argument at each new unsafe boundary.
+New members inherit `[workspace.lints]`. The managed and Cursor protocol
+packages retain local rules for their historical fixtures. Preserve every
+active lint and explain the safety contract at every new unsafe boundary.
 
 ## Rust checks
 
-Verify that `TEST_POSTGRES_URL` names a disposable database or temporary
-schema-only branch. Never use the live control database or print a connection
+Verify that `TEST_POSTGRES_URL` names a disposable database. Never use the live control database or print a connection
 string. If a database is unavailable, report the missing coverage. On machines
 with a system proxy, set `NO_PROXY=localhost,127.0.0.1,::1` and the matching
 `no_proxy` for the test process to keep local fake peers on loopback.
@@ -61,6 +57,7 @@ with a system proxy, set `NO_PROXY=localhost,127.0.0.1,::1` and the matching
 ```bash
 python3 -B scripts/ci_affected.py self-test
 cargo clippy --workspace --all-targets --locked --no-deps --jobs 4 -- -D warnings
+cargo clippy --locked -p llm-access --no-default-features --all-targets --no-deps --jobs 4 -- -D warnings
 test -n "$TEST_POSTGRES_URL" && cargo test --workspace --locked --jobs 4
 ```
 
@@ -76,7 +73,7 @@ from the active preview when checking a live machine.
 node --test crates/llm-access-oauth/tests/inventory.test.mjs
 cd apps/llm-access-frontend
 pnpm install --frozen-lockfile
-pnpm typecheck && pnpm test:runtime && pnpm test:usage && pnpm build
+pnpm typecheck && pnpm test && pnpm build
 ```
 
 ## CI
@@ -89,22 +86,16 @@ skip toolchain setup and database provisioning. Only the default branch saves
 Rust caches. Only superseded pull request runs are cancelled.
 
 Use `BASE_SHA=HEAD^ HEAD_SHA=HEAD python3 -B scripts/ci_affected.py detect`
-to inspect the plan locally. Every hosted Rust plan requires a temporary Neon
-branch. Configure the `NEON_API_KEY` repository secret and `NEON_PROJECT_ID`
-variable for the project with database `llm_access_control` and role
-`llm_access_owner`. CI requires both a branch ID and masked URL, initializes
-an empty schema on that disposable branch, runs migrations and tests, then
-deletes the branch. The one-day expiry covers interrupted cleanup.
+to inspect the plan locally. GitHub-hosted Linux jobs start an empty PostgreSQL
+cluster in the runner's temporary directory. It accepts only local socket
+connections and is stopped at job exit. Public pull requests need no cloud
+database, credentials or production schema.
 
 ## Integration
 
-Review and commit here first. In local-only mode, fetch `origin/main`, confirm
-the history has not diverged, publish authorized commits with `[skip ci]` and
-compare the fetched tip with `HEAD`. Do not open a PR to start private Actions.
-
-After the owner restores hosted capacity, a PR must pass review and CI and land
-on the default branch before any parent PR, even a draft. In both modes verify
-`git merge-base --is-ancestor <child-commit> origin/main` after fetching.
-Only then may StaticFlow update the gitlink for coordinated changes. Preserve
-unrelated work and keep the gitlink fixed for unrelated parent documentation.
+Review and commit here first. Fetch `origin/main` and confirm the history has
+not diverged. For authorized direct pushes, verify both the remote SHA and the
+Linux checks for that SHA before updating StaticFlow's gitlink. For pull
+requests, merge after review and CI pass and verify the merge commit is on
+`origin/main`. Keep unrelated gitlinks unchanged.
 See [operations](operations.md) for the separate production workflow.

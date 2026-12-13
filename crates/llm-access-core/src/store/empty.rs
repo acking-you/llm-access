@@ -2,7 +2,6 @@
 //! `Empty*Store` and the `NoopUsageEventSink`, each implementing its
 //! corresponding trait with empty/zero results.
 
-use async_trait::async_trait;
 
 use super::{
     anthropic_upstream::{
@@ -10,17 +9,6 @@ use super::{
         AdminAnthropicUpstreamChannelsPage, NewAdminAnthropicUpstreamChannel,
         ProviderAnthropicUpstreamRoute,
     },
-    codex_account::{
-        AdminAccountsSummary, AdminCodexAccount, AdminCodexAccountPatch, AdminCodexAccountsPage,
-        AdminCodexImportJobDetail, AdminCodexImportJobItem, AdminCodexImportJobItemResult,
-        AdminCodexImportJobSummary, CodexStatusRefreshTarget, NewAdminCodexAccount,
-        NewAdminCodexImportJob,
-    },
-    codex_reset_credit::{
-        CodexResetCreditClaimOutcome, CodexResetCreditClaimRequest, CodexResetCreditFinishOutcome,
-        CodexResetCreditFinishRequest,
-    },
-    codex_status::CodexRateLimitStatus,
     config::{
         default_kiro_billable_model_multipliers_json, default_kiro_cache_policy_json,
         AdminRuntimeConfig,
@@ -51,23 +39,19 @@ use super::{
         AdminProxyConfigPatch, AdminProxyTrafficSnapshot, NewAdminProxyConfig,
     },
     public::{
-        AdminAccountContributionRequest, AdminAccountContributionRequestsPage,
         AdminReviewQueueAction, AdminReviewQueueQuery, AdminSponsorRequest,
         AdminSponsorRequestsPage, AdminTokenRequest, AdminTokenRequestsPage,
-        NewPublicAccountContributionRequest, NewPublicSponsorRequest, NewPublicTokenRequest,
-        PublicAccessKey, PublicAccountContribution, PublicSponsor, PublicUsageLookupKey,
+        NewPublicSponsorRequest, NewPublicTokenRequest, PublicAccessKey, PublicSponsor,
+        PublicUsageLookupKey,
     },
-    routes::{
-        codex_auth_access_token_expires_at_ms, AuthenticatedKey, ProviderCodexAuthUpdate,
-        ProviderCodexRoute, ProviderKiroAuthUpdate, ProviderKiroRoute,
-    },
+    routes::{AuthenticatedKey, ProviderKiroAuthUpdate, ProviderKiroRoute},
     traits::{
         AdminAccountGroupStore, AdminAccountUsageStore, AdminAnthropicUpstreamStore,
-        AdminCodexAccountStore, AdminConfigStore, AdminKeyStore, AdminKiroAccountStore,
-        AdminKiroModelStore, AdminModelCatalogStore, AdminModerationStore, AdminProxyStore,
-        AdminReviewQueueStore, CodexResetCreditStore, ManagedAccountStore, ProviderRouteStore,
-        PublicAccessStore, PublicCommunityStore, PublicStatusStore, PublicSubmissionStore,
-        PublicUsageStore, UsageAnalyticsStore, UsageEventSink, UsageRollupBatchSink,
+        AdminConfigStore, AdminKeyStore, AdminKiroAccountStore, AdminKiroModelStore,
+        AdminModelCatalogStore, AdminModerationStore, AdminProxyStore, AdminReviewQueueStore,
+        ManagedAccountStore, ProviderRouteStore, PublicAccessStore, PublicCommunityStore,
+        PublicStatusStore, PublicSubmissionStore, PublicUsageStore, UsageAnalyticsStore,
+        UsageEventSink, UsageRollupBatchSink,
     },
     upstream_model_catalog::UpstreamModelCatalog,
     usage::{
@@ -75,10 +59,8 @@ use super::{
         UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventTotals, UsageFilterOptions,
         UsageMetricsQuery, UsageMetricsSnapshot, UsageRollupApplyReport, UsageRollupBatch,
     },
-    AdminAccountUsageSummary, AdminKiroModelProfile, AdminModelTokenPrice,
+    AdminAccountUsageSummary, AdminAccountsSummary, AdminKiroModelProfile, AdminModelTokenPrice,
     UpsertAdminKiroModelProfile, UpsertAdminModelTokenPrice, DEFAULT_AUTH_CACHE_TTL_SECONDS,
-    DEFAULT_CODEX_ACCOUNT_RPM_LIMIT, DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-    DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY, DEFAULT_CODEX_STATUS_REFRESH_SECONDS,
     DEFAULT_KIRO_CHANNEL_RPM_LIMIT, KEY_STATUS_ACTIVE,
 };
 use crate::{provider::ProviderType, usage::UsageEvent};
@@ -89,8 +71,6 @@ pub struct EmptyPublicAccessStore;
 /// Empty provider route store used by isolated unit tests.
 pub struct EmptyProviderRouteStore;
 
-/// Unconfigured reset-credit store used until a runtime supplies persistence.
-pub struct EmptyCodexResetCreditStore;
 
 /// Empty account-usage store used by isolated unit tests.
 pub struct EmptyAdminAccountUsageStore;
@@ -98,7 +78,7 @@ pub struct EmptyAdminAccountUsageStore;
 /// Empty Cursor account store used by isolated tests.
 pub struct EmptyManagedAccountStore;
 
-#[async_trait]
+
 impl ManagedAccountStore for EmptyManagedAccountStore {
     async fn list_managed_accounts(&self) -> anyhow::Result<Vec<ManagedAccount>> {
         Ok(Vec::new())
@@ -135,7 +115,7 @@ impl ManagedAccountStore for EmptyManagedAccountStore {
     }
 }
 
-#[async_trait]
+
 impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
     async fn get_admin_account_usage(
         &self,
@@ -165,22 +145,6 @@ impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
     }
 }
 
-#[async_trait]
-impl CodexResetCreditStore for EmptyCodexResetCreditStore {
-    async fn claim_codex_reset_credit_attempt(
-        &self,
-        _request: CodexResetCreditClaimRequest,
-    ) -> anyhow::Result<CodexResetCreditClaimOutcome> {
-        anyhow::bail!("Codex reset-credit store is not configured")
-    }
-
-    async fn finish_codex_reset_credit_attempt(
-        &self,
-        _request: CodexResetCreditFinishRequest,
-    ) -> anyhow::Result<CodexResetCreditFinishOutcome> {
-        anyhow::bail!("Codex reset-credit store is not configured")
-    }
-}
 
 /// Empty direct Anthropic upstream store used by isolated unit tests.
 pub struct EmptyAdminAnthropicUpstreamStore;
@@ -189,7 +153,7 @@ pub struct EmptyAdminAnthropicUpstreamStore;
 /// isolated unit tests.
 pub struct EmptyAdminModerationStore;
 
-#[async_trait]
+
 impl AdminModerationStore for EmptyAdminModerationStore {
     async fn load_moderation_runtime_snapshot(&self) -> anyhow::Result<ModerationRuntimeSnapshot> {
         Ok(ModerationRuntimeSnapshot::default())
@@ -318,21 +282,9 @@ impl AdminModerationStore for EmptyAdminModerationStore {
     }
 }
 
-#[async_trait]
-impl ProviderRouteStore for EmptyProviderRouteStore {
-    async fn resolve_codex_route(
-        &self,
-        _key: &AuthenticatedKey,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(None)
-    }
 
-    async fn resolve_codex_account_route(
-        &self,
-        _account_name: &str,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(None)
-    }
+impl ProviderRouteStore for EmptyProviderRouteStore {
+
 
     async fn resolve_kiro_route(
         &self,
@@ -352,9 +304,6 @@ impl ProviderRouteStore for EmptyProviderRouteStore {
         Ok(())
     }
 
-    async fn save_codex_auth_update(&self, _update: ProviderCodexAuthUpdate) -> anyhow::Result<()> {
-        Ok(())
-    }
 
     async fn mark_kiro_account_quota_exhausted(
         &self,
@@ -366,7 +315,7 @@ impl ProviderRouteStore for EmptyProviderRouteStore {
     }
 }
 
-#[async_trait]
+
 impl AdminAnthropicUpstreamStore for EmptyAdminAnthropicUpstreamStore {
     async fn list_admin_anthropic_upstream_channels(
         &self,
@@ -410,7 +359,7 @@ impl AdminAnthropicUpstreamStore for EmptyAdminAnthropicUpstreamStore {
     }
 }
 
-#[async_trait]
+
 impl PublicAccessStore for EmptyPublicAccessStore {
     async fn auth_cache_ttl_seconds(&self) -> anyhow::Result<u64> {
         Ok(DEFAULT_AUTH_CACHE_TTL_SECONDS)
@@ -424,14 +373,8 @@ impl PublicAccessStore for EmptyPublicAccessStore {
 /// Empty community store used by isolated unit tests.
 pub struct EmptyPublicCommunityStore;
 
-#[async_trait]
+
 impl PublicCommunityStore for EmptyPublicCommunityStore {
-    async fn list_public_account_contributions(
-        &self,
-        _limit: usize,
-    ) -> anyhow::Result<Vec<PublicAccountContribution>> {
-        Ok(Vec::new())
-    }
 
     async fn list_public_sponsors(&self, _limit: usize) -> anyhow::Result<Vec<PublicSponsor>> {
         Ok(Vec::new())
@@ -441,7 +384,7 @@ impl PublicCommunityStore for EmptyPublicCommunityStore {
 /// Empty public usage store used by isolated unit tests.
 pub struct EmptyPublicUsageStore;
 
-#[async_trait]
+
 impl PublicUsageStore for EmptyPublicUsageStore {
     async fn get_public_usage_key_by_secret(
         &self,
@@ -454,7 +397,7 @@ impl PublicUsageStore for EmptyPublicUsageStore {
 /// Empty analytics store used by isolated unit tests.
 pub struct EmptyUsageAnalyticsStore;
 
-#[async_trait]
+
 impl UsageAnalyticsStore for EmptyUsageAnalyticsStore {
     async fn list_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventPage> {
         Ok(UsageEventPage {
@@ -529,7 +472,7 @@ impl UsageAnalyticsStore for EmptyUsageAnalyticsStore {
 /// No-op usage sink used by isolated unit tests.
 pub struct NoopUsageEventSink;
 
-#[async_trait]
+
 impl UsageEventSink for NoopUsageEventSink {
     async fn append_usage_event(&self, _event: &UsageEvent) -> anyhow::Result<()> {
         Ok(())
@@ -543,7 +486,7 @@ impl UsageEventSink for NoopUsageEventSink {
 /// No-op rollup sink used by isolated unit tests.
 pub struct NoopUsageRollupBatchSink;
 
-#[async_trait]
+
 impl UsageRollupBatchSink for NoopUsageRollupBatchSink {
     async fn apply_usage_rollup_batches(
         &self,
@@ -556,7 +499,7 @@ impl UsageRollupBatchSink for NoopUsageRollupBatchSink {
 /// Empty public submission store used by isolated unit tests.
 pub struct EmptyPublicSubmissionStore;
 
-#[async_trait]
+
 impl PublicSubmissionStore for EmptyPublicSubmissionStore {
     async fn create_public_token_request(
         &self,
@@ -565,19 +508,7 @@ impl PublicSubmissionStore for EmptyPublicSubmissionStore {
         Ok(())
     }
 
-    async fn create_public_account_contribution_request(
-        &self,
-        _request: NewPublicAccountContributionRequest,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
 
-    async fn public_account_contribution_name_exists(
-        &self,
-        _account_name: &str,
-    ) -> anyhow::Result<bool> {
-        Ok(false)
-    }
 
     async fn create_public_sponsor_request(
         &self,
@@ -599,7 +530,7 @@ impl PublicSubmissionStore for EmptyPublicSubmissionStore {
 /// Empty admin config store used by isolated unit tests.
 pub struct EmptyAdminConfigStore;
 
-#[async_trait]
+
 impl AdminConfigStore for EmptyAdminConfigStore {
     async fn get_admin_runtime_config(&self) -> anyhow::Result<AdminRuntimeConfig> {
         Ok(AdminRuntimeConfig::default())
@@ -616,7 +547,7 @@ impl AdminConfigStore for EmptyAdminConfigStore {
 /// Empty admin key store used by isolated unit tests.
 pub struct EmptyAdminKeyStore;
 
-#[async_trait]
+
 impl AdminKeyStore for EmptyAdminKeyStore {
     async fn list_admin_keys(&self) -> anyhow::Result<Vec<AdminKey>> {
         Ok(Vec::new())
@@ -664,9 +595,6 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             usage_output_tokens: 0,
             usage_credit_total: 0.0,
             usage_credit_missing_events: 0,
-            codex_image_usage_tokens: 0,
-            codex_image_usage_missing_events: 0,
-            codex_image_last_used_at: None,
             remaining_billable: key.quota_billable_limit as i64,
             last_used_at: None,
             created_at: key.created_at_ms,
@@ -683,20 +611,11 @@ impl AdminKeyStore for EmptyAdminKeyStore {
             request_min_start_interval_ms: key.request_min_start_interval_ms,
             moderation_enabled: true,
             moderation_fallback_enabled: false,
-            codex_fallback: key.codex_fallback.clone(),
+            fallback: key.fallback.clone(),
             cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
             reasoning_effort: key.reasoning_effort,
             reasoning_mode: key.reasoning_mode,
-            codex_fast_enabled: false,
-            codex_fast_mode: crate::store::CodexFastMode::ForceOff,
-            codex_responses_lite_enabled: true,
-            codex_strip_encrypted_content: key.codex_strip_encrypted_content,
-            codex_full_request_logging_enabled: false,
-            codex_account_rpm_exempt: false,
-            codex_strict_session_rejection_enabled: false,
-            codex_image_generation_enabled: true,
-            codex_image_standalone_generation_enabled: true,
-            codex_image_direct_generation_enabled: false,
+            full_request_logging_enabled: false,
             kiro_request_validation_enabled: true,
             kiro_cache_estimation_enabled: true,
             kiro_zero_cache_debug_enabled: false,
@@ -738,7 +657,7 @@ impl AdminKeyStore for EmptyAdminKeyStore {
 /// Empty admin account-group store used by isolated unit tests.
 pub struct EmptyAdminAccountGroupStore;
 
-#[async_trait]
+
 impl AdminAccountGroupStore for EmptyAdminAccountGroupStore {
     async fn list_admin_account_groups(
         &self,
@@ -780,7 +699,7 @@ impl AdminAccountGroupStore for EmptyAdminAccountGroupStore {
 /// Empty admin proxy store used by isolated unit tests.
 pub struct EmptyAdminProxyStore;
 
-#[async_trait]
+
 impl AdminProxyStore for EmptyAdminProxyStore {
     async fn list_admin_proxy_configs(&self) -> anyhow::Result<Vec<AdminProxyConfig>> {
         Ok(Vec::new())
@@ -810,7 +729,6 @@ impl AdminProxyStore for EmptyAdminProxyStore {
             effective_source: "core".to_string(),
             has_node_override: false,
             can_edit_slot_metadata: true,
-            latest_codex_check: None,
             latest_kiro_check: None,
             latest_cursor_check: None,
             latest_opencode_check: None,
@@ -864,8 +782,6 @@ impl AdminProxyStore for EmptyAdminProxyStore {
     }
 }
 
-/// Empty admin Codex account store used by isolated unit tests.
-pub struct EmptyAdminCodexAccountStore;
 
 /// Empty admin Kiro account store used by isolated unit tests.
 pub struct EmptyAdminKiroAccountStore;
@@ -873,7 +789,7 @@ pub struct EmptyAdminKiroAccountStore;
 /// Empty model-profile store used by isolated unit tests.
 pub struct EmptyAdminKiroModelStore;
 
-#[async_trait]
+
 impl AdminKiroModelStore for EmptyAdminKiroModelStore {
     async fn list_admin_kiro_model_profiles(&self) -> anyhow::Result<Vec<AdminKiroModelProfile>> {
         Ok(Vec::new())
@@ -897,7 +813,7 @@ impl AdminKiroModelStore for EmptyAdminKiroModelStore {
 /// Empty upstream model-catalog store used by isolated unit tests.
 pub struct EmptyAdminModelCatalogStore;
 
-#[async_trait]
+
 impl AdminModelCatalogStore for EmptyAdminModelCatalogStore {
     async fn get_upstream_model_catalog(
         &self,
@@ -914,212 +830,8 @@ impl AdminModelCatalogStore for EmptyAdminModelCatalogStore {
     }
 }
 
-#[async_trait]
-impl AdminCodexAccountStore for EmptyAdminCodexAccountStore {
-    async fn list_admin_codex_accounts(&self) -> anyhow::Result<Vec<AdminCodexAccount>> {
-        Ok(Vec::new())
-    }
 
-    async fn list_admin_codex_accounts_page(
-        &self,
-        page: AdminPageRequest,
-    ) -> anyhow::Result<AdminCodexAccountsPage> {
-        Ok(AdminCodexAccountsPage {
-            accounts: Vec::new(),
-            summary: AdminAccountsSummary::default(),
-            total: 0,
-            limit: page.limit,
-            offset: page.offset,
-            has_more: false,
-        })
-    }
 
-    async fn list_codex_status_refresh_targets(
-        &self,
-    ) -> anyhow::Result<Vec<CodexStatusRefreshTarget>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_admin_codex_account(
-        &self,
-        _name: &str,
-    ) -> anyhow::Result<Option<AdminCodexAccount>> {
-        Ok(None)
-    }
-
-    async fn find_admin_codex_account_name_by_principal_id(
-        &self,
-        _principal_id: &str,
-    ) -> anyhow::Result<Option<String>> {
-        Ok(None)
-    }
-
-    async fn create_admin_codex_account(
-        &self,
-        account: NewAdminCodexAccount,
-    ) -> anyhow::Result<AdminCodexAccount> {
-        Ok(AdminCodexAccount {
-            rate_limit_buckets: Vec::new(),
-            subscription: None,
-            name: account.name,
-            installation_id: account.installation_id,
-            status: KEY_STATUS_ACTIVE.to_string(),
-            account_id: account.account_id,
-            email: None,
-            plan_type: None,
-            route_weight_tier: account
-                .route_weight_tier
-                .unwrap_or_else(|| "auto".to_string()),
-            primary_remaining_percent: None,
-            secondary_remaining_percent: None,
-            rate_limit_reset_credits_available: None,
-            auto_reset_rate_limit_enabled: false,
-            auto_reset_rate_limit_threshold_percent:
-                DEFAULT_CODEX_AUTO_RESET_RATE_LIMIT_THRESHOLD_PERCENT,
-            map_gpt53_codex_to_spark: account.map_gpt53_codex_to_spark,
-            auto_refresh_enabled: account.auto_refresh_enabled,
-            default_environment: Some(account.default_environment),
-            session_capacity: Default::default(),
-            request_max_concurrency: None,
-            request_rpm_limit: DEFAULT_CODEX_ACCOUNT_RPM_LIMIT,
-            request_min_start_interval_ms: None,
-            codex_fast_enabled: false,
-            codex_image_generation_enabled: false,
-            codex_image_generation_max_concurrency: DEFAULT_CODEX_IMAGE_GENERATION_MAX_CONCURRENCY,
-            proxy_mode: "inherit".to_string(),
-            proxy_config_id: None,
-            effective_proxy_source: "none".to_string(),
-            effective_proxy_url: None,
-            effective_proxy_config_name: None,
-            last_refresh: Some(account.created_at_ms),
-            access_token_expires_at: codex_auth_access_token_expires_at_ms(&account.auth_json),
-            auth_refresh_error_message: None,
-            last_usage_checked_at: None,
-            last_usage_success_at: None,
-            usage_error_message: None,
-        })
-    }
-
-    async fn patch_admin_codex_account(
-        &self,
-        _name: &str,
-        _patch: AdminCodexAccountPatch,
-    ) -> anyhow::Result<Option<AdminCodexAccount>> {
-        Ok(None)
-    }
-
-    async fn delete_admin_codex_account(
-        &self,
-        _name: &str,
-    ) -> anyhow::Result<Option<AdminCodexAccount>> {
-        Ok(None)
-    }
-
-    async fn refresh_admin_codex_account(
-        &self,
-        _name: &str,
-        _refreshed_at_ms: i64,
-    ) -> anyhow::Result<Option<AdminCodexAccount>> {
-        Ok(None)
-    }
-
-    async fn resolve_admin_codex_account_route(
-        &self,
-        _name: &str,
-    ) -> anyhow::Result<Option<ProviderCodexRoute>> {
-        Ok(None)
-    }
-
-    async fn create_admin_codex_import_job(
-        &self,
-        job: NewAdminCodexImportJob,
-    ) -> anyhow::Result<AdminCodexImportJobDetail> {
-        Ok(AdminCodexImportJobDetail {
-            summary: AdminCodexImportJobSummary {
-                job_id: job.job_id,
-                provider_type: job.provider_type,
-                source_type: job.source_type,
-                validate_before_import: job.validate_before_import,
-                status: "pending".to_string(),
-                total_count: job.items.len(),
-                completed_count: 0,
-                succeeded_count: 0,
-                skipped_count: 0,
-                failed_count: 0,
-                batch_error_message: None,
-                created_at_ms: job.created_at_ms,
-                updated_at_ms: job.created_at_ms,
-                finished_at_ms: None,
-            },
-            items: job
-                .items
-                .into_iter()
-                .enumerate()
-                .map(|(item_index, item)| AdminCodexImportJobItem {
-                    item_index,
-                    requested_name: item.requested_name,
-                    requested_account_id: item.requested_account_id,
-                    status: "pending".to_string(),
-                    error_message: None,
-                    imported_account_name: None,
-                    final_account_id: None,
-                    validated_at_ms: None,
-                    imported_at_ms: None,
-                })
-                .collect(),
-        })
-    }
-
-    async fn list_admin_codex_import_jobs(
-        &self,
-        _limit: usize,
-    ) -> anyhow::Result<Vec<AdminCodexImportJobSummary>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_admin_codex_import_job(
-        &self,
-        _job_id: &str,
-    ) -> anyhow::Result<Option<AdminCodexImportJobDetail>> {
-        Ok(None)
-    }
-
-    async fn mark_admin_codex_import_job_running(
-        &self,
-        _job_id: &str,
-        _updated_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn mark_admin_codex_import_job_item_running(
-        &self,
-        _job_id: &str,
-        _item_index: usize,
-        _updated_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn complete_admin_codex_import_job_item(
-        &self,
-        _job_id: &str,
-        _result: AdminCodexImportJobItemResult,
-    ) -> anyhow::Result<Option<AdminCodexImportJobSummary>> {
-        Ok(None)
-    }
-
-    async fn fail_admin_codex_import_job(
-        &self,
-        _job_id: &str,
-        _error_message: &str,
-        _finished_at_ms: i64,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
 impl AdminKiroAccountStore for EmptyAdminKiroAccountStore {
     async fn list_admin_kiro_accounts(&self) -> anyhow::Result<Vec<AdminKiroAccount>> {
         Ok(Vec::new())
@@ -1243,7 +955,7 @@ impl AdminKiroAccountStore for EmptyAdminKiroAccountStore {
 /// Empty admin review queue store used by isolated unit tests.
 pub struct EmptyAdminReviewQueueStore;
 
-#[async_trait]
+
 impl AdminReviewQueueStore for EmptyAdminReviewQueueStore {
     async fn get_admin_token_request(
         &self,
@@ -1265,25 +977,7 @@ impl AdminReviewQueueStore for EmptyAdminReviewQueueStore {
         })
     }
 
-    async fn get_admin_account_contribution_request(
-        &self,
-        _request_id: &str,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        Ok(None)
-    }
 
-    async fn list_admin_account_contribution_requests(
-        &self,
-        query: AdminReviewQueueQuery,
-    ) -> anyhow::Result<AdminAccountContributionRequestsPage> {
-        Ok(AdminAccountContributionRequestsPage {
-            total: 0,
-            offset: query.offset,
-            limit: query.limit,
-            has_more: false,
-            requests: Vec::new(),
-        })
-    }
 
     async fn get_admin_sponsor_request(
         &self,
@@ -1308,7 +1002,7 @@ impl AdminReviewQueueStore for EmptyAdminReviewQueueStore {
     async fn issue_admin_token_request(
         &self,
         _request_id: &str,
-        _key: Option<NewAdminKey>,
+        _key: &NewAdminKey,
         _action: AdminReviewQueueAction,
     ) -> anyhow::Result<Option<AdminTokenRequest>> {
         Ok(None)
@@ -1322,45 +1016,9 @@ impl AdminReviewQueueStore for EmptyAdminReviewQueueStore {
         Ok(None)
     }
 
-    async fn issue_admin_account_contribution_request(
-        &self,
-        _request_id: &str,
-        _account: Option<NewAdminCodexAccount>,
-        _account_group: Option<NewAdminAccountGroup>,
-        _key: Option<NewAdminKey>,
-        _action: AdminReviewQueueAction,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        Ok(None)
-    }
 
-    async fn validate_admin_account_contribution_request(
-        &self,
-        _request_id: &str,
-        _account_id: Option<String>,
-        _id_token: String,
-        _access_token: String,
-        _refresh_token: String,
-        _action: AdminReviewQueueAction,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        Ok(None)
-    }
 
-    async fn fail_admin_account_contribution_request(
-        &self,
-        _request_id: &str,
-        _failure_reason: String,
-        _action: AdminReviewQueueAction,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        Ok(None)
-    }
 
-    async fn reject_admin_account_contribution_request(
-        &self,
-        _request_id: &str,
-        _action: AdminReviewQueueAction,
-    ) -> anyhow::Result<Option<AdminAccountContributionRequest>> {
-        Ok(None)
-    }
 
     async fn approve_admin_sponsor_request(
         &self,
@@ -1378,9 +1036,6 @@ impl AdminReviewQueueStore for EmptyAdminReviewQueueStore {
 /// Empty status store used by isolated unit tests.
 pub struct EmptyPublicStatusStore;
 
-#[async_trait]
+
 impl PublicStatusStore for EmptyPublicStatusStore {
-    async fn codex_rate_limit_status(&self) -> anyhow::Result<CodexRateLimitStatus> {
-        Ok(CodexRateLimitStatus::loading(DEFAULT_CODEX_STATUS_REFRESH_SECONDS))
-    }
 }

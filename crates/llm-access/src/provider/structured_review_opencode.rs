@@ -10,7 +10,7 @@ use std::{
 
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType},
-    store::{AdminRuntimeConfig, AuthenticatedKey, KEY_STATUS_ACTIVE, PROVIDER_OPENCODE},
+    store::{AdminRuntimeConfig, AuthenticatedKey},
     usage::UsageEvent,
 };
 use serde::Serialize;
@@ -154,13 +154,7 @@ async fn run<P: StructuredReviewPolicy>(
             .await
             .map_err(|_| "review_key_lookup_failed")?
             .ok_or("review_key_missing")?;
-        if admin.provider_type != PROVIDER_OPENCODE
-            || admin.status != KEY_STATUS_ACTIVE
-            || admin.public_visible
-            || admin.moderation_enabled
-            || admin.codex_full_request_logging_enabled
-            || admin.kiro_full_request_logging_enabled
-            || input.review_key.remaining_billable() <= 0
+        if !admin.is_opencode_reviewer() || input.review_key.remaining_billable() <= 0
         {
             return Err("review_key_invalid");
         }
@@ -270,13 +264,13 @@ async fn run<P: StructuredReviewPolicy>(
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
-        provider_type: ProviderType::Codex,
-        protocol_family: ProtocolFamily::OpenAi,
+        provider_type: ProviderType::Kiro,
+        protocol_family: ProtocolFamily::Anthropic,
         key_id: input.review_key.key_id,
         key_name: input.review_key.key_name,
         request_method: "POST".into(),
-        request_url: "/v1/responses".into(),
-        endpoint: "/v1/responses".into(),
+        request_url: "/internal/kiro-review".into(),
+        endpoint: "/internal/kiro-review".into(),
         model: Some(review_model().into()),
         mapped_model: Some(MODEL.into()),
         status_code: 200,

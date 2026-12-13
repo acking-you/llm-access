@@ -120,7 +120,7 @@ pub struct AdminAccountModelUsage {
     pub cost: Option<AdminUsageCost>,
 }
 
-/// Durable usage totals displayed on one Codex or Kiro account detail page.
+/// Durable usage totals displayed on the account detail page.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminAccountUsageSummary {
     /// False when a model still has unreconciled pre-migration credit history.
@@ -220,8 +220,8 @@ mod tests {
     #[test]
     fn calculates_separate_input_cached_and_output_costs() {
         let price = AdminModelTokenPrice {
-            provider_type: ProviderType::Codex,
-            model: "gpt-5.6-sol".to_string(),
+            provider_type: ProviderType::Kiro,
+            model: "claude-sonnet-4-6".to_string(),
             input_price_per_million_usd: 5.0,
             cached_input_price_per_million_usd: 0.5,
             cache_write_input_price_per_million_usd: 6.25,

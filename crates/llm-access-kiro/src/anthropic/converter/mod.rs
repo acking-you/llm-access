@@ -13,7 +13,7 @@
 mod convert;
 mod document;
 pub(crate) mod image;
-mod model;
+use llm_access_kiro_wire::model;
 mod normalize;
 mod replay;
 mod schema;

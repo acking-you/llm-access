@@ -4,12 +4,9 @@ use std::{
     time::Instant,
 };
 
-use async_trait::async_trait;
 use axum::http::StatusCode;
 use llm_access_core::{
-    store::{
-        AnthropicUpstreamChannelUsageDelta, AuthenticatedKey, CodexSessionSnapshot, ControlStore,
-    },
+    store::{AnthropicUpstreamChannelUsageDelta, AuthenticatedKey, ControlStore},
     usage::UsageEvent,
 };
 use llm_access_kiro::anthropic::stream::SseEvent;
@@ -21,38 +18,12 @@ pub(super) struct UsageCollector {
     state: Mutex<(UsageEvent, usize)>,
 }
 
-#[async_trait]
-impl ControlStore for UsageCollector {
-    async fn resolve_codex_identity_aliases(
-        &self,
-        proposed: &[llm_access_core::store::CodexIdentityAlias],
-    ) -> anyhow::Result<Vec<llm_access_core::store::CodexIdentityAlias>> {
-        self.inner.resolve_codex_identity_aliases(proposed).await
-    }
-    async fn load_codex_session_snapshots(&self) -> anyhow::Result<Vec<CodexSessionSnapshot>> {
-        self.inner.load_codex_session_snapshots().await
-    }
-    async fn save_codex_session_snapshots(
-        &self,
-        snapshots: &[CodexSessionSnapshot],
-    ) -> anyhow::Result<()> {
-        self.inner.save_codex_session_snapshots(snapshots).await
-    }
+impl llm_access_core::store::native::ControlStore for UsageCollector {
     async fn authenticate_bearer_secret(
         &self,
         secret: &str,
     ) -> anyhow::Result<Option<AuthenticatedKey>> {
         self.inner.authenticate_bearer_secret(secret).await
-    }
-    async fn record_codex_image_key_usage(
-        &self,
-        key: &str,
-        tokens: Option<u64>,
-        at: i64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .record_codex_image_key_usage(key, tokens, at)
-            .await
     }
     async fn record_anthropic_upstream_channel_usage(
         &self,
@@ -64,7 +35,8 @@ impl ControlStore for UsageCollector {
             .await
     }
     async fn apply_usage_rollup(&self, event: &UsageEvent) -> anyhow::Result<()> {
-        self.apply_usage_rollup_owned(event.clone()).await
+        llm_access_core::store::native::ControlStore::apply_usage_rollup_owned(self, event.clone())
+            .await
     }
     async fn apply_usage_rollup_owned(&self, mut event: UsageEvent) -> anyhow::Result<()> {
         let mut state = self.state.lock().expect("hosted usage lock");

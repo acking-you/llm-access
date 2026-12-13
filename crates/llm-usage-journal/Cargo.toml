@@ -8,18 +8,19 @@ publish = false
 workspace = true
 
 [dependencies]
+llm-usage-wire = { path = "../llm-usage-wire" }
 anyhow = { workspace = true }
 crc32c = "0.6"
 fs2 = "0.4.3"
-llm-access-core = { path = "../llm-access-core" }
-postcard = { version = "1.1", features = ["use-std"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+llm-access-core = { path = "../llm-access-core", default-features = false }
+postcard = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 zstd = "0.13"
 
 [dev-dependencies]
+tokio = { workspace = true }
 tempfile = "3"

@@ -2,16 +2,13 @@
 
 use std::{sync::Arc, time::Instant};
 
-use async_trait::async_trait;
 use llm_access_core::{
     rpm_limiter::{RpmLimitRejection, RpmLimiter},
     store::{AuthenticatedKey, ManagedAccountProvider, ManagedAccountRoute},
 };
 use llm_access_managed_protocol::{
     managed_auth::decode_route_credential,
-    provider::{
-        ManagedAccountPool, ManagedAccountPoolError, ManagedCredential, ManagedRequestLease,
-    },
+    provider::{ManagedAccountPoolError, ManagedCredential, ManagedRequestLease},
 };
 
 use crate::{
@@ -68,8 +65,8 @@ impl SharedManagedAccountPool {
     }
 }
 
-#[async_trait]
-impl ManagedAccountPool for SharedManagedAccountPool {
+
+impl llm_access_managed_protocol::provider::NativeManagedAccountPool for SharedManagedAccountPool {
     fn model_quota(
         &self,
         account_name: &str,

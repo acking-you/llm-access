@@ -1,11 +1,13 @@
 use serde_json::{Map, Value, json};
 
+#[cfg(test)]
+use crate::anthropic::sse::parse_sse_events;
 pub mod compatibility;
 pub mod request;
 
 use crate::anthropic::{
     schema::{Message, MessagesRequest},
-    sse::{SseEvent, encode_sse_event, parse_sse_events},
+    sse::{SseEvent, encode_sse_event},
 };
 
 /// A Responses tool cannot be represented by the Messages provider bridge.
@@ -523,7 +525,8 @@ fn data_uri_image(url: &str) -> anyhow::Result<Option<Value>> {
 pub struct AnthropicToResponses {
     error_policy: crate::error_policy::ErrorPolicy,
     usage_provenance: Option<crate::usage::UsageProvenanceHandle>,
-    buffer: Vec<u8>,
+    decoder: llm_access_support::sse::SseDecoder,
+    require_stop: bool,
     id: String,
     created_at: i64,
     model: String,
@@ -604,39 +607,51 @@ impl AnthropicToResponses {
     pub fn new(id: String, model: String) -> Self {
         Self {
             id,
+            decoder: llm_access_support::sse::SseDecoder::new(8 * 1024 * 1024),
             created_at: time::OffsetDateTime::now_utc().unix_timestamp(),
             model,
             ..Self::default()
         }
     }
 
+    pub(crate) fn require_message_stop(mut self, enabled: bool) -> Self {
+        self.require_stop = enabled;
+        self
+    }
+
+    pub(crate) fn terminal(&self) -> bool {
+        self.finished || self.failed
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.buffer.extend_from_slice(chunk);
+        if self.terminal() {
+            return Vec::new();
+        }
+        let Ok(events) = self.decoder.push(chunk) else {
+            return self.fail("invalid or oversized upstream SSE frame");
+        };
         let mut out = Vec::new();
-        if let Some(split) = self
-            .buffer
-            .windows(2)
-            .rposition(|window| window == b"\n\n")
-            .map(|index| index + 2)
-        {
-            let ready: Vec<u8> = self.buffer.drain(..split).collect();
-            for event in parse_sse_events(&ready) {
-                out.extend(self.render(&event));
+        for event in events {
+            out.extend(self.render(&event));
+            if self.terminal() {
+                break;
             }
         }
         out
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
-        let rest = std::mem::take(&mut self.buffer);
-        let mut out = Vec::new();
-        for event in parse_sse_events(&rest) {
-            out.extend(self.render(&event));
+        if self.terminal() {
+            return Vec::new();
         }
-        if self.started && !self.finished && !self.failed {
-            if self.has_deliverable_output() {
-                // grok-build retries a failed Responses stream. A text (or
-                // tool_use) turn that lost `message_stop` must complete.
+        let mut out = match self.decoder.finish_event() {
+            Ok(Some(event)) => self.render(&event),
+            Ok(None) => Vec::new(),
+            Err(_) => return self.fail("invalid final upstream SSE frame"),
+        };
+        if !self.terminal() && (self.require_stop || self.started) {
+            if !self.require_stop && self.has_deliverable_output() {
+                // Grok Build replays failed requests, including tool calls.
                 out.extend(self.completed());
             } else {
                 out.extend(self.fail("upstream stream ended without completion"));
@@ -1334,7 +1349,9 @@ impl AnthropicToResponses {
             "type": "response.completed",
             "response": self.base_response("completed", self.final_output())
         })));
-        out.extend(emit_data(Value::String("[DONE]".into())));
+        if !self.require_stop {
+            out.extend(emit_data(Value::String("[DONE]".into())));
+        }
         out
     }
 
@@ -1347,7 +1364,9 @@ impl AnthropicToResponses {
             "type": "response.incomplete",
             "response": response
         })));
-        out.extend(emit_data(Value::String("[DONE]".into())));
+        if !self.require_stop {
+            out.extend(emit_data(Value::String("[DONE]".into())));
+        }
         out
     }
 
@@ -1473,7 +1492,9 @@ impl AnthropicToResponses {
             "type": "response.failed",
             "response": response
         }));
-        out.extend(emit_data(Value::String("[DONE]".into())));
+        if !self.require_stop {
+            out.extend(emit_data(Value::String("[DONE]".into())));
+        }
         out
     }
 
@@ -1600,7 +1621,11 @@ impl AnthropicToResponses {
                 .entry("sequence_number")
                 .or_insert_with(|| json!(self.next_seq()));
         }
-        emit_data(value)
+        if self.require_stop {
+            encode_sse_event(value["type"].as_str(), &value.to_string())
+        } else {
+            emit_data(value)
+        }
     }
 
     fn next_seq(&mut self) -> u64 {

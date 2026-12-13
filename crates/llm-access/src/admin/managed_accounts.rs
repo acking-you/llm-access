@@ -1,6 +1,6 @@
 //! Scoped account, key, and group administration for managed gateways.
 //!
-//! Cursor and Antigravity mount separate routers over shared policy stores.
+//! Managed account rules are scoped to the active provider.
 
 use llm_access_core::store::{ManagedAccountPatch, NewManagedAccount};
 #[cfg(feature = "cursor-providers")]
@@ -133,46 +133,6 @@ pub(super) fn router(state: ManagedAccountAdminState) -> axum::Router {
         .with_state(state)
 }
 
-/// Antigravity account administration uses the same shared account policy,
-/// proxy, concurrency, and usage records as Cursor while keeping a distinct
-/// operator-facing route namespace.
-pub(super) fn antigravity_router(state: ManagedAccountAdminState) -> axum::Router {
-    axum::Router::new()
-        .route("/admin/antigravity-gateway/keys", axum::routing::get(list_keys).post(create_key))
-        .route(
-            "/admin/antigravity-gateway/keys/{key_id}",
-            axum::routing::patch(patch_key).delete(delete_key),
-        )
-        .route(
-            "/admin/antigravity-gateway/account-groups",
-            axum::routing::get(list_account_groups).post(create_account_group),
-        )
-        .route(
-            "/admin/antigravity-gateway/account-group-options",
-            axum::routing::get(list_account_group_options),
-        )
-        .route(
-            "/admin/antigravity-gateway/account-groups/{group_id}",
-            axum::routing::patch(patch_account_group).delete(delete_account_group),
-        )
-        .route(
-            "/admin/antigravity-gateway/accounts",
-            axum::routing::get(list_accounts).post(create_account),
-        )
-        .route(
-            "/admin/antigravity-gateway/accounts/{name}",
-            axum::routing::patch(patch_account).delete(delete_account),
-        )
-        .route(
-            "/admin/antigravity-gateway/accounts/{name}/usage-rollup",
-            axum::routing::get(get_account_usage),
-        )
-        .route(
-            "/admin/antigravity-gateway/accounts/{name}/refresh-upstream",
-            axum::routing::post(refresh_account_upstream),
-        )
-        .with_state(state)
-}
 
 /// OpenCode uses the shared key, account, group, proxy and usage controls.
 pub(super) fn opencode_router(state: ManagedAccountAdminState) -> axum::Router {
@@ -268,7 +228,7 @@ async fn create_key(
     {
         return response.into_response();
     }
-    if let Err(response) = validate_codex_request_limit_inputs(
+    if let Err(response) = validate_request_limit_inputs(
         request.request_max_concurrency,
         request.request_min_start_interval_ms,
     ) {
@@ -284,8 +244,7 @@ async fn create_key(
         kiro_claude_auto_approve_enabled: false,
         kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: request.cursor_cache_hit_rate_bps,
         reasoning_effort: request.reasoning_effort.unwrap_or_default(),
         reasoning_mode: request.reasoning_mode,
@@ -552,9 +511,6 @@ async fn create_account(
         return response.into_response();
     }
     let mut request = request;
-    if state.scope() == crate::AccountScope::Antigravity {
-        request.upstream_provider = Some("antigravity".into());
-    }
     if state.scope() == crate::AccountScope::Opencode {
         request.upstream_provider = Some("opencode".into());
     }
@@ -700,6 +656,7 @@ async fn get_account_usage(
     .await
 }
 
+#[cfg(feature="cursor-providers")]
 async fn refresh_account_upstream(
     State(state): State<ManagedAccountAdminState>,
     headers: HeaderMap,
@@ -812,23 +769,15 @@ fn normalize_key_patch_for_managed(
     mut request: PatchLlmGatewayKeyRequest,
 ) -> Result<AdminKeyPatch, AdminHttpError> {
     // Managed gateways share key route, quota, limits, moderation, and full
-    // request logging fields. Other Codex/Kiro-only switches are intentionally
+    // request logging fields. Kiro-specific switches are intentionally
     // ignored instead of creating a parallel key schema for this adapter.
-    request.codex_fallback = None;
+    request.fallback = None;
     request.public_visible = None;
     request.preferred_pool_strategy = None;
     request.kiro_anthropic_upstream_pool_mode = None;
     request.model_name_map = None;
     request.kiro_model_group_preferences = None;
     request.kiro_model_channel_preferences = None;
-    request.codex_fast_enabled = None;
-    request.codex_fast_mode = None;
-    request.codex_responses_lite_enabled = None;
-    request.codex_strip_encrypted_content = None;
-    request.codex_strict_session_rejection_enabled = None;
-    request.codex_image_generation_enabled = None;
-    request.codex_image_standalone_generation_enabled = None;
-    request.codex_image_direct_generation_enabled = None;
     request.kiro_request_validation_enabled = None;
     request.kiro_cache_estimation_enabled = None;
     request.kiro_zero_cache_debug_enabled = None;
@@ -965,7 +914,7 @@ fn validate_account_limits(
     min_start_interval_ms: Option<u64>,
     rpm_limit: Option<u64>,
 ) -> Result<(), AdminHttpError> {
-    validate_codex_request_limit_inputs(max_concurrency, min_start_interval_ms)?;
+    validate_request_limit_inputs(max_concurrency, min_start_interval_ms)?;
     if let Some(rpm_limit) = rpm_limit {
         validate_rpm_limit("request_rpm_limit", rpm_limit)?;
     }
@@ -975,7 +924,7 @@ fn validate_account_limits(
 fn normalize_upstream(value: &str) -> Result<core_store::ManagedAccountProvider, AdminHttpError> {
     core_store::ManagedAccountProvider::from_storage_str(value).ok_or_else(|| {
         bad_request(
-            "upstream_provider must be one of: cursor, grok, grok_bot, antigravity, opencode",
+            "upstream_provider must be one of: cursor, grok, opencode",
         )
     })
 }
@@ -1377,14 +1326,12 @@ mod tests {
     #[test]
     fn key_patch_preserves_full_request_logging_toggle() {
         let request = serde_json::from_value::<PatchLlmGatewayKeyRequest>(serde_json::json!({
-            "codex_full_request_logging_enabled": true,
-            "codex_fast_enabled": true
+            "full_request_logging_enabled": true
         }))
         .expect("request");
         let patch = normalize_key_patch_for_managed(request).expect("Cursor key patch");
 
-        assert_eq!(patch.codex_full_request_logging_enabled, Some(true));
-        assert_eq!(patch.codex_fast_enabled, None);
+        assert_eq!(patch.full_request_logging_enabled, Some(true));
     }
 
     #[test]
@@ -1422,10 +1369,9 @@ mod tests {
                 .expect("valid reset test fixture");
             assert_eq!(patch.auto_reset_rate_limit_threshold_percent, Some(threshold));
         }
-        for provider in [
-            core_store::ManagedAccountProvider::Cursor,
-            core_store::ManagedAccountProvider::GrokBot,
-        ] {
+        {
+            let provider = core_store::ManagedAccountProvider::Cursor;
+
             let request =
                 serde_json::from_value(serde_json::json!({"auto_reset_rate_limit_enabled":true}))
                     .expect("valid reset test fixture");

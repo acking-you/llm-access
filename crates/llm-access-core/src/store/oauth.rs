@@ -3,34 +3,23 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Public client registration used by Codex CLI OAuth.
-pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 /// Upstream login protocol. Kiro is intentionally outside this registry.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OAuthProvider {
-    /// ChatGPT / Codex.
-    Codex,
     /// Cursor Desktop.
     Cursor,
     /// Grok Build.
     Grok,
-    /// Grok Bot browser pairing, including accounts with linked Grok usage.
-    GrokBot,
-    /// Google Antigravity Cloud Code OAuth.
-    Antigravity,
 }
 
 impl OAuthProvider {
     /// Stable storage and HTTP name.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Codex => "codex",
             Self::Cursor => "cursor",
             Self::Grok => "grok",
-            Self::GrokBot => "grok_bot",
-            Self::Antigravity => "antigravity",
         }
     }
 }

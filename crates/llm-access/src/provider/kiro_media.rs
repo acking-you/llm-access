@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use async_trait::async_trait;
+
 use base64::Engine as _;
 use llm_access_kiro::anthropic::types::MessagesRequest;
 
@@ -31,7 +31,7 @@ impl std::fmt::Display for KiroRemoteMediaResolutionError {
         formatter.write_str(&self.message)
     }
 }
-#[async_trait]
+
 impl KiroRemoteMediaFetcher for ReqwestKiroRemoteMediaFetcher {
     async fn fetch(
         &self,
@@ -43,7 +43,7 @@ impl KiroRemoteMediaFetcher for ReqwestKiroRemoteMediaFetcher {
             KiroRemoteMediaKind::Image => KIRO_REMOTE_IMAGE_MAX_BYTES,
             KiroRemoteMediaKind::Document => KIRO_REMOTE_DOCUMENT_MAX_BYTES,
         };
-        let response = self
+        let mut response = self
             .client
             .get(url.clone())
             .header(reqwest::header::ACCEPT, kiro_remote_media_accept_header(request.kind))
@@ -72,21 +72,25 @@ impl KiroRemoteMediaFetcher for ReqwestKiroRemoteMediaFetcher {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(normalize_media_type);
-        let bytes = response.bytes().await.map_err(|err| {
+        // Compressed and chunked responses can omit their decoded length.
+        // Bound what we retain even if the peer never finishes sending.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|err| {
             KiroRemoteMediaResolutionError::new(format!("failed to read URL source body: {err}"))
-        })?;
-        if bytes.len() > max_bytes {
-            return Err(KiroRemoteMediaResolutionError::new(format!(
-                "URL source exceeds {} byte limit",
-                max_bytes
-            )));
+        })? {
+            if chunk.len() > max_bytes - bytes.len() {
+                return Err(KiroRemoteMediaResolutionError::new(format!(
+                    "URL source exceeds {max_bytes} byte limit"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
         }
         if bytes.is_empty() {
             return Err(KiroRemoteMediaResolutionError::new("URL source body is empty"));
         }
         Ok(ResolvedKiroRemoteMedia {
             media_type,
-            bytes,
+            bytes: bytes.into(),
         })
     }
 }
@@ -211,7 +215,7 @@ fn is_kiro_remote_media_source_block(item: &serde_json::Value) -> bool {
 }
 pub async fn resolve_kiro_remote_media_sources_with_fetcher(
     payload: &mut MessagesRequest,
-    fetcher: &(dyn KiroRemoteMediaFetcher + Sync),
+    fetcher: &impl KiroRemoteMediaFetcher,
 ) -> Result<(), KiroRemoteMediaResolutionError> {
     for (message_index, message) in payload.messages.iter_mut().enumerate() {
         if message.role != "user" {

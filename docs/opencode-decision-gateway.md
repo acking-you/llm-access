@@ -19,23 +19,15 @@ estimate, not a guarantee about future upstream billing. See the official
 
 ## Review routing
 
-Set `review_opencode_key_id` on the existing Codex review key to an active,
-private OpenCode key with moderation and both full-request logging switches
-disabled. Only Kiro Thinking Guard uses this first node. A valid answer is
-mapped into the existing four outcomes and passed through the same typed policy
-finalizer. Jev does not supply an explanatory rationale; the gateway records
-that fact instead of inventing one. Failure, timeout, missing usage correlation,
-or invalid output proceeds to `review_kiro_key_id`, then the previous Codex
-review graph. Codex content review remains on its existing policy path.
+The optional `fallback.review_opencode_key_id` on the private Kiro review key
+selects the first Thinking Guard reviewer. The linked key must pass the
+server’s eligibility checks. Set the global `kiro_review_key_id` to the Kiro
+key. Use the Kiro key editor to add, change or remove the OpenCode step.
 
-The operator console displays the Thinking Guard review chain separately from
-the source Key's inference fallback graph, both in the Key editor and in its
-route canvas. For a Kiro Key, it reads the currently configured shared Codex
-review Key and its review selectors; disabling Thinking Guard on that source
-Key disables the review chain. The display represents configuration, not a
-live availability check, and the reviewer is called only when the guard's rules
-match. The Codex review Key's canvas shows the same chain as a conditional
-preview; editing its inference graph does not change the review selectors.
+An explicit decision is final. An unavailable reviewer can advance to Kiro
+only under the configured review policy. A missing or invalid final decision
+blocks the request. Public errors do not include the private classifier input.
+
 
 The gateway makes up to three attempts on the same account for transient
 upstream failures before switching accounts, with at most ten upstream

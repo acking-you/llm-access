@@ -1,5 +1,5 @@
 //! Public-facing access and community contracts: public access/usage-lookup
-//! keys, account-contribution/sponsor views, public submission payloads, and
+//! keys, sponsorships, public submission payloads, and
 //! the admin-side review-queue request/page/query/action types.
 
 use serde::{Deserialize, Serialize};
@@ -58,20 +58,6 @@ pub struct PublicUsageLookupKey {
     pub last_used_at_ms: Option<i64>,
 }
 
-/// Public thank-you card for an approved account contribution.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicAccountContribution {
-    /// Request id.
-    pub request_id: String,
-    /// Imported account display name.
-    pub account_name: String,
-    /// Contributor-supplied message.
-    pub contributor_message: String,
-    /// Optional GitHub id.
-    pub github_id: Option<String>,
-    /// Approval/issuance timestamp.
-    pub processed_at_ms: Option<i64>,
-}
 
 /// Public thank-you card for an approved sponsor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,40 +97,6 @@ pub struct NewPublicTokenRequest {
     pub created_at_ms: i64,
 }
 
-/// New public Codex account contribution request after input normalization.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewPublicAccountContributionRequest {
-    /// Stable request id.
-    pub request_id: String,
-    /// Proposed account display name.
-    pub account_name: String,
-    /// Optional upstream account id.
-    pub account_id: Option<String>,
-    /// Upstream id token.
-    pub id_token: String,
-    /// Upstream access token.
-    pub access_token: String,
-    /// Upstream refresh token.
-    pub refresh_token: String,
-    /// Requester email address.
-    pub requester_email: String,
-    /// Contributor message.
-    pub contributor_message: String,
-    /// Optional GitHub id.
-    pub github_id: Option<String>,
-    /// Optional frontend page URL.
-    pub frontend_page_url: Option<String>,
-    /// Whether this contribution should be shown on the public thank-you wall.
-    pub show_on_public_wall: bool,
-    /// Normalized client fingerprint.
-    pub fingerprint: String,
-    /// Normalized client IP.
-    pub client_ip: String,
-    /// Client IP region when known.
-    pub ip_region: String,
-    /// Creation timestamp.
-    pub created_at_ms: i64,
-}
 
 /// New public sponsor request after input normalization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,67 +173,7 @@ pub struct AdminTokenRequestsPage {
     pub requests: Vec<AdminTokenRequest>,
 }
 
-/// Admin-facing projection of one account contribution request.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AdminAccountContributionRequest {
-    /// Stable request id.
-    pub request_id: String,
-    /// Proposed account display name.
-    pub account_name: String,
-    /// Optional upstream account id.
-    pub account_id: Option<String>,
-    /// Upstream id token.
-    pub id_token: String,
-    /// Upstream access token.
-    pub access_token: String,
-    /// Upstream refresh token.
-    pub refresh_token: String,
-    /// Requester email address.
-    pub requester_email: String,
-    /// Contributor message.
-    pub contributor_message: String,
-    /// Optional GitHub id.
-    pub github_id: Option<String>,
-    /// Optional frontend page URL.
-    pub frontend_page_url: Option<String>,
-    /// Request status.
-    pub status: String,
-    /// Normalized client IP.
-    pub client_ip: String,
-    /// Client IP region when known.
-    pub ip_region: String,
-    /// Optional admin note.
-    pub admin_note: Option<String>,
-    /// Optional failure reason.
-    pub failure_reason: Option<String>,
-    /// Imported account name after approval.
-    pub imported_account_name: Option<String>,
-    /// Issued key id after approval.
-    pub issued_key_id: Option<String>,
-    /// Issued key name after approval.
-    pub issued_key_name: Option<String>,
-    /// Creation timestamp in Unix milliseconds.
-    pub created_at: i64,
-    /// Update timestamp in Unix milliseconds.
-    pub updated_at: i64,
-    /// Processing timestamp in Unix milliseconds.
-    pub processed_at: Option<i64>,
-}
 
-/// Paginated admin response for account contribution requests.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AdminAccountContributionRequestsPage {
-    /// Total rows matching the filter.
-    pub total: usize,
-    /// Page offset.
-    pub offset: usize,
-    /// Page limit.
-    pub limit: usize,
-    /// Whether a later page exists.
-    pub has_more: bool,
-    /// Current page rows.
-    pub requests: Vec<AdminAccountContributionRequest>,
-}
 
 /// Admin-facing projection of one sponsor request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

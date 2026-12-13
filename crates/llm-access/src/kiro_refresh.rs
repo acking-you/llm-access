@@ -400,7 +400,6 @@ async fn ensure_context_for_route_with_profile_requirement(
                     last_refresh_at_ms: row.last_refresh_at_ms,
                     profile_arn: row.profile_arn,
                     user_id: row.user_id,
-                    account_id: row.account_id,
                 });
             }
         }
@@ -1284,7 +1283,6 @@ mod tests {
     };
     use llm_access_core::store::{
         EmptyProviderRouteStore, ProviderKiroAuthUpdate, ProviderKiroRoute, ProviderProxyConfig,
-        ProviderRouteStore,
     };
     use serde_json::json;
 
@@ -1293,22 +1291,7 @@ mod tests {
         updates: Mutex<Vec<ProviderKiroAuthUpdate>>,
     }
 
-    #[async_trait::async_trait]
-    impl llm_access_core::store::ProviderRouteStore for CaptureStore {
-        async fn resolve_codex_route(
-            &self,
-            _key: &llm_access_core::store::AuthenticatedKey,
-        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
-            Ok(None)
-        }
-
-        async fn resolve_codex_account_route(
-            &self,
-            _account_name: &str,
-        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
-            Ok(None)
-        }
-
+    impl llm_access_core::store::native::ProviderRouteStore for CaptureStore {
         async fn resolve_kiro_route(
             &self,
             _key: &llm_access_core::store::AuthenticatedKey,
@@ -1321,13 +1304,6 @@ mod tests {
             update: ProviderKiroAuthUpdate,
         ) -> anyhow::Result<()> {
             self.updates.lock().expect("updates").push(update);
-            Ok(())
-        }
-
-        async fn save_codex_auth_update(
-            &self,
-            _update: llm_access_core::store::ProviderCodexAuthUpdate,
-        ) -> anyhow::Result<()> {
             Ok(())
         }
     }
@@ -1346,22 +1322,7 @@ mod tests {
         }
     }
 
-    #[async_trait::async_trait]
-    impl ProviderRouteStore for ReloadingCaptureStore {
-        async fn resolve_codex_route(
-            &self,
-            _key: &llm_access_core::store::AuthenticatedKey,
-        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
-            Ok(None)
-        }
-
-        async fn resolve_codex_account_route(
-            &self,
-            _account_name: &str,
-        ) -> anyhow::Result<Option<llm_access_core::store::ProviderCodexRoute>> {
-            Ok(None)
-        }
-
+    impl llm_access_core::store::native::ProviderRouteStore for ReloadingCaptureStore {
         async fn resolve_kiro_route(
             &self,
             _key: &llm_access_core::store::AuthenticatedKey,
@@ -1386,13 +1347,6 @@ mod tests {
             route.profile_arn.clone_from(&update.profile_arn);
             drop(route);
             self.updates.lock().expect("updates").push(update);
-            Ok(())
-        }
-
-        async fn save_codex_auth_update(
-            &self,
-            _update: llm_access_core::store::ProviderCodexAuthUpdate,
-        ) -> anyhow::Result<()> {
             Ok(())
         }
     }

@@ -162,7 +162,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     timing.stream_finish_ms.get_or_insert(latency_ms);
 
     let mut routing_diagnostics = serde_json::json!({
-        "protocol": match request.provider.as_deref() { Some("antigravity") => "antigravity-cloud-code", Some("grok_bot") => "grok-bot-inference", Some("grok") => "grok-build-responses", Some("opencode") => "opencode-system-one", _ => "cursor-agent-run" },
+        "protocol": match request.provider.as_deref() { Some("grok") => "grok-build-responses", Some("opencode") => "opencode-system-one", _ => "cursor-agent-run" },
         "session_id": request.session_id,
         "client_type": request.client_type,
         "effort": request.effort,
@@ -199,10 +199,8 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         routing_diagnostics["special_request_type"] = serde_json::Value::String(
             if trace.trigger == "moderation" {
                 "moderation_fallback_provider"
-            } else if trace.source_provider == "kiro" {
-                "kiro_key_fallback_provider"
             } else {
-                "codex_key_fallback_provider"
+                "kiro_key_fallback_provider"
             }
             .into(),
         );
@@ -224,7 +222,7 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         .as_ref()
         .and_then(|trace| trace.request_chain.as_ref());
     if let Some(chain) = shared_request {
-        routing_diagnostics["codex_request_chain"] =
+        routing_diagnostics["kiro_request_chain"] =
             serde_json::to_value(chain).unwrap_or_default();
     }
     let mut event = UsageEvent {
@@ -239,7 +237,6 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
             .unwrap_or(0),
         provider_type: match request.provider.as_deref() {
-            Some("antigravity") => ProviderType::Antigravity,
             Some("opencode") => ProviderType::Opencode,
             _ => ProviderType::Cursor,
         },
@@ -321,7 +318,7 @@ mod tests {
 
     #[test]
     fn managed_account_failures_drop_request_bodies_before_completion_is_queued() {
-        for provider in ["cursor", "antigravity", "grok", "grok_bot"] {
+        for provider in ["cursor", "grok"] {
             let mut request = completed_request();
             request.provider = Some(provider.into());
             request.status = RequestStatus::Failed;
@@ -340,50 +337,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn antigravity_usage_and_account_rollups_keep_their_own_provider() {
-        let mut request = completed_request();
-        request.provider = Some("antigravity".into());
-        request.account_name = Some("ag-fixture".into());
-        request.mapped_model = Some("gemini-3.1-pro-high".into());
-        request.usage_provenance = Some(llm_access_managed_protocol::usage::UsageProvenance {
-            input_tokens: Some(200_001),
-            output_tokens: Some(9),
-            cache_read_tokens: Some(100_000),
-            cache_write_tokens: Some(0),
-            ..Default::default()
-        });
-        let event = event_from_completed(&request).expect("event");
-        assert_eq!(event.provider_type, llm_access_core::provider::ProviderType::Antigravity);
-        let diagnostics: serde_json::Value = serde_json::from_str(
-            event
-                .routing_diagnostics_json
-                .as_deref()
-                .expect("diagnostics"),
-        )
-        .expect("json");
-        assert_eq!(diagnostics["protocol"], "antigravity-cloud-code");
-        let delta = llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&event)
-            .expect("delta");
-        assert_eq!(delta.provider_type, "antigravity");
-        assert_eq!(delta.pricing_tier, "long_context_standard");
-        assert_eq!(
-            (delta.input_uncached_tokens, delta.input_cached_tokens, delta.output_tokens),
-            (100_001, 100_000, 9)
-        );
-        request
-            .usage_provenance
-            .as_mut()
-            .expect("usage")
-            .input_tokens = Some(200_000);
-        let event = event_from_completed(&request).expect("event");
-        assert_eq!(
-            llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&event)
-                .expect("delta")
-                .pricing_tier,
-            "standard"
-        );
-    }
 
     #[test]
     fn admission_wait_is_visible_without_doubling_managed_total_latency() {
@@ -407,10 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn bot_account_rollup_preserves_cache_write_pricing_without_changing_key_quota() {
+    fn build_account_rollup_preserves_cache_write_pricing_without_changing_key_quota() {
         let mut request = completed_request();
-        request.provider = Some("grok_bot".into());
-        request.account_name = Some("bot-fixture".into());
+        request.provider = Some("grok".into());
+        request.account_name = Some("build-fixture".into());
         request.usage_provenance = Some(llm_access_managed_protocol::usage::UsageProvenance {
             input_tokens: Some(100),
             output_tokens: Some(9),
@@ -435,7 +388,7 @@ mod tests {
         );
         assert_eq!(delta.usage_missing_events, 0);
         let mut unrelated = event.clone();
-        unrelated.provider_type = llm_access_core::provider::ProviderType::Codex;
+        unrelated.provider_type = llm_access_core::provider::ProviderType::Kiro;
         let delta =
             llm_access_core::store::AccountModelUsageRollupDelta::from_usage_event(&unrelated)
                 .expect("other provider");
@@ -668,8 +621,8 @@ mod tests {
             source_usage_event_id: "llm-usage-source".into(),
             cursor_usage_event_id: "llm-usage-cursor".into(),
             review_id: "review-1".into(),
-            source_key_id: "codex-key".into(),
-            source_provider: "codex".into(),
+            source_key_id: "kiro-key".into(),
+            source_provider: "kiro".into(),
         });
         request.provider_usage_details = Some(serde_json::json!({
             "wire_format": "sse",
@@ -725,13 +678,13 @@ mod tests {
                 attempt: 1,
                 previous_usage_event_id: Some("primary-source".into()),
             }),
-            trigger: "codex_primary_error".into(),
+            trigger: "kiro_primary_error".into(),
             invocation_id: "invocation".into(),
             source_usage_event_id: "fallback-source".into(),
             cursor_usage_event_id: "provider-usage".into(),
             review_id: String::new(),
-            source_key_id: "codex-key".into(),
-            source_provider: "codex".into(),
+            source_key_id: "kiro-key".into(),
+            source_provider: "kiro".into(),
         });
         let event = event_from_completed(&request).expect("event");
         assert!(event.client_request_body_json.is_none());
@@ -740,7 +693,7 @@ mod tests {
         let diag: serde_json::Value =
             serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
                 .expect("json");
-        assert_eq!(diag["codex_request_chain"]["request_usage_event_id"], "primary-source");
+        assert_eq!(diag["kiro_request_chain"]["request_usage_event_id"], "primary-source");
     }
 
     fn completed_request() -> CompletedRequest {

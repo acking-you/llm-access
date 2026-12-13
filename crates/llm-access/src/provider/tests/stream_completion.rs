@@ -29,20 +29,18 @@ async fn consume(
     endpoint: &str,
     stop: Stop,
 ) -> UsageEvent {
-    let kiro = endpoint.contains("kiro");
     let request = if endpoint.ends_with("/responses") {
-        json!({"model":"gpt-5.5","stream":true,"input":[{"role":"user","content":"hello"}]})
+        json!({"model":"claude-sonnet-4-6","stream":true,"input":[{"role":"user","content":"hello"}]})
     } else {
-        json!({"model":if kiro {"claude-sonnet-4-6"} else {"gpt-5.5"},"stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hello"}]})
+        json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hello"}]})
     };
-    let secret = if kiro { "valid-secret" } else { "codex-secret" };
+    let secret = "valid-secret";
     let response = super::super::provider_entry(
         super::super::ProviderState::new(store.clone(), routes),
         Request::builder()
             .method("POST")
             .uri(endpoint)
             .header(header::AUTHORIZATION, format!("Bearer {secret}"))
-            .header("x-api-key", secret)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(request.to_string()))
             .expect("stream request"),
@@ -52,17 +50,12 @@ async fn consume(
     let mut body = response.into_body().into_data_stream();
     let terminal = if endpoint.ends_with("/responses") {
         "event: response.completed"
-    } else if endpoint.ends_with("/chat/completions") {
-        "data: [DONE]"
     } else {
         "event: message_stop"
     };
-    let before_terminal = if endpoint.ends_with("/chat/completions") {
-        "\"finish_reason\":\"stop\""
-    } else {
-        "event: message_delta"
-    };
+    let before_terminal = "event: message_delta";
     let mut observed_bytes = 0;
+    let mut frames = Vec::new();
     let mut reached_stop = false;
     while let Some(chunk) = tokio::time::timeout(Duration::from_secs(3), body.next())
         .await
@@ -70,6 +63,7 @@ async fn consume(
     {
         let chunk = chunk.expect("SSE chunk");
         observed_bytes += chunk.len() as i64;
+        if endpoint.ends_with("/responses"){frames.extend_from_slice(&chunk);}
         let text = String::from_utf8_lossy(&chunk);
         if (matches!(stop, Stop::AfterTerminal | Stop::DuringRecord) && text.contains(terminal))
             || (stop == Stop::BeforeTerminal && text.contains(before_terminal))
@@ -91,7 +85,7 @@ async fn consume(
             end = body.next() => {
                 // The consolidated stream owner may finish the client body
                 // while its single Usage write is still in progress.
-                assert!(kiro && end.is_none(), "write should be blocked: {end:?}");
+                assert!(end.is_none(), "write should be blocked: {end:?}");
                 tokio::time::timeout(Duration::from_secs(3), started.notified())
                     .await.expect("consolidated write started");
             },
@@ -111,6 +105,29 @@ async fn consume(
     let events = store.usage_events.lock().expect("usage");
     assert_eq!(events.len(), 1, "usage must be recorded once: {stop:?} {endpoint}");
     let event = events[0].clone();
+    if endpoint.ends_with("/responses") {
+        assert_eq!(event.endpoint, "/v1/responses");
+        assert_eq!(event.protocol_family, llm_access_core::provider::ProtocolFamily::OpenAi);
+        if stop == Stop::Exhaust {
+            let wire = std::str::from_utf8(&frames).expect("Responses SSE");
+            assert!(!wire.contains("[DONE]"));
+            let mut kinds = Vec::new();
+            for frame in wire
+                .split("\n\n")
+                .filter(|frame| frame.starts_with("event: "))
+            {
+                let (name, data) = frame.split_once("\ndata: ").expect("named SSE");
+                let value: serde_json::Value =
+                    serde_json::from_str(data).expect("valid Responses event");
+                assert_eq!(value["type"], &name[7..]);
+                assert_eq!(value["sequence_number"], kinds.len());
+                kinds.push(&name[7..]);
+            }
+            assert_eq!(kinds.first(), Some(&"response.created"));
+            assert!(kinds.contains(&"response.output_text.delta"));
+            assert_eq!(kinds.last(), Some(&"response.completed"));
+        }
+    }
     let completed = matches!(stop, Stop::Exhaust | Stop::AfterTerminal | Stop::DuringRecord);
     assert_eq!(event.stream.stream_completed_cleanly, Some(completed), "{stop:?} {endpoint}");
     assert_eq!(
@@ -118,7 +135,7 @@ async fn consume(
         Some(matches!(stop, Stop::Early | Stop::BeforeTerminal)),
         "{stop:?} {endpoint}"
     );
-    if kiro && matches!(stop, Stop::Early | Stop::BeforeTerminal) {
+    if matches!(stop, Stop::Early | Stop::BeforeTerminal) {
         assert_eq!(event.status_code, 499);
         assert_eq!(event.error_class.as_deref(), Some("downstream_disconnected"));
     }
@@ -172,50 +189,12 @@ async fn assert_drop_accounting(endpoint: &str, routes: Arc<dyn ProviderRouteSto
         }
     }
     if !endpoint.ends_with("/responses") {
-        // For Codex-to-Anthropic, response.completed has already been parsed,
-        // but its message_stop chunk has not yet been handed downstream.
         consume(Arc::new(RecordingControlStore::default()), routes, endpoint, Stop::BeforeTerminal)
             .await;
     }
 }
 
-#[tokio::test]
-async fn codex_stream_drop_classification_and_usage_match_full_consumption() {
-    let _env = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("Codex env");
-    let upstream = spawn_codex_test_upstream(
-        Arc::new(CapturedCodexUpstream::default()),
-        post(fake_codex_responses),
-    )
-    .await;
-    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
-    for endpoint in ["/v1/responses", "/v1/chat/completions", "/api/llm-gateway/v1/messages"] {
-        assert_drop_accounting(endpoint, static_codex_route_store()).await;
-    }
-    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
-}
 
-#[tokio::test]
-async fn codex_preflight_terminal_drop_records_success_with_usage() {
-    let _env = crate::CODEX_UPSTREAM_ENV_LOCK.lock().expect("Codex env");
-    let upstream = spawn_codex_test_upstream(Arc::new(CapturedCodexUpstream::default()), post(|| async {
-        Response::builder().header(header::CONTENT_TYPE,"text/event-stream").body(Body::from(format!(
-            "event: response.completed\ndata: {}\n\n", json!({"type":"response.completed","response":{
-                "id":"resp_1", "model":"gpt-5.5", "output":[], "usage":{"input_tokens":12,"output_tokens":3}
-            }})
-        ))).expect("terminal-only fixture")
-    })).await;
-    std::env::set_var("CODEX_UPSTREAM_BASE_URL", upstream);
-    let event = consume(
-        Arc::new(RecordingControlStore::default()),
-        static_codex_route_store(),
-        "/v1/responses",
-        Stop::AfterTerminal,
-    )
-    .await;
-    assert_eq!(event.output_tokens, 3);
-    assert_eq!(event.input_uncached_tokens, 12);
-    std::env::remove_var("CODEX_UPSTREAM_BASE_URL");
-}
 
 #[tokio::test]
 async fn kiro_stream_drop_classification_and_usage_match_full_consumption() {
@@ -223,63 +202,60 @@ async fn kiro_stream_drop_classification_and_usage_match_full_consumption() {
     let upstream = spawn_fake_kiro_upstream(Arc::new(CapturedKiroUpstream::default())).await;
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream);
     assert_drop_accounting("/api/kiro-gateway/v1/messages", static_kiro_route_store()).await;
+    assert_drop_accounting("/v1/responses", static_kiro_route_store()).await;
+    let store = Arc::new(RecordingControlStore::default());
+    for (endpoint, json, status) in [
+        (
+            "/api/kiro-gateway/v1/responses",
+            json!({"model":"claude-sonnet-4-6","store":false,"instructions":"Be concise","input":"hello","max_output_tokens":128}),
+            StatusCode::OK,
+        ),
+        (
+            "/api/llm-access/v1/responses",
+            json!({"model":"claude-sonnet-4-6","previous_response_id":"resp_prior","input":"hello"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = super::super::provider_entry(
+            super::super::ProviderState::new(store.clone(), static_kiro_route_store()),
+            Request::builder()
+                .method("POST")
+                .uri(endpoint)
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json.to_string()))
+                .expect("request"),
+        )
+        .await;
+        let actual = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("response body");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("Responses JSON");
+        assert_eq!(actual, status, "{value}");
+        if status.is_success() {
+            assert_eq!(value["object"], "response");
+            assert_eq!(value["status"], "completed");
+            assert!(value["id"]
+                .as_str()
+                .expect("response ID")
+                .starts_with("resp_"));
+            assert_eq!(value["output"][0]["content"][0]["text"], "hello back");
+            assert_eq!(value["usage"]["output_tokens"], 3);
+        } else {
+            assert_eq!(value["error"]["param"], "previous_response_id");
+        }
+    }
+    wait_for_usage_event_count(&store, 2).await;
+    let events = store.usage_events.lock().expect("events");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].endpoint, "/v1/responses");
+    assert!(events[0].output_tokens > 0);
+    assert_eq!(events[1].status_code, 400);
+    drop(events);
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
 }
 
-#[tokio::test]
-async fn explicit_stream_failure_is_not_hidden_by_a_prior_terminal_event() {
-    let store = Arc::new(RecordingControlStore::default());
-    let mut guard = super::super::CodexStreamRecordGuard {
-        prepared: llm_access_codex::request::prepare_gateway_request_from_bytes(
-            "/v1/responses",
-            "",
-            axum::http::Method::POST,
-            &HeaderMap::new(),
-            Bytes::from_static(br#"{"model":"gpt-5.5","stream":true,"input":"hello"}"#),
-            4096,
-        )
-        .expect("prepared request"),
-        key: store
-            .authenticate_bearer_secret("codex-secret")
-            .await
-            .expect("auth")
-            .expect("key"),
-        route: codex_route_for_account("codex-a", "upstream-token"),
-        control_store: store.clone(),
-        affinity_config: CodexAffinityRuntimeConfig::default(),
-        status: StatusCode::OK,
-        usage_meta: usage_meta_for_retry_test(),
-        usage_collector: llm_access_codex::response::SseUsageCollector::default(),
-        state: super::super::StreamRecordState::Pending,
-        record_committed: false,
-    };
-    guard.usage_collector.observe_event(&eventsource_stream::Event {
-        event: "response.completed".into(),
-        data: json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3}}}).to_string(),
-        ..Default::default()
-    });
-    guard.mark_completed();
-    guard.mark_upstream_failure(
-        StatusCode::BAD_GATEWAY,
-        "trailing transport failure",
-        &Bytes::new(),
-    );
-    drop(guard);
-    wait_for_usage_event_count(&store, 1).await;
-    let events = store.usage_events.lock().expect("usage");
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].status_code, 502);
-    assert_eq!(events[0].stream.stream_completed_cleanly, Some(false));
-    assert_eq!(events[0].stream.downstream_disconnect, Some(false));
-    let diagnostics: serde_json::Value = serde_json::from_str(
-        events[0]
-            .routing_diagnostics_json
-            .as_deref()
-            .expect("diagnostics"),
-    )
-    .expect("JSON");
-    assert_eq!(diagnostics["downstream_disconnect_reason"], "internal_stream_error");
-}
 
 #[tokio::test]
 async fn kiro_error_chunk_drop_records_upstream_failure_not_client_disconnect() {

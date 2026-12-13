@@ -134,8 +134,7 @@ async fn gateway_auth_decision_failures_and_disconnected_usage_are_recorded() {
         kiro_claude_auto_approve_enabled: false,
         kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
@@ -193,8 +192,7 @@ async fn gateway_auth_decision_failures_and_disconnected_usage_are_recorded() {
         kiro_claude_auto_approve_enabled: false,
         kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_fallback: Default::default(),
+        fallback: Default::default(),
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
@@ -213,7 +211,7 @@ async fn gateway_auth_decision_failures_and_disconnected_usage_are_recorded() {
 
     let review_key_id = format!("review-key-fixture-{suffix}");
     let review_secret = format!("review-secret-{suffix}");
-    let fallback = llm_access_core::store::CodexFallbackConfig {
+    let fallback = llm_access_core::store::FallbackConfig {
         review_opencode_key_id: Some(key_id.clone()),
         ..Default::default()
     };
@@ -222,8 +220,8 @@ async fn gateway_auth_decision_failures_and_disconnected_usage_are_recorded() {
         name: "test reviewer".into(),
         secret: review_secret.clone(),
         key_hash: format!("{:x}", Sha256::digest(review_secret.as_bytes())),
-        provider_type: "codex".into(),
-        protocol_family: "openai".into(),
+        provider_type: "kiro".into(),
+        protocol_family: "anthropic".into(),
         public_visible: false,
         quota_billable_limit: 1_000,
         request_max_concurrency: Some(1),
@@ -233,17 +231,27 @@ async fn gateway_auth_decision_failures_and_disconnected_usage_are_recorded() {
         kiro_claude_auto_approve_enabled: false,
         kiro_image_pruning_enabled: false,
         kiro_low_load_routing_enabled: true,
-        codex_strip_encrypted_content: false,
-        codex_fallback: fallback,
+        fallback,
         cursor_cache_hit_rate_bps: 0,
         reasoning_effort: Default::default(),
         reasoning_mode: Default::default(),
     })
     .await
     .expect("review key");
+    let reviewer = repo
+        .patch_admin_key(&review_key_id, AdminKeyPatch {
+            moderation_enabled: Some(false),
+            kiro_thinking_guard_enabled: Some(false),
+            updated_at_ms: 2,
+            ..Default::default()
+        })
+        .await
+        .expect("configure private Kiro reviewer")
+        .expect("reviewer");
+    assert!(reviewer.is_kiro_reviewer());
     let original_config = repo.get_admin_runtime_config().await.expect("config");
     let mut config = original_config.clone();
-    config.kiro_thinking_guard_codex_key_id = Some(review_key_id.clone());
+    config.kiro_review_key_id = Some(review_key_id.clone());
     config.global_request_rpm_limit = 5;
     repo.update_admin_runtime_config(config)
         .await

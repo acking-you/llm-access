@@ -9,8 +9,8 @@
 ## Design
 
 - [Architecture](architecture.md) maps the crates and React console.
-- [Fallback graphs](fallback-routing-graph.md) and [Codex routing](codex-identity-routing.md)
-  describe how a request reaches a provider.
+- [Kiro Responses](services.md#kiro-responses-api) describes JSON and event streams.
+- [Fallback graphs](fallback-routing-graph.md) cover account selection and retries.
 - [Kiro budgets](kiro-manual-credit-budgets.md) and [OpenCode decisions](opencode-decision-gateway.md)
   document policy boundaries.
 - [Usage journal recovery](usage-journal-recovery.md) covers durable accounting.

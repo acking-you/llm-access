@@ -1,19 +1,13 @@
 //! Atomic OAuth/account transitions; account policy and routing keys stay put.
 
 use anyhow::{bail, Context};
-use llm_access_core::store::{ManagedAccount, ManagedAccountStore, NewManagedAccount};
+use llm_access_core::store::{native::ManagedAccountStore, ManagedAccount, NewManagedAccount};
 use serde_json::{json, Value};
 use sqlx_core::{query::query, row::Row, transaction::Transaction};
 use sqlx_postgres::{PgRow, Postgres};
 
-use super::{
-    decode::decode_codex_account_settings,
-    proxy_support::resolve_provider_proxy_config_from_context, PostgresControlRepository,
-};
-use crate::{
-    local_dispatch_cache::TokenApply,
-    oauth::{OAuthBinding, OAuthCredential, OAuthProvider, OAuthSession},
-};
+use super::PostgresControlRepository;
+use crate::oauth::{OAuthBinding, OAuthCredential, OAuthProvider, OAuthSession};
 
 #[cfg(test)]
 #[path = "oauth_tests.rs"]
@@ -44,9 +38,7 @@ fn decode(row: &PgRow) -> anyhow::Result<OAuthSession> {
 impl PostgresControlRepository {
     fn oauth_scope(&self) -> &'static str {
         match self.managed_account_scope {
-            llm_access_core::store::AccountScope::All => "codex,cursor,grok,grok_bot,antigravity",
-            llm_access_core::store::AccountScope::Cursor => "cursor,grok,grok_bot",
-            llm_access_core::store::AccountScope::Antigravity => "antigravity",
+            llm_access_core::store::AccountScope::All | llm_access_core::store::AccountScope::Cursor => "cursor,grok",
             llm_access_core::store::AccountScope::Opencode => "",
         }
     }
@@ -61,21 +53,16 @@ impl PostgresControlRepository {
     }
 
     /// Look up the OAuth assigned to one exact routing-account key.
-    pub async fn oauth_account_binding(
-        &self,
-        name: &str,
-        codex: bool,
-    ) -> anyhow::Result<Option<OAuthSession>> {
+    pub async fn oauth_account_binding(&self, name: &str) -> anyhow::Result<Option<OAuthSession>> {
         let row = query(
-            "SELECT id::text, provider, COALESCE(codex_account_name, managed_account_name) AS \
+            "SELECT id::text, provider, managed_account_name AS \
              bound_name,
             last_account_name, status, metadata_json, checked_at_ms, last_error, revocation, \
              created_at_ms, updated_at_ms
-            FROM llm_oauth_sessions WHERE provider = ANY(string_to_array($3, ',')) AND (($2 AND \
-             codex_account_name = $1) OR (NOT $2 AND managed_account_name = $1))",
+            FROM llm_oauth_sessions WHERE provider = ANY(string_to_array($2, ','))
+            AND managed_account_name = $1",
         )
         .bind(name)
-        .bind(codex)
         .bind(self.oauth_scope())
         .fetch_optional(&self.client.pool)
         .await?;
@@ -87,12 +74,11 @@ impl PostgresControlRepository {
     pub async fn list_oauth_credentials(&self) -> anyhow::Result<Vec<OAuthCredential>> {
         query(
             "SELECT o.id::text, o.provider,
-                COALESCE(o.codex_account_name, o.managed_account_name) AS bound_name,
+                o.managed_account_name AS bound_name,
                 o.last_account_name, o.status, o.metadata_json, o.checked_at_ms, o.last_error,
                 o.revocation, o.created_at_ms, o.updated_at_ms,
-                COALESCE(c.auth_json, u.auth_json, o.auth_json)::text AS auth_json
+                COALESCE(u.auth_json, o.auth_json)::text AS auth_json
             FROM llm_oauth_sessions o
-            LEFT JOIN llm_codex_accounts c ON c.account_name = o.codex_account_name
             LEFT JOIN llm_managed_accounts u ON u.account_id = o.managed_account_name
             WHERE o.provider = ANY(string_to_array($1, ',')) ORDER BY o.created_at_ms DESC, o.id",
         )
@@ -113,7 +99,7 @@ impl PostgresControlRepository {
     /// Read the non-secret registry, including unbound and signed-out logins.
     pub async fn list_oauth_sessions(&self) -> anyhow::Result<Vec<OAuthSession>> {
         query(
-            "SELECT id::text, provider, COALESCE(codex_account_name, managed_account_name) AS \
+            "SELECT id::text, provider, managed_account_name AS \
              bound_name,
                 last_account_name, status, metadata_json, checked_at_ms, last_error, revocation,
                 created_at_ms, updated_at_ms FROM llm_oauth_sessions WHERE provider = \
@@ -131,12 +117,11 @@ impl PostgresControlRepository {
     pub async fn oauth_credential(&self, id: &str) -> anyhow::Result<OAuthCredential> {
         let row = query(
             "SELECT o.id::text, o.provider,
-                COALESCE(o.codex_account_name, o.managed_account_name) AS bound_name,
+                o.managed_account_name AS bound_name,
                 o.last_account_name, o.status, o.metadata_json, o.checked_at_ms, o.last_error,
                 o.revocation, o.created_at_ms, o.updated_at_ms,
-                COALESCE(c.auth_json, u.auth_json, o.auth_json)::text AS auth_json
+                COALESCE(u.auth_json, o.auth_json)::text AS auth_json
             FROM llm_oauth_sessions o
-            LEFT JOIN llm_codex_accounts c ON c.account_name = o.codex_account_name
             LEFT JOIN llm_managed_accounts u ON u.account_id = o.managed_account_name
             WHERE o.id = $1::uuid AND o.provider = ANY(string_to_array($2, ','))",
         )
@@ -147,32 +132,9 @@ impl PostgresControlRepository {
         .context("OAuth session not found")?;
         let session = decode(&row)?;
         let proxy = if let Some(binding) = &session.binding {
-            match binding.provider {
-                OAuthProvider::Codex => {
-                    let record = self
-                        .get_codex_account_row(&binding.account_name)
-                        .await?
-                        .context("bound Codex account is missing")?;
-                    let settings = decode_codex_account_settings(&record.settings_json)?;
-                    let context = self
-                        .load_provider_proxy_resolution_context(
-                            llm_access_core::store::PROVIDER_CODEX,
-                        )
-                        .await?;
-                    resolve_provider_proxy_config_from_context(
-                        &settings.proxy_mode,
-                        settings.proxy_config_id.as_deref(),
-                        &context,
-                    )?
-                },
-                OAuthProvider::Cursor
-                | OAuthProvider::Grok
-                | OAuthProvider::GrokBot
-                | OAuthProvider::Antigravity => self
-                    .get_managed_account_credential(&binding.account_name)
-                    .await?
-                    .and_then(|credential| credential.proxy),
-            }
+            self.get_managed_account_credential(&binding.account_name)
+                .await?
+                .and_then(|credential| credential.proxy)
         } else {
             None
         };
@@ -327,9 +289,7 @@ impl PostgresControlRepository {
             self.managed_account_scope.allows(account.upstream_provider),
             "account provider is outside this scope"
         );
-        if observed.session.provider == OAuthProvider::Codex
-            || observed.session.provider.as_str() != account.upstream_provider.as_storage_str()
-        {
+        if observed.session.provider.as_str() != account.upstream_provider.as_storage_str() {
             bail!("OAuth provider does not match routing account");
         }
         let mut tx = self.client.pool.begin().await?;
@@ -355,7 +315,7 @@ impl PostgresControlRepository {
         let locked_account = lock_oauth_account(&mut tx, old_id, self.oauth_scope()).await?;
         // Stable ordering makes simultaneous replacements of the same logins serialize.
         let rows = query(
-            "SELECT id::text, provider, COALESCE(codex_account_name, managed_account_name) AS \
+            "SELECT id::text, provider, managed_account_name AS \
              bound_name,
             last_account_name, status, metadata_json, checked_at_ms, last_error, revocation,
             created_at_ms, updated_at_ms, auth_json::text, account_status_before_logout FROM \
@@ -401,7 +361,7 @@ impl PostgresControlRepository {
             .context("target account is not locked")?
             .1;
         query(
-            "UPDATE llm_oauth_sessions SET codex_account_name = NULL, managed_account_name = NULL,
+            "UPDATE llm_oauth_sessions SET managed_account_name = NULL,
             auth_json = $2::jsonb, updated_at_ms = $3 WHERE id = $1::uuid",
         )
         .bind(old_id)
@@ -409,20 +369,18 @@ impl PostgresControlRepository {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let (codex_name, cursor_name) = binding_columns(binding);
         query(
-            "UPDATE llm_oauth_sessions SET codex_account_name = $2, managed_account_name = $3,
-            last_account_name = COALESCE($2, $3), auth_json = '{}'::jsonb, updated_at_ms = $4,
-            metadata_json = metadata_json || jsonb_build_object('bound_at_ms', $4::bigint)
+            "UPDATE llm_oauth_sessions SET managed_account_name = $2,
+            last_account_name = $2, auth_json = '{}'::jsonb, updated_at_ms = $3,
+            metadata_json = metadata_json || jsonb_build_object('bound_at_ms', $3::bigint)
             WHERE id = $1::uuid",
         )
         .bind(new_id)
-        .bind(codex_name)
-        .bind(cursor_name)
+        .bind(&binding.account_name)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let token_apply = write_bound_auth(
+        write_bound_auth(
             &mut tx,
             binding,
             &next_auth,
@@ -434,9 +392,6 @@ impl PostgresControlRepository {
         )
         .await?;
         tx.commit().await?;
-        self.apply_oauth_token(token_apply);
-        self.invalidate_oauth_account(binding, current, &next_auth)
-            .await;
         Ok(())
     }
 
@@ -451,7 +406,7 @@ impl PostgresControlRepository {
         let mut tx = self.client.pool.begin().await?;
         let locked_account = lock_oauth_account(&mut tx, id, self.oauth_scope()).await?;
         let row = query(
-            "SELECT id::text, provider, COALESCE(codex_account_name, managed_account_name) AS \
+            "SELECT id::text, provider, managed_account_name AS \
              bound_name,
             last_account_name, status, metadata_json, checked_at_ms, last_error, revocation,
             created_at_ms, updated_at_ms, auth_json::text FROM llm_oauth_sessions WHERE id = \
@@ -462,7 +417,6 @@ impl PostgresControlRepository {
         .await?;
         let session = decode(&row)?;
         verify_locked_binding(&session.binding, &locked_account)?;
-        let mut token_apply = None;
         if session.status == "signed_out" {
             credential.auth_json = "{}".into();
         } else if let Some(binding) = &session.binding {
@@ -472,17 +426,13 @@ impl PostgresControlRepository {
                 .1
                 .clone();
             query(
-                "UPDATE llm_oauth_sessions SET account_status_before_logout = CASE WHEN provider \
-                 = 'codex'
-                THEN (SELECT status FROM llm_codex_accounts WHERE account_name = $2)
-                ELSE (SELECT status FROM llm_managed_accounts WHERE account_id = $2) END WHERE id \
-                 = $1::uuid",
+                "UPDATE llm_oauth_sessions SET account_status_before_logout =
+                 (SELECT status FROM llm_managed_accounts WHERE account_id = $2) WHERE id = $1::uuid",
             )
             .bind(id)
             .bind(&binding.account_name)
             .execute(&mut *tx)
             .await?;
-            token_apply =
                 write_bound_auth(&mut tx, binding, "{}", &session.metadata, AuthWrite::Logout, now)
                     .await?;
         } else {
@@ -497,11 +447,6 @@ impl PostgresControlRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.apply_oauth_token(token_apply);
-        if let Some(binding) = &session.binding {
-            self.invalidate_oauth_account(binding, &credential.auth_json, "{}")
-                .await;
-        }
         credential.session = session;
         Ok(credential)
     }
@@ -543,15 +488,13 @@ impl PostgresControlRepository {
         let locked_account =
             lock_oauth_account(&mut tx, &observed.session.id, self.oauth_scope()).await?;
         let row = query(
-            "SELECT provider, status, codex_account_name, managed_account_name, auth_json::text
+            "SELECT provider, status, managed_account_name, auth_json::text
             FROM llm_oauth_sessions WHERE id = $1::uuid FOR UPDATE",
         )
         .bind(&observed.session.id)
         .fetch_one(&mut *tx)
         .await?;
-        let bound: Option<String> = row
-            .try_get::<Option<String>, _>("codex_account_name")?
-            .or(row.try_get("managed_account_name")?);
+        let bound: Option<String> = row.try_get("managed_account_name")?;
         if row.get::<String, _>("provider") != observed.session.provider.as_str()
             || row.get::<String, _>("status") != "active"
             || bound.as_deref()
@@ -564,7 +507,6 @@ impl PostgresControlRepository {
             bail!("OAuth changed during provider check");
         }
         verify_locked_binding(&observed.session.binding, &locked_account)?;
-        let mut token_apply = None;
         if let Some(binding) = &observed.session.binding {
             let current = &locked_account.as_ref().context("account is not locked")?.1;
             if serde_json::from_str::<Value>(current)?
@@ -573,7 +515,7 @@ impl PostgresControlRepository {
                 bail!("OAuth credentials changed during provider check");
             }
             if auth_json != observed.auth_json {
-                token_apply = write_bound_auth(
+                write_bound_auth(
                     &mut tx,
                     binding,
                     auth_json,
@@ -611,66 +553,10 @@ impl PostgresControlRepository {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        self.apply_oauth_token(token_apply);
-        if auth_json != observed.auth_json {
-            if let Some(binding) = &observed.session.binding {
-                self.invalidate_oauth_account(binding, &observed.auth_json, auth_json)
-                    .await;
-            }
-        }
         Ok(())
     }
-
-    fn apply_oauth_token(&self, update: Option<TokenApply>) {
-        // Publish the committed credential before any fallible follow-up read.
-        // This reuses the regular refresh apply path, including disabled-account
-        // removal and monotonic clocks, so a reload failure cannot retain old auth.
-        if let (Some(cache), Some(update)) = (self.local_dispatch(), update) {
-            cache.apply_token_update(update);
-        }
-    }
-
-    async fn invalidate_oauth_account(
-        &self,
-        binding: &OAuthBinding,
-        previous_auth: &str,
-        auth: &str,
-    ) {
-        if binding.provider == OAuthProvider::Codex {
-            let principals: Vec<String> = [previous_auth, auth]
-                .into_iter()
-                .filter_map(llm_access_core::store::codex_auth_principal_id)
-                .collect();
-            self.invalidate_codex_principal_cache(&principals).await;
-            self.store_cached_codex_rate_limit_status(None).await;
-            if let Some(cache) = self.request_cache.as_ref() {
-                if let Err(error) = cache.delete(&cache.codex_status_key()).await {
-                    tracing::warn!(%error, "OAuth change could not invalidate the cached Codex allowance");
-                }
-            }
-            if let Some(cache) = self.local_dispatch() {
-                if let Ok(Some(snapshot)) = self.load_codex_rate_limit_status_row().await {
-                    cache.apply_codex_rate_limit_status(snapshot);
-                }
-            }
-            self.apply_local_codex_account(&binding.account_name).await;
-            self.invalidate_account_cache("codex", &binding.account_name)
-                .await;
-            self.bump_dispatch_generation("codex").await;
-        }
-        // Cursor's admin-router mutation layer refreshes its immutable dispatch
-        // snapshot before returning success, as for existing account
-        // operations.
-    }
 }
 
-fn binding_columns(binding: &OAuthBinding) -> (Option<&str>, Option<&str>) {
-    if binding.provider == OAuthProvider::Codex {
-        (Some(&binding.account_name), None)
-    } else {
-        (None, Some(&binding.account_name))
-    }
-}
 
 /// Native imports and deletion triggers already lock the account before its
 /// OAuth row. Use the same order, then validate the binding after locking the
@@ -681,7 +567,7 @@ async fn lock_oauth_account(
     scope: &str,
 ) -> anyhow::Result<Option<(OAuthBinding, String)>> {
     let row = query(
-        "SELECT provider, COALESCE(codex_account_name, managed_account_name) AS name
+        "SELECT provider, managed_account_name AS name
         FROM llm_oauth_sessions WHERE id = $1::uuid AND provider = ANY(string_to_array($2, ','))",
     )
     .bind(id)
@@ -713,19 +599,7 @@ async fn lock_bound_auth(
     tx: &mut Transaction<'_, Postgres>,
     binding: &OAuthBinding,
 ) -> anyhow::Result<String> {
-    let row = match binding.provider {
-        OAuthProvider::Codex => {
-            query(
-                "SELECT auth_json::text FROM llm_codex_accounts WHERE account_name = $1 FOR UPDATE",
-            )
-            .bind(&binding.account_name)
-            .fetch_optional(&mut **tx)
-            .await?
-        },
-        OAuthProvider::Cursor
-        | OAuthProvider::Grok
-        | OAuthProvider::GrokBot
-        | OAuthProvider::Antigravity => {
+    let row =
             query(
                 "SELECT auth_json::text FROM llm_managed_accounts WHERE account_id = $1 AND \
                  upstream_provider = $2 FOR UPDATE",
@@ -734,8 +608,6 @@ async fn lock_bound_auth(
             .bind(binding.provider.as_str())
             .fetch_optional(&mut **tx)
             .await?
-        },
-    }
     .context("bound OAuth account is missing or has changed provider")?;
     Ok(row.try_get(0)?)
 }
@@ -753,7 +625,7 @@ async fn write_bound_auth(
     metadata: &Value,
     mode: AuthWrite,
     now: i64,
-) -> anyhow::Result<Option<TokenApply>> {
+) -> anyhow::Result<()> {
     let logout = matches!(mode, AuthWrite::Logout);
     let reactivate = matches!(mode, AuthWrite::Replace {
         reactivate: true
@@ -761,63 +633,6 @@ async fn write_bound_auth(
     let refresh = matches!(mode, AuthWrite::Refresh);
     let email = metadata.get("email").and_then(Value::as_str);
     let subject = metadata.get("subject").and_then(Value::as_str);
-    let account_id = metadata.get("account_id").and_then(Value::as_str);
-    match binding.provider {
-        OAuthProvider::Codex => {
-            if !refresh {
-                // Cached allowances belong to the displaced login. Keep every
-                // other account's buckets while this account awaits a new read.
-                query(
-                    "UPDATE llm_codex_status_cache SET snapshot_json = \
-                     jsonb_set(jsonb_set(snapshot_json,
-                    '{accounts}', COALESCE((SELECT jsonb_agg(item) FROM \
-                     jsonb_array_elements(snapshot_json->'accounts') item
-                        WHERE item->>'name' IS DISTINCT FROM $1), '[]'::jsonb)),
-                    '{buckets}', COALESCE((SELECT jsonb_agg(item) FROM \
-                     jsonb_array_elements(snapshot_json->'buckets') item
-                        WHERE item->>'account_name' IS DISTINCT FROM $1), '[]'::jsonb)) WHERE id = \
-                     'default'",
-                )
-                .bind(&binding.account_name)
-                .execute(&mut **tx)
-                .await?;
-            }
-            let row = query(
-                "UPDATE llm_codex_accounts SET auth_json = $2::jsonb,
-                account_id = CASE WHEN $5 OR $8 THEN account_id ELSE $3 END,
-                email = CASE WHEN $5 OR $8 THEN email ELSE $4 END,
-                status = CASE WHEN $5 THEN 'disabled' WHEN $6 THEN 'active' ELSE status END,
-                last_error = CASE WHEN $5 THEN 'OAuth signed out' ELSE NULL END,
-                last_refresh_at_ms = $7, updated_at_ms = $7 WHERE account_name = $1
-                RETURNING status, account_id, last_error",
-            )
-            .bind(&binding.account_name)
-            .bind(auth)
-            .bind(account_id)
-            .bind(email)
-            .bind(logout)
-            .bind(reactivate)
-            .bind(now)
-            .bind(refresh)
-            .fetch_one(&mut **tx)
-            .await?;
-            return Ok(Some(TokenApply {
-                provider: "codex",
-                account_name: binding.account_name.clone(),
-                auth_json: auth.to_owned(),
-                updated_at_ms: now,
-                status: row.try_get("status")?,
-                last_error: row.try_get("last_error")?,
-                last_refresh_at_ms: Some(now),
-                profile_arn: None,
-                user_id: None,
-                account_id: row.try_get("account_id")?,
-            }));
-        },
-        OAuthProvider::Cursor
-        | OAuthProvider::Grok
-        | OAuthProvider::GrokBot
-        | OAuthProvider::Antigravity => {
             query(
                 "UPDATE llm_managed_accounts SET auth_json = $2::jsonb,
                 user_id = CASE WHEN $5 OR $8 THEN user_id ELSE $3 END,
@@ -839,9 +654,7 @@ async fn write_bound_auth(
             .bind(refresh)
             .execute(&mut **tx)
             .await?;
-        },
-    }
-    Ok(None)
+    Ok(())
 }
 
 async fn insert_managed_oauth_account(

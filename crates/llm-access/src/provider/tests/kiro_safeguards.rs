@@ -90,7 +90,6 @@ async fn safeguards_real_verdicts_and_actual_usage_reach_json_and_sse() {
             let state = super::super::ProviderState::new(
                 store.clone(),
                 Arc::new(StaticRouteStore {
-                    codex_route: codex_route_for_account("codex-a", "token"),
                     kiro_route: route,
                 }),
             );
@@ -296,7 +295,6 @@ async fn installed_claude_auto_mode_accepts_and_blocks_gateway_verdicts() {
         let state = super::super::ProviderState::new(
             store.clone(),
             Arc::new(StaticMultiKiroRouteStore {
-                codex_route: codex_route_for_account("unused", "unused"),
                 kiro_routes: routes.to_vec(),
             }),
         );
@@ -650,7 +648,6 @@ async fn safeguards_pool_failover_keeps_actual_account_costs_and_exempts_rpm() {
             let state = super::super::ProviderState::new(
                 store.clone(),
                 Arc::new(StaticMultiKiroRouteStore {
-                    codex_route: codex_route_for_account("unused", "unused"),
                     kiro_routes: routes.to_vec(),
                 }),
             );
@@ -847,7 +844,6 @@ async fn opted_in_auto_mode_approves_each_tool_without_decision_calls() {
         let state = super::super::ProviderState::new(
             store.clone(),
             Arc::new(StaticRouteStore {
-                codex_route: codex_route_for_account("unused", "unused"),
                 kiro_route: route,
             }),
         );

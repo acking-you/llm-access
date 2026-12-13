@@ -267,10 +267,10 @@ pub(super) fn working_directory_from_body(body: &MessagesRequest) -> Option<Stri
 mod cache_tests {
     use super::*;
     #[test]
-    fn codex_sessions_and_messages_cache_keys_are_stable_and_tenant_scoped() {
+    fn responses_sessions_and_messages_cache_keys_are_stable_and_tenant_scoped() {
         let mut headers = HeaderMap::new();
-        headers.insert("session_id", "codex-session".parse().expect("valid test fixture"));
-        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("codex-session"));
+        headers.insert("session_id", "responses-session".parse().expect("valid test fixture"));
+        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("responses-session"));
         let request: MessagesRequest = serde_json::from_value(serde_json::json!({"model":"grok-4.6","messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"cache-session"})).expect("valid test fixture");
         let session = resolve_session_id(None, &request);
         assert!(!session.fallback);

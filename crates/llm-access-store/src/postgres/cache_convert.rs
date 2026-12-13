@@ -1,13 +1,11 @@
 //! Conversions between control-plane records and request-cache value types
-//! (authenticated keys, proxy configs, cached Codex/Kiro account views).
+//! (authenticated keys, proxy configs, cached Kiro account views).
 
-use anyhow::Context;
 use llm_access_core::store::{AuthenticatedKey, ProviderProxyConfig};
-use llm_access_kiro::cache_policy::{resolve_effective_kiro_cache_policy, KiroCachePolicy};
+pub(super) use llm_access_dispatch::effective_kiro_cache_policy_json;
 
 use super::{
-    decode::decode_codex_account_settings, json::non_negative_i64_to_u64,
-    proxy_support::resolve_provider_proxy_config_from_context, CodexRouteCandidateRow,
+    json::non_negative_i64_to_u64, proxy_support::resolve_provider_proxy_config_from_context,
     KiroCachedStatusParts, KiroRouteCandidateRow, ProviderProxyResolutionContext,
 };
 use crate::records::KeyBundle;
@@ -36,17 +34,14 @@ pub fn cached_authenticated_key_from_value(
         status: key.status.clone(),
         quota_billable_limit: key.quota_billable_limit,
         billable_tokens_used: key.billable_tokens_used,
-        codex_responses_lite_enabled: key.codex_responses_lite_enabled,
-        codex_strip_encrypted_content: key.codex_strip_encrypted_content,
-        codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
-        codex_account_rpm_exempt: key.codex_account_rpm_exempt,
+        full_request_logging_enabled: key.full_request_logging_enabled,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
         kiro_claude_auto_approve_enabled: key.kiro_claude_auto_approve_enabled,
         kiro_image_pruning_enabled: key.kiro_image_pruning_enabled,
         kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
         moderation_fallback_enabled: key.moderation_fallback_enabled,
-        codex_fallback: key.codex_fallback.clone(),
+        fallback: key.fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
         reasoning_effort: key.reasoning_effort,
         reasoning_mode: key.reasoning_mode,
@@ -72,17 +67,14 @@ pub fn cached_authenticated_key_from_bundle(
         status: bundle.key.status.clone(),
         quota_billable_limit: bundle.key.quota_billable_limit,
         billable_tokens_used: bundle.rollup.billable_tokens,
-        codex_responses_lite_enabled: bundle.route.codex_responses_lite_enabled,
-        codex_strip_encrypted_content: bundle.route.codex_strip_encrypted_content,
-        codex_full_request_logging_enabled: bundle.route.codex_full_request_logging_enabled,
-        codex_account_rpm_exempt: bundle.route.codex_account_rpm_exempt,
+        full_request_logging_enabled: bundle.route.full_request_logging_enabled,
         kiro_thinking_guard_enabled: bundle.route.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: bundle.route.kiro_context_compaction_enabled,
         kiro_claude_auto_approve_enabled: bundle.route.kiro_claude_auto_approve_enabled,
         kiro_image_pruning_enabled: bundle.route.kiro_image_pruning_enabled,
         kiro_low_load_routing_enabled: bundle.route.kiro_low_load_routing_enabled,
         moderation_fallback_enabled: bundle.route.moderation_fallback_enabled,
-        codex_fallback: bundle.route.codex_fallback.clone(),
+        fallback: bundle.route.fallback.clone(),
         cursor_cache_hit_rate_bps: bundle.route.cursor_cache_hit_rate_bps,
         reasoning_effort: bundle.route.reasoning_effort,
         reasoning_mode: bundle.route.reasoning_mode,
@@ -102,17 +94,14 @@ pub fn authenticated_key_from_cached(
         status: key.status,
         quota_billable_limit: key.quota_billable_limit,
         billable_tokens_used: key.billable_tokens_used,
-        codex_responses_lite_enabled: key.codex_responses_lite_enabled,
-        codex_strip_encrypted_content: key.codex_strip_encrypted_content,
-        codex_full_request_logging_enabled: key.codex_full_request_logging_enabled,
-        codex_account_rpm_exempt: key.codex_account_rpm_exempt,
+        full_request_logging_enabled: key.full_request_logging_enabled,
         kiro_thinking_guard_enabled: key.kiro_thinking_guard_enabled,
         kiro_context_compaction_enabled: key.kiro_context_compaction_enabled,
         kiro_claude_auto_approve_enabled: key.kiro_claude_auto_approve_enabled,
         kiro_image_pruning_enabled: key.kiro_image_pruning_enabled,
         kiro_low_load_routing_enabled: key.kiro_low_load_routing_enabled,
         moderation_fallback_enabled: key.moderation_fallback_enabled,
-        codex_fallback: key.codex_fallback.clone(),
+        fallback: key.fallback.clone(),
         cursor_cache_hit_rate_bps: key.cursor_cache_hit_rate_bps,
         reasoning_effort: key.reasoning_effort,
         reasoning_mode: key.reasoning_mode,
@@ -187,67 +176,16 @@ pub fn build_cached_kiro_account_view(
     })
 }
 
-pub fn cached_codex_account_view_from_row(
-    row: &CodexRouteCandidateRow,
-    generation: i64,
-    proxy_context: &ProviderProxyResolutionContext,
-) -> anyhow::Result<crate::request_cache::CachedCodexAccountView> {
-    let settings = decode_codex_account_settings(&row.settings_json)?;
-    let (proxy, routing_error) = resolve_account_proxy(
-        &settings.proxy_mode,
-        settings.proxy_config_id.as_deref(),
-        proxy_context,
-    );
-    Ok(crate::request_cache::CachedCodexAccountView {
-        account_name: row.account_name.clone(),
-        installation_id: row.installation_id.clone(),
-        account_id: row.account_id.clone(),
-        generation,
-        status: row.status.clone(),
-        map_gpt53_codex_to_spark: settings.map_gpt53_codex_to_spark,
-        auth_refresh_enabled: settings.auth_refresh_enabled,
-        default_environment: settings.default_environment.clone(),
-        session_capacity: settings.session_capacity,
-        auto_reset_rate_limit_enabled: settings.auto_reset_rate_limit_enabled,
-        auto_reset_rate_limit_threshold_percent: settings.auto_reset_rate_limit_threshold_percent,
-        route_weight_tier: settings.route_weight_tier.clone(),
-        request_max_concurrency: settings.request_max_concurrency,
-        request_min_start_interval_ms: settings.request_min_start_interval_ms,
-        request_rpm_limit: settings.request_rpm_limit,
-        codex_fast_enabled: settings.codex_fast_enabled,
-        codex_image_generation_enabled: settings.codex_image_generation_enabled,
-        codex_image_generation_max_concurrency: settings.codex_image_generation_max_concurrency,
-        last_refresh_at_ms: row.last_refresh_at_ms,
-        last_error: row.last_error.clone(),
-        routing_error,
-        access_token: row.access_token.clone(),
-        proxy: cached_proxy_from_option(proxy),
-    })
-}
 
-pub fn effective_kiro_cache_policy_json(
-    runtime_policy_json: &str,
-    override_json: Option<&str>,
-) -> anyhow::Result<String> {
-    let runtime_policy = serde_json::from_str::<KiroCachePolicy>(runtime_policy_json)
-        .context("parse runtime kiro cache policy")?;
-    let effective_policy = resolve_effective_kiro_cache_policy(&runtime_policy, override_json)
-        .context("resolve effective kiro cache policy")?;
-    serde_json::to_string(&effective_policy).context("serialize effective kiro cache policy")
-}
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use llm_access_core::store::{
-        default_proxy_bindings, KEY_STATUS_ACTIVE, PROVIDER_CODEX, PROVIDER_KIRO,
-    };
+    use llm_access_core::store::{default_proxy_bindings, KEY_STATUS_ACTIVE, PROVIDER_KIRO};
 
-    use super::{build_cached_kiro_account_view, cached_codex_account_view_from_row};
-    use crate::postgres::{
-        CodexRouteCandidateRow, KiroRouteCandidateRow, ProviderProxyResolutionContext,
-    };
+    use super::build_cached_kiro_account_view;
+    use crate::postgres::{KiroRouteCandidateRow, ProviderProxyResolutionContext};
 
     fn proxy_context(provider: &str) -> ProviderProxyResolutionContext {
         ProviderProxyResolutionContext {
@@ -282,33 +220,6 @@ mod tests {
         };
 
         let view = build_cached_kiro_account_view(&row, None, &proxy_context(PROVIDER_KIRO), 1)
-            .expect("invalid routing config should not abort the snapshot");
-
-        assert!(view.proxy.is_none());
-        assert!(view
-            .routing_error
-            .as_deref()
-            .is_some_and(|error| error.contains("missing-proxy")));
-    }
-
-    #[test]
-    fn codex_missing_fixed_proxy_keeps_account_fail_closed() {
-        let row = CodexRouteCandidateRow {
-            account_name: "codex-invalid-proxy".to_string(),
-            installation_id: "installation".to_string(),
-            account_id: None,
-            status: KEY_STATUS_ACTIVE.to_string(),
-            settings_json: serde_json::json!({
-                "proxy_mode": "fixed",
-                "proxy_config_id": "missing-proxy"
-            })
-            .to_string(),
-            last_refresh_at_ms: None,
-            last_error: None,
-            access_token: None,
-        };
-
-        let view = cached_codex_account_view_from_row(&row, 1, &proxy_context(PROVIDER_CODEX))
             .expect("invalid routing config should not abort the snapshot");
 
         assert!(view.proxy.is_none());

@@ -320,7 +320,7 @@ pub struct ModerationBannedSession {
     pub hit_key: String,
     /// Runtime ban key: `provider:key_id:session_id`.
     pub session_key: String,
-    /// Provider family that produced the ban (`kiro` or `codex`).
+    /// Provider family that produced the ban.
     pub provider: String,
     /// Authenticated key id at ban time.
     pub key_id: String,
@@ -390,7 +390,7 @@ pub struct NewModerationBannedSession {
     pub hit_key: String,
     /// Runtime ban key: `provider:key_id:session_id`.
     pub session_key: String,
-    /// Provider family (`kiro` or `codex`).
+    /// Provider family.
     pub provider: String,
     /// Authenticated key id.
     pub key_id: String,

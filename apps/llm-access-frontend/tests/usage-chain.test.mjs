@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
-const attempt = (n, status, extra = {}) => ({ id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { codex_request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
+const attempt = (n, status, extra = {}) => ({ provider_type: "kiro", id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
 
 test("main-chain 503 is pending until the linked fallback result is known", () => {
   const first = attempt(0, 503);
@@ -10,7 +10,7 @@ test("main-chain 503 is pending until the linked fallback result is known", () =
   assert.equal(final.tone, "success");
   assert.equal(final.eventId, "usage-1");
   assert.match(final.label, /Fallback 已完成/);
-  assert.equal(requestChainRole(first), "Codex 主链尝试");
+  assert.equal(requestChainRole(first), "Kiro 主链尝试");
   assert.equal(requestChainRole(attempt(2, 503)), "独立模型链 · 第 2 个目标");
 });
 
@@ -40,17 +40,17 @@ test("permalinks preserve exact IDs and bad diagnostics or missing IDs remain sa
   assert.equal(requestChainRole({}), "");
 });
 
-test("provider-side Usage is not mislabeled as the Codex primary attempt", () => {
+test("provider-side Usage is not mislabeled as the Kiro primary attempt", () => {
   const row = attempt(1, 200);
-  row.routing_diagnostics_json = { codex_request_chain: { chain_id: "chain", attempt: 1 }, special_request_type: "codex_key_fallback_provider" };
+  row.routing_diagnostics_json = { request_chain: { chain_id: "chain", attempt: 1 }, special_request_type: "kiro_key_fallback_provider" };
   assert.equal(requestChainRole(row), "独立模型链 · Provider 内部调用");
 });
 
 test("long primary chains follow each successor once and retain the request owner", async () => {
-  const row = n => ({ id: `p${n}`, status_code: n === 14 ? 200 : 503, routing_diagnostics_json: { codex_request_chain: { chain_id: "c", request_usage_event_id: "p0", attempt: n, previous_usage_event_id: n ? `p${n-1}` : null, attempt_usage_event_ids: [`p${n}`, `p${n+1}`, "unused"] } } });
+  const row = n => ({ id: `p${n}`, status_code: n === 14 ? 200 : 503, routing_diagnostics_json: { request_chain: { chain_id: "c", request_usage_event_id: "p0", attempt: n, previous_usage_event_id: n ? `p${n-1}` : null, attempt_usage_event_ids: [`p${n}`, `p${n+1}`, "unused"] } } });
   const calls = [];
   const first = row(0);
-  const rows = await loadRequestChain(first.routing_diagnostics_json.codex_request_chain, first, async id => {
+  const rows = await loadRequestChain(first.routing_diagnostics_json.request_chain, first, async id => {
     calls.push(id);
     const n = Number(id.slice(1));
     if (!Number.isFinite(n) || n > 14) throw new Error("unexecuted");
@@ -65,8 +65,8 @@ test("long primary chains follow each successor once and retain the request owne
 
 
 test("complete request exposes embedded attempts without fetching nonexistent Usage rows", async () => {
-  const row = { id: "root", status_code: 200, mapped_model: "gpt", routing_diagnostics_json: { codex_request_chain: { chain_id: "c", record_kind: "request", complete: true, request_usage_event_id: "root", attempts: [attempt(0, 401), attempt(1, 200)] } } };
-  const chain = row.routing_diagnostics_json.codex_request_chain;
+  const row = { id: "root", status_code: 200, mapped_model: "gpt", routing_diagnostics_json: { request_chain: { chain_id: "c", record_kind: "request", complete: true, request_usage_event_id: "root", attempts: [attempt(0, 401), attempt(1, 200)] } } };
+  const chain = row.routing_diagnostics_json.request_chain;
   const rows = await loadRequestChain(chain, row, async () => { assert.fail("embedded attempts must not be fetched"); });
   assert.equal(rows.length, 1);
   assert.equal(requestChainOutcome(rows).tone, "success");
@@ -85,7 +85,7 @@ test("Kiro request chains identify the native pool and incomplete outcomes", () 
   const row = { ...attempt(0, 502), provider_type: "kiro" };
   assert.equal(requestChainRole(row), "Kiro 主链尝试");
   assert.equal(requestChainRole({ ...row, provider_type: undefined, routing_diagnostics_json: { ...row.routing_diagnostics_json, kiro_key_route: { mode: "native_pool" } } }), "Kiro 主链尝试");
-  const incomplete = { ...row, status_code: 200, stream_completed_cleanly: false, routing_diagnostics_json: { codex_request_chain: { chain_id: "c", record_kind: "request", attempts: [row] } } };
+  const incomplete = { ...row, status_code: 200, stream_completed_cleanly: false, routing_diagnostics_json: { request_chain: { chain_id: "c", record_kind: "request", attempts: [row] } } };
   assert.equal(requestChainOutcome([incomplete]).tone, "danger");
 });
 
@@ -95,9 +95,9 @@ test("original Usage links prefer the persisted owner across flat and nested pro
   for (const fallback of [{ source_usage_event_id: "attempt", request_chain: chain }, { trace: { source_usage_event_id: "attempt", request_chain: chain } }]) {
     assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { moderation_fallback: fallback } }), "original");
   }
-  assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { codex_request_chain: chain, moderation_fallback: { source_usage_event_id: "not-persisted" } } }), "original");
+  assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { request_chain: chain, moderation_fallback: { source_usage_event_id: "not-persisted" } } }), "original");
   assert.equal(originalUsageId({ id: "provider", routing_diagnostics_json: { moderation_fallback: { source_usage_event_id: "legacy-source" } } }), "legacy-source");
-  const root = { id: "original", model: "claude-user-alias", mapped_model: "grok-4.7", routing_diagnostics_json: { codex_request_chain: chain, requested_model: "grok-4.7" } };
+  const root = { id: "original", model: "claude-user-alias", mapped_model: "grok-4.7", routing_diagnostics_json: { request_chain: chain, requested_model: "grok-4.7" } };
   assert.equal(originalUsageId(root), root.id);
   assert.equal(usageRequestedModel(root), "claude-user-alias");
   assert.equal(usageRequestedModel({ model: "claude-effective", routing_diagnostics_json: { requested_model: "claude-user-alias" } }), "claude-user-alias");

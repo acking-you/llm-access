@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-use async_trait::async_trait;
+
 use axum::response::IntoResponse;
 use llm_access_core::{store::ManagedAccountProvider, usage::ModerationFallbackTrace};
 
@@ -18,8 +18,8 @@ fn classify(event: &SseEvent) -> SsePreludeDecision {
 use crate::{
     monitor::{EndpointKind, MonitorHandle, RequestStatus},
     provider::{
-        ClaudeCodeAgentHeaders, ManagedAccountPool, ManagedAccountPoolError, ManagedCredential,
-        ManagedRequestContext, ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
+        ClaudeCodeAgentHeaders, ManagedAccountPoolError, ManagedCredential, ManagedRequestContext,
+        ManagedRequestLease, ManagedRequestMetadata, ManagedRouteMetadata,
     },
     server::telemetry::{RequestMonitorGuard, monitor_response_body},
 };
@@ -36,14 +36,12 @@ struct Pool {
     active_leases: Arc<AtomicUsize>,
 }
 
-#[async_trait]
-impl ManagedAccountPool for Pool {
+
+impl crate::provider::NativeManagedAccountPool for Pool {
     fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
         let name = match upstream {
             ManagedAccountProvider::Cursor => "cursor-a",
             ManagedAccountProvider::Grok => "grok-a",
-            ManagedAccountProvider::GrokBot => "grok-bot-a",
-            ManagedAccountProvider::Antigravity => "antigravity-a",
             ManagedAccountProvider::Opencode => "opencode-a",
         };
         vec![ManagedCredential {
@@ -53,7 +51,6 @@ impl ManagedAccountPool for Pool {
             access_token: "fixture".into(),
             refresh_token: None,
             api_key: None,
-            grok_bot_inference_renewal_credential: None,
             expires_at_ms: None,
             issuer: None,
             client_id: None,
@@ -117,7 +114,7 @@ fn managed(catalogs: &[(&str, &[&str])]) -> (ManagedRequestContext, Arc<AtomicUs
                 cursor_usage_event_id: "inner-usage".into(),
                 review_id: "review-id".into(),
                 source_key_id: "source-key".into(),
-                source_provider: "codex".into(),
+                source_provider: "kiro".into(),
             }),
             ..Default::default()
         },
@@ -164,7 +161,6 @@ impl Stub {
         let managed = ctx.managed_context.as_ref().unwrap();
         let upstream = match self.name {
             "cursor" => ManagedAccountProvider::Cursor,
-            "grok_bot" => ManagedAccountProvider::GrokBot,
             _ => ManagedAccountProvider::Grok,
         };
         let selected = managed
@@ -196,8 +192,8 @@ impl Stub {
     }
 }
 
-#[async_trait]
-impl Provider for Stub {
+
+impl crate::provider::NativeProvider for Stub {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -348,7 +344,6 @@ async fn heartbeats_never_split_sse_strings_or_escapes_after_commit() {
             let (managed, _) = both();
             let (monitor, _) = MonitorHandle::with_completion_channel();
             let state = Dispatch {
-                account_models: None,
                 active: Stub::provider(
                     "grok",
                     Response::new(Body::empty()),
@@ -834,7 +829,7 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                 json!({"model":"grok-4.6","stream":false,"input":[
                     {"role":"user","content":"run this tool"},
                     {"type":"reasoning","summary":[],"encrypted_content":"opaque-moderation-history"},
-                    {"type":"function_call_output","name":"automation_update","namespace":"codex_app","output":"Schedule changed."}
+                    {"type":"function_call_output","name":"automation_update","namespace":"client_app","output":"Schedule changed."}
                 ],"tools":[{"type":"namespace","name":"functions","tools":[{"type":"custom","name":"exec"}]}]})
             } else {
                 json!({"model":"grok-4.6","stream":false,"max_tokens":128,"messages":[{"role":"user","content":"run this tool"}],
@@ -1095,8 +1090,8 @@ struct ExhaustionPool {
     accounts: usize,
 }
 
-#[async_trait]
-impl ManagedAccountPool for ExhaustionPool {
+
+impl crate::provider::NativeManagedAccountPool for ExhaustionPool {
     fn candidates(&self, upstream: ManagedAccountProvider) -> Vec<ManagedCredential> {
         let template = self.inner.candidates(upstream).remove(0);
         (0..self.accounts)
@@ -1179,8 +1174,8 @@ impl ExhaustionProvider {
             .expect("bounded attempts")
     }
 }
-#[async_trait]
-impl Provider for ExhaustionProvider {
+
+impl crate::provider::NativeProvider for ExhaustionProvider {
     fn name(&self) -> &'static str {
         self.name
     }
@@ -1365,66 +1360,7 @@ async fn trusted_request_errors_skip_accounts_and_advance_transport_for_http_and
     }
 }
 
-#[tokio::test]
-async fn antigravity_exhausts_accounts_only_before_visible_output() {
-    for responses in [false, true] {
-        for late in [false, true] {
-            let (managed, leases) = exhaustion_context();
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let replies = (0..4).map(|_| prelude_rejection(responses, late)).collect();
-            let provider = Arc::new(ExhaustionProvider {
-                name: "antigravity",
-                upstream: ManagedAccountProvider::Antigravity,
-                calls: calls.clone(),
-                replies: Mutex::new(replies),
-            });
-            let (monitor, _) = MonitorHandle::with_completion_channel();
-            let reply = dispatch(
-                provider,
-                vec![],
-                "grok-4.6".into(),
-                context(managed, "antigravity", monitor),
-                request(responses),
-            )
-            .await;
-            let body = axum::body::to_bytes(reply.into_body(), usize::MAX)
-                .await
-                .expect("response body");
-            assert!(String::from_utf8_lossy(&body).contains("account quota exhausted"));
-            assert_eq!(calls.lock().expect("calls").len(), if late { 1 } else { 4 });
-            assert_eq!(leases.load(Ordering::SeqCst), 0);
-        }
-    }
-}
 
-#[tokio::test]
-async fn ordinary_requests_also_exhaust_the_account_pool() {
-    let (mut managed, _) = exhaustion_context();
-    managed.request_metadata.moderation_fallback = None;
-    assert_eq!(managed.account_failover_limit(ManagedAccountProvider::Antigravity), 3);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(ExhaustionProvider {
-        name: "antigravity",
-        upstream: ManagedAccountProvider::Antigravity,
-        calls: calls.clone(),
-        replies: Mutex::new(
-            (0..4)
-                .map(|_| json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota"))
-                .collect(),
-        ),
-    });
-    let (monitor, _) = MonitorHandle::with_completion_channel();
-    let reply = dispatch(
-        provider,
-        vec![],
-        "grok-4.6".into(),
-        context(managed, "antigravity", monitor),
-        request(true),
-    )
-    .await;
-    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(calls.lock().expect("calls").len(), 4);
-}
 
 #[tokio::test]
 async fn independent_chain_does_not_retry_after_visible_text() {
@@ -1499,8 +1435,8 @@ async fn thinking_is_live_and_account_leases_end_on_failure_completion_or_discon
                 },
             ));
             let provider = Arc::new(ExhaustionProvider {
-                name: "antigravity",
-                upstream: ManagedAccountProvider::Antigravity,
+                name: "grok",
+                upstream: ManagedAccountProvider::Grok,
                 calls: calls.clone(),
                 replies: Mutex::new(
                     [Response::builder()
@@ -1515,7 +1451,7 @@ async fn thinking_is_live_and_account_leases_end_on_failure_completion_or_discon
                 provider,
                 vec![],
                 "grok-4.6".into(),
-                context(managed, "antigravity", monitor.clone()),
+                context(managed, "grok", monitor.clone()),
                 request(responses),
             )
             .await;
@@ -1571,91 +1507,6 @@ async fn thinking_is_live_and_account_leases_end_on_failure_completion_or_discon
     }
 }
 
-#[tokio::test]
-async fn antigravity_only_retries_recoverable_http_errors_in_the_account_pool() {
-    for responses in [false, true] {
-        for (status, attempts) in [
-            (400, 1),
-            (401, 4),
-            (403, 1),
-            (404, 1),
-            (409, 1),
-            (413, 1),
-            (422, 1),
-            (429, 4),
-            (500, 4),
-            (502, 4),
-            (503, 4),
-            (504, 4),
-            (499, 1),
-        ] {
-            let (managed, leases) = exhaustion_context();
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let provider = Arc::new(ExhaustionProvider {
-                name: "antigravity",
-                upstream: ManagedAccountProvider::Antigravity,
-                calls: calls.clone(),
-                replies: Mutex::new(
-                    (0..4)
-                        .map(|_| {
-                            json_error(
-                                StatusCode::from_u16(status).unwrap(),
-                                "api_error",
-                                "Upstream response stream failed",
-                            )
-                        })
-                        .collect(),
-                ),
-            });
-            let (monitor, _) = MonitorHandle::with_completion_channel();
-            let reply = dispatch(
-                provider,
-                vec![],
-                "grok-4.6".into(),
-                context(managed, "antigravity", monitor),
-                request(responses),
-            )
-            .await;
-            assert_eq!(reply.status().as_u16(), status);
-            assert_eq!(calls.lock().unwrap().len(), attempts, "status {status}");
-            assert_eq!(leases.load(Ordering::SeqCst), 0);
-        }
-    }
-    let (managed, leases) = exhaustion_context();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let provider = Arc::new(ExhaustionProvider {
-        name: "antigravity",
-        upstream: ManagedAccountProvider::Antigravity,
-        calls: calls.clone(),
-        replies: Mutex::new(
-            [Response::builder()
-                .header("content-type", "text/event-stream")
-                .body(Body::from_stream(futures_util::stream::pending::<
-                    Result<Bytes, std::io::Error>,
-                >()))
-                .unwrap()]
-            .into(),
-        ),
-    });
-    let (monitor, _) = MonitorHandle::with_completion_channel();
-    let reply = dispatch(
-        provider,
-        vec![],
-        "grok-4.6".into(),
-        context(managed, "antigravity", monitor),
-        request(false),
-    )
-    .await;
-    drop(reply);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while leases.load(Ordering::SeqCst) != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(calls.lock().unwrap().len(), 1);
-}
 
 fn same_model(provider: Arc<dyn Provider>) -> Vec<crate::registry::FallbackRoute> {
     vec![crate::registry::FallbackRoute {
@@ -1664,57 +1515,6 @@ fn same_model(provider: Arc<dyn Provider>) -> Vec<crate::registry::FallbackRoute
     }]
 }
 
-#[tokio::test]
-async fn authorized_model_changing_third_hop_preserves_history_and_records_final_bot_account() {
-    for responses in [false, true] {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let (managed, leases) = managed(&[
-            ("cursor-a", &["grok-4.6"]),
-            ("grok-a", &["grok-4.6"]),
-            ("grok-bot-a", &["default"]),
-        ]);
-        let (monitor, mut completions) = MonitorHandle::with_completion_channel();
-        let ctx = context(managed, "cursor", monitor.clone());
-        let failure = || json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "quota");
-        let first = Stub::provider("cursor", failure(), &calls);
-        let second = Stub::provider("grok", failure(), &calls);
-        let bot = Stub::provider("grok_bot", Response::new(Body::from("bot success")), &calls);
-        let mut routes = same_model(second);
-        routes.push(crate::registry::FallbackRoute {
-            provider: bot,
-            model: "default".into(),
-        });
-        let response = dispatch(first, routes, "grok-4.6".into(), ctx, request(responses)).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let response = monitor_response_body(
-            response,
-            RequestMonitorGuard::new(Some(monitor), "request".into()),
-        );
-        assert_eq!(
-            axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap(),
-            "bot success"
-        );
-        let completed = completions.try_recv().unwrap();
-        assert_eq!(completed.provider.as_deref(), Some("grok_bot"));
-        assert_eq!(completed.account_name.as_deref(), Some("grok-bot-a"));
-        assert_eq!(completed.model.as_deref(), Some("grok-4.6"));
-        assert_eq!(completed.transport_attempts.len(), 2);
-        assert_eq!(completed.transport_attempts[1]["next_model"], "default");
-        assert_eq!(leases.load(Ordering::SeqCst), 0);
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        let mut expected = calls[0].body.clone();
-        expected["model"] = json!("default");
-        assert_eq!(calls[2].body, expected);
-        assert!(
-            calls
-                .iter()
-                .all(|call| call.review.as_deref() == Some("review-id"))
-        );
-    }
-}
 
 #[tokio::test]
 async fn compact_route_finishes_usage_after_checkpoint_validation() {

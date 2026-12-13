@@ -5,7 +5,7 @@ import { editableEntries, FALLBACK_SECRET, fieldError, fieldMetadata, KEYWORDS_K
 test("all editable fields have one group, including unknown future fields", () => {
   const config = { [FALLBACK_SECRET]: "fixture-key", moderation_fallback_api_key_configured: true, future_setting: 3 };
   assert.deepEqual(editableEntries(config).map(([key]) => key), [FALLBACK_SECRET, "future_setting"]);
-  for (const key of [FALLBACK_SECRET, "kiro_thinking_guard_refusal_response_en", "codex_client_version", "kiro_stream_idle_timeout_ms", "kiro_cache_snapshot_enabled", "usage_query_base_url", "future_setting"]) {
+  for (const key of [FALLBACK_SECRET, "kiro_thinking_guard_refusal_response_en", "kiro_review_key_id", "kiro_stream_idle_timeout_ms", "kiro_cache_snapshot_enabled", "usage_query_base_url", "future_setting"]) {
     assert.equal(SECTIONS.filter(section => section.id === sectionFor(key)).length, 1);
   }
   assert.equal(sectionFor("kiro_thinking_guard_refusal_response_en"), "review");
@@ -16,14 +16,14 @@ test("search supports Chinese, field keys, and multiple case-insensitive words",
   assert.equal(matchesSearch(FALLBACK_SECRET, "API key"), true);
   assert.equal(matchesSearch("kiro_stream_idle_timeout_ms", "kiro timeout"), true);
   assert.equal(matchesSearch(KEYWORDS_KEY, "提示词泄露"), true);
-  assert.equal(matchesSearch("codex_client_version", "流式"), false);
+  assert.equal(matchesSearch("kiro_review_key_id", "流式"), false);
   assert.equal(fieldMetadata(FALLBACK_SECRET).label, "Fallback API Key");
 });
 
 test("unrelated sparse edits do not resubmit secrets or read-only status flags", () => {
-  const source = { [FALLBACK_SECRET]: "fixture-key", moderation_fallback_api_key_configured: true, codex_client_version: "0.153.0" };
+  const source = { [FALLBACK_SECRET]: "fixture-key", moderation_fallback_api_key_configured: true, kiro_review_key_id: "0.153.0" };
   assert.deepEqual(settingsPatch(source, source), {});
-  assert.deepEqual(settingsPatch(source, { ...source, codex_client_version: "0.154.0" }), { codex_client_version: "0.154.0" });
+  assert.deepEqual(settingsPatch(source, { ...source, kiro_review_key_id: "0.154.0" }), { kiro_review_key_id: "0.154.0" });
   assert.deepEqual(settingsPatch(source, { ...source, [FALLBACK_SECRET]: "" }), { [FALLBACK_SECRET]: "" });
   assert.deepEqual(settingsPatch(source, { ...source, [FALLBACK_SECRET]: "new-fixture-key" }), { [FALLBACK_SECRET]: "new-fixture-key" });
 });
@@ -45,7 +45,6 @@ test("invalid numbers remain errors instead of silently becoming zero", () => {
   for (const value of ["", "abc", Number.NaN, Infinity, 1.5, 999, 300001]) assert.ok(fieldError(key, value, 90000));
   assert.equal(fieldError(key, 1000, 90000), null);
   assert.equal(fieldError(key, 300000, 90000), null);
-  assert.equal(fieldError("codex_usage_pre_subtraction_tokens", 0, 3560), null);
 });
 
 test("malformed JSON is rejected and structured JSON is accepted", () => {
@@ -55,11 +54,11 @@ test("malformed JSON is rejected and structured JSON is accepted", () => {
 
 test("ordered fallback targets preserve credentials on unrelated edits and validate each destination", () => {
   const key = "moderation_fallback_additional_targets";
-  const targets = ["gemini-3.8-flash-tiered", "claude-sonnet-4-6"].map(model => ({ provider_type: "antigravity", base_url: "http://127.0.0.1:19095", api_key: "fixture-secret", model }));
-  const source = { [key]: targets, codex_client_version: "old" };
+  const targets = ["grok-4.7", "claude-sonnet-4-6"].map(model => ({ provider_type: "cursor", base_url: "http://127.0.0.1:19095", api_key: "fixture-secret", model }));
+  const source = { [key]: targets, kiro_review_key_id: "old" };
   assert.equal(fieldError(key, targets, targets), null);
-  assert.deepEqual(settingsPatch(source, { ...source, codex_client_version: "new" }), { codex_client_version: "new" });
-  assert.deepEqual(settingsPatch(source, { ...source, [key]: [...targets].reverse() })[key].map(x => x.model), ["claude-sonnet-4-6", "gemini-3.8-flash-tiered"]);
+  assert.deepEqual(settingsPatch(source, { ...source, kiro_review_key_id: "new" }), { kiro_review_key_id: "new" });
+  assert.deepEqual(settingsPatch(source, { ...source, [key]: [...targets].reverse() })[key].map(x => x.model), ["claude-sonnet-4-6", "grok-4.7"]);
   for (const patch of [{ model: "" }, { api_key: "" }, { provider_type: "invalid" }, { base_url: "http://host/v1" }, { base_url: "http://user:pass@host" }]) {
     assert.ok(fieldError(key, [{ ...targets[0], ...patch }], targets));
   }

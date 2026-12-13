@@ -9,9 +9,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use llm_access_core::store::{
-    AdminCodexAccountStore, AdminConfigStore, ManagedAccountStore, PublicStatusStore,
-};
+use llm_access_core::store::ManagedAccountStore;
 use llm_access_store::{
     oauth::{OAuthCredential, OAuthProvider},
     postgres::PostgresControlRepository,
@@ -24,30 +22,6 @@ mod browser_session;
 /// Provider login metadata and public client registrations.
 pub mod provider;
 
-/// The gateway process responsible for applying a credential mutation.
-#[derive(Debug, Clone, Copy)]
-pub enum OAuthAdminPlane {
-    /// Main Codex gateway and its dispatch cache.
-    Codex,
-    /// Cursor/Grok gateway and its dispatch cache.
-    Cursor,
-    /// Antigravity gateway and its dispatch cache.
-    Antigravity,
-}
-
-impl OAuthAdminPlane {
-    fn accepts(self, provider: OAuthProvider) -> bool {
-        matches!(
-            (self, provider),
-            (Self::Codex, OAuthProvider::Codex)
-                | (
-                    Self::Cursor,
-                    OAuthProvider::Cursor | OAuthProvider::Grok | OAuthProvider::GrokBot
-                )
-                | (Self::Antigravity, OAuthProvider::Antigravity)
-        )
-    }
-}
 
 /// Internal response marker: the Cursor process must publish this account's
 /// committed credential change before returning the HTTP response.
@@ -67,22 +41,12 @@ fn changed_response(value: Value, credential: &OAuthCredential) -> Response {
 #[derive(Clone)]
 struct AdminState {
     repository: Arc<PostgresControlRepository>,
-    plane: OAuthAdminPlane,
     browser_sessions: browser_session::BrowserSessions,
 }
 
 /// Mount only the provider plane owned by this process.
-pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane) -> Router {
-    let prefix = match plane {
-        OAuthAdminPlane::Codex => "/admin/llm-gateway/oauth",
-        OAuthAdminPlane::Cursor => "/admin/cursor-gateway/oauth",
-        OAuthAdminPlane::Antigravity => "/admin/antigravity-gateway/oauth",
-    };
-    let account_path = if matches!(plane, OAuthAdminPlane::Antigravity) {
-        "/sessions/{id}/managed-account"
-    } else {
-        "/sessions/{id}/cursor-account"
-    };
+pub fn router(repository: Arc<PostgresControlRepository>) -> Router {
+    let prefix = "/admin/cursor-gateway/oauth";
     Router::new()
         .nest(
             prefix,
@@ -93,13 +57,11 @@ pub fn router(repository: Arc<PostgresControlRepository>, plane: OAuthAdminPlane
                 .route("/sessions/{id}/logout", post(logout))
                 .route("/sessions/{id}/replace", post(replace))
                 .route("/sessions/{id}/refresh", post(refresh))
-                .merge(inference_credential_routes())
-                .route(account_path, post(create_managed_account)),
+                .route("/sessions/{id}/cursor-account", post(create_managed_account)),
         )
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(AdminState {
             repository,
-            plane,
             browser_sessions: browser_session::BrowserSessions::default(),
         })
 }
@@ -136,9 +98,6 @@ impl AdminState {
             .oauth_credential(id)
             .await
             .map_err(|_| ApiError(StatusCode::NOT_FOUND, "OAuth session is unavailable"))?;
-        if !self.plane.accepts(credential.session.provider) {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "OAuth belongs to another gateway"));
-        }
         Ok(credential)
     }
 }
@@ -151,7 +110,7 @@ async fn binding(
     authorize(&headers)?;
     let session = state
         .repository
-        .oauth_account_binding(&name, matches!(state.plane, OAuthAdminPlane::Codex))
+        .oauth_account_binding(&name)
         .await
         .map_err(|_| ApiError(StatusCode::SERVICE_UNAVAILABLE, "OAuth registry is unavailable"))?;
     Ok(Json(json!({"session": session})))
@@ -170,34 +129,6 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
             )
         })?;
     let mut accounts = HashMap::new();
-    match state.plane {
-        OAuthAdminPlane::Codex => {
-            let inventory = state
-                .repository
-                .list_admin_codex_accounts()
-                .await
-                .map_err(|_| {
-                    ApiError(StatusCode::BAD_GATEWAY, "Cannot load Codex account inventory")
-                })?;
-            let status = state
-                .repository
-                .codex_rate_limit_status()
-                .await
-                .map_err(|_| {
-                    ApiError(StatusCode::BAD_GATEWAY, "Cannot load Codex account status")
-                })?;
-            for account in
-                crate::admin::apply_cached_codex_status_to_admin_accounts(inventory, Some(status))
-            {
-                accounts.insert(
-                    account.name.clone(),
-                    serde_json::to_value(account).map_err(|_| {
-                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Cannot encode account")
-                    })?,
-                );
-            }
-        },
-        OAuthAdminPlane::Cursor | OAuthAdminPlane::Antigravity => {
             for account in state
                 .repository
                 .list_managed_accounts()
@@ -206,6 +137,7 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                     ApiError(StatusCode::BAD_GATEWAY, "Cannot load managed account inventory")
                 })?
             {
+                if !llm_access_core::store::AccountScope::Cursor.allows(account.upstream_provider) {continue;}
                 accounts.insert(
                     account.name.clone(),
                     serde_json::to_value(account).map_err(|_| {
@@ -213,15 +145,12 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                     })?,
                 );
             }
-        },
-    }
     let mut sessions = Vec::new();
     for credential in credentials
         .into_iter()
-        .filter(|c| state.plane.accepts(c.session.provider))
     {
         let mut session = credential.session;
-        let identity = provider::credential_metadata(session.provider, &credential.auth_json)
+        let identity = provider::credential_metadata(&credential.auth_json)
             .map_err(|_| {
                 ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Cannot decode stored OAuth credential")
             })?;
@@ -253,13 +182,7 @@ async fn list(State(state): State<AdminState>, headers: HeaderMap) -> ApiResult 
                 // login's snapshot even if a reader still has it cached.
                 stamp >= bound_at && stamp > session.checked_at_ms.unwrap_or(0)
             }) {
-                session.metadata["quota"] = if session.provider == OAuthProvider::Codex {
-                    json!({"primary_remaining_percent": account["primary_remaining_percent"],
-                        "secondary_remaining_percent": account["secondary_remaining_percent"],
-                        "reset_credits_available": account["rate_limit_reset_credits_available"]})
-                } else {
-                    account["upstream_snapshot"].clone()
-                };
+                session.metadata["quota"] = account["upstream_snapshot"].clone();
                 session.checked_at_ms = stamp;
             }
             for key in ["email", "account_id", "plan_type"] {
@@ -286,36 +209,15 @@ struct LoginRequest {
 async fn login(
     State(state): State<AdminState>,
     headers: HeaderMap,
-    Json(mut request): Json<LoginRequest>,
+    Json(request): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
     authorize(&headers)?;
     uuid(&request.id)?;
-    if !state.plane.accepts(request.provider) {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "Wrong OAuth gateway"));
-    }
-    let metadata = provider::credential_metadata(request.provider, &request.auth_json.to_string())
+    let metadata = provider::credential_metadata(&request.auth_json.to_string())
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid OAuth credential"))?;
     if metadata["has_access_token"] != true {
         return Err(ApiError(StatusCode::BAD_REQUEST, "Completed login has no access token"));
     }
-    if request.provider == OAuthProvider::Codex && !metadata["account_id"].is_null() {
-        let tokens = if request.auth_json.get("tokens").is_some() {
-            &mut request.auth_json["tokens"]
-        } else {
-            &mut request.auth_json
-        };
-        tokens["account_id"] = metadata["account_id"].clone();
-    }
-    let account = if request.provider == OAuthProvider::Antigravity {
-        Some(llm_access_antigravity_protocol::oauth::login_account(
-            &request.id,
-            &request.auth_json.to_string(),
-            &metadata,
-            now_ms(),
-        ))
-    } else {
-        None
-    };
     let session = state
         .repository
         .create_oauth_session_with_account(
@@ -324,7 +226,7 @@ async fn login(
             &request.auth_json.to_string(),
             &metadata,
             now_ms(),
-            account.as_ref(),
+            None,
         )
         .await
         .map_err(|error| {
@@ -334,13 +236,7 @@ async fn login(
                 "Could not save OAuth login; reload its ID before retrying",
             )
         })?;
-    let mut response=Json(json!({"account_save":account.as_ref().map(|_|json!({"state":if session.binding.is_some(){"saved"}else{"failed"},"account_name":session.binding.as_ref().map(|binding|&binding.account_name)})),"session": session})).into_response();
-    if let Some(binding) = session.binding {
-        response
-            .extensions_mut()
-            .insert(OAuthAccountChanged(binding.account_name));
-    }
-    Ok(response)
+    Ok(Json(json!({"session": session})).into_response())
 }
 
 async fn create_managed_account(
@@ -352,8 +248,7 @@ async fn create_managed_account(
     authorize(&headers)?;
     let _guard = oauth_lock(&id).await?;
     let credential = state.credential(&id).await?;
-    if credential.session.provider == OAuthProvider::Codex
-        || credential.session.status != "active"
+    if credential.session.status != "active"
         || credential.session.binding.is_some()
     {
         return Err(ApiError(StatusCode::CONFLICT, "An active unbound managed OAuth is required"));
@@ -424,7 +319,7 @@ async fn logout(
         }
     };
     let metadata =
-        provider::credential_metadata(credential.session.provider, &credential.auth_json)
+        provider::credential_metadata(&credential.auth_json)
             .unwrap_or_else(|_| json!({}));
     let recorded = state
         .repository
@@ -498,27 +393,6 @@ async fn refresh(
     if credential.session.status != "active" {
         return Err(ApiError(StatusCode::CONFLICT, "OAuth is signed out"));
     }
-    let config = state
-        .repository
-        .get_admin_runtime_config()
-        .await
-        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "Cannot load provider configuration"))?;
-    let installation_id = if let Some(binding) = &credential.session.binding {
-        if binding.provider == OAuthProvider::Codex {
-            state
-                .repository
-                .get_admin_codex_account(&binding.account_name)
-                .await
-                .ok()
-                .flatten()
-                .map(|a| a.installation_id)
-                .unwrap_or_else(|| id.clone())
-        } else {
-            id.clone()
-        }
-    } else {
-        id.clone()
-    };
     let auth = match provider::refreshed_auth(&credential).await {
         Ok(auth) => auth,
         Err(error) => {
@@ -528,7 +402,7 @@ async fn refresh(
                     &credential,
                     &credential.auth_json,
                     &credential.session.metadata,
-                    Some(provider::check_error_code(credential.session.provider, &error)),
+                    Some(provider::check_error_code(&error)),
                     now_ms(),
                 )
                 .await;
@@ -540,13 +414,12 @@ async fn refresh(
     };
     // Persist rotations even when the secondary allowance call fails. Losing a
     // rotated refresh token would invalidate the next refresh attempt.
-    let result =
-        provider::inspect(&credential, &auth, &installation_id, &config.codex_client_version).await;
+    let result = provider::inspect(&credential, &auth).await;
     let (metadata, error) = match result {
         Ok(metadata) => (metadata, None),
         Err(error) => (
             credential.session.metadata.clone(),
-            Some(provider::check_error_code(credential.session.provider, &error)),
+            Some(provider::check_error_code(&error)),
         ),
     };
     state
@@ -562,67 +435,6 @@ async fn refresh(
     Ok(changed_response(json!({"id": id, "metadata": metadata, "error": error}), &credential))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg(feature = "cursor-providers")]
-struct InferenceCredentialRequest {
-    renewal_credential: String,
-}
-
-#[cfg(feature = "cursor-providers")]
-async fn bind_inference_credential(
-    State(state): State<AdminState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(request): Json<InferenceCredentialRequest>,
-) -> Result<Response, ApiError> {
-    authorize(&headers)?;
-    let _guard = oauth_lock(&id).await?;
-    let credential = state.credential(&id).await?;
-    let _account_guard = account_lock(&credential).await?;
-    let credential = state.credential(&id).await?;
-    if credential.session.provider != OAuthProvider::GrokBot
-        || credential.session.status != "active"
-    {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "An active Grok Bot OAuth is required"));
-    }
-    let renewal = request.renewal_credential.trim();
-    if renewal.is_empty() || renewal.len() > 8192 {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "Invalid Grok Bot inference credential"));
-    }
-    let mut auth: Value = serde_json::from_str(&credential.auth_json)
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Cannot decode OAuth"))?;
-    auth["grok_bot_inference_renewal_credential"] = json!(renewal);
-    let auth = auth.to_string();
-    llm_access_cursor_protocol::providers::grok_bot::validate_inference_credential(
-        &provider::managed_credential(&credential, &auth),
-    )
-    .await
-    .map_err(|_| {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            "Bot inference credential verification failed; existing OAuth is unchanged",
-        )
-    })?;
-    // This endpoint is Bot-only; the Codex installation/version inputs are not
-    // used by its snapshot adapter. Refresh quota as well as the login labels.
-    let metadata = provider::inspect(&credential, &auth, &id, "")
-        .await
-        .map_err(|_| {
-            ApiError(StatusCode::BAD_GATEWAY, "Cannot verify Bot OAuth identity and quota")
-        })?;
-    state
-        .repository
-        .save_oauth_observation(&credential, &auth, &metadata, None, now_ms())
-        .await
-        .map_err(|_| {
-            ApiError(
-                StatusCode::CONFLICT,
-                "OAuth changed during verification; reload before retrying",
-            )
-        })?;
-    Ok(changed_response(json!({"id":id,"metadata":metadata}), &credential))
-}
 
 pub(super) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -644,7 +456,7 @@ async fn account_lock(
     let Some(binding) = &credential.session.binding else {
         return Ok(None);
     };
-    let provider = if binding.provider == OAuthProvider::Codex { "codex" } else { "cursor" };
+    let provider = "cursor";
     Ok(Some(
         llm_access_support::refresh_lock::account_refresh_lock(provider, &binding.account_name)
             .map_err(|_| {
@@ -656,15 +468,4 @@ async fn account_lock(
             .lock_owned()
             .await,
     ))
-}
-
-fn inference_credential_routes() -> Router<AdminState> {
-    #[cfg(feature = "cursor-providers")]
-    {
-        Router::new().route("/sessions/{id}/inference-credential", post(bind_inference_credential))
-    }
-    #[cfg(not(feature = "cursor-providers"))]
-    {
-        Router::new()
-    }
 }
