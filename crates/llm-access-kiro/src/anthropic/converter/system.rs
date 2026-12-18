@@ -26,6 +26,10 @@ pub fn system_message_from_role_message(
                         "message {message_index} {role} block {block_index} is missing type"
                     )));
                 };
+                // The catalog resolver validates and applies these separately.
+                if role == "system" && block_type == "tool_addition" {
+                    continue;
+                }
                 if block_type != "text" {
                     return Err(invalid_request(format!(
                         "message {message_index} {role} block {block_index} has unsupported type \

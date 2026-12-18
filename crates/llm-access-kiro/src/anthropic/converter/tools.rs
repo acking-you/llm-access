@@ -25,7 +25,7 @@ fn normalize_tool_description(name: &str, description: &str) -> Option<String> {
 }
 
 pub fn normalize_tools(
-    tools: &Option<Vec<crate::anthropic::types::Tool>>,
+    tools: Option<&[crate::anthropic::types::Tool]>,
 ) -> Result<ToolNormalizationResult, ConversionError> {
     let Some(tools) = tools else {
         return Ok((None, Vec::new(), ToolValidationSummary::default()));

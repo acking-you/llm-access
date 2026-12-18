@@ -157,8 +157,27 @@ pub fn translate_request(
     reject_unknown_top_level(req)?;
     super::capabilities::controls(req)?;
     let instructions = parse_system(req.extra.get("system"))?;
-    let loaded = super::capabilities::loaded_tools(req)?;
-    let mut tools = parse_tools(req.extra.get("tools"), &loaded)?;
+    let declared = req
+        .extra
+        .get("tools")
+        .map(|tools| {
+            tools
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("tools must be an array"))
+        })
+        .transpose()?;
+    let catalog = llm_access_support::tool_additions::resolve(
+        declared.map(Vec::as_slice).unwrap_or_default(),
+        req.messages.iter().map(|m| (m.role.as_str(), &m.content)),
+        |tool| tool["name"].as_str().unwrap_or_default(),
+    )?;
+    let mut loaded = catalog.loaded;
+    super::capabilities::load_referenced_tools(req, &catalog.tools, &mut loaded)?;
+    let mut tools = if declared.is_none() && catalog.tools.is_empty() {
+        None
+    } else {
+        Some(parse_tools(&catalog.tools, &loaded)?)
+    };
     let mut tool_choice = parse_tool_choice(req.extra.get("tool_choice"), tools.as_ref())?;
     if tools.as_ref().is_none_or(Vec::is_empty)
         && matches!(tool_choice, Some(GrokToolChoice::Auto(_) | GrokToolChoice::None(_)))
@@ -550,14 +569,7 @@ fn parse_system(value: Option<&Value>) -> anyhow::Result<Option<String>> {
     }
 }
 
-fn parse_tools(
-    value: Option<&Value>,
-    loaded: &HashSet<String>,
-) -> anyhow::Result<Option<Vec<GrokTool>>> {
-    let Some(value) = value else { return Ok(None) };
-    let tools = value
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("tools must be an array"))?;
+fn parse_tools(tools: &[Value], loaded: &HashSet<String>) -> anyhow::Result<Vec<GrokTool>> {
     let mut names = HashSet::new();
     let mut out = Vec::new();
     for tool in tools {
@@ -714,12 +726,12 @@ fn parse_tools(
             GrokTool::function(name, (!description.is_empty()).then_some(description), parameters);
         tool.strict = obj.get("strict").and_then(Value::as_bool);
         // ToolSearch remains a client function. Load only declarations named by
-        // actual tool_reference results; ordinary tool JSON cannot activate tools.
+        // actual tool_reference results or system tool additions.
         if obj.get("defer_loading") != Some(&Value::Bool(true)) || loaded.contains(name) {
             out.push(tool);
         }
     }
-    Ok(Some(out))
+    Ok(out)
 }
 
 fn is_hosted_web_search(tool: &Value) -> bool {
@@ -799,6 +811,8 @@ fn parse_message(
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("content block type is invalid"))?;
         match (message.role.as_str(), typ) {
+            // Validated and applied to the catalog before translating history.
+            ("system", "tool_addition") => {},
             ("assistant", "thinking") => {
                 if let Some(signature) = object.get("signature").and_then(Value::as_str)
                     && let Some(item) = super::reasoning::decode(signature)?
@@ -932,9 +946,12 @@ fn parse_message(
                 });
             },
             ("assistant", "tool_use") => {
-                if object.keys().any(|key| {
-                    !["type", "id", "name", "input", "cache_control"].contains(&key.as_str())
-                }) || !valid_cache_control(object.get("cache_control"))
+                // Project the historical call onto Grok's wire fields. Provider
+                // annotations (e.g. caller) never become function arguments.
+                if object.keys().any(|key| !matches!(key.as_str(),
+                    "type" | "id" | "name" | "input" | "cache_control" | "caller" | "toolset_name" | "signature"
+                )) || !valid_cache_control(object.get("cache_control").filter(|v| !v.is_null()))
+                    || !valid_call_annotations(&block)
                 {
                     anyhow::bail!("unsupported tool_use field");
                 }
@@ -942,12 +959,12 @@ fn parse_message(
                 let id = object
                     .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("tool call id is invalid"))?;
                 let name = object
                     .get("name")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| anyhow::anyhow!("tool call name is invalid"))?;
                 let input = object
                     .get("input")
@@ -1079,6 +1096,22 @@ fn parse_tool_output(value: Option<&Value>) -> anyhow::Result<GrokToolOutput> {
                 .collect(),
         ))
     }
+}
+
+fn valid_call_annotations(block: &Value) -> bool {
+    let caller = &block["caller"];
+    let valid_caller = match caller["type"].as_str() {
+        None => caller.is_null(),
+        Some("direct") => true,
+        Some("code_execution_20250825" | "code_execution_20260120") => caller["tool_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty()),
+        _ => false,
+    };
+    valid_caller
+        && ["toolset_name", "signature"]
+            .iter()
+            .all(|key| block[*key].is_null() || block[*key].is_string())
 }
 
 fn valid_cache_control(value: Option<&Value>) -> bool {
@@ -1859,5 +1892,65 @@ mod tests {
         assert_eq!(translated["input"][1]["type"], "function_call_output");
         assert_eq!(translated["input"][1]["output"], "result");
         assert!(!translated.to_string().contains("cache_control"));
+    }
+
+    #[test]
+    fn fallback_projects_annotated_calls_and_resolves_system_additions() {
+        use serde_json::json;
+        let mut req: MessagesRequest = serde_json::from_value(json!({
+            "model":"grok-4.7",
+            "tools":[
+                {"name":"lookup","input_schema":{"type":"object"},"defer_loading":true},
+                {"name":"hidden","input_schema":{"type":"object"},"defer_loading":true}
+            ],
+            "messages":[
+                {"role":"user","content":"Look this up."},
+                {"role":"system","content":[
+                    {"type":"text","text":"Keep this."},
+                    {"type":"tool_addition","tool":{"type":"tool_reference","name":"lookup"}},
+                    {"type":"tool_addition","tool":{"type":"tool_definition","definition":{
+                        "name":"read","input_schema":{"type":"object"}
+                    }}}
+                ]},
+                {"role":"assistant","content":[
+                    {"type":"redacted_thinking","data":"foreign:opaque"},
+                    {"type":"tool_use","id":"call_1","name":"lookup","caller":{"type":"direct"},
+                     "signature":"private","toolset_name":"local","cache_control":null,
+                     "input":{"caller":"argument","type":"tool_addition","tool":{"type":"tool_reference","name":"hidden"}}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"found"}]}
+            ]
+        })).expect("annotated history");
+        let wire =
+            serde_json::to_value(translate_request(&req, "grok-4.7".into()).expect("fallback"))
+                .expect("wire");
+        assert_eq!(wire["tools"].as_array().expect("catalog").len(), 2);
+        assert_eq!(wire["tools"][0]["name"], "lookup");
+        assert_eq!(wire["tools"][1]["name"], "read");
+        assert_eq!(wire["input"][1]["content"][0]["text"], "Keep this.");
+        let call = &wire["input"][2];
+        assert_eq!(call["call_id"], "call_1");
+        assert_eq!(call["name"], "lookup");
+        for field in ["caller", "signature", "toolset_name"] {
+            assert!(call.get(field).is_none());
+        }
+        let arguments: Value =
+            serde_json::from_str(call["arguments"].as_str().expect("args")).expect("json");
+        assert_eq!(arguments, req.messages[2].content[1]["input"]);
+        assert_eq!(wire["input"][3]["call_id"], "call_1");
+        assert_eq!(wire["input"][3]["output"], "found");
+        for (key, value) in [
+            ("caller", json!({"type":"code_execution_20260120"})),
+            ("toolset_name", json!({})),
+            ("id", json!(" ")),
+            ("name", json!("")),
+            ("input", json!([])),
+            ("cache_control", json!({"type":"persistent"})),
+        ] {
+            let field = &mut req.messages[2].content[1][key];
+            let original = std::mem::replace(field, value);
+            assert!(translate_request(&req, "grok-4.7".into()).is_err());
+            req.messages[2].content[1][key] = original;
+        }
     }
 }

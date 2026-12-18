@@ -8,4 +8,5 @@ pub mod provider_replay;
 pub mod refresh_lock;
 pub mod request_ids;
 pub mod runtime_logging;
+pub mod tool_additions;
 pub use llm_access_sse as sse;

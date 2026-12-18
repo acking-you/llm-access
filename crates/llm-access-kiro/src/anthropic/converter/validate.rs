@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn redacted_thinking_survives_validated_history_conversion() {
-        let data = "opaque-encrypted-reasoning+/=";
+        let data = "b3BhcXVl+/8=";
         for companion in [None, Some(json!({"type": "text", "text": "Done."}))] {
             let mut content = vec![json!({"type": "redacted_thinking", "data": data})];
             content.extend(companion);
@@ -308,7 +308,7 @@ mod tests {
 
     #[test]
     fn redacted_thinking_survives_tool_result_continuation() {
-        let data = "opaque-tool-reasoning+/=";
+        let data = "dG9vbA==";
         let mut req = request(
             "assistant",
             json!([

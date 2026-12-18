@@ -182,8 +182,11 @@ pub fn document_text(block: &Value) -> anyhow::Result<String> {
 }
 
 /// Only inspect protocol tool_result children, never application arguments.
-pub fn loaded_tools(req: &MessagesRequest) -> anyhow::Result<std::collections::HashSet<String>> {
-    let mut loaded = std::collections::HashSet::new();
+pub fn load_referenced_tools(
+    req: &MessagesRequest,
+    tools: &[Value],
+    loaded: &mut std::collections::HashSet<String>,
+) -> anyhow::Result<()> {
     for message in &req.messages {
         if message.role != "user" {
             continue;
@@ -201,17 +204,14 @@ pub fn loaded_tools(req: &MessagesRequest) -> anyhow::Result<std::collections::H
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| anyhow::anyhow!("invalid tool_reference name"))?;
                 anyhow::ensure!(
-                    req.extra
-                        .get("tools")
-                        .and_then(Value::as_array)
-                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name)),
+                    tools.iter().any(|tool| tool["name"] == name),
                     "tool_reference has no tool declaration"
                 );
                 loaded.insert(name.to_owned());
             }
         }
     }
-    Ok(loaded)
+    Ok(())
 }
 
 #[cfg(test)]

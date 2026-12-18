@@ -239,10 +239,20 @@ async fn kiro_replays_grok_tools_and_reasoning_through_real_fallback() {
                 .starts_with("grok_reasoning_v1:"),
             "{first}"
         );
-            body["messages"].as_array_mut().expect("valid replay fixture").extend([
-                json!({"role":"assistant","content":content}),
-                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_native","content":"file text"}]})
-            ]);
+    // Replay a client-annotated tool call alongside unusable opaque history.
+    // Both gateways receive the original Messages request on this turn.
+    let mut replay = content.as_array().expect("assistant blocks").clone();
+    let tool = replay
+        .iter_mut()
+        .find(|block| block["type"] == "tool_use")
+        .expect("tool call");
+    tool["caller"] = json!({"type":"direct"});
+    replay.push(json!({"type":"redacted_thinking","data":"invalid:replay"}));
+    body["messages"].as_array_mut().expect("valid replay fixture").extend([
+        json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","name":"view"}}]}),
+        json!({"role":"assistant","content":replay}),
+        json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_native","content":"file text"}]})
+    ]);
     let second = call(state.clone(), body).await;
         assert!(second.to_string().contains("portable result"), "{second}");
         wait_for_usage_event_count(&store, 2).await;
@@ -264,6 +274,8 @@ async fn kiro_replays_grok_tools_and_reasoning_through_real_fallback() {
             .last()
             .expect("valid replay fixture")
             .clone();
+    assert!(!upstream.to_string().contains("invalid:replay"));
+    assert!(upstream["input"][2].get("caller").is_none());
         assert_eq!(upstream["input"][1], native_reasoning());
         assert_eq!(upstream["input"][2]["call_id"], "call_native");
         assert_eq!(upstream["input"][3]["call_id"], "call_native");
@@ -277,6 +289,7 @@ async fn kiro_replays_grok_tools_and_reasoning_through_real_fallback() {
                 .expect("valid replay fixture")
                 .to_string();
             assert!(!native.contains("grok_reasoning_v1:"));
+    assert!(!native.contains("invalid:replay"));
             assert!(!native.contains("grok-native-cipher"));
             assert!(native.contains("read file"));
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");

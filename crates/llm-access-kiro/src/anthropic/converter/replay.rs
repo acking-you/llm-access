@@ -35,6 +35,22 @@ enum Slot {
     },
 }
 
+/// Check canonical native base64 without allocating a decoded copy of every
+/// reasoning block. Only the final quartet can contain padding.
+pub(super) fn valid_redacted_content(data: &str) -> bool {
+    let Some((prefix, tail)) = data.as_bytes().split_last_chunk::<4>() else {
+        return false;
+    };
+    data.len() <= MAX_BYTES.div_ceil(3) * 4
+        && prefix.len().is_multiple_of(4)
+        && prefix
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        && STANDARD
+            .decode_slice(tail, &mut [0; 3])
+            .is_ok_and(|n| prefix.len() / 4 * 3 + n <= MAX_BYTES)
+}
+
 fn valid_seal(data: &str) -> bool {
     if data.len() > MAX_BYTES.div_ceil(3) * 4 {
         return false;

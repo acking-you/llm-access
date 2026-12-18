@@ -169,6 +169,14 @@ fn normalize_message(
                 }
 
                 let drop_reason = match block_type {
+                    // Opaque provider state cannot be reconstructed from malformed
+                    // bytes. Keep the surrounding assistant text and tool calls.
+                    "redacted_thinking" if message.role == "assistant" => obj
+                        .get("data")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|data| !data.trim().is_empty())
+                        .filter(|data| !super::replay::valid_redacted_content(data))
+                        .map(|_| "invalid_redacted_content_base64"),
                     "text" => obj
                         .get("text")
                         .and_then(serde_json::Value::as_str)
@@ -504,8 +512,15 @@ pub(crate) fn normalize_request_structure(
         message_index_map.clear();
     }
 
-    let (normalized_tools, tool_normalization_events, tool_validation_summary) =
-        normalize_tools(&req.tools)?;
+    let catalog = llm_access_support::tool_additions::resolve(
+        req.tools.as_deref().unwrap_or_default(),
+        req.messages.iter().map(|m| (m.role.as_str(), &m.content)),
+        |tool| &tool.name,
+    )
+    .map_err(|error| super::invalid_request(error.to_string()))?;
+    let (normalized_tools, tool_normalization_events, tool_validation_summary) = normalize_tools(
+        (req.tools.is_some() || !catalog.tools.is_empty()).then_some(&catalog.tools),
+    )?;
 
     rewrite_duplicate_tool_use_ids(NormalizedRequest {
         request: MessagesRequest {
@@ -555,6 +570,9 @@ mod tests {
             let foreign=llm_access_support::provider_replay::encode(llm_access_support::provider_replay::Source::Grok, &json!({"type":"reasoning","id":"rs_x","summary":[],"encrypted_content":"opaque"})).expect("foreign reasoning");
             blocks.extend(native);
             blocks.extend([
+                json!({"type":"redacted_thinking","data":"foreign:opaque"}),
+                json!({"type":"redacted_thinking","data":"YWJj===="}),
+                json!({"type":"redacted_thinking","data":"AA==AA=="}),
                 json!({"type":"redacted_thinking","data":foreign}),
                 json!({"type":"redacted_thinking","data":foreign}),
                 json!({"type":"text","text":"grok_reasoning_v1:visible user data"}),
@@ -583,6 +601,14 @@ mod tests {
                     .count(),
                 2
             );
+            assert_eq!(
+                normalized.normalization_events.iter().filter(|event|
+                    event.reason == "invalid_redacted_content_base64"
+                        && event.action == "drop_content_block"
+                        && event.message_index == 1
+                ).count(),
+                3
+            );
             let converted = convert_request(&req).expect("valid native request");
             let wire = serde_json::to_value(converted.conversation_state)
                 .expect("serializable native request");
@@ -594,6 +620,52 @@ mod tests {
                 ["toolResults"][0];
             assert_eq!(result["toolUseId"], "call_1");
             assert_eq!(result["content"][0]["text"], "grok_reasoning_v1:tool output");
+        }
+    }
+
+    #[test]
+    fn system_tool_additions_preserve_context_and_update_the_current_catalog() {
+        let mut req: MessagesRequest = serde_json::from_value(json!({
+            "model":"claude-opus-5", "max_tokens":128,
+            "tools":[{"name":"lookup","input_schema":{"type":"object"},"defer_loading":true}],
+            "messages":[
+                {"role":"user","content":"Read the file."},
+                {"role":"system","content":[
+                    {"type":"text","text":"Preserve this instruction."},
+                    {"type":"tool_addition","tool":{"type":"tool_reference","name":"lookup"}},
+                    {"type":"tool_addition","tool":{"type":"tool_definition","definition":{
+                        "name":"read","description":"Read a file","input_schema":{"type":"object"}
+                    }}}
+                ]},
+                {"role":"system","content":[
+                    {"type":"tool_addition","tool":{"type":"tool_reference","name":"read"}}
+                ]}
+            ]
+        }))
+        .expect("system tool updates");
+        let converted = convert_request(&req).expect("resolve both kinds of addition");
+        let wire = serde_json::to_value(converted.conversation_state).expect("wire request");
+        let user = &wire["currentMessage"]["userInputMessage"];
+        assert!(user["content"]
+            .as_str()
+            .expect("text")
+            .contains("Preserve this instruction."));
+        let tools = user["userInputMessageContext"]["tools"]
+            .as_array()
+            .expect("tools");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["toolSpecification"]["name"], "lookup");
+        assert_eq!(tools[1]["toolSpecification"]["description"], "Read a file");
+        assert!(!wire.to_string().contains("tool_addition"));
+        assert_eq!(req.tools.as_ref().expect("original catalog").len(), 1);
+
+        for invalid in [
+            json!({"type":"tool_reference","name":"missing"}),
+            json!({"type":"tool_definition","definition":{"name":"broken"}}),
+            json!(null),
+        ] {
+            req.messages[1].content[1]["tool"] = invalid;
+            assert!(normalize_request(&req).is_err());
         }
     }
 }
