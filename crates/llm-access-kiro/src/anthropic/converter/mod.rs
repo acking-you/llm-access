@@ -299,18 +299,7 @@ mod tests {
         "emUgNiAvUm9vdCAxIDAgUiA+PgpzdGFydHhyZWYKMAolJUVPRg=="
     );
     const SAMPLE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/\
-                                     x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
-    const SAMPLE_JPEG_BASE64: &str = concat!(
-        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////",
-        "////////////////////////2wBDAf//////////////////////////////////////////////////",
-        "////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/",
-        "xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAH/xAAUEAEAAAAAAAAAAAAAAAAAAAAA",
-        "/9oACAEBAAEFAqf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/Aaf/xAAUEQEAAAAAAAAA",
-        "AAAAAAAAAAAA/9oACAECAQE/Aaf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAY/Aqf/xAAU",
-        "EAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/IV//2gAMAwEAAgADAAAAEP/EABQRAQAAAAAAAAAA",
-        "AAAAAAAAABD/2gAIAQMBAT8QH//EABQRAQAAAAAAAAAAAAAAAAAAABD/2gAIAQIBAT8QH//EABQQ",
-        "AQAAAAAAAAAAAAAAAAAAABD/2gAIAQEAAT8QH//Z"
-    );
+                                     x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
 
     fn base_request(messages: Vec<AnthropicMessage>) -> MessagesRequest {
         MessagesRequest {
@@ -2525,6 +2514,12 @@ mod tests {
 
     #[test]
     fn convert_request_extracts_multiple_images_from_single_tool_result() {
+        use base64::Engine as _;
+
+        let mut jpeg = Vec::new();
+        ::image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[20, 80, 160], 1, 1, ::image::ExtendedColorType::Rgb8)
+            .expect("valid JPEG fixture");
         let req = base_request(vec![
             AnthropicMessage {
                 role: "user".to_string(),
@@ -2561,7 +2556,7 @@ mod tests {
                                 "source": {
                                     "type": "base64",
                                     "media_type": "image/jpeg",
-                                    "data": SAMPLE_JPEG_BASE64
+                                    "data": base64::engine::general_purpose::STANDARD.encode(jpeg)
                                 }
                             }
                         ]

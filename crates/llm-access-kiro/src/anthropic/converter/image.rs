@@ -256,6 +256,7 @@ fn jpeg_marker_after_scan(bytes: &[u8], offset: &mut usize) -> Result<(u8, bool)
 /// reject truncated chunk streams. Trailing bytes after `IEND` are tolerated,
 /// matching how image decoders and the upstream treat them.
 fn validate_png(bytes: &[u8]) -> Result<(), ImageDataError> {
+    const CRC: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
     let mut offset = 8usize;
     let mut saw_ihdr = false;
     let mut saw_iend = false;
@@ -285,6 +286,19 @@ fn validate_png(bytes: &[u8]) -> Result<(), ImageDataError> {
             return Err(ImageDataError::new(format!(
                 "truncated png chunk `{}`",
                 String::from_utf8_lossy(chunk_type)
+            )));
+        }
+        // The PNG checksum covers the chunk type and payload, not its length.
+        let checksum_start = chunk_end - 4;
+        let actual = CRC.checksum(&bytes[offset + 4..checksum_start]);
+        if bytes[checksum_start..chunk_end] != actual.to_be_bytes() {
+            let name = if chunk_type.iter().all(u8::is_ascii_alphabetic) {
+                std::str::from_utf8(chunk_type).unwrap_or("unknown")
+            } else {
+                "unknown"
+            };
+            return Err(ImageDataError::new(format!(
+                "PNG {name} chunk CRC mismatch at byte {offset}. Re-export the image and resend it."
             )));
         }
         offset = chunk_end;
@@ -441,11 +455,11 @@ mod tests {
     const SAMPLE_GIF_BASE64: &str = "R0lGODlhAQABAPAAAP8AAAAAACH5BAAAAAAAIf8LSW1hZ2VNYWdpY2sO\
                                      Z2FtbWE9MC40NTQ1NDUALAAAAAABAAEAAAICRAEAOw==";
     const SAMPLE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/\
-                                     x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+                                     x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
     const SAMPLE_PNG_BYTES: &[u8] = &[
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4,
         0, 0, 0, 181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 252, 255, 31, 0, 3, 3,
-        2, 0, 239, 191, 167, 219, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        2, 0, 239, 162, 167, 91, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
 
     fn source(media_type: &str, data: impl Into<String>) -> ImageSource {

@@ -20,6 +20,7 @@ llm-access-core = { path = "../llm-access-core", default-features = false }
 llm-access-support = { path = "../llm-access-support" }
 lru = { workspace = true }
 parking_lot = { workspace = true }
+png = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

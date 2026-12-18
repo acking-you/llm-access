@@ -44,6 +44,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 hex = "0.4"
 flate2 = "1.1"
 crc = "3.3"
+png = "0.18"
 base64 = "0.22"
 aho-corasick = "1.1"
 anyhow = "1.0"

@@ -1684,3 +1684,57 @@ async fn kiro_mcp_cloned_metadata_shares_account_and_same_account_retry_budget()
     assert_eq!(attempts[0]["retry"]["same_account_retry_count"], 6);
     assert_eq!(attempts[0]["quota_failover_count"], 3);
 }
+
+#[tokio::test]
+async fn corrupt_image_is_a_local_400_even_with_key_fallback_enabled() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let captured = Arc::new(CapturedKiroUpstream::default());
+    let upstream = spawn_fake_kiro_upstream(captured.clone()).await;
+    std::env::set_var("KIRO_UPSTREAM_BASE_URL", upstream);
+    let fixture = TargetFixture::default();
+    let calls = fixture.calls.clone();
+    let (mut state, store, fallback) = setup(fixture).await;
+    state.route_store = static_kiro_route_store();
+    let mut png = SAMPLE_PNG_BYTES.to_vec();
+    // Change the payload of a small IDAT without changing its CRC or
+    // dimensions.
+    png[44] ^= 1;
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    for stream in [false, true] {
+        let mut req = kiro_request(stream);
+        *req.body_mut() = Body::from(json!({
+            "model":"claude-opus-4-6","max_tokens":128,"stream":stream,
+            "messages":[{"role":"user","content":[{"type":"text","text":"Inspect"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}]}]
+        }).to_string());
+        let response = super::super::super::provider_entry(state.clone(), req).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4096)
+            .await
+            .expect("error response");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{}", String::from_utf8_lossy(&bytes));
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON error");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(
+            message.contains("messages.0.content.1.image")
+                && message.contains("PNG IDAT chunk CRC mismatch"),
+            "{message}"
+        );
+        assert!(!message.contains(&data));
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    fallback.abort();
+    assert!(captured.requests.lock().expect("native calls").is_empty());
+    assert!(calls.lock().expect("fallback calls").is_empty());
+    wait_for_usage_event_count(&store, 2).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        assert_eq!(event.status_code, 400);
+        assert!(event
+            .error_message
+            .as_deref()
+            .is_some_and(|s| s.contains("IDAT chunk CRC mismatch")));
+    }
+}

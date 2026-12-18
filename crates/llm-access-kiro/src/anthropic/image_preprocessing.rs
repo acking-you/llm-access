@@ -379,15 +379,26 @@ fn normalize_source(
     if source.get("type").and_then(Value::as_str) != Some("base64") {
         return Ok(());
     }
-    let (Some(media_type), Some(data)) = (
-        source.get("media_type").and_then(Value::as_str),
-        source.get("data").and_then(Value::as_str),
-    ) else {
-        return Ok(());
-    };
-    // Preserve existing invalid-current / invalid-history validation behavior.
-    let Ok(Some(decoded)) = decode_image_source(media_type, data) else {
-        return Ok(());
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let data = source
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let decoded = match decode_image_source(media_type, data) {
+        Ok(Some(decoded)) => decoded,
+        // Standalone conversion retains its existing history/tool-result drop
+        // policy.
+        _ if !policy.native => return Ok(()),
+        Ok(None) => {
+            return Err(invalid(
+                path,
+                "unrecognized image format (expected PNG, JPEG, GIF or WebP)",
+            ))
+        },
+        Err(err) => return Err(invalid(path, format_args!("invalid image data: {err}"))),
     };
     let bytes = decoded.bytes;
     let mut hasher = Sha256::new();
@@ -400,8 +411,9 @@ fn normalize_source(
         report.cache_hits += 1;
         cached
     } else {
-        let processed =
-            Arc::new(process_image_with_policy(&bytes, policy).map_err(|err| invalid(path, err))?);
+        let processed = Arc::new(process_image_with_policy(&bytes, policy).map_err(|err| {
+            invalid(path, format_args!("invalid {} image data: {err}", decoded.format))
+        })?);
         CACHE.lock().insert(key, Arc::clone(&processed));
         processed
     };
@@ -434,6 +446,18 @@ fn normalize_source(
         }
     }
     Ok(())
+}
+
+// The image crate's PNG reader skips the zlib Adler-32 check by default.
+// Decode one row at a time so validation does not allocate a second bitmap.
+fn validate_png_pixels(bytes: &[u8]) -> Result<(), png::DecodingError> {
+    let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits {
+        bytes: DECODE_BYTES as usize,
+    });
+    decoder.ignore_checksums(false);
+    let mut reader = decoder.read_info()?;
+    while reader.next_row()?.is_some() {}
+    reader.finish()
 }
 
 #[cfg(test)]
@@ -471,6 +495,21 @@ fn process_image_with_policy(
         output_bytes: bytes.len(),
     };
     let orientation = decoder.orientation()?;
+    // Enforce the same bound for validation and resizing, even for pass-through
+    // images.
+    if decoder.total_bytes() > DECODE_BYTES {
+        return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
+            image::error::LimitErrorKind::InsufficientMemory,
+        )));
+    }
+    if format == ImageFormat::Png {
+        validate_png_pixels(bytes).map_err(|err| {
+            image::ImageError::Decoding(image::error::DecodingError::new(
+                ImageFormat::Png.into(),
+                format!("PNG pixel data (IDAT/zlib): {err}"),
+            ))
+        })?;
+    }
     if width <= policy.side
         && height <= policy.side
         && bytes.len().div_ceil(3) * 4 <= policy.base64_bytes
@@ -478,14 +517,10 @@ fn process_image_with_policy(
             || (orientation == image::metadata::Orientation::NoTransforms
                 && format != ImageFormat::Gif))
     {
+        if format != ImageFormat::Png {
+            DynamicImage::from_decoder(decoder)?;
+        }
         return Ok(result);
-    }
-    // The output-buffer bound also applies to codecs whose allocation limits
-    // are only best-effort. Process one image at a time; never decode a batch.
-    if decoder.total_bytes() > DECODE_BYTES {
-        return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
-            image::error::LimitErrorKind::InsufficientMemory,
-        )));
     }
     let mut decoded = DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);

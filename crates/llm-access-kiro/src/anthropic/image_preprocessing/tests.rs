@@ -298,3 +298,59 @@ fn native_image_byte_cap_is_enforced_after_encoding() {
     assert!(source["data"].as_str().expect("valid fixture").len() <= 4000);
     assert_eq!(decoded(&request.messages[0].content[0]).width(), 256);
 }
+
+#[tokio::test]
+async fn native_validation_checks_png_pixels_even_with_valid_chunk_checksums() {
+    let mut block = encoded_image(1, 1, ImageFormat::Png);
+    let encoding = base64::engine::general_purpose::STANDARD;
+    let mut bytes = encoding
+        .decode(block["source"]["data"].as_str().expect("data"))
+        .expect("base64");
+    // Corrupt only the zlib Adler-32, then fix the enclosing IDAT checksum.
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").expect("IDAT");
+    let size = u32::from_be_bytes(bytes[idat - 4..idat].try_into().expect("length")) as usize;
+    let end = idat + 4 + size;
+    bytes[end - 1] ^= 1;
+    let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(&bytes[idat..end]);
+    bytes[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+    block["source"]["data"] = json!(encoding.encode(bytes));
+    let mut req = request(json!([{"type":"text","text":"Inspect"}, block]));
+    let error = normalize_kiro_request_async(&req, "claude-opus-4-6")
+        .await
+        .expect_err("bad Adler-32")
+        .to_string();
+    assert!(error.contains("messages.0.content.1.image") && error.contains("IDAT/zlib"), "{error}");
+
+    req.messages[0].content =
+        json!([{"type":"tool_result","tool_use_id":"shot","content":[block]}]);
+    let error = normalize_images(&mut req)
+        .expect_err("bad nested image")
+        .to_string();
+    assert!(error.contains("messages.0.content.0.content.0.image"), "{error}");
+}
+
+#[test]
+fn pass_through_jpeg_requires_decodable_pixels() {
+    let mut block = encoded_image(1, 1, ImageFormat::Jpeg);
+    let encoding = base64::engine::general_purpose::STANDARD;
+    let mut bytes = encoding
+        .decode(block["source"]["data"].as_str().expect("data"))
+        .expect("base64");
+    // Preserve the frame dimensions and segment boundaries, but reference
+    // a quantization table that the encoder did not supply.
+    let frame = bytes
+        .windows(2)
+        .position(|w| w == [0xff, 0xc0])
+        .expect("SOF0");
+    bytes[frame + 12] = 3;
+    block["source"]["data"] = json!(encoding.encode(bytes));
+    let error = normalize_images(&mut request(json!([block])))
+        .expect_err("missing JPEG table")
+        .to_string();
+    assert!(
+        error.contains("messages.0.content.0.image")
+            && error.contains("jpeg")
+            && error.contains("quantization table"),
+        "{error}"
+    );
+}
