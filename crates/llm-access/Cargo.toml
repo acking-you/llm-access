@@ -8,13 +8,15 @@ publish = false
 workspace = true
 
 [features]
-default = ["duckdb-prebuilt", "cursor-providers"]
+default = ["console", "duckdb-prebuilt", "cursor-providers"]
+console = ["dep:llm-access-console"]
 cursor-providers = ["dep:llm-access-cursor-protocol"]
 duckdb-prebuilt = ["duckdb-runtime", "llm-access-store/duckdb-prebuilt"]
 duckdb-runtime = ["llm-access-store/duckdb-runtime"]
 duckdb-bundled = ["duckdb-runtime", "llm-access-store/duckdb-bundled"]
 
 [dependencies]
+llm-access-console = { path = "../llm-access-console", optional = true }
 llm-access-erased = { path = "../llm-access-erased" }
 llm-access-geoip = { path = "../llm-access-geoip" }
 llm-access-admission = { path = "../llm-access-admission" }

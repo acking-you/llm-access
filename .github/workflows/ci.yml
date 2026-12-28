@@ -69,6 +69,22 @@ jobs:
 
       - uses: actions/checkout@v7
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: apps/llm-access-frontend/package.json
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: apps/llm-access-frontend/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: apps/llm-access-frontend
+        run: pnpm install --frozen-lockfile
+
       - name: Install the pinned Rust toolchain
         env:
           CHANNEL: ${{ needs.changes.outputs.channel }}
@@ -141,6 +157,12 @@ jobs:
         run: |
           test -n "$TEST_POSTGRES_URL"
           python3 -B scripts/ci_affected.py run-test
+
+      - name: Exercise the embedded console from the native gateway
+        if: needs.changes.outputs.mode == 'all' || contains(format(' {0} ', needs.changes.outputs.test_crates), ' llm-access ')
+        run: |
+          cargo build --locked --jobs 4 -p llm-access --bin llm-access --no-default-features --features console
+          LLM_ACCESS_BIN="$PWD/target/debug/llm-access" node --test apps/llm-access-frontend/tests/console-cli.native.mjs
 
       - name: Stop isolated PostgreSQL
         if: always() && env.TEST_PG_ROOT != ''

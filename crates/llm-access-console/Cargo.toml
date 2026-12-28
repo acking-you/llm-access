@@ -1,0 +1,19 @@
+[package]
+name = "llm-access-console"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+tokio.workspace = true
+tower-http = { workspace = true, features = ["compression-gzip"] }
+
+[build-dependencies]
+anyhow.workspace = true

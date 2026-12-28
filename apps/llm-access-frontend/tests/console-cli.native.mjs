@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, get } from "node:http";
 import { test } from "node:test";
-import { gzipSync } from "node:zlib";
-import { createConsole } from "../cli/server.cjs";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
+import { resolve } from "node:path";
+import { tmpdir } from "node:os";
 
 async function listen(t, server) {
   server.listen(0, "127.0.0.1");
@@ -22,17 +24,36 @@ test("local console separates embedded routes, private peers and failed upstream
     res.end('{"error":"validation"}');
   });
   const admin = peer("admin");
-  const base = await listen(t, createConsole({
-    "/index.html": ["text/html", gzipSync("console").toString("base64")],
-  }, {
-    LLM_ACCESS_ADMIN_TARGET: await listen(t, admin),
-    AI_REVIEW_TARGET: await listen(t, peer("review")),
-    LLM_ACCESS_MONITOR_TARGET: await listen(t, peer("monitor")),
-    LLM_ACCESS_TARGET: await listen(t, peer("gateway")),
-  }));
+  const binary = resolve(process.env.LLM_ACCESS_BIN || "../../target/release/llm-access");
+  const child = spawn(binary, ["console", "--port", "0"], {
+    cwd: tmpdir(),
+    stdio: ["ignore", "pipe", "inherit"],
+    timeout: 20000,
+    env: {
+      PATH: "",
+      LLM_ACCESS_ADMIN_TARGET: await listen(t, admin),
+      AI_REVIEW_TARGET: await listen(t, peer("review")),
+      LLM_ACCESS_MONITOR_TARGET: await listen(t, peer("monitor")),
+      LLM_ACCESS_TARGET: await listen(t, peer("gateway")),
+    },
+  });
+  const exit = once(child, "exit");
+  const lines = createInterface({ input: child.stdout });
+  t.after(async () => { lines.close(); child.kill(); await exit; });
+  const [address] = await Promise.race([
+    once(lines, "line"),
+    exit.then(() => { throw Error("CLI exited before startup"); }),
+  ]);
+  const base = new URL(address).origin;
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
   for (const path of ["/", "/console/policy/fallback", "/console/policy/ai-review?run=2"]) {
     const response = await fetch(base + path);
-    assert.equal(await response.text(), "console");
+    const html = await response.text();
+    const script = html.match(/<script[^>]+src="(\/assets\/[^"]+\.js)"/);
+    assert.ok(script);
+    const js = await fetch(base + script[1]);
+    assert.match(js.headers.get("content-type"), /javascript/);
+    assert.ok((await js.text()).length);
     assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'/);
   }
   for (const path of ["/assets/missing.js", "/admin/cursor-gateway/accounts", "/api/missing"]) {

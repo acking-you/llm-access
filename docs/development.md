@@ -4,6 +4,11 @@ Run commands from this repository root. Install Rustup, Python 3.11+, protoc
 and the platform build tools. [rust-toolchain.toml](../rust-toolchain.toml)
 pins the stable compiler and Clippy.
 
+Before default or workspace builds, install the console dependencies once
+with `(cd apps/llm-access-frontend && pnpm install --frozen-lockfile)`.
+The [native console](../apps/llm-access-frontend/README.md) is embedded during
+compilation. UI changes also select the console crate and gateway in CI.
+
 ## Build budget
 
 On the shared Mac, check that `cargo -V` identifies

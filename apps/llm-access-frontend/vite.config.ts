@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-const { streamResponse } = createRequire(import.meta.url)("./cli/server.cjs");
+const { streamResponse } = createRequire(import.meta.url)("./dev-proxy.cjs");
 import { defineConfig, type ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -34,6 +34,10 @@ const proxy = {
 export default defineConfig({
   plugins: [react()],
   base: "/",
+  ...(process.env.LLM_ACCESS_EMBED === "1" ? {
+    envDir: false,
+    define: { "import.meta.env.VITE_LLM_ACCESS_ADMIN_BASE": JSON.stringify("") },
+  } : {}),
   server: {
     port: Number(process.env.PORT) || 19191,
     proxy,

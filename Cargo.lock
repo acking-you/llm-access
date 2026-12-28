@@ -4778,6 +4778,7 @@ dependencies = [
  "httpdate",
  "llm-access-admission",
  "llm-access-anthropic-pool",
+ "llm-access-console",
  "llm-access-core",
  "llm-access-cursor-protocol",
  "llm-access-erased",
@@ -4887,6 +4888,18 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "llm-access-console"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "reqwest 0.12.28",
+ "tokio",
+ "tower-http",
 ]
 
 [[package]]

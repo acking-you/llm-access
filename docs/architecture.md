@@ -48,6 +48,14 @@ DuckDB and the Cursor protocol. CI checks that dependency tree.
 
 ## Live administration console
 
+The `console` feature connects the `llm-access` binary to
+`llm-access-console`. Its build script runs Vite under Cargo's private
+`OUT_DIR` and generates a static path, MIME type and byte slice table.
+The subcommand runs before logging or storage initialization. Its Axum
+router binds only to loopback, validates Host and Origin, bounds request
+bodies at 32 MiB and streams upstream replies. The native client ignores
+system proxies and redirects. Admin tokens only travel on admin routes.
+
 The [local CLI](../apps/llm-access-frontend/README.md) embeds the console at
 build time and serves it on loopback. A fixed path map isolates Kiro admin,
 AI review, health and telemetry traffic. The web process has no provider

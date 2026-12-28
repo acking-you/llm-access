@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/llm-access",
+    "crates/llm-access-console",
     "crates/llm-access-admission",
     "crates/llm-access-ai-review",
     "crates/llm-access-analytics",

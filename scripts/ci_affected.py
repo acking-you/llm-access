@@ -186,6 +186,8 @@ def classify(paths: list[str]) -> Plan:
         for package in (owning_crate(path, directory_to_name) for path in rust_paths)
         if package is not None
     }
+    if any(path == UI_PREFIX or path.startswith(f"{UI_PREFIX}/") for path in paths):
+        seeds.add("llm-access-console")
     if not seeds:
         return Plan("none", frozenset(), frozenset(), ui_changed)
     return Plan(
@@ -281,7 +283,8 @@ def self_test() -> None:
         assert classify([shared]).mode == "all", shared
     assert changed_files("", "HEAD") is None
     ui = classify([f"{UI_PREFIX}/src/App.tsx"])
-    assert ui.mode == "none" and ui.ui_changed
+    assert ui.mode == "subset" and ui.ui_changed
+    assert {"llm-access-console", "llm-access"} <= ui.test_crates
     oauth_ui = classify(["crates/llm-access-oauth/web/app.js"])
     assert oauth_ui.mode == "subset" and oauth_ui.ui_changed
     assert oauth_ui.test_crates == frozenset({"llm-access-oauth"})

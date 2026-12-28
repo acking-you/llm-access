@@ -204,11 +204,19 @@
   margin-top: 10px;
 }
 
-.fb-workspace > .fb-review {
+.fb-workspace > :is(.fb-review, .fb-review-disclosure) {
   flex-shrink: 0;
   max-height: 24vh;
   overflow: auto;
   margin: 10px 22px 0;
+}
+
+.fb-review-disclosure summary {
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  padding-bottom: 10px;
 }
 
 .fb-muted {
@@ -1544,7 +1552,7 @@
     padding: 4px 7px;
   }
 
-  .fb-workspace > .fb-review {
+  .fb-workspace > :is(.fb-review, .fb-review-disclosure) {
     max-height: 116px;
     padding: 9px 12px;
     margin: 6px 12px 0;

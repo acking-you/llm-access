@@ -8,6 +8,10 @@ Kiro accepts Messages and [stateless Responses](docs/services.md#kiro-responses-
 The workspace also runs Cursor, Grok Build and OpenCode. It owns admission, moderation, usage accounting, the Postgres control
 plane and the React console. The public StaticFlow site consumes its HTTP API.
 
+Run `llm-access console` to serve the embedded Kiro operator UI on loopback.
+See [single-binary builds](apps/llm-access-frontend/README.md#build-the-portable-gateway)
+for a distribution without Node or DuckDB at runtime.
+
 ## Start here
 
 Work from this repository root, including when checked out at

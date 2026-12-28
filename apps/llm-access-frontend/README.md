@@ -1,19 +1,27 @@
 # Kiro operator console
 
-From this directory, use Node 24+ and the pinned pnpm to run from source.
+Run `llm-access console` and open the printed address, normally
+<http://127.0.0.1:19191/console>. Pass `--port 0` for an available port.
+The single Rust executable contains the HTML, scripts, styles, fonts and icons.
+It runs from any working directory without Node, pnpm, Vite or a web directory.
+
+## Build the portable gateway
+
+Run from the llm-access repository root with the pinned Rust toolchain, Node
+24+ and the pnpm version in package.json. Follow the [Mac build
+instructions](../../docs/development.md#build-budget) on the shared host.
 
 ```sh
-pnpm install --frozen-lockfile
-pnpm console
+(cd apps/llm-access-frontend && pnpm install --frozen-lockfile)
+cargo build --release --locked -j 4 -p llm-access --bin llm-access --no-default-features --features console
+./target/release/llm-access console
 ```
 
-Open the printed URL, normally <http://127.0.0.1:19191/console>. Stop with Ctrl+C.
-For distribution, run `pnpm build` once and copy **only**
-`dist/llm-access-console.cjs`. On a machine with Node, run
-`node llm-access-console.cjs --port 19191`. Port 0 selects a free port.
-The file contains the HTML, bundled React pages, lazy modules, fonts and icons.
-No Vite process, package install or static file server is needed at runtime.
-`pnpm preview` starts the last packaged file. `pnpm dev` still provides hot reload.
+Copy just `target/release/llm-access` to another machine of the same platform.
+This configuration leaves out DuckDB and the optional Cursor protocol. A
+default build includes the console and the existing gateway integrations,
+including the prebuilt DuckDB runtime. The console can be omitted from a
+server build by explicitly selecting the desired non-console features.
 
 ## Process boundaries
 
@@ -53,6 +61,13 @@ Historical usage and configured managed targets retain their original identities
 
 ## Verification
 
-Run `pnpm typecheck`, `pnpm test` and `pnpm build`. The build uses fresh Vite
-output in memory, atomically replaces the CLI and smoke-tests it on a temporary
-port. The smoke test only requests embedded assets.
+In this directory run `pnpm typecheck`, `pnpm test` and `pnpm build` to verify
+the UI. Vite dev and preview are available to frontend developers. Cargo uses a
+fresh private build directory, independent of Vite preview.
+
+Run `pnpm test:native` after building the executable. To check the UI with
+Playwright, run `node tests/console.browser.mjs` with Playwright installed
+or set `PLAYWRIGHT_MODULE` to its entry point. Optional environment variables
+are `PLAYWRIGHT_EXECUTABLE` for a local browser, `SHOTS` for an existing
+screenshot directory and `LLM_ACCESS_BIN` for the executable. Both native
+checks use isolated ports, fake services and an empty executable search path.

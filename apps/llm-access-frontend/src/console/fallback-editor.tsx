@@ -394,7 +394,15 @@ export default function GraphEditor({
             <X size={18} />
           </button>
         </header>
-        <ReviewChain state={review} onRetry={onRetryReview} />
+        {review.status === "ready" || review.status === "disabled" ? (
+          <details className="fb-review-disclosure">
+            <summary>
+              Thinking Guard · {review.status === "ready" ? review.reviewerName : "未启用"}
+              {review.unsaved ? " · 未保存" : ""}
+            </summary>
+            <ReviewChain state={review} onRetry={onRetryReview} />
+          </details>
+        ) : <ReviewChain state={review} onRetry={onRetryReview} />}
         <div className="fb-toolbar">
           <label>
             <span>请求模型预览</span>
