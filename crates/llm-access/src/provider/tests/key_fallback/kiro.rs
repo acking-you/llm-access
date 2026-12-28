@@ -7,6 +7,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 enum Fault {
+    CatalogMiss,
     Success,
     Http(u16, &'static str),
     HeadersTimeout,
@@ -30,6 +31,7 @@ enum Fault {
 
 async fn fixture_response(fault: Fault) -> Response {
     match fault {
+        Fault::CatalogMiss => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Fault::Success => (
             [(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")],
             kiro_eventstream_body(vec![
@@ -215,6 +217,10 @@ async fn exercise_with_targets(
             fixture_response(fault)
         }),
     );
+    let app = app.route(
+        "/List-Available-Models",
+        axum::routing::get(|| async { axum::Json(json!({"models":[{"modelId":"other-model"}]})) }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -222,6 +228,10 @@ async fn exercise_with_targets(
     let primary = tokio::spawn(async move {
         axum::serve(listener, app).await.expect("primary");
     });
+    if matches!(fault, Fault::CatalogMiss) {
+        super::super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &url);
+    }
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", url);
     let managed = fixture.calls.clone();
     let (mut state, store, fallback) = setup(fixture).await;
@@ -296,6 +306,10 @@ async fn exercise_with_targets(
             .expect("moderation records")
             .is_empty());
         assert!(!events[0].session_blocked);
+    }
+    if matches!(fault, Fault::CatalogMiss) {
+        std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+        super::super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
     }
     primary.abort();
     fallback.abort();
@@ -1736,5 +1750,28 @@ async fn corrupt_image_is_a_local_400_even_with_key_fallback_enabled() {
             .error_message
             .as_deref()
             .is_some_and(|s| s.contains("IDAT chunk CRC mismatch")));
+    }
+}
+
+#[tokio::test]
+async fn catalog_miss_retains_account_before_external_fallback() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, _, _, calls, events) = exercise(Fault::CatalogMiss, true, false).await;
+    assert_eq!(calls, 0);
+    assert_eq!(status, 200);
+    assert_eq!(events.len(), 1);
+    let attempts = request_attempts(&events[0]);
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0]["status_code"], 400);
+    assert_eq!(attempts[0]["account_name"], "kiro-a");
+    let selection = &attempts[0]["routing_diagnostics_json"]["kiro_cache_routing"]["attempts"][0];
+    assert_eq!(selection["selected_account"], "kiro-a");
+    assert_eq!(selection["capability"], "not_listed");
+    assert_eq!(attempts[1]["status_code"], 503);
+    assert_eq!(attempts[2]["status_code"], 200);
+    for target in &attempts[1..] {
+        assert!(target["routing_diagnostics_json"]
+            .get("kiro_cache_routing")
+            .is_none());
     }
 }

@@ -26,7 +26,7 @@ use super::{
     LimitPermit, ProviderDispatchDeps,
 };
 
-const MODEL: &str = "jev-1.13-free";
+pub(super) const MODEL: &str = "jev-1.13-free";
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,8 +154,7 @@ async fn run<P: StructuredReviewPolicy>(
             .await
             .map_err(|_| "review_key_lookup_failed")?
             .ok_or("review_key_missing")?;
-        if !admin.is_opencode_reviewer() || input.review_key.remaining_billable() <= 0
-        {
+        if !admin.is_opencode_reviewer() || input.review_key.remaining_billable() <= 0 {
             return Err("review_key_invalid");
         }
         let reservation = input

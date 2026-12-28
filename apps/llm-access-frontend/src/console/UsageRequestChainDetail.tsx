@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
-import { KiroSessionUsage } from "./KiroSessionUsage";
+import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, text, type JsonObject } from "./model";
 import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
@@ -50,7 +50,10 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     <ol className="console-fallback-route-list">
       {attempts.map((row, index) => {
         const diagnostics = usageDiagnostics(row);
-        const trace = asObject(asObject(diagnostics.moderation_fallback).trace);
+        const fallback = asObject(diagnostics.moderation_fallback);
+        const trace = asObject(fallback.trace);
+        const target = text(fallback.target_provider, "");
+        const role = target ? `回退目标 · ${target}` : requestChainRole(row);
         const providerId = text(trace.cursor_usage_event_id, "");
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
@@ -58,12 +61,13 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
             <header>
-              <strong>{requestChainRole(row) || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
+              <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
               <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>本次 HTTP {text(row.status_code)}</Pill>
             </header>
+            <AccountTimeline diagnostics={diagnostics} />
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
-            {providerId && !complete ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
+            {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
             {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
               <summary>此次会话与缓存路由</summary>
               <KiroSessionUsage diagnostics={diagnostics} />

@@ -103,3 +103,25 @@ test("original Usage links prefer the persisted owner across flat and nested pro
   assert.equal(usageRequestedModel({ model: "claude-effective", routing_diagnostics_json: { requested_model: "claude-user-alias" } }), "claude-user-alias");
   for (const value of [undefined, "{", "[]", null]) assert.equal(originalUsageId({ routing_diagnostics_json: value }), "");
 });
+
+test("per-account catalog checks stay on their own chain attempt", async () => {
+  const { accountTimeline, requestChainAttempts } = await import("../src/console/usage-chain.ts");
+  const primary = attempt(0, 400);
+  primary.routing_diagnostics_json.kiro_cache_routing = { attempts: [
+    { selected_account: "alpha", model: "alias", upstream_model: "claude-opus-5.5", capability: "not_listed", exit_reason: "model_not_listed" },
+    { selected_account: "beta", capability: "discovery_failed", exit_reason: "discovery_failed" },
+  ] };
+  const owner = { routing_diagnostics_json: JSON.stringify({ request_chain: {
+    record_kind: "request", attempts: [primary, attempt(1, 200)],
+  } }) };
+  const [first, second] = requestChainAttempts(owner);
+  const timeline = accountTimeline(usageDiagnostics(first));
+  assert.deepEqual(timeline.map(row => row.account), ["alpha", "beta"]);
+  assert.equal(timeline[0].model, "claude-opus-5.5");
+  assert.match(timeline[0].reason, /未发起推理/);
+  assert.equal(timeline[1].capability, "目录查询失败");
+  assert.deepEqual(accountTimeline(usageDiagnostics(second)), []);
+  assert.deepEqual(accountTimeline({ chain_synthetic: true }), []);
+  const legacy = accountTimeline({ kiro_cache_routing: { attempts: [{ selected_account: "legacy" }] } });
+  assert.equal(legacy[0].capability, "未记录能力检查");
+});

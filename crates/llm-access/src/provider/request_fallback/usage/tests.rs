@@ -47,7 +47,9 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
             context: context.clone(),
             key_id: "key".into(),
         }),
-        original: Bytes::from_static(br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#),
+        original: Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}"#,
+        ),
         key_id: "key".into(),
         planned_ids: Arc::new(Mutex::new(root.attempt_usage_event_ids.clone())),
         root,
@@ -425,14 +427,13 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
     first.output_tokens = 10;
     first.billable_tokens = 280_010;
     first.routing_diagnostics_json =
-        Some(json!({"request_chain":collector.root}).to_string());
+        Some(json!({"request_chain":collector.root,"kiro_cache_routing":{"attempts":[{"selected_account":"a","capability":"listed","exit_reason":"retry_next"}]}}).to_string());
     let mut placeholder = first.clone();
     placeholder.input_uncached_tokens = 0;
     placeholder.output_tokens = 0;
     placeholder.billable_tokens = 0;
-    placeholder.routing_diagnostics_json = Some(
-        json!({"request_chain":collector.root, "chain_synthetic":true}).to_string(),
-    );
+    placeholder.routing_diagnostics_json =
+        Some(json!({"request_chain":collector.root, "chain_synthetic":true}).to_string());
     collector
         .apply_usage_rollup(&placeholder)
         .await
@@ -491,6 +492,12 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
     )
     .expect("JSON");
     assert_eq!(diag["request_chain"]["attempt_count"], 2);
+    let attempts = &diag["request_chain"]["attempts"];
+    assert_eq!(
+        attempts[0]["routing_diagnostics_json"]["kiro_cache_routing"]["attempts"][0]["exit_reason"],
+        "retry_next"
+    );
+    assert_eq!(attempts[1]["account_name"], "b");
     let batch =
         UsageRollupBatch::from_usage_events("test".into(), None, 2, &[event]).expect("billing");
     assert_eq!(batch.source_event_count, 1);

@@ -797,3 +797,37 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.usage-account-history {
+  margin: 10px 0;
+  list-style: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field, 6px);
+  counter-reset: route;
+  overflow-wrap: anywhere;
+  background: var(--card);
+}
+.usage-account-history li {
+  position: relative;
+  padding: 10px 12px 10px 40px;
+  font-size: 12px;
+  counter-increment: route;
+}
+.usage-account-history li + li { border-top: 1px solid var(--border); }
+.usage-account-history li::before {
+  position: absolute;
+  left: 12px;
+  content: counter(route, decimal-leading-zero);
+  font: 11px/1.8 monospace;
+  color: var(--muted-foreground);
+}
+.usage-account-history li > div { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: baseline; }
+.usage-account-history small, .usage-account-history code {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.usage-account-history .warn { color: var(--warning, #b76a08); }
+.usage-account-history .listed { color: var(--success); }

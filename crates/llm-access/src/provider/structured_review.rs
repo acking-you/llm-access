@@ -225,6 +225,9 @@ pub(super) trait StructuredReviewPolicy: Clone + Send + Sync + 'static {
 
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure>;
 
+    /// Only trusted transport code supplies the model, never the model output.
+    fn set_review_model(&self, _decision: &mut Self::Decision, _model: &'static str) {}
+
     /// Report the effective decision without persisting the review evidence.
     fn decision_diagnostics(&self, decision: &Self::Decision) -> Value;
 }
@@ -264,7 +267,6 @@ impl ReviewFailure {
             .as_ref()
             .map_or_else(|| review_failure_status(self.kind), |response| response.status)
     }
-
 }
 
 pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
@@ -300,8 +302,10 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
             .await;
             review_permit = permit;
             match outcome {
-                super::structured_review_opencode::OpenCodeReviewOutcome::Success(decision) => {
-                    return Ok(decision)
+                super::structured_review_opencode::OpenCodeReviewOutcome::Success(mut decision) => {
+                    policy
+                        .set_review_model(&mut decision, super::structured_review_opencode::MODEL);
+                    return Ok(decision);
                 },
                 super::structured_review_opencode::OpenCodeReviewOutcome::Failed(attempt) => {
                     global_admitted = attempt.global_admitted;
@@ -336,56 +340,50 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
         }
     }
     let (outcome, _permit) = super::structured_review_kiro::try_first(
-            review_key.key_id.clone(),
-            &review,
-            review_key,
-            review_evidence,
-            policy.clone(),
-            super::structured_review_kiro::KiroReviewRouting {
-                config,
-                deps: deps.clone(),
-                existing_permit: review_permit,
-                global_admitted,
-                opencode_attempt,
-            },
-        )
-        .await;
-        match outcome {
-            super::structured_review_kiro::KiroReviewOutcome::Success(decision) => {
-                Ok(decision)
-            },
-            super::structured_review_kiro::KiroReviewOutcome::Failed(attempt) => {
-                Err(ReviewFailure {
-                    kind: attempt.error_class.unwrap_or("review_kiro_failed"),
-                    message: format!("Kiro review failed with HTTP {}", attempt.status_code),
-                    should_record_synthetic_usage: attempt.usage_event_id.is_none(),
-                    terminal_response: None,
-                })
-            },
-            super::structured_review_kiro::KiroReviewOutcome::AccountingFailed => {
-                Err(ReviewFailure {
-                    kind: "review_usage_record_failed",
-                    message: "Failed to record the Kiro structured-review usage".into(),
-                    should_record_synthetic_usage: true,
-                    terminal_response: None,
-                })
-            },
-            super::structured_review_kiro::KiroReviewOutcome::AdmissionFailed(rejection) => {
-                let response = rejection.into_response();
-                let kind = if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                    "global_request_rpm_exceeded"
-                } else {
-                    "global_request_limiter_unavailable"
-                };
-                let response = ReviewErrorResponse::from_response(response);
-                Err(ReviewFailure {
-                    kind,
-                    message: "Global structured-review admission failed".into(),
-                    should_record_synthetic_usage: true,
-                    terminal_response: Some(Box::new(response)),
-                })
-            },
-        }
+        review_key.key_id.clone(),
+        &review,
+        review_key,
+        review_evidence,
+        policy.clone(),
+        super::structured_review_kiro::KiroReviewRouting {
+            config,
+            deps: deps.clone(),
+            existing_permit: review_permit,
+            global_admitted,
+            opencode_attempt,
+        },
+    )
+    .await;
+    match outcome {
+        super::structured_review_kiro::KiroReviewOutcome::Success(decision) => Ok(decision),
+        super::structured_review_kiro::KiroReviewOutcome::Failed(attempt) => Err(ReviewFailure {
+            kind: attempt.error_class.unwrap_or("review_kiro_failed"),
+            message: format!("Kiro review failed with HTTP {}", attempt.status_code),
+            should_record_synthetic_usage: attempt.usage_event_id.is_none(),
+            terminal_response: None,
+        }),
+        super::structured_review_kiro::KiroReviewOutcome::AccountingFailed => Err(ReviewFailure {
+            kind: "review_usage_record_failed",
+            message: "Failed to record the Kiro structured-review usage".into(),
+            should_record_synthetic_usage: true,
+            terminal_response: None,
+        }),
+        super::structured_review_kiro::KiroReviewOutcome::AdmissionFailed(rejection) => {
+            let response = rejection.into_response();
+            let kind = if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                "global_request_rpm_exceeded"
+            } else {
+                "global_request_limiter_unavailable"
+            };
+            let response = ReviewErrorResponse::from_response(response);
+            Err(ReviewFailure {
+                kind,
+                message: "Global structured-review admission failed".into(),
+                should_record_synthetic_usage: true,
+                terminal_response: Some(Box::new(response)),
+            })
+        },
+    }
 }
 
 pub(super) fn review_model() -> &'static str {
@@ -435,9 +433,14 @@ async fn resolve_review_key(
             should_record_synthetic_usage: true,
             terminal_response: None,
         })?
-        .filter(|key| key.key_id == admin_key.id && key.provider_type == PROVIDER_KIRO
-            && key.status == KEY_STATUS_ACTIVE && !key.kiro_thinking_guard_enabled
-            && !key.kiro_claude_auto_approve_enabled && key.remaining_billable() > 0)
+        .filter(|key| {
+            key.key_id == admin_key.id
+                && key.provider_type == PROVIDER_KIRO
+                && key.status == KEY_STATUS_ACTIVE
+                && !key.kiro_thinking_guard_enabled
+                && !key.kiro_claude_auto_approve_enabled
+                && key.remaining_billable() > 0
+        })
         .ok_or_else(|| ReviewFailure {
             kind: "review_key_authentication_failed",
             message: "dedicated Kiro review key could not be authenticated".to_string(),

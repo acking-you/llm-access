@@ -56,7 +56,7 @@ use super::{
         randomized_same_account_retry_delay, same_account_retry_delay,
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
-    kiro_cache_routing::{CacheRouteInput, CacheRouter},
+    kiro_cache_routing::{annotate_selection, CacheRouteInput, CacheRouter},
     kiro_capabilities::{resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features},
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
@@ -376,7 +376,8 @@ fn compact_native_kiro_request(
         llm_access_kiro::anthropic::converter::get_context_window_size(model) as u64
     });
     // Native generation does not forward Anthropic max_tokens, so reserve the
-    // model's catalog output allowance rather than trusting a smaller client cap.
+    // model's catalog output allowance rather than trusting a smaller client
+    // cap.
     let output_reserve = capabilities
         .model
         .as_ref()
@@ -780,7 +781,8 @@ async fn dispatch_kiro_inner(
     if let Some(diagnostics) = thinking_guard_diagnostics.as_ref() {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
     }
-    // Candidate load only. Permit wait is `select_kiro_route_with_account_permit`.
+    // Candidate load only. Permit wait is
+    // `select_kiro_route_with_account_permit`.
     let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
         Ok(report) => {
             let mut timing = report.timing;
@@ -1452,8 +1454,9 @@ async fn dispatch_kiro_inner(
         }
         // Proactive auto-compaction gate (websearch path): this branch performs
         // no anchor-based recovery, so it gates on the local request estimate
-        // only. The main path below uses the contextUsage-accurate gate. Trigger
-        // comes from PG runtime config (route.compact_trigger_tokens; 0 = off).
+        // only. The main path below uses the contextUsage-accurate gate.
+        // Trigger comes from PG runtime config (route.compact_trigger_tokens; 0
+        // = off).
         let trigger = routes[0].compact_trigger_tokens;
         if trigger > 0
             && (request_input_tokens as u64) >= trigger
@@ -1556,28 +1559,44 @@ async fn dispatch_kiro_inner(
             .get_or_insert_with(KiroRequestProfile::default)
             .upstream_model_id = kiro_model_registry.upstream_model_id(&effective_model);
     } else if native_model {
+        // These are catalog lookups only. Keep them separate from selections
+        // so a successful lookup is never mistaken for an inference call.
+        let mut checks = Vec::new();
         let mut discovered = false;
         for candidate in routes.iter().take(account_attempt_limit) {
-            if let Ok(route) =
-                hydrate_kiro_route_for_dispatch(candidate.clone(), route_store.as_ref()).await
+            let result = match hydrate_kiro_route_for_dispatch(
+                candidate.clone(),
+                route_store.as_ref(),
+            )
+            .await
             {
-                if let Ok(Some(catalog)) = super::kiro_capabilities::resolve_kiro_model_catalog(
+                Err(_) => "route_hydration_failed",
+                Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
                     &route,
                     route_store.as_ref(),
                 )
                 .await
                 {
-                    if catalog
-                        .models
-                        .iter()
-                        .any(|model| model.model_id == effective_model)
+                    Ok(Some(catalog))
+                        if catalog
+                            .models
+                            .iter()
+                            .any(|model| model.model_id == effective_model) =>
                     {
-                        discovered = true;
-                        break;
-                    }
-                }
+                        "listed"
+                    },
+                    Ok(Some(_)) => "not_listed",
+                    Ok(None) => "not_checked",
+                    Err(_) => "discovery_failed",
+                },
+            };
+            checks.push(serde_json::json!({"account":candidate.account_name,"capability":result}));
+            if result == "listed" {
+                discovered = true;
+                break;
             }
         }
+        merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({"kiro_catalog_discovery":{"model":effective_model,"checks":checks}}).to_string());
         if discovered {
             request_profile
                 .get_or_insert_with(KiroRequestProfile::default)
@@ -1819,6 +1838,10 @@ async fn dispatch_kiro_inner(
         let mut route = match hydrate_kiro_route_for_dispatch(route, route_store.as_ref()).await {
             Ok(route) => route,
             Err(response) => {
+                annotate_selection(
+                    &mut usage_meta,
+                    serde_json::json!({"capability":"not_checked","exit_reason":"route_hydration_failed","status_code":response.status().as_u16()}),
+                );
                 usage_meta.mark_failover();
                 exclude_kiro_routing_identity(
                     &routes,
@@ -1833,13 +1856,25 @@ async fn dispatch_kiro_inner(
                 {
                     continue;
                 }
-                return KiroDispatchOutcome::Response(
-                    last_upstream_rate_limit
-                        .clone()
-                        .map(kiro_saved_upstream_rate_limit_failure)
-                        .map(KiroRouteFailure::into_response)
-                        .unwrap_or(response),
-                );
+                let response = last_upstream_rate_limit
+                    .clone()
+                    .map(kiro_saved_upstream_rate_limit_failure)
+                    .map(KiroRouteFailure::into_response)
+                    .unwrap_or(response);
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&effective_model),
+                        status: response.status(),
+                        meta: &mut usage_meta,
+                    },
+                    "route_hydration_failed",
+                    "Failed to load selected account",
+                )
+                .await;
+                return KiroDispatchOutcome::Response(response);
             },
         };
         let capabilities = {
@@ -1852,6 +1887,10 @@ async fn dispatch_kiro_inner(
             {
                 Ok(capabilities) => capabilities,
                 Err(message) => {
+                    annotate_selection(
+                        &mut usage_meta,
+                        serde_json::json!({"upstream_model":upstream_model_id,"capability":"discovery_failed","exit_reason":"discovery_failed"}),
+                    );
                     capability_failures.push(serde_json::json!({
                         "account_name": &route.account_name,
                         "egress": kiro_refresh::refresh_egress_diagnostic(&route),
@@ -1907,7 +1946,19 @@ async fn dispatch_kiro_inner(
         };
         // Bundled aliases also resolve to an exact upstream ID. The selected
         // account must advertise it before inference, just like a synced model.
-        if capabilities.catalog_available && capabilities.model.is_none() {
+        let unavailable = capabilities.catalog_available && capabilities.model.is_none();
+        annotate_selection(
+            &mut usage_meta,
+            serde_json::json!({
+             "upstream_model":upstream_model_id,
+             "capability":if unavailable {"not_listed"} else if capabilities.catalog_available {"listed"} else {"not_checked"}
+            }),
+        );
+        if unavailable {
+            annotate_selection(
+                &mut usage_meta,
+                serde_json::json!({"exit_reason":"model_not_listed"}),
+            );
             exclude_kiro_routing_identity(
                 &routes,
                 &mut failed_accounts,
@@ -1921,10 +1972,24 @@ async fn dispatch_kiro_inner(
             {
                 continue;
             }
+            let message = "model is not available for the routed accounts";
+            record_kiro_pre_dispatch_failure_response(
+                KiroPreDispatchFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: public_path,
+                    model: Some(&effective_model),
+                    status: StatusCode::BAD_REQUEST,
+                    meta: &mut usage_meta,
+                },
+                "kiro_model_not_listed",
+                message,
+            )
+            .await;
             return KiroDispatchOutcome::Response(kiro_json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
-                "model is not available for the routed accounts",
+                message,
             ));
         }
         route.stream_idle_timeout_ms = super::kiro_timeout::watchdog_timeout_ms(
@@ -2100,6 +2165,19 @@ async fn dispatch_kiro_inner(
                 context
             },
             Err(err) => {
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&effective_model),
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        meta: &mut usage_meta,
+                    },
+                    "kiro_cache_configuration",
+                    "Invalid cache configuration",
+                )
+                .await;
                 return KiroDispatchOutcome::Response(kiro_json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",
@@ -2109,16 +2187,16 @@ async fn dispatch_kiro_inner(
         };
 
         // Proactive auto-compaction gate (main path): recover the previous
-        // turn's cached token counts (real + local) for this conversation prefix
-        // and estimate the current turn's real consumption as
+        // turn's cached token counts (real + local) for this conversation
+        // prefix and estimate the current turn's real consumption as
         // `real_prev + max(0, local_now - local_prev)`, gated against
         // max(local_now, estimated_real). The recovered real value is accurate
         // where the local estimate drifts (large context + bridge scaffolding +
-        // the 15k/ratio rule), while the delta keeps the newest turn in play (so
-        // a large follow-up paste still fires the gate). After a compaction the
-        // prefix changes so recovery misses and the gate falls back to the (now
-        // small) local count — no deadlock. Compaction-summary requests are
-        // always exempt. Trigger comes from PG runtime config
+        // the 15k/ratio rule), while the delta keeps the newest turn in play
+        // (so a large follow-up paste still fires the gate). After a compaction
+        // the prefix changes so recovery misses and the gate falls back to the
+        // (now small) local count — no deadlock. Compaction-summary requests
+        // are always exempt. Trigger comes from PG runtime config
         // (route.compact_trigger_tokens; 0 = off).
         let compact_trigger = route.compact_trigger_tokens;
         if compact_trigger > 0 && !key.kiro_context_compaction_enabled {
@@ -2184,6 +2262,19 @@ async fn dispatch_kiro_inner(
         }) {
             Ok(body) => body,
             Err(_) => {
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&effective_model),
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        meta: &mut usage_meta,
+                    },
+                    "kiro_encode_failure",
+                    "failed to encode kiro request",
+                )
+                .await;
                 return KiroDispatchOutcome::Response(kiro_json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",
@@ -2384,6 +2475,7 @@ async fn dispatch_kiro_inner(
         let prepared_response = match prepared_response {
             Ok(response) => response,
             Err(failure) => {
+                record_kiro_failure_diagnostics(&mut usage_meta, &route, &failure);
                 let runtime_failure = failure.runtime_failure.clone();
                 let should_failover = should_failover_after_kiro_route_failure(
                     &failure,
@@ -2702,6 +2794,10 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
         let route = match hydrate_kiro_route_for_dispatch(route, route_store.as_ref()).await {
             Ok(route) => route,
             Err(response) => {
+                annotate_selection(
+                    &mut usage_meta,
+                    serde_json::json!({"capability":"not_checked","exit_reason":"route_hydration_failed","status_code":response.status().as_u16()}),
+                );
                 usage_meta.mark_failover();
                 exclude_kiro_routing_identity(
                     &routes,
@@ -2716,13 +2812,28 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
                 {
                     continue;
                 }
-                return last_upstream_rate_limit
+                let response = last_upstream_rate_limit
                     .clone()
                     .map(kiro_saved_upstream_rate_limit_failure)
                     .map(KiroRouteFailure::into_response)
                     .unwrap_or(response);
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: "/v1/messages",
+                        model: Some(&payload.model),
+                        status: response.status(),
+                        meta: &mut usage_meta,
+                    },
+                    "route_hydration_failed",
+                    "Failed to load selected account",
+                )
+                .await;
+                return response;
             },
         };
+        annotate_selection(&mut usage_meta, serde_json::json!({"capability":"not_applicable"}));
         let mut route_usage_meta = usage_meta.clone();
         match call_kiro_mcp_for_route(
             &route,
@@ -4438,6 +4549,27 @@ fn record_kiro_failure_diagnostics(
     route: &ProviderKiroRoute,
     failure: &KiroRouteFailure,
 ) {
+    let reason = if failure.auth_refresh_failure {
+        "auth_refresh_failed"
+    } else {
+        match failure.kind {
+            KiroRouteFailureKind::RateLimited {
+                ..
+            } => "rate_limited",
+            KiroRouteFailureKind::QuotaExhausted => "quota_exhausted",
+            KiroRouteFailureKind::LocalRpmLimited(_) => "local_rpm",
+            KiroRouteFailureKind::RetryNextWithCooldown {
+                ..
+            } => "cooldown",
+            KiroRouteFailureKind::RetryNext => "retry_next",
+            KiroRouteFailureKind::NextLayer => "next_layer",
+            KiroRouteFailureKind::Fatal => "fatal",
+        }
+    };
+    annotate_selection(
+        usage_meta,
+        serde_json::json!({"exit_reason":reason,"status_code":failure.status.as_u16()}),
+    );
     let Some(retry_after) = failure.retry_after else {
         return;
     };

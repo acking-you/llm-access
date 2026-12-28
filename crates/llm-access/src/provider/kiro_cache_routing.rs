@@ -214,7 +214,8 @@ impl CacheRouter<'_> {
                     {
                         // Upstream throttling is not local contention. Keep
                         // its cooldown intact and try another eligible account
-                        // instead of waiting to send the next burst to this one.
+                        // instead of waiting to send the next burst to this
+                        // one.
                         fallback_reason = Some("account_cooldown");
                         break;
                     }
@@ -454,4 +455,28 @@ fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
     let mut value = value;
     value["attempts"] = json!(history);
     merge_routing_diagnostics_json(meta, &json!({"kiro_cache_routing":value}).to_string());
+}
+
+/// Enrich only the active selection. The next select snapshots this history
+/// before replacing the top-level affinity and load fields.
+pub(super) fn annotate_selection(meta: &mut ProviderUsageMetadata, fields: serde_json::Value) {
+    let Some(mut diagnostics) = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return;
+    };
+    let Some(attempt) = diagnostics
+        .pointer_mut("/kiro_cache_routing/attempts")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|rows| rows.last_mut())
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    if let serde_json::Value::Object(fields) = fields {
+        attempt.extend(fields);
+        meta.routing_diagnostics_json = Some(diagnostics.to_string());
+    }
 }

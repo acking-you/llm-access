@@ -85,6 +85,31 @@ Conversion preserves the legacy Cursor account-level timeout in the Key settings
 it does not introduce an outer pool deadline. Consecutive managed graph nodes are
 distinct attempts, while the legacy mode retains its account/model grouping.
 
+## Read a Kiro request trace
+
+Start at `routing_diagnostics_json.request_chain.attempts`. Each element
+represents a provider attempt with its own status and diagnostics. The parent
+status reflects the final response. Read the native attempt's diagnostics for
+account history, even if the final account identifies an external adapter.
+
+- `kiro_catalog_discovery.checks` contains preliminary lookups for an unknown
+  model. These lookups do not send inference traffic.
+- `kiro_cache_routing.attempts` lists account selections in order. Each
+  selection identifies the account, requested route model and, when checked,
+  the upstream model. `fallback_reason` describes the affinity decision.
+  `exit_reason` describes why the selected account could not continue.
+- `capability` distinguishes `listed`, `not_listed`, `discovery_failed`,
+  `not_checked` and `not_applicable`. A catalog miss skips inference on that
+  account. It does not establish that an inference request would return 404.
+- An older synthetic attempt may lack account history. Never infer its
+  account from the final fallback target or count it as another request.
+
+For Thinking Guard, correlate the source and reviewer by `review_id`.
+A failed review with a synthetic response can have HTTP 200 on the source.
+Check `review_completed` and `review_failure_kind` before counting a verdict.
+The presence of an OpenCode attempt alone does not establish that it made
+the final decision.
+
 ## Console interaction
 
 Provide an expanded canvas editor with horizontal stage groups, explicit stage

@@ -1,7 +1,7 @@
 import { useConsoleLoad } from "../use-console-load";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
-import { KiroSessionUsage } from "../KiroSessionUsage";
+import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
 import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -546,7 +546,7 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
   const singularKeyword = text(data.matched_keyword, "");
   if (singularKeyword && !keywords.includes(singularKeyword)) keywords.unshift(singularKeyword);
   const categories = stringList(data.matched_categories ?? request.payload.matched_categories);
-  const reviewEventErrorClass = isReviewEvent ? text(row.error_class, "") : "";
+  const reviewEventErrorClass = isReviewEvent ? text(row.error_class, Number(row.status_code) >= 400 ? `HTTP ${text(row.status_code)}` : "") : "";
   const reviewEventErrorMessage = isReviewEvent ? text(row.error_message, "") : "";
   const failureKind = text(data.review_failure_kind, text(diagnostics.review_failure_kind, reviewEventErrorClass));
   const failureMessage = text(data.review_failure_message, text(diagnostics.review_failure_message, reviewEventErrorMessage));
@@ -559,9 +559,9 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
     sessionId: text(data.review_session_id, text(diagnostics.review_session_id, "")),
     parentThreadId: text(data.review_parent_thread_id, text(diagnostics.review_parent_thread_id, "")),
     reviewerThreadId: text(data.review_thread_id, text(diagnostics.review_thread_id, "")),
-    model: text(data.review_model, isReviewEvent ? text(row.model, "") : ""),
+    model: isReviewEvent ? text(row.mapped_model, text(row.model, "")) : text(data.review_model, ""),
     outcome,
-    action,
+    action: failureKind && !outcome && sourceData?.synthetic_response === true ? "synthetic_failure" : action,
     riskLevel: text(data.review_risk_level, text(response.risk_level, "")),
     policyRelevantAction: optionalBoolean(data.review_policy_relevant_action)
       ?? optionalBoolean(response.policy_relevant_action),
@@ -608,6 +608,7 @@ function reviewActionLabel(action: string): string {
     case "block": return "拦截请求并记录会话封禁";
     case "respond_public_identity": return "返回请求模型的公开身份";
     case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
+    case "synthetic_failure": return "审核失败，返回预设回复";
     case "return_error": return "返回审核错误，停止 fallback";
     default: return action || "—";
   }
@@ -1288,7 +1289,7 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         <div>
           <span>STRUCTURED REVIEW</span>
           <h3>{policy}</h3>
-          <p>{recordRole} · 关键词只负责召回，最终动作由结构化审核结论决定。</p>
+          <p>{recordRole} · {review.failureKind ? "审核调用失败，未得到模型判定。请检查失败原因与实际响应。" : "关键词只负责召回，最终动作由结构化审核结论决定。"}</p>
         </div>
         <Pill tone={tone}>{result}</Pill>
       </div>
@@ -1465,7 +1466,9 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
   const review = reviewPresentation(detail, diagnostics);
-  const reviewAttempts = [asObject(diagnostics.review_opencode_attempt), asObject(diagnostics.review_kiro_attempt)]
+  const nativeReviews = asArray(diagnostics.review_kiro_attempts).filter(isObject);
+  const reviewAttempts = [asObject(diagnostics.review_opencode_attempt),
+    ...(nativeReviews.length ? nativeReviews : [asObject(diagnostics.review_kiro_attempt)])]
     .filter((attempt) => Object.keys(attempt).length > 0);
   const transportAttempts = asArray(diagnostics.transport_attempts).filter(isObject);
   const reviewLink = transportAttempts.find((attempt) => attempt.kind === "review_link");
@@ -1498,6 +1501,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
       <UsageAccountAttempts detail={detail} />
+      {!diagnostics.request_chain && <AccountTimeline diagnostics={diagnostics} />}
       <KiroSessionUsage diagnostics={diagnostics} />
       <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
@@ -1545,8 +1549,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           const plannedUsageId = text(attempt.planned_usage_event_id, "");
           return <li className="console-fallback-route-step" key={`${text(attempt.provider_type)}-${index}`}>
             <div className="console-fallback-route-marker">{index + 1}</div>
-            <div className="console-fallback-route-body"><strong>{text(attempt.provider_type)} · {text(attempt.model)} · HTTP {text(attempt.status_code)}</strong>
-              <p>耗时 {formatDuration(attempt.latency_ms)} · {text(attempt.error_class, "完成")}</p>
+            <div className="console-fallback-route-body"><strong>{text(attempt.provider_type, "Kiro")} · {text(attempt.model)} · HTTP {text(attempt.status_code)}</strong>
+              <p>{attempt.account_name ? `账号 ${text(attempt.account_name)} · ` : ""}耗时 {formatDuration(attempt.latency_ms)} · {text(attempt.error_class, text(attempt.failure_kind, text(attempt.outcome, "未记录结果")))}{attempt.next_action ? ` · ${text(attempt.next_action)}` : ""}</p>
               {usageId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(usageId)}>查看节点 Usage</button> : plannedUsageId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(plannedUsageId)}>查看预留 Usage（可能尚未生成）</button> : <span className="console-muted">无独立 Usage</span>}
             </div>
           </li>;

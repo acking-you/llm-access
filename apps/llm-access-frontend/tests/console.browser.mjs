@@ -21,6 +21,34 @@ const peer = createServer(async (req, res) => {
   if (body) writes.push([path, JSON.parse(body)]);
   let result = {};
   if (path === "/healthz") result = { status: "ok" };
+  if (path.endsWith("/usage/demo-guard")) result = {
+    id: "demo-guard", key_name: key.name, provider_type: "kiro", model: "claude-opus-5.5", status_code: 200,
+    request_method: "POST", request_url: "/v1/messages",
+    routing_diagnostics_json: JSON.stringify({ review_failure_kind: "review_kiro_refused", kiro_thinking_guard: {
+      matched: true, review_model: "permission-classifier", matched_keywords: ["system prompt"],
+      review_attempted: true, review_completed: false, synthetic_response: true,
+    } }),
+  };
+  if (path.endsWith("/usage/demo-chain")) {
+    const model = "claude-opus-5.5";
+    result = {
+      id: "demo-chain", key_name: key.name, provider_type: "kiro", model, mapped_model: "grok-4.7", status_code: 200,
+      request_method: "POST", request_url: "/v1/messages",
+      routing_diagnostics_json: JSON.stringify({ request_chain: {
+        chain_id: "demo", request_usage_event_id: "demo-chain", record_kind: "request", complete: true,
+        attempts: [
+          { id: "demo-chain", provider_type: "kiro", model, status_code: 400, account_name: "kiro-beta",
+            error_message: "model is not available for the routed accounts",
+            routing_diagnostics_json: { kiro_cache_routing: { attempts: [
+              { selected_account: "kiro-alpha", upstream_model: model, capability: "listed", status_code: 429, exit_reason: "rate_limited" },
+              { selected_account: "kiro-beta", upstream_model: model, capability: "not_listed", exit_reason: "model_not_listed" },
+            ] } } },
+          { id: "demo-next", provider_type: "kiro", mapped_model: "grok-4.7", status_code: 200, output_tokens: 125,
+            routing_diagnostics_json: { moderation_fallback: { target_provider: "cursor" } } },
+        ],
+      } }),
+    };
+  }
   if (path.endsWith("/usage/metrics")) result = { summary: { total_requests: 1348, ok_requests: 1337, non_ok_requests: 11, failover_request_count: 32 } };
   if (path.endsWith("/cache-stats")) result = { prefix_tree: { resident_tokens: 50218 } };
   if (path.endsWith("/usage-journal/status")) result = { worker: { state: "running" } };
@@ -67,6 +95,16 @@ try {
   await page.goto(address);
   await page.getByText("内部审核", { exact: true }).waitFor();
   await shot("overview");
+  await page.goto(address + "/usage?usage_id=demo-chain");
+  const history = page.getByLabel("账号尝试与模型能力");
+  await history.getByText("kiro-alpha").waitFor();
+  await history.getByText("目录未列出").waitFor();
+  await page.getByText(/回退目标 · cursor/).waitFor();
+  await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot("usage-chain");
+  await page.goto(address + "/usage?usage_id=demo-guard");
+  await page.getByText("审核失败，返回预设回复", { exact: true }).first().waitFor();
+  await page.getByText("审核调用失败", { exact: true }).first().waitFor();
   await page.goto(address + "/policy/moderation");
   await page.getByText("测试规则").click();
   await page.getByText("判定依据").waitFor();
@@ -119,6 +157,10 @@ try {
   await page.goto(address + "/policy/moderation");
   await page.getByText("测试规则").waitFor();
   await shot("mobile-review");
+  await page.goto(address + "/usage?usage_id=demo-chain");
+  await history.getByText("kiro-beta").waitFor();
+  await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot("mobile-usage-chain");
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

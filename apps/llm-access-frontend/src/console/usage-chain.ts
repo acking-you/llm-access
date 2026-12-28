@@ -122,3 +122,40 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
   }
   return { ...pending, description: hasFallback ? "已进入独立模型链，尚未读取到最终结果。可刷新链路继续查看。" : "这条记录是主链尝试的结果，不代表整条请求结果。可刷新链路查看后续尝试。" };
 }
+
+const capabilities: Record<string, string> = {
+  route_hydration_failed: "账号加载失败", listed: "目录已列出", not_listed: "目录未列出", discovery_failed: "目录查询失败",
+  not_checked: "未检查", not_applicable: "无需检查",
+};
+const exits: Record<string, string> = {
+  route_hydration_failed: "账号加载失败", discovery_failed: "能力查询失败",
+  model_not_listed: "目录缺少该模型，未发起推理", rate_limited: "上游限流",
+  quota_exhausted: "额度耗尽", local_rpm: "本地 RPM 达到上限", auth_refresh_failed: "凭据刷新失败",
+  cooldown: "账号进入冷却", retry_next: "上游请求失败", next_layer: "转交下一层", fatal: "不可重试的错误",
+};
+
+export function accountTimeline(diagnostics: JsonObject) {
+  const history = object(diagnostics.kiro_cache_routing).attempts;
+  if (!Array.isArray(history)) return [];
+  return history.map(object).map(row => {
+    const value = (key: string) => typeof row[key] === "string" ? String(row[key]) : "";
+    return {
+      account: value("selected_account"), model: value("upstream_model") || value("cache_model") || value("model"),
+      capability: capabilities[value("capability")] ?? "未记录能力检查",
+      listed: row.capability === "listed",
+      reason: exits[value("exit_reason")] ?? value("exit_reason"),
+      code: typeof row.status_code === "number" ? row.status_code : null,
+      decision: value("decision"), affinity: value("fallback_reason"),
+    };
+  });
+}
+
+
+export function catalogDiscovery(diagnostics: JsonObject) {
+  const discovery = object(diagnostics.kiro_catalog_discovery);
+  const checks = Array.isArray(discovery.checks) ? discovery.checks.map(object) : [];
+  return checks.map(check => ({
+    account: String(check.account || "未知账号"),
+    capability: capabilities[String(check.capability)] ?? "未知",
+  }));
+}

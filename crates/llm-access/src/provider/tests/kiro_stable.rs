@@ -98,7 +98,43 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                     std::env::remove_var(name);
                 }
                 server.abort();
+                wait_for_usage_event_count(&store, 1).await;
                 let calls = calls.lock().expect("calls").clone();
+                {
+                    let events = store.usage_events.lock().expect("events");
+                    let diagnostics: Value = serde_json::from_str(
+                        events
+                            .last()
+                            .expect("usage")
+                            .routing_diagnostics_json
+                            .as_deref()
+                            .expect("diagnostics"),
+                    )
+                    .expect("JSON");
+                    let detail = diagnostics
+                        .pointer("/request_chain/attempts/0/routing_diagnostics_json")
+                        .unwrap_or(&diagnostics);
+                    let attempts = detail["kiro_cache_routing"]["attempts"]
+                        .as_array()
+                        .expect("account history");
+                    assert_eq!(attempts.len(), 2);
+                    assert_eq!(attempts[0]["selected_account"], "unsupported");
+                    assert_eq!(attempts[0]["capability"], "not_listed");
+                    assert_eq!(attempts[0]["exit_reason"], "model_not_listed");
+                    assert_eq!(attempts[1]["selected_account"], "supported");
+                    assert_eq!(
+                        attempts[1]["capability"],
+                        if available { "listed" } else { "not_listed" }
+                    );
+                    assert_eq!(
+                        attempts[1]["upstream_model"],
+                        llm_access_kiro::anthropic::converter::map_model(model).expect("model")
+                    );
+                    assert_eq!(
+                        events.last().expect("usage").account_name.as_deref(),
+                        Some("supported")
+                    );
+                }
                 let accounts = store
                     .usage_events
                     .lock()

@@ -157,7 +157,7 @@ pub(super) async fn dispatch(
     mut key: AuthenticatedKey,
     request: Request<Body>,
     deps: ProviderDispatchDeps,
-    automatic: AutomaticRequest,
+    mut automatic: AutomaticRequest,
 ) -> Response {
     key.fallback.enabled = true;
     let Some(permit) = automatic.kiro_permit.lock().clone() else {
@@ -201,6 +201,13 @@ pub(super) async fn dispatch(
     .await
     .with_request_body(&body, 0)
     .with_request_activity(deps.request_activity.clone(), &key.key_id);
+    // The collector retains the native account history on the source attempt.
+    // Never attribute its selections to the next provider.
+    if let Some(fields) = automatic.diagnostics.as_object_mut() {
+        fields.remove("kiro_cache_routing");
+        fields.remove("kiro_catalog_discovery");
+        fields.remove("aws_bedrock_capability_failures");
+    }
     merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
     merge_routing_diagnostics_json(&mut meta, &json!({
         "request_chain":automatic.chain,

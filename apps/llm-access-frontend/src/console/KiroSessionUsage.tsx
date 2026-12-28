@@ -1,3 +1,4 @@
+import { accountTimeline, catalogDiscovery } from "./usage-chain";
 import { CopyValue, KeyValueGrid } from "./components";
 import { asArray, asObject, compactNumber, formatDuration, isObject, text, type JsonObject } from "./model";
 
@@ -16,6 +17,34 @@ const reasons: Record<string, string> = {
   account_cooldown: "原账号上游限流冷却中，改选其他可用账号",
   affinity_busy_timeout: "原账号持续繁忙，等待已达上限",
 };
+
+export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
+  const rows = accountTimeline(diagnostics);
+  const checks = catalogDiscovery(diagnostics);
+  if (!rows.length && !checks.length) return diagnostics.chain_synthetic
+    ? <p className="console-muted">补录记录没有保留候选账号和能力检查结果。</p> : null;
+  return <>
+    {checks.length > 0 && <details>
+      <summary>模型预查 · {text(asObject(diagnostics.kiro_catalog_discovery).model)} · {checks.length} 个账号</summary>
+      <p>仅查询模型目录，未发起推理。</p>
+      {checks.map((check, i) => <p key={i}>{check.account} · {check.capability}</p>)}
+    </details>}
+    {rows.length > 0 && <ol className="usage-account-history" aria-label="账号尝试与模型能力">
+    {rows.map((row, index) => {
+      const next = rows[index + 1];
+      const move = next?.account && row.account && next.account !== row.account;
+      return <li key={index}>
+        <div><b className="mono">{row.account || decisions[row.decision] || "未选中账号"}</b>
+          {row.account && <span className={row.listed ? "listed" : row.reason ? "warn" : ""}>{row.capability}</span>}
+          {row.code && <span>HTTP {row.code}</span>}
+        </div>
+        {row.model && <code>{row.model}</code>}
+        {row.affinity && <small>选路依据 · {reasons[row.affinity] ?? row.affinity}</small>}
+        {(move || row.reason) && <small className="warn">{move ? "换号 · " : ""}{row.reason || "原因未记录"}</small>}
+      </li>;
+    })}
+  </ol>}</>;
+}
 
 export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const session = asObject(diagnostics.kiro_session);

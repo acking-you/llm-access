@@ -689,6 +689,16 @@ pub async fn record_kiro_selection_failure(
     record: KiroSelectionFailureRecord<'_>,
 ) -> anyhow::Result<()> {
     let event = UsageEvent {
+        account_name: record
+            .meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|d| {
+                d.pointer("/kiro_cache_routing/selected_account")?
+                    .as_str()
+                    .map(str::to_owned)
+            }),
         usage_missing: true,
         credit_usage_missing: true,
         client_request_body_json: captured_body_json(&record.meta.client_request_body_json),
