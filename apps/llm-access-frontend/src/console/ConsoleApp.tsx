@@ -29,6 +29,7 @@ import { gatewayApi } from "./gateway-api";
 import type { InventoryKind } from "./pages/InventoryPage";
 import { OverviewPage } from "./pages/OverviewPage";
 
+const FallbackPage = lazy(() => import("./pages/FallbackPage"));
 const AiReviewConsole = lazy(() => import("../App").then(module => ({ default: module.App })));
 const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => ({ default: module.InventoryPage })));
 const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
@@ -74,12 +75,7 @@ type RouteId =
   | "kiro-groups"
   | "kiro-models"
   | "kiro-upstreams"
-  | "cursor-keys"
-  | "cursor-accounts"
-  | "cursor-groups"
-  | "opencode-keys"
-  | "opencode-accounts"
-  | "opencode-groups"
+  | "fallback"
   | "moderation"
   | "ai-review"
   | "runtime-settings"
@@ -92,37 +88,32 @@ interface RouteDefinition {
   label: string;
   description: string;
   icon: LucideIcon;
-  group: "概览" | "可观测性" | "Kiro" | "Cursor" | "OpenCode" | "策略" | "系统";
+  group: "概览" | "可观测性" | "Kiro" | "审核与路由" | "系统";
 }
 
 const ROUTES: RouteDefinition[] = [
-  { id: "dashboard", path: "/console", label: "控制台总览", description: "健康、请求、账号池与后台处理", icon: Gauge, group: "概览" },
+  { id: "dashboard", path: "/console", label: "运行总览", description: "Kiro 请求、审核和回退", icon: Gauge, group: "概览" },
   { id: "monitor", path: "/console/observability", label: "流量与故障", description: "延迟、状态码、failover 与代理流量", icon: Activity, group: "可观测性" },
   { id: "resources", path: "/console/system/resources", label: "主机与进程", description: "整机资源与 llm-access 进程指标", icon: Cpu, group: "可观测性" },
-  { id: "usage", path: "/console/usage", label: "Usage 日志", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
-  { id: "journal", path: "/console/journal", label: "Usage Journal", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
+  { id: "usage", path: "/console/usage", label: "请求追踪", description: "全局请求、Token、Credits 与路由明细", icon: DatabaseZap, group: "可观测性" },
+  { id: "journal", path: "/console/journal", label: "日志归档", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
   { id: "requests", path: "/console/requests", label: "申请与赞助", description: "审核 Kiro 密钥申请与赞助记录", icon: ShieldCheck, group: "Kiro" },
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
-  { id: "kiro-accounts", path: "/console/kiro/accounts", label: "Kiro 账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
-  { id: "kiro-status", path: "/console/kiro/health", label: "Kiro 账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
-  { id: "kiro-keys", path: "/console/kiro/keys", label: "Kiro Keys", description: "缓存、模型、fallback 和路由", icon: KeyRound, group: "Kiro" },
-  { id: "kiro-groups", path: "/console/kiro/groups", label: "Kiro 账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
+  { id: "kiro-accounts", path: "/console/kiro/accounts", label: "账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
+  { id: "kiro-status", path: "/console/kiro/health", label: "账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
+  { id: "kiro-keys", path: "/console/kiro/keys", label: "访问密钥", description: "缓存、模型、fallback 和路由", icon: KeyRound, group: "Kiro" },
+  { id: "kiro-groups", path: "/console/kiro/groups", label: "账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
   { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
   { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
-  { id: "cursor-keys", path: "/console/cursor/keys", label: "Cursor Keys", description: "额度、路由和审核开关", icon: KeyRound, group: "Cursor" },
-  { id: "cursor-accounts", path: "/console/cursor/accounts", label: "Cursor 账号池", description: "凭据、限流与共享代理", icon: Bot, group: "Cursor" },
-  { id: "cursor-groups", path: "/console/cursor/groups", label: "Cursor 账号组", description: "Cursor 路由候选集合", icon: Boxes, group: "Cursor" },
-  { id: "opencode-keys", path: "/console/opencode/keys", label: "OpenCode Keys", description: "额度、路由和审核入口", icon: KeyRound, group: "OpenCode" },
-  { id: "opencode-accounts", path: "/console/opencode/accounts", label: "OpenCode 账号池", description: "个人密钥、并发和代理", icon: Bot, group: "OpenCode" },
-  { id: "opencode-groups", path: "/console/opencode/groups", label: "OpenCode 账号组", description: "Key 可用账号集合", icon: Boxes, group: "OpenCode" },
-  { id: "moderation", path: "/console/policy/moderation", label: "审核策略", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "策略" },
-  { id: "ai-review", path: "/console/policy/ai-review", label: "AI Reviewer", description: "模型复核、Runs、Prompts 和事件", icon: BrainCircuit, group: "策略" },
+  { id: "fallback", path: "/console/policy/fallback", label: "Fallback 链", description: "按密钥编排模型路由和重试策略", icon: Network, group: "审核与路由" },
+  { id: "moderation", path: "/console/policy/moderation", label: "同步审核", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "审核与路由" },
+  { id: "ai-review", path: "/console/policy/ai-review", label: "AI 复核", description: "模型复核、任务、提示词和事件", icon: BrainCircuit, group: "审核与路由" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
   { id: "model-pricing", path: "/console/system/model-pricing", label: "模型价格", description: "按模型配置 Token 美元单价", icon: BadgeDollarSign, group: "系统" },
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
-const GROUPS: RouteDefinition["group"][] = ["概览", "可观测性", "Kiro", "Cursor", "OpenCode", "策略", "系统"];
+const GROUPS: RouteDefinition["group"][] = ["概览", "审核与路由", "Kiro", "可观测性", "系统"];
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
@@ -137,8 +128,7 @@ function routeDefinition(id: RouteId): RouteDefinition {
 function inventoryKind(route: RouteId): InventoryKind | null {
   const inventoryRoutes: InventoryKind[] = [
     "kiro-keys", "kiro-accounts",
-    "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams", "cursor-keys",
-    "cursor-accounts", "cursor-groups", "opencode-keys", "opencode-accounts", "opencode-groups",
+    "kiro-status", "kiro-groups", "kiro-models", "kiro-upstreams",
   ];
   return inventoryRoutes.includes(route as InventoryKind) ? (route as InventoryKind) : null;
 }
@@ -157,6 +147,7 @@ export function ConsoleApp() {
   const navigate = useCallback((id: string) => {
     const next = routeDefinition(id as RouteId);
     if (routeFromPath(window.location.pathname) !== next.id) {
+      if (!window.dispatchEvent(new Event("console-navigate", { cancelable: true }))) return;
       abortPendingRouteRequests();
       window.history.pushState({}, "", next.path);
       setRoute(next.id);
@@ -170,15 +161,18 @@ export function ConsoleApp() {
 
   useEffect(() => {
     const onPopState = () => {
+      if (!window.dispatchEvent(new Event("console-navigate", { cancelable: true }))) {
+        window.history.pushState({}, "", routeDefinition(route).path);
+        return;
+      }
       abortPendingRouteRequests();
       setRoute(routeFromPath(window.location.pathname));
     };
     window.addEventListener("popstate", onPopState);
     return () => {
       window.removeEventListener("popstate", onPopState);
-      abortPendingRouteRequests();
     };
-  }, []);
+  }, [route]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -250,11 +244,9 @@ export function ConsoleApp() {
         </button>
 
         <button type="button" className="console-brand" onClick={() => navigate("dashboard")}>
-          <span className="console-brand-diamond" aria-hidden="true">◆</span>
+          <Network size={19} color="var(--primary)" />
           <span className="console-brand-copy">
-            <span className="console-brand-site">StaticFlow</span>
-            <span className="console-brand-sep" aria-hidden="true">·</span>
-            <strong>llm-access 控制台</strong>
+            <strong>LLM Access</strong>
           </span>
         </button>
 
@@ -283,7 +275,7 @@ export function ConsoleApp() {
             onClick={() => setConnectionOpen(true)}
           >
             <i className={healthTone} aria-hidden="true" />
-            <span>{healthy === null ? "Checking" : healthy ? "Connected" : "Offline"}</span>
+            <span>{healthy === null ? "检查中" : healthy ? "网关在线" : "网关离线"}</span>
           </button>
 
           <button
@@ -309,8 +301,8 @@ export function ConsoleApp() {
         <aside className={`console-sidebar ${sidebarOpen ? "mobile-open" : ""}`} aria-label="控制台导航">
           <div className="console-sidebar-mobile-head">
             <span className="console-sidebar-mobile-brand">
-              <span className="console-brand-diamond" aria-hidden="true">◆</span>
-              <span>StaticFlow · 控制台</span>
+              <Network size={19} color="var(--primary)" />
+              <span>LLM Access</span>
             </span>
             <button type="button" className="icon-btn ghost" aria-label="关闭导航" onClick={() => setSidebarOpen(false)}>
               <X size={17} />
@@ -434,14 +426,14 @@ export function ConsoleApp() {
                     <X size={16} />
                   </button>
                 </div>
-                <p>默认通过 llm-access-frontend 的同源代理访问本机管理面。只有部署为直连模式时才需要临时 Admin Token。</p>
+                <p>控制台通过同源代理访问管理接口。令牌仅保存在当前标签页，刷新页面后仍可使用。</p>
                 <label className="console-field">
                   <span>Session-only Admin Token（完整值）</span>
                   <input
-                    type="text"
+                    type="password"
                     value={adminToken}
                     onChange={(event) => setAdminToken(event.target.value)}
-                    placeholder="留空使用本机访问策略"
+                    placeholder="输入管理端令牌"
                   />
                 </label>
                 <div className="console-connection-actions">
@@ -486,6 +478,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "journal": return <JournalPage />;
     case "requests": return <RequestsPage />;
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
+    case "fallback": return <FallbackPage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;

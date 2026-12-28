@@ -11,8 +11,8 @@ export type ThemeOrigin =
 const KEY = "ai-review-theme";
 const RIPPLE_MS = 520;
 const RIPPLE_EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
-const LIGHT_THEME_COLOR = "#faf9f5";
-const DARK_THEME_COLOR = "#141413";
+const LIGHT_THEME_COLOR = "#f5f6f8";
+const DARK_THEME_COLOR = "#0c0d0f";
 const media = () => window.matchMedia("(prefers-color-scheme: dark)");
 
 interface ActiveRipple {

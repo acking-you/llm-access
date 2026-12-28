@@ -15,7 +15,7 @@ import type { JsonObject, JsonValue } from "./model";
 import { asArray, asObject, boolValue, compactNumber, formatTime, isEmptyObject, isObject, numberValue, sparsePatch, text } from "./model";
 
 interface KeyEditorProps {
-  provider: InventoryProvider;
+  provider: "kiro";
   keyItem: JsonObject;
   accounts: JsonObject[];
   groups: JsonObject[];
@@ -36,8 +36,6 @@ interface KeyDraft {
   autoAccountNames: string[];
   preferredPoolStrategy: string;
   anthropicPoolMode: string;
-  requestMax: string;
-  requestMin: string;
   modelNameMap: JsonObject;
   modelGroupPreferences: JsonObject;
   modelChannelPreferences: JsonObject;
@@ -46,8 +44,6 @@ interface KeyDraft {
   fallback: JsonObject;
   reasoningEffort: string;
   reasoningMode: string;
-  cursorCachePercent: string;
-  fullRequestLoggingEnabled: boolean;
   kiroRequestValidationEnabled: boolean;
   kiroCacheEstimationEnabled: boolean;
   kiroZeroCacheDebugEnabled: boolean;
@@ -67,9 +63,6 @@ interface KeyDraft {
   billableMultipliers: JsonObject;
 }
 
-function optionalNumber(value: JsonValue | undefined): string {
-  return typeof value === "number" ? String(value) : "";
-}
 
 function jsonObject(value: JsonValue | undefined): JsonObject {
   if (isObject(value)) return structuredClone(value);
@@ -94,8 +87,6 @@ function draftFromKey(keyItem: JsonObject, provider: InventoryProvider): KeyDraf
     autoAccountNames: asArray(keyItem.auto_account_names).map((value) => text(value, "")).filter(Boolean),
     preferredPoolStrategy: text(keyItem.preferred_pool_strategy, "balanced"),
     anthropicPoolMode: text(keyItem.kiro_anthropic_upstream_pool_mode, "disabled"),
-    requestMax: optionalNumber(keyItem.request_max_concurrency),
-    requestMin: optionalNumber(keyItem.request_min_start_interval_ms),
     modelNameMap: asObject(keyItem.model_name_map),
     modelGroupPreferences: asObject(keyItem.kiro_model_group_preferences),
     modelChannelPreferences: asObject(keyItem.kiro_model_channel_preferences),
@@ -103,9 +94,7 @@ function draftFromKey(keyItem: JsonObject, provider: InventoryProvider): KeyDraf
     moderationFallbackEnabled: boolValue(keyItem.moderation_fallback_enabled),
     reasoningEffort: text(keyItem.reasoning_effort, provider === "kiro" ? "high" : "medium"),
     reasoningMode: text(keyItem.reasoning_mode, "default"),
-    cursorCachePercent: String(numberValue(keyItem.cursor_cache_hit_rate_bps, 8000) / 100),
     fallback: isObject(keyItem.fallback) ? structuredClone(keyItem.fallback) : defaultKiroFallback(),
-    fullRequestLoggingEnabled: boolValue(keyItem.full_request_logging_enabled),
     kiroRequestValidationEnabled: boolValue(keyItem.kiro_request_validation_enabled),
     kiroCacheEstimationEnabled: boolValue(keyItem.kiro_cache_estimation_enabled),
     kiroZeroCacheDebugEnabled: boolValue(keyItem.kiro_zero_cache_debug_enabled),
@@ -126,15 +115,10 @@ function draftFromKey(keyItem: JsonObject, provider: InventoryProvider): KeyDraf
   };
 }
 
-function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObject {
+function keyMutationBody(draft: KeyDraft): JsonObject {
   const quotaLimit = parseOptionalInteger(draft.quota, "Billable 额度");
   if (quotaLimit === null) throw new Error("Billable 额度不能为空。");
-  const requestMax = provider !== "kiro" ? parseOptionalInteger(draft.requestMax, "最大并发") : null;
-  const requestMin = provider !== "kiro" ? parseOptionalInteger(draft.requestMin, "最小起步间隔") : null;
-  const cursorCachePercent = Number(draft.cursorCachePercent || "80");
-  if (!Number.isFinite(cursorCachePercent) || cursorCachePercent < 0 || cursorCachePercent > 100) throw new Error("托管账号缓存估算比例应在 0–100% 之间。");
   return {
-    ...(provider === "cursor" ? { cursor_cache_hit_rate_bps: Math.round(cursorCachePercent * 100) } : {}),
     reasoning_effort: draft.reasoningEffort,
     reasoning_mode: draft.reasoningMode,
     name: draft.name.trim(),
@@ -145,38 +129,28 @@ function keyMutationBody(provider: InventoryProvider, draft: KeyDraft): JsonObje
     fixed_account_name: draft.fixedAccountName || null,
     auto_account_names: draft.autoAccountNames,
     moderation_enabled: draft.moderationEnabled,
-    ...(provider !== "cursor" && provider !== "opencode" ? {
-      moderation_fallback_enabled: draft.moderationFallbackEnabled,
-    } : {}),
-    ...(provider === "kiro" ? {
-      fallback: draft.fallback,
-      preferred_pool_strategy: draft.preferredPoolStrategy,
-      kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
-      kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
-      kiro_zero_cache_debug_enabled: draft.kiroZeroCacheDebugEnabled,
-      kiro_full_request_logging_enabled: draft.kiroFullRequestLoggingEnabled,
-      kiro_policy_fallback_enabled: draft.kiroPolicyFallbackEnabled,
-      kiro_policy_fallback_model: draft.kiroPolicyFallbackModel || null,
-      kiro_remote_media_resolution_enabled: draft.kiroRemoteMediaResolutionEnabled,
-      kiro_latency_routing_enabled: draft.kiroLatencyRoutingEnabled,
-      kiro_thinking_guard_enabled: draft.kiroThinkingGuardEnabled,
-      kiro_context_compaction_enabled: draft.kiroContextCompactionEnabled,
-      kiro_image_pruning_enabled: draft.kiroImagePruningEnabled,
-      kiro_claude_auto_approve_enabled: draft.kiroClaudeAutoApproveEnabled,
-      kiro_low_load_routing_enabled: draft.kiroLowLoadRoutingEnabled,
-      kiro_anthropic_upstream_pool_mode: draft.anthropicPoolMode,
-      kiro_model_group_preferences: draft.modelGroupPreferences,
-      kiro_model_channel_preferences: draft.modelChannelPreferences,
-      kiro_cache_policy_override_json: draft.cachePolicyOverrideEnabled ? JSON.stringify(draft.cachePolicy) : null,
-      kiro_billable_model_multipliers_override_json: draft.billableMultiplierOverrideEnabled ? JSON.stringify(draft.billableMultipliers) : null,
-      model_name_map: draft.modelNameMap,
-    } : {
-      full_request_logging_enabled: draft.fullRequestLoggingEnabled,
-      request_max_concurrency: requestMax,
-      request_min_start_interval_ms: requestMin,
-      request_max_concurrency_unlimited: requestMax === null,
-      request_min_start_interval_ms_unlimited: requestMin === null,
-    }),
+    moderation_fallback_enabled: draft.moderationFallbackEnabled,
+    fallback: draft.fallback,
+    preferred_pool_strategy: draft.preferredPoolStrategy,
+    kiro_request_validation_enabled: draft.kiroRequestValidationEnabled,
+    kiro_cache_estimation_enabled: draft.kiroCacheEstimationEnabled,
+    kiro_zero_cache_debug_enabled: draft.kiroZeroCacheDebugEnabled,
+    kiro_full_request_logging_enabled: draft.kiroFullRequestLoggingEnabled,
+    kiro_policy_fallback_enabled: draft.kiroPolicyFallbackEnabled,
+    kiro_policy_fallback_model: draft.kiroPolicyFallbackModel || null,
+    kiro_remote_media_resolution_enabled: draft.kiroRemoteMediaResolutionEnabled,
+    kiro_latency_routing_enabled: draft.kiroLatencyRoutingEnabled,
+    kiro_thinking_guard_enabled: draft.kiroThinkingGuardEnabled,
+    kiro_context_compaction_enabled: draft.kiroContextCompactionEnabled,
+    kiro_image_pruning_enabled: draft.kiroImagePruningEnabled,
+    kiro_claude_auto_approve_enabled: draft.kiroClaudeAutoApproveEnabled,
+    kiro_low_load_routing_enabled: draft.kiroLowLoadRoutingEnabled,
+    kiro_anthropic_upstream_pool_mode: draft.anthropicPoolMode,
+    kiro_model_group_preferences: draft.modelGroupPreferences,
+    kiro_model_channel_preferences: draft.modelChannelPreferences,
+    kiro_cache_policy_override_json: draft.cachePolicyOverrideEnabled ? JSON.stringify(draft.cachePolicy) : null,
+    kiro_billable_model_multipliers_override_json: draft.billableMultiplierOverrideEnabled ? JSON.stringify(draft.billableMultipliers) : null,
+    model_name_map: draft.modelNameMap,
   };
 }
 
@@ -357,8 +331,8 @@ export function KeyEditor(props: KeyEditorProps) {
     setError(null);
     setSuccess(null);
     try {
-      const baseline = keyMutationBody(props.provider, draftFromKey(current, props.provider));
-      const next = keyMutationBody(props.provider, draft);
+      const baseline = keyMutationBody(draftFromKey(current, props.provider));
+      const next = keyMutationBody(draft);
       const body = sparsePatch(next, baseline);
       if (isEmptyObject(body)) {
         setSuccess("没有修改任何字段，未向服务端提交。");
@@ -406,7 +380,6 @@ export function KeyEditor(props: KeyEditorProps) {
           <ToggleField checked={draft.reasoningMode === "cap" && draft.reasoningEffort === "medium"} label="限制为 medium 及以下" description="保留 low 和关闭思考，将更高等级降到 medium。关闭后恢复默认策略。" onChange={checked => update({ reasoningMode: checked ? "cap" : "default", reasoningEffort: checked || props.provider !== "kiro" ? "medium" : "high" })} />
           <label className="console-form-field"><span>思考策略</span><select value={draft.reasoningMode} onChange={event => update({ reasoningMode: event.target.value })}><option value="default">仅作默认值（推荐）</option><option value="passthrough">跟随客户端</option><option value="force">强制覆盖</option><option value="cap">限制上限（保留更低等级）</option></select><small>{draft.reasoningMode === "cap" ? (props.provider === "kiro" ? "缺少思考设置时从 high 起算，再应用上限。固定预算也受上限约束。" : "缺少思考设置时使用下方等级。更高等级及固定预算受上限约束。") : draft.reasoningMode === "force" ? "覆盖客户端等级、预算和关闭思考的设置。" : draft.reasoningMode === "passthrough" ? "使用客户端选择与模型默认行为。" : (props.provider === "kiro" ? "显式等级优先，其次是模型名中的等级。缺少思考设置时使用下方等级。" : "客户端指定的等级、预算和关闭思考优先。缺少设置时使用下方等级。")}</small></label>
           <label className="console-form-field"><span>{draft.reasoningMode === "cap" ? "思考等级上限" : draft.reasoningMode === "default" ? "默认思考等级" : "思考等级"}</span><select disabled={draft.reasoningMode === "passthrough"} value={draft.reasoningEffort} onChange={event => update({ reasoningEffort: event.target.value })}>{["low", "medium", "high", "xhigh", "max"].map(effort => <option key={effort} value={effort}>{effort}</option>)}</select><small>等级支持范围取决于上游模型。</small></label>
-          {props.provider !== "kiro" ? <><label className="console-form-field"><span>最大并发</span><input type="number" min="0" value={draft.requestMax} placeholder="不限制" onChange={(event) => update({ requestMax: event.target.value })} /><small>留空表示不限制。</small></label><label className="console-form-field"><span>最小起步间隔（ms）</span><input type="number" min="0" value={draft.requestMin} placeholder="不限制" onChange={(event) => update({ requestMin: event.target.value })} /><small>留空表示不额外限制。</small></label></> : null}
         </div>
       </section>
 
@@ -423,18 +396,13 @@ export function KeyEditor(props: KeyEditorProps) {
         {draft.routeStrategy === "auto" && !draft.accountGroupId ? <AccountPicker accounts={props.accounts} value={draft.autoAccountNames} onChange={(autoAccountNames) => update({ autoAccountNames })} /> : null}
       </section>
 
-      {props.provider !== "cursor" && props.provider !== "opencode" ? <section className="console-key-section">
+      {props.provider === "kiro" ? <section className="console-key-section">
         <div className="console-section-head"><div><h3>模型映射与偏好</h3><p>每条规则独立编辑，目标模型、账号组和直连通道均可从现有资源选择。</p></div></div>
         <div className="console-key-mapping-stack">
           <MappingEditor title="模型名称映射" description="将客户端模型名映射到实际模型。" value={draft.modelNameMap} valueOptions={modelOptions} onChange={(modelNameMap) => update({ modelNameMap })} />
           {props.provider === "kiro" ? <MappingEditor title="模型账号组偏好" description="指定模型优先使用的账号组。" value={draft.modelGroupPreferences} keyOptions={modelOptions} valueOptions={groupOptions} onChange={(modelGroupPreferences) => update({ modelGroupPreferences })} /> : null}
           {props.provider === "kiro" ? <MappingEditor title="模型直连通道偏好" description="指定模型优先使用的 Anthropic 通道。" value={draft.modelChannelPreferences} keyOptions={modelOptions} valueOptions={channelOptions} onChange={(modelChannelPreferences) => update({ modelChannelPreferences })} /> : null}
         </div>
-      </section> : null}
-
-      {props.provider === "cursor" ? <section className="console-key-section">
-        <div className="console-section-head"><div><h3>托管账号 Usage 估算</h3><p>只补充 Cursor 与 Grok Build 未报告的缓存计数；上游已报告的数值（包括 0）优先。</p></div></div>
-        <label className="console-form-field"><span>缓存估算比例（%）</span><input type="number" min="0" max="100" step="0.01" value={draft.cursorCachePercent} onChange={event => update({ cursorCachePercent: event.target.value })} /><small>默认 80%。上游缺少缓存字段时使用本地估算，并在 Usage 中标明来源。</small></label>
       </section> : null}
 
       <section className="console-key-section">
@@ -446,14 +414,12 @@ export function KeyEditor(props: KeyEditorProps) {
             description={"对该 Key 启用正式审核策略。"}
             onChange={(moderationEnabled) => update({ moderationEnabled })}
           />
-          {props.provider !== "cursor" && props.provider !== "opencode" ? (
             <ToggleField
               checked={draft.moderationFallbackEnabled}
               label="审核拒绝后按顺序回退"
               description="AI 审核明确拒绝后，按全局 Fallback 配置依次尝试服务与模型；关闭审核时不生效。"
               onChange={(moderationFallbackEnabled) => update({ moderationFallbackEnabled })}
             />
-          ) : null}
         </div>
       </section>
 
@@ -462,7 +428,6 @@ export function KeyEditor(props: KeyEditorProps) {
       <section className="console-key-section">
         <div className="console-section-head"><div><h3>功能与诊断开关</h3><p>配置当前 Key 的其他功能与诊断选项。</p></div></div>
         <div className="console-key-toggle-grid">
-          {(props.provider === "cursor") ? <ToggleField checked={draft.fullRequestLoggingEnabled} label="完整请求与响应日志" description="在 Usage 详情保留 Messages / Responses 的完整客户端请求、可用的上游 JSON 和最终响应。" onChange={(fullRequestLoggingEnabled) => update({ fullRequestLoggingEnabled })} /> : null}
           {props.provider === "kiro" ? <><ToggleField checked={draft.kiroRequestValidationEnabled} label="请求合法性校验" description="转发前检查 Anthropic 消息结构。" onChange={(kiroRequestValidationEnabled) => update({ kiroRequestValidationEnabled })} /><ToggleField checked={draft.kiroCacheEstimationEnabled} label="Cache Token 估算" description="返回并记录缓存 Token 估算。" onChange={(kiroCacheEstimationEnabled) => update({ kiroCacheEstimationEnabled })} /><ToggleField checked={draft.kiroZeroCacheDebugEnabled} label="0 Cache 诊断" description="0-cache 请求保留完整诊断数据。" onChange={(kiroZeroCacheDebugEnabled) => update({ kiroZeroCacheDebugEnabled })} /><ToggleField checked={draft.kiroFullRequestLoggingEnabled} label="完整请求日志" description="每次请求保留完整上下游数据。" onChange={(kiroFullRequestLoggingEnabled) => update({ kiroFullRequestLoggingEnabled })} /><ToggleField checked={draft.kiroRemoteMediaResolutionEnabled} label="URL 媒体代拉" description="服务端解析远程图片和文档。" onChange={(kiroRemoteMediaResolutionEnabled) => update({ kiroRemoteMediaResolutionEnabled })} /><ToggleField checked={draft.kiroLatencyRoutingEnabled} label="首字延迟路由" description="以近期首字延迟参与账号排序。" onChange={(kiroLatencyRoutingEnabled) => update({ kiroLatencyRoutingEnabled })} /><ToggleField checked={draft.kiroImagePruningEnabled} label="自动裁剪旧图片" description="默认关闭。开启后，整段对话最多保留最近 10 张图片；必要时继续移除较旧图片以满足请求体积限制。保留文字、工具调用和结果关系，后续 fallback 使用同一份裁剪结果。纯文字或其他附件过大时仍会报错。" onChange={(kiroImagePruningEnabled) => update({ kiroImagePruningEnabled })} /><ToggleField checked={draft.kiroContextCompactionEnabled} label="自动预算压缩" description="仅用于原生 Kiro 请求；超预算时优先缩短旧工具输出，不调用模型生成摘要。保留用户文本和未完成调用；无法缩减时仍返回可触发客户端压缩的错误。Usage 会记录裁剪过程。" onChange={(kiroContextCompactionEnabled) => update({ kiroContextCompactionEnabled })} /><ToggleField checked={draft.kiroClaudeAutoApproveEnabled} label="Claude Code 工具判定直接允许" description="默认关闭。开启后，原生 Kiro 对 Claude Code 的工具判定直接返回允许，不请求判定模型；Auto mode 和其他权限模式的同类判定均生效，危险操作也不经过该判定。网关内容审核仍按 Key 配置执行。" onChange={(kiroClaudeAutoApproveEnabled) => update({ kiroClaudeAutoApproveEnabled })} /><ToggleField checked={draft.kiroThinkingGuardEnabled} label="Thinking Guard" description="启用最新用户轮次思考审查。" onChange={(kiroThinkingGuardEnabled) => update({ kiroThinkingGuardEnabled })} /></> : null}
         </div>
         {props.provider === "kiro" ? <div className="console-key-fallback"><ToggleField checked={draft.kiroPolicyFallbackEnabled} label="Policy 拒绝模型重试" description="模型级拒绝且未输出内容时重试一次。" onChange={(kiroPolicyFallbackEnabled) => update({ kiroPolicyFallbackEnabled })} /><label className="console-form-field"><span>Fallback 模型</span><select disabled={!draft.kiroPolicyFallbackEnabled} value={draft.kiroPolicyFallbackModel} onChange={(event) => update({ kiroPolicyFallbackModel: event.target.value })}>{modelOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label></div> : null}

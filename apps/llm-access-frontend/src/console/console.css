@@ -1,6 +1,6 @@
 :root {
   --console-header-height: 52px;
-  --console-sidebar-width: 232px;
+  --console-sidebar-width: 224px;
   --console-sidebar-collapsed: 60px;
   --console-overlay-left: var(--console-sidebar-width);
 }
@@ -19,7 +19,7 @@ html.console-sidebar-collapsed {
 
 .console-app-header {
   align-items: center;
-  background: color-mix(in srgb, var(--background) 92%, var(--card));
+  background: var(--card);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
   display: flex;
@@ -256,7 +256,7 @@ html.console-sidebar-collapsed {
 }
 
 .console-sidebar {
-  background: var(--background);
+  background: var(--card);
   border-right: 1px solid var(--border);
   bottom: 0;
   display: flex;
@@ -318,20 +318,9 @@ html.console-sidebar-collapsed {
 }
 
 .console-nav-group button.active {
-  background: var(--card-2);
-  color: var(--foreground);
-  font-weight: 550;
-}
-
-.console-nav-group button.active::before {
-  background: var(--primary);
-  border-radius: 2px;
-  bottom: 6px;
-  content: "";
-  left: 0;
-  position: absolute;
-  top: 6px;
-  width: 2px;
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+  font-weight: 600;
 }
 
 .console-nav-group button svg {
@@ -2276,15 +2265,6 @@ html.console-sidebar-collapsed {
 
 .console-quota-grid.single {
   grid-template-columns: 1fr;
-}
-
-.grok-account-quota {
-  display: grid;
-  gap: 6px;
-}
-
-.grok-account-quota small {
-  color: var(--muted-foreground);
 }
 
 .console-quota-grid > div {

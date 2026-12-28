@@ -1,107 +1,58 @@
-# llm-access frontend
+# Kiro operator console
 
-This React app manages Kiro, Cursor, Grok Build and OpenCode. The StaticFlow
-Yew site links here for provider settings, usage and review.
+From this directory, use Node 24+ and the pinned pnpm to run from source.
 
-Use the Kiro key workspace to choose Messages or Responses, toggle streaming,
-and copy an example that uses an environment variable for the key. Edit the
-private review key to configure the optional OpenCode step. The
-[API guide](../../docs/services.md#kiro-responses-api) covers stateless calls.
-
-
-| Operator task | Console path | Source |
-|---|---|---|
-| Create / list Kiro keys | `/console/kiro/keys` | `src/console/pages/InventoryPage.tsx` (`kiro-keys`) |
-| Create / list Cursor and OpenCode keys | `/console/{cursor,opencode}/keys` | `src/console/pages/InventoryPage.tsx` |
-| Edit an existing key & fallback routing graph | same pages, key workspace | `src/console/key-editor.tsx`, `src/console/fallback-editor.tsx`, `src/console/fallback-canvas.tsx` |
-| Create-key form widgets | dialog on those pages | `TypedActionDialog` / `TypedValueFields` in `src/console/components.tsx` |
-| Edit provider accounts & quotas | `/console/{kiro,cursor,opencode}/accounts` | `src/console/account-editor.tsx` |
-| Host & process resource telemetry | `/console/system/resources` | `src/console/pages/SystemResourcesPage.tsx` |
-| Runtime configuration and fallback credentials | `/console/system/runtime` | `src/console/pages/SettingsPage.tsx` |
-| Per-model token pricing | `/console/system/model-pricing` | `src/console/pages/PricingPage.tsx` |
-| Proxy slots, bindings, and checks | `/console/system/proxies` | `src/console/pages/ProxiesPage.tsx` |
-
-Numeric create/patch fields such as `quota_billable_limit` must stay JSON
-numbers. The typed dialog keeps number inputs for those fields and coerces
-numeric strings on submit so Axum does not see `"100000000"` for a `u64`.
-
-The console also keeps the AI Reviewer UI as a first-class workspace in the
-same application.
-
-## Local development
-
-```bash
+```sh
 pnpm install --frozen-lockfile
-pnpm dev
+pnpm console
 ```
 
-The default development and preview port is `127.0.0.1:19191`. Vite proxies the
-control-plane paths to these local services:
+Open the printed URL, normally <http://127.0.0.1:19191/console>. Stop with Ctrl+C.
+For distribution, run `pnpm build` once and copy **only**
+`dist/llm-access-console.cjs`. On a machine with Node, run
+`node llm-access-console.cjs --port 19191`. Port 0 selects a free port.
+The file contains the HTML, bundled React pages, lazy modules, fonts and icons.
+No Vite process, package install or static file server is needed at runtime.
+`pnpm preview` starts the last packaged file. `pnpm dev` still provides hot reload.
 
-| Path | Default target | Override env var |
-|---|---|---|
-| `/admin/cursor-gateway` | `http://127.0.0.1:19183` | `LLM_ACCESS_CURSOR_ADMIN_TARGET` |
-| `/admin/opencode-gateway` | `http://127.0.0.1:19196` | `LLM_ACCESS_OPENCODE_ADMIN_TARGET` |
-| `/admin/host-monitor` | `http://127.0.0.1:19092` | `LLM_ACCESS_MONITOR_TARGET` |
-| other `/admin` paths | `http://127.0.0.1:19182` | `LLM_ACCESS_ADMIN_TARGET` |
-| `/healthz`, `/version` | `http://127.0.0.1:19182` | `LLM_ACCESS_TARGET` |
-| `/api/ai-review` | `http://127.0.0.1:19190` | `AI_REVIEW_TARGET` |
+## Process boundaries
 
-The Vite proxy uses loopback destinations. The OAuth manager uses port
-`19194`. Operators reach remote admin listeners over private connections. A remote
+The CLI serves the UI on IPv4 loopback and streams same-origin requests to
+existing private services. It does not start a gateway, database, OAuth manager
+or review worker. Use a private tunnel to reach remote listeners. Configure
+HTTP(S) origins at launch, without URL credentials, path prefixes or queries.
 
-admin token can be entered from the connection indicator; it is held only in the
-current browser tab's `sessionStorage` and sent as `x-admin-token`.
+| Service | Default local port | Environment variable |
+|---|---:|---|
+| Gateway health and version | 19182 | `LLM_ACCESS_TARGET` |
+| Kiro, usage and policy administration | gateway port | `LLM_ACCESS_ADMIN_TARGET` |
+| Review and moderation | 19190 | `AI_REVIEW_TARGET` |
+| Host telemetry | 19092 | `LLM_ACCESS_MONITOR_TARGET` |
 
-The control-plane proxy streams upstream responses via `node:stream/pipeline` so
-backpressure propagates cleanly and upstream sockets close immediately on
-browser disconnect. JSON payloads >= 1 KiB are compressed on the fly with zlib
-workers (`gzip`) when the browser advertises `Accept-Encoding: gzip`, keeping
-large usage-detail payloads fast over remote pb-mapper links.
+Enter an admin token in the connection dialog when needed. It stays in the
+tab's session storage. The CLI sends it only on admin routes. OAuth opens its
+existing isolated manager on port 19194. Keep all of these listeners private.
 
-## Workspaces
+## Operator paths
 
-- Overview and health signals (`/console`)
-- Observability: traffic/failover metrics (`/console/observability`), host &
-  process resource telemetry (`/console/system/resources`), unified multi-provider
-  Usage logs (`/console/usage`), and Usage Journal / worker state (`/console/journal`)
-- Kiro runtime/cache, keys, accounts, health, groups, models, Thinking Guard
-  review chains, and Anthropic upstream channels (`/console/kiro/*`)
-- Cursor and Grok Build keys, accounts (including optional Grok reset credits), and
-  account groups (`/console/cursor/*`)
-- OpenCode decision keys, accounts, and account groups (`/console/opencode/*`)
-- Policy: moderation categories, blocklist, allowlist, banned sessions
-  (`/console/policy/moderation`), and AI Reviewer (`/console/policy/ai-review`)
-- System: runtime configuration (`/console/system/runtime`), per-model pricing
-  (`/console/system/model-pricing`), and proxy slots / bindings / checks
-  (`/console/system/proxies`)
+| Task | URL |
+|---|---|
+| Kiro metrics, reviewer, cache and journal | `/console` |
+| Session evidence, human decisions, keywords and allowlist | `/console/policy/moderation` |
+| Asynchronous jobs, model profiles, prompts and rollback | `/console/policy/ai-review` |
+| Per-key inference graph, model preview and request links | `/console/policy/fallback` |
+| Shared reviewer, Thinking Guard and policy rejection targets | `/console/system/runtime` |
+| Key switches, accounts, routing groups and models | `/console/kiro/keys`, `/console/kiro/accounts`, `/console/kiro/groups`, `/console/kiro/models` |
+| Request and attempt history | `/console/usage` |
 
-The client treats the llm-access HTTP API as the source of truth. Raw detail
-drawers apply an additional browser-side redaction pass before rendering or
-copying fields whose names look like credentials. Credential-bearing proxy URLs
-are rendered without their username and password components.
+Review and inference have distinct chains. Applying a graph updates the draft.
+Saving the route patches only that key's fallback field and loads the normalized
+response. Saving a reusable service in the canvas writes that shared service
+immediately. See the [routing contract](../../docs/fallback-routing-graph.md).
+Historical usage and configured managed targets retain their original identities.
 
-## Quality gates
+## Verification
 
-```bash
-pnpm typecheck
-pnpm test:runtime\npnpm test:usage\n
-pnpm build
-python3 ../../scripts/ci_affected.py self-test
-```
-
-## Runtime configuration
-
-The runtime workspace groups fields by purpose and supports cross-group search,
-changed-fields filtering, sparse updates, and confirmation before discarding
-edits. Fallback URL, model, and API key are edited together; the current API key
-is visible by default, with hide and copy controls. Clearing an existing key
-requires confirmation and sends an explicit empty string; unrelated updates do
-not resend the secret.
-
-Both GET and POST `/admin/llm-gateway/config` return the current
-`moderation_fallback_api_key` after the existing administrator access check,
-with `Cache-Control: no-store`. Shared runtime-config serialization remains
-redacted. This credential is held in page state, not browser storage. Release
-the matching API and console together; the console intentionally relies on the
-admin response for the current value.
+Run `pnpm typecheck`, `pnpm test` and `pnpm build`. The build uses fresh Vite
+output in memory, atomically replaces the CLI and smoke-tests it on a temporary
+port. The smoke test only requests embedded assets.

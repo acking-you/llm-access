@@ -14,8 +14,6 @@ import {
   Layers,
   ListChecks,
   LoaderCircle,
-  Monitor,
-  Moon,
   Pause,
   Pencil,
   Play,
@@ -29,7 +27,6 @@ import {
   ShieldCheck,
   ShieldX,
   Sparkles,
-  Sun,
   Tag,
   Trash2,
   Upload,
@@ -41,8 +38,6 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api } from "./api";
-import { useTheme } from "./theme";
-import type { Theme, ThemeOrigin } from "./theme";
 import type {
   ExtractedKeyword,
   KeywordCandidate,
@@ -120,7 +115,6 @@ export function App() {
   const [popover, setPopover] = useState<null | "loop" | "run">(null);
   const [error, setError] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [theme, setTheme] = useTheme();
 
   const lastEventId = useRef(0);
   const runItemsSeq = useRef(0);
@@ -293,8 +287,6 @@ export function App() {
         activeProfile={activeProfile}
         popover={popover}
         setPopover={setPopover}
-        theme={theme}
-        setTheme={setTheme}
         moderationActive={showModeration}
         onToggleModeration={() => setShowModeration((v) => !v)}
         onOpenModels={() => setDrawer("models")}
@@ -307,27 +299,27 @@ export function App() {
         onStartLoop={async (patch) => {
           setLoop(await api.startLoop(patch));
           await loadRuns();
-          pushToast("Review loop started", "ok");
+          pushToast("复核循环已启动", "ok");
         }}
         onStopLoop={async () => {
           setLoop(await api.stopLoop());
-          pushToast("Review loop stopped", "info");
+          pushToast("复核循环已暂停", "info");
         }}
         onSaveLoop={async (patch) => {
           setLoop(await api.patchLoop(patch));
-          pushToast("Loop settings saved", "ok");
+          pushToast("已保存循环设置", "ok");
         }}
         onRunOnce={async () => {
           const result = await api.runLoopOnce();
           await Promise.all([loadLoop(), loadRuns()]);
           if (result.run) await openRun(result.run.id);
-          pushToast(result.run ? "Loop tick dispatched" : "No actionable hits right now", "info");
+          pushToast(result.run ? "已提交本次复核" : "当前没有待复核的命中", "info");
         }}
         onStartRun={async (req) => {
           const run = await api.startRun(req);
           await Promise.all([loadLoop(), loadRuns()]);
           await openRun(run.id);
-          pushToast("Review run started", "ok");
+          pushToast("复核任务已启动", "ok");
         }}
         onError={setError}
       />
@@ -437,8 +429,6 @@ function CommandBar({
   activeProfile,
   popover,
   setPopover,
-  theme,
-  setTheme,
   moderationActive,
   onToggleModeration,
   onOpenModels,
@@ -457,8 +447,6 @@ function CommandBar({
   activeProfile: ModelProfile | null;
   popover: null | "loop" | "run";
   setPopover: (p: null | "loop" | "run") => void;
-  theme: Theme;
-  setTheme: (t: Theme) => void;
   moderationActive: boolean;
   onToggleModeration: () => void;
   onOpenModels: () => void;
@@ -495,7 +483,7 @@ function CommandBar({
     <header className="commandbar">
       <div className="brand">
         <Bot size={20} className="spark" />
-        <span>AI Review</span>
+        <span>AI 复核</span>
       </div>
 
       <button
@@ -504,22 +492,22 @@ function CommandBar({
         title="Loop settings"
       >
         <span className="dot" />
-        <b>{running ? "Loop running" : "Loop idle"}</b>
+        <b>{running ? "循环运行中" : "循环已暂停"}</b>
         {loop && (
           <small>
-            · every {loop.interval_seconds}s · batch {loop.batch_limit}
+            · 每 {loop.interval_seconds} 秒 · {loop.batch_limit} 条
           </small>
         )}
       </button>
 
-      <button className="modelchip" onClick={onOpenModels} title="Model profiles">
+      <button className="modelchip" onClick={onOpenModels} title="审核模型">
         <Zap size={13} />
         {activeProfile ? (
           <span>
             <b>{activeProfile.name}</b> · {activeProfile.model}
           </span>
         ) : (
-          <span>no active profile</span>
+          <span>未选择模型</span>
         )}
       </button>
 
@@ -531,7 +519,7 @@ function CommandBar({
             phase={stopA.phase}
             className="ghost"
             icon={<Pause size={15} />}
-            label="Stop"
+            label="停止"
             pendingLabel="Stopping…"
             successLabel="Stopped"
             onClick={() => stopA.run(onStopLoop, { onError })}
@@ -541,7 +529,7 @@ function CommandBar({
             phase={startA.phase}
             className="primary"
             icon={<Play size={15} />}
-            label="Start loop"
+            label="启动循环"
             pendingLabel="Starting…"
             successLabel="Running"
             onClick={() => startA.run(() => onStartLoop(loopDraft), { onError })}
@@ -551,7 +539,7 @@ function CommandBar({
         <ActionButton
           phase={onceA.phase}
           icon={<Zap size={15} />}
-          label="Run once"
+          label="复核一次"
           pendingLabel="Dispatching…"
           successLabel="Dispatched"
           onClick={() => onceA.run(onRunOnce, { onError })}
@@ -559,7 +547,7 @@ function CommandBar({
 
         <div className="pop-anchor">
           <button onClick={() => setPopover(popover === "run" ? null : "run")}>
-            <Play size={14} /> Run…
+            <Play size={14} /> 自定义任务
             <ChevronDown size={13} />
           </button>
           {popover === "run" && (
@@ -582,18 +570,17 @@ function CommandBar({
           onClick={onToggleModeration}
           title="Moderation — keywords, categories, AI extraction"
         >
-          <ShieldAlert size={15} /> Moderation
+          <ShieldAlert size={15} /> {moderationActive ? "返回任务" : "会话与提取"}
         </button>
-        <button className="icon-btn" onClick={onOpenPrompts} title="Prompts">
+        <button className="icon-btn" onClick={onOpenPrompts} title="提示词">
           <FileText size={16} />
         </button>
-        <button className="icon-btn" onClick={onOpenModels} title="Model profiles">
+        <button className="icon-btn" onClick={onOpenModels} title="审核模型">
           <Settings2 size={16} />
         </button>
-        <button className="icon-btn" onClick={onOpenSessions} title="Banned sessions">
+        <button className="icon-btn" onClick={onOpenSessions} title="封禁会话">
           <Database size={16} />
         </button>
-        <ThemeToggle theme={theme} setTheme={setTheme} />
         <button className="icon-btn" onClick={() => void onRefresh()} title="Refresh">
           <RefreshCw size={15} />
         </button>
@@ -618,23 +605,7 @@ function CommandBar({
   );
 }
 
-function ThemeToggle({ theme, setTheme }: { theme: Theme; setTheme: (t: Theme, origin?: ThemeOrigin) => void }) {
-  return (
-    <div className="seg" role="group" aria-label="Theme">
-      <button className={theme === "system" ? "on" : ""} onClick={(event) => setTheme("system", event)} title="System theme">
-        <Monitor size={14} />
-      </button>
-      <button className={theme === "light" ? "on" : ""} onClick={(event) => setTheme("light", event)} title="Light theme">
-        <Sun size={14} />
-      </button>
-      <button className={theme === "dark" ? "on" : ""} onClick={(event) => setTheme("dark", event)} title="Dark theme">
-        <Moon size={14} />
-      </button>
-    </div>
-  );
-}
-
-type LoopDraft = { interval_seconds: number; batch_limit: number; active_profile_id: number | null };
+type LoopDraft = Pick<ReviewLoopState, "interval_seconds" | "batch_limit" | "active_profile_id">;
 
 function LoopPopover({
   draft,
@@ -806,9 +777,9 @@ function RunStage({
     return (
       <section className="panel stage">
         <div className="stage-head">
-          <span className="eyebrow">Live run</span>
+          <span className="eyebrow">实时任务</span>
         </div>
-        <Empty icon={<Sparkles size={22} />} label="No run yet — start the loop or dispatch a one-off run." />
+        <Empty icon={<Sparkles size={22} />} label="暂无复核任务。启动循环或运行一次复核后，可在这里查看判定。" />
       </section>
     );
   }
@@ -822,7 +793,7 @@ function RunStage({
       <div className="stage-head">
         <div className="stage-title">
           <div className="runid">
-            <span className="eyebrow">{following ? "Live run" : "Run"}</span>
+            <span className="eyebrow">{following ? "实时任务" : "Run"}</span>
             <RunStatus status={r.status} />
             <span className="mono">{r.id.slice(0, 8)}</span>
           </div>
@@ -849,23 +820,23 @@ function RunStage({
       </div>
 
       <div className="stat-strip">
-        <StatCell label="Unbanned" value={r.unbanned_sessions} tone="unban" />
-        <StatCell label="Kept" value={r.kept_banned_sessions} tone="keep" />
-        <StatCell label="Failed" value={r.failure_count} tone="fail" />
-        <StatCell label="Total" value={r.total_sessions} />
+        <StatCell label="解除封禁" value={r.unbanned_sessions} tone="unban" />
+        <StatCell label="维持封禁" value={r.kept_banned_sessions} tone="keep" />
+        <StatCell label="失败" value={r.failure_count} tone="fail" />
+        <StatCell label="会话总数" value={r.total_sessions} />
       </div>
 
       <div className="stream">
         {!itemsLoaded ? (
           <Empty
             icon={<ListChecks size={20} />}
-            label="Run summary loaded. Click below to fetch item summaries only when you need them."
+            label="任务统计已加载，可按需读取各会话的判定。"
           >
             <ActionButton
               phase={load.phase}
               className="ghost"
               icon={<ArrowDown size={14} />}
-              label="Load item summaries"
+              label="查看会话判定"
               pendingLabel="Loading…"
               successLabel="Loaded"
               onClick={() => load.run(onLoadItems, { onError })}
@@ -876,7 +847,7 @@ function RunStage({
         ) : items.length === 0 ? (
           <Empty
             icon={<Clock size={20} />}
-            label={r.status === "running" ? "Selecting sessions…" : "No items in this run."}
+            label={r.status === "running" ? "正在选择会话…" : "本次任务没有会话。"}
           />
         ) : (
           items.map((item) => (
@@ -996,21 +967,22 @@ function TimelineRail({
     <section className="panel rail">
       <div className="timeline" ref={scroller}>
         <div className="panel-head" style={{ border: "none", padding: "0 0 8px" }}>
-          <span className="eyebrow">Timeline</span>
+          <span className="eyebrow">事件时间线</span>
           {!following && (
             <button className="ghost" style={{ minHeight: 28, padding: "3px 9px" }} onClick={onFollow}>
-              <Zap size={12} /> Follow live
+              <Zap size={12} /> 跟随实时任务
             </button>
           )}
         </div>
         {ordered.length === 0 ? (
-          <Empty icon={<Clock size={20} />} label="No events yet." />
+          <Empty icon={<Clock size={20} />} label="暂无事件" />
         ) : (
           ordered.map((e, idx) => <TimelineNode key={e.id} event={e} live={idx === 0} />)
         )}
       </div>
 
       <div className="history">
+        <span className="eyebrow">近期任务</span>
         {runs.slice(0, 14).map((run) => (
           <button
             key={run.id}

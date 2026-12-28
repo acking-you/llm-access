@@ -1,13 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="StaticFlow llm-access">
-  <path
-    d="M16 2.5 29.5 16 16 29.5 2.5 16Z"
-    fill="#c96442"
-  />
-  <path
-    d="M16 7.4 24.6 16 16 24.6 7.4 16Z"
-    fill="none"
-    stroke="#faf9f5"
-    stroke-opacity="0.42"
-    stroke-width="1.15"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="#256abf" stroke-width="3" stroke-linejoin="round">
+  <path d="M16 12v5M6 23v-6h20v6"/>
+  <rect x="11" y="3" width="10" height="9" rx="2"/>
+  <rect x="2" y="22" width="9" height="8" rx="2"/>
+  <rect x="21" y="22" width="9" height="8" rx="2"/>
 </svg>

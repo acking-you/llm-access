@@ -1712,7 +1712,7 @@ export function UsagePage() {
   }, [applied, offset, selected?.id]);
 
   const loadKeys = useCallback(async (providers: readonly InventoryProvider[]) => {
-    const missing = providers.filter((provider) => !keyCache.current[provider]);
+    const missing = providers.filter((provider) => provider === "kiro" && !keyCache.current[provider]);
     if (!missing.length) return;
     const snapshots = await Promise.all(missing.map(async (provider) => [provider, await gatewayApi.keys(provider, "?limit=200&offset=0").catch(() => ({}))] as const));
     for (const [provider, snapshot] of snapshots) keyCache.current[provider] = listAt(snapshot, "keys");
@@ -1834,8 +1834,8 @@ export function UsagePage() {
     <div className="console-page console-usage-page">
       <PageHeader
         eyebrow="USAGE LOG EXPLORER"
-        title="整体 Usage 日志"
-        description="汇总 Kiro、Cursor、Grok Build 和 OpenCode 的请求与用量；完整筛选、颜色延迟、状态标记、Token/Credit 分项和请求响应详情都集中在这里。"
+        title="请求追踪"
+        description="从原始请求查看审核判定、各次上游尝试、延迟和计费用量。"
         meta={
           <div className="console-usage-live-metrics">
             <span className="console-usage-live-metric rpm" aria-label={`当前 ${compactNumber(snapshot.current_rpm)} RPM`}>

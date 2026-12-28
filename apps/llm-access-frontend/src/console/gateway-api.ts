@@ -29,12 +29,6 @@ function isProxyCheckPath(path: string): boolean {
   return path.includes("/proxy-configs/") && path.includes("/check/");
 }
 
-function includesCursorAccountRefresh(path: string, init?: RequestInit): boolean {
-  return path.startsWith("/admin/cursor-gateway/accounts") && (
-    init?.method === "POST" || init?.method === "PATCH"
-  );
-}
-
 async function request<T extends JsonValue>(
   path: string,
   init?: RequestInit,
@@ -51,8 +45,7 @@ async function request<T extends JsonValue>(
     },
   }, {
     ...options,
-    timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS
-      : includesCursorAccountRefresh(path, init) ? 300_000 : undefined),
+    timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS : undefined),
   });
   if (!response.ok) {
     const body = await response.text();
@@ -118,10 +111,10 @@ export const gatewayApi = {
   }>(`/admin/llm-gateway/review-keys${queryString(options)}`, { signal }),
   updateConfig: (body: JsonObject) =>
     request<JsonObject>("/admin/llm-gateway/config", json("POST", body)),
-  keys: (provider: InventoryProvider, query = "") => {
+  keys: (provider: InventoryProvider, query = "", signal?: AbortSignal) => {
     const params = new URLSearchParams(query);
     params.set("provider_type", provider);
-    return request<JsonObject>(`/admin/${provider}-gateway/keys?${params}`);
+    return request<JsonObject>(`/admin/${provider}-gateway/keys?${params}`, { signal });
   },
   accounts: (provider: InventoryProvider, query = "") =>
     request<JsonObject>(`/admin/${provider}-gateway/accounts${query}`),

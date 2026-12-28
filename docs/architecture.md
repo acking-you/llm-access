@@ -48,6 +48,14 @@ DuckDB and the Cursor protocol. CI checks that dependency tree.
 
 ## Live administration console
 
+The [local CLI](../apps/llm-access-frontend/README.md) embeds the console at
+build time and serves it on loopback. A fixed path map isolates Kiro admin,
+AI review, health and telemetry traffic. The web process has no provider
+credentials or storage client of its own. Kiro stays independently deployable.
+The synchronous request gate stays in the gateway. Administrative decisions and
+AI jobs use the separate review service. The fallback workspace projects the
+same graph used by the key editor and links to persisted request attempts.
+
 The [React app](../apps/llm-access-frontend/README.md) owns operational
 screens and saves. The public Yew site links to this console. Keep write
 contracts, validation, read-back and the public Kiro examples in sync.

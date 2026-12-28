@@ -1,6 +1,6 @@
 import "./editorial-pages.css";
 import { defaultKiroFallback } from "../key-fallback";
-import { Activity, ArrowLeft, Pencil, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2, Upload } from "lucide-react";
+import { Activity, ArrowLeft, Pencil, Plus, RefreshCw, ScanSearch, Trash2, Upload } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type Column,
@@ -26,14 +26,12 @@ import { gatewayApi, isInventoryProvider, type InventoryProvider } from "../gate
 import { ModelCatalogSyncPanel } from "../model-catalog-sync";
 import { openOAuthManagerWindow } from "../oauth-manager";
 import { AccountEditor } from "../account-editor";
-import { GrokAccountQuota } from "../grok-account-quota";
 import { KeyEditor, keyCandidateAvailability } from "../key-editor";
 import type { JsonObject, JsonValue, Tone } from "../model";
 import {
   compactNumber,
   formatCredit,
   formatDuration,
-  formatPercent,
   formatTime,
   isEmptyObject,
   isObject,
@@ -50,13 +48,7 @@ export type InventoryKind =
   | "kiro-status"
   | "kiro-groups"
   | "kiro-models"
-  | "kiro-upstreams"
-  | "cursor-keys"
-  | "cursor-accounts"
-  | "cursor-groups"
-  | "opencode-keys"
-  | "opencode-accounts"
-  | "opencode-groups";
+  | "kiro-upstreams";
 
 interface RowAction {
   label: string;
@@ -253,113 +245,6 @@ const configs: Record<InventoryKind, ResourceConfig> = {
       { label: "测试模型", path: (row) => `/admin/kiro-gateway/anthropic-upstreams/${encodeURIComponent(text(row.name))}/test`, method: "POST", template: { model: "claude-sonnet-4-6" }, description: "发送最小模型探测。", icon: "probe" },
     ],
   },
-  "cursor-keys": {
-    eyebrow: "CURSOR ACCESS",
-    title: "Cursor Keys",
-    description: "复用 llm-access 的额度、账号组、路由、并发和审核策略。",
-    basePath: "/admin/cursor-gateway/keys",
-    listKey: "keys",
-    idField: "id",
-    columns: keyColumns,
-    supportsServerSearch: true,
-    patchable: true,
-    deletable: true,
-    create: {
-      label: "创建 Key",
-      path: "/admin/cursor-gateway/keys",
-      description: "服务端生成 Cursor Key secret；该 Key 适用于 Cursor Agent 与 Grok Build。",
-      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 8000, request_max_concurrency: null, request_min_start_interval_ms: null },
-    },
-  },
-  "cursor-accounts": {
-    eyebrow: "CURSOR POOL",
-    title: "Cursor / Grok 账号池",
-    description: "Cursor Agent 与 Grok Build 共用账号策略、限流和代理，分别请求各自上游。",
-    basePath: "/admin/cursor-gateway/accounts",
-    listKey: "accounts",
-    idField: "name",
-    supportsServerSearch: true,
-    patchable: true,
-    deletable: true,
-    columns: [
-      nameColumn,
-      { key: "upstream_provider", label: "上游", render: (row) => <Pill tone="info">{text(row.upstream_provider, "cursor")}</Pill> },
-      statusColumn,
-      { key: "email", label: "Email", render: (row) => text(row.email, "—") },
-      { key: "upstream_snapshot.usage", label: "剩余额度", render: (row) => {
-        if (row.upstream_provider === "grok") return <GrokAccountQuota account={row} />;
-        const used = numberValue(
-          pathValue(row, "upstream_snapshot.usage.total_percent_used"),
-          Number.NaN,
-        );
-        return Number.isFinite(used) ? <strong className="tabular">{formatPercent(Math.max(0, Math.min(100, 100 - used)))}</strong> : "—";
-      } },
-      { key: "upstream_snapshot.models", label: "模型", className: "num", render: (row) => <span className="tabular">{compactNumber(listAt(row.upstream_snapshot, "models").length)}</span> },
-      { key: "upstream_snapshot.usage.total_cost_cents", label: "账期实扣", className: "num", render: (row) => {
-        const cents = numberValue(pathValue(row, "upstream_snapshot.usage.total_cost_cents"), Number.NaN);
-        return Number.isFinite(cents) ? `$${(cents / 100).toFixed(4)}` : "—";
-      } },
-      { key: "has_access_token", label: "Access Token", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "present" : "missing"}</Pill> },
-      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
-      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
-      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> },
-    ],
-    create: {
-      label: "导入 Cursor",
-      path: "/admin/cursor-gateway/accounts",
-      description: "凭据保存在共享账号表；列表与日志不会回显 Token。",
-      template: { name: "", upstream_provider: "cursor", label: null, email: null, user_id: null, auth_json: { accessToken: "", refreshToken: "", apiKey: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
-    },
-    secondaryCreates: [{
-      label: "导入 Grok Build",
-      path: "/admin/cursor-gateway/accounts",
-      description: "Grok 与 Cursor 复用账号策略、组、Key 和代理；仅凭据与上游请求实现独立。",
-      template: { name: "", upstream_provider: "grok", label: null, email: null, user_id: null, auth_json: { access: "", refresh: "", expires_at_ms: null, issuer: "https://auth.x.ai", client_id: "b1a00492-073a-47ea-816f-4c329264a828" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null },
-    }],
-  },
-  "opencode-keys": {
-    eyebrow: "OPENCODE ACCESS", title: "OpenCode Keys",
-    description: "管理决策请求的 Key、额度、账号绑定和并发。",
-    basePath: "/admin/opencode-gateway/keys", listKey: "keys", idField: "id",
-    columns: keyColumns, supportsServerSearch: true, patchable: true, deletable: true,
-    create: { label: "创建 Key", path: "/admin/opencode-gateway/keys",
-      description: "服务端生成专用 Key；创建后可配置账号组和限额。",
-      template: { name: "", reasoning_mode: "default", reasoning_effort: "medium", quota_billable_limit: 0, cursor_cache_hit_rate_bps: 0, request_max_concurrency: null, request_min_start_interval_ms: null } },
-  },
-  "opencode-groups": {
-    eyebrow: "OPENCODE ROUTING", title: "OpenCode 账号组",
-    description: "选择可供 Key 使用的 OpenCode 账号。",
-    basePath: "/admin/opencode-gateway/account-groups", listKey: "groups", idField: "id",
-    patchable: true, deletable: true, columns: configsPlaceholderGroups(),
-    create: { label: "创建账号组", path: "/admin/opencode-gateway/account-groups",
-      description: "选择 OpenCode 账号池中的账号。", template: { name: "", account_names: [] } },
-  },
-  "opencode-accounts": {
-    eyebrow: "OPENCODE POOL", title: "OpenCode 账号池",
-    description: "管理 personal API key、并发、RPM 和代理。",
-    basePath: "/admin/opencode-gateway/accounts", listKey: "accounts", idField: "name",
-    supportsServerSearch: true, patchable: true, deletable: true,
-    columns: [nameColumn, statusColumn,
-      { key: "has_access_token", label: "凭据", render: (row) => <Pill tone={row.has_access_token ? "success" : "danger"}>{row.has_access_token ? "已配置" : "缺失"}</Pill> },
-      { key: "limits", label: "并发 / RPM / 间隔", className: "num", render: (row) => <span className="mono small">{text(row.request_max_concurrency, "∞")} / {text(row.request_rpm_limit)} / {formatDuration(row.request_min_start_interval_ms)}</span> },
-      { key: "proxy_mode", label: "代理", render: (row) => text(row.proxy_config_id, text(row.proxy_mode, "inherit")) },
-      { key: "updated_at_ms", label: "更新时间", render: (row) => <span className="mono small">{formatTime(row.updated_at_ms)}</span> }],
-    create: { label: "导入 personal key", path: "/admin/opencode-gateway/accounts",
-      description: "导入 OpenCode Console 的 API key；列表不会回显凭据。",
-      template: { name: "", upstream_provider: "opencode", label: null, email: null, user_id: null, auth_json: { access_token: "" }, request_max_concurrency: null, request_min_start_interval_ms: null, request_rpm_limit: 30, proxy_mode: "inherit", proxy_config_id: null } },
-  },
-  "cursor-groups": {
-    eyebrow: "CURSOR ROUTING",
-    title: "Cursor 账号组",
-    description: "复用共享账号组，将稳定候选集合绑定到 Cursor Keys。",
-    basePath: "/admin/cursor-gateway/account-groups",
-    listKey: "groups",
-    idField: "id",
-    patchable: true,
-    deletable: true,
-    columns: configsPlaceholderGroups(),
-    create: { label: "创建账号组", path: "/admin/cursor-gateway/account-groups", description: "账号名必须来自共享 Cursor 账号池。", template: { name: "", account_names: [] } },
-  },
 };
 
 function configsPlaceholderGroups(): Column[] {
@@ -372,7 +257,7 @@ function configsPlaceholderGroups(): Column[] {
 }
 
 function patchTemplate(kind: InventoryKind, row: JsonObject): JsonObject {
-  if (kind === "kiro-groups" || kind === "cursor-groups" || kind === "opencode-groups") {
+  if (kind === "kiro-groups") {
     return { name: row.name ?? "", account_names: row.account_names ?? [] };
   }
   if (kind === "kiro-models") {
@@ -446,10 +331,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const linkedAccount = useRef(new URLSearchParams(window.location.search).get("account"));
   const [search, setSearch] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return params.get("q") ?? ((props.kind === "cursor-accounts" || props.kind === "opencode-accounts") ? linkedAccount.current ?? "" : "");
+    return params.get("q") ?? "";
   });
   const [offset, setOffset] = useState(() => {
     const value = Number(new URLSearchParams(window.location.search).get("offset"));
@@ -463,9 +347,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   const [deleteRow, setDeleteRow] = useState<JsonObject | null>(null);
   const [deletePending, setDeletePending] = useState(false);
   const [issue, setIssue] = useState(() => new URLSearchParams(window.location.search).get("issue") ?? "");
-  const [resetCredits, setResetCredits] = useState<{ accountName: string; basePath: string; details: JsonObject } | null>(null);
-  const [resetCreditsPending, setResetCreditsPending] = useState(false);
-  const [consumeCredit, setConsumeCredit] = useState<{ accountName: string; basePath: string; idempotencyKey: string; creditId: JsonValue } | null>(null);
   const [proxyConfigs, setProxyConfigs] = useState<JsonObject[]>([]);
   const [keyGroupOptions, setKeyGroupOptions] = useState<JsonObject[]>([]);
   const [keyAccountOptions, setKeyAccountOptions] = useState<JsonObject[]>([]);
@@ -560,7 +441,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
   }, []);
 
   useEffect(() => {
-    const provider = props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "opencode-keys" ? "opencode" : null;
+    const provider = props.kind === "kiro-keys" ? "kiro" : null;
     if (provider && selected) void loadEditorOptions(provider);
   }, [loadEditorOptions, props.kind, selected]);
 
@@ -573,20 +454,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
 
   const displayRows = rows;
   const total = numberValue(snapshot.total, rows.length);
-  useEffect(() => {
-    if (!linkedAccount.current || (props.kind !== "cursor-accounts" && props.kind !== "opencode-accounts")) return;
-    const account = rows.find((row) => text(row.name) === linkedAccount.current);
-    if (account) {
-      linkedAccount.current = null;
-      setSelected(account);
-    }
-  }, [props.kind, rows]);
   const summary = pathValue(snapshot, "summary") as JsonObject | undefined;
   const dialogFieldOptions = useMemo(() => ({
-    upstream_provider: [
-      { value: "cursor", label: "Cursor Agent" },
-      { value: "grok", label: "Grok Build" },
-    ],
     account_group_id: [
       { value: "", label: "不绑定账号组" },
       ...keyGroupOptions.map((group) => ({ value: text(group.id), label: `${text(group.name)} · ${compactNumber(group.account_count)} accounts` })),
@@ -615,10 +484,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
       })
       .filter((option) => option.value),
   }), [keyAccountOptions]);
-  const resetCreditRows = resetCredits ? listAt(resetCredits.details, "credits") : [];
   const mutationPath = (row: JsonObject) => `${config.basePath}/${encodeURIComponent(text(row[config.idField]))}`;
-  const accountProvider: InventoryProvider | null = props.kind === "kiro-accounts" ? "kiro" : props.kind === "cursor-accounts" ? "cursor" : props.kind === "opencode-accounts" ? "opencode" : null;
-  const keyProvider = props.kind === "kiro-keys" ? "kiro" : props.kind === "cursor-keys" ? "cursor" : props.kind === "opencode-keys" ? "opencode" : null;
+  const accountProvider: InventoryProvider | null = props.kind === "kiro-accounts" ? "kiro" : null;
+  const keyProvider = props.kind === "kiro-keys" ? "kiro" : null;
   const accountWorkspaceOpen = accountProvider !== null && selected !== null;
   const keyWorkspaceOpen = keyProvider !== null && selected !== null;
   const resourceWorkspaceOpen = accountWorkspaceOpen || keyWorkspaceOpen;
@@ -702,54 +570,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
     }
   };
 
-  const openResetCredits = async (row: JsonObject) => {
-    const accountName = text(row.name);
-    const basePath = `/admin/cursor-gateway/accounts/${encodeURIComponent(accountName)}/rate-limit-reset-credits`;
-    setResetCreditsPending(true);
-    setError(null);
-    try {
-      const details = await gatewayApi.request<JsonObject>(
-        basePath,
-      );
-      setSelected(null);
-      setResetCredits({ accountName, basePath, details });
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : String(loadError));
-    } finally {
-      setResetCreditsPending(false);
-    }
-  };
-
-  const confirmConsumeCredit = async () => {
-    if (!consumeCredit) return;
-    setResetCreditsPending(true);
-    setError(null);
-    try {
-      const result = await gatewayApi.mutate(
-        `${consumeCredit.basePath}/consume`,
-        "POST",
-        { idempotency_key: consumeCredit.idempotencyKey, credit_id: consumeCredit.creditId },
-      );
-      if (result.code === "failed" || result.code === "uncertain") {
-        setError(text(result.message, "重置未确认完成，请刷新额度和重置卡状态。"));
-        await load();
-        setError(text(result.message, "重置未确认完成，请刷新额度和重置卡状态。"));
-        return;
-      }
-      setConsumeCredit(null);
-      setResetCredits(null);
-      setMutationResult(result);
-      await load();
-    } catch (consumeError) {
-      setError(consumeError instanceof Error ? consumeError.message : String(consumeError));
-    } finally {
-      setResetCreditsPending(false);
-    }
-  };
-
   const actions = (row: JsonObject): ReactNode => (
     <>
-      {props.kind === "kiro-accounts" || props.kind === "cursor-accounts" || props.kind === "opencode-accounts" ? (
+      {props.kind === "kiro-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置账号" aria-label="配置账号" onClick={() => setSelected(row)}>
           <Pencil size={15} />
         </button>
@@ -765,7 +588,7 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           {action.icon === "probe" ? <ScanSearch size={15} /> : <RefreshCw size={15} />}
         </button>
       ))}
-      {config.patchable && props.kind !== "kiro-accounts" && props.kind !== "cursor-accounts" && props.kind !== "opencode-accounts" ? (
+      {config.patchable && props.kind !== "kiro-accounts" ? (
         <button type="button" className="icon-btn ghost" title="配置" aria-label="配置" onClick={() => keyProvider ? setSelected(row) : void openPatchDialog(row)}>
           <Pencil size={15} />
         </button>
@@ -811,7 +634,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             proxies={proxyConfigs}
             onUpdated={setSelected}
             onReload={load}
-            onOpenResetCredits={(accountProvider === "cursor" && text(selected.upstream_provider) === "grok") ? (account) => void openResetCredits(account) : undefined}
           />
         </section>
       ) : keyWorkspaceOpen && selected && keyProvider ? (
@@ -902,52 +724,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
           </div>
         ) : null}
       </Drawer>
-
-
-      <Drawer
-        open={resetCredits !== null}
-        title={`${resetCredits?.accountName ?? "Grok Build"} · Reset credits`}
-        description="使用 reset credit 会调用上游并重置该账号的可重置限流窗口。"
-        onClose={() => setResetCredits(null)}
-        wide
-      >
-        {resetCredits ? (
-          <div className="console-detail-stack">
-            {isObject(resetCredits.details.reset_service) && resetCredits.details.reset_service.callable === false ? (
-              <InlineNotice tone="warning">
-                {resetCredits.details.reset_service.state === "disabled"
-                  ? "Grok 重置服务未启用，不会查询或兑换重置卡。"
-                  : "Grok 认证服务不可用，已停止重试。恢复认证服务并重启 Cursor 服务后才会重新检查。"}
-              </InlineNotice>
-            ) : <InlineNotice tone={numberValue(resetCredits.details.available_count) > 0 ? "warning" : "info"}>
-              当前可用 {compactNumber(resetCredits.details.available_count)} 个；同一次兑换的重试会复用幂等键，避免重复消费。
-            </InlineNotice>}
-            <div className="console-reset-credit-list">
-              {resetCreditRows.map((credit, index) => {
-                const available = text(credit.status).toLowerCase() === "available"
-                  && !(isObject(resetCredits.details.reset_service) && resetCredits.details.reset_service.callable === false);
-                return (
-                  <div key={text(credit.id, String(index))}>
-                    <span><strong>{text(credit.title, text(credit.id))}</strong><small>{text(credit.description, `${text(credit.status)} · expires ${formatTime(credit.expires_at)}`)}</small></span>
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={!available}
-                      onClick={() => {
-                        setConsumeCredit({ accountName: resetCredits.accountName, basePath: resetCredits.basePath, idempotencyKey: window.crypto.randomUUID(), creditId: credit.id ?? null });
-                      }}
-                    >
-                      <RotateCcw size={15} />使用
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-            <JsonInspector value={resetCredits.details} />
-          </div>
-        ) : null}
-      </Drawer>
-
       <TypedActionDialog
         open={dialog !== null}
         title={dialog?.title ?? "操作"}
@@ -955,9 +731,9 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         initialValue={dialog?.template}
         pending={dialogPending}
         error={dialogError}
-        fieldOptions={props.kind === "kiro-keys" || props.kind === "cursor-keys" || props.kind === "opencode-keys" || props.kind === "cursor-accounts" || props.kind === "opencode-accounts" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
-        fieldMultiOptions={props.kind === "kiro-groups" || props.kind === "cursor-groups" || props.kind === "opencode-groups" ? dialogFieldMultiOptions : undefined}
-        wide={props.kind !== "kiro-groups" && props.kind !== "cursor-groups" && props.kind !== "opencode-groups"}
+        fieldOptions={props.kind === "kiro-keys" || props.kind === "kiro-upstreams" ? dialogFieldOptions : undefined}
+        fieldMultiOptions={props.kind === "kiro-groups" ? dialogFieldMultiOptions : undefined}
+        wide={props.kind !== "kiro-groups"}
         sparse={dialog?.sparse === true}
         onClose={() => { if (!dialogPending) setDialog(null); }}
         onSubmit={(value) => void executeDialog(value)}
@@ -991,16 +767,6 @@ export function InventoryPage(props: { kind: InventoryKind }) {
         pending={deletePending}
         onClose={() => setDeleteRow(null)}
         onConfirm={() => void remove()}
-      />
-      <ConfirmDialog
-        open={consumeCredit !== null}
-        title={`使用 ${consumeCredit?.accountName ?? "Grok Build"} 的 Reset Credit？`}
-        description="确认后直接调用上游重置限流窗口；幂等键由前端自动生成，无需填写任何参数。"
-        pending={resetCreditsPending}
-        confirmLabel="确认使用"
-        destructive={false}
-        onClose={() => setConsumeCredit(null)}
-        onConfirm={() => void confirmConsumeCredit()}
       />
     </div>
   );

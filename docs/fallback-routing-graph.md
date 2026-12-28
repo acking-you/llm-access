@@ -5,7 +5,7 @@ or a routing graph. The API normalizes Messages and [Responses](services.md#kiro
 before routing. Both transports use the same limits, classifier decisions,
 account reservation and retry budget.
 
-Choose a Kiro key under `/console/kiro/keys`, open the routing editor and
+Choose a Kiro key under `/console/policy/fallback` or `/console/kiro/keys`, open the routing editor and
 select the starting stage. A native node uses that key's Kiro accounts.
 Managed targets use Cursor or Grok Build. A custom service requires an
 explicit protocol, configured credential and model list. Review routes are

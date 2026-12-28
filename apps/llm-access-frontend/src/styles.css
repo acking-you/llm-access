@@ -1,48 +1,45 @@
-/* Design tokens — StaticFlow editorial theme (Anthropic-blog inspired):
-   warm parchment / obsidian surfaces, terracotta accent, serif headings and
-   hairline borders instead of shadows. Variable names are a stable contract
-   shared with page-level CSS; only values change between themes. */
+/* Neutral surfaces and semantic colours shared by all console views. */
 :root,
 .light {
-  --background: #faf9f5;
-  --foreground: #141413;
-  --text-2: #3d3d3a;
+  --background: #f5f6f8;
+  --foreground: #0f1115;
+  --text-2: #3a3f48;
   --card: #ffffff;
-  --card-2: #f4f1ea;
+  --card-2: #f0f2f5;
   --surface: #ffffff;
-  --surface-sunk: #f0eee6;
+  --surface-sunk: #f0f2f5;
   --popover: #ffffff;
-  --primary: #c96442;
-  --primary-hover: #b5573a;
-  --primary-soft: #f4e4dc;
+  --primary: #256abf;
+  --primary-hover: #1c5cab;
+  --primary-soft: #e4eefb;
   --primary-foreground: #ffffff;
-  --secondary: #f4f1ea;
-  --muted: #f0eee6;
-  --muted-foreground: #5e5d59;
-  --faint: #87867f;
-  --accent: #f4f1ea;
-  --border: rgb(20 20 19 / 0.09);
-  --border-strong: rgb(20 20 19 / 0.16);
+  --secondary: #f0f2f5;
+  --muted: #f0f2f5;
+  --muted-foreground: #666c78;
+  --faint: #666c78;
+  --accent: #f0f2f5;
+  --border: rgb(15 17 21 / 0.09);
+  --border-strong: rgb(15 17 21 / 0.16);
   --input: #ffffff;
-  --ring: #c96442;
+  --ring: #256abf;
 
-  --destructive: #b5443a;
-  --success: #5a7a4f;
-  --warning: #b7862f;
-  --info: #4f6b8a;
+  --destructive: #b12a2a;
+  --success: #0a6b0a;
+  --warning: #855600;
+  --info: #1c5cab;
   --danger: var(--destructive);
-  --destructive-soft: #f5deda;
-  --success-soft: #e6eddf;
-  --warning-soft: #f5ecd9;
-  --info-soft: #e3e9f0;
+  --destructive-soft: #fbe8e8;
+  --success-soft: #e5f4e5;
+  --warning-soft: #fdf2d6;
+  --info-soft: #e4eefb;
 
-  /* chart palette: terracotta, olive, ochre, slate, plum, taupe */
-  --chart-1: #c96442;
-  --chart-2: #6f8a5a;
-  --chart-3: #c39a3e;
-  --chart-4: #4f6b8a;
-  --chart-5: #8a5a7a;
-  --chart-6: #8c7b68;
+  /* Categorical data */
+  --chart-1: #2a78d6;
+  --chart-2: #eb6834;
+  --chart-3: #1baf7a;
+  --chart-4: #eda100;
+  --chart-5: #e87ba4;
+  --chart-6: #7c5ce0;
 
   /* review-decision roles */
   --unban: var(--success);
@@ -50,28 +47,28 @@
   --fail: var(--destructive);
   --pending: var(--info);
 
-  --unban-soft: #e6eddf;
-  --keep-soft: #f5ecd9;
-  --fail-soft: #f5deda;
-  --pending-soft: #e3e9f0;
-  --accent-soft: #f4f1ea;
+  --unban-soft: #e5f4e5;
+  --keep-soft: #fdf2d6;
+  --fail-soft: #fbe8e8;
+  --pending-soft: #e4eefb;
+  --accent-soft: #f0f2f5;
 
-  --skeleton-base: #efece4;
-  --skeleton-highlight: #f8f6f0;
-  --mark: #f3e2b8;
+  --skeleton-base: #e6e8ec;
+  --skeleton-highlight: #f5f6f8;
+  --mark: #fdf2d6;
 
-  --shadow-sm: 0 1px 2px rgb(20 20 19 / 0.05);
-  --shadow: 0 6px 18px rgb(20 20 19 / 0.07);
-  --shadow-md: 0 6px 18px rgb(20 20 19 / 0.07);
-  --shadow-lg: 0 18px 48px rgb(20 20 19 / 0.12), 0 2px 6px rgb(20 20 19 / 0.05);
-  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(201 100 66 / 0.55);
+  --shadow-sm: 0 1px 2px rgb(15 17 21 / 0.05);
+  --shadow: 0 6px 18px rgb(15 17 21 / 0.07);
+  --shadow-md: 0 6px 18px rgb(15 17 21 / 0.07);
+  --shadow-lg: 0 18px 48px rgb(15 17 21 / 0.12), 0 2px 6px rgb(15 17 21 / 0.05);
+  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(37 106 191 / 0.55);
 
   --r-card: 10px;
   --r-field: 6px;
   --r-pill: 999px;
   --font-sans: "Public Sans Variable", Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI",
     "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --font-serif: "Source Serif 4", "Iowan Old Style", "Noto Serif SC", "Songti SC", Georgia, serif;
+  --font-serif: var(--font-sans);
   --mono: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
   --font-mono: var(--mono);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -83,93 +80,93 @@
   --dur-slow: 400ms;
 }
 
-@property --background { syntax: "<color>"; inherits: true; initial-value: #faf9f5; }
-@property --foreground { syntax: "<color>"; inherits: true; initial-value: #141413; }
-@property --text-2 { syntax: "<color>"; inherits: true; initial-value: #3d3d3a; }
+@property --background { syntax: "<color>"; inherits: true; initial-value: #f5f6f8; }
+@property --foreground { syntax: "<color>"; inherits: true; initial-value: #0f1115; }
+@property --text-2 { syntax: "<color>"; inherits: true; initial-value: #3a3f48; }
 @property --card { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
-@property --card-2 { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
-@property --surface-sunk { syntax: "<color>"; inherits: true; initial-value: #f0eee6; }
+@property --card-2 { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
+@property --surface-sunk { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
 @property --popover { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
-@property --primary { syntax: "<color>"; inherits: true; initial-value: #c96442; }
-@property --primary-hover { syntax: "<color>"; inherits: true; initial-value: #b5573a; }
-@property --primary-soft { syntax: "<color>"; inherits: true; initial-value: #f4e4dc; }
+@property --primary { syntax: "<color>"; inherits: true; initial-value: #256abf; }
+@property --primary-hover { syntax: "<color>"; inherits: true; initial-value: #1c5cab; }
+@property --primary-soft { syntax: "<color>"; inherits: true; initial-value: #e4eefb; }
 @property --primary-foreground { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
-@property --secondary { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
-@property --muted { syntax: "<color>"; inherits: true; initial-value: #f0eee6; }
-@property --muted-foreground { syntax: "<color>"; inherits: true; initial-value: #5e5d59; }
-@property --faint { syntax: "<color>"; inherits: true; initial-value: #87867f; }
-@property --accent { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
-@property --border { syntax: "<color>"; inherits: true; initial-value: rgb(20 20 19 / 0.09); }
-@property --border-strong { syntax: "<color>"; inherits: true; initial-value: rgb(20 20 19 / 0.16); }
+@property --secondary { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
+@property --muted { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
+@property --muted-foreground { syntax: "<color>"; inherits: true; initial-value: #666c78; }
+@property --faint { syntax: "<color>"; inherits: true; initial-value: #666c78; }
+@property --accent { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
+@property --border { syntax: "<color>"; inherits: true; initial-value: rgb(15 17 21 / 0.09); }
+@property --border-strong { syntax: "<color>"; inherits: true; initial-value: rgb(15 17 21 / 0.16); }
 @property --input { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
-@property --ring { syntax: "<color>"; inherits: true; initial-value: #c96442; }
-@property --destructive { syntax: "<color>"; inherits: true; initial-value: #b5443a; }
-@property --success { syntax: "<color>"; inherits: true; initial-value: #5a7a4f; }
-@property --warning { syntax: "<color>"; inherits: true; initial-value: #b7862f; }
-@property --info { syntax: "<color>"; inherits: true; initial-value: #4f6b8a; }
-@property --unban-soft { syntax: "<color>"; inherits: true; initial-value: #e6eddf; }
-@property --keep-soft { syntax: "<color>"; inherits: true; initial-value: #f5ecd9; }
-@property --fail-soft { syntax: "<color>"; inherits: true; initial-value: #f5deda; }
-@property --pending-soft { syntax: "<color>"; inherits: true; initial-value: #e3e9f0; }
-@property --accent-soft { syntax: "<color>"; inherits: true; initial-value: #f4f1ea; }
-@property --skeleton-base { syntax: "<color>"; inherits: true; initial-value: #efece4; }
-@property --skeleton-highlight { syntax: "<color>"; inherits: true; initial-value: #f8f6f0; }
-@property --mark { syntax: "<color>"; inherits: true; initial-value: #f3e2b8; }
+@property --ring { syntax: "<color>"; inherits: true; initial-value: #256abf; }
+@property --destructive { syntax: "<color>"; inherits: true; initial-value: #b12a2a; }
+@property --success { syntax: "<color>"; inherits: true; initial-value: #0a6b0a; }
+@property --warning { syntax: "<color>"; inherits: true; initial-value: #855600; }
+@property --info { syntax: "<color>"; inherits: true; initial-value: #1c5cab; }
+@property --unban-soft { syntax: "<color>"; inherits: true; initial-value: #e5f4e5; }
+@property --keep-soft { syntax: "<color>"; inherits: true; initial-value: #fdf2d6; }
+@property --fail-soft { syntax: "<color>"; inherits: true; initial-value: #fbe8e8; }
+@property --pending-soft { syntax: "<color>"; inherits: true; initial-value: #e4eefb; }
+@property --accent-soft { syntax: "<color>"; inherits: true; initial-value: #f0f2f5; }
+@property --skeleton-base { syntax: "<color>"; inherits: true; initial-value: #e6e8ec; }
+@property --skeleton-highlight { syntax: "<color>"; inherits: true; initial-value: #f5f6f8; }
+@property --mark { syntax: "<color>"; inherits: true; initial-value: #fdf2d6; }
 
 .dark {
-  --background: #141413;
-  --foreground: #faf9f5;
-  --text-2: #dedcd3;
-  --card: #1c1b19;
-  --card-2: #252421;
-  --surface: #1c1b19;
-  --surface-sunk: #191817;
-  --popover: #1f1e1c;
-  --primary: #d97757;
-  --primary-hover: #e58b6c;
-  --primary-soft: rgb(217 119 87 / 0.14);
-  --primary-foreground: #141413;
-  --secondary: #252421;
-  --muted: #191817;
-  --muted-foreground: #a3a198;
-  --faint: #7a786f;
-  --accent: #252421;
-  --border: rgb(250 249 245 / 0.1);
-  --border-strong: rgb(250 249 245 / 0.18);
-  --input: #191817;
-  --ring: #d97757;
+  --background: #0c0d0f;
+  --foreground: #eceef2;
+  --text-2: #c3c7cf;
+  --card: #131417;
+  --card-2: #1a1c20;
+  --surface: #131417;
+  --surface-sunk: #0e0f11;
+  --popover: #1a1c20;
+  --primary: #6da7ec;
+  --primary-hover: #86b6ef;
+  --primary-soft: rgb(57 135 229 / 0.14);
+  --primary-foreground: #0c0d0f;
+  --secondary: #1a1c20;
+  --muted: #0e0f11;
+  --muted-foreground: #8d939e;
+  --faint: #8d939e;
+  --accent: #1a1c20;
+  --border: rgb(255 255 255 / 0.1);
+  --border-strong: rgb(255 255 255 / 0.18);
+  --input: #0e0f11;
+  --ring: #6da7ec;
 
-  --destructive: #e07a6e;
-  --success: #8faf7f;
-  --warning: #d4a853;
-  --info: #8fa9c7;
-  --destructive-soft: rgb(224 122 110 / 0.14);
-  --success-soft: rgb(143 175 127 / 0.14);
-  --warning-soft: rgb(212 168 83 / 0.14);
-  --info-soft: rgb(143 169 199 / 0.14);
+  --destructive: #f07c7c;
+  --success: #4cc34c;
+  --warning: #f3bb45;
+  --info: #86b6ef;
+  --destructive-soft: rgb(208 59 59 / 0.14);
+  --success-soft: rgb(12 163 12 / 0.14);
+  --warning-soft: rgb(250 178 25 / 0.14);
+  --info-soft: rgb(109 167 236 / 0.14);
 
-  --chart-1: #d97757;
-  --chart-2: #9db584;
-  --chart-3: #d9b25e;
-  --chart-4: #8fa9c7;
-  --chart-5: #b88aa8;
-  --chart-6: #b0a08c;
+  --chart-1: #3987e5;
+  --chart-2: #d95926;
+  --chart-3: #199e70;
+  --chart-4: #c98500;
+  --chart-5: #d55181;
+  --chart-6: #9478ed;
 
-  --unban-soft: rgb(143 175 127 / 0.14);
-  --keep-soft: rgb(212 168 83 / 0.14);
-  --fail-soft: rgb(224 122 110 / 0.14);
-  --pending-soft: rgb(143 169 199 / 0.14);
-  --accent-soft: #252421;
+  --unban-soft: rgb(12 163 12 / 0.14);
+  --keep-soft: rgb(250 178 25 / 0.14);
+  --fail-soft: rgb(208 59 59 / 0.14);
+  --pending-soft: rgb(109 167 236 / 0.14);
+  --accent-soft: #1a1c20;
 
-  --skeleton-base: #252421;
-  --skeleton-highlight: #302e2a;
-  --mark: rgb(212 168 83 / 0.3);
+  --skeleton-base: #1a1c20;
+  --skeleton-highlight: #33363c;
+  --mark: rgb(250 178 25 / 0.3);
 
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
   --shadow: 0 8px 22px rgb(0 0 0 / 0.38);
   --shadow-md: 0 8px 22px rgb(0 0 0 / 0.38);
   --shadow-lg: 0 22px 56px rgb(0 0 0 / 0.5), 0 2px 6px rgb(0 0 0 / 0.3);
-  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(217 119 87 / 0.55);
+  --focus-ring: 0 0 0 2px var(--background), 0 0 0 4px rgb(57 135 229 / 0.55);
 }
 
 * {
@@ -1100,7 +1097,7 @@ pre {
 
 .scrim {
   animation: fade-in var(--dur) var(--ease);
-  background: rgb(20 20 19 / 0.42);
+  background: rgb(15 17 21 / 0.42);
   inset: 0;
   position: fixed;
   z-index: 50;

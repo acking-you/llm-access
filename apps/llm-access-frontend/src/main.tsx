@@ -5,6 +5,7 @@ import { ConsoleApp } from "./console/ConsoleApp";
 import { initTheme } from "./theme";
 import "./styles.css";
 import "./console/console.css";
+import "./console/workspace.css";
 
 initTheme();
 

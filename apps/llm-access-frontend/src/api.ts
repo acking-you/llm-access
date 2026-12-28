@@ -75,7 +75,7 @@ export const api = {
     ),
   providerModels: (id: number) =>
     request<string[]>(`/api/ai-review/model-profiles/${id}/models`),
-  loop: () => request<ReviewLoopState>("/api/ai-review/loop"),
+  loop: (signal?: AbortSignal) => request<ReviewLoopState>("/api/ai-review/loop", { signal }),
   patchLoop: (input: LoopSettingsPatch) =>
     request<ReviewLoopState>("/api/ai-review/loop", {
       method: "PATCH",

@@ -11,7 +11,7 @@ import {
   Pill,
   RefreshButton,
 } from "../components";
-import { gatewayApi, isInventoryProvider, type InventoryProvider } from "../gateway-api";
+import { gatewayApi, type InventoryProvider } from "../gateway-api";
 import type { JsonObject } from "../model";
 import { listAt, numberValue, text } from "../model";
 
@@ -56,7 +56,7 @@ export function PricingPage() {
   const [success, setSuccess] = useState<string | null>(null);
 
   const applyPrices = useCallback((data: JsonObject) => {
-    setRows(listAt(data, "prices").filter(row => isInventoryProvider(row.provider_type)));
+    setRows(listAt(data, "prices").filter(row => row.provider_type === "kiro"));
   }, []);
   const { load, loading, error, setError } = useConsoleLoad(gatewayApi.modelPrices, applyPrices);
 
@@ -65,18 +65,6 @@ export function PricingPage() {
     setError(null);
     try {
       const entries: Array<{ provider: PriceDraft["provider"]; model: string }> = [];
-      {
-        let offset = 0;
-        for (;;) {
-          const page = await gatewayApi.accounts("cursor", `?limit=100&offset=${offset}`);
-          const accounts = listAt(page, "accounts");
-          for (const account of accounts) for (const model of listAt(account.upstream_snapshot, "models")) {
-            entries.push({ provider: "cursor", model: text(model.model_id, "") });
-          }
-          if (!page.has_more || accounts.length === 0) break;
-          offset += accounts.length;
-        }
-      }
       for (const model of listAt(await gatewayApi.models(), "models")) entries.push({ provider: "kiro", model: text(model.target_model_id, text(model.model_id, "")) });
       setCatalog([...new Map(entries.filter((entry) => entry.model).map((entry) => [`${entry.provider}:${entry.model}`, entry])).values()]);
       setCoverageChecked(true);
@@ -167,13 +155,13 @@ export function PricingPage() {
       {success ? <InlineNotice tone="success">{success}</InlineNotice> : null}
 
       {coverageChecked ? <Panel title={`当前账号目录中 ${missingPrices.length} 项未定价`}>
-        <p className="muted">检查 Cursor 与 Grok Build 的账号快照以及 Kiro 实际路由目标。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
+        <p className="muted">检查 Kiro 实际路由目标。自动选模按实际返回的模型计价；内部模型需要自定义价格，图像模型需要区分文本与图像输出单价。</p>
         {missingPrices.length === 0 ? <InlineNotice tone="success">当前目录全部已配置价格。</InlineNotice> : <div className="console-table-wrap"><table className="console-table"><thead><tr><th>Provider</th><th>模型</th><th>状态</th><th className="console-action-col">操作</th></tr></thead><tbody>{missingPrices.map((entry) => <tr key={`${entry.provider}:${entry.model}`}><td>{entry.provider}</td><td className="mono">{entry.model}</td><td><Pill tone="warning">待定价</Pill></td><td className="console-row-actions"><button type="button" className="ghost" onClick={() => { setEditingKey(null); setDraft({ ...EMPTY_DRAFT, provider: entry.provider, model: entry.model }); }}>配置价格</button></td></tr>)}</tbody></table></div>}
       </Panel> : null}
 
       <Panel title={editingKey ? `编辑 ${draft.model}` : "新增模型价格"}>
         <form className="console-pricing-form" onSubmit={(event) => void save(event)}>
-          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as InventoryProvider })}><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></label>
+          <label className="console-form-field"><span>Provider</span><select disabled={editingKey !== null} value={draft.provider} onChange={(event) => setDraft({ ...draft, provider: event.target.value as InventoryProvider })}><option value="kiro">Kiro</option></select></label>
           <label className="console-form-field"><span>模型 ID</span><input required disabled={editingKey !== null} value={draft.model} placeholder="gpt-5.6-sol" onChange={(event) => setDraft({ ...draft, model: event.target.value })} /></label>
           <label className="console-form-field"><span>非缓存输入 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.input} onChange={(event) => setDraft({ ...draft, input: event.target.value })} /></label>
           <label className="console-form-field"><span>缓存读取 $/1M</span><input type="number" min="0" max="1000000" step="0.000001" required value={draft.cachedInput} onChange={(event) => setDraft({ ...draft, cachedInput: event.target.value })} /></label>

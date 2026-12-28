@@ -46,6 +46,9 @@ interface ImportState {
 
 export function ModerationPage() {
   const [tab, setTab] = useState<Tab>("sessions");
+  const [filter, setFilter] = useState<"all" | "none" | "ai" | "human">("all");
+  const [note, setNote] = useState("");
+  const [decisionError, setDecisionError] = useState("");
   const [sessions, setSessions] = useState(EMPTY_SESSIONS);
   const [keywords, setKeywords] = useState(EMPTY_KEYWORDS);
   const [allowlist, setAllowlist] = useState(EMPTY_ALLOWLIST);
@@ -65,20 +68,26 @@ export function ModerationPage() {
   const fetchTab = useCallback(async (signal: AbortSignal) => {
     if (tab === "sessions") {
       const [data, summary] = await Promise.all([
-        api.bannedSessions({ status: "banned", search, reviewed: "all", order: "desc", limit: 50, offset }, signal),
+        api.bannedSessions({ status: "banned", search, reviewed: filter, order: "desc", limit: 50, offset }, signal),
         api.moderationKeywords(1, 0, "", signal),
       ]);
       return { tab, data, stats: summary.stats } as const;
     }
-    if (tab === "keywords") return { tab, data: await api.moderationKeywords(50, offset, search, signal) } as const;
+    if (tab === "keywords") {
+      const [data, catalog] = await Promise.all([
+        api.moderationKeywords(50, offset, search, signal),
+        api.moderationCategories(signal),
+      ]);
+      return { tab, data, catalog } as const;
+    }
     if (tab === "allowlist") return { tab, data: await api.moderationAllowlist(50, offset, search, signal) } as const;
     return { tab, data: await api.moderationCategories(signal) } as const;
-  }, [tab, offset, search]);
+  }, [tab, offset, search, filter]);
 
   const applyTab = useCallback((result: Awaited<ReturnType<typeof fetchTab>>) => {
     switch (result.tab) {
       case "sessions": setSessions(result.data); setStats(result.stats); break;
-      case "keywords": setKeywords(result.data); setStats(result.data.stats); break;
+      case "keywords": setCategories(result.catalog); setKeywords(result.data); setStats(result.data.stats); break;
       case "allowlist": setAllowlist(result.data); setStats(result.data.stats); break;
       case "categories": setCategories(result.data); break;
     }
@@ -97,7 +106,7 @@ export function ModerationPage() {
     { key: "matched_keyword", label: "命中词", render: (row) => <Pill tone="danger">{text(row.matched_keyword)}</Pill> },
     { key: "matched_categories", label: "分类", render: (row) => Array.isArray(row.matched_categories) ? row.matched_categories.join(", ") : "—" },
     { key: "review_status", label: "AI Review", render: (row) => <StatusCell value={row.review_status ?? "not reviewed"} /> },
-    { key: "human_reviewed", label: "人工", render: (row) => <Pill tone={row.human_reviewed ? "success" : "neutral"}>{row.human_reviewed ? "reviewed" : "pending"}</Pill> },
+    { key: "human_reviewed", label: "人工", render: (row) => <Pill tone={row.human_reviewed ? "success" : "neutral"}>{row.human_reviewed ? "已处理" : "待处理"}</Pill> },
   ];
   const keywordColumns: Column[] = [
     { key: "keyword", label: "关键词", className: "strong" },
@@ -139,11 +148,14 @@ export function ModerationPage() {
   const openSession = (row: JsonObject) => {
     const session = sessions.sessions.find((item) => item.id === Number(row.id));
     if (!session) return;
+    setNote("");
+    setDecisionError("");
     setSelected(session);
     void loadPacket(session);
   };
 
   const closeSession = () => {
+    if (reviewPending) return;
     packetRequestSeq.current += 1;
     setSelected(null);
     setPacket(null);
@@ -154,12 +166,14 @@ export function ModerationPage() {
   const review = async (banned: boolean) => {
     if (!selected) return;
     setReviewPending(true);
+    setDecisionError("");
     try {
-      await api.reviewSession(selected.id, banned, banned ? "Kept banned in llm-access-frontend" : "Unbanned in llm-access-frontend");
+      const result = await api.reviewSession(selected.id, banned, note.trim() || (banned ? "人工维持封禁" : "人工解除封禁"));
+      if (!result.reviewed || result.banned !== banned) throw Error("服务端未确认该判定，请刷新会话。");
       setSelected(null);
       await load();
     } catch (reviewError) {
-      setError(reviewError instanceof Error ? reviewError.message : String(reviewError));
+      setDecisionError(reviewError instanceof Error ? reviewError.message : String(reviewError));
     } finally {
       setReviewPending(false);
     }
@@ -189,24 +203,31 @@ export function ModerationPage() {
     <div className="console-page">
       <PageHeader
         eyebrow="POLICY & MODERATION"
-        title="审核策略"
-        description="同步关键词门禁、白名单、分类和封禁会话共用同一管理面；AI Review 仍作为独立异步复核能力。"
-        meta={<Pill tone={stats.loaded ? "success" : "warning"}>{stats.loaded ? "gate loaded" : "gate unavailable"}</Pill>}
-        actions={<><RefreshButton loading={loading} onClick={() => void load()} />{tab !== "sessions" ? <button type="button" className="primary" onClick={() => setImportState({ kind: tab as ImportState["kind"] })}><Plus size={15} />添加</button> : null}</>}
+        title="同步审核"
+        description="管理入口拦截规则和封禁会话。人工判定只更新会话状态，AI 复核独立运行。"
+        meta={<Pill tone={stats.loaded ? "success" : "warning"}>{stats.loaded ? "门禁已加载" : "门禁状态未确认"}</Pill>}
+        actions={<><a href="/console/system/runtime">审核配置</a><a href="/console/policy/ai-review">AI 复核</a><RefreshButton loading={loading} onClick={() => void load()} />{tab !== "sessions" ? <button type="button" className="primary" onClick={() => setImportState({ kind: tab as ImportState["kind"] })}><Plus size={15} />添加</button> : null}</>}
       />
 
       <StatStrip loading={loading} items={[
-        { label: "关键词", value: compactNumber(stats.keyword_count), hint: `${keywords.total} listed`, tone: "danger" },
-        { label: "白名单", value: compactNumber(stats.allowlist_keyword_count), hint: `${allowlist.total} listed`, tone: "success" },
-        { label: "封禁会话", value: compactNumber(stats.banned_session_count), hint: `${sessions.total} matched`, tone: "warning" },
-        { label: "已拦截请求", value: compactNumber(stats.blocked_requests_total), hint: `${compactNumber(stats.suppressed_hit_count)} suppressed`, tone: "info" },
+        { label: "关键词", value: compactNumber(stats.keyword_count), hint: "入口匹配", tone: "danger" },
+        { label: "白名单", value: compactNumber(stats.allowlist_keyword_count), hint: "例外规则", tone: "success" },
+        { label: "封禁会话", value: compactNumber(stats.banned_session_count), hint: `筛选结果 ${sessions.total}`, tone: "warning" },
+        { label: "已拦截请求", value: compactNumber(stats.blocked_requests_total), hint: `已抑制 ${compactNumber(stats.suppressed_hit_count)} 次命中`, tone: "info" },
       ]} />
 
       <Panel flush>
         <Toolbar search={search} searchPlaceholder="搜索关键词、Key 或会话" onSearch={(value) => { setSearch(value); setOffset(0); }}>
+          {tab === "sessions" && <select aria-label="复核进度" value={filter} onChange={event => {
+            setFilter(event.target.value as typeof filter);
+            setOffset(0);
+          }}>
+            <option value="all">全部会话</option><option value="none">待复核</option>
+            <option value="ai">AI 已复核</option><option value="human">人工已处理</option>
+          </select>}
           <div className="console-segments" role="tablist">
             {(["sessions", "keywords", "allowlist", "categories"] as Tab[]).map((key) => (
-              <button key={key} type="button" role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => { setTab(key); setOffset(0); }}>
+              <button key={key} type="button" role="tab" aria-selected={tab === key} className={tab === key ? "active" : ""} onClick={() => { setTab(key); setSearch(""); setOffset(0); }}>
                 {{ sessions: "封禁会话", keywords: "关键词", allowlist: "白名单", categories: "分类" }[key]}
               </button>
             ))}
@@ -232,10 +253,22 @@ export function ModerationPage() {
       >
         {selected ? (
           <div className="console-detail-stack">
-            <JsonInspector value={asJson(selected)} title="会话元数据" />
+            <section className="ops-card">
+              <h2>判定依据</h2>
+              <ol className="policy-steps">
+                <li><b>规则命中 · {selected.matched_keyword}</b><span>{selected.matched_categories.join(" / ")} · {formatTime(selected.banned_at_ms)}</span></li>
+                <li><b>AI 复核 · {selected.review_decision ?? "暂无判定"}</b><span>{selected.review_rolled_back ? "已回滚" : selected.review_status}</span></li>
+                <li><b>人工复核 · {selected.human_reviewed ? "已处理" : "待处理"}</b><span>{selected.review_note}</span></li>
+              </ol>
+              <label className="console-form-field">本次判定备注
+                <textarea maxLength={500} value={note} onChange={event => setNote(event.target.value)} disabled={reviewPending} />
+              </label>
+              {decisionError && <ErrorNotice error={decisionError} />}
+            </section>
+            <details><summary>会话元数据</summary><JsonInspector value={asJson(selected)} /></details>
             {packetLoading ? <span>正在加载 Review packet…</span> : null}
             {packetError ? <ErrorNotice error={packetError} onRetry={() => void loadPacket(selected)} /> : null}
-            {packet ? <JsonInspector value={packet} title="Review packet" /> : null}
+            {packet ? <JsonInspector value={packet} title="审核报文" /> : null}
           </div>
         ) : null}
       </Drawer>
