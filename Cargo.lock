@@ -4910,6 +4910,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "llm-access-erased",
+ "llm-access-kiro-review",
  "llm-access-moderation",
  "llm-access-protocol",
  "serde",
@@ -5116,6 +5117,13 @@ dependencies = [
  "llm-access-sse",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "llm-access-kiro-review"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

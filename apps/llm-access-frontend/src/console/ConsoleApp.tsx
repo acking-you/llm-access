@@ -16,6 +16,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  ShieldHalf,
   Sparkles,
   Sun,
   X,
@@ -34,6 +35,7 @@ const AiReviewConsole = lazy(() => import("../App").then(module => ({ default: m
 const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => ({ default: module.InventoryPage })));
 const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
 const KiroRuntimePage = lazy(() => import("./pages/KiroRuntimePage").then(module => ({ default: module.KiroRuntimePage })));
+const ReviewPoolPage = lazy(() => import("./pages/ReviewPoolPage"));
 const ModerationPage = lazy(() => import("./pages/ModerationPage").then(module => ({ default: module.ModerationPage })));
 const MonitorPage = lazy(() => import("./pages/MonitorPage").then(module => ({ default: module.MonitorPage })));
 const ProxiesPage = lazy(() => import("./pages/ProxiesPage").then(module => ({ default: module.ProxiesPage })));
@@ -76,6 +78,7 @@ type RouteId =
   | "kiro-models"
   | "kiro-upstreams"
   | "fallback"
+  | "review-pool"
   | "moderation"
   | "ai-review"
   | "runtime-settings"
@@ -106,6 +109,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
   { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
   { id: "fallback", path: "/console/policy/fallback", label: "Fallback 链", description: "按密钥编排模型路由和重试策略", icon: Network, group: "审核与路由" },
+  { id: "review-pool", path: "/console/policy/review-pool", label: "审核池", description: "无 Claude 权限账号、模型优先级与审核验证", icon: ShieldHalf, group: "审核与路由" },
   { id: "moderation", path: "/console/policy/moderation", label: "同步审核", description: "封禁、关键词、白名单与分类", icon: ShieldCheck, group: "审核与路由" },
   { id: "ai-review", path: "/console/policy/ai-review", label: "AI 复核", description: "模型复核、任务、提示词和事件", icon: BrainCircuit, group: "审核与路由" },
   { id: "runtime-settings", path: "/console/system/runtime", label: "运行时配置", description: "完整 llm-access 运行参数", icon: Settings2, group: "系统" },
@@ -479,6 +483,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "requests": return <RequestsPage />;
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
     case "fallback": return <FallbackPage />;
+    case "review-pool": return <ReviewPoolPage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;

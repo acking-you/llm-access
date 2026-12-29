@@ -83,6 +83,7 @@ function Editor({ item, onBack }: { item: JsonObject; onBack: () => void }) {
     <div className="route-context">
       <span>入口审核 · {item.moderation_enabled ? "已开启" : "未开启"}</span>
       <span>审核拒绝后转发 · {item.moderation_enabled && item.moderation_fallback_enabled ? "已开启" : "未生效"}</span>
+      <a href="/console/policy/review-pool">审核池</a>
       <a href="/console/system/runtime">全局审核配置</a>
       <a href={"/console/usage?provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">此密钥的请求追踪 ↗</a>
     </div>

@@ -40,6 +40,7 @@ mod dispatch;
 mod dispatch_apply;
 mod grok_reset_credit;
 mod managed_account;
+mod review_policy;
 pub use dispatch::PostgresDispatchSource;
 
 /// Compatibility helper for the former startup-wait 503.

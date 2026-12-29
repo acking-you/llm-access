@@ -722,7 +722,7 @@ export default function GraphEditor({
                       ...(node.provider_type === "cursor"
                         ? [["managed", "节点内路由"] as const]
                         : []),
-                      ["policy", "重试与超时"],
+                      ["policy", "审核与重试"],
                     ] as const
                   ).map(([id, label]) => (
                     <button

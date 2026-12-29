@@ -12,6 +12,7 @@ default = ["moderation"]
 moderation = ["dep:llm-access-moderation"]
 
 [dependencies]
+llm-access-kiro-review = { path = "../llm-access-kiro-review" }
 llm-access-erased = { path = "../llm-access-erased" }
 llm-access-protocol = { path = "../llm-access-protocol" }
 llm-access-moderation = { path = "../llm-access-moderation", optional = true }

@@ -401,7 +401,7 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
         upstream_error_class: None,
         retry_same_account: false,
         retry_after_ms: None,
-        model: MODEL,
+        model: MODEL.into(),
         status_code: 200,
         latency_ms: 1,
         outcome: "completed".into(),

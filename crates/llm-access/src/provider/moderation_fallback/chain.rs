@@ -187,6 +187,8 @@ impl Chain {
             merge_routing_diagnostics_json(&mut input.usage_meta, &json!({"fallback_graph": {
                 "stage_id":node.stage_id, "node_id":node.node_id, "node_name":node.name,
                 "service_id":node.service_id, "requested_model":node.requested_model,
+                "allow_moderation_fallback":node.policy.allow_moderation_fallback,
+                "allow_thinking_guard_fallback":node.policy.allow_thinking_guard_fallback,
                 "upstream_model":target.model, "priority":node.priority, "effective_weight":node.weight,
                 "managed_route": managed_route.map(|route| json!({"id":route.id, "provider":route.provider,
                     "model":route.target.model, "weight":route.weight, "strategy":resolved.managed_strategy})),

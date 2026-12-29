@@ -20,7 +20,8 @@ estimate, not a guarantee about future upstream billing. See the official
 ## Review routing
 
 The optional `fallback.review_opencode_key_id` on the private Kiro review key
-selects the first Thinking Guard reviewer. The linked key must pass the
+selects the first Thinking Guard reviewer in the original chain. When the
+[review pool](kiro-review-pool.md) is enabled, the pool runs before this chain. The linked key must pass the
 server’s eligibility checks. Set the global `kiro_review_key_id` to the Kiro
 key. Use the Kiro key editor to add, change or remove the OpenCode step.
 

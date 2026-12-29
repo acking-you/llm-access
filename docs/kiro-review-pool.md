@@ -1,0 +1,86 @@
+# Kiro review pool
+
+Open `/console/policy/review-pool` in the embedded console. Configure a
+private, active Kiro review key under runtime settings first. The switch
+applies to synchronous content review and Thinking Guard. Each business key
+still controls its own screening and guard. The background moderation
+review service is separate.
+
+## Membership
+
+The gateway uses only the selected reviewer's authorized, schedulable Kiro
+routes. It deduplicates routing identities and respects the strictest shared
+limits. No account bindings, groups, proxies or inference routes change.
+
+* A member needs positive, known credit above its configured floor, a recent
+  complete account catalog with no Claude family entries and an available
+  model in the configured order. A denied individual Claude request, an
+  alias or another account's catalog cannot establish membership.
+* A catalog older than 180 seconds must be refreshed. Normal dispatch warms
+  this process-local cache. A cold review can check up to four unknown
+  accounts for up to three seconds if the highest choice is missing.
+  Use the catalog button to check the remaining candidates. Refreshing
+  skips unfunded accounts, uses each account's configured proxy and holds
+  its normal concurrency permit. At most four pool discovery calls run at
+  once. A failed lookup does not grant membership.
+* Pick the first concrete ID with available members across all recent
+  catalogs, then use normal low-load scheduling, cooldowns, concurrency
+  permits and per-account RPM. The gateway checks membership again just
+  before sending. A general-model review spends regular inference credit.
+  Each attempt has an independently recorded model, account and protocol.
+
+## Choosing the initial model
+
+The console shows release dates, total and active parameters when published,
+and links to benchmark snapshots. Prefer a stronger result in a comparable
+evaluation. Use release date and published parameter scale as additional
+evidence. The July [GPT‑5.6 release](https://openai.com/index/gpt-5-6/)
+does not specify parameter counts. Its [Artificial Analysis comparison](https://artificialanalysis.ai/articles/gpt-5-6-has-landed)
+scores Sol, Terra and Luna at 59, 55 and 51 at maximum reasoning. The
+[open-weight comparison](https://artificialanalysis.ai/articles/minimax-m2-5-everything-you-need-to-know)
+places GLM-5 above MiniMax M2.5 and DeepSeek V3.2. For the latter tie the
+newer MiniMax release comes first. Scores from different index versions
+are approximate guides. Actual Kiro reasoning settings and structured
+review quality can differ. Run the synthetic checks before relying on a
+new order. Changes take effect after saving and reading back the policy.
+
+## Decision and failure paths
+
+A valid typed decision ends the review. An unavailable pool, exhausted
+capacity, transport failure or timeout returns to the original chain.
+Content uses the native Kiro permission classifier. Thinking Guard uses
+[the optional OpenCode decision service](opencode-decision-gateway.md)
+followed by the native classifier according to its existing policy. Failure
+to parse a decision, a refusal, truncation, unexpected tool use or an
+accounting failure cannot authorize generation. The request runs under
+the same global admission across reviewers. [Review destinations](fallback-routing-graph.md#review-destinations)
+are independent of the pool order.
+
+## Admin API and Usage
+
+All operations require the existing private admin path and credentials.
+
+| Method and path under `/admin/llm-gateway` | Effect |
+|---|---|
+| GET `/review-pool` | Read the policy, account membership, balance and availability snapshot without calling a model. |
+| POST `/review-pool/refresh?offset=0` | Refresh a page of up to 24 identities. Continue with `next_offset` until null. |
+| POST `/review-pool` | Submit `reviewer_id`, `enabled`, `expected` (current policy or null) and `policy` with 1–24 unique ordered `models`. Reload after a conflict. |
+| POST `/review-pool/sample` | JSON string `"content"`, `"thinking_guard"` or `"identity"`. Fixed examples only, at most one model send, no retry or secondary reviewer. |
+
+The source Usage event can contain both `content_review` and
+`kiro_thinking_guard`. Correlate each by `review_id`,
+`review_usage_event_id` and `review_pool.usage_event_id`. The pool trace
+includes candidate counts, ready models, chosen rank, physical sends,
+latency and the reason for returning to the original chain. A separate
+`review_fallback` records the trigger and eligible or excluded destinations.
+Count a verdict only when review completion and the typed outcome confirm
+it. Inspect the individual reviewer event for its own billing.
+Synthetic checks carry `review_sample: true`.
+
+Migration 129 adds a nullable `kiro_review_policy` to the key route table.
+The previous fallback JSON remains readable by older provider services.
+Node permissions include the destination identity, so a legacy writer
+changing the target cannot silently reuse an existing approval. Upgrading
+leaves the pool disabled and existing routes unchanged. To revert to the
+original reviewer order, disable the pool and save. Preserve the optional
+column on binary rollback.

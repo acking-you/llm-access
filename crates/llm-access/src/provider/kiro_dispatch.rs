@@ -1032,10 +1032,14 @@ async fn dispatch_kiro_inner(
             diagnostics,
             source,
         } => {
-            if key.moderation_fallback_enabled
-                && source.allows_fallback()
-                && !moderation_fallback_hop
-            {
+            let mut diagnostics = diagnostics;
+            if source.allows_fallback() && !moderation_fallback_hop
+                && (diagnostics.is_some() || key.fallback.graph.is_none()) {
+                if let Some(fallback_config) = ModerationFallbackConfig::for_review(
+                    &runtime_config, &key, &requested_model,
+                    super::moderation_fallback::ReviewTrigger::Content,
+                    diagnostics.get_or_insert_with(|| serde_json::json!({})),
+                ) {
                 return KiroDispatchOutcome::Response(
                     dispatch_kiro_review_fallback(KiroReviewFallbackInput {
                         key: &key,
@@ -1047,12 +1051,13 @@ async fn dispatch_kiro_inner(
                         original_model: &requested_model,
                         review_id: &review_id,
                         review_diagnostics: diagnostics.as_ref(),
-                        fallback_config: ModerationFallbackConfig::from(&runtime_config),
+                        fallback_config,
                         usage_meta,
                         deps: &guard_deps,
                     })
                     .await,
                 );
+                }
             }
             if let Some(diagnostics) = diagnostics.as_ref() {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
@@ -1318,7 +1323,7 @@ async fn dispatch_kiro_inner(
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
                 payload: &thinking_guard_payload,
-                method: &request_method,
+                meta: &usage_meta,
                 uri: &request_uri,
                 headers: &request_headers,
                 body: &body,
@@ -1506,7 +1511,7 @@ async fn dispatch_kiro_inner(
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
                 payload: &thinking_guard_payload,
-                method: &request_method,
+                meta: &usage_meta,
                 uri: &request_uri,
                 headers: &request_headers,
                 body: &body,
@@ -1725,7 +1730,7 @@ async fn dispatch_kiro_inner(
         automatic.as_ref(),
         super::kiro_thinking_guard::KiroThinkingGuardInput {
             payload: &thinking_guard_payload,
-            method: &request_method,
+            meta: &usage_meta,
             uri: &request_uri,
             headers: &request_headers,
             body: &body,
@@ -3787,7 +3792,7 @@ pub(super) async fn call_kiro_classifier_once(
     usage_meta: &mut ProviderUsageMetadata,
     invocation_id: &str,
     attempt: usize,
-    native_transport: bool,
+    target: super::kiro_decision::Target<'_>,
 ) -> Result<(Protocol, reqwest::Response), KiroRouteFailure> {
     let hydrated = hydrate_kiro_route_for_dispatch(route.clone(), route_store)
         .await
@@ -3799,30 +3804,68 @@ pub(super) async fn call_kiro_classifier_once(
             )
         })?;
     let route = &hydrated;
-    check_model_cooldown(route, super::kiro_decision::MODEL)?;
+    use super::kiro_decision::Target;
+    check_model_cooldown(route, target.model())?;
+    let check_pool = || {
+        if let Target::Pool {
+            model,
+            policy,
+            ..
+        } = target
+        {
+            if !super::kiro_capabilities::review_membership(route, policy)
+                .is_some_and(|(member, _)| member.models.iter().any(|id| id == model))
+            {
+                return Err(KiroRouteFailure::synthetic(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "review pool membership expired or changed".into(),
+                    KiroRouteFailureKind::RetryNext,
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_pool()?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let request_body = compile_single(
         request,
-        features.auxiliary_create_response_enabled && !native_transport,
+        match target {
+            Target::Auxiliary => features.auxiliary_create_response_enabled,
+            Target::Classifier => false,
+            Target::Pool { .. } => features.create_response_enabled,
+        },
         route,
     )?;
     let mut runtime =
         super::kiro_protocol::runtime_headers(&features, usage_meta, Some(&request_body));
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
-    runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;
+    runtime.max_attempts =
+        if target.rpm().is_some() { 1 } else { super::kiro_decision::MAX_ATTEMPTS };
     usage_meta.kiro_model_fallback_header = None;
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
         .await
         .map_err(|error| kiro_auth_refresh_failure(&error))?;
-    // Auxiliary safety reviews do not spend the user's main-model RPM budget.
-    // send_upstream_request still counts every real call in activity metrics.
+    // Only the internal auxiliary classifier has a separate budget. A
+    // general review model reserves the production account window per send.
+    check_pool()?;
+    let reservation = target
+        .rpm()
+        .map(|limiter| {
+            limiter.try_reserve(
+                &kiro_rpm_scope(&route.routing_identity),
+                route.account_request_rpm_limit,
+                Instant::now(),
+            )
+        })
+        .transpose()
+        .map_err(|rejection| local_kiro_rpm_failure(route, rejection))?;
     let url = format!(
         "{}/generateAssistantResponse",
         kiro_refresh::runtime_upstream_base_url(&route.api_region)
     );
-    send_kiro_generate_request(route, &context, url, &request_body, usage_meta, None, &runtime)
+    send_kiro_generate_request(route, &context, url, &request_body, usage_meta, reservation, &runtime)
         .await
         .map(|response| (request_body.plan().protocol, response))
         .map_err(|_error| {
@@ -4485,7 +4528,7 @@ pub(super) fn normalize_kiro_limits(routes: &mut [ProviderKiroRoute]) {
     }
 }
 
-fn kiro_rpm_scope(routing_identity: &str) -> String {
+pub(super) fn kiro_rpm_scope(routing_identity: &str) -> String {
     format!("kiro:{routing_identity}")
 }
 

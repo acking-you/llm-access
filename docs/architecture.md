@@ -35,6 +35,7 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 | Static provider and store implementations | `store::native` traits and provider-specific native traits |
 | Object-safe adapters at runtime boundaries | `llm-access-erased` derives forwarding implementations |
 | Canonical Kiro conversation, effective request, Generate and Responses compilers | `llm-access-kiro-ir` |
+| [Kiro review pool](kiro-review-pool.md), account membership and model order | `llm-access-kiro-review` |
 | Kiro messages, budget and authentication policy | `llm-access-kiro` |
 | Kiro event stream, prefix caching, account state, local import | `llm-access-kiro-wire`, `llm-access-kiro-cache`, `llm-access-kiro-accounts`, `llm-access-kiro-import` |
 | Background inventory and scheduling | `llm-access-refresh` |

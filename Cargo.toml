@@ -15,6 +15,7 @@ members = [
     "crates/llm-access-kiro-import",
     "crates/llm-access-kiro-ir",
     "crates/llm-access-kiro-responses",
+    "crates/llm-access-kiro-review",
     "crates/llm-access-kiro-wire",
     "crates/llm-access-managed-protocol",
     "crates/llm-access-core",

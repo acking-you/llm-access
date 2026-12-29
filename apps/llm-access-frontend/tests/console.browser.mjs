@@ -13,6 +13,18 @@ const key = {
   fallback: { enabled: true, graph: null, first_output_timeout_seconds: 10,
     targets: [{ provider_type: "cursor", model: "grok-4.7" }] },
 };
+const defaults = { models: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "glm-5", "minimax-m2.5"] };
+const pool = {
+  enabled: true, policy: defaults, defaults, reviewer_id: "review", next_offset: null, checked: 0,
+  summary: { candidates: 4, eligible: 2, has_claude: 1, no_credit: 1, unknown: 0, ready: 1, busy: 1, no_model: 0, restricted: 0,
+    catalog_ttl_seconds: 180, by_model: { "gpt-5.6-sol": 1, "glm-5": 1 }, selected_model: "gpt-5.6-sol", selected_candidates: 1, model_rank: 1 },
+  accounts: ["eligible", "eligible", "has_claude", "no_credit"].map((state, index) => ({
+    account_name: "fixture-" + index, state, models: index < 2 ? ["gpt-5.6-sol", "glm-5"] : [], catalog_age_seconds: 3,
+    remaining: index === 3 ? 0 : 19.8, blocked_by: index === 1 ? "rpm" : null,
+  })),
+};
+const poolTrace = { summary: pool.summary, model: "gpt-5.6-sol", account_name: "fixture-0", status_code: 200, latency_ms: 1011,
+  usage_event_id: "demo-guard", protocol_attempts: [{ attempt: 1, account_name: "fixture-0", model: "gpt-5.6-sol", protocol: "kiro_responses", outcome: "completed", status_code: 200 }] };
 const writes = [];
 const peer = createServer(async (req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
@@ -20,6 +32,27 @@ const peer = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk;
   if (body) writes.push([path, JSON.parse(body)]);
   let result = {};
+  if (path.endsWith("/review-pool")) {
+    if (req.method === "POST") {
+      const change = JSON.parse(body);
+      assert.deepEqual(change.expected, pool.policy);
+      pool.policy = change.policy;
+      pool.enabled = change.enabled;
+    }
+    result = pool;
+  }
+  if (path.endsWith("/review-pool/refresh")) result = { ...pool, checked: 2 };
+  if (path.endsWith("/review-pool/sample")) result = { completed: true, review_outcome: "allow", review_pool: poolTrace, usage_event_id: "demo-guard" };
+  if (path.endsWith("/usage/demo-pool")) result = {
+    id: "demo-pool", key_name: key.name, provider_type: "kiro", model: "claude-opus-5.5", status_code: 200,
+    request_method: "POST", request_url: "/v1/messages",
+    routing_diagnostics_json: JSON.stringify({
+      content_review: { matched: true, review_id: "a", review_completed: true, review_outcome: "allow", review_model: poolTrace.model, review_pool: poolTrace },
+      kiro_thinking_guard: { matched: true, review_id: "b", review_completed: true, review_outcome: "identity_probe", review_model: poolTrace.model,
+        review_pool: { ...poolTrace, usage_event_id: "demo-chain" } },
+      review_fallback: { trigger: "thinking_guard", reason: "node_opt_in", eligible_nodes: ["approved"], excluded_nodes: ["excluded"] },
+    }),
+  };
   if (path === "/healthz") result = { status: "ok" };
   if (path.endsWith("/usage/demo-guard")) result = {
     id: "demo-guard", key_name: key.name, provider_type: "kiro", model: "claude-opus-5.5", status_code: 200,
@@ -129,6 +162,14 @@ try {
   await page.getByRole("button", { name: "转换并编辑路由图" }).click();
   await page.locator(".fb-header").waitFor();
   await shot("canvas");
+  await page.locator(".fb-node").filter({ has: page.locator(".fb-provider-dot.cursor") }).first().click();
+  await page.getByText("审核与重试", { exact: true }).click();
+  const contentToggle = page.getByLabel("允许不合规内容回退");
+  const guardToggle = page.getByLabel("允许 Thinking Guard 回退");
+  assert.equal(await contentToggle.isChecked(), false);
+  assert.equal(await guardToggle.isChecked(), false);
+  await guardToggle.check();
+  await shot("review-toggles");
   await page.locator(".fb-review-disclosure summary").click();
   await page.locator(".fb-dialog .fb-review").waitFor();
   await page.locator(".fb-review-disclosure summary").click();
@@ -139,11 +180,41 @@ try {
   assert.deepEqual(key.fallback.targets, []);
   assert.equal(key.fallback.graph.stages.length, 2);
   assert.equal(writes.length, 3);
+  const cursor = key.fallback.graph.stages.flatMap(stage => stage.nodes).find(node => node.provider_type === "cursor");
+  assert.equal(cursor.policy.allow_thinking_guard_fallback, true);
+  assert.equal(cursor.policy.allow_moderation_fallback, false);
+  await page.goto(address + "/policy/review-pool");
+  await page.getByText("fixture-0", { exact: true }).waitFor();
+  await shot("review-pool");
+  await page.getByRole("button", { name: "核验目录" }).click();
+  await page.getByText(/本轮核验 2 份目录/).waitFor();
+  await page.getByRole("button", { name: "上移 glm-5" }).click();
+  await page.getByRole("button", { name: "保存设置" }).click();
+  await page.getByText("审核池设置已保存并完成回读。").waitFor();
+  assert.equal(pool.policy.models[2], "glm-5");
+  await page.getByRole("button", { name: "运行一次" }).click();
+  await page.getByText("查看 Usage ↗").waitFor();
+  assert.equal(writes.at(-1)[1], "thinking_guard");
+  await page.goto(address + "/usage?usage_id=demo-pool");
+  const reviews = page.getByLabel("审核池路由明细");
+  await reviews.nth(1).getByText("已排除 · excluded").waitFor();
+  assert.equal(await reviews.count(), 2);
+  await reviews.first().evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot("pool-usage");
+  await reviews.first().getByText("查看审核池 Usage ↗").click();
+  await page.getByText("审核调用失败", { exact: true }).first().waitFor();
   await page.goto(address);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByText("内部审核", { exact: true }).waitFor();
   await shot("mobile");
+  await page.goto(address + "/policy/review-pool");
+  await page.getByText("fixture-0", { exact: true }).waitFor();
+  await shot("mobile-review-pool");
+  await page.goto(address + "/usage?usage_id=demo-pool");
+  await reviews.nth(1).getByText("已排除 · excluded").waitFor();
+  await reviews.nth(1).evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot("mobile-pool-usage");
   await page.goto(address + "/policy/fallback");
   await page.locator(".route-record").click();
   await page.getByLabel("请求模型", { exact: true }).waitFor();

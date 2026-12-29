@@ -12,6 +12,27 @@ explicit protocol, configured credential and model list. Review routes are
 separate. An eligible OpenCode key can be linked to the private Kiro
 reviewer for [Thinking Guard](opencode-decision-gateway.md#review-routing).
 
+## Review destinations
+
+In the graph editor, choose a managed or custom destination and open the
+review and retry settings. Two independent node policy flags default to false.
+
+| Field | Required decision |
+|---|---|
+| `allow_moderation_fallback` | Fresh content block and the source key's `moderation_fallback_enabled` |
+| `allow_thinking_guard_fallback` | Fresh Thinking Guard intervention on a guard-enabled request |
+
+The gateway resolves active nodes against the original request model, removes
+the native pool and unapproved destinations, then applies the remaining graph
+order, weights, deadlines and retries. With no approved destination it keeps
+the local block or preset response. Failed reviews and prior bans cannot
+enter a reviewed graph. These switches do not enable either review or affect
+ordinary error routing. Legacy lists keep their original content fallback
+behavior. Convert a list to a graph for individual permissions.
+
+The [review pool](kiro-review-pool.md) chooses a classifier. These node
+settings govern the separate decision to forward an original request.
+
 ## Accounting
 
 Each parent request owns one usage record. Attempts retain their provider,

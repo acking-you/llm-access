@@ -218,3 +218,5 @@ async fn cancelled_client_keeps_native_review_usage_and_review_key_permit() {
     std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
     super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
+
+mod review_pool;

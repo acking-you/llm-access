@@ -35,7 +35,7 @@ pub(in crate::provider) async fn admit(
     }
     if diagnostics.is_none() && key.kiro_thinking_guard_enabled {
         *diagnostics =
-            Some(super::super::kiro_thinking_guard::inspect_messages(key, input, deps).await?);
+            Some(super::super::kiro_thinking_guard::inspect_messages(key, input, permit.clone(), deps).await?);
     }
     if let Some(automatic) = automatic {
         // The original request has already passed this guard. Account rotation

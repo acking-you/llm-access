@@ -1,4 +1,6 @@
 import { useConsoleLoad } from "../use-console-load";
+import { UsageReviewPath } from "../UsageReviewPath";
+import { reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { UsageDecisions } from "../UsageDecisions";
@@ -94,6 +96,7 @@ interface DispatchTracePresentation {
 }
 
 interface ReviewPresentation {
+  record: ReviewRecord;
   eventRole: "source" | "review";
   reviewId: string;
   sourceKeyId: string;
@@ -526,18 +529,13 @@ function reviewRequestMetadata(row: JsonObject): { cacheKey: string; payload: Js
   return { cacheKey: "", payload: {} };
 }
 
-function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPresentation | null {
-  const specialType = text(diagnostics.special_request_type, "");
-  const isReviewEvent = specialType === "kiro_thinking_guard_review";
-  const kiro = asObject(diagnostics.kiro_thinking_guard);
-  const sourceData = boolValue(kiro.matched) ? kiro : null;
-  if (!isReviewEvent && !sourceData) return null;
-
-  const data = isReviewEvent ? diagnostics : sourceData ?? {};
+function reviewPresentation(row: JsonObject, record: ReviewRecord): ReviewPresentation {
+  const { diagnostics, data, event: isReviewEvent } = record;
+  const sourceData = isReviewEvent ? null : data;
   const request = isReviewEvent ? reviewRequestMetadata(row) : { cacheKey: "", payload: {} };
   const response = isReviewEvent ? parseJsonObject(row.response_body) : {};
   const outcome = text(data.review_outcome, text(response.outcome, ""));
-  const upstreamAllowed = optionalBoolean(data.kiro_upstream_allowed);
+  const upstreamAllowed = optionalBoolean(data.kiro_upstream_allowed ?? data.upstream_allowed);
   const action = normalizedReviewAction(
     outcome,
     text(data.review_action, text(response.action, "")),
@@ -550,11 +548,12 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
   const categories = stringList(data.matched_categories ?? request.payload.matched_categories);
   const reviewEventErrorClass = isReviewEvent ? text(row.error_class, Number(row.status_code) >= 400 ? `HTTP ${text(row.status_code)}` : "") : "";
   const reviewEventErrorMessage = isReviewEvent ? text(row.error_message, "") : "";
-  const failureKind = text(data.review_failure_kind, text(diagnostics.review_failure_kind, reviewEventErrorClass));
-  const failureMessage = text(data.review_failure_message, text(diagnostics.review_failure_message, reviewEventErrorMessage));
+  const failureKind = text(data.review_failure_kind, outcome ? "" : text(diagnostics.review_failure_kind, reviewEventErrorClass));
+  const failureMessage = text(data.review_failure_message, outcome ? "" : text(diagnostics.review_failure_message, reviewEventErrorMessage));
   const completedValue = optionalBoolean(data.review_completed);
 
   return {
+    record,
     eventRole: isReviewEvent ? "review" : "source",
     reviewId: text(data.review_id, text(diagnostics.review_id, "")),
     sourceKeyId: text(diagnostics.source_key_id, ""),
@@ -578,7 +577,7 @@ function reviewPresentation(row: JsonObject, diagnostics: JsonObject): ReviewPre
     categories,
     matchedContext: text(data.matched_context, text(request.payload.matched_context, "")),
     transcript: text(request.payload.review_transcript, ""),
-    attempted: isReviewEvent || boolValue(data.review_attempted),
+    attempted: isReviewEvent || boolValue(data.review_attempted) || !!outcome,
     completed: completedValue ?? Boolean(outcome),
     upstreamAllowed,
     syntheticResponse: boolValue(data.synthetic_response),
@@ -608,6 +607,7 @@ function reviewActionLabel(action: string): string {
   switch (action) {
     case "allow": return "放行上游请求";
     case "block": return "拦截请求并记录会话封禁";
+    case "route_to_approved_node": return "转至已授权的回退节点";
     case "respond_public_identity": return "返回请求模型的公开身份";
     case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
     case "synthetic_failure": return "审核失败，返回预设回复";
@@ -882,15 +882,20 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
-  const review = reviewPresentation(row, diagnostics);
+  const reviews = reviewRecords(diagnostics).map(record => reviewPresentation(row, record));
   const safeguards = asObject(diagnostics.claude_code_safeguards);
   const legacyAutoMode = asObject(diagnostics.claude_code_auto_mode);
   const decisionGroups = decisionRuns(safeguards);
   const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
   if (safeguards.synthetic_response === true || legacyAutoMode.synthetic_response === true) badges.push({ label: "Claude Code 判定 · 直接允许", tone: "warning", title: "此 Key 配置为直接允许，未调用判定模型。" });
   if (decisionGroups.length) badges.push({ label: `Auto mode · ${decisionGroups.reduce((sum, run) => sum + run.calls.length, 0)} 次尝试${decisionSwitches ? ` · ${decisionSwitches} 次换号` : ""}`, tone: decisionSwitches ? "warning" : "info", title: "判定用量已合并到本请求，详情展示账号重试链、停止原因与每次消耗。" });
-  if (review) {
-    const policy = "Kiro Guard";
+  for (const review of reviews) {
+    const policy = review.record.kind === "content_review" ? "内容审核" : "Kiro Guard";
+    if (review.record.event && review.record.diagnostics.review_sample === true) badges.push({ label: "审核样例", tone: "info" });
+    if (Object.keys(review.record.pool).length) badges.push({
+      label: review.record.pool.fallback_reason ? "审核池未完成" : "审核池 · " + text(review.record.pool.model),
+      tone: review.record.pool.fallback_reason ? "warning" : "info",
+    });
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
     const result = review.failureKind
       ? `失败 · ${review.failureKind}`
@@ -1264,10 +1269,10 @@ function DetailSection(props: { title: string; children: ReactNode }) {
   );
 }
 
-function ReviewDetail(props: { review: ReviewPresentation }) {
+function ReviewDetail(props: { review: ReviewPresentation; onOpen: (id: string) => void }) {
   const review = props.review;
   const tone = reviewTone(review);
-  const policy = "Kiro Thinking Guard";
+  const policy = review.record.kind === "content_review" ? "内容合规审核" : "Kiro Thinking Guard";
   const recordRole = review.eventRole === "review" ? "Review 模型调用" : "触发审核的源请求";
   const result = review.failureKind
     ? "审核调用失败"
@@ -1298,8 +1303,9 @@ function ReviewDetail(props: { review: ReviewPresentation }) {
         <Pill tone={tone}>{result}</Pill>
       </div>
 
+      <UsageReviewPath record={review.record} onOpen={props.onOpen} />
       <div className="console-review-flow" aria-label="Review 审查链">
-        <span className="done"><i>1</i><b>关键词召回</b><small>{review.keywords.length > 0 ? review.keywords.join("、") : "已由策略召回"}</small></span>
+        <span className="done"><i>1</i><b>{review.record.diagnostics.review_sample ? "固定样例" : "关键词召回"}</b><small>{review.keywords.length > 0 ? review.keywords.join("、") : review.record.diagnostics.review_sample ? "独立验证" : "已由策略召回"}</small></span>
         <span className={review.attempted ? "done" : "pending"}><i>2</i><b>模型审核</b><small>{review.model || "等待 Review 模型"}</small></span>
         <span className={review.completed ? "done" : review.failureKind ? "failed" : "pending"}><i>3</i><b>结构化结论</b><small>{review.failureKind || reviewOutcomeLabel(review.outcome)}</small></span>
         <span className={review.action === "block" || review.action === "refuse_hidden_prompt" || review.action === "return_error" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review.action)}</small></span>
@@ -1469,7 +1475,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const timeouts = kiroTimeoutPresentation(detail);
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
-  const review = reviewPresentation(detail, diagnostics);
+  const reviews = reviewRecords(diagnostics).map(record => reviewPresentation(detail, record));
   const nativeReviews = asArray(diagnostics.review_kiro_attempts).filter(isObject);
   const reviewAttempts = [asObject(diagnostics.review_opencode_attempt),
     ...(nativeReviews.length ? nativeReviews : [asObject(diagnostics.review_kiro_attempt)])]
@@ -1534,7 +1540,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         ]} />
       </DetailSection>
 
-      {review ? <ReviewDetail review={review} /> : null}
+      {reviews.map(review => <ReviewDetail key={review.record.kind + review.reviewId} review={review} onOpen={props.onOpenEvent} />)}
 
       {reviewLink ? <DetailSection title="关联审核">
         <KeyValueGrid items={[

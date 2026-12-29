@@ -376,11 +376,57 @@ struct CatalogEntry {
 #[derive(Default)]
 struct CatalogState {
     snapshot: Option<(Instant, ListAvailableModelsResponse)>,
+    // Snapshot before removing a runtime-rejected model. Losing just one
+    // Claude model does not make this a non-Claude account.
+    listed_claude: bool,
     // Runtime rejections override even a recently advertised model.
     rejected: HashMap<String, Instant>,
 }
 
 impl CatalogState {
+    fn publish(&mut self, now: Instant, catalog: &ListAvailableModelsResponse) {
+        use llm_access_core::store::kiro_review::is_claude;
+        self.listed_claude = catalog.models.iter().any(|model| {
+            is_claude(&model.model_id)
+                || model.model_name.as_deref().is_some_and(is_claude)
+                || model.model_provider.as_deref().is_some_and(is_claude)
+        });
+        self.snapshot = Some((now, catalog.clone()));
+    }
+
+    fn review_membership(
+        &self,
+        now: Instant,
+        policy: &llm_access_core::store::kiro_review::Policy,
+    ) -> Option<(llm_access_core::store::kiro_review::Membership, u64)> {
+        use llm_access_core::store::kiro_review::Model;
+        let (at, catalog) = self.snapshot.as_ref()?;
+        let age = now.saturating_duration_since(*at);
+        if age >= MODEL_COOLDOWN {
+            return None;
+        }
+        let models = catalog
+            .models
+            .iter()
+            .map(|m| Model {
+                id: &m.model_id,
+                usable: self.availability(&m.model_id, now) == Some(true)
+                    && m.consent_status.as_deref().is_none_or(|status| {
+                        matches!(
+                            status.to_ascii_uppercase().as_str(),
+                            "NOT_REQUIRED"
+                                | "ACCEPTED"
+                                | "GRANTED"
+                                | "CONSENTED"
+                                | "APPROVED"
+                                | ""
+                        )
+                    }),
+            })
+            .collect::<Vec<_>>();
+        Some((policy.classify(self.listed_claude, &models), age.as_secs()))
+    }
+
     fn availability(&self, model: &str, now: Instant) -> Option<bool> {
         if self
             .rejected
@@ -432,6 +478,19 @@ fn catalog_entry(route: &ProviderKiroRoute) -> Arc<CatalogEntry> {
         .entry(catalog_key(route))
         .or_default()
         .clone()
+}
+
+pub(super) fn review_membership(
+    route: &ProviderKiroRoute,
+    policy: &llm_access_core::store::kiro_review::Policy,
+) -> Option<(llm_access_core::store::kiro_review::Membership, u64)> {
+    let entry = MODEL_CATALOG_CACHE
+        .lock()
+        .ok()?
+        .get(&catalog_key(route))?
+        .clone();
+    let state = entry.state.lock().ok()?;
+    state.review_membership(Instant::now(), policy)
 }
 
 pub(super) fn model_available(route: &ProviderKiroRoute, model: &str) -> Option<bool> {
@@ -487,6 +546,23 @@ pub(super) async fn resolve_kiro_model_catalog(
     route_store: &dyn ProviderRouteStore,
     target: Option<&str>,
 ) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
+    resolve_catalog(route, route_store, target, false).await
+}
+
+pub(super) async fn refresh_review_catalog(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+) -> anyhow::Result<()> {
+    resolve_catalog(route, route_store, None, true).await?;
+    Ok(())
+}
+
+async fn resolve_catalog(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+    target: Option<&str>,
+    review: bool,
+) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
     if control_plane_isolated() {
         return Ok(None);
     }
@@ -501,6 +577,8 @@ pub(super) async fn resolve_kiro_model_catalog(
                     at.elapsed()
                         < if catalog.models.is_empty() {
                             EMPTY_CATALOG_TTL
+                        } else if review {
+                            MODEL_COOLDOWN
                         } else {
                             CAPABILITY_CACHE_TTL
                         }
@@ -516,7 +594,7 @@ pub(super) async fn resolve_kiro_model_catalog(
             .await??;
     let mut state = entry.state.lock().expect("catalog state");
     let now = Instant::now();
-    state.snapshot = Some((now, catalog.clone()));
+    state.publish(now, &catalog);
     if let Some(model) = target.filter(|id| !catalog.models.iter().any(|item| item.model_id == *id))
     {
         state.reject(model, now);
@@ -539,7 +617,11 @@ pub(crate) async fn fetch_kiro_model_catalog_for_sync(
     let entry = catalog_entry(route);
     let _refresh = entry.refresh.lock().await;
     let catalog = fetch_model_catalog(route, route_store).await?;
-    entry.state.lock().expect("catalog state").snapshot = Some((Instant::now(), catalog.clone()));
+    entry
+        .state
+        .lock()
+        .expect("catalog state")
+        .publish(Instant::now(), &catalog);
     Ok(catalog)
 }
 
@@ -1494,6 +1576,49 @@ mod tests {
 #[cfg(test)]
 mod stable_catalog_tests {
     use super::*;
+
+    #[test]
+    fn review_pool_requires_a_complete_unexpired_catalog_without_claude() {
+        use llm_access_core::store::kiro_review::{Policy, State};
+        let now = Instant::now();
+        let policy = Policy::default();
+        let mut state = CatalogState::default();
+        let model = |models| {
+            serde_json::from_value(serde_json::json!({"models": models})).expect("catalog")
+        };
+        state.publish(
+            now,
+            &model(serde_json::json!([{"modelId":"glm-5"},{"modelId":"claude-haiku-4.5"}])),
+        );
+        state.reject("claude-haiku-4.5", now);
+        assert_eq!(
+            state
+                .review_membership(now, &policy)
+                .expect("fresh")
+                .0
+                .state,
+            State::HasClaude
+        );
+        state.publish(now, &model(serde_json::json!([{"modelId":"glm-5"},{"modelId":"gpt-5.6-sol","consentStatus":"REQUIRED"}])));
+        assert_eq!(
+            state
+                .review_membership(now, &policy)
+                .expect("fresh")
+                .0
+                .models,
+            ["glm-5"]
+        );
+        assert!(state
+            .review_membership(now + super::MODEL_COOLDOWN, &policy)
+            .is_none());
+        state.reject("glm-5", now);
+        assert!(state
+            .review_membership(now, &policy)
+            .expect("fresh")
+            .0
+            .models
+            .is_empty());
+    }
 
     #[test]
     fn model_cooldown_is_exact_and_does_not_slide_on_read() {

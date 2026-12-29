@@ -39,6 +39,7 @@ mod limiter;
 mod moderation_fallback;
 mod request_fallback;
 mod response_model;
+pub(crate) mod review_pool;
 mod route_selection;
 mod state;
 mod stream_guards;

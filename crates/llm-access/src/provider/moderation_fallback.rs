@@ -83,7 +83,69 @@ pub(super) struct ModerationFallbackConfig {
     additional_targets: Vec<ModerationFallbackTarget>,
 }
 
+/// A normal operational failure never consults either of these flags.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReviewTrigger {
+    Content,
+    ThinkingGuard,
+}
+
 impl ModerationFallbackConfig {
+    /// Explicit opt-in is per receiving node. Filter before any weighted
+    /// selection or retries. An empty result preserves the local decision.
+    pub(super) fn for_review(
+        config: &AdminRuntimeConfig,
+        key: &AuthenticatedKey,
+        model: &str,
+        trigger: ReviewTrigger,
+        diagnostics: &mut Value,
+    ) -> Option<Self> {
+        let content = trigger == ReviewTrigger::Content;
+        let label = if content { "content_review" } else { "thinking_guard" };
+        let mut report = json!({
+            "trigger": label, "original_model": model, "allowed": false,
+            "eligible_nodes": [], "excluded_nodes": [],
+        });
+        if content && !key.moderation_fallback_enabled {
+            report["reason"] = json!("key_disabled");
+            diagnostics["review_fallback"] = report;
+            return None;
+        }
+        if key.fallback.graph.is_none() {
+            report["reason"] =
+                json!(if content { "legacy_content_chain" } else { "graph_not_configured" });
+            report["allowed"] = json!(content);
+            diagnostics["review_fallback"] = report;
+            return content.then(|| Self::from(config));
+        }
+        let mut resolved = Self::for_key(config, key, model);
+        let mut eligible = Vec::new();
+        let mut excluded = Vec::new();
+        if let Some(nodes) = &mut resolved.graph {
+            nodes.retain(|target| {
+                let Some(node) = &target.node else { return false };
+                let permitted = target.target.provider_type != "kiro"
+                    && match trigger {
+                        ReviewTrigger::Content => node.policy.allow_moderation_fallback,
+                        ReviewTrigger::ThinkingGuard => node.policy.allow_thinking_guard_fallback,
+                    };
+                if permitted {
+                    eligible.push(node.node_id.clone());
+                } else {
+                    excluded.push(node.node_id.clone());
+                }
+                permitted
+            });
+        }
+        let allowed = !eligible.is_empty();
+        report["eligible_nodes"] = json!(eligible);
+        report["excluded_nodes"] = json!(excluded);
+        report["reason"] = json!(if allowed { "node_opt_in" } else { "no_opted_in_node" });
+        report["allowed"] = json!(allowed);
+        diagnostics["review_fallback"] = report;
+        allowed.then_some(resolved)
+    }
+
     pub(super) fn for_key(
         config: &AdminRuntimeConfig,
         key: &AuthenticatedKey,
@@ -195,8 +257,11 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
             super::request_usage::unrecorded_id()
                 .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()))
         });
+    // The managed peer already understands reviewed hops with a review ID.
+    // Preserve the specific review kind in the source diagnostics.
     ModerationFallbackTrace {
         trigger: match diagnostics["kiro_key_route"]["trigger"].as_str() {
+            _ if !input.review_id.is_empty() => "moderation",
             Some("kiro_primary_error") => "kiro_primary_error",
             _ if input.key.fallback.enabled => "key_route",
             _ => "moderation",

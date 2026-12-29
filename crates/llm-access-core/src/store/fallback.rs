@@ -22,6 +22,10 @@ pub struct FallbackConfig {
     /// Optional OpenCode key for the first Kiro Thinking Guard review node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_opencode_key_id: Option<String>,
+    /// When configured on the shared private reviewer, prefer verified
+    /// non-Claude accounts for both synchronous review kinds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_pool: Option<super::kiro_review::Policy>,
     /// Explicit graph mode. Legacy targets must be empty when a graph is set.
     pub graph: Option<super::FallbackGraph>,
     /// Opt in to managed failover after native account selection.
@@ -40,6 +44,7 @@ impl Default for FallbackConfig {
         Self {
             review_kiro_key_id: None,
             review_opencode_key_id: None,
+            review_pool: None,
             graph: None,
             enabled: false,
             first_output_timeout_seconds: Some(10),
@@ -56,6 +61,9 @@ impl FallbackConfig {
     pub fn normalize(mut self) -> Result<Self, &'static str> {
         if self.review_kiro_key_id.is_some() {
             return Err("set the shared reviewer through kiro_review_key_id");
+        }
+        if let Some(pool) = &self.review_pool {
+            pool.validate()?;
         }
         self.review_opencode_key_id = self
             .review_opencode_key_id

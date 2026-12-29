@@ -74,6 +74,7 @@ A catalog check, capacity skip or cancelled selection before dispatch
 does not create a send. An explicit empty list means no send was observed.
 Missing data in older records remains unknown. A managed hop describes
 the request sent to that service. Its own Usage can describe later hops.
+The [review pool](kiro-review-pool.md) attaches its selection and physical attempts to the source review.
 The independent review records include OpenCode Decisions and the native
 review attempts in `review_kiro_attempts`. No headers, query parameters,
 tool arguments or prompt text are copied into the protocol trace.

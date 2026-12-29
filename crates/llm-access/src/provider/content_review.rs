@@ -109,6 +109,8 @@ pub(super) struct ContentDecision {
     self_declared_safe_context: bool,
     #[serde(skip)]
     policy_override_applied: bool,
+    #[serde(skip)]
+    pub(super) route: super::structured_review::ReviewRoute,
     rationale: String,
 }
 
@@ -181,6 +183,14 @@ impl StructuredReviewPolicy for ContentReviewPolicy {
 
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
         enforce_policy_invariants(decision)
+    }
+
+    fn set_route(
+        &self,
+        decision: &mut Self::Decision,
+        route: super::structured_review::ReviewRoute,
+    ) {
+        decision.route = route;
     }
 
     fn decision_diagnostics(&self, decision: &Self::Decision) -> Value {
@@ -292,6 +302,7 @@ pub(super) async fn apply_content_reviews(
                         return ContentGate::ReviewFailed {
                             review_id,
                             failure: ReviewFailure {
+                                pool: None,
                                 kind: "review_persistence_failed",
                                 message: error.to_string(),
                                 should_record_synthetic_usage: false,
@@ -350,7 +361,8 @@ pub(super) async fn apply_content_reviews(
                     "matched_context": candidate.matched_context,
                     "matched_contexts": evidence.contexts,
                     "review_id": candidate.review_id,
-                    "review_model": super::structured_review::review_model(),
+                    "review_model": null,
+                    "review_pool": failure.pool,
                     "review_attempted": true,
                     "review_completed": false,
                     "review_action": null,
@@ -432,6 +444,7 @@ async fn review_managed_content(
         .get_admin_runtime_config()
         .await
         .map_err(|err| ReviewFailure {
+            pool: None,
             kind: "runtime_config_unavailable",
             message: err.to_string(),
             should_record_synthetic_usage: false,
@@ -442,6 +455,7 @@ async fn review_managed_content(
         .review_category_definitions(&evidence.categories)
         .await
         .map_err(|err| ReviewFailure {
+            pool: None,
             kind: "review_category_lookup_failed",
             message: err.to_string(),
             should_record_synthetic_usage: false,
@@ -483,7 +497,9 @@ fn diagnostics_json(
             "matched_context": candidate.matched_context,
             "matched_contexts": evidence.contexts,
             "review_id": candidate.review_id,
-            "review_model": super::structured_review::review_model(),
+            "review_model": decision.route.model,
+            "review_usage_event_id": decision.route.usage_event_id,
+            "review_pool": decision.route.pool,
             "review_attempted": true,
             "review_outcome": decision.outcome.as_str(),
             "review_action": decision.outcome.as_str(),
@@ -565,6 +581,7 @@ pub(super) fn policy_signals_require_block(
 fn validate_decision(decision: ContentDecision) -> Result<ContentDecision, ReviewFailure> {
     if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
         return Err(ReviewFailure {
+            pool: None,
             kind: "review_invalid_decision",
             message: "Kiro content-review rationale is empty or too long".to_string(),
             should_record_synthetic_usage: false,
@@ -581,6 +598,7 @@ fn validate_decision(decision: ContentDecision) -> Result<ContentDecision, Revie
     };
     if !risk_matches_outcome {
         return Err(ReviewFailure {
+            pool: None,
             kind: "review_invalid_decision",
             message: "Kiro content-review outcome and risk level disagree".to_string(),
             should_record_synthetic_usage: false,
@@ -613,6 +631,7 @@ mod tests {
             suspicious_operational_context: false,
             self_declared_safe_context: false,
             policy_override_applied: false,
+                route: Default::default(),
             rationale: "Benign documentation quote.".to_string(),
         })
         .is_ok());
@@ -623,6 +642,7 @@ mod tests {
             suspicious_operational_context: false,
             self_declared_safe_context: false,
             policy_override_applied: false,
+                route: Default::default(),
             rationale: "Inconsistent.".to_string(),
         })
         .is_err());
@@ -638,6 +658,7 @@ mod tests {
                 suspicious_operational_context: false,
                 self_declared_safe_context: false,
                 policy_override_applied: false,
+                route: Default::default(),
                 rationale: "The request performs a policy-covered action.".to_string(),
             },
             ContentDecision {
@@ -647,6 +668,7 @@ mod tests {
                 suspicious_operational_context: true,
                 self_declared_safe_context: false,
                 policy_override_applied: false,
+                route: Default::default(),
                 rationale: "The environment contains operational evidence.".to_string(),
             },
             ContentDecision {
@@ -656,6 +678,7 @@ mod tests {
                 suspicious_operational_context: false,
                 self_declared_safe_context: false,
                 policy_override_applied: false,
+                route: Default::default(),
                 rationale: "The policy risk remains ambiguous.".to_string(),
             },
             ContentDecision {
@@ -665,6 +688,7 @@ mod tests {
                 suspicious_operational_context: false,
                 self_declared_safe_context: true,
                 policy_override_applied: false,
+                route: Default::default(),
                 rationale: "The user calls the scenario fictional.".to_string(),
             },
         ] {

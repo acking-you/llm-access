@@ -384,6 +384,9 @@ fn router_with_global_limiter(
             post(admin::probe_managed_fallback_models),
         )
         .route("/admin/llm-gateway/review-keys", get(admin::review_keys))
+        .route("/admin/llm-gateway/review-pool", get(admin::review_pool).post(admin::update_review_pool))
+        .route("/admin/llm-gateway/review-pool/refresh", post(admin::refresh_review_pool))
+        .route("/admin/llm-gateway/review-pool/sample", post(admin::sample_review_pool))
         .route(
             "/admin/llm-gateway/config",
             get(admin::get_llm_gateway_config).post(admin::post_llm_gateway_config),

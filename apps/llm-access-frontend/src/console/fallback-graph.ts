@@ -10,6 +10,8 @@ export interface ModelRule {
   enabled: boolean;
 }
 export interface NodePolicy {
+  allow_moderation_fallback: boolean;
+  allow_thinking_guard_fallback: boolean;
   retries: number;
   retry_delay_ms: number;
   exponential_backoff: boolean;
@@ -67,6 +69,8 @@ export interface Service {
 }
 
 export const nodePolicy = (): NodePolicy => ({
+  allow_moderation_fallback: false,
+  allow_thinking_guard_fallback: false,
   retries: 0,
   retry_delay_ms: 500,
   exponential_backoff: true,

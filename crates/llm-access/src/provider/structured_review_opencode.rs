@@ -63,6 +63,15 @@ struct ReviewInput<P> {
     deps: ProviderDispatchDeps,
     _review_permit: Arc<LimitPermit>,
     global_admitted: Arc<AtomicBool>,
+    prior_pool: Option<Value>,
+}
+
+pub(super) struct Routing<'a> {
+    pub deps: ProviderDispatchDeps,
+    pub config: &'a AdminRuntimeConfig,
+    pub existing_permit: Option<ReviewKeyPermit>,
+    pub global_admitted: bool,
+    pub prior_pool: Option<Value>,
 }
 
 pub(super) async fn try_first<P: StructuredReviewPolicy>(
@@ -71,13 +80,22 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
     review_key: AuthenticatedKey,
     evidence: String,
     policy: P,
-    config: &AdminRuntimeConfig,
-    deps: ProviderDispatchDeps,
+    routing: Routing<'_>,
 ) -> (OpenCodeReviewOutcome<P::Decision>, Option<ReviewKeyPermit>) {
+    let Routing {
+        deps,
+        config,
+        existing_permit,
+        global_admitted,
+        prior_pool,
+    } = routing;
     let started = std::time::Instant::now();
     let timeout =
         Duration::from_millis(config.kiro_thinking_guard_timeout_ms).min(Duration::from_secs(10));
-    let permit = match try_acquire_key_permit(
+    let permit = if let Some(permit) = existing_permit {
+        permit
+    } else {
+        match try_acquire_key_permit(
         &deps.request_limiter,
         &review_key,
         review_key.request_max_concurrency,
@@ -101,9 +119,10 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
                 None,
             );
         },
+    }
     };
     let fallback_key = key_id.clone();
-    let global_admitted = Arc::new(AtomicBool::new(false));
+    let global_admitted = Arc::new(AtomicBool::new(global_admitted));
     let input = ReviewInput {
         key_id,
         review_id: review.review_id.into(),
@@ -115,6 +134,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
         deps,
         _review_permit: permit.0.clone(),
         global_admitted: global_admitted.clone(),
+        prior_pool,
     };
     let outcome = tokio::spawn(run(input)).await.unwrap_or_else(|_| {
         OpenCodeReviewOutcome::Failed(OpenCodeReviewAttempt {
@@ -148,7 +168,7 @@ async fn run<P: StructuredReviewPolicy>(
         planned_usage_event_id: None,
             protocol_attempts: Default::default(),
         latency_ms: 0,
-        global_admitted: false,
+        global_admitted: input.global_admitted.load(Ordering::Acquire),
     };
     let setup = tokio::time::timeout_at(deadline, async {
         let admin = input
@@ -184,6 +204,7 @@ async fn run<P: StructuredReviewPolicy>(
             return OpenCodeReviewOutcome::Failed(attempt);
         },
     };
+    if !attempt.global_admitted {
     let admission = tokio::time::timeout_at(deadline, input.deps.global_request_limiter.admit())
         .await
         .unwrap_or_else(|_| Err(crate::global_request_limiter::AdmissionRejection::unavailable()));
@@ -192,6 +213,7 @@ async fn run<P: StructuredReviewPolicy>(
     }
     attempt.global_admitted = true;
     input.global_admitted.store(true, Ordering::Release);
+    }
     let evidence = match serde_json::from_str::<Value>(&input.evidence) {
         Ok(evidence) => evidence,
         Err(_) => {
@@ -268,7 +290,7 @@ async fn run<P: StructuredReviewPolicy>(
     attempt.status_code = 200;
     attempt.error_class = None;
     attempt.usage_event_id = Some(usage_id);
-    let mut diagnostics = json!({"special_request_type":input.policy.kind().special_request_type(),"review_id":input.review_id,"source_key_id":input.source_key_id,"review_opencode_attempt":attempt,"usage_accounted_on_opencode_key":true,"billing_scope":"request"});
+    let mut diagnostics = json!({"review_pool":input.prior_pool, "special_request_type":input.policy.kind().special_request_type(),"review_id":input.review_id,"source_key_id":input.source_key_id,"review_opencode_attempt":attempt,"usage_accounted_on_opencode_key":true,"billing_scope":"request"});
     if let (Some(target), Some(policy)) =
         (diagnostics.as_object_mut(), input.policy.decision_diagnostics(&decision).as_object())
     {
@@ -292,6 +314,14 @@ async fn run<P: StructuredReviewPolicy>(
         routing_diagnostics_json: Some(diagnostics.to_string()),
         ..UsageEvent::default()
     };
+    let mut decision = decision;
+    input
+        .policy
+        .set_route(&mut decision, super::structured_review::ReviewRoute {
+            model: MODEL.to_owned(),
+            usage_event_id: event.event_id.clone(),
+            pool: input.prior_pool.clone(),
+        });
     if input
         .deps
         .independent_control_store

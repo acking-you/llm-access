@@ -9,6 +9,7 @@ export type ReviewChainState =
   | {
       status: "ready";
       opencodeId: string | null;
+      pool?: string[];
       reviewerId: string;
       reviewerName: string;
       unsaved?: boolean;
@@ -30,12 +31,13 @@ export function ReviewChain({ state, onRetry }: { state: ReviewChainState; onRet
   if (state.status === "error") return <section className="fb-review console-review-chain status-error" role="alert">{heading}<p>无法读取共享审核配置，请重试。</p>{onRetry && <button type="button" className="ghost" onClick={onRetry}>重新读取</button>}</section>;
 
   const nodes: string[] = [];
+  if (state.pool?.length) nodes.push("审核池 / " + state.pool[0] + " 优先");
   if (state.opencodeId) nodes.push("OpenCode / jev-1.13-free");
   nodes.push("Kiro / permission-classifier");
   return (
     <section className="fb-review console-review-chain status-ready" aria-label="Thinking Guard 审核链">
       {heading}
-      <p>命中规则后按顺序尝试，审核失败才会切换到下一节点。此处的审核顺序与推理回退图独立。</p>
+      <p>命中规则后按顺序审核。已有明确判定即停止，审核不可用时由原链兜底。<a href="/console/policy/review-pool">查看审核池</a></p>
       {state.unsaved && <p>当前 Key 的 Thinking Guard 开关尚未保存。</p>}
       <p>共享审核 Key · {state.reviewerName} <span className="mono">{state.reviewerId}</span></p>
       <ol className="fb-review-flow">{nodes.map((node, index) => <li key={`${index}:${node}`}><span className="console-review-chain-index">{index + 1}</span><span>{node}</span></li>)}</ol>

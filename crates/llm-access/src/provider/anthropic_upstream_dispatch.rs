@@ -125,7 +125,6 @@ struct DirectAnthropicDispatchContext<'a> {
     model_profile: Option<&'a str>,
     model_profile_prompt_sha256: Option<&'a str>,
     guard_request: &'a MessagesRequest,
-    request_method: &'a Method,
     request_uri: &'a Uri,
     request_headers: &'a HeaderMap,
     request_body: &'a Bytes,
@@ -510,7 +509,6 @@ async fn dispatch_anthropic_upstream_routes(
         model_profile: model_profile.as_deref(),
         model_profile_prompt_sha256: model_profile_prompt_sha256.as_deref(),
         guard_request: &guard_request,
-        request_method: &replay.method,
         request_uri: &replay.uri,
         request_headers: &replay.headers,
         request_body: &replay.body,
@@ -874,10 +872,11 @@ async fn enforce_direct_anthropic_moderation(
             diagnostics,
             source,
         } => {
-            if input.key.moderation_fallback_enabled
-                && source.allows_fallback()
-                && !is_moderation_fallback_hop(input.request_headers)
-            {
+            let mut diagnostics = diagnostics;
+            if source.allows_fallback() && !is_moderation_fallback_hop(input.request_headers)
+                && (diagnostics.is_some() || input.key.fallback.graph.is_none())
+                && input.key.moderation_fallback_enabled {
+
                 let runtime_config = match deps.admin_config_store.get_admin_runtime_config().await
                 {
                     Ok(config) => config,
@@ -891,6 +890,11 @@ async fn enforce_direct_anthropic_moderation(
                         ));
                     },
                 };
+                if let Some(fallback_config) = ModerationFallbackConfig::for_review(
+                    &runtime_config, input.key, input.model,
+                    super::moderation_fallback::ReviewTrigger::Content,
+                    diagnostics.get_or_insert_with(|| serde_json::json!({})),
+                ) {
                 let permit = match try_acquire_key_permit(
                     &deps.request_limiter,
                     input.key,
@@ -913,7 +917,7 @@ async fn enforce_direct_anthropic_moderation(
                     request_headers: input.request_headers.clone(),
                     client_body: input.body.clone(),
                     body: input.body.clone(),
-                    config: ModerationFallbackConfig::from(&runtime_config),
+                    config: fallback_config,
                     // Retain the moderation audit even if success logging is disabled.
                     capture_success_details: true,
                     permit: Arc::new(permit),
@@ -924,6 +928,7 @@ async fn enforce_direct_anthropic_moderation(
                 })
                 .await;
                 return DirectAnthropicModerationOutcome::Handled(response);
+                }
             }
             if let Some(diagnostics) = diagnostics {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
@@ -1070,11 +1075,12 @@ async fn dispatch_one_route(
             context.key,
             super::kiro_thinking_guard::KiroThinkingGuardInput {
                 payload: context.guard_request,
-                method: context.request_method,
+                meta: usage_meta,
                 uri: context.request_uri,
                 headers: context.request_headers,
                 body: context.request_body,
             },
+            key_permit.clone(),
             context.deps,
         )
         .await

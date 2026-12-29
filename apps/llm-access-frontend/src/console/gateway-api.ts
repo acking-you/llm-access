@@ -2,7 +2,10 @@ import type { JsonObject, JsonValue } from "./model";
 import { queryString } from "./model";
 import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
+import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
+
 export type Reviewer = {
+  review_pool?: ReviewPoolPolicy;
   id: string;
   name: string;
   review_opencode_key_id: string | null;
@@ -101,6 +104,13 @@ export const gatewayApi = {
   getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
   config: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/config", { signal }),
+  reviewPool: (signal: AbortSignal, offset?: number) => request<PoolView>(
+    "/admin/llm-gateway/review-pool" + (offset === undefined ? "" : "/refresh?offset=" + offset),
+    { signal, method: offset === undefined ? "GET" : "POST" }, { timeoutMs: 45_000 }),
+  saveReviewPool: (view: PoolView, enabled: boolean, models: string[]) =>
+    request<{ reviewer_id: string; policy: ReviewPoolPolicy | null }>("/admin/llm-gateway/review-pool",
+      json("POST", { reviewer_id: view.reviewer_id, enabled, expected: view.enabled ? view.policy : null, policy: { models } })),
+  reviewSample: (kind: ReviewSample) => request<SampleResponse>("/admin/llm-gateway/review-pool/sample", json("POST", kind), { timeoutMs: 40_000 }),
   reviewKeys: (
     signal: AbortSignal,
     options: { provider?: "kiro" | "opencode"; id?: string; q?: string; offset?: number } = {},

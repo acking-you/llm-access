@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use super::{
     super::{kiro_usage::kiro_usage_event_from_meta, ProviderUsageMetadata},
-    AttemptUsage, MODEL,
+    AttemptUsage,
 };
 
 /// Add actual usage, or the existing local text estimate, after primary
@@ -67,7 +67,7 @@ pub(in crate::provider) fn add_record_usage(
             input_cached_tokens: as_i64(tokens.cache_read_input_tokens),
             output_tokens: as_i64(tokens.output_tokens),
             billable_tokens: as_i64(llm_access_core::store::compute_kiro_billable_tokens(
-                Some(MODEL),
+                Some(call.model.as_str()),
                 tokens
                     .uncached_input_tokens
                     .saturating_add(tokens.cache_write_input_tokens),
@@ -91,7 +91,7 @@ pub(in crate::provider) fn add_record_usage(
                 key,
                 None,
                 &event.endpoint,
-                Some(MODEL.into()),
+                Some(call.model.clone()),
                 StatusCode::from_u16(call.status_code).unwrap_or(StatusCode::BAD_GATEWAY),
                 &ProviderUsageMetadata::synthetic_request("POST", "/generateAssistantResponse"),
             )

@@ -28,6 +28,7 @@ impl PostgresControlRepository {
             .query_opt(
                 "SELECT
                     k.key_id, k.name, k.provider_type, k.protocol_family, k.status,
+                    r.kiro_review_policy::text AS kiro_review_policy,
                     k.quota_billable_limit, COALESCE(u.billable_tokens, 0) AS billable_tokens_used,
                     COALESCE(r.codex_full_request_logging_enabled, FALSE) AS full_request_logging_enabled,
                     COALESCE(r.kiro_thinking_guard_enabled, FALSE) AS kiro_thinking_guard_enabled,
@@ -82,7 +83,7 @@ impl PostgresControlRepository {
                 kiro_image_pruning_enabled: row.get("kiro_image_pruning_enabled"),
                 kiro_low_load_routing_enabled: row.get("kiro_low_load_routing_enabled"),
                 moderation_fallback_enabled: row.get("moderation_fallback_enabled"),
-                fallback: decode_fallback(row.get("fallback"))?,
+                fallback: decode_fallback(row.get("fallback"), row.get("kiro_review_policy"))?,
             })
         })
         .transpose()
@@ -521,6 +522,7 @@ impl PostgresControlRepository {
         let mut stored_fallback = route.fallback.clone();
         let review_kiro_key_id = stored_fallback.review_kiro_key_id.take();
         let review_opencode_key_id = stored_fallback.review_opencode_key_id.take();
+        let review_policy = super::review_policy::take(&mut stored_fallback)?;
         let stored_fallback_json = serde_json::to_string(&stored_fallback)?;
         let saved = sqlx_core::query::query(
             "INSERT INTO llm_keys (
@@ -573,14 +575,14 @@ impl PostgresControlRepository {
              reasoning_effort,
                 reasoning_mode, kiro_context_compaction_enabled, kiro_low_load_routing_enabled,
                 kiro_claude_auto_approve_enabled, review_kiro_key_id, review_opencode_key_id,
-                kiro_image_pruning_enabled
+                kiro_image_pruning_enabled, kiro_review_policy
              ) VALUES (
                 $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, \
              $16, $17,
                 $18, $19::jsonb, $20::jsonb, $21, COALESCE($22::jsonb, '{}'::jsonb),
                 COALESCE($23::jsonb, '{}'::jsonb), $24, $25, $26, $27::jsonb, $28, $29, $30, $31, \
              $32,
-                $33, $34, $35, $36
+                $33, $34, $35, $36, $37::jsonb
              )
              ON CONFLICT(key_id) DO UPDATE SET
                 route_strategy = EXCLUDED.route_strategy,
@@ -619,7 +621,8 @@ impl PostgresControlRepository {
                 kiro_claude_auto_approve_enabled = EXCLUDED.kiro_claude_auto_approve_enabled,
                 review_kiro_key_id = EXCLUDED.review_kiro_key_id,
                 review_opencode_key_id = EXCLUDED.review_opencode_key_id,
-                kiro_image_pruning_enabled = EXCLUDED.kiro_image_pruning_enabled",
+                kiro_image_pruning_enabled = EXCLUDED.kiro_image_pruning_enabled,
+                kiro_review_policy = EXCLUDED.kiro_review_policy",
         )
         .bind(&route.key_id)
         .bind(&route.route_strategy)
@@ -657,6 +660,7 @@ impl PostgresControlRepository {
         .bind(&review_kiro_key_id)
         .bind(&review_opencode_key_id)
         .bind(route.kiro_image_pruning_enabled)
+        .bind(review_policy)
         .execute(&mut **tx)
         .await
         .context("upsert key route")?;

@@ -1,0 +1,12 @@
+[package]
+name = "llm-access-kiro-review"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Kiro review pool eligibility and model selection"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }

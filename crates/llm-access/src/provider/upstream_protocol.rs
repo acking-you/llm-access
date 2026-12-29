@@ -131,6 +131,16 @@ impl Trace {
         }
     }
 
+    /// A timeout before response headers may still have sent a request.
+    pub(super) fn last_account(&self) -> Option<String> {
+        self.layers
+            .lock()
+            .get(&self.index)?
+            .sends
+            .last()
+            .map(|send| send.account_name.clone())
+    }
+
     pub(super) fn append_to(&self, diagnostics: &mut Value) {
         let layers = self.layers.lock();
         let Some(layer) = layers.get(&self.index) else { return };

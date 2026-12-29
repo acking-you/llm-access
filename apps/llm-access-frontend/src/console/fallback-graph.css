@@ -1692,3 +1692,17 @@
     transition: none !important;
   }
 }
+
+.fb-review-switches {
+  display: grid;
+  grid-column: 1 / -1;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.fb-review-switches legend { padding: 0 5px; font-size: 12px; font-weight: 600; }
+.fb-review-switches small { color: var(--muted-foreground); line-height: 1.5; }
+.fb-review-switches small + label { margin-top: 6px; }

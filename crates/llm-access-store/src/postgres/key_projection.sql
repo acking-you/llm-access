@@ -34,4 +34,5 @@ r.moderation_enabled, r.moderation_fallback_enabled,
     )))::text AS fallback,
 r.cursor_cache_hit_rate_bps::text, r.reasoning_effort::text, r.reasoning_mode::text,
 r.codex_full_request_logging_enabled AS full_request_logging_enabled,
-r.kiro_policy_fallback_enabled, r.kiro_policy_fallback_model
+r.kiro_policy_fallback_enabled, r.kiro_policy_fallback_model,
+r.kiro_review_policy::text AS kiro_review_policy

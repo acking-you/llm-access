@@ -149,8 +149,9 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
         "start_from_graph":true, "entry":"first", "stages":[{"id":"first", "name":"First", "next":"native", "strategy":"weighted", "nodes":[
             {"id":"node", "provider_type":"custom", "service_id":"service", "weight":100,
              "models":[{"model":"caller-model", "upstream_model":"vendor-model", "weight":30}],
-             "policy":{"retries":2, "total_timeout_seconds":60}},
+             "policy":{"retries":2, "total_timeout_seconds":60, "allow_moderation_fallback":true}},
             {"id":"managed","provider_type":"cursor","models":[{"model":"caller-model"}],
+             "policy":{"allow_thinking_guard_fallback":true},
              "managed_routing":{"strategy":"round_robin","routes":[
                 {"id":"build","provider":"grok","model":"grok-4.6","weight":30},
                 {"id":"cursor","provider":"cursor","model":"cursor:auto","weight":70}]}}
@@ -162,6 +163,7 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
         enabled: true,
         targets: vec![],
         graph: Some(graph),
+        review_pool: Some(Default::default()),
         ..Default::default()
     };
     repo.patch_admin_key("key-1", llm_access_core::store::AdminKeyPatch {
@@ -184,6 +186,15 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
             .fallback,
         expected
     );
+    let legacy: String = sqlx_core::query_scalar::query_scalar(
+        "SELECT codex_fallback::text FROM llm_key_route_config WHERE key_id='key-1'",
+    )
+    .fetch_one(&repo.client.pool)
+    .await
+    .expect("legacy config");
+    assert!(!legacy.contains("review_pool"));
+    assert!(!legacy.contains("allow_moderation_fallback"));
+    assert!(!legacy.contains("allow_thinking_guard_fallback"));
     let saved = restarted
         .get_admin_runtime_config()
         .await

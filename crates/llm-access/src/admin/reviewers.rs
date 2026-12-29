@@ -16,6 +16,8 @@ struct Reviewer {
     id: String,
     name: String,
     review_opencode_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_pool: Option<core_store::kiro_review::Policy>,
 }
 
 impl From<core_store::AdminKey> for Reviewer {
@@ -24,6 +26,7 @@ impl From<core_store::AdminKey> for Reviewer {
             id: key.id,
             name: key.name,
             review_opencode_key_id: key.fallback.review_opencode_key_id,
+            review_pool: key.fallback.review_pool,
         }
     }
 }
@@ -115,4 +118,103 @@ async fn load_reviewers(
         .map(Reviewer::from)
         .collect();
     Ok(result)
+}
+
+#[derive(Default, Deserialize)]
+pub(crate) struct RefreshPage {
+    #[serde(default)]
+    offset: usize,
+}
+
+pub(crate) async fn review_pool(State(state): State<HttpState>, headers: HeaderMap) -> Response {
+    read_pool(state, headers, None).await
+}
+
+pub(crate) async fn refresh_review_pool(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(page): Query<RefreshPage>,
+) -> Response {
+    read_pool(state, headers, Some(page.offset)).await
+}
+
+async fn read_pool(state: HttpState, headers: HeaderMap, offset: Option<usize>) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match crate::provider::review_pool::overview(&state.provider_state, offset).await {
+        Ok(view) => ([(header::CACHE_CONTROL, "no-store")], Json(view)).into_response(),
+        Err(reason) => bad_request(reason).into_response(),
+    }
+}
+
+pub(crate) async fn sample_review_pool(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(sample): Json<crate::provider::review_pool::Sample>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    match crate::provider::review_pool::sample(&state.provider_state, sample).await {
+        Ok(result) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Err(reason) => bad_request(reason).into_response(),
+    }
+}
+
+/// Only the pool policy can be changed here. The operator never needs to
+/// read or send the reviewer credential or replace its routing graph.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PoolUpdate {
+    reviewer_id: String,
+    expected: Option<core_store::kiro_review::Policy>,
+    enabled: bool,
+    policy: core_store::kiro_review::Policy,
+}
+
+pub(crate) async fn update_review_pool(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(update): Json<PoolUpdate>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    if let Err(message) = update.policy.validate() {
+        return bad_request(message).into_response();
+    }
+    let Ok(config) = state.admin_config_store.get_admin_runtime_config().await else {
+        return internal_error("Failed to read the review configuration").into_response();
+    };
+    let Some(id) = config.kiro_review_key_id.as_deref() else {
+        return bad_request("Configure a private Kiro reviewer first").into_response();
+    };
+    let Ok(Some(key)) = state.admin_key_store.configured_kiro_reviewer(id).await else {
+        return bad_request("Configured reviewer unavailable").into_response();
+    };
+    if !key.is_kiro_reviewer()
+        || key.id != update.reviewer_id
+        || key.fallback.review_pool != update.expected
+    {
+        return (StatusCode::CONFLICT, "Reviewer or policy changed. Reload before saving.")
+            .into_response();
+    }
+    let mut fallback = key.fallback;
+    fallback.review_pool = update.enabled.then_some(update.policy);
+    let patch = core_store::AdminKeyPatch {
+        fallback: Some(fallback.clone()),
+        updated_at_ms: now_ms(),
+        ..Default::default()
+    };
+    match state.admin_key_store.patch_admin_key(&key.id, patch).await {
+        Ok(Some(saved)) if saved.is_kiro_reviewer() && saved.fallback == fallback => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "reviewer_id": saved.id, "policy": saved.fallback.review_pool,
+            })),
+        )
+            .into_response(),
+        _ => internal_error("Failed to confirm the review pool policy").into_response(),
+    }
 }

@@ -91,9 +91,13 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
 /// Read old failover records without dispatching retired pools. Unknown graph
 /// nodes are removed only at the storage boundary. A broken chain is disabled
 /// as a unit so removal cannot silently reroute traffic to another service.
-pub(super) fn decode_fallback(raw: &str) -> anyhow::Result<core_store::FallbackConfig> {
+pub(super) fn decode_fallback(
+    raw: &str,
+    review: Option<&str>,
+) -> anyhow::Result<core_store::FallbackConfig> {
     let mut policy: core_store::FallbackConfig =
         serde_json::from_str(raw).context("decode stored fallback policy")?;
+    super::review_policy::restore(&mut policy, review)?;
     policy
         .targets
         .retain(|target| target.provider_type == core_store::PROVIDER_CURSOR);
@@ -183,7 +187,7 @@ fn decode_key_bundle(row: &PgRow) -> anyhow::Result<KeyBundle> {
                 .unwrap_or("8000")
                 .parse()
                 .context("decode Cursor cache rate")?,
-            fallback: decode_fallback(row.get("fallback"))?,
+            fallback: decode_fallback(row.get("fallback"), row.get("kiro_review_policy"))?,
             moderation_fallback_enabled: row
                 .get_optional_bool("moderation_fallback_enabled")
                 .unwrap_or(false),

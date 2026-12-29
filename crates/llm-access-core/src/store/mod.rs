@@ -21,6 +21,7 @@ mod grok_reset_credit;
 mod groups;
 mod keys;
 pub use fallback::{FallbackConfig, FallbackTarget};
+pub use llm_access_kiro_review as kiro_review;
 mod kiro_account;
 mod kiro_model_profile;
 mod kiro_model_routing;

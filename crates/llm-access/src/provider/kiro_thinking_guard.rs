@@ -1,11 +1,11 @@
 //! Latest-user-turn Kiro probe review. Callers run the guard only after normal
 //! request validation, formal moderation, and source-key admission.
 
-use std::{cell::RefCell, collections::BTreeSet, time::Instant};
+use std::{cell::RefCell, collections::BTreeSet, sync::Arc, time::Instant};
 
 use axum::{
     body::{Body, Bytes},
-    http::{header, HeaderMap, Method, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use llm_access_core::{
@@ -20,8 +20,8 @@ use super::{
     kiro_protocol::normalized_kiro_messages_path,
     kiro_usage::record_kiro_thinking_guard_usage,
     structured_review::{
-        record_synthetic_review_failure, review_model, run_structured_review, ReviewFailure,
-        ReviewSignals, ReviewTranscript, StructuredReviewPolicy, StructuredReviewRequest,
+        record_synthetic_review_failure, run_structured_review, ReviewFailure, ReviewSignals,
+        ReviewTranscript, StructuredReviewPolicy, StructuredReviewRequest,
     },
     usage_meta::{capture_error_message, capture_response_body},
     KiroThinkingGuardDiagnostics, KiroThinkingGuardUsageRecord, ProviderDispatchDeps,
@@ -82,7 +82,7 @@ pub(super) struct ReviewDecision {
     pub outcome: ReviewOutcome,
     pub rationale: String,
     #[serde(skip)]
-    actual_model: Option<&'static str>,
+    pub(super) route: super::structured_review::ReviewRoute,
 }
 
 /// Kiro intent-classification implementation of the common review contract.
@@ -132,6 +132,7 @@ impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
     fn finalize_decision(&self, decision: Self::Decision) -> Result<Self::Decision, ReviewFailure> {
         if decision.rationale.trim().is_empty() || decision.rationale.chars().count() > 2_000 {
             return Err(ReviewFailure {
+                pool: None,
                 kind: "review_invalid_decision",
                 message: "Kiro thinking-guard review rationale is empty or too long".to_string(),
                 should_record_synthetic_usage: false,
@@ -141,8 +142,12 @@ impl StructuredReviewPolicy for KiroThinkingGuardReviewPolicy {
         Ok(decision)
     }
 
-    fn set_review_model(&self, decision: &mut Self::Decision, model: &'static str) {
-        decision.actual_model = Some(model);
+    fn set_route(
+        &self,
+        decision: &mut Self::Decision,
+        route: super::structured_review::ReviewRoute,
+    ) {
+        decision.route = route;
     }
 
     fn decision_diagnostics(&self, decision: &Self::Decision) -> Value {
@@ -175,7 +180,7 @@ impl MatchedSignals {
 #[derive(Clone, Copy)]
 pub(super) struct KiroThinkingGuardInput<'a> {
     pub payload: &'a MessagesRequest,
-    pub method: &'a Method,
+    pub meta: &'a ProviderUsageMetadata,
     pub uri: &'a Uri,
     pub headers: &'a HeaderMap,
     pub body: &'a Bytes,
@@ -184,6 +189,7 @@ pub(super) struct KiroThinkingGuardInput<'a> {
 struct KiroGuardContext<'a> {
     key: &'a AuthenticatedKey,
     request: KiroThinkingGuardInput<'a>,
+    permit: Arc<super::LimitPermit>,
     endpoint: &'a str,
     user_text: &'a str,
     review_text: &'a str,
@@ -194,6 +200,7 @@ struct KiroGuardContext<'a> {
 pub(super) async fn inspect_messages(
     key: &AuthenticatedKey,
     input: KiroThinkingGuardInput<'_>,
+    permit: Arc<super::LimitPermit>,
     deps: &ProviderDispatchDeps,
 ) -> Result<KiroThinkingGuardDiagnostics, Response> {
     let started = Instant::now();
@@ -211,6 +218,7 @@ pub(super) async fn inspect_messages(
     let context = KiroGuardContext {
         key,
         request: input,
+        permit,
         endpoint: &endpoint,
         user_text: latest_user_text.as_deref().unwrap_or_default(),
         review_text,
@@ -221,6 +229,7 @@ pub(super) async fn inspect_messages(
         Ok(config) => config,
         Err(err) => {
             let failure = ReviewFailure {
+                pool: None,
                 kind: "runtime_config_unavailable",
                 message: err.to_string(),
                 should_record_synthetic_usage: false,
@@ -256,6 +265,7 @@ pub(super) async fn inspect_messages(
         },
         Err(message) => {
             let failure = ReviewFailure {
+                pool: None,
                 kind: "keyword_config_invalid",
                 message,
                 should_record_synthetic_usage: false,
@@ -486,7 +496,7 @@ async fn block_with_decision(
         config,
         &context.deps.kiro_model_registry,
     );
-    let diagnostics = diagnostics_json(
+    let mut diagnostics = diagnostics_json(
         true,
         Some(signals),
         Some(review_id),
@@ -495,6 +505,11 @@ async fn block_with_decision(
         false,
         Some(&decision.rationale),
     );
+    if let Some(response) =
+        dispatch_guard_fallback(context, review_id, config, &mut diagnostics).await
+    {
+        return response;
+    }
     record_guard_response(
         context,
         diagnostics,
@@ -504,6 +519,52 @@ async fn block_with_decision(
     )
     .await;
     anthropic_response(context.request.payload, &text)
+}
+
+// This path requires a completed decision. Reviewer errors, configuration
+// failures, existing bans and downstream hops cannot enter generation.
+async fn dispatch_guard_fallback(
+    context: &KiroGuardContext<'_>,
+    review_id: &str,
+    config: &AdminRuntimeConfig,
+    diagnostics: &mut Value,
+) -> Option<Response> {
+    use super::moderation_fallback::{
+        dispatch_moderation_fallback, is_moderation_fallback_hop, ModerationFallbackConfig,
+        ModerationFallbackInput, ReviewTrigger,
+    };
+    let request = context.request;
+    if is_moderation_fallback_hop(request.headers) {
+        return None;
+    }
+    let fallback = ModerationFallbackConfig::for_review(
+        config,
+        context.key,
+        &request.payload.model,
+        ReviewTrigger::ThinkingGuard,
+        diagnostics,
+    )?;
+    diagnostics["kiro_thinking_guard"]["synthetic_response"] = json!(false);
+    diagnostics["kiro_thinking_guard"]["review_fallback"] = json!(true);
+    diagnostics["kiro_thinking_guard"]["review_action"] = json!("route_to_approved_node");
+    let input = ModerationFallbackInput {
+        key: context.key.clone(),
+        provider_type: llm_access_core::provider::ProviderType::Kiro,
+        endpoint: context.endpoint.to_owned(),
+        query: request.uri.query().map(str::to_owned),
+        original_model: Some(request.payload.model.clone()),
+        request_headers: request.headers.clone(),
+        client_body: request.body.clone(),
+        body: request.body.clone(),
+        config: fallback,
+        capture_success_details: context.key.full_request_logging_enabled,
+        permit: context.permit.clone(),
+        usage_meta: request.meta.clone(),
+        control_store: context.deps.control_store.clone(),
+        review_id: review_id.to_owned(),
+        review_diagnostics: Some(diagnostics.to_string()),
+    };
+    Some(dispatch_moderation_fallback(input).await)
 }
 
 async fn block_for_failure(
@@ -525,6 +586,7 @@ async fn block_for_failure(
     );
     diagnostics["review_failure_kind"] = Value::String(failure.kind.to_string());
     diagnostics["review_failure_message"] = Value::String(failure.message.clone());
+    diagnostics["kiro_thinking_guard"]["review_pool"] = json!(failure.pool);
     if let Some(response) = failure.terminal_response {
         response.annotate_diagnostics(&mut diagnostics["kiro_thinking_guard"]);
         diagnostics["kiro_thinking_guard"]["synthetic_response"] = Value::Bool(false);
@@ -566,19 +628,9 @@ async fn record_guard_response(
     status: StatusCode,
 ) {
     let request = context.request;
-    let mut meta = ProviderUsageMetadata::from_request_parts(
-        request.method,
-        request.uri,
-        request.headers,
-        &context.deps.geoip,
-    )
-    .await
-    .with_request_body(
-        request.body,
-        context.started.elapsed().as_millis().min(i64::MAX as u128) as i64,
-    );
+    let mut meta = request.meta.clone();
     meta.last_message_content = Some(context.user_text.chars().take(1_024).collect());
-    meta.routing_diagnostics_json = Some(diagnostics.to_string());
+    super::usage_meta::merge_routing_diagnostics_json(&mut meta, &diagnostics.to_string());
     if let Some(error_class) = error_class {
         meta.capture_error_class(error_class);
         capture_error_message(
@@ -767,7 +819,9 @@ fn diagnostics_json(
             "matched_keywords": signals.map(|signals| &signals.keywords),
             "matched_categories": signals.map(|signals| &signals.categories),
             "review_id": review_id,
-            "review_model": matched.then(|| decision.and_then(|d| d.actual_model).unwrap_or_else(|| review_model())),
+            "review_model": decision.map(|d| &d.route.model),
+            "review_usage_event_id": decision.map(|d| &d.route.usage_event_id),
+            "review_pool": decision.and_then(|d| d.route.pool.as_ref()),
             "review_outcome": outcome.map(ReviewOutcome::as_str),
             "review_action": outcome.map(ReviewOutcome::action),
             "review_latency_ms": matched.then_some(latency_ms),

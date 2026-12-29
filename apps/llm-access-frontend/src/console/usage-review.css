@@ -1,0 +1,23 @@
+.usage-review-path {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  font-size: 12px;
+  display: grid;
+  gap: 10px;
+  margin: 8px 0;
+  container-type: inline-size;
+}
+.urp-title, .urp-routing, .urp-links { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.urp-title > span:last-child { margin-left: auto; font-variant-numeric: tabular-nums; }
+.urp-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.urp-stages > div { display: grid; align-content: start; gap: 5px; padding: 12px; background: var(--accent); border-radius: 8px; }
+.urp-stages strong { font-size: 13px; overflow-wrap: anywhere; }
+.urp-stages span, .urp-routing span, .urp-stages small, .urp-title > span:last-child { color: var(--muted-foreground); font-size: 11px; overflow-wrap: anywhere; }
+.usage-review-path .urp-links button { color: var(--primary); font-size: 12px; min-height: 28px; }
+.usage-review-path p { margin: 0; }
+@container (max-width: 550px) {
+  .urp-stages { grid-template-columns: 1fr; }
+  .urp-stages > div { padding: 9px 12px; }
+}

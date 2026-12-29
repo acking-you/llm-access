@@ -99,7 +99,7 @@ pub(super) struct AttemptUsage {
     #[serde(skip)]
     pub retry_same_account: bool,
     pub retry_after_ms: Option<u64>,
-    pub model: &'static str,
+    pub model: String,
     pub status_code: u16,
     pub latency_ms: u64,
     pub outcome: String,
@@ -113,14 +113,45 @@ pub(super) struct AttemptUsage {
     pub protocol_attempts: super::upstream_protocol::Trace,
 }
 
-/// Account-bound transport; request headers and physical activity attribution
-/// are copied once, without copying any parent usage or routing diagnostics.
+/// Internal classifiers and metered general models have separate admission
+/// and endpoint policies.
+#[derive(Clone, Copy)]
+pub(super) enum Target<'a> {
+    Auxiliary,
+    Classifier,
+    Pool {
+        model: &'a str,
+        policy: &'a llm_access_core::store::kiro_review::Policy,
+        rpm: &'a super::RpmLimiter,
+    },
+}
+
+impl<'a> Target<'a> {
+    pub(super) fn model(self) -> &'a str {
+        match self {
+            Self::Pool {
+                model, ..
+            } => model,
+            _ => MODEL,
+        }
+    }
+
+    pub(super) fn rpm(self) -> Option<&'a super::RpmLimiter> {
+        match self {
+            Self::Pool {
+                rpm, ..
+            } => Some(rpm),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct DecisionClient<'a> {
     route: &'a ProviderKiroRoute,
     route_store: &'a dyn ProviderRouteStore,
     seed: ProviderUsageMetadata,
     pool: Option<&'a pool::DecisionPool>,
-    native_transport: bool,
+    target: Target<'a>,
 }
 
 impl<'a> DecisionClient<'a> {
@@ -140,7 +171,7 @@ impl<'a> DecisionClient<'a> {
             route_store,
             seed,
             pool: None,
-            native_transport: false,
+            target: Target::Auxiliary,
         }
     }
 
@@ -152,7 +183,21 @@ impl<'a> DecisionClient<'a> {
     /// Structured reviews require the native decision endpoint even when a
     /// general-model feature flag selects the Responses API.
     pub(super) fn with_native_transport(mut self) -> Self {
-        self.native_transport = true;
+        self.target = Target::Classifier;
+        self
+    }
+
+    pub(super) fn with_review_model(
+        mut self,
+        model: &'a str,
+        policy: &'a llm_access_core::store::kiro_review::Policy,
+        rpm: &'a super::RpmLimiter,
+    ) -> Self {
+        self.target = Target::Pool {
+            model,
+            policy,
+            rpm,
+        };
         self
     }
 
@@ -205,7 +250,9 @@ async fn call<P: DecisionPolicy>(
         )
         .await;
         let entry = usage.attempts.last_mut().expect("attempt recorded");
-        if number >= MAX_ATTEMPTS
+        // A pool model consumes the same rolling RPM as a normal call.
+        // Rotate under a fresh lease instead of amplifying a transient error.
+        if matches!(client.target, Target::Pool { .. }) || number >= MAX_ATTEMPTS
             || entry.failure_kind != Some(DecisionError::Upstream)
             || entry.upstream_called != Some(true)
             || !entry.retry_same_account
@@ -247,7 +294,7 @@ async fn call_attempt<P: DecisionPolicy>(
         .saturating_add(token::count_tokens("Understood."))
         .saturating_add(token::count_tokens(&prompt));
     let body = llm_access_kiro::canonical::Conversation::decision(
-        MODEL,
+        client.target.model(),
         conversation_id,
         instructions.into_owned(),
         prompt,
@@ -272,7 +319,7 @@ async fn call_attempt<P: DecisionPolicy>(
         upstream_error_class: None,
         retry_same_account: false,
         retry_after_ms: None,
-        model: MODEL,
+        model: client.target.model().into(),
         status_code: 499,
         latency_ms: 0,
         outcome: "interrupted".into(),
@@ -296,11 +343,14 @@ async fn call_attempt<P: DecisionPolicy>(
             &mut call_meta,
             attempt.invocation_id,
             attempt.number,
-            client.native_transport,
+            client.target,
         )
         .await
         .map_err(|failure| {
             entry.status_code = failure.status.as_u16();
+            if matches!(failure.kind, super::kiro_error::KiroRouteFailureKind::LocalRpmLimited(_)) {
+                entry.upstream_error_class = Some("review_account_rpm");
+            }
             if let super::kiro_error::KiroRouteFailureKind::Suspended(outcome) = failure.kind {
                 entry.upstream_error_class = Some("kiro_account_suspended");
                 entry.next_action = Some(outcome.action());
@@ -358,7 +408,7 @@ async fn call_attempt<P: DecisionPolicy>(
                 &String::from_utf8_lossy(&bytes),
                 client.route.rate_limit_cooldown_seconds,
             ));
-            if client.native_transport
+            if !matches!(client.target, Target::Auxiliary)
                 && status == axum::http::StatusCode::BAD_REQUEST
                 && super::errors::transient_invalid_model_cooldown(&String::from_utf8_lossy(&bytes))
                     .is_some()
@@ -366,8 +416,8 @@ async fn call_attempt<P: DecisionPolicy>(
                 // This account cannot serve the internal model. Try another
                 // eligible account without cooling its ordinary Kiro traffic.
                 entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::RetryNext);
-                super::kiro_capabilities::reject_model(client.route,MODEL);
-                entry.upstream_error_class = Some("classifier_model_unavailable");
+                super::kiro_capabilities::reject_model(client.route,client.target.model());
+                entry.upstream_error_class = Some(if matches!(client.target, Target::Pool { .. }) { "review_model_unavailable" } else { "classifier_model_unavailable" });
             }
             entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(
                 &headers,

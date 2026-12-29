@@ -1,6 +1,7 @@
 //! Auxiliary decisions use the authorized main-model candidate set, the same
-//! scheduler and failure handling, without session affinity or RPM admission.
-use std::{collections::HashSet, sync::Arc};
+//! scheduler and failure handling. General review models also spend account
+//! RPM.
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::http::{HeaderMap, StatusCode};
 use llm_access_core::store::ProviderKiroRoute;
@@ -82,11 +83,13 @@ pub(super) async fn decide<P: DecisionPolicy>(
         .map(|r| &r.routing_identity)
         .collect::<HashSet<_>>();
     let limit = pool.account_attempt_limit.max(1).min(identities.len());
-    let total = CALL_TIMEOUT.saturating_mul(u32::try_from(limit).unwrap_or(u32::MAX));
+    let per_account =
+        if client.target.rpm().is_some() { Duration::from_secs(18) } else { CALL_TIMEOUT };
+    let total = per_account.saturating_mul(u32::try_from(limit).unwrap_or(u32::MAX));
     let deadline = tokio::time::Instant::now() + total;
     usage.routing = RoutingUsage {
         account_limit: limit,
-        account_timeout_ms: CALL_TIMEOUT.as_millis() as u64,
+        account_timeout_ms: per_account.as_millis() as u64,
         total_timeout_ms: total.as_millis().min(u128::from(u64::MAX)) as u64,
         stop_reason: Some("interrupted"),
         ..Default::default()
@@ -96,7 +99,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
     for account_number in 1..=limit {
         let start = std::time::Instant::now();
         for route in &pool.routes {
-            if crate::provider::kiro_capabilities::model_available(route,super::MODEL)==Some(false) && failed.insert(route.account_name.clone()) {
+            if crate::provider::kiro_capabilities::model_available(route,client.target.model())==Some(false) && failed.insert(route.account_name.clone()) {
                 usage.routing.skipped.push(SkippedAccount{account_name:route.account_name.clone(),reason:"model_cooldown",remaining_ms:None});
             }
         }
@@ -161,7 +164,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
                 None,
                 KiroSelectionPolicy {
                     low_load: true,
-                    rpm: None,
+                    rpm: client.target.rpm(),
                     session_counts: None,
                 },
             );
@@ -193,7 +196,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
             route_store: client.route_store,
             seed: client.seed.clone(),
             pool: Some(pool),
-            native_transport: client.native_transport,
+            target: client.target,
         };
         let result = call(
             &account_client,
@@ -201,7 +204,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
             input,
             usage,
             account_number,
-            deadline.min(tokio::time::Instant::now() + CALL_TIMEOUT),
+            deadline.min(tokio::time::Instant::now() + per_account),
         )
         .await;
         let error = match result {

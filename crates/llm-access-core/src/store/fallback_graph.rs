@@ -161,6 +161,12 @@ impl Default for FallbackModelRule {
 #[serde(default, deny_unknown_fields)]
 /// Bounded execution policy for one node.
 pub struct FallbackNodePolicy {
+    /// Accept a new, completed content block when the Key allows it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_moderation_fallback: bool,
+    /// Accept a completed Thinking Guard intervention before any public output.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_thinking_guard_fallback: bool,
     /// Additional same-node attempts, excluding the first attempt.
     pub retries: u8,
     /// Initial retry delay in milliseconds.
@@ -186,6 +192,8 @@ pub struct FallbackNodePolicy {
 impl Default for FallbackNodePolicy {
     fn default() -> Self {
         Self {
+            allow_moderation_fallback: false,
+            allow_thinking_guard_fallback: false,
             retries: 0,
             retry_delay_ms: 500,
             exponential_backoff: true,

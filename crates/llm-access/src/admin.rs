@@ -75,7 +75,9 @@ mod models;
 mod proxy;
 mod review;
 mod reviewers;
-pub(crate) use reviewers::review_keys;
+pub(crate) use reviewers::{
+    refresh_review_pool, review_keys, review_pool, sample_review_pool, update_review_pool,
+};
 mod usage;
 
 pub(crate) use admin_moderation::*;

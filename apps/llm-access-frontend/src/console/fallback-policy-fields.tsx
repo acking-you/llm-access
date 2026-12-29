@@ -77,6 +77,21 @@ export function NodePolicyFields({
 }) {
   return (
     <>
+      {node.provider_type !== "kiro" && <fieldset className="fb-review-switches">
+        <legend>接收审核回退</legend>
+        <label className="fb-toggle">
+          <input type="checkbox" checked={node.policy.allow_moderation_fallback}
+            onChange={event => onChange({ allow_moderation_fallback: event.target.checked })} />
+          允许不合规内容回退
+        </label>
+        <small>需同时打开 Key 的内容审核和审核拒绝后转发。</small>
+        <label className="fb-toggle">
+          <input type="checkbox" checked={node.policy.allow_thinking_guard_fallback}
+            onChange={event => onChange({ allow_thinking_guard_fallback: event.target.checked })} />
+          允许 Thinking Guard 回退
+        </label>
+        <small>仅接收已判定的 Guard 拦截。审核失败或已封禁会话不会转发。</small>
+      </fieldset>}
       <Field label="思考等级">
         <select
           aria-label="节点思考等级"

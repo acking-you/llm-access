@@ -54,6 +54,7 @@ export function KiroFallbackEditor({
           reviewerId: selected.id,
           reviewerName: selected.name,
           opencodeId: selected.review_opencode_key_id,
+          pool: selected.review_pool?.models,
         } : { status: "missing" });
       })
       .catch(() => { if (!controller.signal.aborted) setReviewState({ status: "error" }); });
@@ -83,11 +84,11 @@ export function KiroFallbackEditor({
       <details onToggle={event => setShowReviewer(event.currentTarget.open)}>
         <summary>用作共享审核 Key 时的设置</summary>
         {showReviewer && <div className="console-form-field">
-          <label htmlFor={reviewerSelectId}>优先使用的 OpenCode Key（可选）</label>
+          <label htmlFor={reviewerSelectId}>原审核链 OpenCode Key（可选）</label>
           <ReviewerSelect id={reviewerSelectId} provider="opencode"
             value={text(value.review_opencode_key_id, "")}
             onChange={id => onChange({ ...value, review_opencode_key_id: id || null })} />
-          <small>仅在此 Kiro Key 被选为共享审核 Key 时使用。OpenCode 失败后由 Kiro 审核。</small>
+          <small>仅在此 Kiro Key 被选为共享审核 Key 时使用。新池不可用时，原审核链依次尝试 OpenCode 和 Kiro 分类器。</small>
         </div>}
       </details>
       <h4 className="fb-summary-subhead">推理回退链</h4>

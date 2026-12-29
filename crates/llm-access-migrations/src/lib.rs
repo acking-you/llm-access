@@ -668,6 +668,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "kiro_review_profile",
         sql: include_str!("../migrations/postgres/0128_kiro_review_profile.sql"),
     },
+    SqlMigration {
+        version: 129,
+        name: "kiro_review_policy",
+        sql: include_str!("../migrations/postgres/0129_kiro_review_policy.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.
