@@ -155,14 +155,6 @@ impl PostgresControlRepository {
     }
 }
 impl ProviderRouteStore for PostgresControlRepository {
-
-
-
-
-
-
-
-
     async fn resolve_cursor_route_candidates(
         &self,
         key: &AuthenticatedKey,
@@ -574,7 +566,31 @@ impl ProviderRouteStore for PostgresControlRepository {
         record.last_refresh_at_ms = Some(update.refreshed_at_ms);
         record.last_error = update.last_error.clone();
         record.updated_at_ms = update.refreshed_at_ms;
-        self.upsert_kiro_account(&record).await?;
+        // A refresh that started before an operator or upstream suspension
+        // disabled this account must not reactivate it, even across processes.
+        let changed = self
+            .client
+            .execute(
+                "UPDATE llm_kiro_accounts SET auth_json = $2::jsonb, auth_method = $3,
+                    account_id = $4, profile_arn = $5, user_id = $6, status = $7,
+                    last_refresh_at_ms = $8, last_error = $9, updated_at_ms = $10
+              WHERE account_name = $1 AND status = 'active'",
+                &[
+                    &record.account_name,
+                    &record.auth_json,
+                    &record.auth_method,
+                    &record.account_id,
+                    &record.profile_arn,
+                    &record.user_id,
+                    &record.status,
+                    &record.last_refresh_at_ms,
+                    &record.last_error,
+                    &record.updated_at_ms,
+                ],
+            )
+            .await
+            .context("persist active account refresh")?;
+        anyhow::ensure!(changed == 1, "Kiro account is no longer active");
         if let Some(cache) = self.local_dispatch() {
             cache.apply_token_update(crate::local_dispatch_cache::TokenApply {
                 provider: core_store::PROVIDER_KIRO,
@@ -599,6 +615,38 @@ impl ProviderRouteStore for PostgresControlRepository {
     }
 
 
+    async fn suspend_kiro_account(
+        &self,
+        account_name: &str,
+        expected_auth_json: &str,
+        checked_at_ms: i64,
+    ) -> anyhow::Result<bool> {
+        // Preserve credentials, limits and bindings. A delayed 403 must never
+        // disable an account that an operator has since replaced.
+        let changed = self
+            .client
+            .execute(
+                "UPDATE llm_kiro_accounts
+                SET status = 'disabled',
+                    auth_json = (auth_json - 'disabled_reason') ||
+                        jsonb_build_object('disabled', true, 'disabledReason', \
+                 'TEMPORARILY_SUSPENDED'),
+                    last_error = 'TEMPORARILY_SUSPENDED',
+                    updated_at_ms = GREATEST(updated_at_ms + 1, $3)
+              WHERE account_name = $1 AND status = 'active' AND auth_json = $2::jsonb",
+                &[&account_name, &expected_auth_json, &checked_at_ms],
+            )
+            .await
+            .context("disable suspended Kiro account")?;
+        self.apply_local_kiro_account(account_name).await;
+        self.invalidate_account_cache(core_store::PROVIDER_KIRO, account_name)
+            .await;
+        if changed != 0 {
+            self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
+                .await;
+        }
+        Ok(changed != 0)
+    }
 
     async fn mark_kiro_account_quota_exhausted(
         &self,

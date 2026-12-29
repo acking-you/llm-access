@@ -31,6 +31,7 @@ mod kiro_safeguards;
 mod kiro_session_affinity;
 mod kiro_stream_retry;
 mod kiro_summary;
+pub(crate) mod kiro_suspension;
 mod kiro_thinking_guard;
 mod kiro_timeout;
 mod kiro_usage;

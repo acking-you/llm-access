@@ -308,6 +308,17 @@ pub trait ProviderRouteStore: Send + Sync {
     ) -> impl std::future::Future<Output = anyhow::Result<()>> + Send;
 
 
+    /// Disable only the account snapshot for which the provider reported a
+    /// suspension. A false result indicates that the caller's snapshot is no
+    /// longer current.
+    fn suspend_kiro_account(
+        &self,
+        _account_name: &str,
+        _expected_auth_json: &str,
+        _checked_at_ms: i64,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send {
+        async move { anyhow::bail!("account suspension storage unavailable") }
+    }
 
     /// Persist a hot-path Kiro account quota-exhausted marker.
     fn mark_kiro_account_quota_exhausted(

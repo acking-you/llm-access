@@ -298,7 +298,13 @@ async fn call_attempt<P: DecisionPolicy>(
         .await
         .map_err(|failure| {
             entry.status_code = failure.status.as_u16();
-            entry.route_failure = Some(failure.kind);
+            if let super::kiro_error::KiroRouteFailureKind::Suspended(outcome) = failure.kind {
+                entry.upstream_error_class = Some("kiro_account_suspended");
+                entry.next_action = Some(outcome.action());
+                entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::Fatal);
+            } else {
+                entry.route_failure = Some(failure.kind);
+            }
             entry.retry_same_account = failure.status.is_server_error();
             DecisionError::Upstream
         })?;
@@ -334,6 +340,14 @@ async fn call_attempt<P: DecisionPolicy>(
                     break;
                 }
                 bytes.extend_from_slice(&chunk);
+            }
+            if super::kiro_suspension::detected(status, &bytes) {
+                entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::Fatal);
+                entry.retry_same_account = false;
+                entry.upstream_error_class = Some("kiro_account_suspended");
+                let outcome = super::kiro_suspension::disable(client.route, client.route_store, None).await;
+                entry.next_action = Some(outcome.action());
+                return Err(DecisionError::Upstream);
             }
             entry.route_failure = Some(pool::classify_failure(
                 status,

@@ -122,6 +122,12 @@ test("per-account catalog checks stay on their own chain attempt", async () => {
   assert.equal(timeline[1].capability, "目录查询失败");
   assert.deepEqual(accountTimeline(usageDiagnostics(second)), []);
   assert.deepEqual(accountTimeline({ chain_synthetic: true }), []);
+  const suspension = action => accountTimeline({ kiro_cache_routing: { attempts: [
+    { selected_account: "suspended", exit_reason: "account_suspended", account_action: action, status_code: 403 },
+  ] } })[0];
+  assert.match(suspension("account_disabled").reason, /TEMPORARILY_SUSPENDED.*已自动禁用整个账号/);
+  assert.match(suspension("account_disable_failed").reason, /未确认/);
+  assert.match(suspension("account_snapshot_changed").reason, /未覆盖/);
   const legacy = accountTimeline({ kiro_cache_routing: { attempts: [{ selected_account: "legacy" }] } });
   assert.equal(legacy[0].capability, "未记录能力检查");
 });

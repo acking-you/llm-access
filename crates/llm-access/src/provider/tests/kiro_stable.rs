@@ -378,6 +378,56 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
 }
 
 #[tokio::test]
+async fn suspension_is_account_scoped_and_audited_without_replaying_a_denied_request() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let upstream = Router::new().route(
+        "/generateAssistantResponse",
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(
+                    json!({"__type":"AccessDeniedException","reason":"TEMPORARILY_SUSPENDED"}),
+                ),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("fixture");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.expect("serve") });
+    let store = Arc::new(RecordingControlStore::default());
+    let routes = Arc::new(StaticMultiKiroRouteStore {
+        kiro_routes: vec![kiro_route_for_account("blocked", "fixture")],
+    });
+    let state = super::super::ProviderState::new(store.clone(), routes);
+    let response = super::super::provider_entry(state, Request::builder().method("POST")
+        .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"model":"claude-sonnet-4-6","max_tokens":128,"messages":[{"role":"user","content":"hello"}]}).to_string())).expect("request")).await;
+    let status = response.status();
+    let _body = to_bytes(response.into_body(), 65536).await.expect("denial");
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    wait_for_usage_event_count(&store, 1).await;
+    let events = store.usage_events.lock().expect("usage");
+    let event = events.first().expect("denial usage");
+    assert_eq!(event.account_name.as_deref(), Some("blocked"));
+    assert_eq!(event.retry.same_account_retry_count, 0);
+    let diagnostics = event.routing_diagnostics_json.as_deref().expect("routing");
+    assert!(diagnostics.contains("account_suspended"));
+    assert!(diagnostics.contains("TEMPORARILY_SUSPENDED"));
+    // This read-only fixture has no account writer. A storage failure must
+    // never appear as a successful disable in the audit trail.
+    assert!(diagnostics.contains("account_disable_failed"));
+    assert!(!diagnostics.contains("fixture"));
+}
+
+#[tokio::test]
 async fn kiro_short_429_recovers_on_fourth_call_without_changing_account() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
     let captured = Arc::new(CapturedKiroUpstream::default());

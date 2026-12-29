@@ -127,6 +127,11 @@ const capabilities: Record<string, string> = {
   route_hydration_failed: "账号加载失败", listed: "目录已列出", not_listed: "目录未列出", discovery_failed: "目录查询失败",
   busy: "账号繁忙", model_cooldown: "模型冷却中", not_checked: "未检查", not_applicable: "无需检查",
 };
+const suspensionActions: Record<string, string> = {
+  account_disabled: "已自动禁用整个账号，等待人工核验",
+  account_snapshot_changed: "账号状态或凭据已变化，未覆盖当前设置",
+  account_disable_failed: "自动禁用未确认，请检查账号状态",
+};
 const exits: Record<string, string> = {
   route_hydration_failed: "账号加载失败", discovery_failed: "能力查询失败",
   model_not_listed: "目录缺少该模型，未发起推理", rate_limited: "上游限流",
@@ -143,7 +148,9 @@ export function accountTimeline(diagnostics: JsonObject) {
       account: value("selected_account"), model: value("upstream_model") || value("cache_model") || value("model"),
       capability: capabilities[value("capability")] ?? "未记录能力检查",
       listed: row.capability === "listed",
-      reason: row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),
+      reason: row.exit_reason === "account_suspended"
+        ? `TEMPORARILY_SUSPENDED · ${suspensionActions[value("account_action")] ?? "上游已暂停此账号"}`
+        : row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),
       code: typeof row.status_code === "number" ? row.status_code : null,
       decision: value("decision"), affinity: value("fallback_reason"),
     };

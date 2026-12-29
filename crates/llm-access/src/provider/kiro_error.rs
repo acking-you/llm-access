@@ -16,6 +16,7 @@ pub(super) enum KiroRouteFailureKind {
     RetryNext,
     RetryNextWithCooldown { cooldown: Duration },
     NextLayer,
+    Suspended(super::kiro_suspension::Outcome),
     Fatal,
     QuotaExhausted,
     RateLimited { cooldown: Duration, mark_proxy: bool },

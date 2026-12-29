@@ -26,6 +26,7 @@ const FEATURE_CONFIG_KEY_SALT: &str = "kiro-feature-config-key-salt-3e9b1d7a";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct KiroFeatureConfig {
+    pub suspension: Option<super::kiro_suspension::Outcome>,
     pub create_response_enabled: Option<bool>,
     pub auxiliary_create_response_enabled: Option<bool>,
     pub stall_reasoning_retry_enabled: Option<bool>,
@@ -48,6 +49,7 @@ impl KiroFeatureConfig {
                 .map(|value| value == "create_response")
         };
         Self {
+            suspension: None,
             create_response_enabled: create_response("create_response_api"),
             auxiliary_create_response_enabled: create_response("create_response_api_auxiliary"),
             stall_reasoning_retry_enabled: bool_value(values, "stall_reasoning_retry"),
@@ -119,7 +121,7 @@ pub(super) async fn resolve_kiro_feature_config(
 
     match fetch_kiro_feature_config(route, route_store).await {
         Ok(value) => {
-            cache_feature_config(cache_key, value, FEATURE_CONFIG_TTL);
+            if value.suspension.is_none() { cache_feature_config(cache_key, value, FEATURE_CONFIG_TTL); }
             value
         },
         Err(err) => {
@@ -178,6 +180,13 @@ async fn fetch_kiro_feature_config(
     .context("request Kiro featureConfiguration")?;
     let status = response.status();
     if !status.is_success() {
+        if matches!(status,reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED) {
+            let bytes = response.bytes().await?;
+            if super::kiro_suspension::detected(status,&bytes) {
+                let outcome = super::kiro_suspension::disable(route,route_store,Some(&context.access_token)).await;
+                return Ok(KiroFeatureConfig { suspension: Some(outcome), ..Default::default() });
+            }
+        }
         bail!("Kiro featureConfiguration failed: {status}");
     }
     let response = response

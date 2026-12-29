@@ -2013,6 +2013,33 @@ async fn dispatch_kiro_inner(
                 },
             }
         };
+        if let Some(outcome) = capabilities.suspension {
+            super::kiro_suspension::record(&mut usage_meta, &route, outcome);
+            annotate_selection(
+                &mut usage_meta,
+                serde_json::json!({"upstream_model":upstream_model_id,"capability":"discovery_failed","exit_reason":"account_suspended","status_code":403}),
+            );
+            let status = StatusCode::FORBIDDEN;
+            let message = "TEMPORARILY_SUSPENDED";
+            record_kiro_pre_dispatch_failure_response(
+                KiroPreDispatchFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: public_path,
+                    model: Some(&effective_model),
+                    status,
+                    meta: &mut usage_meta,
+                },
+                "kiro_account_suspended",
+                message,
+            )
+            .await;
+            return KiroDispatchOutcome::Response(kiro_json_error(
+                status,
+                "permission_error",
+                message,
+            ));
+        }
         // Bundled aliases also resolve to an exact upstream ID. The selected
         // account must advertise it before inference, just like a synced model.
         let unavailable = capabilities.catalog_available && capabilities.model.is_none();
@@ -3901,6 +3928,7 @@ pub(super) async fn call_kiro_classifier_once(
     }
     let request_body = serde_json::to_vec(&request).expect("decision JSON");
     let features = resolve_kiro_runtime_features(route, route_store).await;
+    super::kiro_suspension::check_features(&features)?;
     let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, &request_body);
     runtime.create_response = features.auxiliary_create_response_enabled && !native_transport;
     runtime.invocation_id = invocation_id.to_owned();
@@ -3983,6 +4011,7 @@ async fn call_kiro_generate_for_route_inner(
         check_model_cooldown(route, model)?;
     }
     let features = resolve_kiro_runtime_features(route, route_store).await;
+    super::kiro_suspension::check_features(&features)?;
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
     runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
@@ -4112,6 +4141,10 @@ async fn call_kiro_generate_for_route_inner(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
+        if super::kiro_suspension::detected(status, &failure.body) {
+            let result = super::kiro_suspension::disable(route, route_store, Some(&call_ctx.access_token)).await;
+            return Err(failure.with_kind(KiroRouteFailureKind::Suspended(result)));
+        }
         if status == StatusCode::BAD_REQUEST && transient_invalid_model_cooldown(&body).is_some() {
             if let Some(model) = &model {
                 super::kiro_capabilities::reject_model(route, model);
@@ -4227,6 +4260,7 @@ pub async fn call_kiro_mcp_for_route(
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<McpResponse, KiroRouteFailure> {
     let features = resolve_kiro_runtime_features(route, route_store).await;
+    super::kiro_suspension::check_features(&features)?;
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body.as_bytes());
     runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
@@ -4339,6 +4373,12 @@ pub async fn call_kiro_mcp_for_route(
         let status = response.status();
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
+        if super::kiro_suspension::detected(status, &failure.body) {
+            let result =
+                super::kiro_suspension::disable(route, route_store, Some(&call_ctx.access_token))
+                    .await;
+            break Err(failure.with_kind(KiroRouteFailureKind::Suspended(result)));
+        }
         let body = failure.body_text();
         match classify_kiro_upstream_failure(
             status,
@@ -4689,6 +4729,10 @@ fn record_kiro_failure_diagnostics(
             } => "cooldown",
             KiroRouteFailureKind::RetryNext => "retry_next",
             KiroRouteFailureKind::NextLayer => "next_layer",
+            KiroRouteFailureKind::Suspended(outcome) => {
+                super::kiro_suspension::record(usage_meta, route, outcome);
+                "account_suspended"
+            },
             KiroRouteFailureKind::Fatal => "fatal",
         }
     };
@@ -4723,7 +4767,7 @@ fn prefer_saved_kiro_rate_limit(
 ) -> KiroRouteFailure {
     if let Some(body) = last_upstream_rate_limit
         .as_ref()
-        .filter(|_| !matches!(failure.kind, KiroRouteFailureKind::NextLayer))
+        .filter(|_| !matches!(failure.kind, KiroRouteFailureKind::NextLayer | KiroRouteFailureKind::Suspended(_)))
     {
         return kiro_saved_upstream_rate_limit_failure(body.clone());
     }
@@ -4793,7 +4837,7 @@ pub(super) async fn should_failover_after_kiro_route_failure(
             exclude_kiro_routing_identity(routes, failed_accounts, &route.routing_identity);
             has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },
-        KiroRouteFailureKind::NextLayer | KiroRouteFailureKind::Fatal => false,
+        KiroRouteFailureKind::NextLayer | KiroRouteFailureKind::Fatal | KiroRouteFailureKind::Suspended(_) => false,
     }
 }
 pub fn account_names_for_kiro_routing_identity(

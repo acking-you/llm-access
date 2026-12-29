@@ -40,6 +40,7 @@ const CONTROL_PLANE_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub(super) struct KiroRuntimeCapabilities {
+    pub suspension: Option<super::kiro_suspension::Outcome>,
     pub create_response_enabled: bool,
     pub auxiliary_create_response_enabled: bool,
     pub stall_reasoning_retry_enabled: bool,
@@ -80,6 +81,7 @@ impl KiroRuntimeCapabilities {
             default_effort_level: None,
             thinking_toggleable: false,
             model: None,
+            suspension: None,
             catalog_available: false,
         }
     }
@@ -575,6 +577,9 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
                 return Ok(unavailable());
             }
             let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
+            if capabilities.suspension.is_some() {
+                return Ok(capabilities);
+            }
             capabilities.catalog_available = catalog.is_some();
             capabilities.model = catalog.and_then(|catalog| {
                 catalog.models.into_iter().find(|model| model.model_id == model_id)
@@ -594,6 +599,12 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
             Ok(capabilities)
         },
         Err(err) => {
+            if let Some(outcome) = err.downcast_ref::<super::kiro_suspension::Outcome>() {
+                return Ok(KiroRuntimeCapabilities {
+                    suspension: Some(*outcome),
+                    ..KiroRuntimeCapabilities::latest_defaults()
+                });
+            }
             let error = format!("{err:#}");
             tracing::warn!(
                 account = %route.account_name,
@@ -619,6 +630,7 @@ pub(super) async fn resolve_kiro_runtime_features(
 ) -> KiroRuntimeCapabilities {
     let mut capabilities = KiroRuntimeCapabilities::latest_defaults();
     let feature_config = resolve_kiro_feature_config(route, route_store).await;
+    capabilities.suspension = feature_config.suspension;
     capabilities.create_response_enabled = feature_config.create_response_enabled.unwrap_or(false);
     capabilities.auxiliary_create_response_enabled = capabilities.create_response_enabled
         && feature_config
@@ -904,8 +916,12 @@ async fn fetch_model_catalog(
         }
         let url = format!("{endpoint}/List-Available-Models");
         let response =
-            send_list_available_models(&client, &url, &query, &context.access_token, &context.auth)
-                .await?;
+            match send_list_available_models(&client, &url, &query, &context.access_token, &context.auth).await {
+                Err(err) if err.is::<super::kiro_suspension::Denied>() => {
+                    return Err(super::kiro_suspension::disable(route, route_store, Some(&context.access_token)).await.into());
+                },
+                result => result?,
+            };
         let page = response
             .json::<ListAvailableModelsResponse>()
             .await
@@ -948,6 +964,9 @@ async fn send_list_available_models(
                 let retryable =
                     status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 let body = response.text().await.unwrap_or_default();
+                if super::kiro_suspension::detected(status, body.as_bytes()) {
+                    return Err(super::kiro_suspension::Denied.into());
+                }
                 if !retryable || attempt >= CONTROL_PLANE_MAX_ATTEMPTS {
                     bail!("Kiro List-Available-Models failed: {status} {body}");
                 }

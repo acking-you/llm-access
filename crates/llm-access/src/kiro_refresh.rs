@@ -877,6 +877,9 @@ pub(crate) async fn fetch_usage_limits_for_route(
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
+        if crate::provider::kiro_suspension::detected(status, body.as_bytes()) {
+            return Err(crate::provider::kiro_suspension::disable(route,store,Some(&ctx.access_token)).await.into());
+        }
         bail!("kiro usage limit request failed: {status} {body}");
     }
     response.json().await.context("parse kiro usage limits")

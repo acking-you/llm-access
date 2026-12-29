@@ -67,6 +67,7 @@ async fn manual_budget_survives_refresh_replay_and_clear_with_per_account_credit
     let cache = crate::local_dispatch_cache::LocalDispatchCache::empty();
     repo.attach_local_dispatch(std::sync::Arc::clone(&cache));
     repo.apply_local_kiro_account("manual-credit").await;
+    repo.apply_local_kiro_account("ordinary-credit").await;
     let events = [
         UsageEvent {
             event_id: "manual-charge".into(),
@@ -192,4 +193,48 @@ async fn manual_budget_survives_refresh_replay_and_clear_with_per_account_credit
             .remaining,
         500.0
     );
+
+    // Account suspension is a conditional status update, independent of the
+    // credit ledger. A delayed refresh cannot turn it back on.
+    let snapshot = repo
+        .get_kiro_account_row("manual-credit")
+        .await
+        .expect("read snapshot")
+        .expect("account");
+    assert!(!repo
+        .suspend_kiro_account("manual-credit", "{}", 500)
+        .await
+        .expect("stale snapshot"));
+    assert!(repo
+        .suspend_kiro_account("manual-credit", &snapshot.auth_json, 501)
+        .await
+        .expect("suspend"));
+    assert!(!repo
+        .suspend_kiro_account("manual-credit", &snapshot.auth_json, 502)
+        .await
+        .expect("duplicate denial"));
+    assert!(cache.direct_kiro_route("manual-credit").is_none());
+    let stale = llm_access_core::store::ProviderKiroAuthUpdate {
+        account_name: snapshot.account_name,
+        auth_json: snapshot.auth_json,
+        auth_method: snapshot.auth_method,
+        account_id: snapshot.account_id,
+        profile_arn: snapshot.profile_arn,
+        user_id: snapshot.user_id,
+        status: "active".into(),
+        last_error: None,
+        refreshed_at_ms: 503,
+    };
+    assert!(repo.save_kiro_auth_update(stale).await.is_err());
+    let row = repo
+        .get_kiro_account_row("manual-credit")
+        .await
+        .expect("read account")
+        .expect("account");
+    assert_eq!(row.status, "disabled");
+    let value: serde_json::Value = serde_json::from_str(&row.auth_json).expect("auth");
+    assert_eq!(value["disabled"], true);
+    assert_eq!(value["disabledReason"], "TEMPORARILY_SUSPENDED");
+    assert_eq!(value["provider"], "Google");
+    assert!(cache.direct_kiro_route("ordinary-credit").is_some());
 }

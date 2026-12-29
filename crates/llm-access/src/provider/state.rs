@@ -342,6 +342,16 @@ impl llm_access_core::store::native::ProviderRouteStore for ForcedProxyRouteStor
     }
 
 
+    async fn suspend_kiro_account(
+        &self,
+        account_name: &str,
+        expected_auth_json: &str,
+        checked_at_ms: i64,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .suspend_kiro_account(account_name, expected_auth_json, checked_at_ms)
+            .await
+    }
 
     async fn mark_kiro_account_quota_exhausted(
         &self,
