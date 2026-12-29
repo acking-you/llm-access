@@ -81,6 +81,7 @@ impl PostgresControlRepository {
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
                     fallback_services_json,
+                    fallback_model_mappings_json,
                     kiro_rate_limit_cooldown_seconds
                  FROM llm_runtime_config
                  WHERE id = 'default'",
@@ -168,6 +169,12 @@ impl PostgresControlRepository {
         let fallback_targets_json =
             serde_json::to_string(&record.moderation_fallback_additional_targets)
                 .context("encode moderation fallback targets")?;
+        core_store::FamilyMapping::validate(
+            &record.fallback_model_mappings,
+            &record.fallback_services,
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mappings_json = serde_json::to_string(&record.fallback_model_mappings)?;
         let fallback_services_json = serde_json::to_string(
             &record
                 .fallback_services
@@ -250,7 +257,8 @@ impl PostgresControlRepository {
                     global_request_rpm_limit,
                     moderation_fallback_additional_targets_json,
                     fallback_services_json,
-                    kiro_rate_limit_cooldown_seconds
+                    kiro_rate_limit_cooldown_seconds,
+                    fallback_model_mappings_json
                  ) VALUES (
                     $1, $2, $3, $4, '0.162.0', $5, $6, 30, 240, 10, $7,
                     $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
@@ -258,7 +266,7 @@ impl PostgresControlRepository {
                     $30, $31::jsonb, $32::jsonb, $33::jsonb, $34, $35, $36, $37, $38, $39, $40,
                     $41, $42::jsonb, $43, $44, $45, $46, $47, $48, $49, $50, $51,
                     $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62,
-                    $63, $64, $65
+                    $63, $64, $65, $66
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     auth_cache_ttl_seconds = EXCLUDED.auth_cache_ttl_seconds,
@@ -367,8 +375,9 @@ impl PostgresControlRepository {
                     moderation_fallback_additional_targets_json = \
                  EXCLUDED.moderation_fallback_additional_targets_json,
                     fallback_services_json = EXCLUDED.fallback_services_json,
+                    fallback_model_mappings_json = EXCLUDED.fallback_model_mappings_json,
                     kiro_rate_limit_cooldown_seconds = EXCLUDED.kiro_rate_limit_cooldown_seconds
-                 WHERE NOT $66::boolean",
+                 WHERE NOT $67::boolean",
                 &[
                     &record.id,
                     &record.auth_cache_ttl_seconds,
@@ -435,6 +444,7 @@ impl PostgresControlRepository {
                     &fallback_targets_json,
                     &fallback_services_json,
                     &record.kiro_rate_limit_cooldown_seconds,
+                    &mappings_json,
                     &insert_only,
                 ],
             )

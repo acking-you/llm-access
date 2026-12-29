@@ -50,6 +50,7 @@ existing isolated manager on port 19194. Keep all of these listeners private.
 | Session evidence, human decisions, keywords and allowlist | `/console/policy/moderation` |
 | Asynchronous jobs, model profiles, prompts and rollback | `/console/policy/ai-review` |
 | Per-key inference graph, model preview and request links | `/console/policy/fallback` |
+| Claude and GPT family mappings, destination defaults and local preview | `/console/policy/model-mappings` |
 | Shared reviewer, Thinking Guard and policy rejection targets | `/console/system/runtime` |
 | Key switches, accounts, routing groups and models | `/console/kiro/keys`, `/console/kiro/accounts`, `/console/kiro/groups`, `/console/kiro/models` |
 | Request and attempt history | `/console/usage` |

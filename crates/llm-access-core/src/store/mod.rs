@@ -10,11 +10,13 @@ mod account_usage;
 mod anthropic_upstream;
 mod fallback;
 mod fallback_graph;
+mod model_family;
 pub use fallback_graph::{
     normalize_fallback_services, FallbackGraph, FallbackManagedRoute, FallbackManagedRouting,
     FallbackModelRule, FallbackNode, FallbackNodePolicy, FallbackRoutingStrategy, FallbackService,
     FallbackServiceProtocol, FallbackStage,
 };
+pub use model_family::{FamilyMapping, ModelFamily, LIFTGATE_DESTINATION};
 mod config;
 mod empty;
 mod grok_reset_credit;

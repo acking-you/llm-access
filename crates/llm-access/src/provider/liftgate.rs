@@ -1,5 +1,6 @@
 //! Optional, credential-bound Kiro handoff. The protected client never accepts
-//! a URL, auth header, model or admission result from the request or catalog.
+//! a URL, auth header or admission result from the request or catalog.
+mod catalog;
 use std::{
     io::Read,
     path::Path,
@@ -9,7 +10,7 @@ use std::{
 
 use anyhow::{ensure, Context};
 use axum::http::{header, HeaderValue};
-use llm_access_core::store::AuthenticatedKey;
+use llm_access_core::store::{AuthenticatedKey, FamilyMapping};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -19,8 +20,8 @@ use super::{
 };
 use crate::global_request_limiter::{GlobalRequestLimiter, LiftgateDenial, LIFTGATE_RPM};
 
-pub(super) const MODEL: &str = "claude-sonnet-5-5";
-pub(super) const PROVIDER: &str = "liftgate-claude-code";
+pub(super) const MODEL: &str = "claude-sonnet-5-6";
+pub(super) const PROVIDER: &str = llm_access_core::store::LIFTGATE_DESTINATION;
 pub(super) const RETRIES: u8 = 1;
 const BASE: &str = "http://127.0.0.1:8787/p/claude-code/v1";
 const CREDENTIAL: &str = "llm-access-liftgate.key";
@@ -41,13 +42,26 @@ fn service() -> Option<Arc<Service>> {
 
 #[cfg(test)]
 pub(super) async fn with_fixture<F: std::future::Future>(origin: &str, future: F) -> F::Output {
+    with_catalog_fixture(origin, true, future).await
+}
+
+#[cfg(test)]
+pub(super) async fn with_catalog_fixture<F: std::future::Future>(
+    origin: &str,
+    fresh: bool,
+    future: F,
+) -> F::Output {
     assert!(origin.starts_with("http://127.0.0.1:"));
     let mut service = Service::new("fixture-service-token").expect("fake service");
+    if fresh {
+        service.catalog.mark_fresh();
+    }
     service.test_base = Some(format!("{origin}/p/claude-code/v1"));
     FIXTURE.scope(Arc::new(service), future).await
 }
 
 struct Service {
+    catalog: catalog::Catalog,
     client: reqwest::Client,
     authorization: HeaderValue,
     #[cfg(test)]
@@ -104,6 +118,7 @@ impl Service {
             .connect_timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            catalog: catalog::Catalog::default(),
             client,
             authorization,
             #[cfg(test)]
@@ -132,12 +147,25 @@ pub(crate) fn initialize() -> anyhow::Result<()> {
     SERVICE
         .set(Arc::new(service))
         .map_err(|_| anyhow::anyhow!("Liftgate already initialized"))?;
-    tracing::info!(model = MODEL, rpm = LIFTGATE_RPM, "protected Liftgate handoff ready");
+    tracing::info!(rpm = LIFTGATE_RPM, "protected Liftgate handoff ready");
     Ok(())
 }
 
+/// Inventory reads and editing never initiate upstream traffic.
+pub(crate) fn target_supported(selector: &str) -> bool {
+    service().map_or_else(
+        || catalog::Catalog::default().supports(selector),
+        |s| s.catalog.supports(selector),
+    )
+}
+
 pub(crate) fn policy() -> Value {
-    json!({"enabled":SERVICE.get().is_some(),"model":MODEL,"rpm":LIFTGATE_RPM,
+    let service = service();
+    let catalog = service
+        .as_ref()
+        .map_or_else(|| catalog::Catalog::default().view(), |s| s.catalog.view());
+    json!({"enabled":service.is_some(),"model":catalog["latest"]["sonnet"],"rpm":LIFTGATE_RPM,
+        "catalog":catalog, "content_only":true,
         "window_seconds":60,"before":"grok","requires_content_approval":true})
 }
 
@@ -196,10 +224,15 @@ impl Turn {
         });
     }
 
-    pub(super) fn route(&self, deps: &ProviderDispatchDeps) -> Option<Route> {
+    pub(super) fn route(
+        &self,
+        deps: &ProviderDispatchDeps,
+        mappings: &[FamilyMapping],
+    ) -> Option<Route> {
         Some(Route {
             turn: self.clone(),
             service: service()?,
+            mappings: mappings.iter().filter(|r| r.destination == PROVIDER).cloned().collect(),
             limiter: deps.global_request_limiter.clone(),
             reviewer: Arc::new(deps.clone()),
         })
@@ -208,6 +241,7 @@ impl Turn {
 
 #[derive(Clone)]
 pub(super) struct Route {
+    mappings: Vec<FamilyMapping>,
     turn: Turn,
     service: Arc<Service>,
     limiter: Arc<GlobalRequestLimiter>,
@@ -215,6 +249,7 @@ pub(super) struct Route {
 }
 
 pub(super) struct Approved {
+    pub(super) model: String,
     _proof: ExplicitApproval,
     service: Arc<Service>,
     limiter: Arc<GlobalRequestLimiter>,
@@ -225,6 +260,7 @@ impl Route {
         &self,
         key: &AuthenticatedKey,
         body: &[u8],
+        original_model: &str,
     ) -> Option<(Option<Approved>, Value)> {
         let screening = {
             let mut state = self.turn.0.lock();
@@ -251,9 +287,29 @@ impl Route {
             Some(Screening::PolicyChanged) => (None, "policy_changed", Value::Null),
             None => (None, "unreviewed", Value::Null),
         };
-        let report = json!({"provider":PROVIDER,"model":MODEL,"rpm":LIFTGATE_RPM,
+        let catalog = &self.service.catalog;
+        let choice = catalog::Choice::new(&self.mappings, original_model);
+        let refresh = if approval.is_some() {
+            catalog.refresh_if_due(&self.service, &self.limiter).await
+        } else {
+            None
+        };
+        let (model, mapping) = catalog.select(choice);
+        let mut report = json!({"provider":PROVIDER,"model":model,"rpm":LIFTGATE_RPM,
+            "requested_model":original_model,"mapping":mapping,
             "approved":approval.is_some(),"reason":reason,"review":review});
+        if let Some(refresh) = refresh {
+            report["catalog_refresh"] = refresh;
+        }
+        if model.is_empty() {
+            if approval.is_some() {
+                report["reason"] = json!("model_unavailable");
+            }
+            report["approved"] = json!(false);
+            return Some((None, report));
+        }
         let allowed = approval.map(|proof| Approved {
+            model,
             _proof: proof,
             service: self.service.clone(),
             limiter: self.limiter.clone(),

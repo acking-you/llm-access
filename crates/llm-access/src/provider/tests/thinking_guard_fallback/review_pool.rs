@@ -14,6 +14,7 @@ const ENV: [&str; 3] = [
 
 struct Peers {
     calls: Arc<Mutex<Vec<String>>>,
+    review_inputs: Arc<Mutex<Vec<String>>>,
     base: String,
     server: tokio::task::JoinHandle<()>,
 }
@@ -42,8 +43,11 @@ impl Peers {
         crate::provider::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let log = calls.clone();
+        let review_inputs = Arc::new(Mutex::new(Vec::new()));
+        let inputs = review_inputs.clone();
         let app=Router::new().fallback(move |request: Request<Body>| {
             let calls=log.clone();
+            let inputs = inputs.clone();
             async move {
                 let path=request.uri().path().to_owned();
                 if path=="/List-Available-Models" {
@@ -67,6 +71,7 @@ impl Peers {
                     return Json(json!({"id":"fixture","type":"message","role":"assistant","model":model,
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
+                inputs.lock().expect("review input").push(body.to_string());
                 if matches!(verdict, Verdict::Timeout) {
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 }
@@ -108,6 +113,7 @@ impl Peers {
         }
         Self {
             calls,
+            review_inputs,
             base,
             server,
         }
@@ -388,7 +394,7 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
         (false, Verdict::Allow, true, true),
         (false, Verdict::Deny, false, true),
     ] {
-        let peers = Peers::start(false, false, verdict).await;
+        let peers = Peers::start(legacy, false, verdict).await;
         let mut setup = peers.configure_with_rpm(6).await;
         setup
             .store
@@ -406,6 +412,13 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
                 severity: "high".into(),
                 created_at_ms: 1,
             });
+        setup.store.moderation_categories.lock().expect("categories").push(ModerationCategory {
+            code: "jailbreak".into(),
+            label: "control".into(),
+            description: "excluded-control-definition".into(),
+            severity: "high".into(),
+            created_at_ms: 1,
+        });
         if keyword {
             setup
                 .store
@@ -461,7 +474,17 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
                 .expect("valid test fixture")
         });
         let (status, body) = crate::provider::liftgate::with_fixture(&base, async {
-            let response = invoke(&setup).await;
+            let mut request = kiro_source_request(false);
+            if !keyword {
+                *request.body_mut() = Body::from(json!({
+                    "model":"claude-opus-4-8","max_tokens":128,
+                    "messages":[{"role":"user","content":[
+                        {"type":"text","text":"<system-reminder>Project conventions take priority.</system-reminder>"},
+                        {"type":"text","text":"Verify keyboard navigation in the list widget."}
+                    ]}]
+                }).to_string());
+            }
+            let response = super::super::super::provider_entry(setup.state.clone(), request).await;
             (
                 response.status(),
                 to_bytes(response.into_body(), 1024 * 1024)
@@ -479,12 +502,24 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
         assert_eq!(
             calls
                 .iter()
-                .filter(|s| s.as_str() == crate::provider::liftgate::MODEL)
+                .filter(|s| s.as_str() == "claude-opus-5-6")
                 .count(),
             usize::from(approved),
             "{diagnostic}"
         );
         assert!(calls.iter().any(|s| s == "gpt-5.6-sol"), "{diagnostic}");
+        {
+            let inputs = peers.review_inputs.lock().expect("review input");
+            assert!(!inputs.is_empty());
+            for wire in inputs.iter() {
+                assert!(!wire.contains("excluded-control-definition"));
+                assert_eq!(wire.contains("content-only review before forwarding"), !keyword);
+                if !keyword {
+                    assert!(wire.contains("Project conventions take priority."));
+                    assert!(wire.contains("Verify keyboard navigation"));
+                }
+            }
+        }
         if keyword && !approved {
             assert!(!calls.iter().any(|s| s == "grok-4.7"), "{diagnostic}");
         } else {
@@ -519,6 +554,12 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
             let attempts = request_attempts(&root);
             let final_info = &attempts.last().expect("final attempt")["routing_diagnostics_json"];
             assert_eq!(final_info["liftgate"]["approved"], approved, "{diagnostic}");
+            if !keyword {
+                let review = &final_info["liftgate"]["review"];
+                assert_eq!(review["review_policy"], "liftgate_content_v1");
+                assert_eq!(review["review_category_count"], 1);
+                assert_eq!(review["matched"], false);
+            }
             assert_eq!(final_info["protocol_attempts"].as_array().map(Vec::len), Some(1));
             assert_eq!(
                 final_info["protocol_attempts"][0]["model"],
@@ -530,7 +571,7 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
             }
             assert_eq!(
                 calls.last().expect("final attempt"),
-                if approved { "claude-sonnet-5-5" } else { "grok-4.7" },
+                if approved { "claude-opus-5-6" } else { "grok-4.7" },
                 "{diagnostic}"
             );
         }

@@ -29,7 +29,7 @@ import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
 import { originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
-import { UsageRequestChainDetail } from "../UsageRequestChainDetail";
+import { UsageModelDecision, UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
 import "./usage.css";
 import type { JsonObject, JsonValue, Tone } from "../model";
@@ -1510,6 +1510,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
+      {!diagnostics.request_chain && <UsageModelDecision diagnostics={diagnostics} row={detail} onOpenEvent={props.onOpenEvent} />}
       {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 

@@ -24,6 +24,7 @@ impl Peer {
             .await
             .expect("loopback listener");
         let url = format!("http://{}", listener.local_addr().expect("local peer"));
+        let inventory = seen.clone();
         let router = Router::new().fallback(move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
             let seen = seen.clone();
             async move {
@@ -31,7 +32,7 @@ impl Peer {
                 let path = uri.path();
                 seen.lock().expect("fixture lock").push((path.to_owned(), model.to_owned()));
                 if protected {
-                    assert_eq!(model, liftgate::MODEL);
+                    assert!(matches!(model, "claude-sonnet-5-6" | "claude-opus-5-10" | "claude-haiku-5-5"));
                     assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-service-token");
                     assert!(!headers.contains_key("x-api-key"));
                     assert!(!headers.contains_key("anthropic-beta"));
@@ -81,6 +82,18 @@ impl Peer {
                 }
             }
         });
+        let router = router.route(
+            "/p/claude-code/v1/models",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                assert!(protected);
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-service-token");
+                inventory
+                    .lock()
+                    .expect("catalog calls")
+                    .push(("catalog".into(), "inventory".into()));
+                Json(json!({"data":[{"id":"claude-opus-5-10"},{"id":"claude-opus-5-9"},{"id":"claude-haiku-5-5"}]}))
+            }),
+        );
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
                 .await
@@ -157,7 +170,7 @@ impl Harness {
             ..Default::default()
         };
         ModerationFallbackInput {
-            liftgate: turn.route(&self.deps),
+            liftgate: turn.route(&self.deps, &[]),
             key,
             provider_type: ProviderType::Kiro,
             endpoint: endpoint.into(),
@@ -217,6 +230,7 @@ fn allowed() -> liftgate::Turn {
 }
 
 async fn send(input: ModerationFallbackInput) -> StatusCode {
+    let original = input.original_model.clone().expect("public model");
     let response = dispatch_moderation_fallback(input).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 65536)
@@ -224,7 +238,7 @@ async fn send(input: ModerationFallbackInput) -> StatusCode {
         .expect("valid test fixture");
     if status.is_success() {
         let body: Value = serde_json::from_slice(&bytes).expect("valid test fixture");
-        assert_eq!(body["model"], "original");
+        assert_eq!(body["model"], original);
     }
     status
 }
@@ -280,6 +294,58 @@ async fn liftgate_quota_counts_retries_and_preserves_grok_on_limit() {
         assert!(denied["protocol_attempts"]
             .as_array()
             .is_none_or(Vec::is_empty));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn liftgate_catalog_requires_approval_and_shares_the_budget_with_both_protocols() {
+    use llm_access_core::store::{FamilyMapping, ModelFamily};
+    let h = Harness::new(StatusCode::OK).await;
+    liftgate::with_catalog_fixture(&h.local.url, false, async {
+        assert_eq!(send(h.input(&liftgate::Turn::default(), 0)).await, StatusCode::OK);
+        assert_eq!(h.models(), ["grok-4.7"]);
+        let calls = (0..24).map(|n| {
+            let mut input = h.input(&allowed(), n);
+            let original = if n % 2 == 0 { "claude-fable-5.2" } else { "gpt-6.1-sol" };
+            input.original_model = Some(original.into());
+            input.liftgate = allowed().route(&h.deps, &[FamilyMapping {
+                destination: liftgate::PROVIDER.into(),
+                family: ModelFamily::GptSol,
+                target: "claude-haiku-5-5".into(),
+            }]);
+            let mut body: Value = serde_json::from_slice(&input.body).expect("fixture body");
+            body["model"] = json!(original);
+            input.body = Bytes::from(body.to_string());
+            input.client_body = input.body.clone();
+            send(input)
+        });
+        for status in futures_util::future::join_all(calls).await {
+            assert_eq!(status, StatusCode::OK);
+        }
+        let models = h.models();
+        assert_eq!(models.iter().filter(|m| *m == "inventory").count(), 1);
+        assert_eq!(models.iter().filter(|m| *m == "grok-4.7").count(), 6);
+        assert_eq!(models.iter().filter(|m| m.starts_with("claude-")).count(), 19);
+        let events = h.events(30).await;
+        let reads = events
+            .iter()
+            .filter_map(|e| e["liftgate"].get("catalog_refresh"))
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["status_code"], 200);
+        assert_eq!(reads[0]["updated"], true);
+        assert!(reads[0]["started_at_ms"].is_number());
+        let mut sources = std::collections::BTreeSet::new();
+        for e in events
+            .iter()
+            .filter(|e| e["liftgate_admission"]["allowed"] == true)
+        {
+            let mapping = &e["liftgate"]["mapping"];
+            assert_eq!(mapping["model"], e["protocol_attempts"][0]["model"]);
+            sources.insert(mapping["source"].as_str().expect("mapping mode"));
+        }
+        assert_eq!(sources, std::collections::BTreeSet::from(["fixed", "instance"]));
     })
     .await;
 }

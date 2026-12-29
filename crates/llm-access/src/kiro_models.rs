@@ -14,7 +14,7 @@ use llm_access_core::store::{
     KIRO_MODEL_PROFILE_KIND_BUILTIN_OVERRIDE, KIRO_MODEL_PROFILE_KIND_CUSTOM,
 };
 use llm_access_kiro::anthropic::{
-    converter::{generation_5_model_spec, map_model, model_effort_alias},
+    converter::{decimal_claude_alias, generation_5_model_spec, map_model, model_effort_alias},
     model,
     types::ModelsResponse,
     SUPPORTED_MODEL_CATALOG,
@@ -117,7 +117,19 @@ impl KiroModelRegistry {
     }
 
     pub fn resolve(&self, model_id: &str) -> Option<ManagedKiroModel> {
-        self.inner.read().ok()?.models.get(model_id.trim()).cloned()
+        let snapshot = self.inner.read().ok()?;
+        let name = model_id.trim();
+        snapshot
+            .models
+            .get(name)
+            .or_else(|| {
+                let dotted = decimal_claude_alias(name)?;
+                snapshot
+                    .models
+                    .get(&dotted)
+                    .or_else(|| snapshot.models.get(&dotted.replace('.', "-")))
+            })
+            .cloned()
     }
 
     pub fn list(&self) -> Vec<ManagedKiroModel> {
@@ -129,12 +141,7 @@ impl KiroModelRegistry {
 
     /// Whether the id names a built-in model from the synced upstream catalog.
     pub fn is_upstream_model(&self, model_id: &str) -> bool {
-        self.inner.read().is_ok_and(|snapshot| {
-            snapshot
-                .models
-                .get(model_id.trim())
-                .is_some_and(|model| model.upstream)
-        })
+        self.resolve(model_id).is_some_and(|model| model.upstream)
     }
 
     /// Kiro upstream id for a routed model id. Synced upstream models keep
@@ -471,12 +478,21 @@ mod tests {
     fn latest_opus_and_sonnet_effort_aliases_preserve_exact_upstream_ids() {
         let registry = KiroModelRegistry::new(Vec::new(), vec![
             upstream_model("claude-opus-5.5"),
+            upstream_model("claude-opus-5.6"),
+            upstream_model("claude-sonnet-5-6"),
             upstream_model("claude-sonnet-4.7"),
             upstream_model("other-model"),
         ])
         .expect("registry");
         let public = registry.public_models_response();
-        for base in ["claude-opus-5", "claude-sonnet-5", "claude-opus-5.5", "claude-sonnet-4.7"] {
+        for base in [
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-5.5",
+            "claude-opus-5.6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-4.7",
+        ] {
             for effort in ["low", "medium", "high", "xhigh", "max"] {
                 for suffix in [effort.to_string(), format!("thinking-{effort}")] {
                     let id = format!("{base}-{suffix}");
@@ -494,12 +510,20 @@ mod tests {
     fn claude_code_version_aliases_route_only_to_discovered_exact_versions() {
         let registry = KiroModelRegistry::new(Vec::new(), vec![
             upstream_model("claude-opus-5.5"),
+            upstream_model("claude-opus-5.6"),
+            upstream_model("claude-sonnet-5-6"),
             upstream_model("claude-sonnet-4.7"),
         ])
         .expect("registry");
-        for (alias, native) in
-            [("claude-opus-5-5", "claude-opus-5.5"), ("claude-sonnet-4-7", "claude-sonnet-4.7")]
-        {
+        for (alias, native) in [
+            ("claude-opus-5-5", "claude-opus-5.5"),
+            ("claude-sonnet-4-7", "claude-sonnet-4.7"),
+            ("Opus5.6", "claude-opus-5.6"),
+            ("claude-opus-5-6", "claude-opus-5.6"),
+            ("Claude Opus 5.6", "claude-opus-5.6"),
+            ("anthropic/claude-opus5.6", "claude-opus-5.6"),
+            ("sonnet56", "claude-sonnet-5-6"),
+        ] {
             for suffix in
                 ["", "-thinking", "-low", "-medium", "-high", "-xhigh", "-max", "-thinking-high"]
             {
@@ -509,6 +533,10 @@ mod tests {
             }
             assert!(registry.resolve(&format!("{alias}-ultra")).is_none());
         }
+        assert_eq!(registry.upstream_model_id("Opus5.6[1m]").as_deref(), Some("claude-opus-5.6"));
+        assert!(KiroModelRegistry::default()
+            .upstream_model_id("Opus5.6")
+            .is_none());
         assert!(KiroModelRegistry::default()
             .resolve("claude-opus-5-5")
             .is_none());

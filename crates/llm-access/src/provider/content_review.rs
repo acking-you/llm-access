@@ -1,5 +1,8 @@
 //! Kiro content-policy adapter for the shared structured-review transport.
 
+mod handoff;
+
+use handoff::HandoffContent;
 use llm_access_core::store::AuthenticatedKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -400,8 +403,8 @@ pub(super) async fn apply_content_reviews(
 }
 
 /// A keyword miss does not approve a protected handoff. Review only if the
-/// scheduler actually reaches it. Use all managed categories without inventing
-/// a keyword match or a synthetic session ban.
+/// scheduler actually reaches it. Keep this content-only decision separate
+/// from keyword enforcement, session bans and Thinking Guard.
 pub(super) async fn review_protected_handoff(
     key: &AuthenticatedKey,
     body: &[u8],
@@ -413,11 +416,12 @@ pub(super) async fn review_protected_handoff(
     let review_id = format!("liftgate-review-{}", uuid::Uuid::new_v4());
     let mut report = json!({
         "review_id":review_id,"matched":false,"scope":"liftgate",
+        "review_policy":handoff::POLICY,
         "review_attempted":true,"review_completed":false,"upstream_allowed":false,
     });
     let review = async {
         let transcript = ReviewTranscript::content(body, body);
-        if transcript.render().trim().is_empty() {
+        if transcript.is_empty() {
             return Err("review_empty_transcript");
         }
         let config = deps
@@ -430,22 +434,16 @@ pub(super) async fn review_protected_handoff(
             .all_review_categories()
             .await
             .map_err(|_| "review_category_lookup_failed")?;
-        if definitions.is_empty() {
-            return Err("review_categories_empty");
-        }
+        let signals = handoff::content_signals(definitions)?;
+        report["review_category_count"] = json!(signals.category_definitions.len());
         let result = run_structured_review(
             StructuredReviewRequest {
                 review_id: &review_id,
                 source_key: key,
                 transcript,
-                signals: ReviewSignals {
-                    keywords: Vec::new(),
-                    categories: definitions.iter().map(|d| d.code.clone()).collect(),
-                    category_definitions: definitions,
-                    matched_context: None,
-                },
+                signals,
             },
-            &ContentReviewPolicy,
+            &HandoffContent,
             &config,
             deps,
         )
@@ -474,7 +472,7 @@ pub(super) async fn review_protected_handoff(
         Ok(decision) => {
             let allowed = decision.outcome == ContentOutcome::Allow;
             if let (Some(fields), Value::Object(details)) =
-                (report.as_object_mut(), ContentReviewPolicy.decision_diagnostics(&decision))
+                (report.as_object_mut(), HandoffContent.decision_diagnostics(&decision))
             {
                 fields.extend(details);
             }

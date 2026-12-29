@@ -70,13 +70,16 @@ pub(super) async fn before_grok(input: &mut ModerationFallbackInput) -> Option<H
         _ => return None,
     };
     let route = input.liftgate.take()?;
-    let (approved, report) = route.evaluate(&input.key, &input.client_body).await?;
+    let original = input.original_model.as_deref().unwrap_or_default();
+    let (approved, report) = route
+        .evaluate(&input.key, &input.client_body, original)
+        .await?;
     merge_routing_diagnostics_json(&mut input.usage_meta, &json!({"liftgate":report}).to_string());
     let approved = approved?;
     let target = graph::ResolvedTarget {
         target: ModerationFallbackTarget {
             provider_type: liftgate::PROVIDER.into(),
-            model: liftgate::MODEL.into(),
+            model: approved.model.clone(),
             base_url: approved.base().to_owned(),
             api_key: String::new(),
         },
@@ -88,6 +91,7 @@ pub(super) async fn before_grok(input: &mut ModerationFallbackInput) -> Option<H
             name: "Liftgate Claude Code".into(),
             service_id: None,
             requested_model: input.original_model.clone().unwrap_or_default(),
+            mapped_family: None,
             priority: 0,
             strategy: FallbackRoutingStrategy::Ordered,
             weight: 1,

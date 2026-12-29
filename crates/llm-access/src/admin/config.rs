@@ -618,8 +618,11 @@ pub(crate) fn apply_runtime_config_update(
         false,
     )?;
 
+    core_store::FamilyMapping::validate(&current.fallback_model_mappings, &fallback_services)
+        .map_err(bad_request)?;
     Ok(AdminRuntimeConfig {
         fallback_services,
+        fallback_model_mappings: current.fallback_model_mappings,
         global_request_rpm_limit,
         auth_cache_ttl_seconds,
         max_request_body_bytes,

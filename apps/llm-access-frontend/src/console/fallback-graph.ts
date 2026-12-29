@@ -348,7 +348,7 @@ export function matchingRule(
     ? rule
     : undefined;
 }
-export function previewStage(stage: RouteStage, model: string) {
+export function previewStage(stage: RouteStage, model: string, alias?: (node: RouteNode) => string | undefined) {
   const matches = stage.nodes.flatMap((node) => {
     const rule = matchingRule(node, model);
     return rule ? [{ node, rule, weight: rule.weight ?? node.weight }] : [];
@@ -377,7 +377,7 @@ export function previewStage(stage: RouteStage, model: string) {
             .filter((route) => route.enabled && route.weight > 0)
             .map(managedUpstreamModel)
             .join(" / ")
-        : (match?.rule.upstream_model ?? model),
+        : (match?.rule.upstream_model ?? (match && alias?.(node)) ?? model),
       standby:
         !!match && matches.some((peer) => peer.node.priority < node.priority),
     };

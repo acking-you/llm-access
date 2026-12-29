@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { liftgateDecision } from "./liftgate";
+import { familyLabel, sourceLabel } from "./model-families";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
 import { protocolName, protocolTarget } from "./usage-protocol";
 import { gatewayApi } from "./gateway-api";
@@ -7,6 +8,29 @@ import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, text, type JsonObject } from "./model";
 import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+
+export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
+  diagnostics: JsonObject; row: JsonObject; onOpenEvent: (id: string) => void;
+}) {
+  const handoff = liftgateDecision(diagnostics, row.error_message);
+  const graph = asObject(diagnostics.fallback_graph);
+  const mapping = handoff?.mapping;
+  return <>
+    {handoff && <div className="usage-liftgate-review">
+      <p><Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>
+      {handoff.original && handoff.mapped && mapping && <p>
+        {handoff.allowed ? "准入模型" : "计划模型（未发送）"} · {familyLabel(text(mapping.family, ""))}
+        {mapping.override ? " 自定义" : " 默认"} · <code>{handoff.original} → {handoff.mapped}</code>
+        {" · " + sourceLabel(text(mapping.source, ""))}
+      </p>}
+      {handoff.rationale && <details><summary>查看审核理由</summary><p>{handoff.rationale}</p></details>}
+      {handoff.reviewUsageId && handoff.reviewUsageId !== row.id &&
+        <button type="button" className="ghost" onClick={() => onOpenEvent(handoff.reviewUsageId)}>查看内容审核 Usage</button>}
+    </div>}
+    {typeof graph.mapped_family === "string" && <p>系列映射 · {familyLabel(graph.mapped_family)} · <code>
+      {text(graph.requested_model)} → {text(graph.upstream_model)}</code></p>}
+  </>;
+}
 
 export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
   chain: JsonObject; event: JsonObject; onOpenEvent: (id: string) => void;
@@ -68,7 +92,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
               <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
               <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
-            {handoff && <p><Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>}
+            <UsageModelDecision diagnostics={diagnostics} row={row} onOpenEvent={onOpenEvent} />
             <AccountTimeline diagnostics={diagnostics} />
             {!handoff?.limited && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}

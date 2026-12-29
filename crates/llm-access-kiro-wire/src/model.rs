@@ -12,6 +12,48 @@ pub fn model_effort_alias(model: &str) -> Option<(&str, &'static str)> {
     Some((base.strip_suffix("-thinking").unwrap_or(base), effort))
 }
 
+/// Canonicalize public decimal aliases without granting Kiro availability.
+/// Only per-account discovery may supply the actual native provider ID.
+pub fn decimal_claude_alias(model: &str) -> Option<String> {
+    if model.len() > 128 || !model.is_ascii() {
+        return None;
+    }
+    let normalized = model
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['.', '_', ' '], "-");
+    let name = normalized
+        .strip_prefix("anthropic/")
+        .or_else(|| normalized.strip_prefix("anthropic:"))
+        .unwrap_or(&normalized);
+    let name = name
+        .strip_prefix("claude")
+        .unwrap_or(name)
+        .trim_start_matches('-');
+    let name = name.strip_suffix("[1m]").unwrap_or(name);
+    let (base, effort) =
+        model_effort_alias(name).map_or((name, None), |(base, effort)| (base, Some(effort)));
+    let suffix = if let Some(effort) = effort {
+        format!("-{effort}")
+    } else if base.ends_with("-thinking") {
+        "-thinking".to_owned()
+    } else {
+        String::new()
+    };
+    let base = base.strip_suffix("-thinking").unwrap_or(base);
+    let base = base.strip_suffix("[1m]").unwrap_or(base);
+    let id = match base {
+        "opus-5-6" | "opus5-6" | "opus56" | "opus-56" | "5-6-opus" | "56-opus" => "claude-opus-5.6",
+        "sonnet-5-6" | "sonnet5-6" | "sonnet56" | "sonnet-56" | "5-6-sonnet" | "56-sonnet" => {
+            "claude-sonnet-5.6"
+        },
+        "opus-5-5" | "opus5-5" | "opus55" | "opus-55" | "5-5-opus" => "claude-opus-5.5",
+        "sonnet-5-5" | "sonnet5-5" | "sonnet55" | "sonnet-55" | "5-5-sonnet" => "claude-sonnet-5.5",
+        _ => return None,
+    };
+    Some(format!("{id}{suffix}"))
+}
+
 /// Parsed public Generation 5 model alias.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Generation5ModelSpec {
@@ -88,7 +130,10 @@ pub fn map_model(model: &str) -> Option<String> {
     if let Some(spec) = generation_5_model_spec_from_normalized(&normalized) {
         return Some(spec.canonical_kiro_model_id().to_string());
     }
-    if normalized.starts_with("claude-sonnet-5") || normalized.starts_with("claude-opus-5") {
+    if normalized.starts_with("claude-sonnet-5")
+        || normalized.starts_with("claude-opus-5")
+        || decimal_claude_alias(model).is_some()
+    {
         return None;
     }
     if normalized.contains("sonnet") {
@@ -117,11 +162,7 @@ pub fn map_model(model: &str) -> Option<String> {
 /// Returns the context window size (in tokens) for the given model.
 /// Newer long-context Kiro models get 1M; everything else defaults to 200K.
 pub fn get_context_window_size(model: &str) -> i32 {
-    let base = model_effort_alias(model).map_or(model, |(base, _)| base);
-    if matches!(
-        base.trim().to_ascii_lowercase().replace('.', "-").as_str(),
-        "claude-opus-5-5" | "claude-opus-5-5-thinking"
-    ) {
+    if decimal_claude_alias(model).is_some() {
         return 1_000_000;
     }
     match map_model(model) {
@@ -146,9 +187,18 @@ mod tests {
 
     #[test]
     fn get_context_window_size_matches_latest_kiro_model_rules() {
-        for base in ["claude-opus-5.5", "claude-opus-5-5"] {
+        for base in [
+            "claude-opus-5.5",
+            "claude-opus-5-5",
+            "Opus5.6",
+            "Claude Opus 5.6",
+            "claude-opus-5-6",
+            "Sonnet56",
+        ] {
             for suffix in ["", "-thinking", "-high", "-thinking-max"] {
-                assert_eq!(get_context_window_size(&format!("{base}{suffix}")), 1_000_000);
+                let input = format!("{base}{suffix}");
+                assert_eq!(get_context_window_size(&input), 1_000_000);
+                assert_eq!(map_model(&input), None, "do not downgrade {input}");
             }
         }
         for (family, canonical) in [("sonnet", "claude-sonnet-5"), ("opus", "claude-opus-5")] {

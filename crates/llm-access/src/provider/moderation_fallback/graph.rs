@@ -3,7 +3,8 @@
 use std::{num::NonZeroUsize, sync::LazyLock};
 
 use llm_access_core::store::{
-    FallbackNodePolicy, FallbackRoutingStrategy, FallbackServiceProtocol,
+    FallbackNodePolicy, FallbackRoutingStrategy, FallbackServiceProtocol, FamilyMapping,
+    ModelFamily,
 };
 use lru::LruCache;
 use parking_lot::Mutex;
@@ -30,6 +31,7 @@ pub(super) struct NodeContext {
     pub name: String,
     pub service_id: Option<String>,
     pub requested_model: String,
+    pub mapped_family: Option<ModelFamily>,
     pub priority: u16,
     pub strategy: FallbackRoutingStrategy,
     pub weight: u32,
@@ -66,13 +68,29 @@ pub(super) fn resolve(
         return Vec::new();
     };
     let mut result = Vec::new();
+    let family = ModelFamily::of(model);
     for stage in stages {
         let mut candidates = Vec::new();
         for node in &stage.nodes {
             let Some(rule) = node.matching_model(model) else {
                 continue;
             };
-            let target_model = rule.upstream_model.as_deref().unwrap_or(model);
+            // Explicit aliases and weighted inner transport pins are authoritative.
+            // Family rules never add a route or make a disabled node eligible.
+            let mapped = family.and_then(|family| {
+                if rule.upstream_model.is_some() || node.managed_routing.is_some() || node.provider_type == "kiro" {
+                    return None;
+                }
+                let service;
+                let destination = if let Some(id) = &node.service_id {
+                    service = format!("custom:{id}");
+                    &service
+                } else {
+                    &node.provider_type
+                };
+                FamilyMapping::find(&config.fallback_model_mappings, destination, family)
+            });
+            let target_model = rule.upstream_model.as_deref().or(mapped).unwrap_or(model);
             let (base_url, api_key, protocol) = if node.provider_type == "custom" {
                 match config
                     .fallback_services
@@ -145,6 +163,7 @@ pub(super) fn resolve(
                     name: node.name.clone(),
                     service_id: node.service_id.clone(),
                     requested_model: model.to_string(),
+                    mapped_family: mapped.and(family),
                     priority: node.priority,
                     strategy: stage.strategy,
                     weight: rule.weight.unwrap_or(node.weight),
@@ -250,6 +269,47 @@ mod tests {
     use llm_access_core::store::FallbackGraph;
 
     use super::*;
+
+    #[test]
+    fn model_family_aliases_only_affect_matching_unpinned_nodes_at_the_selected_destination() {
+        let mut key = super::super::tests::test_key();
+        key.fallback.graph = Some(serde_json::from_value(json!({"entry":"one","stages":[
+            {"id":"one","name":"First","nodes":[
+                {"id":"pinned","provider_type":"cursor","models":[{"model":"*","upstream_model":"grok-4.7"}]},
+                {"id":"managed","provider_type":"cursor","models":[{"model":"*"}]},
+                {"id":"service","provider_type":"custom","service_id":"ext","models":[{"model":"gpt-5.6-sol"}]},
+                {"id":"later","provider_type":"cursor","models":[{"model":"alias"}]}
+            ]}]})).expect("graph"));
+        key.fallback.targets.clear();
+        let config = AdminRuntimeConfig {
+            fallback_model_mappings: vec![
+                FamilyMapping {
+                    destination: "cursor".into(),
+                    family: ModelFamily::GptSol,
+                    target: "alias".into(),
+                },
+                FamilyMapping {
+                    destination: "custom:ext".into(),
+                    family: ModelFamily::GptSol,
+                    target: "local".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let targets = resolve(&config, &key, "gpt-5.6-sol");
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| t.target.model.as_str())
+                .collect::<Vec<_>>(),
+            ["grok-4.7", "alias", "local"]
+        );
+        assert_eq!(
+            targets[1].node.as_ref().expect("node").mapped_family,
+            Some(ModelFamily::GptSol)
+        );
+        assert_eq!(resolve(&config, &key, "gpt-5.6-luna")[1].target.model, "gpt-5.6-luna");
+    }
 
     #[test]
     fn aliases_never_change_later_model_eligibility_and_priority_precedes_weight() {

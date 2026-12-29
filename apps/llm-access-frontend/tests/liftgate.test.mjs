@@ -7,10 +7,26 @@ test("preview inserts one guarded handoff only for a Grok target", () => {
   assert.deepEqual(withLiftgate(steps, true), ["native", "Liftgate（审核通过）", "cursor:grok-4.7", "grok-4.6"]);
   assert.deepEqual(withLiftgate(steps, false), steps);
   assert.deepEqual(withLiftgate(["other-grok", "not-grok-5"], true), ["other-grok", "not-grok-5"]);
+  assert.deepEqual(withLiftgate(["grok-4.7"], true, "claude-opus-5-6"), ["Liftgate（审核通过） claude-opus-5-6", "grok-4.7"]);
+});
+
+test("blocked handoffs retain rationale, audit link and planned model separately from Grok", () => {
+  const report = { provider: "liftgate-claude-code", approved: false, reason: "review_blocked",
+    requested_model: "fable", model: "claude-opus-5-6", mapping: { family: "fable", override: false },
+    review: { review_model: "reviewer", review_usage_event_id: "review-1", review_policy: "liftgate_content_v1",
+      review_rationale: "example explanation" } };
+  const decision = liftgateDecision({ liftgate: report });
+  assert.equal(decision.reviewUsageId, "review-1");
+  assert.equal(decision.rationale, "example explanation");
+  assert.equal(decision.allowed, false);
+  assert.equal(decision.original, "fable");
+  assert.equal(decision.mapped, "claude-opus-5-6");
+  assert.match(decision.detail, /仅内容审核/);
+  assert.doesNotMatch(liftgateDecision({ liftgate: { ...report, review: {} } }).detail, /仅内容审核/);
 });
 
 test("Usage separates review, admission and downstream attempts", () => {
-  const report = { provider: "liftgate-claude-code", rpm: 20, approved: true, reason: "entry_approved", model: "claude-sonnet-5-5" };
+  const report = { provider: "liftgate-claude-code", rpm: 20, approved: true, reason: "entry_approved", model: "claude-sonnet-5-6" };
   assert.equal(liftgateDecision({}), null);
   assert.equal(liftgateDecision({ liftgate: report }), null);
   const accepted = liftgateDecision({ liftgate: report, liftgate_admission: { allowed: true } });

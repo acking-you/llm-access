@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { boardFixture, verifyBoard, verifyIdleBoard, verifyNarrowBoard } from "./claude-access.fixture.mjs";
+import { mappings, saveMappings, verifyMappings, verifyNarrowMappings } from "./model-mappings.fixture.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
 
 const key = {
@@ -86,7 +87,11 @@ const peer = createServer(async (req, res) => {
               { selected_account: "kiro-beta", upstream_model: model, capability: "not_listed", exit_reason: "model_not_listed" },
             ] } } },
           { id: "demo-next", provider_type: "kiro", mapped_model: "grok-4.7", status_code: 200, output_tokens: 125,
-            routing_diagnostics_json: { moderation_fallback: { target_provider: "cursor" } } },
+            routing_diagnostics_json: { moderation_fallback: { target_provider: "cursor" },
+              liftgate: { provider: "liftgate-claude-code", requested_model: model, model: "claude-opus-5-6",
+                mapping: { family: "opus", source: "instance", override: false }, approved: false, reason: "review_blocked",
+                review: { review_rationale: "测试样例命中内容分类", review_usage_event_id: "demo-pool",
+                  review_model: "gpt-5.6-sol", review_policy: "liftgate_content_v1" } } } },
         ],
       } }),
     };
@@ -97,8 +102,8 @@ const peer = createServer(async (req, res) => {
   if (path.endsWith("/review-keys")) result = { selected: { id: "review", name: "内部审核", review_opencode_key_id: null } };
   if (path.endsWith("/keys")) result = { total: 1, keys: [key] };
   if (path.endsWith("/keys/kiro-team")) result = Object.assign(key, JSON.parse(body));
-  if (path.endsWith("/fallback-services")) result = { services: [],
-    liftgate: { enabled: true, rpm: 20, window_seconds: 60, model: "claude-sonnet-5-5" } };
+  if (path.endsWith("/fallback-services")) result = mappings;
+  if (path.endsWith("/fallback-model-mappings")) result = saveMappings(body);
   if (path.endsWith("/loop")) result = { enabled: true, interval_seconds: 60, batch_limit: 20 };
   if (path.endsWith("/runs") || path.endsWith("/model-profiles")) result = [];
   if (path.endsWith("/keywords")) result = { keywords: [], stats: { loaded: true, keyword_count: 186, banned_session_count: 1, blocked_requests_total: 203, allowlist_keyword_count: 9 } };
@@ -143,8 +148,13 @@ try {
   await history.getByText("kiro-alpha").waitFor();
   await history.getByText("目录未列出").waitFor();
   await page.getByText(/回退目标 · cursor/).waitFor();
+  await page.getByText(/计划模型（未发送）/).waitFor();
+  await page.getByText("查看审核理由").click();
+  await page.getByText("测试样例命中内容分类", { exact: true }).waitFor();
   await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await shot("usage-chain");
+  await page.getByRole("button", { name: "查看内容审核 Usage" }).click();
+  await page.getByLabel("审核池路由明细").first().waitFor();
   await page.goto(address + "/usage?usage_id=demo-guard");
   await page.getByText("审核失败，返回预设回复", { exact: true }).first().waitFor();
   await page.getByText("审核调用失败", { exact: true }).first().waitFor();
@@ -215,12 +225,14 @@ try {
   await reviews.first().getByText("查看审核池 Usage ↗").click();
   await page.getByText("审核调用失败", { exact: true }).first().waitFor();
   await verifyBoard(page, address, board, shot);
+  await verifyMappings(page, address, shot);
   await page.goto(address);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByText("内部审核", { exact: true }).waitFor();
   await shot("mobile");
   await verifyNarrowBoard(page, address, shot);
+  await verifyNarrowMappings(page, address, shot);
   await page.goto(address + "/policy/review-pool");
   await page.getByText("fixture-0", { exact: true }).waitFor();
   await shot("mobile-review-pool");

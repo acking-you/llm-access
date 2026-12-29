@@ -10,8 +10,8 @@ use llm_access_core::store::{KeyReasoningEffort, KeyReasoningMode, ProviderKiroR
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            generation_5_model_spec, model_effort_alias, normalize_session_id,
-            preview_session_value, resolve_conversation_id_from_metadata,
+            decimal_claude_alias, generation_5_model_spec, model_effort_alias,
+            normalize_session_id, preview_session_value, resolve_conversation_id_from_metadata,
             resolve_root_conversation_id, ResolvedConversationId, SessionFallbackReason,
             SessionIdSource, SessionTracking,
         },
@@ -94,7 +94,10 @@ pub fn override_kiro_thinking_from_model_name(payload: &mut MessagesRequest) -> 
             || model.contains("4.8")
             || model.contains("5-5")
             || model.contains("5.5"));
-    let is_adaptive = is_high_reasoning_opus || generation_5.is_some() || alias_effort.is_some();
+    let is_adaptive = is_high_reasoning_opus
+        || generation_5.is_some()
+        || alias_effort.is_some()
+        || decimal_claude_alias(&model).is_some();
     let thinking = payload.thinking.get_or_insert(Thinking {
         thinking_type: String::new(),
         display: None,
@@ -639,6 +642,9 @@ mod thinking_override_tests {
         for base in [
             "claude-opus-5.5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5.6",
+            "Opus5.6",
             "claude-sonnet-4.7",
             "claude-opus-5",
             "claude-sonnet-5",
@@ -679,8 +685,13 @@ mod thinking_override_tests {
     }
 
     #[test]
-    fn opus_five_five_thinking_alias_uses_adaptive_mode() {
-        for model in ["claude-opus-5.5-thinking", "claude-opus-5-5-thinking"] {
+    fn decimal_claude_thinking_alias_uses_adaptive_mode() {
+        for model in [
+            "claude-opus-5.5-thinking",
+            "claude-opus-5-5-thinking",
+            "Opus5.6-thinking",
+            "claude-sonnet-5-6-thinking",
+        ] {
             let mut req = request(json!({"model":model}));
             resolve_kiro_request_thinking(
                 &mut req,

@@ -20,6 +20,8 @@ pub fn decode_runtime_config_row(row: PgRow) -> anyhow::Result<RuntimeConfigReco
     Ok(RuntimeConfigRecord {
         fallback_services: serde_json::from_str(row.get::<_, &str>("fallback_services_json"))
             .context("decode fallback services")?,
+        fallback_model_mappings: serde_json::from_str(row.get::<_, &str>("fallback_model_mappings_json"))
+            .context("decode fallback model mappings")?,
         id: row.get("id"),
         auth_cache_ttl_seconds: row.get("auth_cache_ttl_seconds"),
         max_request_body_bytes: row.get("max_request_body_bytes"),

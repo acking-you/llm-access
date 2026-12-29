@@ -384,6 +384,10 @@ fn router_with_global_limiter(
             post(admin::probe_fallback_models),
         )
         .route(
+            "/admin/llm-gateway/fallback-model-mappings",
+            post(admin::save_family_mappings).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
+        )
+        .route(
             "/admin/llm-gateway/fallback-managed-models/{provider}",
             post(admin::probe_managed_fallback_models),
         )
@@ -1696,6 +1700,66 @@ mod tests {
             .expect("body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains("Admin endpoint is local-only"));
+    }
+
+    #[tokio::test]
+    async fn router_keeps_family_mappings_private_and_rejects_invalid_or_stale_edits() {
+        use serde_json::{json, Value};
+
+        async fn request(host: &str, body: Option<Value>) -> (StatusCode, Value) {
+            let (method, path) = if body.is_some() {
+                ("POST", "/admin/llm-gateway/fallback-model-mappings")
+            } else {
+                ("GET", "/admin/llm-gateway/fallback-services")
+            };
+            let mut req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, host)
+                .header(header::CONTENT_TYPE, "application/json");
+            if host != "localhost" {
+                req = req.header("x-forwarded-for", "198.51.100.10");
+            }
+            let response = test_router()
+                .oneshot(
+                    req.body(body.map_or_else(Body::empty, |data| Body::from(data.to_string())))
+                        .expect("admin request"),
+                )
+                .await
+                .expect("admin response");
+            let status = response.status();
+            if status.is_success() {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            }
+            let bytes = to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .expect("bounded response");
+            (status, serde_json::from_slice(&bytes).expect("admin JSON"))
+        }
+
+        let rules = json!([{"destination":"liftgate-claude-code","family":"gpt-sol","target":"latest:haiku"}]);
+        let update = json!({"previous":[], "mappings":rules});
+        for body in [None, Some(update.clone())] {
+            assert_eq!(request("example.org", body).await.0, StatusCode::FORBIDDEN);
+        }
+        let (status, inventory) = request("localhost", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inventory["model_mappings"], json!([]));
+        assert_eq!(inventory["liftgate"]["catalog"]["defaults"]["fable"], "latest:opus");
+        assert_eq!(inventory["liftgate"]["content_only"], true);
+        assert_eq!(inventory["families"], json!(llm_access_core::store::ModelFamily::ALL));
+        let (status, saved) = request("localhost", Some(update.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["model_mappings"], rules);
+        let reversed = json!({"previous":rules, "mappings":[]});
+        assert_eq!(request("localhost", Some(reversed)).await.0, StatusCode::CONFLICT);
+        let mut invalid = update;
+        invalid["mappings"][0]["target"] = json!("gpt-5");
+        assert_eq!(request("localhost", Some(invalid)).await.0, StatusCode::BAD_REQUEST);
+        let (status, noop) =
+            request("localhost", Some(json!({"previous":[], "mappings":[]}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(noop, inventory);
     }
 
     #[tokio::test]

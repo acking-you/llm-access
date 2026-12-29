@@ -23,8 +23,9 @@ use llm_access_core::{
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            current_user_message_range, lower_kiro_request, map_model, validate_messages_request,
-            ConversionError, KiroRequestProfile, NormalizedRequest,
+            current_user_message_range, decimal_claude_alias, lower_kiro_request, map_model,
+            model_effort_alias, validate_messages_request, ConversionError, KiroRequestProfile,
+            NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
@@ -906,6 +907,15 @@ async fn dispatch_kiro_inner(
             &format!("Kiro model mapping configuration is invalid: {err}"),
         ));
     }
+    // Only normalize the lookup. Usage, review, family routing and responses
+    // retain the client's spelling. Explicit model mappings retain priority.
+    if !authoritative_model_profile && payload.model == requested_model {
+        if let Some(model) = managed_model.as_ref().filter(|m| m.upstream) {
+            payload.model.clone_from(&model.model_id);
+        } else if let Some(id) = decimal_claude_alias(&payload.model) {
+            payload.model = id;
+        }
+    }
     let implicit_model_effort = resolve_kiro_request_thinking(
         &mut payload,
         &requested_model,
@@ -1571,11 +1581,19 @@ async fn dispatch_kiro_inner(
         // These are catalog lookups only. Keep them separate from selections
         // so a successful lookup is never mistaken for an inference call.
         let mut checks = Vec::new();
-        let mut discovered = false;
+        // Resolve a public effort suffix only after preserving it in the
+        // request. Capability checks and cooldowns use the exact base ID.
+        let decimal = decimal_claude_alias(&effective_model);
+        let base = decimal.as_deref().map_or(effective_model.as_str(), |id| {
+            model_effort_alias(id).map_or_else(|| id.strip_suffix("-thinking").unwrap_or(id), |(base, _)| base)
+        });
+        let alternative = decimal.as_ref().map(|_| base.replace('.', "-"));
+        let mut discovered = None;
         let mut probes = 0;
         for candidate in &routes {
             if probes >= account_attempt_limit { break; }
-            if model_available(candidate,&effective_model)==Some(false) {
+            let target = alternative.as_deref().filter(|id| model_available(candidate,id)==Some(true)).unwrap_or(base);
+            if model_available(candidate,target)==Some(false) {
                 checks.push(serde_json::json!({"account":candidate.account_name,"capability":"model_cooldown"}));
                 continue;
             }
@@ -1593,34 +1611,30 @@ async fn dispatch_kiro_inner(
                 Err(_) => "route_hydration_failed",
                 Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
                     &route,
-                    route_store.as_ref(), Some(&effective_model), &rpm_limiter,
+                    route_store.as_ref(), Some(target), &rpm_limiter,
                 )
                 .await
                 {
-                    Ok(Some(catalog))
-                        if catalog
-                            .models
-                            .iter()
-                            .any(|model| model.model_id == effective_model) =>
-                    {
-                        "listed"
+                    Ok(Some(catalog)) => {
+                        discovered = catalog.models.iter().find(|m| m.model_id == target)
+                            .or_else(|| catalog.models.iter().find(|m| m.model_id == base || Some(m.model_id.as_str()) == alternative.as_deref()))
+                            .map(|model| model.model_id.clone());
+                        if discovered.is_some() { "listed" } else { "not_listed" }
                     },
-                    Ok(Some(_)) => "not_listed",
                     Ok(None) => "not_checked",
                     Err(_) => "discovery_failed",
                 },
             };
             checks.push(serde_json::json!({"account":candidate.account_name,"capability":result}));
-            if result == "listed" {
-                discovered = true;
+            if discovered.is_some() {
                 break;
             }
         }
-        merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({"kiro_catalog_discovery":{"model":effective_model,"checks":checks}}).to_string());
-        if discovered {
+        merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({"kiro_catalog_discovery":{"model":effective_model,"native_model":discovered,"checks":checks}}).to_string());
+        if let Some(id) = discovered {
             request_profile
                 .get_or_insert_with(KiroRequestProfile::default)
-                .upstream_model_id = Some(effective_model.clone());
+                .upstream_model_id = Some(id);
         }
     }
     normalized.request.clone_from(&payload);

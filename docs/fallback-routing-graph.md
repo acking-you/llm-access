@@ -33,25 +33,71 @@ behavior. Convert a list to a graph for individual permissions.
 The [review pool](kiro-review-pool.md) chooses a classifier. These node
 settings govern the separate decision to forward an original request.
 
+## Model families
+
+Use `/console/policy/model-mappings` to preview and edit rules for one
+destination at a time. Saving applies all changed destinations together.
+Each rule names one family of the original client model and one target.
+The gateway resolves a single rule, so mapping Opus to Sonnet does not
+change the Fable default. Version numbers, dates and provider prefixes
+do not require separate rules.
+
+| Destination | Default without an override | Override |
+|---|---|---|
+| Liftgate Claude Code | Opus and Fable use latest Opus. Haiku and Sonnet follow their own family. GPT and other models use latest Sonnet. | Follow a Claude family or pin a versioned Claude ID |
+| Cursor and saved custom services | Keep the requested model | Pin an exact upstream model ID |
+
+The GPT group includes general, Pro, Mini, Nano, Codex, Sol, Luna, Terra
+and Astra. On the graph, a node must already match the original request.
+An explicit alias or a managed inner route takes precedence. Native Kiro,
+ordered lists of fixed targets and model pricing settings are unchanged.
+Graph attempts retain the original model, matched family and upstream ID
+in `fallback_graph`.
+
+The private `GET /admin/llm-gateway/fallback-services` response includes
+`families`, `model_mappings` and `liftgate.catalog`. Reading this snapshot
+does not contact any upstream. Send the original array as `previous` and
+the full replacement as `mappings` to
+`POST /admin/llm-gateway/fallback-model-mappings`. A stale write returns
+HTTP 409. Removing a rule restores its default. Remove a custom service's
+rules before deleting the service.
+
 ## Protected Liftgate handoff
 
 With the service enabled, operational Kiro routing can try Liftgate Claude
 Code immediately before the first selected Grok target. Weighted, ordered
 and managed selection happens first. The chosen Grok target remains pending.
-Only the fixed local Sonnet service accepts this handoff. It uses the
-corresponding Messages or Responses protocol. The editor shows the policy
-as a read-only step. It cannot be selected as a custom service or probe.
+Only the fixed local Claude Code service accepts this handoff. It uses the
+corresponding Messages or Responses protocol. Model selection cannot
+change the service, credential, protocol or position in the chain.
 
 A completed content approval is required. A keyword miss with screening
-enabled invokes a structured content review before the handoff. Disabled
+enabled invokes a structured content review before the handoff. The
+`liftgate_content_v1` policy evaluates substantive content, including text
+inside instructions, files and tool results. Project reminders, prompt
+injection language and Thinking Guard signals alone are outside its scope.
+The entry policy still enforces its own blocks. Disabled
 screening, missing evidence, refusal, timeout or error skips Liftgate. Global
 stops and node-specific review rules still apply. Neither a content rejection
 route nor a Thinking Guard rejection route can use the protected handoff.
 
 Each physical attempt, including one possible pre-output retry on 502, 503
 or 504, consumes a slot in the same rolling 20-start, 60-second budget.
+After approval, the gateway may refresh the instance catalog once per 24
+hours per process. This read shares that budget. Both pinned IDs and family
+selectors must resolve to a listed model. Retries keep the chosen ID.
+
+Before the first successful refresh, the bundled menu offers
+`claude-opus-5-6`, `claude-sonnet-5-6` and `claude-haiku-5-5`. After a
+successful refresh the instance list is authoritative. Missing targets skip
+the node with `model_unavailable`. A failed refresh keeps the last good menu
+except for Fable, which requires a fresh listing. An incoming Fable request
+still follows Opus by default. Spellings such as `Opus5.6`, `Claude Opus 5.6`
+and `claude-opus-5-6` share one family while Usage retains the input name.
+Kiro independently checks each account's native catalog.
 The configured shared limiter fails closed. A full window skips the service
-without queuing a start. Usage includes the review under `liftgate`, the
+without queuing a start. Usage includes the review under `liftgate.review`,
+the intended selection under `liftgate.mapping`, the
 per-attempt reservation under `liftgate_admission` and physical sends in
 `protocol_attempts`. A rejected reservation has no upstream send.
 An explicit busy Claude Code instance or an unmatched tool result is recorded

@@ -229,7 +229,7 @@ pub(super) async fn dispatch(
         .as_bool()
         .unwrap_or(false);
     Box::pin(dispatch_moderation_fallback(ModerationFallbackInput {
-        liftgate: automatic.liftgate.route(&deps),
+        liftgate: automatic.liftgate.route(&deps, &config.fallback_model_mappings),
         key,
         provider_type: ProviderType::Kiro,
         endpoint: "/v1/messages".into(),

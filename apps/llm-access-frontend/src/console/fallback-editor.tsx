@@ -36,6 +36,7 @@ import {
 } from "./fallback-graph";
 import { ManagedRoutesFields } from "./fallback-managed-routes";
 import { FallbackCanvas } from "./fallback-canvas";
+import { inventoryOf, previewAlias, type MappingInventory } from "./model-families";
 import { ReviewChain, type ReviewChainState } from "./review-chain";
 import {
   Field,
@@ -71,6 +72,8 @@ export default function GraphEditor({
   );
   const [model, setModel] = useState("");
   const [services, setServices] = useState<Service[]>([]);
+  const [inventory, setInventory] = useState<MappingInventory | null>(null);
+  const alias = previewAlias(inventory, model);
   const [servicesLoaded, setServicesLoaded] = useState(false);
   const [error, setError] = useState("");
   const [serviceDraft, setServiceDraft] = useState<Service | null>(null);
@@ -155,6 +158,7 @@ export default function GraphEditor({
           revision === catalogRevision.current
         ) {
           setServices(asArray(result.services) as unknown as Service[]);
+          setInventory(inventoryOf(result));
           setServicesLoaded(true);
         }
       })
@@ -282,6 +286,7 @@ export default function GraphEditor({
       // A delayed initial GET must not overwrite this newer saved catalog.
       catalogRevision.current += 1;
       setServices(asArray(result.services) as unknown as Service[]);
+      setInventory(inventoryOf(result));
       setServicesLoaded(true);
       discoveryAbort.current?.abort();
       discoveryRequest.current += 1;
@@ -487,6 +492,7 @@ export default function GraphEditor({
         <div className="fb-body">
           <FallbackCanvas
             entryLabel="Kiro API"
+            alias={alias}
             graph={graph}
             model={model}
             selected={selected}
@@ -1144,6 +1150,7 @@ export default function GraphEditor({
                               {node.managed_routing
                                 ? "由节点内路由选择"
                                 : (matchingRule(node, model)?.upstream_model ??
+                                  alias(node) ??
                                   model)}
                               。
                             </p>

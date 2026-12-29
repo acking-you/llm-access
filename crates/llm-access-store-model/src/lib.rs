@@ -148,6 +148,9 @@ pub struct RuntimeConfigRecord {
     /// dispatch.
     #[serde(default, serialize_with = "serialize_fallback_services")]
     pub fallback_services: Vec<core_store::FallbackService>,
+    /// Model family aliases owned by the fallback administration API.
+    #[serde(default)]
+    pub fallback_model_mappings: Vec<core_store::FamilyMapping>,
     /// Singleton id.
     pub id: String,
     /// Auth cache TTL in seconds.
@@ -431,6 +434,7 @@ impl Default for RuntimeConfigRecord {
     fn default() -> Self {
         Self {
             fallback_services: Vec::new(),
+            fallback_model_mappings: Vec::new(),
             id: "default".to_string(),
             auth_cache_ttl_seconds: core_store::DEFAULT_AUTH_CACHE_TTL_SECONDS as i64,
             max_request_body_bytes: core_store::DEFAULT_MAX_REQUEST_BODY_BYTES as i64,
@@ -530,6 +534,7 @@ impl RuntimeConfigRecord {
     pub fn to_admin_runtime_config(&self) -> AdminRuntimeConfig {
         AdminRuntimeConfig {
             fallback_services: self.fallback_services.clone(),
+            fallback_model_mappings: self.fallback_model_mappings.clone(),
             auth_cache_ttl_seconds: self.auth_cache_ttl_seconds as u64,
             max_request_body_bytes: self.max_request_body_bytes as u64,
             global_request_rpm_limit: self.global_request_rpm_limit as u64,
@@ -617,6 +622,8 @@ impl RuntimeConfigRecord {
     /// Apply the admin-visible config fields and preserve internal-only fields.
     pub fn apply_admin_runtime_config(&mut self, config: &AdminRuntimeConfig) {
         self.fallback_services = config.fallback_services.clone();
+        self.fallback_model_mappings
+            .clone_from(&config.fallback_model_mappings);
         self.id = "default".to_string();
         self.auth_cache_ttl_seconds = config.auth_cache_ttl_seconds as i64;
         self.max_request_body_bytes = config.max_request_body_bytes as i64;

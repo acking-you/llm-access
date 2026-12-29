@@ -3,6 +3,71 @@ use serde_json::json;
 
 use super::*;
 
+fn inventory(config: &core_store::AdminRuntimeConfig) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({
+            "services":config.fallback_services,
+            "liftgate":crate::provider::liftgate::policy(),
+            "families":core_store::ModelFamily::ALL,
+            "model_mappings":config.fallback_model_mappings,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MappingUpdate {
+    previous: Vec<core_store::FamilyMapping>,
+    mappings: Vec<core_store::FamilyMapping>,
+}
+
+pub(crate) async fn save_family_mappings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(update): Json<MappingUpdate>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let _guard = config::RUNTIME_CONFIG_UPDATE_LOCK.lock().await;
+    let mut config = match state.admin_config_store.get_admin_runtime_config().await {
+        Ok(config) => config,
+        Err(_) => return internal_error("Failed to load model mappings").into_response(),
+    };
+    if config.fallback_model_mappings != update.previous {
+        return conflict("Model mappings changed. Reload before saving.").into_response();
+    }
+    if let Err(message) =
+        core_store::FamilyMapping::validate(&update.mappings, &config.fallback_services)
+    {
+        return bad_request(message).into_response();
+    }
+    if update.mappings.iter().any(|rule| {
+        rule.destination == core_store::LIFTGATE_DESTINATION
+            && !update.previous.contains(rule)
+            && !crate::provider::liftgate::target_supported(&rule.target)
+    }) {
+        return bad_request(
+            "The selected model is unavailable in the Liftgate Claude Code catalog.",
+        )
+        .into_response();
+    }
+    if config.fallback_model_mappings == update.mappings {
+        return inventory(&config);
+    }
+    config.fallback_model_mappings = update.mappings;
+    match state
+        .admin_config_store
+        .update_admin_runtime_config(config)
+        .await
+    {
+        Ok(saved) => inventory(&saved),
+        Err(_) => internal_error("Failed to save model mappings").into_response(),
+    }
+}
+
 pub(crate) async fn list_fallback_services(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -11,11 +76,7 @@ pub(crate) async fn list_fallback_services(
         return response.into_response();
     }
     match state.admin_config_store.get_admin_runtime_config().await {
-        Ok(config) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"services":config.fallback_services,"liftgate":crate::provider::liftgate::policy()})),
-        )
-            .into_response(),
+        Ok(config) => inventory(&config),
         Err(_) => internal_error("Failed to load fallback services").into_response(),
     }
 }
@@ -55,11 +116,7 @@ pub(crate) async fn save_fallback_service(
         .update_admin_runtime_config(config)
         .await
     {
-        Ok(config) => (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"services":config.fallback_services,"liftgate":crate::provider::liftgate::policy()})),
-        )
-            .into_response(),
+        Ok(config) => inventory(&config),
         Err(_) => internal_error("Failed to save fallback service").into_response(),
     }
 }

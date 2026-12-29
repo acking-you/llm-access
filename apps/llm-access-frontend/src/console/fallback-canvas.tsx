@@ -17,6 +17,7 @@ interface CanvasProps {
   entryLabel?: string;
   graph: RouteGraph;
   model: string;
+  alias?: (node: RouteNode) => string | undefined;
   selected: string;
   stageSelection: string;
   connectFrom: string | null;
@@ -32,6 +33,7 @@ export function FallbackCanvas({
   entryLabel = "Kiro API",
   graph,
   model,
+  alias,
   selected,
   stageSelection,
   connectFrom,
@@ -151,7 +153,7 @@ export function FallbackCanvas({
           />
         </div>
         {visibleStages.map((stage, stageIndex) => {
-          const preview = previewStage(stage, model);
+          const preview = previewStage(stage, model, alias);
           const detached = !ordered.includes(stage);
           return (
             <section

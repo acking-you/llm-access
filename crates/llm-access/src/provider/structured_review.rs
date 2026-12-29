@@ -94,6 +94,10 @@ pub(super) struct ReviewTranscript {
 }
 
 impl ReviewTranscript {
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(super) fn latest_user(text: &str) -> Self {
         Self {
             entries: non_empty_entry(ReviewEntryKind::User, text)

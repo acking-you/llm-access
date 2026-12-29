@@ -142,6 +142,12 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
         &[],
     )
     .expect("normalize");
+    let mapping = llm_access_core::store::FamilyMapping {
+        destination: llm_access_core::store::LIFTGATE_DESTINATION.into(),
+        family: llm_access_core::store::ModelFamily::Fable,
+        target: "latest:opus".into(),
+    };
+    config.fallback_model_mappings = vec![mapping.clone()];
     repo.update_admin_runtime_config(config.clone())
         .await
         .expect("save catalog");
@@ -200,6 +206,7 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
         .await
         .expect("config reload");
     assert_eq!(saved.fallback_services[0].api_key, "test-service-secret");
+    assert_eq!(saved.fallback_model_mappings.as_slice(), std::slice::from_ref(&mapping));
     assert!(!serde_json::to_string(&saved)
         .expect("valid test fixture")
         .contains("test-service-secret"));
@@ -209,6 +216,7 @@ async fn fallback_graph_and_service_credentials_survive_storage_cache_and_restar
     let decoded: crate::records::RuntimeConfigRecord =
         serde_json::from_slice(&encoded).expect("valid test fixture");
     assert_eq!(decoded.fallback_services[0].api_key, "test-service-secret");
+    assert_eq!(decoded.fallback_model_mappings, [mapping]);
 }
 
 
