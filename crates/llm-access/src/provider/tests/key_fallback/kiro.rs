@@ -300,6 +300,13 @@ async fn exercise_with_targets(
         .collect();
     let events = store.usage_events.lock().expect("usage").clone();
     if matches!(fault, Fault::Refusal | Fault::LateRefusal | Fault::RefusalAfterToolResult) {
+        let attempts = request_attempts(&events[0]);
+        let sends = attempts[0]["routing_diagnostics_json"]["protocol_attempts"]
+            .as_array()
+            .expect("native sends");
+        assert_eq!(sends.len(), 1, "{fault:?} stream={stream} sends={sends:?}");
+        assert_eq!(sends[0]["protocol"], "kiro_generate");
+        assert_eq!(sends[0]["status_code"], 200, "HTTP success with a refusal in the body");
         assert!(store
             .moderation_records
             .lock()
@@ -406,7 +413,12 @@ async fn kiro_tool_continuation_refusal_stays_in_the_native_pool() {
         assert!(calls.is_empty());
         assert!(body.contains(r#""stop_reason":"refusal""#), "{body}");
         assert_eq!(events[0].status_code, 403);
-        assert_eq!(request_attempts(&events[0]).len(), 1);
+        let attempts = request_attempts(&events[0]);
+        assert_eq!(attempts.len(), 1);
+        if stream {
+            assert_eq!(attempts[0]["credit_usage"], "0.25");
+            assert_eq!(attempts[0]["output_tokens"], 2);
+        }
     }
 }
 
@@ -931,6 +943,23 @@ async fn kiro_graph_orders_external_native_external_and_preserves_billing() {
         vec![503, 502, 200]
     );
     assert_eq!(native_calls.load(Ordering::SeqCst), 3);
+    for (index, (protocol, count)) in
+        [("anthropic_messages", 1), ("kiro_generate", 3), ("anthropic_messages", 1)]
+            .into_iter()
+            .enumerate()
+    {
+        let layer = &attempts[index];
+        assert_eq!(layer["upstream_protocol"], protocol);
+        let sends = layer["routing_diagnostics_json"]["protocol_attempts"]
+            .as_array()
+            .expect("physical requests");
+        assert_eq!(sends.len(), count);
+        for (offset, send) in sends.iter().enumerate() {
+            assert_eq!(send["protocol"], protocol);
+            assert_eq!(send["attempt"], offset + 1);
+            assert_eq!(send["status_code"], layer["status_code"]);
+        }
+    }
     assert_eq!(calls.lock().expect("calls").len(), 2);
     assert_eq!(attempts[2]["billable_tokens"], 36, "Kiro fallback pricing is unchanged");
     assert_eq!(attempts[2]["credit_usage_missing"], true);

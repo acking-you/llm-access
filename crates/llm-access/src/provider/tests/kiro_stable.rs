@@ -277,17 +277,15 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                     .as_object_mut()
                     .expect("request object")
                     .extend(input.as_object().expect("controls object").clone());
-                let mut state = super::super::ProviderState::new(
-                    Arc::new(RecordingControlStore {
+                let store = Arc::new(RecordingControlStore {
                         reasoning_mode: if legacy_max {
                             llm_access_core::store::KeyReasoningMode::Default
                         } else {
                             llm_access_core::store::KeyReasoningMode::Cap
                         },
                         ..Default::default()
-                    }),
-                    static_kiro_route_store(),
-                );
+                    });
+                let mut state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
                 state.set_kiro_model_registry(registry.clone());
                 let response = super::super::provider_entry(
                     state,
@@ -305,14 +303,55 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                     .await
                     .expect("response bytes");
                 let body = String::from_utf8(body.to_vec()).expect("UTF-8 response");
-                outcomes.push((stream, status, body));
+                wait_for_usage_event_count(&store, 1).await;
+                let usage = store.usage_events.lock().expect("events");
+                let details: Value = serde_json::from_str(usage[0].routing_diagnostics_json.as_deref().expect("diagnostics")).expect("JSON");
+                outcomes.push((stream, status, body, details, false));
             }
+        }
+        for stream in [false, true] {
+            let store = Arc::new(RecordingControlStore::default());
+            let mut state = super::super::ProviderState::new(store.clone(), static_kiro_route_store());
+            state.set_kiro_model_registry(registry.clone());
+            let client_body = json!({
+                "model":"claude-opus-5.5","instructions":"Answer concisely.",
+                "input":"Hello", "store":false, "stream":stream, "max_output_tokens":128,
+            }).to_string();
+            let response = super::super::provider_entry(
+                state, Request::post("/v1/responses")
+                    .header("x-api-key", "valid-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(client_body.clone())).expect("Responses client"),
+            ).await;
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024).await.expect("body");
+            let body = String::from_utf8(bytes.to_vec()).expect("UTF-8");
+            wait_for_usage_event_count(&store,1).await;
+            let usage = store.usage_events.lock().expect("events");
+            assert_eq!(usage.len(),1, "{status} {body}");
+            assert_eq!(usage[0].endpoint,"/v1/responses");
+            assert_eq!(usage[0].request_body_bytes,Some(client_body.len() as i64));
+            let details = serde_json::from_str(usage[0].routing_diagnostics_json.as_deref().expect("diagnostics")).expect("JSON");
+            outcomes.push((stream, status, body, details, true));
         }
         std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
         std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
         server.abort();
-        for (stream, status, body) in outcomes {
+        for (stream, status, body, diagnostics, responses_client) in outcomes {
+            let protocol = if use_responses { "kiro_responses" } else { "kiro_generate" };
+            let path = if use_responses { "/v1/responses" } else { "/generateAssistantResponse" };
+            assert_eq!(diagnostics["client_protocol"], if responses_client { "openai_responses" } else { "anthropic_messages" });
+            assert_eq!(diagnostics["upstream_protocol"], protocol);
+            let sends = diagnostics["protocol_attempts"].as_array().expect("sends");
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0]["protocol"], protocol);
+            assert_eq!(sends[0]["endpoint"], path);
+            assert_eq!(sends[0]["model"], "claude-opus-5.5");
+            assert_eq!(sends[0]["status_code"], 200);
+            assert_eq!(sends[0]["outcome"], "headers_received");
+            assert_eq!(sends[0]["account_name"], diagnostics["kiro_cache_routing"]["selected_account"]);
+            assert_eq!(diagnostics["kiro_cache_routing"]["attempts"][0]["protocol_attempt_ids"], json!([1]));
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -320,13 +359,25 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             );
             assert!(body.contains("stable answer"), "{body}");
             if stream {
-                assert!(body.contains("message_stop"), "{body}");
+                assert!(body.contains(if responses_client { "response.completed" } else { "message_stop" }), "{body}");
             }
         }
         let calls = captured.lock().expect("calls");
-        assert_eq!(calls.len(), 6);
+        assert_eq!(calls.len(), 8);
+        for (path, _, body) in &calls[6..] {
+            if use_responses {
+                assert_eq!(path, "/v1/responses");
+                assert_eq!(body["instructions"], "Answer concisely.");
+                assert!(body.get("conversationState").is_none());
+            } else {
+                assert_eq!(path, "/generateAssistantResponse");
+                assert_eq!(body["systemPrompt"], "Answer concisely.");
+                assert!(body.get("input").is_none());
+            }
+        }
         for ((path, headers, body), display) in calls
             .iter()
+            .take(6)
             .zip(["omitted", "summarized", "updates"].into_iter().cycle())
         {
             let effort = match display {

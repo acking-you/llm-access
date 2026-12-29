@@ -87,6 +87,9 @@ export function requestChainRole(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
   const chain = object(diagnostics.request_chain);
   if (!chain.chain_id) return "";
+  if (chain.record_kind === "request" && Array.isArray(chain.attempts)) {
+    return chain.attempts.length > 1 ? `整条请求 · ${chain.attempts.length} 层路由` : "整条请求";
+  }
   if (["kiro_key_fallback_provider", "moderation_fallback_provider"].includes(String(diagnostics.special_request_type))) return "独立模型链 · Provider 内部调用";
   const fallback = object(diagnostics.moderation_fallback_chain);
   return typeof fallback.attempt === "number" ? `独立模型链 · 第 ${fallback.attempt} 个目标` : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 主链尝试" : "主链尝试";
@@ -153,6 +156,7 @@ export function accountTimeline(diagnostics: JsonObject) {
         : row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),
       code: typeof row.status_code === "number" ? row.status_code : null,
       decision: value("decision"), affinity: value("fallback_reason"),
+      sendIds: Array.isArray(row.protocol_attempt_ids) ? row.protocol_attempt_ids.filter(id => typeof id === "number" && Number.isSafeInteger(id) && id > 0) : [],
     };
   });
 }

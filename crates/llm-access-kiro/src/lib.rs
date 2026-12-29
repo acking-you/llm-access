@@ -14,7 +14,9 @@ pub mod anthropic;
 )]
 pub mod config;
 
+pub mod inference;
 pub mod request_limits;
+pub use llm_access_kiro_ir as canonical;
 
 pub mod budget_compaction;
 #[allow(

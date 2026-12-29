@@ -9,7 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, Context};
 use axum::{
     body::{to_bytes, Body, Bytes},
     http::{header, HeaderMap, Method, Request, StatusCode},
@@ -24,20 +23,19 @@ use llm_access_core::{
 use llm_access_kiro::{
     anthropic::{
         converter::{
-            convert_kiro_conversation, current_user_message_range, map_model,
-            validate_messages_request, ConversionError, KiroRequestProfile, NormalizedRequest,
+            current_user_message_range, lower_kiro_request, map_model, validate_messages_request,
+            ConversionError, KiroRequestProfile, NormalizedRequest,
         },
         stream::{anthropic_usage_json, KiroRuntimeFailure},
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
     },
     cache_sim::AnchorTokenCounts,
+    canonical::{generate, Compiled, Conversation, Edit, EffectiveRequest, Protocol},
     mcp::MCP_INVOKE_PATH,
-    parser::decoder::EventStreamDecoder,
     request_limits::{input_content_chars, MAX_INPUT_CONTENT_CHARS},
     scheduler::KiroRequestScheduler,
     token,
-    wire::KiroRequest,
 };
 
 use super::{
@@ -48,7 +46,7 @@ use super::{
     client::provider_client,
     content_review::{apply_content_reviews, ContentGate, ContentReviewInput},
     errors::{
-        anthropic_json_error_body, kiro_chunk_contains_content_length_exceeded,
+        anthropic_json_error_body, kiro_events_contain_content_length_exceeded,
         kiro_input_content_too_long_message, kiro_proactive_compact_message,
         kiro_proactive_compact_response, kiro_prompt_too_long_message,
         kiro_prompt_too_long_response_for_body, kiro_rate_limit_cooldown,
@@ -74,7 +72,7 @@ use super::{
     kiro_media::{resolve_kiro_remote_media_sources, strip_kiro_remote_media_sources},
     kiro_model::{
         apply_kiro_model_mapping, apply_kiro_session_envelope, build_kiro_cache_context,
-        decode_kiro_events_from_bytes, kiro_affinity_session_id, resolve_kiro_request_thinking,
+        kiro_affinity_session_id, resolve_kiro_request_thinking,
     },
     kiro_protocol::{
         add_kiro_mcp_headers, add_kiro_upstream_headers, normalized_kiro_messages_path,
@@ -198,7 +196,7 @@ const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 2;
 
 pub(super) enum PreparedKiroMessagesResponse {
     Stream(KiroPeekedStream),
-    NonStream(reqwest::Response),
+    NonStream(super::kiro_responses::BufferedTurn),
 }
 
 struct KiroReviewFallbackInput<'a> {
@@ -366,6 +364,7 @@ fn compact_native_kiro_request(
     capabilities: &super::kiro_capabilities::KiroRuntimeCapabilities,
     compact_trigger: u64,
     model: &str,
+    edits: &mut Vec<Edit>,
 ) -> Result<serde_json::Value, String> {
     use llm_access_kiro::budget_compaction::{compact, Budget};
     let started = Instant::now();
@@ -395,7 +394,7 @@ fn compact_native_kiro_request(
     if compact_trigger > 0 && !request_is_compaction_summary(payload) {
         input_tokens = input_tokens.min(compact_trigger.saturating_sub(1));
     }
-    let report = compact(
+    let mut report = compact(
         state,
         system_prompt,
         Budget {
@@ -404,6 +403,7 @@ fn compact_native_kiro_request(
         },
         model,
     )?;
+    *edits = std::mem::take(&mut report.edits);
     let mut value = serde_json::to_value(report).expect("compaction diagnostics serialize");
     value["model"] = model.into();
     value["context_window_tokens"] = window.into();
@@ -467,7 +467,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             .get_or_insert_with(KiroRequestProfile::default)
             .upstream_model_id = plan.model_registry.upstream_model_id(&model);
     }
-    let conversion = convert_kiro_conversation(
+    let conversion = lower_kiro_request(
         normalized,
         route.request_validation_enabled,
         plan.resolved_session.clone(),
@@ -475,11 +475,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     )
     .map_err(|err| format!("configured Kiro policy fallback model cannot be converted: {err}"))?;
 
-    let upstream_model_id = &conversion
-        .conversation_state
-        .current_message
-        .user_input_message
-        .model_id;
+    let upstream_model_id = &conversion.canonical.model;
     let capabilities =
         resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id).await?;
     if capabilities.catalog_available && capabilities.model.is_none() {
@@ -488,22 +484,26 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
              account"
         ));
     }
-    let mut conversation_state = conversion
-        .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
-    let (payload, additional_model_request_fields) = capabilities
+    let (payload, mut execution) = capabilities
         .prepare_reasoning(
             &payload,
             plan.implicit_model_effort.as_deref(),
-            &mut conversation_state.current_message.user_input_message,
+            conversion.canonical.clone(),
         )
         .map_err(|message| {
             format!("configured Kiro policy fallback effort is invalid: {message}")
         })?;
+    let mut conversation_state = generate::project(
+        &execution.conversation,
+        execution.system_field,
+        execution.thinking_prefix.as_deref(),
+    );
+    let system_prompt = execution
+        .system_field
+        .then_some(conversion.canonical.instructions.as_deref())
+        .flatten();
     let compacted_input_tokens = if plan.context_compaction_enabled {
-        let system_prompt = capabilities
-            .system_prompt_field_enabled
-            .then_some(conversion.system_prompt.as_deref())
-            .flatten();
+        let mut edits = Vec::new();
         let report = compact_native_kiro_request(
             &mut conversation_state,
             system_prompt,
@@ -511,7 +511,9 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             &capabilities,
             route.compact_trigger_tokens,
             &model,
+            &mut edits,
         )?;
+        execution.apply_budget(edits);
         let failed = report["outcome"] == "cannot_fit";
         let count = report["after"]["estimated_input_tokens"]
             .as_u64()
@@ -533,10 +535,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         route,
         &conversation_state,
         cache_simulator,
-        capabilities
-            .system_prompt_field_enabled
-            .then_some(conversion.system_prompt.as_deref())
-            .flatten(),
+        system_prompt,
     )
     .map_err(|err| format!("Kiro cache configuration is invalid: {err}"))?;
     cache_ctx.credit_floor_burst = usage_meta
@@ -558,18 +557,10 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .len();
     super::kiro_model::record_kiro_reasoning_fields(
         &payload,
-        additional_model_request_fields.as_ref(),
+        &execution,
         usage_meta,
     );
-    let request_body = serde_json::to_vec(&KiroRequest {
-        conversation_state,
-        profile_arn: route.profile_arn.clone(),
-        additional_model_request_fields,
-        system_prompt: capabilities
-            .system_prompt_field_enabled
-            .then(|| conversion.system_prompt.clone())
-            .flatten(),
-    })
+    let request_body = execution.compile(route.profile_arn.as_deref())
     .map_err(|_| "failed to encode Kiro policy fallback request".to_string())?;
     let thinking_enabled = payload
         .thinking
@@ -586,7 +577,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         source_upstream_model: plan.source_upstream_model.clone(),
         configured_model: plan.configured_model.clone(),
         model,
-        upstream_request_body: Bytes::from(request_body),
+        upstream_request_body: request_body,
         cache_ctx,
         thinking_enabled,
         hidden_thinking_enabled,
@@ -761,6 +752,7 @@ async fn dispatch_kiro_inner(
     .await
     .with_request_activity(Arc::clone(&request_activity), &key.key_id);
     if let Some(automatic) = &automatic {
+        usage_meta.protocol_trace = automatic.protocol_trace.at(automatic.chain.attempt);
         usage_meta.kiro_level_retries = automatic.kiro_level_retries.clone();
         merge_routing_diagnostics_json(&mut usage_meta, &automatic.diagnostics.to_string());
         merge_routing_diagnostics_json(
@@ -1618,7 +1610,7 @@ async fn dispatch_kiro_inner(
         }
     }
     normalized.request.clone_from(&payload);
-    let conversion = match convert_kiro_conversation(
+    let conversion = match lower_kiro_request(
         normalized,
         routes[0].request_validation_enabled,
         resolved_session.clone(),
@@ -1709,11 +1701,7 @@ async fn dispatch_kiro_inner(
             context_compaction_enabled: key.kiro_context_compaction_enabled,
             implicit_model_effort: implicit_model_effort.clone(),
             source_model: effective_model.clone(),
-            source_upstream_model: conversion
-                .conversation_state
-                .current_message
-                .user_input_message
-                .model_id
+            source_upstream_model: conversion.canonical.model
                 .clone(),
             configured_model: routes[0].policy_fallback_model.trim().to_string(),
             payload: payload.clone(),
@@ -1730,12 +1718,7 @@ async fn dispatch_kiro_inner(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
-    let upstream_model_id = conversion
-        .conversation_state
-        .current_message
-        .user_input_message
-        .model_id
-        .clone();
+    let upstream_model_id = conversion.canonical.model.clone();
     let key_permit = match super::request_fallback::kiro::admit(
         &key,
         &routes[0],
@@ -1781,6 +1764,7 @@ async fn dispatch_kiro_inner(
     }
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
+    let cache_hints = super::kiro_cache_routing::CacheHints::from_canonical(&conversion.canonical);
     let mut capability_failures = Vec::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
     if kiro_session_affinity
@@ -1867,7 +1851,7 @@ async fn dispatch_kiro_inner(
                 routes: &routes,
                 failed: &failed_accounts,
                 groups: Some(preferred),
-                conversion: Some(&conversion),
+                conversion: Some(&cache_hints),
                 auxiliary: false,
             },
             &mut usage_meta,
@@ -2090,13 +2074,11 @@ async fn dispatch_kiro_inner(
             route.stream_idle_timeout_ms,
             capabilities.stream_idle_watchdog_enabled,
         );
-        let mut conversation_state = conversion
-            .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
-        let (prepared_payload, additional_model_request_fields) = match capabilities
+        let (prepared_payload, mut execution) = match capabilities
             .prepare_reasoning(
                 &payload,
                 implicit_model_effort.as_deref(),
-                &mut conversation_state.current_message.user_input_message,
+                conversion.canonical.clone(),
             ) {
             Ok(effort) => effort,
             Err(message) => {
@@ -2125,11 +2107,17 @@ async fn dispatch_kiro_inner(
         // advertised token window. Check the final converted request, including
         // tool results, before cache projection or any generation/auth-refresh
         // call. Unlike proactive compaction this also applies to summary calls.
-        let system_prompt = capabilities
-            .system_prompt_field_enabled
-            .then_some(conversion.system_prompt.as_deref())
+        let mut conversation_state = generate::project(
+            &execution.conversation,
+            execution.system_field,
+            execution.thinking_prefix.as_deref(),
+        );
+        let system_prompt = execution
+            .system_field
+            .then_some(conversion.canonical.instructions.as_deref())
             .flatten();
         let request_input_tokens = if key.kiro_context_compaction_enabled {
+            let mut edits = Vec::new();
             let report = match compact_native_kiro_request(
                 &mut conversation_state,
                 system_prompt,
@@ -2137,8 +2125,9 @@ async fn dispatch_kiro_inner(
                 &capabilities,
                 route.compact_trigger_tokens,
                 &effective_model,
+                &mut edits,
             ) {
-                Ok(report) => report,
+                Ok(report) => { execution.apply_budget(edits); report },
                 Err(message) => {
                     let status = StatusCode::BAD_REQUEST;
                     record_kiro_pre_dispatch_failure_response(
@@ -2342,18 +2331,10 @@ async fn dispatch_kiro_inner(
         }
         super::kiro_model::record_kiro_reasoning_fields(
             &prepared_payload,
-            additional_model_request_fields.as_ref(),
+            &execution,
             &mut usage_meta,
         );
-        let request_body = match serde_json::to_vec(&KiroRequest {
-            conversation_state,
-            profile_arn: route.profile_arn.clone(),
-            additional_model_request_fields,
-            system_prompt: capabilities
-                .system_prompt_field_enabled
-                .then(|| conversion.system_prompt.clone())
-                .flatten(),
-        }) {
+        let request_body = match execution.compile(route.profile_arn.as_deref()) {
             Ok(body) => body,
             Err(_) => {
                 record_kiro_pre_dispatch_failure_response(
@@ -2701,7 +2682,7 @@ async fn dispatch_kiro_inner(
             route_store,
             rpm_limiter,
             upstream_url,
-            upstream_request_body: Bytes::from(request_body),
+            upstream_request_body: request_body,
             cache_ctx,
             policy_fallback: policy_fallback.clone(),
             control_store,
@@ -3146,13 +3127,12 @@ async fn build_kiro_websearch_response(input: WebsearchResponseInput) -> Respons
 }
 async fn peek_kiro_stream(
     response: reqwest::Response,
+    protocol: Protocol,
     stream_idle_timeout_ms: u64,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<KiroPeekedStream, KiroStreamPeekError> {
     let status = response.status();
-    let mut body_stream = response.bytes_stream();
-    let mut buffered_prefix = Vec::new();
-    let mut decoder = EventStreamDecoder::new();
+    let mut body_stream = super::kiro_responses::events(response, protocol);
     let started_at = tokio::time::Instant::now();
     let watchdog_enabled = stream_idle_timeout_ms > 0;
     let stream_idle_timeout = if watchdog_enabled {
@@ -3161,7 +3141,7 @@ async fn peek_kiro_stream(
         Duration::ZERO
     };
     // Do not hold the downstream HTTP response open while waiting for a
-    // complete AWS EventStream frame. A short inspection window preserves
+    // complete inference event. A short inspection window preserves
     // pre-response refusal/error handling for routes whose idle budget is at
     // most one second; normal 300-second routes hand the body to the relay
     // after at most one second so SSE keep-alives can reach the client.
@@ -3172,63 +3152,43 @@ async fn peek_kiro_stream(
         .kiro_level_retries
         .first_output_deadline()
         .map_or(prefetch_deadline, |deadline| deadline.min(prefetch_deadline));
-    loop {
-        let chunk_result = match tokio::time::timeout_at(deadline, body_stream.next()).await {
-            Ok(Some(chunk_result)) => chunk_result,
-            Ok(None) => {
-                return if buffered_prefix.is_empty() {
-                    Err(KiroStreamPeekError::Empty)
-                } else {
-                    Err(KiroStreamPeekError::Incomplete)
-                };
-            },
-            Err(_)
-                if deadline < prefetch_deadline
-                    || !watchdog_enabled
-                    || stream_idle_timeout > PREFETCH_GRACE =>
-            {
-                return Ok(KiroPeekedStream {
-                    status,
-                    buffered_prefix: Bytes::from(buffered_prefix),
-                    remaining: body_stream.boxed(),
-                    idle_wait_remaining: stream_idle_timeout.saturating_sub(started_at.elapsed()),
-                    prefetched_complete_frame: false,
-                });
-            },
-            Err(_) => return Err(KiroStreamPeekError::TokenIdleTimeout),
-        };
-        match chunk_result {
-            Ok(chunk) if !chunk.is_empty() => {
-                decoder
-                    .feed(&chunk)
-                    .map_err(|err| KiroStreamPeekError::Decode(err.to_string()))?;
-                buffered_prefix.extend_from_slice(chunk.as_ref());
-                let mut decoded_frame = false;
-                for frame in decoder.decode_iter() {
-                    frame.map_err(|err| KiroStreamPeekError::Decode(err.to_string()))?;
-                    decoded_frame = true;
-                }
-                if decoded_frame {
-                    usage_meta.mark_first_kiro_frame();
-                    return Ok(KiroPeekedStream {
-                        status,
-                        buffered_prefix: Bytes::from(buffered_prefix),
-                        remaining: body_stream.boxed(),
-                        idle_wait_remaining: stream_idle_timeout,
-                        prefetched_complete_frame: true,
-                    });
-                }
-            },
-            Ok(_) => continue,
-            Err(err) => return Err(KiroStreamPeekError::Read(err)),
-        }
-    }
+    let prefetched = match tokio::time::timeout_at(deadline, body_stream.next()).await {
+        Ok(Some(Ok(batch))) => {
+            usage_meta.mark_first_kiro_frame();
+            batch
+        },
+        Ok(Some(Err(error))) => {
+            return Err(match error.downcast::<reqwest::Error>() {
+                Ok(error) => KiroStreamPeekError::Read(error),
+                Err(error) => KiroStreamPeekError::Decode(error.to_string()),
+            });
+        },
+        Ok(None) => return Err(KiroStreamPeekError::Empty),
+        Err(_)
+            if deadline < prefetch_deadline
+                || !watchdog_enabled
+                || stream_idle_timeout > PREFETCH_GRACE =>
+        {
+            Vec::new()
+        },
+        Err(_) => return Err(KiroStreamPeekError::TokenIdleTimeout),
+    };
+    Ok(KiroPeekedStream {
+        status,
+        idle_wait_remaining: if prefetched.is_empty() {
+            stream_idle_timeout.saturating_sub(started_at.elapsed())
+        } else {
+            stream_idle_timeout
+        },
+        prefetched,
+        remaining: body_stream,
+    })
 }
 pub(super) struct KiroStreamPrepareContext<'a> {
     pub route_store: &'a dyn ProviderRouteStore,
     pub rpm_limiter: &'a RpmLimiter,
     pub upstream_url: &'a str,
-    pub request_body: &'a [u8],
+    pub request_body: &'a Compiled,
     pub usage_meta: &'a mut ProviderUsageMetadata,
     pub model: &'a str,
     pub request_input_tokens: i32,
@@ -3253,18 +3213,12 @@ async fn prepare_kiro_messages_response_for_route(
     }
 }
 
-fn kiro_runtime_failure_from_bytes(bytes: &[u8]) -> Result<Option<KiroRuntimeFailure>, String> {
-    Ok(decode_kiro_events_from_bytes(bytes)?
-        .iter()
-        .find_map(KiroRuntimeFailure::from_event))
-}
-
 async fn retry_kiro_pre_response_for_route(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
     upstream_url: &str,
-    request_body: &[u8],
+    request_body: &Compiled,
     usage_meta: &mut ProviderUsageMetadata,
     retry: (SameAccountRetryReason, Option<Duration>),
 ) -> Result<reqwest::Response, KiroRouteFailure> {
@@ -3313,24 +3267,16 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
     loop {
         let retry = attempts;
         attempts += 1;
-        match peek_kiro_stream(response, route.stream_idle_timeout_ms, ctx.usage_meta).await {
+        match peek_kiro_stream(response, ctx.request_body.plan().protocol, route.stream_idle_timeout_ms, ctx.usage_meta).await {
             Ok(stream) => {
-                if kiro_chunk_contains_content_length_exceeded(&stream.buffered_prefix) {
+                if kiro_events_contain_content_length_exceeded(&stream.prefetched) {
                     return Err(KiroRouteFailure::synthetic(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         kiro_prompt_too_long_message(ctx.model, ctx.request_input_tokens),
                         KiroRouteFailureKind::Fatal,
                     ));
                 }
-                let failure = kiro_runtime_failure_from_bytes(&stream.buffered_prefix).map_err(
-                    |message| {
-                        KiroRouteFailure::synthetic(
-                            StatusCode::BAD_GATEWAY,
-                            message,
-                            KiroRouteFailureKind::RetryNext,
-                        )
-                    },
-                )?;
+                let failure = stream.prefetched.iter().find_map(KiroRuntimeFailure::from_event);
                 if let Some(failure) = failure {
                     let disposition = kiro_generation_error_disposition(
                         &failure,
@@ -3428,17 +3374,6 @@ pub(super) async fn prepare_kiro_stream_response_for_route(
                     KiroRouteFailureKind::RetryNext,
                 ));
             },
-            Err(KiroStreamPeekError::Incomplete) => {
-                tracing::error!(
-                    model = %ctx.model,
-                    "Kiro upstream stream ended before the first complete eventstream frame"
-                );
-                return Err(KiroRouteFailure::synthetic(
-                    StatusCode::BAD_GATEWAY,
-                    "kiro upstream ended before the first complete eventstream frame".to_string(),
-                    KiroRouteFailureKind::RetryNext,
-                ));
-            },
             Err(KiroStreamPeekError::TokenIdleTimeout)
                 if retry < max_retries
                     && retry < KIRO_FIRST_EVENT_IDLE_MAX_RETRIES
@@ -3526,7 +3461,7 @@ async fn prepare_kiro_non_stream_response_for_route(
     initial_response: reqwest::Response,
     route: &ProviderKiroRoute,
     ctx: KiroStreamPrepareContext<'_>,
-) -> Result<reqwest::Response, KiroRouteFailure> {
+) -> Result<super::kiro_responses::BufferedTurn, KiroRouteFailure> {
     let recovery_features = resolve_kiro_runtime_features(route, ctx.route_store).await;
     let mut retry_budget = super::kiro_stream_retry::KiroStreamRetryBudget::default();
     let mut response = initial_response;
@@ -3536,10 +3471,9 @@ async fn prepare_kiro_non_stream_response_for_route(
         let retry = attempts;
         attempts += 1;
         let status = response.status();
-        let version = response.version();
-        let headers = response.headers().clone();
-        let bytes = match super::kiro_timeout::read_response_body(
-            response,
+        let events = match super::kiro_timeout::read_response_body(
+            super::kiro_responses::BufferedTurn::Pending(response),
+            ctx.request_body.plan().protocol,
             route.stream_idle_timeout_ms,
             ctx.usage_meta,
             retry + 1,
@@ -3585,39 +3519,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                 ));
             },
         };
-        let failure = match kiro_runtime_failure_from_bytes(&bytes) {
-            Ok(failure) => failure,
-            Err(message)
-                if ctx.stream_error_retry_enabled
-                    && retry < max_retries
-                    && ctx.usage_meta.kiro_same_account_retry_available() =>
-            {
-                tracing::warn!(
-                    model = %ctx.model,
-                    attempt = retry + 1,
-                    error = %message,
-                    "retrying buffered Kiro request after EventStream decode failure"
-                );
-                response = retry_kiro_pre_response_for_route(
-                    route,
-                    ctx.route_store,
-                    ctx.rpm_limiter,
-                    ctx.upstream_url,
-                    ctx.request_body,
-                    ctx.usage_meta,
-                    (SameAccountRetryReason::StreamError, None),
-                )
-                .await?;
-                continue;
-            },
-            Err(message) => {
-                return Err(KiroRouteFailure::synthetic(
-                    StatusCode::BAD_GATEWAY,
-                    message,
-                    KiroRouteFailureKind::RetryNext,
-                ));
-            },
-        };
+        let failure = events.iter().find_map(KiroRuntimeFailure::from_event);
         if let Some(failure) = failure {
             let disposition =
                 kiro_generation_error_disposition(&failure, route.rate_limit_cooldown_seconds);
@@ -3668,19 +3570,7 @@ async fn prepare_kiro_non_stream_response_for_route(
                 },
             }
         }
-        let mut buffered = axum::http::Response::builder()
-            .status(status)
-            .version(version)
-            .body(bytes)
-            .map_err(|error| {
-                KiroRouteFailure::synthetic(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to rebuild buffered Kiro response: {error}"),
-                    KiroRouteFailureKind::Fatal,
-                )
-            })?;
-        *buffered.headers_mut() = headers;
-        return Ok(buffered.into());
+        return Ok(super::kiro_responses::BufferedTurn::Decoded(status, events));
     }
 }
 
@@ -3761,40 +3651,6 @@ pub(super) fn is_invalid_kiro_thinking_signature(body: &str) -> bool {
         || normalized.contains("INVALID THINKING SIGNATURE")
 }
 
-pub(super) fn strip_kiro_reasoning_content(request_body: &mut Vec<u8>) -> bool {
-    fn strip(value: &mut serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Object(object) => {
-                let mut removed = object.remove("reasoningContent").is_some();
-                for child in object.values_mut() {
-                    removed |= strip(child);
-                }
-                removed
-            },
-            serde_json::Value::Array(items) => {
-                let mut removed = false;
-                for item in items {
-                    removed |= strip(item);
-                }
-                removed
-            },
-            _ => false,
-        }
-    }
-
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(request_body) else {
-        return false;
-    };
-    if !strip(&mut value) {
-        return false;
-    }
-    let Ok(stripped) = serde_json::to_vec(&value) else {
-        return false;
-    };
-    *request_body = stripped;
-    true
-}
-
 async fn record_same_account_retry_and_sleep(
     usage_meta: &mut ProviderUsageMetadata,
     reason: SameAccountRetryReason,
@@ -3840,18 +3696,39 @@ pub(crate) async fn call_kiro_generate_for_route(
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
     upstream_url: String,
-    request_body: &[u8],
-) -> Result<reqwest::Response, KiroRouteFailure> {
+    conversation: Conversation,
+) -> Result<(Protocol, reqwest::Response), KiroRouteFailure> {
     let mut usage_meta = ProviderUsageMetadata::synthetic_request("POST", upstream_url.clone());
+    check_model_cooldown(route, &conversation.model)?;
+    let features = resolve_kiro_runtime_features(route, route_store).await;
+    super::kiro_suspension::check_features(&features)?;
+    let request_body = compile_single(conversation, features.create_response_enabled, route)?;
     call_kiro_generate_for_route_inner(
         route,
         route_store,
         rpm_limiter,
         upstream_url,
-        request_body,
+        &request_body,
         &mut usage_meta,
     )
     .await
+    .map(|response| (request_body.plan().protocol, response))
+}
+
+fn compile_single(
+    conversation: Conversation,
+    create_response: bool,
+    route: &ProviderKiroRoute,
+) -> Result<Compiled, KiroRouteFailure> {
+    EffectiveRequest::new(Arc::new(conversation), Protocol::select(create_response))
+        .compile(route.profile_arn.as_deref())
+        .map_err(|_| {
+            KiroRouteFailure::synthetic(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Kiro request encoding failed".into(),
+                KiroRouteFailureKind::Fatal,
+            )
+        })
 }
 
 pub(super) async fn call_kiro_generate_for_route_with_usage(
@@ -3859,7 +3736,7 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
     upstream_url: String,
-    request_body: &[u8],
+    request_body: &Compiled,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let deadline = usage_meta.kiro_level_retries.first_output_deadline();
@@ -3906,12 +3783,12 @@ pub(super) async fn call_kiro_generate_for_route_with_usage(
 pub(super) async fn call_kiro_classifier_once(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
-    mut request: serde_json::Value,
+    request: Conversation,
     usage_meta: &mut ProviderUsageMetadata,
     invocation_id: &str,
     attempt: usize,
     native_transport: bool,
-) -> Result<reqwest::Response, KiroRouteFailure> {
+) -> Result<(Protocol, reqwest::Response), KiroRouteFailure> {
     let hydrated = hydrate_kiro_route_for_dispatch(route.clone(), route_store)
         .await
         .map_err(|response| {
@@ -3923,14 +3800,15 @@ pub(super) async fn call_kiro_classifier_once(
         })?;
     let route = &hydrated;
     check_model_cooldown(route, super::kiro_decision::MODEL)?;
-    if let Some(profile) = &route.profile_arn {
-        request["profileArn"] = serde_json::json!(profile);
-    }
-    let request_body = serde_json::to_vec(&request).expect("decision JSON");
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
-    let mut runtime = super::kiro_protocol::runtime_headers(&features, usage_meta, &request_body);
-    runtime.create_response = features.auxiliary_create_response_enabled && !native_transport;
+    let request_body = compile_single(
+        request,
+        features.auxiliary_create_response_enabled && !native_transport,
+        route,
+    )?;
+    let mut runtime =
+        super::kiro_protocol::runtime_headers(&features, usage_meta, Some(&request_body));
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
     runtime.max_attempts = super::kiro_decision::MAX_ATTEMPTS;
@@ -3944,8 +3822,9 @@ pub(super) async fn call_kiro_classifier_once(
         "{}/generateAssistantResponse",
         kiro_refresh::runtime_upstream_base_url(&route.api_region)
     );
-    send_kiro_generate_request(route, &context, url, request_body, usage_meta, None, &runtime)
+    send_kiro_generate_request(route, &context, url, &request_body, usage_meta, None, &runtime)
         .await
+        .map(|response| (request_body.plan().protocol, response))
         .map_err(|_error| {
             KiroRouteFailure::synthetic(
                 StatusCode::BAD_GATEWAY,
@@ -3966,58 +3845,24 @@ fn check_model_cooldown(route: &ProviderKiroRoute, model: &str) -> Result<(), Ki
     Ok(())
 }
 
-// Ignore message content and tools when reading the routing field on retries.
-fn generation_model(body: &[u8]) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct RequestModel {
-        conversation_state: Conversation,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Conversation {
-        current_message: Current,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Current {
-        user_input_message: Input,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Input {
-        model_id: String,
-    }
-    Some(
-        serde_json::from_slice::<RequestModel>(body)
-            .ok()?
-            .conversation_state
-            .current_message
-            .user_input_message
-            .model_id,
-    )
-}
-
 async fn call_kiro_generate_for_route_inner(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
     upstream_url: String,
-    request_body: &[u8],
+    request_body: &Compiled,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
-    let model = generation_model(request_body);
-    if let Some(model) = &model {
-        check_model_cooldown(route, model)?;
-    }
+    let model = request_body.plan().conversation.model.as_str();
+    check_model_cooldown(route, model)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let mut runtime_headers =
-        super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
+        super::kiro_protocol::runtime_headers(&features, usage_meta, Some(request_body));
     runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
     let mut force_refresh = false;
     let mut last_failure: Option<KiroRouteFailure> = None;
-    let mut request_body = request_body.to_vec();
+    let mut request_body = request_body.clone();
     let mut invalid_signature_retried = false;
     for attempt in 0..KIRO_SAME_ACCOUNT_MAX_ATTEMPTS {
         runtime_headers.attempt = attempt + 1;
@@ -4033,9 +3878,7 @@ async fn call_kiro_generate_for_route_inner(
                     return Err(kiro_auth_refresh_failure(&err));
                 },
             };
-        if let Some(model) = &model {
-            check_model_cooldown(route, model)?;
-        }
+        check_model_cooldown(route, model)?;
         let rpm_reservation = if usage_meta.kiro_classifier_request {
             None
         } else {
@@ -4054,7 +3897,7 @@ async fn call_kiro_generate_for_route_inner(
             route,
             &call_ctx,
             upstream_url.clone(),
-            request_body.clone(),
+            &request_body,
             usage_meta,
             rpm_reservation,
             &runtime_headers,
@@ -4146,10 +3989,8 @@ async fn call_kiro_generate_for_route_inner(
             return Err(failure.with_kind(KiroRouteFailureKind::Suspended(result)));
         }
         if status == StatusCode::BAD_REQUEST && transient_invalid_model_cooldown(&body).is_some() {
-            if let Some(model) = &model {
                 super::kiro_capabilities::reject_model(route, model);
                 annotate_selection(usage_meta,serde_json::json!({"runtime_rejection":"INVALID_MODEL_ID","model_cooldown_seconds":180}));
-            }
             return Err(failure.with_kind(KiroRouteFailureKind::RetryNext));
         }
         let auth_retry_used = force_refresh
@@ -4190,7 +4031,7 @@ async fn call_kiro_generate_for_route_inner(
                     && attempt + 1 < KIRO_SAME_ACCOUNT_MAX_ATTEMPTS
                     && usage_meta.kiro_same_account_retry_available()
                     && is_invalid_kiro_thinking_signature(&body)
-                    && strip_kiro_reasoning_content(&mut request_body) =>
+                    && request_body.without_reasoning() =>
             {
                 invalid_signature_retried = true;
                 record_same_account_retry_and_sleep(
@@ -4261,8 +4102,7 @@ pub async fn call_kiro_mcp_for_route(
 ) -> Result<McpResponse, KiroRouteFailure> {
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
-    let mut runtime_headers =
-        super::kiro_protocol::runtime_headers(&features, usage_meta, request_body.as_bytes());
+    let mut runtime_headers = super::kiro_protocol::runtime_headers(&features, usage_meta, None);
     runtime_headers.max_attempts = KIRO_SAME_ACCOUNT_MAX_ATTEMPTS;
     let upstream_url = format!(
         "{}{}",
@@ -4498,29 +4338,22 @@ async fn send_kiro_generate_request(
     route: &ProviderKiroRoute,
     call_ctx: &kiro_refresh::KiroCallContext,
     mut upstream_url: String,
-    request_body: Vec<u8>,
+    compiled: &Compiled,
     usage_meta: &mut ProviderUsageMetadata,
     rpm_reservation: Option<super::RpmReservation>,
     runtime: &crate::kiro_headers::KiroRuntimeHeaders,
 ) -> anyhow::Result<reqwest::Response> {
     upstream_url = refreshed_runtime_url(&upstream_url, route, &call_ctx.auth)?;
     let client = provider_client(route.proxy.as_ref())?;
-    let mut request_body =
-        kiro_request_body_with_profile_arn(request_body, call_ctx.auth.profile_arn.as_deref())?;
-    if runtime.create_response {
-        let native = serde_json::from_slice(&request_body)?;
-        request_body = serde_json::to_vec(&llm_access_kiro::responses::request(
-            &native,
-            runtime.agent_mode,
-            runtime.mode_identifier,
-        )?)?;
+    let request_body = compiled.body_for_profile(call_ctx.auth.profile_arn.as_deref())?;
+    if compiled.plan().protocol == Protocol::Responses {
         let mut url = reqwest::Url::parse(&upstream_url)?;
-        url.set_path("/v1/responses");
+        url.set_path(compiled.plan().protocol.path());
         url.set_query(None);
         upstream_url = url.to_string();
-        if route.full_request_logging_enabled {
-            usage_meta.upstream_request_body_json = Some(Bytes::copy_from_slice(&request_body));
-        }
+    }
+    if route.full_request_logging_enabled && !usage_meta.kiro_classifier_request {
+        usage_meta.upstream_request_body_json = Some(request_body.clone());
     }
     let mut request = add_kiro_upstream_headers(
         client.post(&upstream_url),
@@ -4543,16 +4376,23 @@ async fn send_kiro_generate_request(
             request = request.header("x-amzn-kiro-profile", profile);
         }
     }
+    let info = super::upstream_protocol::SendInfo {
+        protocol: compiled.plan().protocol.into(),
+        account: &route.account_name,
+        model: Some(&compiled.plan().conversation.model),
+        scope: if usage_meta.kiro_classifier_request { "review" } else { "inference" },
+    };
     let response = send_kiro_upstream_request_with_headers_timeout(
         route,
         &client,
         request,
         usage_meta,
         rpm_reservation,
+        info,
     )
     .await?;
     if runtime.create_response {
-        super::kiro_responses::adapt(response).await
+        super::kiro_responses::normalize_error(response).await
     } else {
         Ok(response)
     }
@@ -4583,6 +4423,12 @@ async fn send_kiro_mcp_request(
         request,
         usage_meta,
         Some(rpm_reservation),
+        super::upstream_protocol::SendInfo {
+            protocol: super::upstream_protocol::Wire::KiroMcp,
+            account: &route.account_name,
+            model: None,
+            scope: "hosted_tool",
+        },
     )
     .await
 }
@@ -4593,35 +4439,21 @@ async fn send_kiro_upstream_request_with_headers_timeout(
     request: reqwest::RequestBuilder,
     usage_meta: &mut ProviderUsageMetadata,
     rpm_reservation: Option<super::RpmReservation>,
+    info: super::upstream_protocol::SendInfo<'_>,
 ) -> anyhow::Result<reqwest::Response> {
     let timeout_ms = route.upstream_headers_timeout_ms;
     match tokio::time::timeout(
         Duration::from_millis(timeout_ms),
-        send_upstream_request(client, request, usage_meta, rpm_reservation),
+        send_upstream_request(client, request, usage_meta, rpm_reservation, info),
     )
     .await
     {
         Ok(result) => Ok(result?),
-        Err(_) => Err(anyhow::Error::new(KiroUpstreamHeadersTimeout {
-            timeout_ms,
-        })),
+        Err(_) => {
+            usage_meta.protocol_trace.timed_out();
+            Err(anyhow::Error::new(KiroUpstreamHeadersTimeout { timeout_ms }))
+        },
     }
-}
-fn kiro_request_body_with_profile_arn(
-    request_body: Vec<u8>,
-    profile_arn: Option<&str>,
-) -> anyhow::Result<Vec<u8>> {
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&request_body).context("parse kiro request body json")?;
-    let Some(object) = value.as_object_mut() else {
-        bail!("kiro request body must be a json object");
-    };
-    if let Some(profile_arn) = profile_arn.map(str::trim).filter(|value| !value.is_empty()) {
-        object.insert("profileArn".to_string(), serde_json::Value::String(profile_arn.to_string()));
-    } else {
-        object.remove("profileArn");
-    }
-    serde_json::to_vec(&value).context("serialize kiro request body json")
 }
 fn has_remaining_kiro_candidate(
     routes: &[ProviderKiroRoute],
@@ -5002,6 +4834,7 @@ mod compaction_gate_tests {
             &capabilities,
             780_000,
             "claude-opus-5.5",
+            &mut Vec::new(),
         )
         .expect("valid budget");
         assert_eq!(report["context_window_tokens"], 1_000_000);
@@ -5016,6 +4849,7 @@ mod compaction_gate_tests {
             &capabilities,
             0,
             "claude-opus-5.5",
+            &mut Vec::new(),
         )
         .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 863_808);
@@ -5034,6 +4868,7 @@ mod compaction_gate_tests {
             &capabilities,
             780_000,
             "fallback",
+            &mut Vec::new(),
         )
         .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 63_808);

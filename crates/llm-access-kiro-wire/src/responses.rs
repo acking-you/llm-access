@@ -1,178 +1,16 @@
-//! Kiro IDE CreateResponse request and SSE transport adapter.
-//!
-//! The gateway keeps one native event pipeline for usage, tools and errors.
-//! This adapter changes only the account-selected upstream wire protocol.
+//! Decode CreateResponse SSE and normalize provider errors.
+//! Encoding belongs exclusively to the canonical request compiler.
 
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
 
-use crate::parser::frame::encode_json_frame as frame;
-
-pub fn request(
-    native: &Value,
-    agent_mode: &str,
-    mode_identifier: Option<&str>,
-) -> anyhow::Result<Value> {
-    let state = native
-        .get("conversationState")
-        .context("missing Kiro conversationState")?;
-    let current = state
-        .get("currentMessage")
-        .context("missing Kiro currentMessage")?;
-    let user = current
-        .get("userInputMessage")
-        .context("missing Kiro userInputMessage")?;
-    let mut input = Vec::new();
-    for message in state["history"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(std::iter::once(current))
-    {
-        append_message(message, &mut input);
-    }
-    let mut result =
-        json!({"model":user["modelId"],"input":input,"stream":true,"origin":"AI_EDITOR"});
-    for (source, target) in [("systemPrompt", "instructions"), ("profileArn", "profileArn")] {
-        if let Some(value) = native.get(source) {
-            result[target] = value.clone();
-        }
-    }
-    let tools: Vec<_> = user.pointer("/userInputMessageContext/tools").and_then(Value::as_array)
-        .into_iter().flatten().filter_map(|tool| {
-            let spec = &tool["toolSpecification"];
-            spec["name"].as_str().filter(|name| !name.is_empty())?;
-            Some(json!({"type":"function","name":spec["name"],"description":spec["description"],"parameters":spec["inputSchema"]["json"]}))
-        }).collect();
-    if !tools.is_empty() {
-        result["tools"] = json!(tools);
-    }
-    let mut metadata = Map::new();
-    metadata.insert("kiro:agent_mode".into(), json!(agent_mode));
-    if let Some(mode) = mode_identifier.filter(|mode| !mode.is_empty()) {
-        metadata.insert("kiro:mode_identifier".into(), json!(mode));
-    }
-    if state["agentTaskType"] == "spectask" {
-        metadata.insert("kiro:agent_task_type".into(), json!("spectask"));
-    }
-    for (source, target) in [
-        ("conversationId", "kiro:conversation_id"),
-        ("rootConversationId", "kiro:root_conversation_id"),
-        ("agentContinuationId", "kiro:agent_continuation_id"),
-    ] {
-        if let Some(value) = state.get(source) {
-            metadata.insert(target.into(), value.clone());
-        }
-    }
-    result["metadata"] = Value::Object(metadata);
-    let additional = &native["additionalModelRequestFields"];
-    // The IDE serializes the selected thinking type and effort independently.
-    let nonempty = |path| {
-        additional
-            .pointer(path)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-    };
-    let mut reasoning = Map::new();
-    for (name, value) in [
-        ("type", nonempty("/thinking/type")),
-        ("effort", nonempty("/output_config/effort").or_else(|| nonempty("/reasoning/effort"))),
-        ("summary", nonempty("/thinking/display")),
-    ] {
-        if let Some(value) = value {
-            reasoning.insert(name.into(), json!(value));
-        }
-    }
-    if !reasoning.is_empty() {
-        result["reasoning"] = Value::Object(reasoning);
-    }
-    Ok(result)
-}
-
-fn append_message(message: &Value, input: &mut Vec<Value>) {
-    if let Some(user) = message.get("userInputMessage") {
-        for result in user
-            .pointer("/userInputMessageContext/toolResults")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let text = result["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|item| item["text"].as_str().unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n");
-            input.push(
-                json!({"type":"function_call_output","call_id":result["toolUseId"],"output":text}),
-            );
-        }
-        let mut content = Vec::new();
-        let text = user["content"].as_str().unwrap_or_default();
-        if !text.is_empty() {
-            content.push(json!({"type":"input_text","text":text}));
-        }
-        for image in user["images"].as_array().into_iter().flatten() {
-            if let Some(bytes) = image.pointer("/source/bytes").and_then(Value::as_str) {
-                let format = image["format"]
-                    .as_str()
-                    .unwrap_or("png")
-                    .to_ascii_lowercase();
-                content.push(json!({"type":"input_image","image_url":format!("data:image/{format};base64,{bytes}")}));
-            }
-        }
-        for doc in user["documents"].as_array().into_iter().flatten() {
-            if let Some(bytes) = doc.pointer("/source/bytes").and_then(Value::as_str) {
-                let format = doc["format"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                let mime = match format.as_str() {
-                    "pdf" => "application/pdf",
-                    "csv" => "text/csv",
-                    "txt" => "text/plain",
-                    "md" => "text/markdown",
-                    "html" => "text/html",
-                    "doc" => "application/msword",
-                    "docx" => {
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                    },
-                    "xls" => "application/vnd.ms-excel",
-                    "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    _ => "application/octet-stream",
-                };
-                let name = doc["name"].as_str().unwrap_or_default();
-                content.push(json!({"type":"input_file","filename":format!("{name}.{format}"),"file_data":format!("data:{mime};base64,{bytes}")}));
-            }
-        }
-        if content.len() == 1 && content[0]["type"] == "input_text" {
-            input.push(json!({"role":"user","content":text}));
-        } else if !content.is_empty() {
-            input.push(json!({"role":"user","content":content}));
-        }
-    }
-    if let Some(assistant) = message.get("assistantResponseMessage") {
-        if let Some(reasoning) = assistant.get("reasoningContent") {
-            input.push(
-                json!({"type":"reasoning","summary":[],"encrypted_content":reasoning.to_string()}),
-            );
-        }
-        if let Some(text) = assistant["content"].as_str().filter(|s| !s.is_empty()) {
-            input.push(json!({"role":"assistant","content":text}));
-        }
-        for tool in assistant["toolUses"].as_array().into_iter().flatten() {
-            let args = match tool.get("input") {
-                Some(Value::String(text)) => text.clone(),
-                Some(value) => value.to_string(),
-                None => "{}".into(),
-            };
-            input.push(json!({"type":"function_call","call_id":tool["toolUseId"],"name":tool["name"],"arguments":args}));
-        }
-    }
-}
+use crate::wire::{
+    AssistantResponseEvent, CodeReferenceEvent, ContextUsageEvent, Event, MetadataEvent,
+    MeteringEvent, ReasoningContentEvent, RefusalDetails, ResponsesRefusal, StopDetails,
+    TokenUsage, ToolUseEvent,
+};
 
 pub fn normalized_error(status: u16, body: &Value) -> (String, Value) {
     let error = body.get("error").unwrap_or(body);
@@ -291,7 +129,7 @@ fn append_refusal_text(buffer: &mut String, text: &str) {
 }
 
 impl Decoder {
-    pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<Event>> {
         let mut output = Vec::new();
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             if self.pending.len().saturating_add(part.len()) > 4 * 1024 * 1024 {
@@ -306,7 +144,7 @@ impl Decoder {
         Ok(output)
     }
 
-    pub fn finish(&mut self) -> anyhow::Result<Vec<u8>> {
+    pub fn finish(&mut self) -> anyhow::Result<Vec<Event>> {
         let mut output = Vec::new();
         let line = std::mem::take(&mut self.pending);
         if !line.is_empty() {
@@ -318,7 +156,7 @@ impl Decoder {
         Ok(output)
     }
 
-    fn line(&mut self, line: &[u8], output: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn line(&mut self, line: &[u8], output: &mut Vec<Event>) -> anyhow::Result<()> {
         let line = std::str::from_utf8(line).context("invalid CreateResponse SSE UTF-8")?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             return Ok(());
@@ -334,16 +172,22 @@ impl Decoder {
         self.event(&value, output)
     }
 
-    fn event(&mut self, value: &Value, output: &mut Vec<u8>) -> anyhow::Result<()> {
+    fn event(&mut self, value: &Value, output: &mut Vec<Event>) -> anyhow::Result<()> {
         if self.terminal {
             return Ok(());
         }
         match value["type"].as_str().unwrap_or_default() {
             "response.output_text.delta" => {
-                emit(output, "assistantResponseEvent", json!({"content":value["delta"]}))
+                output.push(Event::AssistantResponse(AssistantResponseEvent {
+                    content: value["delta"].as_str().context("invalid CreateResponse text delta")?.to_owned(),
+                    ..Default::default()
+                }));
             },
             "response.reasoning_text.delta" | "response.reasoning.delta" => {
-                emit(output, "reasoningContentEvent", json!({"text":value["delta"]}))
+                output.push(Event::ReasoningContent(ReasoningContentEvent {
+                    text: value["delta"].as_str().map(str::to_owned),
+                    ..Default::default()
+                }));
             },
             "response.refusal.delta" => {
                 // The terminal event determines whether this text belongs to a
@@ -367,16 +211,18 @@ impl Decoder {
                         if let Some(redacted) =
                             seal["redactedContent"].as_str().filter(|s| !s.is_empty())
                         {
-                            emit(
-                                output,
-                                "reasoningContentEvent",
-                                json!({"redactedContent":redacted}),
-                            );
+                            output.push(Event::ReasoningContent(ReasoningContentEvent {
+                                redacted_content: Some(redacted.to_owned()),
+                                ..Default::default()
+                            }));
                         } else if let Some(signature) = seal
                             .pointer("/reasoningText/signature")
                             .and_then(Value::as_str)
                         {
-                            emit(output, "reasoningContentEvent", json!({"signature":signature}));
+                            output.push(Event::ReasoningContent(ReasoningContentEvent {
+                                signature: Some(signature.to_owned()),
+                                ..Default::default()
+                            }));
                         }
                     }
                 }
@@ -388,20 +234,26 @@ impl Decoder {
                     .or_else(|| item["id"].as_str())
                     .filter(|s| !s.is_empty())
                     .context("missing CreateResponse call id")?;
-                let key = item["id"].as_str().unwrap_or(id).to_string();
+                let key = item["id"].as_str().filter(|key| !key.is_empty()).unwrap_or(id);
+                let name = item["name"].as_str().filter(|name| !name.is_empty())
+                    .context("missing CreateResponse function name")?;
+                // The decoder retains identifiers and repeats them on every delta.
+                if [id, key, name].iter().any(|value| value.len() > 1024) {
+                    bail!("CreateResponse tool identifier exceeds 1024 bytes");
+                }
+                if self.calls.len() >= 4096 || self.calls.contains_key(key) {
+                    bail!("duplicate or excessive CreateResponse tool calls");
+                }
                 let args = item["arguments"].as_str().unwrap_or_default();
                 let call = Call {
                     id: id.into(),
-                    name: item["name"]
-                        .as_str()
-                        .context("missing CreateResponse function name")?
-                        .into(),
+                    name: name.into(),
                     has_arguments: !args.is_empty(),
                     ..Call::default()
                 };
                 emit_call(output, &call, args, false);
-                self.current_call = Some(key.clone());
-                self.calls.insert(key, call);
+                self.current_call = Some(key.into());
+                self.calls.insert(key.into(), call);
             },
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let key = value["item_id"]
@@ -500,22 +352,28 @@ impl Decoder {
                 } else {
                     "END_TURN"
                 };
-                let mut metadata = json!({"stopReason":reason});
+                let mut metadata = MetadataEvent {
+                    stop_reason: Some(reason.to_owned()),
+                    ..Default::default()
+                };
                 if observed_refusal {
-                    metadata["stopDetails"]["responsesRefusal"] = json!({
-                        "terminalEvent": value["type"],
-                        "responseId": response["id"].as_str(),
-                        "incompleteReason": incomplete_reason,
-                        "text": (!self.refusal_text.is_empty()).then_some(self.refusal_text.as_str()),
+                    metadata.stop_details = Some(StopDetails {
+                        responses_refusal: Some(ResponsesRefusal {
+                            terminal_event: value["type"].as_str().unwrap_or_default().into(),
+                            response_id: response["id"].as_str().map(str::to_owned),
+                            incomplete_reason: incomplete_reason.map(str::to_owned),
+                            text: (!self.refusal_text.is_empty()).then(||self.refusal_text.clone()),
+                        }),
+                        refusal: filtered.then(|| RefusalDetails {
+                            category: Some("content_filter".to_owned()),
+                            ..Default::default()
+                        }),
                     });
-                    if filtered {
-                        metadata["stopDetails"]["refusal"] = json!({"category":"content_filter"});
-                    } else if !self.refusal_text.is_empty() {
-                        emit(
-                            output,
-                            "assistantResponseEvent",
-                            json!({"content":self.refusal_text}),
-                        );
+                    if !filtered && !self.refusal_text.is_empty() {
+                        output.push(Event::AssistantResponse(AssistantResponseEvent {
+                            content: std::mem::take(&mut self.refusal_text),
+                            ..Default::default()
+                        }));
                     }
                 }
                 let usage = &response["usage"];
@@ -527,35 +385,38 @@ impl Decoder {
                         .and_then(Value::as_u64)
                         .unwrap_or_default()
                         .min(input);
-                    metadata["tokenUsage"] = json!({"uncachedInputTokens":input-cached,"cacheReadInputTokens":cached,"outputTokens":output_tokens,"totalTokens":usage["total_tokens"]});
+                    metadata.token_usage = Some(TokenUsage {
+                        uncached_input_tokens: input - cached,
+                        cache_read_input_tokens: cached,
+                        output_tokens,
+                        total_tokens: usage["total_tokens"].as_u64(),
+                        ..Default::default()
+                    });
                 }
                 let refusal_metadata = if filtered {
                     Some(metadata)
                 } else {
-                    emit(output, "metadataEvent", metadata);
+                    output.push(Event::Metadata(metadata));
                     None
                 };
                 if let Some(percent) = usage["kiro:context_usage_percentage"]
                     .as_f64()
                     .filter(|n| n.is_finite())
                 {
-                    emit(output, "contextUsageEvent", json!({"contextUsagePercentage":percent}));
+                    output.push(Event::ContextUsage(ContextUsageEvent { context_usage_percentage: percent }));
                 }
                 let credits = &usage["kiro:credits"];
                 if let Some(amount) = credits["value"].as_f64().filter(|n| n.is_finite()) {
-                    let mut metering = json!({"usage":amount});
-                    if let Some(unit) = credits.get("unit") {
-                        metering["unit"] = unit.clone();
-                    }
-                    if let Some(unit) = credits.get("unit_plural") {
-                        metering["unitPlural"] = unit.clone();
-                    }
-                    emit(output, "meteringEvent", metering);
+                    output.push(Event::Metering(MeteringEvent {
+                        unit: credits["unit"].as_str().map(str::to_owned),
+                        _unit_plural: credits["unit_plural"].as_str().map(str::to_owned),
+                        usage: Some(amount),
+                    }));
                 }
                 // The native stream stops at a typed refusal. Deliver any
                 // terminal usage observations before that outcome.
                 if let Some(metadata) = refusal_metadata {
-                    emit(output, "metadataEvent", metadata);
+                    output.push(Event::Metadata(metadata));
                 }
                 self.terminal = true;
             },
@@ -566,7 +427,7 @@ impl Decoder {
                     &value["response"]["error"]
                 };
                 let (kind, payload) = normalized_error(0, error);
-                frame(output, "exception", ":exception-type", &kind, &payload);
+                output.push(Event::Exception { exception_type: kind, message: payload.to_string() });
                 self.terminal = true;
             },
             "kiro:code_reference.added" => {
@@ -591,7 +452,7 @@ impl Decoder {
                     })
                     .collect();
                 if !references.is_empty() {
-                    emit(output, "codeReferenceEvent", json!({"references":references}));
+                    output.push(Event::CodeReference(CodeReferenceEvent { references }));
                 }
             },
             _ => {},
@@ -600,21 +461,18 @@ impl Decoder {
     }
 }
 
-fn emit_call(output: &mut Vec<u8>, call: &Call, args: &str, stop: bool) {
-    emit(
-        output,
-        "toolUseEvent",
-        json!({"toolUseId":call.id,"name":call.name,"input":args,"stop":stop}),
-    );
-}
-fn emit(output: &mut Vec<u8>, kind: &str, payload: Value) {
-    frame(output, "event", ":event-type", kind, &payload);
+fn emit_call(output: &mut Vec<Event>, call: &Call, args: &str, stop: bool) {
+    output.push(Event::ToolUse(ToolUseEvent {
+        tool_use_id: call.id.clone(),
+        name: call.name.clone(),
+        input: args.to_owned(),
+        stop,
+    }));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parser::decoder::EventStreamDecoder, wire::Event};
 
     fn decode(events: &[Value]) -> Vec<Event> {
         let input: Vec<u8> = events
@@ -622,64 +480,13 @@ mod tests {
             .flat_map(|value| format!("data: {value}\r\n\r\n").into_bytes())
             .collect();
         let mut decoder = Decoder::default();
-        let mut binary = Vec::new();
+        let mut decoded = Vec::new();
         // Splits UTF-8, JSON and CRLF at arbitrary boundaries.
         for byte in input {
-            binary.extend(decoder.push(&[byte]).expect("valid fixture"));
+            decoded.extend(decoder.push(&[byte]).expect("valid fixture"));
         }
-        binary.extend(decoder.finish().expect("valid fixture"));
-        let mut wire = EventStreamDecoder::new();
-        wire.feed(&binary).expect("valid fixture");
-        wire.decode_iter()
-            .map(|frame| Event::from_frame(frame.expect("valid fixture")).expect("valid fixture"))
-            .collect()
-    }
-
-    #[test]
-    fn request_preserves_instructions_tools_reasoning_media_and_effort() {
-        let body = json!({"systemPrompt":"system","profileArn":"profile","additionalModelRequestFields":{"thinking":{"type":"disabled"}},"conversationState":{"conversationId":"c","history":[{"assistantResponseMessage":{"content":"answer","reasoningContent":{"redactedContent":"seal"},"toolUses":[{"toolUseId":"t","name":"read","input":{"file":"a"}}]}}],"currentMessage":{"userInputMessage":{"modelId":"model","content":"看图","images":[{"format":"png","source":{"bytes":"img"}}],"userInputMessageContext":{"toolResults":[{"toolUseId":"t","content":[{"text":"result"}]}],"tools":[{"toolSpecification":{"name":"read","description":"Read","inputSchema":{"json":{"type":"object"}}}}]}}}}});
-        let output = request(&body, "vibe", None).expect("valid fixture");
-        assert_eq!(output["instructions"], "system");
-        assert_eq!(output["reasoning"], json!({"type":"disabled"}));
-        assert_eq!(output["input"][0]["encrypted_content"], r#"{"redactedContent":"seal"}"#);
-        assert_eq!(output["input"][3]["type"], "function_call_output");
-        assert_eq!(output["input"][4]["content"][1]["image_url"], "data:image/png;base64,img");
-    }
-
-    #[test]
-    fn reasoning_matches_ide_1_5_49_reference_outputs() {
-        // Verified by executing the published IDE's iWa/hHr/fHr/mHr helpers.
-        // Bundle SHA-256:
-        // 96c33041490731910fcfe66d6e4aeeaf2530f41857622ae7231203a88b9dabe6.
-        let cases: Vec<Value> =
-            serde_json::from_str(include_str!("responses_reasoning_1_5_49.json"))
-                .expect("IDE reference outputs");
-        for case in cases {
-            let body = json!({
-                "conversationState": {"currentMessage": {"userInputMessage": {"modelId":"model", "content":"Hello"}}},
-                "additionalModelRequestFields": case["input"]
-            });
-            let output = request(&body, "vibe", None).expect("valid request");
-            assert_eq!(output.get("reasoning"), case["expected"].get("reasoning"), "{case}");
-        }
-    }
-
-    #[test]
-    fn spec_task_metadata_preserves_conversation_identity() {
-        for task in [Value::Null, json!("vibe"), json!("spectask")] {
-            let output = request(&json!({"conversationState": {
-                "agentTaskType":task, "conversationId":"turn", "rootConversationId":"root", "agentContinuationId":"continuation",
-                "currentMessage":{"userInputMessage":{"modelId":"model", "content":"Hello"}}
-            }}), "spec", Some("spec")).expect("valid request");
-            assert_eq!(output["metadata"]["kiro:mode_identifier"], "spec");
-            assert_eq!(
-                output["metadata"]["kiro:agent_task_type"],
-                if task == "spectask" { json!("spectask") } else { Value::Null }
-            );
-            assert_eq!(output["metadata"]["kiro:conversation_id"], "turn");
-            assert_eq!(output["metadata"]["kiro:root_conversation_id"], "root");
-            assert_eq!(output["metadata"]["kiro:agent_continuation_id"], "continuation");
-        }
+        decoded.extend(decoder.finish().expect("valid fixture"));
+        decoded
     }
 
     #[test]
@@ -708,6 +515,19 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::Metering(m) if m.usage == Some(0.25))));
+    }
+
+    #[test]
+    fn oversized_tool_identifiers_cannot_accumulate_or_expand_deltas() {
+        for field in ["id", "call_id", "name"] {
+            let mut item = json!({"type":"function_call","id":"i","call_id":"c","name":"read"});
+            item[field] = json!("x".repeat(1025));
+            let mut decoder = Decoder::default();
+            let data =
+                format!("data: {}\n", json!({"type":"response.output_item.added","item":item}));
+            assert!(decoder.push(data.as_bytes()).is_err());
+            assert!(decoder.calls.is_empty());
+        }
     }
 
     #[test]

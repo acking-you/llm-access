@@ -1,3 +1,4 @@
+import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
 import { KeyValueGrid, Pill } from "./components";
 import { asObject, text, type JsonObject } from "./model";
 import { decisionLabel, decisionRuns, decisionFailureLabel } from "./usage-decisions";
@@ -53,6 +54,7 @@ export function UsageDecisions({ safeguards }: { safeguards: JsonObject }) {
                 {changed ? <Pill tone="warning">换号</Pill> : index > 0 ? <Pill tone="neutral">{previous?.account_name && call.account_name ? "同账号重试" : "再次尝试"}</Pill> : null}
                 <span>{text(call.model)} · {call.outcome === "interrupted" ? "响应未完成 · 耗时未结算" : `HTTP ${text(call.status_code)} · ${duration(call.latency_ms)}`}</span>
               </div>
+              <UsageProtocolTimeline diagnostics={call} />
               <p>{call.failure_kind ? `${decisionFailureLabel(call)} · ` : ""}{call.upstream_called === true ? "上游已调用" : call.upstream_called === false ? "未发送" : "是否发送未确认"}
                 {typeof call.cooldown_ms === "number" ? ` · 账号冷却 ${duration(call.cooldown_ms)}` : ""}
                 {typeof call.retry_after_ms === "number" ? ` · 上游重试间隔 ${duration(call.retry_after_ms)}` : ""}</p>

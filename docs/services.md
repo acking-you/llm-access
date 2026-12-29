@@ -44,6 +44,36 @@ rejects server-side conversation references, stored prompts, background
 execution and `previous_response_id` with HTTP 400. Keep history on the
 client. Key limits and usage apply to the entire request, including retries.
 
+## Kiro protocol tracing
+
+The public format and the upstream format are independent. For example,
+a Messages request may use Kiro Responses, and a Responses request may
+use Generate. Account capabilities and runtime policy select the compiler.
+A same-account transport retry reuses the frozen request. An account or
+model change resolves a new plan. Generate compatibility padding stays
+inside that compiler. Both paths preserve paired tool calls and outputs,
+media, sealed reasoning and session identity.
+
+Usage records `client_protocol` in `routing_diagnostics_json`. For each
+`request_chain.attempts[]` entry, inspect its own `routing_diagnostics_json`.
+Direct calls use the root diagnostics. `protocol_attempts[]` lists physical
+sends in order, including retries on the same account. `upstream_protocol`
+is the last recorded protocol in that layer. The per-send `attempt` number
+starts at one. Each row records the encoder, fixed endpoint, scope,
+account, model, start time and result through HTTP headers. An HTTP 200
+can still end with a refusal, an incomplete stream or a tool failure.
+The enclosing attempt holds that final result and the fallback reason.
+
+A catalog check, capacity skip or cancelled selection before dispatch
+does not create a send. An explicit empty list means no send was observed.
+Missing data in older records remains unknown. A managed hop describes
+the request sent to that service. Its own Usage can describe later hops.
+The independent review records include OpenCode Decisions and the native
+review attempts in `review_kiro_attempts`. No headers, query parameters,
+tool arguments or prompt text are copied into the protocol trace.
+Each layer retains up to 512 sends and reports any earlier omissions in
+`protocol_attempts_omitted`.
+
 ## Kiro session identity and cache routing
 
 Kiro preserves IDE conversation and root IDs, including `sess_<uuid>` and

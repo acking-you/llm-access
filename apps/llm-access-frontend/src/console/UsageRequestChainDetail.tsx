@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
+import { protocolName, protocolTarget } from "./usage-protocol";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
@@ -41,7 +43,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
       {!loading && outcome.eventId && outcome.eventId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(outcome.eventId!)}>查看最终结果 Usage</button> : null}
     </div>
     <p className="console-muted">{complete ? "每条 Usage 记录一整次请求，状态为最终结果。各次 fallback 尝试保留在下方，不重复计算请求数或错误数。" : "历史 Usage 按尝试分别记录；下方汇总已读取的链路结果。未执行或尚未同步的记录不会被当作失败。"}</p>
-    <KeyValueGrid items={[{ label: "用户原始请求模型", value: original ? usageRequestedModel(original) || "未记录" : "尚未读取原始 Usage" }, { label: "请求链 ID", value: text(chain.chain_id) }, { label: "原始 Usage ID", value: owner }]} />
+    <KeyValueGrid items={[{ label: "客户端入口协议", value: protocolName(usageDiagnostics(original ?? event).client_protocol) || "未记录" }, { label: "用户原始请求模型", value: original ? usageRequestedModel(original) || "未记录" : "尚未读取原始 Usage" }, { label: "请求链 ID", value: text(chain.chain_id) }, { label: "原始 Usage ID", value: owner }]} />
     <div className="console-fallback-event-links">
       {owner && owner !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(owner)}>查看原始 Usage</button> : owner ? <Pill tone="info">原始请求 · 当前记录</Pill> : null}
       {previous && !complete ? <button type="button" className="ghost" onClick={() => onOpenEvent(previous)}>查看上一次尝试</button> : null}
@@ -53,7 +55,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
-        const role = target ? `回退目标 · ${target}` : requestChainRole(row);
+        const role = target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
         const providerId = text(trace.cursor_usage_event_id, "");
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
@@ -65,6 +67,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
               <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>本次 HTTP {text(row.status_code)}</Pill>
             </header>
             <AccountTimeline diagnostics={diagnostics} />
+            <UsageProtocolTimeline diagnostics={diagnostics} showMissing />
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}

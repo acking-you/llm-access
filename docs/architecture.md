@@ -9,13 +9,19 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 1. `llm-access` authenticates a key, reserves request capacity and captures the
    public request identity. `llm-access-admission` limits both incoming traffic
    and the outstanding work that will reach the journal.
-2. `llm-access-kiro-responses` converts [Responses](services.md#kiro-responses-api)
-   to Kiro Messages. JSON and streaming replies share the same translation
-   rules in `llm-access-managed-protocol`. `llm-access-sse` decodes bounded
-   frames. `llm-access-responses` handles the reverse direction for fallback.
-3. Kiro runs instruction and image processing, review, account selection and
-   [fallback](fallback-routing-graph.md). The first visible token commits a
-   stream. Cancellation releases admission and finalizes usage once.
+2. The ingress adapters preserve the original request under the existing
+   Usage retention policy. `llm-access-kiro-responses` normalizes
+   [Responses](services.md#kiro-responses-api) for the same instruction,
+   image, tool and synchronous review rules as Messages. The public reply
+   adapter handles JSON and SSE independently of the upstream protocol.
+3. `llm-access-kiro` lowers the reviewed turns to a canonical conversation.
+   Each selected model gets its own effective request with negotiated
+   reasoning controls and budget edits. `llm-access-kiro-ir` compiles
+   Generate and Responses independently. The frozen request selects the
+   endpoint and incremental decoder for the entire send. Both decoders
+   yield typed events to the same tool, guard, billing and
+   [fallback](fallback-routing-graph.md) logic. The first visible token
+   commits a stream. Cancellation releases admission and finalizes usage once.
 4. The journal records the public request and its individual attempts.
    `llm-usage-wire` encodes versioned records. `llm-usage-journal` owns files,
    recovery and the local SQLite writer state. PostgreSQL stores durable
@@ -28,6 +34,7 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 | Provider IDs, shared models, native store APIs | `llm-access-protocol`, `llm-access-core` |
 | Static provider and store implementations | `store::native` traits and provider-specific native traits |
 | Object-safe adapters at runtime boundaries | `llm-access-erased` derives forwarding implementations |
+| Canonical Kiro conversation, effective request, Generate and Responses compilers | `llm-access-kiro-ir` |
 | Kiro messages, budget and authentication policy | `llm-access-kiro` |
 | Kiro event stream, prefix caching, account state, local import | `llm-access-kiro-wire`, `llm-access-kiro-cache`, `llm-access-kiro-accounts`, `llm-access-kiro-import` |
 | Background inventory and scheduling | `llm-access-refresh` |

@@ -26,6 +26,7 @@ pub(super) struct ReviewKeyPermit(pub Arc<LimitPermit>);
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct KiroReviewAttempt {
+    pub protocol_attempts: super::upstream_protocol::Trace,
     pub provider_type: &'static str,
     pub key_id: String,
     pub model: &'static str,
@@ -110,6 +111,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
                         status_code: 429,
                         error_class: Some("review_key_limit"),
                         usage_event_id: None,
+        protocol_attempts: Default::default(),
                         latency_ms: 0,
                         global_admitted,
                     }),
@@ -142,6 +144,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
             status_code: 503,
             error_class: Some("review_kiro_task_failed"),
             usage_event_id: None,
+        protocol_attempts: Default::default(),
             latency_ms: 0,
             global_admitted,
         }),
@@ -159,6 +162,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         status_code: 503,
         error_class: Some("review_kiro_unavailable"),
         usage_event_id: None,
+        protocol_attempts: Default::default(),
         latency_ms: 0,
         global_admitted: input.global_admitted,
     };
@@ -274,6 +278,9 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         Err(DecisionError::UnexpectedTool) => Some("review_kiro_unexpected_tool"),
         Err(DecisionError::Upstream) => Some("review_kiro_upstream_error"),
     };
+    attempt.protocol_attempts = super::upstream_protocol::Trace::combine(
+        usage.attempts.iter().map(|item| &item.protocol_attempts),
+    );
     let mut meta = meta;
     let mut diagnostics = json!({
         "special_request_type": input.kind.special_request_type(),

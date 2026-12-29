@@ -45,6 +45,7 @@ mod stream_guards;
 mod structured_review;
 mod structured_review_kiro;
 mod structured_review_opencode;
+mod upstream_protocol;
 mod usage_meta;
 mod util;
 
@@ -83,7 +84,6 @@ pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 use kiro_dispatch::{account_names_for_kiro_routing_identity, call_kiro_mcp_for_route};
 #[cfg(test)]
 use kiro_media::{resolve_kiro_remote_media_sources_with_fetcher, strip_kiro_remote_media_sources};
-pub(crate) use kiro_model::decode_kiro_events_from_bytes;
 #[cfg(test)]
 use kiro_model::{build_kiro_cache_context, override_kiro_thinking_from_model_name};
 #[cfg(test)]
@@ -176,6 +176,7 @@ struct ProviderUsageMetadata {
     retry: UsageRetryDetails,
     kiro_level_retries: Arc<kiro_dispatch::KiroLevelRetries>,
     routing_diagnostics_json: Option<String>,
+    protocol_trace: upstream_protocol::Trace,
     kiro_stream_progress: Option<kiro_progress::KiroStreamProgress>,
     client_ip: String,
     ip_region: String,
@@ -418,7 +419,7 @@ struct KiroResponseContext {
     route_store: Arc<dyn ProviderRouteStore>,
     rpm_limiter: Arc<RpmLimiter>,
     upstream_url: String,
-    upstream_request_body: Bytes,
+    upstream_request_body: llm_access_kiro::canonical::Compiled,
     cache_ctx: KiroCacheContext,
     policy_fallback: Option<KiroPolicyFallbackPlan>,
     control_store: Arc<dyn ControlStore>,
@@ -450,7 +451,7 @@ struct KiroPolicyFallbackRequest {
     source_upstream_model: String,
     configured_model: String,
     model: String,
-    upstream_request_body: Bytes,
+    upstream_request_body: llm_access_kiro::canonical::Compiled,
     cache_ctx: KiroCacheContext,
     thinking_enabled: bool,
     hidden_thinking_enabled: bool,
@@ -512,22 +513,17 @@ const KIRO_SAME_ACCOUNT_RETRY_LIMIT: u64 = 2;
 
 struct KiroPeekedStream {
     status: StatusCode,
-    buffered_prefix: Bytes,
-    remaining: futures_util::stream::BoxStream<'static, Result<Bytes, reqwest::Error>>,
+    prefetched: Vec<llm_access_kiro::wire::Event>,
+    remaining: kiro_responses::EventStream,
     /// Time already spent waiting for a token-bearing frame before the
     /// downstream response body was created. This keeps the 90-second Kiro
     /// token-idle budget independent from the short prelude used to inspect
     /// refusal/error frames.
     idle_wait_remaining: std::time::Duration,
-    /// Whether the buffered prefix contains at least one complete event
-    /// stream frame. Partial prefixes must be decoded by the relay after the
-    /// response headers have been sent.
-    prefetched_complete_frame: bool,
 }
 
 enum KiroStreamPeekError {
     Empty,
-    Incomplete,
     TokenIdleTimeout,
     Decode(String),
     Read(reqwest::Error),

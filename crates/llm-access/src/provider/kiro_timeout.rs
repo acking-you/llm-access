@@ -2,9 +2,11 @@
 
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
 use futures_util::StreamExt;
-use llm_access_kiro::parser::decoder::EventStreamDecoder;
+use llm_access_kiro::{
+    canonical::Protocol,
+    wire::{Event, MetadataEvent},
+};
 use serde_json::{json, Map, Value};
 
 use super::ProviderUsageMetadata;
@@ -69,15 +71,19 @@ impl std::error::Error for BodyInterrupted {}
 
 /// Applies the same event watchdog and completion rules to buffered requests.
 pub(super) async fn read_response_body(
-    response: reqwest::Response,
+    response: super::kiro_responses::BufferedTurn,
+    protocol: Protocol,
     timeout_ms: u64,
     meta: &mut ProviderUsageMetadata,
     attempt: usize,
     stream_error_recovery: bool,
     tool_continuation: bool,
-) -> anyhow::Result<Bytes> {
-    let mut stream = response.bytes_stream();
-    let mut decoder = EventStreamDecoder::new();
+) -> anyhow::Result<Vec<Event>> {
+    let response = match response {
+        super::kiro_responses::BufferedTurn::Decoded(_, events) => return Ok(events),
+        super::kiro_responses::BufferedTurn::Pending(response) => response,
+    };
+    let mut stream = super::kiro_responses::buffered_events(response, protocol);
     let mut progress = super::kiro_stream_retry::StreamProgress::default();
     let mut body = Vec::new();
     let timeout = Duration::from_millis(timeout_ms);
@@ -91,7 +97,8 @@ pub(super) async fn read_response_body(
         let warning_remaining = remaining.saturating_sub(timeout.saturating_sub(warn));
         let chunk = tokio::select! {
             chunk = stream.next() => match chunk {
-                Some(Ok(bytes)) => Ok(Some(bytes)),
+                Some(Ok(events)) => Ok(Some(events)),
+                Some(Err(error)) if !error.is::<reqwest::Error>() => return Err(error),
                 Some(Err(error)) => Err((false, error.to_string())),
                 None => Ok(None),
             },
@@ -105,7 +112,6 @@ pub(super) async fn read_response_body(
                 continue;
             }
         };
-        remaining = remaining.saturating_sub(started.elapsed());
         let chunk = match chunk {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
@@ -122,19 +128,15 @@ pub(super) async fn read_response_body(
                         attempt_received_output_tokens: 0,
                         retry_action: "complete_turn",
                     });
-                    body.truncate(body.len().saturating_sub(decoder.pending_bytes()));
                     if reason == "stall_tool_complete" {
                         // Explicitly inferred local completion, recorded above. No
                         // metering or token usage is fabricated for the missing tail.
-                        llm_access_kiro::parser::frame::encode_json_frame(
-                            &mut body,
-                            "event",
-                            ":event-type",
-                            "metadataEvent",
-                            &json!({"stopReason":"TOOL_USE"}),
-                        );
+                        body.push(Event::Metadata(MetadataEvent {
+                            stop_reason: Some("TOOL_USE".into()),
+                            ..Default::default()
+                        }));
                     }
-                    return Ok(Bytes::from(body));
+                    return Ok(body);
                 }
                 if idle {
                     record_kiro_timeout(meta, KiroTimeoutDiagnostic {
@@ -155,16 +157,14 @@ pub(super) async fn read_response_body(
                 .into());
             },
         };
-        decoder.feed(&chunk)?;
-        for frame in decoder.decode_iter() {
-            let event = llm_access_kiro::wire::Event::from_frame(frame?)?;
-            progress.observe(&event);
-            remaining = timeout;
-            warned = false;
+        for event in &chunk {
+            progress.observe(event);
         }
-        body.extend_from_slice(&chunk);
+        remaining = timeout;
+        warned = false;
+        body.extend(chunk);
     }
-    Ok(Bytes::from(body))
+    Ok(body)
 }
 
 pub(super) struct KiroTimeoutDiagnostic<'a> {
@@ -302,9 +302,10 @@ mod tests {
 
 #[cfg(test)]
 mod stable_recovery_tests {
-    use llm_access_kiro::{parser::frame::encode_json_frame, wire::Event};
+    use axum::body::Bytes;
+    use llm_access_kiro::parser::frame::encode_json_frame;
 
-    use super::*;
+    use super::{super::kiro_responses::BufferedTurn, *};
 
     fn stalled(events: &[(&str, Value)], trailing_partial: bool) -> reqwest::Response {
         let mut bytes = Vec::new();
@@ -339,16 +340,9 @@ mod stable_recovery_tests {
             ),
         ] {
             let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/v1/messages");
-            let bytes = read_response_body(stalled(&events, true), 5, &mut meta, 1, true, true)
+            let decoded = read_response_body(BufferedTurn::Pending(stalled(&events, true)), Protocol::Generate, 5, &mut meta, 1, true, true)
                 .await
                 .expect("valid fixture");
-            let mut decoder = EventStreamDecoder::new();
-            decoder.feed(&bytes).expect("valid fixture");
-            let decoded: Vec<_> = decoder
-                .decode_iter()
-                .map(|f| Event::from_frame(f.expect("valid fixture")).expect("valid fixture"))
-                .collect();
-            assert_eq!(decoder.pending_bytes(), 0);
             assert!(!decoded.iter().any(|e| matches!(e, Event::Metering(_))));
             assert!(decoded
                 .iter()
@@ -370,11 +364,19 @@ mod stable_recovery_tests {
             ],
             false,
         );
-        assert!(read_response_body(body, 5, &mut meta, 1, true, true)
-            .await
-            .is_err());
+        assert!(read_response_body(
+            BufferedTurn::Pending(body),
+            Protocol::Generate,
+            5,
+            &mut meta,
+            1,
+            true,
+            true
+        )
+        .await
+        .is_err());
         let body = stalled(&[("reasoningContentEvent", json!({"text":"thinking"}))], false);
-        let error = read_response_body(body, 5, &mut meta, 1, true, true)
+        let error = read_response_body(BufferedTurn::Pending(body), Protocol::Generate, 5, &mut meta, 1, true, true)
             .await
             .expect_err("expected failure");
         let mut budget = super::super::kiro_stream_retry::KiroStreamRetryBudget::default();

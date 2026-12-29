@@ -79,7 +79,8 @@ impl RequestUsage {
         elapsed_ms: i64,
     ) {
         let _ = self.instruction_normalization.set((
-            (report.changed()
+            (llm_access_core::routes::is_responses_path(self.uri.path())
+                || report.changed()
                 || image_pruning
                     .as_ref()
                     .is_some_and(|pruning| pruning.changed()))
@@ -312,6 +313,7 @@ impl llm_access_core::store::native::ControlStore for RequestUsageStore {
             }
             add_admission_wait(
                 &mut event,
+                &canonical_endpoint(self.context.uri.path()),
                 self.context.admission_wait_ms.load(Ordering::Acquire) as i64,
             );
             if responses && event.key_id == self.key_id {
@@ -349,7 +351,7 @@ impl llm_access_core::store::native::ControlStore for RequestUsageStore {
     }
 }
 
-fn add_admission_wait(event: &mut UsageEvent, wait_ms: i64) {
+fn add_admission_wait(event: &mut UsageEvent, endpoint: &str, wait_ms: i64) {
     let mut diagnostics = event
         .routing_diagnostics_json
         .as_deref()
@@ -359,6 +361,7 @@ fn add_admission_wait(event: &mut UsageEvent, wait_ms: i64) {
     if !diagnostics["timing_phases_ms"].is_object() {
         diagnostics["timing_phases_ms"] = json!({});
     }
+    diagnostics["client_protocol"] = json!(super::upstream_protocol::Wire::client(endpoint));
     diagnostics["timing_phases_ms"]["usage_admission_wait"] = json!(wait_ms);
     event.routing_diagnostics_json = Some(diagnostics.to_string());
     add_pre_handler_elapsed(event, wait_ms);
@@ -492,6 +495,35 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::*;
+    #[tokio::test]
+    async fn responses_preserves_the_client_envelope_only_for_retained_bodies() {
+        let original = Bytes::from_static(br#"{"model":"claude-sonnet-4-6", "input":"hello"}"#);
+        let request = axum::http::Request::post("/v1/responses")
+            .body(Body::from(original.clone()))
+            .expect("fixture");
+        let context = RequestUsage::new(Method::POST, request.uri().clone());
+        let (messages, _, audit) = llm_access_kiro_responses::prepare_with_original(request, 4096)
+            .await
+            .expect("Responses ingress");
+        assert_eq!(messages.uri(), "/v1/messages");
+        assert_eq!(original, audit);
+        context.set_instruction_normalization(audit, Default::default(), None, 0);
+        for capture in [true, false] {
+            let mut event = UsageEvent {
+                client_request_body_json: capture.then(|| "internal".into()),
+                full_request_json: capture.then(|| "internal".into()),
+                ..Default::default()
+            };
+            context.annotate_instructions(&mut event);
+            assert_eq!(event.request_body_bytes, Some(original.len() as i64));
+            assert_eq!(
+                event.client_request_body_json.as_deref(),
+                capture.then(|| std::str::from_utf8(&original).expect("UTF-8"))
+            );
+            assert_eq!(event.full_request_json, event.client_request_body_json);
+        }
+    }
+
     #[test]
     fn image_pruning_audit_respects_body_retention_without_instruction_changes() {
         let original =

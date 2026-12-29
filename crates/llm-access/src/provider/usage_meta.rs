@@ -61,7 +61,8 @@ impl ProviderUsageMetadata {
             retry: UsageRetryDetails::default(),
             kiro_level_retries: Arc::default(),
             routing_diagnostics_json: None,
-            kiro_stream_progress: None,
+            protocol_trace: Default::default(),
+        kiro_stream_progress: None,
             client_ip: "internal".to_string(),
             ip_region: "internal".to_string(),
             request_headers_json: "{}".to_string(),
@@ -118,7 +119,8 @@ impl ProviderUsageMetadata {
             retry: UsageRetryDetails::default(),
             kiro_level_retries: Arc::default(),
             routing_diagnostics_json: None,
-            kiro_stream_progress: None,
+            protocol_trace: Default::default(),
+        kiro_stream_progress: None,
             client_ip,
             ip_region,
             request_headers_json: serialize_headers_json(headers),
@@ -397,6 +399,7 @@ pub async fn send_upstream_request(
     request: reqwest::RequestBuilder,
     meta: &mut ProviderUsageMetadata,
     rpm_reservation: Option<super::RpmReservation>,
+    info: super::upstream_protocol::SendInfo<'_>,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let request = request.build()?;
     meta.upstream_request = llm_access_core::usage::UsageUpstreamRequest::from_http_request(
@@ -408,7 +411,10 @@ pub async fn send_upstream_request(
     if let Some(rpm_reservation) = rpm_reservation {
         rpm_reservation.commit();
     }
-    client.execute(request).await
+    let send = meta.begin_send(info);
+    let result = client.execute(request).await;
+    send.finish(&result);
+    result
 }
 pub fn capture_client_request_body_json(meta: &mut ProviderUsageMetadata, body: &[u8]) {
     if meta.client_request_body_json.is_none() {

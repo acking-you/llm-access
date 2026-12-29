@@ -1,39 +1,95 @@
-//! Account-gated CreateResponse transport; downstream stays on the native
-//! pipeline.
+//! Shared event relay for both inference protocols. Only HTTP errors from
+//! CreateResponse need normalization before the existing retry classifier.
 
-use axum::{
-    body::Bytes,
-    http::{header, Response},
-};
-use futures_util::StreamExt;
-use llm_access_kiro::responses::Decoder;
+use axum::http::{header, Response, StatusCode};
+use futures_util::{stream::BoxStream, StreamExt};
+use llm_access_kiro::{canonical::Protocol, inference::Decoder, wire::Event};
 
-pub(super) async fn adapt(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+pub(super) type EventStream = BoxStream<'static, anyhow::Result<Vec<Event>>>;
+
+pub(super) enum BufferedTurn {
+    Decoded(StatusCode, Vec<Event>),
+    Pending(reqwest::Response),
+}
+
+impl BufferedTurn {
+    pub(super) fn status(&self) -> StatusCode {
+        match self {
+            Self::Decoded(status, _) => *status,
+            Self::Pending(response) => response.status(),
+        }
+    }
+}
+
+/// Keep partial frames in the decoder across the preflight timeout. Never
+/// recreate an AWS frame, replay a prefix or fabricate completion at EOF.
+pub(super) fn events(response: reqwest::Response, protocol: Protocol) -> EventStream {
+    decode_events(response, protocol, None)
+}
+
+/// Bound wire bytes and the memory occupied by retained events together.
+/// Large streaming responses are consumed incrementally and need no such cap.
+pub(super) fn buffered_events(response: reqwest::Response, protocol: Protocol) -> EventStream {
+    decode_events(response, protocol, Some(128 * 1024 * 1024))
+}
+
+fn charge(remaining: &mut Option<usize>, bytes: usize, events: &[Event]) -> anyhow::Result<()> {
+    let Some(remaining) = remaining else { return Ok(()) };
+    // SSE argument deltas inherit the id/name of an earlier event. These
+    // strings can be much larger than the delta itself.
+    let mut size = bytes.saturating_add(std::mem::size_of_val(events));
+    for event in events {
+        if let Event::ToolUse(call) = event {
+            size = size
+                .saturating_add(call.name.len())
+                .saturating_add(call.tool_use_id.len());
+        }
+    }
+    *remaining = remaining
+        .checked_sub(size)
+        .ok_or_else(|| anyhow::anyhow!("Kiro buffered response exceeds the memory budget"))?;
+    Ok(())
+}
+
+fn decode_events(
+    response: reqwest::Response,
+    protocol: Protocol,
+    mut remaining: Option<usize>,
+) -> EventStream {
+    let mut chunks = response.bytes_stream();
+    async_stream::try_stream! {
+        let mut decoder = Decoder::new(protocol);
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk?;
+            charge(&mut remaining, chunk.len(), &[])?;
+            let batch = decoder.push(&chunk)?;
+            charge(&mut remaining, 0, &batch)?;
+            if !batch.is_empty() {
+                yield batch;
+            }
+        }
+        let tail = decoder.finish()?;
+        charge(&mut remaining, 0, &tail)?;
+        if !tail.is_empty() {
+            yield tail;
+        }
+    }
+    .boxed()
+}
+
+pub(super) async fn normalize_error(
+    response: reqwest::Response,
+) -> anyhow::Result<reqwest::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
     let status = response.status();
     let mut headers = response.headers().clone();
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::CONTENT_ENCODING);
     headers.remove(header::TRANSFER_ENCODING);
-    let body = if status.is_success() {
-        headers.insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/vnd.amazon.eventstream"),
-        );
-        let mut upstream = response.bytes_stream();
-        let converted = async_stream::try_stream! {
-            let mut decoder = Decoder::default();
-            while let Some(chunk) = upstream.next().await {
-                let frames = decoder.push(&chunk?)?;
-                if !frames.is_empty() { yield Bytes::from(frames); }
-            }
-            let frames = decoder.finish()?;
-            if !frames.is_empty() { yield Bytes::from(frames); }
-        };
-        // Explicit error type preserves a Send stream without losing decoder causes.
-        let converted = converted.map(|item: Result<Bytes, anyhow::Error>| item);
-        reqwest::Body::wrap_stream(converted)
-    } else {
-        headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static("application/json"));
+    let body = {
         let bytes = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut stream = response.bytes_stream();
             let mut bytes = Vec::new();
@@ -61,9 +117,23 @@ pub(super) async fn adapt(response: reqwest::Response) -> anyhow::Result<reqwest
 
 #[cfg(test)]
 mod tests {
-    use llm_access_kiro::{parser::decoder::EventStreamDecoder, wire::Event};
-
     use super::*;
+
+    #[tokio::test]
+    async fn buffered_limit_counts_events_and_eof_without_limiting_streaming() {
+        let sse = r#"data: {"type":"response.completed","response":{}}"#;
+        let response = || reqwest::Response::from(Response::new(reqwest::Body::from(sse)));
+        for limit in [sse.len() - 1, sse.len()] {
+            let mut limited = decode_events(response(), Protocol::Responses, Some(limit));
+            let err = limited.next().await.expect("result").expect_err("budget");
+            assert!(err.to_string().contains("memory budget"));
+        }
+        let mut stream = events(response(), Protocol::Responses);
+        assert!(matches!(&stream.next().await.expect("result").expect("event")[..], [
+            Event::Metadata(_)
+        ]));
+    }
+
     #[tokio::test]
     async fn adapter_preserves_request_id_usage_and_normalizes_http_errors() {
         let upstream = reqwest::Response::from(
@@ -74,13 +144,14 @@ mod tests {
                     serde_json::json!({"type":"response.completed","response":{"usage":{"kiro:credits":{"value":0.5}}}}))))
                 .expect("valid fixture"),
         );
-        let response = adapt(upstream).await.expect("valid fixture");
+        let response = normalize_error(upstream).await.expect("valid fixture");
         assert_eq!(response.headers()["x-amzn-requestid"], "req-1");
-        let mut decoder = EventStreamDecoder::new();
-        decoder
-            .feed(&response.bytes().await.expect("valid fixture"))
-            .expect("valid fixture");
-        assert!(decoder.decode_iter().any(|f| matches!(Event::from_frame(f.expect("valid fixture")).expect("valid fixture"),Event::Metering(m) if m.usage == Some(0.5))));
+        let mut stream = events(response, Protocol::Responses);
+        let batch = stream.next().await.expect("events").expect("valid fixture");
+        assert!(batch
+            .iter()
+            .any(|event| matches!(event, Event::Metering(m) if m.usage == Some(0.5))));
+        assert!(stream.next().await.is_none());
         let upstream = reqwest::Response::from(
             Response::builder()
                 .status(429)
@@ -90,7 +161,7 @@ mod tests {
                 ))
                 .expect("valid fixture"),
         );
-        let response = adapt(upstream).await.expect("valid fixture");
+        let response = normalize_error(upstream).await.expect("valid fixture");
         assert_eq!(response.status().as_u16(), 429);
         assert_eq!(response.headers()["retry-after"], "3");
         let error: serde_json::Value = response.json().await.expect("valid fixture");

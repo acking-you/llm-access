@@ -201,9 +201,13 @@ pub(super) async fn dispatch(
     .await
     .with_request_body(&body, 0)
     .with_request_activity(deps.request_activity.clone(), &key.key_id);
+    meta.protocol_trace = automatic.protocol_trace.at(automatic.chain.attempt);
     // The collector retains the native account history on the source attempt.
     // Never attribute its selections to the next provider.
     if let Some(fields) = automatic.diagnostics.as_object_mut() {
+        fields.remove("protocol_attempts");
+        fields.remove("upstream_protocol");
+        fields.remove("protocol_attempts_omitted");
         fields.remove("kiro_cache_routing");
         fields.remove("kiro_catalog_discovery");
         fields.remove("kiro_model_cooldown");

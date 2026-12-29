@@ -38,6 +38,7 @@ mod usage;
 
 #[derive(Clone)]
 pub(crate) struct AutomaticRequest {
+    pub(super) protocol_trace: super::upstream_protocol::Trace,
     pub chain: UsageRequestChain,
     pub trigger: &'static str,
     pub diagnostics: Value,
@@ -311,6 +312,7 @@ async fn dispatch_proxy(
     let progress = Arc::new(Mutex::new(0));
     let endpoint = endpoint(parts.uri.path());
     let journal = Arc::new(ChainStore {
+        protocol_trace: Default::default(),
         inner: deps.control_store.clone(),
         original: body.clone(),
         key_id: key.key_id.clone(),
@@ -344,6 +346,7 @@ async fn dispatch_proxy(
     let completion = usage::Completion::new(journal.clone());
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
+        protocol_trace: journal.protocol_trace.clone(),
         chain,
         trigger: "kiro_primary_error",
         diagnostics: json!({}),
@@ -867,6 +870,7 @@ struct RelayFailure {
 /// Collect attempts in memory; persist one complete request after all provider
 /// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
+    protocol_trace: super::upstream_protocol::Trace,
     inner: Arc<dyn ControlStore>,
     original: Bytes,
     key_id: String,

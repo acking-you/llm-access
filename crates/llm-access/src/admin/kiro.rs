@@ -964,14 +964,7 @@ pub(crate) async fn probe_admin_kiro_account_model(
         )
             .into_response();
     };
-    let upstream_request =
-        build_direct_kiro_model_probe_request(&request.model, route.profile_arn.clone());
-    let request_body = match serde_json::to_vec(&upstream_request) {
-        Ok(body) => body,
-        Err(_) => {
-            return internal_error("Failed to encode Kiro model probe request").into_response();
-        },
-    };
+    let upstream_request = build_direct_kiro_model_probe_request(&request.model);
     let upstream_url = format!(
         "{}/generateAssistantResponse",
         kiro_refresh::runtime_upstream_base_url(&route.api_region)
@@ -983,11 +976,11 @@ pub(crate) async fn probe_admin_kiro_account_model(
         state.provider_state.route_store().as_ref(),
         rpm_limiter.as_ref(),
         upstream_url,
-        &request_body,
+        upstream_request,
     )
     .await
     {
-        Ok(response) => {
+        Ok((protocol, response)) => {
             let upstream_status_code = response.status().as_u16();
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
@@ -1011,7 +1004,7 @@ pub(crate) async fn probe_admin_kiro_account_model(
                         .into_response();
                 },
             };
-            let events = match provider::decode_kiro_events_from_bytes(&bytes) {
+            let events = match llm_access_kiro::inference::Decoder::decode(protocol, &bytes) {
                 Ok(events) => events,
                 Err(err) => {
                     return (
@@ -1027,7 +1020,7 @@ pub(crate) async fn probe_admin_kiro_account_model(
                             latency_ms: started_at.elapsed().as_millis().min(i64::MAX as u128)
                                 as i64,
                             checked_at: now_ms(),
-                            message: err,
+                            message: err.to_string(),
                         }),
                     )
                         .into_response();

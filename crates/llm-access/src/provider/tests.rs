@@ -1022,6 +1022,7 @@ async fn wait_for_usage_event_count(store: &RecordingControlStore, expected: usi
 
 fn usage_meta_for_retry_test() -> super::ProviderUsageMetadata {
     super::ProviderUsageMetadata {
+        protocol_trace: Default::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -4927,12 +4928,12 @@ async fn kiro_generate_rpm_limit_counts_only_real_upstream_starts() {
     route.account_request_rpm_limit = 1;
     let upstream_url = format!("{upstream_base}/generateAssistantResponse");
     let rpm_limiter = super::RpmLimiter::default();
-    let first = super::call_kiro_generate_for_route(
+    let (_, first) = super::call_kiro_generate_for_route(
         &route,
         empty_route_store().as_ref(),
         &rpm_limiter,
         upstream_url.clone(),
-        br#"{}"#,
+        llm_access_kiro::canonical::Conversation::single("claude-opus-5.5","probe","test".into()),
     )
     .await
     .expect("first request should reach upstream");
@@ -4943,7 +4944,7 @@ async fn kiro_generate_rpm_limit_counts_only_real_upstream_starts() {
         empty_route_store().as_ref(),
         &rpm_limiter,
         upstream_url,
-        br#"{}"#,
+        llm_access_kiro::canonical::Conversation::single("claude-opus-5.5","probe","test".into()),
     )
     .await
     .expect_err("second request should be rejected by the local rolling window");
@@ -5435,7 +5436,7 @@ async fn kiro_auth_refresh_failure_hides_provider_and_account_details() {
         empty_route_store().as_ref(),
         &super::RpmLimiter::default(),
         "http://127.0.0.1:1/generateAssistantResponse".to_string(),
-        br#"{}"#,
+        llm_access_kiro::canonical::Conversation::single("claude-opus-5.5","probe","test".into()),
     )
     .await
     .expect_err("missing refresh token should reject before upstream dispatch");
@@ -10326,6 +10327,7 @@ async fn kiro_websearch_usage_omits_heavy_payload_on_success() {
     };
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
+        protocol_trace: Default::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -10437,6 +10439,7 @@ async fn kiro_websearch_usage_captures_heavy_payload_on_error_by_default() {
     };
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
+        protocol_trace: Default::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -10564,6 +10567,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
             .expect("cache context");
     let meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
+        protocol_trace: Default::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),
@@ -10644,6 +10648,7 @@ async fn kiro_usage_captures_full_payload_when_key_full_request_logging_enabled(
 fn provider_usage_metadata_tracks_stream_outcome_fields() {
     let mut meta = super::ProviderUsageMetadata {
         kiro_level_retries: Arc::default(),
+        protocol_trace: Default::default(),
         kiro_stream_progress: None,
         started_at: Instant::now(),
         request_method: "POST".to_string(),

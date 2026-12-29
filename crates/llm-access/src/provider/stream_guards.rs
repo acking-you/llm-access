@@ -18,7 +18,6 @@ use llm_access_kiro::{
         resolve_input_tokens_with_threshold, KiroRuntimeFailure, SseEvent, StreamContext,
     },
     cache_sim::AnchorTokenCounts,
-    parser::decoder::EventStreamDecoder,
     scheduler::KiroRequestScheduler,
     wire::{AssistantMessage, Event, RefusalDetails},
 };
@@ -33,7 +32,7 @@ use super::{
     kiro_dispatch::{
         call_kiro_generate_for_route_with_usage, is_invalid_kiro_thinking_signature,
         prepare_kiro_policy_fallback_request, prepare_kiro_stream_response_for_route,
-        strip_kiro_reasoning_content, KiroStreamPrepareContext,
+        KiroStreamPrepareContext,
     },
     kiro_error::{
         kiro_json_error, policy_fallback_failure_status, rebrand_kiro_for_user, KiroRouteFailure,
@@ -45,8 +44,8 @@ use super::{
         kiro_runtime_failure_message, kiro_runtime_failure_retry_delay, KiroRetryAction,
         KiroRuntimeErrorDiagnostic,
     },
-    kiro_model::decode_kiro_events_from_bytes,
     kiro_policy::{capture_kiro_refusal, mark_kiro_turn_refused, KiroTurnRefused},
+    kiro_responses::BufferedTurn,
     kiro_stream_retry::{KiroStreamRetryBudget, StreamErrorRetryInput},
     kiro_timeout::{record_kiro_timeout, KiroTimeoutDiagnostic, KIRO_STREAM_IDLE_TIMEOUT_REASON},
     kiro_usage::{
@@ -276,7 +275,6 @@ fn try_kiro_runtime_failure_retry(
         .then_some(delay)
 }
 
-
 impl KiroStreamRecordGuard {
     fn emit_event(&mut self, mut event: SseEvent) -> KiroTurnFrame {
         if self.recorded.is_some() && event.event == "error" {
@@ -415,30 +413,28 @@ impl Drop for KiroStreamRecordGuard {
 }
 
 enum KiroInitialStreamOutcome {
-    Refusal { details: RefusalDetails, events: Vec<Event> },
+    Refusal(RefusalDetails),
     Failure(String),
 }
 
-fn kiro_initial_stream_outcome(bytes: &[u8]) -> Result<Option<KiroInitialStreamOutcome>, String> {
-    let events = decode_kiro_events_from_bytes(bytes)?;
+// Inspection must never consume the prefix. A refusal without a policy
+// fallback still needs to reach normal stream handling, including metering.
+fn kiro_initial_stream_outcome(events: &[Event]) -> Option<KiroInitialStreamOutcome> {
     let refusal = events.iter().find_map(|event| match event {
         Event::Metadata(metadata) => metadata.refusal(),
         _ => None,
     });
     if let Some(refusal) = refusal {
-        return Ok(Some(KiroInitialStreamOutcome::Refusal {
-            details: refusal,
-            events,
-        }));
+        return Some(KiroInitialStreamOutcome::Refusal(refusal));
     }
     let failure = events
         .iter()
         .filter(|event| matches!(event, Event::Error { .. } | Event::Exception { .. }))
         .find_map(KiroRuntimeFailure::from_event)
         .map(|failure| kiro_runtime_failure_message(&failure.code, &failure.message));
-    Ok(failure
+    failure
         .filter(|message| !is_invalid_kiro_thinking_signature(message))
-        .map(KiroInitialStreamOutcome::Failure))
+        .map(KiroInitialStreamOutcome::Failure)
 }
 
 async fn record_kiro_pre_response_stream_failure(
@@ -539,46 +535,12 @@ pub(super) async fn stream_kiro_turn(
 ) -> Result<(StatusCode, BoxStream<'static, Result<KiroTurnFrame, std::io::Error>>), Response> {
     let mut initial_policy_fallback_attempted = false;
     loop {
-        let outcome = if response.prefetched_complete_frame {
-            match kiro_initial_stream_outcome(&response.buffered_prefix) {
-                Ok(outcome) => outcome,
-                Err(message) => {
-                    let status = StatusCode::BAD_GATEWAY;
-                    if initial_policy_fallback_attempted {
-                        finish_kiro_policy_fallback_diagnostics(
-                            &mut ctx.usage_meta,
-                            "failed",
-                            Some(status),
-                        );
-                    }
-                    capture_client_request_body_json(&mut ctx.usage_meta, &ctx.client_request_body);
-                    capture_upstream_request_body_json(
-                        &mut ctx.usage_meta,
-                        &ctx.upstream_request_body,
-                    );
-                    capture_error_message(&mut ctx.usage_meta, &message);
-                    capture_error_body(
-                        &mut ctx.usage_meta,
-                        &anthropic_json_error_body("api_error", &message),
-                    );
-                    record_kiro_pre_response_stream_failure(&mut ctx, status).await;
-                    return Err(kiro_json_error(status, "api_error", &message));
-                },
-            }
-        } else {
-            // A short prelude may contain only a partial AWS EventStream
-            // frame. Start the downstream response and let the relay finish
-            // decoding it after keep-alives are available.
-            None
-        };
+        let outcome = kiro_initial_stream_outcome(&response.prefetched);
         let Some(outcome) = outcome else {
             break;
         };
-        let (refusal, refused_events) = match outcome {
-            KiroInitialStreamOutcome::Refusal {
-                details,
-                events,
-            } => (details, events),
+        let refusal = match outcome {
+            KiroInitialStreamOutcome::Refusal(details) => details,
             KiroInitialStreamOutcome::Failure(message) => {
                 let status = StatusCode::BAD_GATEWAY;
                 if initial_policy_fallback_attempted {
@@ -601,7 +563,7 @@ pub(super) async fn stream_kiro_turn(
         };
 
         if let Some(plan) = ctx.policy_fallback.take() {
-            for event in &refused_events {
+            for event in &response.prefetched {
                 if let Event::Metadata(metadata) = event {
                     capture_kiro_refusal(&mut ctx.usage_meta, metadata, &ctx.model, false);
                 }
@@ -860,7 +822,7 @@ pub(super) async fn stream_kiro_turn(
         let mut output_committed = false;
         let mut refused = false;
         let mut upstream_response = Some(response);
-        let mut retry_request_body = upstream_request_body.to_vec();
+        let mut retry_request_body = upstream_request_body.clone();
         let mut retry_budget = KiroStreamRetryBudget::default();
         let mut invalid_signature_retried = false;
         let mut policy_fallback = policy_fallback;
@@ -881,13 +843,12 @@ pub(super) async fn stream_kiro_turn(
             let response = upstream_response
                 .take()
                 .expect("Kiro stream attempt must have a response");
+            let mut first_kiro_frame_marked = !response.prefetched.is_empty();
             let mut body_stream = futures_util::stream::once(async move {
-                Ok(response.buffered_prefix)
+                Ok(response.prefetched)
             })
             .chain(response.remaining)
             .boxed();
-            let mut decoder = EventStreamDecoder::new();
-            let mut first_kiro_frame_marked = response.prefetched_complete_frame;
             let watchdog_enabled = guard.route.stream_idle_timeout_ms > 0;
             let idle_timeout = Duration::from_millis(guard.route.stream_idle_timeout_ms);
             let warn_ms = super::kiro_timeout::watchdog_warn_ms();
@@ -920,6 +881,13 @@ pub(super) async fn stream_kiro_turn(
                             idle_wait_remaining.saturating_sub(wait_started.elapsed());
                         match chunk_result {
                             Some(Ok(chunk)) => chunk,
+                            Some(Err(err)) if !err.is::<reqwest::Error>() => {
+                                // Invalid frames must never enter transport retries or
+                                // stall recovery, even after a complete tool call.
+                                guard.mark_internal_failure();
+                                yield Err(std::io::Error::other(format!("failed to decode Kiro event: {err}")));
+                                return;
+                            },
                             Some(Err(err)) => {
                                 stream_read_failure = Some(format!(
                                     "failed to read Kiro Runtime stream: {err}"
@@ -954,28 +922,7 @@ pub(super) async fn stream_kiro_turn(
                         continue 'read_attempt;
                     }
                 };
-                if let Err(err) = decoder.feed(&chunk) {
-                    guard.mark_internal_failure();
-                    yield Err(std::io::Error::other(format!("failed to decode kiro event bytes: {err}")));
-                    return;
-                }
-                for frame in decoder.decode_iter() {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(err) => {
-                            guard.mark_internal_failure();
-                            yield Err(std::io::Error::other(format!("failed to decode kiro event frame: {err}")));
-                            return;
-                        },
-                    };
-                    let event = match Event::from_frame(frame) {
-                        Ok(event) => event,
-                        Err(err) => {
-                            guard.mark_internal_failure();
-                            yield Err(std::io::Error::other(format!("failed to parse kiro event: {err}")));
-                            return;
-                        },
-                    };
+                for event in chunk {
                     if !first_kiro_frame_marked {
                         guard.usage_meta.mark_first_kiro_frame();
                         first_kiro_frame_marked = true;
@@ -1190,7 +1137,7 @@ pub(super) async fn stream_kiro_turn(
                                     context_usage_min_request_tokens,
                                 )
                                 .with_system_prompt_token_offset(system_prompt_token_offset);
-                                retry_request_body = fallback.upstream_request_body.to_vec();
+                                retry_request_body = fallback.upstream_request_body.clone();
                                 empty_response_retry_enabled =
                                     fallback.empty_response_retry_enabled;
                                 truncated_response_retry_enabled =
@@ -1340,7 +1287,7 @@ pub(super) async fn stream_kiro_turn(
                     && attempt_number < 3
                     && guard.usage_meta.kiro_same_account_retry_available()
                     && is_invalid_kiro_thinking_signature(&failure_text)
-                    && strip_kiro_reasoning_content(&mut retry_request_body)
+                    && retry_request_body.without_reasoning()
                 {
                     invalid_signature_retried = true;
                     guard.stream_ctx.clear_upstream_failure();
@@ -1773,7 +1720,7 @@ pub(super) async fn stream_kiro_turn(
                     route_store,
                     rpm_limiter,
                     upstream_url,
-                    upstream_request_body: Bytes::from(retry_request_body),
+                    upstream_request_body: retry_request_body,
                     cache_ctx: guard.cache_ctx.clone(),
                     // The initial fallback plan predates the appended search results.
                     policy_fallback: None,
@@ -1798,7 +1745,7 @@ pub(super) async fn stream_kiro_turn(
     Ok((status, body_stream.boxed()))
 }
 pub async fn non_stream_kiro_response(
-    response: reqwest::Response,
+    response: BufferedTurn,
     mut ctx: KiroResponseContext,
 ) -> Response {
     non_stream_kiro_turn(response, &mut ctx, &mut None, false).await
@@ -1806,7 +1753,7 @@ pub async fn non_stream_kiro_response(
 
 // Keep account/key permits with the caller across hosted-tool continuations.
 pub(super) async fn non_stream_kiro_turn(
-    response: reqwest::Response,
+    response: BufferedTurn,
     ctx: &mut KiroResponseContext,
     assistant: &mut Option<Vec<llm_access_kiro::wire::AssistantMessage>>,
     hosted_search: bool,
@@ -1821,7 +1768,7 @@ pub(super) async fn non_stream_kiro_turn(
     usage_meta.kiro_safeguard_usage.clear();
     usage_meta.kiro_safeguard_synthetic_usage = None;
     let mut response = response;
-    let mut retry_request_body = ctx.upstream_request_body.to_vec();
+    let mut retry_request_body = ctx.upstream_request_body.clone();
     let mut retry_budget = KiroStreamRetryBudget::default();
     let mut invalid_signature_retried = false;
     let mut total_content_chars = 0usize;
@@ -1833,8 +1780,9 @@ pub(super) async fn non_stream_kiro_turn(
     let (status, events) = loop {
         attempt += 1;
         let status = response.status();
-        let bytes = match super::kiro_timeout::read_response_body(
+        let events = match super::kiro_timeout::read_response_body(
             response,
+            retry_request_body.plan().protocol,
             ctx.route.stream_idle_timeout_ms,
             &mut usage_meta,
             attempt,
@@ -1895,7 +1843,7 @@ pub(super) async fn non_stream_kiro_turn(
                 )
                 .await
                 {
-                    Ok(response) => response,
+                    Ok(response) => BufferedTurn::Pending(response),
                     Err(failure) => {
                         capture_error_bytes(&mut usage_meta, &failure.body);
                         return kiro_json_error(
@@ -1934,10 +1882,6 @@ pub(super) async fn non_stream_kiro_turn(
                     "failed to read kiro upstream response",
                 );
             },
-        };
-        let events = match decode_kiro_events_from_bytes(&bytes) {
-            Ok(events) => events,
-            Err(err) => return kiro_json_error(StatusCode::BAD_GATEWAY, "api_error", &err),
         };
         let content_chars = events
             .iter()
@@ -2059,7 +2003,7 @@ pub(super) async fn non_stream_kiro_turn(
                             &fallback.upstream_request_body,
                         );
                     }
-                    retry_request_body = fallback.upstream_request_body.to_vec();
+                    retry_request_body = fallback.upstream_request_body.clone();
                     ctx.model = fallback.model;
                     ctx.upstream_request_body = fallback.upstream_request_body;
                     ctx.request_input_tokens = fallback
@@ -2090,7 +2034,7 @@ pub(super) async fn non_stream_kiro_turn(
                     )
                     .await
                     {
-                        Ok(response) => response,
+                        Ok(response) => BufferedTurn::Pending(response),
                         Err(failure) => {
                             let status = policy_fallback_failure_status(&failure);
                             let message = "AWS Bedrock Runtime policy fallback request failed";
@@ -2174,7 +2118,7 @@ pub(super) async fn non_stream_kiro_turn(
             && failure_text
                 .as_deref()
                 .is_some_and(is_invalid_kiro_thinking_signature)
-            && strip_kiro_reasoning_content(&mut retry_request_body)
+            && retry_request_body.without_reasoning()
         {
             invalid_signature_retried = true;
             Some(SameAccountRetryReason::InvalidThinkingSignature)
@@ -2258,7 +2202,7 @@ pub(super) async fn non_stream_kiro_turn(
         )
         .await
         {
-            Ok(response) => response,
+            Ok(response) => BufferedTurn::Pending(response),
             Err(failure) => {
                 capture_error_bytes(&mut usage_meta, &failure.body);
                 return kiro_json_error(

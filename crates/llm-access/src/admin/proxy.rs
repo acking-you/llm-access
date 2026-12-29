@@ -631,20 +631,13 @@ pub(crate) async fn resolve_admin_kiro_probe_proxy(
 
 pub(crate) fn build_direct_kiro_model_probe_request(
     model: &str,
-    profile_arn: Option<String>,
-) -> llm_access_kiro::wire::KiroRequest {
-    let conversation_id = format!("admin-model-probe-{}", uuid::Uuid::new_v4().simple());
-    let current_message = llm_access_kiro::wire::CurrentMessage::new(
-        llm_access_kiro::wire::UserInputMessage::new(ADMIN_KIRO_MODEL_PROBE_PROMPT, model),
-    );
-    llm_access_kiro::wire::KiroRequest {
-        conversation_state: llm_access_kiro::wire::ConversationState::new(conversation_id)
-            .with_chat_trigger_type("MANUAL")
-            .with_current_message(current_message),
-        profile_arn,
-        additional_model_request_fields: None,
-        system_prompt: None,
-    }
+) -> llm_access_kiro::canonical::Conversation {
+    let id = format!("admin-model-probe-{}", uuid::Uuid::new_v4().simple());
+    llm_access_kiro::canonical::Conversation::single(
+        model,
+        &id,
+        ADMIN_KIRO_MODEL_PROBE_PROMPT.into(),
+    )
 }
 
 pub(crate) fn kiro_probe_eventstream_error_message(

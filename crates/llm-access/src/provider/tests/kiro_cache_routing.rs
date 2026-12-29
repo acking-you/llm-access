@@ -237,22 +237,25 @@ async fn cache_first_prefers_warm_account_and_mcp_never_overwrites_main_binding(
     let payload: llm_access_kiro::anthropic::types::MessagesRequest = serde_json::from_value(serde_json::json!({"model":"claude-sonnet-4-6", "max_tokens":128,
         "messages":[{"role":"user", "content":"repeated context ".repeat(800)}, {"role":"assistant", "content":"ready"}, {"role":"user", "content":"next"}]})).expect("valid test fixture");
     let conversion =
-        llm_access_kiro::anthropic::converter::convert_normalized_request_with_resolved_session(
+        llm_access_kiro::anthropic::converter::lower_kiro_request(
             llm_access_kiro::anthropic::converter::normalize_request(&payload)
                 .expect("valid test fixture"),
             false,
             llm_access_kiro::anthropic::converter::resolve_conversation_id_from_metadata(
                 payload.metadata.as_ref(),
             ),
+            None,
         )
         .expect("valid test fixture");
+    let hints =
+        crate::provider::kiro_cache_routing::CacheHints::from_canonical(&conversion.canonical);
     let routes = vec![
         kiro_route_for_selection("alpha", "alpha", 90.0, None),
         kiro_route_for_selection("beta", "beta", 10.0, None),
     ];
     let context = crate::provider::kiro_model::build_kiro_cache_context(
         &routes[1],
-        &conversion.conversation_state,
+        &llm_access_kiro::canonical::generate::project(&conversion.canonical, false, None),
         &simulator,
         None,
     )
@@ -285,7 +288,7 @@ async fn cache_first_prefers_warm_account_and_mcp_never_overwrites_main_binding(
                 routes: &routes,
                 failed: &HashSet::new(),
                 groups: None,
-                conversion: Some(&conversion),
+                conversion: Some(&hints),
                 auxiliary: false,
             },
             &mut meta,

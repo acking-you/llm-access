@@ -42,6 +42,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         previous_usage_event_id: None,
     };
     let collector = Arc::new(ChainStore {
+        protocol_trace: Default::default(),
         inner: Arc::new(RequestUsageStore {
             inner: store.clone(),
             context: context.clone(),
@@ -103,6 +104,33 @@ fn kiro_context_fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
     chain.events.get_mut().insert(0, native);
     chain.events.get_mut().insert(1, fallback);
     (store, context, collector)
+}
+
+#[tokio::test]
+async fn final_preflight_does_not_erase_or_duplicate_the_last_actual_protocol() {
+    use crate::provider::upstream_protocol::{SendInfo, Wire};
+
+    let (store, _, collector) = kiro_context_fixture();
+    drop(collector.protocol_trace.at(0).start(SendInfo {
+        protocol: Wire::KiroResponses,
+        scope: "inference",
+        account: "a",
+        model: Some("claude-opus-5.5"),
+    }));
+    collector.outcome.lock().status = 503;
+    drop(collector);
+    let event = recorded(&store).await;
+    let json: Value =
+        serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("details"))
+            .expect("JSON");
+    let layers = &json["request_chain"]["attempts"];
+    assert_eq!(json["upstream_protocol"], "kiro_responses");
+    assert_eq!(
+        layers[0]["routing_diagnostics_json"]["protocol_attempts"][0]["outcome"],
+        "cancelled"
+    );
+    assert_eq!(layers[1]["routing_diagnostics_json"]["protocol_attempts"], json!([]));
+    assert!(layers[1]["upstream_protocol"].is_null());
 }
 
 #[tokio::test]

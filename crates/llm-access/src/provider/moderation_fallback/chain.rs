@@ -165,6 +165,8 @@ impl Chain {
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
         let mut input = self.input.clone();
+        input.usage_meta.protocol_trace =
+            input.usage_meta.protocol_trace.at(self.executed_attempts);
         let mut node = self.targets[self.active_index].node.clone();
         if let Some(node) = &mut node {
             node.deadline = node
@@ -215,6 +217,7 @@ impl Chain {
             })
         {
             chain.attempt += self.executed_attempts;
+            input.usage_meta.protocol_trace = input.usage_meta.protocol_trace.at(chain.attempt);
             if let Some(progress) = &input.config.progress {
                 *progress.lock() = chain.attempt;
             }

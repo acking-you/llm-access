@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 pub use convert::{
     convert_kiro_conversation, convert_normalized_request_with_resolved_session,
     convert_normalized_request_with_resolved_session_and_profile, current_user_message_range,
-    web_search_tool_result_text,
+    lower_kiro_request, web_search_tool_result_text,
 };
 pub use model::{
     generation_5_model_spec, get_context_window_size, map_model, model_effort_alias,
@@ -45,15 +45,15 @@ pub use session::{
     resolve_root_conversation_id,
 };
 pub use thinking::{
-    additional_model_request_fields, additional_model_request_fields_for_effort,
-    apply_legacy_thinking_prefix, EffortSchemaPath,
+    additional_model_request_fields, additional_model_request_fields_for_effort, has_thinking_tags,
+    legacy_thinking_prefix, EffortSchemaPath,
 };
 pub use tool_result::extract_tool_result_content;
 pub(crate) use tool_result::parse_stringified_tool_result_content;
 pub use validate::validate_messages_request;
 
 use super::types::{MessagesRequest, SystemMessage};
-use crate::wire::{ConversationState, KiroDocument, KiroImage, ToolResult};
+use crate::wire::ConversationState;
 
 /// Request-scoped behavior supplied by the gateway model registry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -97,11 +97,20 @@ const STRUCTURED_OUTPUT_TOOL_DESCRIPTION: &str =
      this tool exactly once and do not emit any free-form text outside the tool call.";
 const KIRO_MAX_CURRENT_MESSAGE_IMAGES: usize = 10;
 const KIRO_MAX_CONVERSATION_DOCUMENTS: usize = 5;
-const EMPTY_TOOL_RESULT_PLACEHOLDER: &str = "(empty result)";
-const EMPTY_DOCUMENT_PLACEHOLDER: &str = "(document attached)";
 
-/// Successful output of [`convert_request`], containing the Kiro wire
-/// `ConversationState` ready to be sent upstream.
+
+/// Policy-checked input shared by all eligible accounts. Neither an HTTP
+/// request body nor a Generate envelope is materialized during lowering.
+#[derive(Debug)]
+pub struct CanonicalInput {
+    pub canonical: std::sync::Arc<crate::canonical::Conversation>,
+    pub tool_name_map: HashMap<String, String>,
+    pub session_tracking: SessionTracking,
+    pub has_history_images: bool,
+    pub structured_output_tool_name: Option<String>,
+}
+
+/// Compatibility projection for offline replay and historical cache anchors.
 #[derive(Debug)]
 pub struct ConversionResult {
     pub conversation_state: ConversationState,
@@ -125,14 +134,6 @@ impl ConversionResult {
         }
         state
     }
-}
-
-#[derive(Debug, Default)]
-struct ProcessedMessageContent {
-    text: String,
-    images: Vec<KiroImage>,
-    documents: Vec<KiroDocument>,
-    tool_results: Vec<ToolResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

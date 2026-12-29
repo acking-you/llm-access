@@ -426,16 +426,30 @@ async fn dispatch_fallback_attempt(
         .into_iter()
         .flatten()
         .min();
-    let sending = send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None);
+    let account = fallback_account_label(&input.usage_meta);
+    let info = super::upstream_protocol::SendInfo {
+        protocol: super::upstream_protocol::Wire::fallback(
+            custom.as_ref().map(|service| service.protocol),
+            &input.endpoint,
+        ),
+        account: &account,
+        model: Some(&target_model),
+        scope: if custom.is_some() { "fallback" } else { "managed_hop" },
+    };
+    let sending =
+        send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None, info);
     let received = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, sending).await {
             Ok(result) => {
                 result.map_err(|error| (StatusCode::BAD_GATEWAY, error.without_url().to_string()))
             },
-            Err(_) => Err((
-                StatusCode::GATEWAY_TIMEOUT,
-                "Fallback node headers or total deadline exceeded".to_string(),
-            )),
+            Err(_) => {
+                input.usage_meta.protocol_trace.timed_out();
+                Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Fallback node headers or total deadline exceeded".to_string(),
+                ))
+            },
         }
     } else {
         sending
@@ -1384,7 +1398,7 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         request_body_bytes: record.meta.request_body_bytes,
         quota_failover_count: record.meta.quota_failover_count,
         retry: record.meta.retry.clone(),
-        routing_diagnostics_json: record.meta.routing_diagnostics_json.clone(),
+        routing_diagnostics_json: record.meta.protocol_diagnostics(),
         input_uncached_tokens: record.usage.input_uncached_tokens,
         input_cached_tokens: record.usage.input_cached_tokens,
         output_tokens: record.usage.output_tokens,

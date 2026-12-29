@@ -1,4 +1,6 @@
 import { useConsoleLoad } from "../use-console-load";
+import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
+import { protocolName } from "../usage-protocol";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
@@ -865,6 +867,8 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const physical = protocolName(diagnostics.upstream_protocol);
+  if (physical) badges.push({ label: physical, tone: "info", title: "最后一次实际发送的上游协议" });
   const compaction = asObject(diagnostics.kiro_context_compaction);
   if (compaction.outcome === "compacted") badges.push({ label: "自动预算压缩", tone: "info", title: `${compactNumber(asObject(compaction.before).estimated_input_tokens)} → ${compactNumber(asObject(compaction.after).estimated_input_tokens)} 估算 tokens；无需摘要模型调用` });
   if (compaction.outcome === "cannot_fit") badges.push({ label: "预算压缩后仍超限", tone: "danger", title: "受保护内容无法缩减，返回客户端压缩错误" });
@@ -1500,6 +1504,11 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
+      {!diagnostics.request_chain && (diagnostics.protocol_attempts || diagnostics.upstream_protocol || (diagnostics.client_protocol && detail.provider_type === "kiro" && !reviewAttempts.length && !safeguards.synthetic_response)) ?
+        <DetailSection title="实际协议">
+          {diagnostics.client_protocol ? <p className="console-muted">客户端入口 · {protocolName(diagnostics.client_protocol)}</p> : null}
+          <UsageProtocolTimeline diagnostics={diagnostics} showMissing />
+        </DetailSection> : null}
       <UsageAccountAttempts detail={detail} />
       {!diagnostics.request_chain && <AccountTimeline diagnostics={diagnostics} />}
       <KiroSessionUsage diagnostics={diagnostics} />
@@ -1550,6 +1559,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           return <li className="console-fallback-route-step" key={`${text(attempt.provider_type)}-${index}`}>
             <div className="console-fallback-route-marker">{index + 1}</div>
             <div className="console-fallback-route-body"><strong>{text(attempt.provider_type, "Kiro")} · {text(attempt.model)} · HTTP {text(attempt.status_code)}</strong>
+              <UsageProtocolTimeline diagnostics={attempt} />
               <p>{attempt.account_name ? `账号 ${text(attempt.account_name)} · ` : ""}耗时 {formatDuration(attempt.latency_ms)} · {text(attempt.error_class, text(attempt.failure_kind, text(attempt.outcome, "未记录结果")))}{attempt.next_action ? ` · ${text(attempt.next_action)}` : ""}</p>
               {usageId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(usageId)}>查看节点 Usage</button> : plannedUsageId ? <button type="button" className="ghost" onClick={() => props.onOpenEvent(plannedUsageId)}>查看预留 Usage（可能尚未生成）</button> : <span className="console-muted">无独立 Usage</span>}
             </div>

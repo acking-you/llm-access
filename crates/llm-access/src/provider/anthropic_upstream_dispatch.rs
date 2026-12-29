@@ -572,6 +572,7 @@ async fn dispatch_anthropic_upstream_routes(
             if attempt_count > 0 {
                 automatic.advance_primary();
             }
+            usage_meta.protocol_trace = automatic.protocol_trace.at(automatic.chain.attempt);
             merge_routing_diagnostics_json(
                 &mut usage_meta,
                 &serde_json::json!({"request_chain":automatic.chain,
@@ -1197,7 +1198,12 @@ async fn dispatch_one_route(
         Instant::now(),
     )?;
     let response =
-        match send_upstream_request(&client, request, usage_meta, Some(rpm_reservation)).await {
+        match send_upstream_request(&client, request, usage_meta, Some(rpm_reservation), super::upstream_protocol::SendInfo {
+            protocol: super::upstream_protocol::Wire::AnthropicMessages,
+            account: &route.channel_name,
+            model: Some(mapped_model.as_deref().unwrap_or(context.effective_model)),
+            scope: "inference",
+        }).await {
             Ok(response) => response,
             Err(err) => {
                 capture_error_message(usage_meta, &err.to_string());
@@ -1483,7 +1489,7 @@ async fn record_direct_usage(
         request_body_bytes: meta.request_body_bytes,
         quota_failover_count: meta.quota_failover_count,
         retry: meta.retry.clone(),
-        routing_diagnostics_json: meta.routing_diagnostics_json.clone().or_else(|| {
+        routing_diagnostics_json: meta.protocol_diagnostics().or_else(|| {
             Some(
                 serde_json::json!({
                 "upstream_pool": "direct_anthropic",

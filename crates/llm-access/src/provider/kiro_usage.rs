@@ -56,7 +56,7 @@ pub(super) fn kiro_usage_event_from_meta(
         quota_failover_count: meta.quota_failover_count,
         retry: meta.retry.clone(),
         routing_diagnostics_json: meta
-            .routing_diagnostics_json
+            .protocol_diagnostics()
             .as_deref()
             .map(sanitize_kiro_diagnostics_json),
         client_ip: meta.client_ip.clone(),

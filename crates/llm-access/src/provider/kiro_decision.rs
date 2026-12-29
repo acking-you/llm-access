@@ -110,6 +110,7 @@ pub(super) struct AttemptUsage {
     pub token_source: &'static str,
     pub usage_complete: bool,
     pub upstream_called: Option<bool>,
+    pub protocol_attempts: super::upstream_protocol::Trace,
 }
 
 /// Account-bound transport; request headers and physical activity attribution
@@ -240,19 +241,20 @@ async fn call_attempt<P: DecisionPolicy>(
     let output = policy.output_instruction();
     let conversation_id = attempt.invocation_id;
     let prompt = format!("{input}\n\n{output}");
-    let body = json!({"conversationState":{
-        "conversationId":conversation_id,"rootConversationId":conversation_id,
-        "agentTaskType":"vibe","chatTriggerType":"MANUAL",
-        "history":[{"userInputMessage":{"content":instructions,"modelId":MODEL,"origin":"AI_EDITOR"}},
-                   {"assistantResponseMessage":{"content":"Understood."}}],
-        "currentMessage":{"userInputMessage":{"content":prompt,"modelId":MODEL,"origin":"AI_EDITOR"}}
-    }});
     // Same text counter used by count_all_tokens for the three actual messages.
     // This model has no calibrated cache coefficient; never invent cache hits.
     let estimated_input = token::count_tokens(&instructions)
         .saturating_add(token::count_tokens("Understood."))
         .saturating_add(token::count_tokens(&prompt));
+    let body = llm_access_kiro::canonical::Conversation::decision(
+        MODEL,
+        conversation_id,
+        instructions.into_owned(),
+        prompt,
+    );
     let mut call_meta = client.seed.clone();
+    call_meta.protocol_trace = Default::default();
+    call_meta.kiro_classifier_request = true;
     // Record an in-flight call before awaiting it. Cancellation retains unknown
     // usage instead of silently dropping a possibly billable request.
     let index = usage.attempts.len();
@@ -281,12 +283,13 @@ async fn call_attempt<P: DecisionPolicy>(
         token_source: "missing",
         usage_complete: false,
         upstream_called: None,
+        protocol_attempts: call_meta.protocol_trace.clone(),
     });
     let started = std::time::Instant::now();
     let entry = &mut usage.attempts[index];
     let mut failure = None;
     let result = tokio::time::timeout_at(attempt.deadline, async {
-        let response = call_kiro_classifier_once(
+        let (protocol, response) = call_kiro_classifier_once(
             client.route,
             client.route_store,
             body,
@@ -379,20 +382,23 @@ async fn call_attempt<P: DecisionPolicy>(
             ..TokenUsage::default()
         });
         let mut stream = response.bytes_stream();
-        let mut decoder = llm_access_kiro::parser::decoder::EventStreamDecoder::new();
+        let mut decoder = llm_access_kiro::inference::Decoder::new(protocol);
         let mut text = String::new();
         let mut count = 0usize;
         let mut terminal = false;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| DecisionError::Upstream)?;
-            count = count.saturating_add(chunk.len());
-            if count > MAX_RESPONSE_BYTES {
-                return Err(DecisionError::Truncated);
-            }
-            decoder.feed(&chunk).map_err(|_| DecisionError::Upstream)?;
-            for frame in decoder.decode_iter() {
-                let event = Event::from_frame(frame.map_err(|_| DecisionError::Upstream)?)
-                    .map_err(|_| DecisionError::Upstream)?;
+        loop {
+            let chunk = stream.next().await.transpose().map_err(|_| DecisionError::Upstream)?;
+            let events = match &chunk {
+                Some(bytes) => {
+                    count = count.saturating_add(bytes.len());
+                    if count > MAX_RESPONSE_BYTES {
+                        return Err(DecisionError::Truncated);
+                    }
+                    decoder.push(bytes).map_err(|_| DecisionError::Upstream)?
+                },
+                None => decoder.finish().map_err(|_| DecisionError::Truncated)?,
+            };
+            for event in events {
                 if let Some(runtime) =
                     llm_access_kiro::anthropic::stream::KiroRuntimeFailure::from_event(&event)
                 {
@@ -477,8 +483,11 @@ async fn call_attempt<P: DecisionPolicy>(
                     _ => {},
                 }
             }
+            if chunk.is_none() {
+                break;
+            }
         }
-        entry.usage_complete = terminal && decoder.pending_bytes() == 0;
+        entry.usage_complete = terminal;
         if !entry.usage_complete {
             return Err(DecisionError::Truncated);
         }
@@ -489,6 +498,9 @@ async fn call_attempt<P: DecisionPolicy>(
     // A later transport failure must not discard an observed refusal or other
     // terminal decision failure and turn it into account failover.
     let result = failure.map_or(result, Err);
+    if matches!(result, Err(DecisionError::Timeout)) {
+        call_meta.protocol_trace.timed_out();
+    }
     let sent = call_meta.upstream_request.method.is_some();
     entry.upstream_called = Some(sent);
     if !sent {

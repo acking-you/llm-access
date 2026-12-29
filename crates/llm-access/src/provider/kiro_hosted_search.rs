@@ -10,7 +10,7 @@ use axum::{
 use futures_util::StreamExt;
 use llm_access_kiro::{
     anthropic::{stream::SseEvent, types::MessagesRequest, websearch},
-    wire::{self, KiroRequest, ToolResult, ToolUseEntry},
+    wire::{self, ToolResult, ToolUseEntry},
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -384,7 +384,7 @@ async fn read_streaming_turn(
 }
 
 async fn read_buffered_turn(
-    response: reqwest::Response,
+    response: super::kiro_responses::BufferedTurn,
     ctx: &mut KiroResponseContext,
     content: &mut Vec<Value>,
     content_bytes: &mut usize,
@@ -571,7 +571,7 @@ async fn coordinate_turns(
                 )
             })?)
         } else {
-            PreparedKiroMessagesResponse::NonStream(next)
+            PreparedKiroMessagesResponse::NonStream(super::kiro_responses::BufferedTurn::Pending(next))
         };
     }
 }
@@ -648,46 +648,16 @@ fn continue_request(
     results: Vec<ToolResult>,
     exhausted: bool,
 ) -> anyhow::Result<()> {
-    let mut request: KiroRequest = serde_json::from_slice(&ctx.upstream_request_body)?;
-    let state = &mut request.conversation_state;
-    let previous = &state.current_message.user_input_message;
-    let mut next = wire::UserInputMessage::new("", previous.model_id.clone());
-    next.origin.clone_from(&previous.origin);
-    next.user_input_message_context
-        .tools
-        .clone_from(&previous.user_input_message_context.tools);
-    if exhausted {
-        next.user_input_message_context
-            .tools
-            .retain(|tool| tool.tool_specification.name != "web_search");
-    }
-    next.user_input_message_context.tool_results = results;
-    state
-        .history
-        .push(wire::Message::User(wire::HistoryUserMessage {
-            user_input_message: wire::UserMessage {
-                content: previous.content.clone(),
-                model_id: previous.model_id.clone(),
-                origin: previous.origin.clone(),
-                images: previous.images.clone(),
-                documents: previous.documents.clone(),
-                user_input_message_context: previous.user_input_message_context.clone(),
-            },
-        }));
-    state
-        .history
-        .extend(assistant.into_iter().map(|assistant_response_message| {
-            wire::Message::Assistant(wire::HistoryAssistantMessage {
-                assistant_response_message,
-            })
-        }));
-    state.current_message.user_input_message = next;
+    let mut plan = ctx.upstream_request_body.plan().clone();
+    plan.advance(assistant, results, exhausted);
+    let state =
+        llm_access_kiro::canonical::generate::project(&plan.conversation, plan.system_field, None);
     let offset = ctx.cache_ctx.system_prompt_token_offset;
     ctx.cache_ctx = build_kiro_cache_context(
         &ctx.route,
-        state,
+        &state,
         &ctx.kiro_cache_simulator,
-        request.system_prompt.as_deref(),
+        plan.system_field.then_some(plan.conversation.instructions.as_deref()).flatten(),
     )?;
     ctx.cache_ctx.system_prompt_token_offset = offset;
     ctx.request_input_tokens = ctx
@@ -695,7 +665,7 @@ fn continue_request(
         .projection
         .projected_input_token_count()
         .min(i32::MAX as u64) as i32;
-    ctx.upstream_request_body = Bytes::from(serde_json::to_vec(&request)?);
+    ctx.upstream_request_body = plan.compile(ctx.route.profile_arn.as_deref())?;
     // The hosted search already ran. A refusal cannot reissue this request.
     ctx.refusal_attempt = None;
     ctx.policy_fallback = None;

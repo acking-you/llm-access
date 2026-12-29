@@ -120,7 +120,7 @@ impl ProviderUsageMetadata {
 
     pub(super) fn kiro_progress_diagnostics_json(&self) -> Option<String> {
         let Some(progress) = &self.kiro_stream_progress else {
-            return self.routing_diagnostics_json.clone();
+            return self.protocol_diagnostics();
         };
         let mut diagnostics = self
             .routing_diagnostics_json
@@ -136,7 +136,9 @@ impl ProviderUsageMetadata {
                 "downstream": progress.downstream.snapshot(elapsed),
             }),
         );
-        Some(Value::Object(diagnostics).to_string())
+        let mut value = Value::Object(diagnostics);
+        self.protocol_trace.append_to(&mut value);
+        Some(value.to_string())
     }
 }
 

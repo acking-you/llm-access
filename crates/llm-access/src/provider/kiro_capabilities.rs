@@ -11,13 +11,10 @@ use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
 use llm_access_kiro::{
     anthropic::{
-        converter::{
-            additional_model_request_fields_for_effort, apply_legacy_thinking_prefix,
-            EffortSchemaPath,
-        },
+        converter::{has_thinking_tags, legacy_thinking_prefix, EffortSchemaPath},
         types::MessagesRequest,
     },
-    wire::UserInputMessage,
+    canonical::{Conversation, EffectiveRequest, Protocol, Reasoning, UserPart},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,8 +87,8 @@ impl KiroRuntimeCapabilities {
         &self,
         request: &'a MessagesRequest,
         implicit_model_effort: Option<&str>,
-        current_turn: &mut UserInputMessage,
-    ) -> Result<(Cow<'a, MessagesRequest>, Option<Value>), String> {
+        conversation: Arc<Conversation>,
+    ) -> Result<(Cow<'a, MessagesRequest>, EffectiveRequest), String> {
         let mut request = Cow::Borrowed(request);
         if self.effort_schema_path.is_some()
             && request
@@ -112,11 +109,20 @@ impl KiroRuntimeCapabilities {
                 );
             }
         }
-        let fields = self.additional_model_request_fields(&request, effort.as_deref());
-        if fields.is_none() {
-            apply_legacy_thinking_prefix(&request, current_turn);
+        let mut plan =
+            EffectiveRequest::new(conversation, Protocol::select(self.create_response_enabled));
+        plan.system_field = self.create_response_enabled || self.system_prompt_field_enabled;
+        plan.controls = self.reasoning(&request, effort.as_deref());
+        if plan.controls.is_empty()
+            && !plan
+                .conversation
+                .current
+                .iter()
+                .any(|part| matches!(part, UserPart::Text(text) if has_thinking_tags(text)))
+        {
+            plan.thinking_prefix = legacy_thinking_prefix(&request);
         }
-        Ok((request, fields))
+        Ok((request, plan))
     }
 
     pub(super) fn request_effort(
@@ -182,33 +188,32 @@ impl KiroRuntimeCapabilities {
         Ok(Some(effort))
     }
 
-    pub(super) fn additional_model_request_fields(
+    fn reasoning(&self, request: &MessagesRequest, effort: Option<&str>) -> Reasoning {
+        let toggle = request.thinking.as_ref().filter(|thinking| {
+            self.thinking_toggleable
+                && matches!(thinking.thinking_type.as_str(), "disabled" | "adaptive")
+        });
+        // Responses requires an explicit supported type for a summary.
+        let summary = toggle
+            .and_then(|t| t.display.as_deref())
+            .filter(|display| self.create_response_enabled && !display.is_empty())
+            .and_then(|display| self.thinking_display(display))
+            .map(str::to_owned);
+        Reasoning {
+            mode: toggle.map(|t| t.thinking_type.clone()),
+            effort: self.effort_schema_path.and(effort).map(str::to_owned),
+            summary,
+            effort_path: self.effort_schema_path.unwrap_or_default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn additional_model_request_fields(
         &self,
         request: &MessagesRequest,
         effort: Option<&str>,
     ) -> Option<Value> {
-        let mut fields = effort
-            .zip(self.effort_schema_path)
-            .map(|(effort, path)| additional_model_request_fields_for_effort(effort, path));
-        if let Some(thinking) = request.thinking.as_ref().filter(|thinking| {
-            self.thinking_toggleable
-                && matches!(thinking.thinking_type.as_str(), "disabled" | "adaptive")
-        }) {
-            let mut native_thinking = serde_json::json!({"type": thinking.thinking_type});
-            // Responses summary requires an explicit reasoning type. Like the
-            // IDE, only emit a type supported by the model's thinking schema;
-            // models without a toggle retain their effort-only request.
-            if let Some(display) = thinking
-                .display
-                .as_deref()
-                .filter(|display| self.create_response_enabled && !display.is_empty())
-                .and_then(|display| self.thinking_display(display))
-            {
-                native_thinking["display"] = serde_json::json!(display);
-            }
-            fields.get_or_insert_with(|| serde_json::json!({}))["thinking"] = native_thinking;
-        }
-        fields
+        llm_access_kiro::canonical::generate::model_fields(&self.reasoning(request, effort))
     }
 
     fn thinking_display<'a>(&self, requested: &'a str) -> Option<&'a str> {
@@ -1363,12 +1368,13 @@ mod tests {
                         thinking.thinking_type = kind.into();
                         thinking.display = display.map(str::to_owned);
                         let effort = capabilities.request_effort(&request, None).expect("effort");
-                        let fields = capabilities
-                            .additional_model_request_fields(&request, effort.as_deref());
-                        let wire = llm_access_kiro::responses::request(&serde_json::json!({
-                            "conversationState":{"currentMessage":{"userInputMessage":{"modelId":"claude-opus-5.5","content":"Hello"}}},
-                            "additionalModelRequestFields":fields
-                        }), "vibe", None).expect("Responses request");
+                        let fields = capabilities.reasoning(&request, effort.as_deref());
+                        let mut plan = super::EffectiveRequest::new(
+                            super::Conversation::single("claude-opus-5.5", "test", "Hello".into()).into(),
+                            super::Protocol::Responses,
+                        );
+                        plan.controls = fields;
+                        let wire: Value = serde_json::from_slice(&plan.compile(None).expect("Responses request")).expect("wire body");
                         let mut expected = serde_json::Map::new();
                         if kind == "adaptive" || (kind == "disabled" && toggleable) {
                             expected.insert("effort".into(), serde_json::json!("medium"));

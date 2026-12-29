@@ -8,6 +8,8 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+llm-access-kiro-ir = { path = "../llm-access-kiro-ir" }
 llm-access-kiro-import = { path = "../llm-access-kiro-import" }
 llm-access-kiro-accounts = { path = "../llm-access-kiro-accounts" }
 llm-access-kiro-cache = { path = "../llm-access-kiro-cache" }
@@ -29,6 +31,5 @@ uuid = { version = "1.24", features = ["v4", "v7"] }
 
 [dev-dependencies]
 hex = { workspace = true }
-anyhow = { workspace = true }
 jsonschema = { version = "0.58", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }

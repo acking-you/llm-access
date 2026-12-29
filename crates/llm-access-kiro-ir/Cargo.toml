@@ -1,0 +1,15 @@
+[package]
+name = "llm-access-kiro-ir"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Typed conversation IR and independent Kiro request compilers"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+llm-access-kiro-wire = { path = "../llm-access-kiro-wire" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -9,11 +9,11 @@ use std::{
 use axum::{http::StatusCode, response::Response};
 use llm_access_core::store::ProviderKiroRoute;
 use llm_access_kiro::{
-    anthropic::converter::ConversionResult,
     cache_sim::{
         KiroCacheSimulationConfig, KiroCacheSimulationMode, KiroCacheSimulator,
         RuntimePromptProjection,
     },
+    canonical::{generate, Conversation},
     scheduler::{KiroRequestLease, KiroRequestScheduler},
 };
 use serde_json::json;
@@ -26,6 +26,30 @@ use super::{
     ProviderUsageMetadata,
 };
 use crate::kiro_latency::KiroLatencyRanker;
+
+/// The two historical cache formats are hashes for routing only. Compute
+/// them once before taking the affinity lock, even when a request changes
+/// accounts repeatedly.
+pub(super) struct CacheHints {
+    pub model: String,
+    pub projections: [RuntimePromptProjection; 2],
+}
+
+impl CacheHints {
+    pub(super) fn from_canonical(request: &Conversation) -> Self {
+        let projections = [false, true].map(|top_level| {
+            let state = generate::project(request, top_level, None);
+            RuntimePromptProjection::from_request(
+                &state,
+                if top_level { request.instructions.as_deref() } else { None },
+            )
+        });
+        Self {
+            model: request.model.clone(),
+            projections,
+        }
+    }
+}
 
 pub(super) struct CacheRouter<'a> {
     pub affinity: &'a KiroSessionAffinity,
@@ -43,7 +67,7 @@ pub(super) struct CacheRouteInput<'a> {
     pub routes: &'a [ProviderKiroRoute],
     pub failed: &'a HashSet<String>,
     pub groups: Option<&'a HashSet<String>>,
-    pub conversion: Option<&'a ConversionResult>,
+    pub conversion: Option<&'a CacheHints>,
     /// MCP may reuse the main session's owner, but must never replace it.
     pub auxiliary: bool,
 }
@@ -94,15 +118,7 @@ impl CacheRouter<'_> {
         let preferred_budget = budget.min(Duration::from_secs(2));
         let model_id = input
             .conversion
-            .map(|conversion| {
-                conversion
-                    .conversation_state
-                    .current_message
-                    .user_input_message
-                    .model_id
-                    .as_str()
-            })
-            .unwrap_or(input.model);
+            .map_or(input.model, |hints| hints.model.as_str());
         let binding_key = KiroSessionAffinity::binding_key(input.key_id, input.root, model_id);
         // A new session cannot race another first request between lookup and
         // reservation. The lock is released before network generation begins.
@@ -122,17 +138,7 @@ impl CacheRouter<'_> {
         let original_identity = binding
             .as_ref()
             .map(|binding| binding.routing_identity.clone());
-        let projections = input.conversion.map(|conversion| {
-            [false, true].map(|top_level| {
-                let state = conversion.conversation_state_for_system_prompt_field(top_level);
-                RuntimePromptProjection::from_request(
-                    &state,
-                    top_level
-                        .then_some(conversion.system_prompt.as_deref())
-                        .flatten(),
-                )
-            })
-        });
+        let projections = input.conversion.map(|hints| &hints.projections);
         let counts =
             (binding.is_none() && !input.low_load).then(|| self.affinity.account_session_counts());
         let mut cas_conflicts = 0;
@@ -150,7 +156,7 @@ impl CacheRouter<'_> {
                 .iter()
                 .filter(eligible)
                 .map(|route| {
-                    let tokens = match (self.simulator, &projections) {
+                    let tokens = match (self.simulator, projections) {
                         (Some(simulator), Some(projections)) => projections
                             .iter()
                             .map(|projection| {
@@ -461,6 +467,41 @@ fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
 /// Enrich only the active selection. The next select snapshots this history
 /// before replacing the top-level affinity and load fields.
 pub(super) fn annotate_selection(meta: &mut ProviderUsageMetadata, fields: serde_json::Value) {
+    update_selection(meta, |attempt| {
+        if let serde_json::Value::Object(fields) = fields {
+            attempt.extend(fields);
+        }
+    });
+}
+
+pub(super) fn annotate_send(
+    meta: &mut ProviderUsageMetadata,
+    account: &str,
+    protocol: super::upstream_protocol::Wire,
+    send: usize,
+) {
+    update_selection(meta, |attempt| {
+        if attempt
+            .get("selected_account")
+            .and_then(serde_json::Value::as_str)
+            == Some(account)
+        {
+            attempt.insert("upstream_protocol".into(), json!(protocol));
+            if let Some(sends) = attempt
+                .entry("protocol_attempt_ids")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+            {
+                sends.push(json!(send));
+            }
+        }
+    });
+}
+
+fn update_selection(
+    meta: &mut ProviderUsageMetadata,
+    update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) {
     let Some(mut diagnostics) = meta
         .routing_diagnostics_json
         .as_deref()
@@ -476,8 +517,6 @@ pub(super) fn annotate_selection(meta: &mut ProviderUsageMetadata, fields: serde
     else {
         return;
     };
-    if let serde_json::Value::Object(fields) = fields {
-        attempt.extend(fields);
-        meta.routing_diagnostics_json = Some(diagnostics.to_string());
-    }
+    update(attempt);
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
 }

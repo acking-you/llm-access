@@ -43,6 +43,7 @@ export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
       return <li key={index}>
         <div><b className="mono">{row.account || decisions[row.decision] || "未选中账号"}</b>
           {row.account && <span className={row.listed ? "listed" : row.reason ? "warn" : ""}>{row.capability}</span>}
+          {row.sendIds.length > 0 && <span>对应发送 {row.sendIds.map(id => "#" + id).join("、")}</span>}
           {row.code && <span>HTTP {row.code}</span>}
         </div>
         {row.model && <code>{row.model}</code>}
@@ -58,8 +59,8 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
   const routing = asObject(diagnostics.kiro_cache_routing);
   const load = asObject(routing.selected_rpm);
   const reasoning = asObject(diagnostics.kiro_reasoning);
-  const nativeReasoning = asObject(reasoning.native_fields);
-  const nativeEffort = asObject(nativeReasoning.output_config).effort ?? asObject(nativeReasoning.reasoning).effort;
+  const wire = asObject("wire_fields" in reasoning ? reasoning.wire_fields : reasoning.native_fields);
+  const wireEffort = wire.effort ?? asObject(wire.output_config).effort ?? asObject(wire.reasoning).effort;
   if (!Object.keys(session).length && !Object.keys(routing).length && !Object.keys(reasoning).length) return null;
   const attempts = asArray(routing.attempts).filter(isObject);
   const history = asObject(diagnostics.kiro_session_history);
@@ -70,7 +71,7 @@ export function KiroSessionUsage({ diagnostics }: { diagnostics: JsonObject }) {
     <KeyValueGrid items={[
       { label: "思维模式", value: text(reasoning.thinking_type) },
       { label: "策略应用后 effort", value: text(reasoning.policy_effort) },
-      { label: "上游原生 effort", value: text(nativeEffort, Object.keys(reasoning).length ? "未通过原生字段发送" : "未报告") },
+      { label: "上游协议 effort", value: text(wireEffort, Object.keys(reasoning).length ? "未设置" : "未报告") },
       { label: "会话来源", value: sources[text(session.source, "")] ?? text(session.source) },
       { label: "标识字段", value: text(session.source_field) },
       { label: "父子会话", value: typeof session.is_branch === "boolean" ? session.is_branch ? "继承根会话账号" : "根会话" : "—" },

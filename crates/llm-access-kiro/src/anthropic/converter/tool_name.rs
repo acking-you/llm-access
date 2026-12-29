@@ -9,7 +9,9 @@ use super::{
     invalid_request, schema::permissive_object_schema, ActiveToolUse, ConversionError,
     NormalizedRequest, ToolUseIdRewrite, TOOL_NAME_MAX_LEN,
 };
-use crate::wire::{InputSchema, Message, Tool, ToolSpecification};
+#[cfg(test)]
+use crate::wire::Message;
+use crate::wire::{InputSchema, Tool, ToolSpecification};
 
 // Native toolUseId/toolResult references share the Bedrock 64-byte limit.
 const TOOL_USE_ID_MAX_LEN: usize = 64;
@@ -225,24 +227,6 @@ fn bound_tool_use_id(id: &str) -> String {
     // calls. The existing rewrite map updates history and current results.
     let digest = format!("{:x}", Sha256::digest(id.as_bytes()));
     format!("tooluse_sf_{}", &digest[..32])
-}
-
-// Collects unique tool names from assistant messages in history, used to
-// synthesize placeholder tool specs for tools referenced only in history.
-pub fn collect_history_tool_names(history: &[Message]) -> Vec<String> {
-    let mut tool_names = Vec::new();
-    for message in history {
-        if let Message::Assistant(message) = message {
-            if let Some(tool_uses) = &message.assistant_response_message.tool_uses {
-                for tool_use in tool_uses {
-                    if !tool_names.contains(&tool_use.name) {
-                        tool_names.push(tool_use.name.clone());
-                    }
-                }
-            }
-        }
-    }
-    tool_names
 }
 
 // Creates a minimal placeholder tool spec so Kiro doesn't reject

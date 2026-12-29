@@ -64,6 +64,10 @@ pub struct Stage {
 /// Versioned diagnostics persisted on both successful and rejected requests.
 #[derive(Debug, Serialize)]
 pub struct Report {
+    /// Semantic edits used to compile the actual attempt. Never include user
+    /// tool output in the diagnostic record.
+    #[serde(skip)]
+    pub edits: Vec<crate::canonical::Edit>,
     /// Diagnostic schema version.
     pub version: u8,
     /// within_budget, compacted, or cannot_fit.
@@ -184,6 +188,7 @@ pub fn compact(
     let counter = tokens::Counter::new(state, model)?;
     let before = counter.measure(state, system_prompt);
     let mut report = Report {
+        edits: Vec::new(),
         version: 1,
         outcome: "within_budget",
         triggers: Vec::new(),
@@ -301,6 +306,10 @@ pub fn compact(
                 }
             }
             if changed {
+                report.edits.push(crate::canonical::Edit::Shorten(
+                    result.tool_use_id.clone(),
+                    result.content.iter().filter_map(|item| item.get("text")?.as_str()).collect::<Vec<_>>().join("\n"),
+                ));
                 report.after.estimated_input_tokens = report
                     .after
                     .estimated_input_tokens
@@ -346,6 +355,7 @@ pub fn compact(
             if report.after.fits(budget) {
                 break;
             }
+            report.edits.push(crate::canonical::Edit::Remove(id.clone()));
             let previous_tokens = counter
                 .history(call_index, &state.history[call_index])
                 .saturating_add(counter.history(result_index, &state.history[result_index]));

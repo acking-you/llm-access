@@ -9,7 +9,7 @@ use crate::{kiro_headers, kiro_refresh};
 pub(super) fn runtime_headers(
     features: &super::kiro_capabilities::KiroRuntimeCapabilities,
     usage_meta: &super::ProviderUsageMetadata,
-    request_body: &[u8],
+    request: Option<&llm_access_kiro::canonical::Compiled>,
 ) -> kiro_headers::KiroRuntimeHeaders {
     let headers = serde_json::from_str::<serde_json::Value>(&usage_meta.request_headers_json)
         .unwrap_or_default();
@@ -21,13 +21,10 @@ pub(super) fn runtime_headers(
         Some(_) => "unrecognized",
         None => "unspecified",
     };
-    let task = serde_json::from_slice::<serde_json::Value>(request_body)
-        .ok()
-        .and_then(|body| body.pointer("/conversationState/agentTaskType").cloned());
-    let spec = task.as_ref().and_then(serde_json::Value::as_str) == Some("spectask");
+    let spec = request.is_some_and(|r| r.plan().conversation.session.spec);
     kiro_headers::KiroRuntimeHeaders {
         invocation_id: uuid::Uuid::new_v4().to_string(),
-        create_response: features.create_response_enabled,
+        create_response: request.is_some_and(|r| r.plan().protocol == llm_access_kiro::canonical::Protocol::Responses),
         attempt: 1,
         max_attempts: 3,
         refactored_user_agent: features.user_agent_refactoring_enabled,

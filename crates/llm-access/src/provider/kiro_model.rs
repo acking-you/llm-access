@@ -23,22 +23,28 @@ use llm_access_kiro::{
         KiroCacheSimulationConfig, KiroCacheSimulationMode, KiroCacheSimulator,
         RuntimePromptProjection,
     },
-    parser::decoder::EventStreamDecoder,
-    wire::Event,
 };
 
 use super::{KiroCacheContext, KIRO_REQUEST_SESSION_ID_HEADERS};
 
-/// Keep the final native reasoning fields observable even when request-chain
-/// aggregation discards the upstream body. This contains no prompt content.
+/// Keep the final protocol-specific reasoning fields observable even when
+/// request-chain aggregation discards the upstream body. This contains no
+/// prompt content.
 pub(super) fn record_kiro_reasoning_fields(
     payload: &MessagesRequest,
-    native_fields: Option<&serde_json::Value>,
+    plan: &llm_access_kiro::canonical::EffectiveRequest,
     meta: &mut super::ProviderUsageMetadata,
 ) {
+    use llm_access_kiro::canonical::{generate, responses, Protocol};
+    let native_fields = generate::model_fields(&plan.controls);
+    let wire_fields = match plan.protocol {
+        Protocol::Generate => serde_json::json!(native_fields),
+        Protocol::Responses => serde_json::json!(responses::model_fields(&plan.controls)),
+    };
     super::usage_meta::merge_routing_diagnostics_json(
         meta,
         &serde_json::json!({"kiro_reasoning": {
+            "wire_fields": wire_fields,
             "thinking_type": payload.thinking.as_ref().map(|thinking| &thinking.thinking_type),
             "policy_effort": payload.output_config.as_ref().and_then(|config| config.effort.as_deref()),
             "native_fields": native_fields,
@@ -514,19 +520,6 @@ pub fn parse_kiro_billable_model_multipliers_json(
 ) -> anyhow::Result<BTreeMap<String, f64>> {
     llm_access_core::store::parse_kiro_billable_model_multipliers_with_defaults(value)
 }
-pub(crate) fn decode_kiro_events_from_bytes(bytes: &[u8]) -> Result<Vec<Event>, String> {
-    let mut decoder = EventStreamDecoder::new();
-    let _ = decoder.feed(bytes);
-    let mut events = Vec::new();
-    for result in decoder.decode_iter() {
-        let frame = result.map_err(|err| format!("failed to decode kiro event frame: {err}"))?;
-        let event =
-            Event::from_frame(frame).map_err(|err| format!("failed to parse kiro event: {err}"))?;
-        events.push(event);
-    }
-    Ok(events)
-}
-
 #[cfg(test)]
 mod billable_multiplier_tests {
     use super::parse_kiro_billable_model_multipliers_json;

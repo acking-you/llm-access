@@ -357,11 +357,13 @@ fn normalize_probe_kiro_account_model_request_rejects_proxy_auth_without_url() {
 
 #[test]
 fn build_direct_kiro_model_probe_request_preserves_requested_model_id() {
-    let request = build_direct_kiro_model_probe_request(
-        "claude-opus-4-8",
-        Some("arn:aws:codewhisperer:us-east-1:123456789012:profile/test".to_string()),
-    );
-
+    use llm_access_kiro::canonical::{EffectiveRequest, Protocol};
+    let input = build_direct_kiro_model_probe_request("claude-opus-4-8");
+    let encoded = EffectiveRequest::new(std::sync::Arc::new(input), Protocol::Generate)
+        .compile(Some("arn:aws:codewhisperer:us-east-1:123456789012:profile/test"))
+        .expect("compile");
+    let request: llm_access_kiro::wire::KiroRequest =
+        serde_json::from_slice(&encoded).expect("probe");
     assert_eq!(
         request
             .conversation_state

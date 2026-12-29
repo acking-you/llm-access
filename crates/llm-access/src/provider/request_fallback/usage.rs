@@ -382,8 +382,12 @@ impl ChainStore {
                     .as_deref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .unwrap_or_else(|| json!({}));
+                // The provider may have been dropped before its finalizer.
+                // Use only the physical sends owned by this layer.
+                self.protocol_trace.at(*index).append_to(&mut detail);
                 if let Some(object) = detail.as_object_mut() {
                     object.remove("request_chain");
+                    object.entry("protocol_attempts").or_insert_with(|| json!([]));
                 }
                 // The root contains the cumulative history; repeating it in every
                 // attempt makes diagnostic size quadratic in chain length.
@@ -416,6 +420,7 @@ impl ChainStore {
                     "quota_failover_count": attempt.quota_failover_count,
                     "retry": attempt.retry,
                     "upstream_request": attempt.upstream_request,
+                    "upstream_protocol": detail.get("upstream_protocol"),
                     "routing_diagnostics_json": detail,
                 })
             })
@@ -571,6 +576,15 @@ impl ChainStore {
             accounts: accounting.account_model_deltas,
         })?;
         diagnostics["billing_scope"] = json!("request");
+        // Last selected and last sent can differ when the final node fails
+        // preflight. The list badge must agree with the detailed send log.
+        if let Some(last) = attempt_details
+            .iter()
+            .rev()
+            .find_map(|attempt| attempt["upstream_protocol"].as_str())
+        {
+            diagnostics["upstream_protocol"] = json!(last);
+        }
         diagnostics["request_chain"] = json!({
             "chain_id": self.root.chain_id,
             "request_usage_event_id": self.root.request_usage_event_id,

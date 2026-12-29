@@ -44,6 +44,16 @@ pub async fn prepare(
     request: Request<Body>,
     limit: usize,
 ) -> Result<(Request<Body>, Reply), Response> {
+    let (request, reply, _) = prepare_with_original(request, limit).await?;
+    Ok((request, reply))
+}
+
+/// Return the bounded client bytes separately so the request owner can apply
+/// its existing audit retention policy after all moderation and fallback.
+pub async fn prepare_with_original(
+    request: Request<Body>,
+    limit: usize,
+) -> Result<(Request<Body>, Reply, axum::body::Bytes), Response> {
     let (mut parts, body) = request.into_parts();
     if parts
         .headers
@@ -57,7 +67,6 @@ pub async fn prepare(
     let bytes = to_bytes(body, limit).await.map_err(|_| oversized())?;
     let mut value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|_| invalid("Request body must be valid JSON", None))?;
-    drop(bytes);
     let model = validate(&mut value)?;
     let compatibility = ResponsesCompatibility::prepare(&mut value, OpaqueContextPolicy::Reject)
         .map_err(|error| invalid(&error.to_string(), None))?;
@@ -86,7 +95,7 @@ pub async fn prepare(
         model,
         names,
         compatibility,
-    }))
+    }, bytes))
 }
 
 fn apply_output_options(

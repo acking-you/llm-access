@@ -9,8 +9,8 @@ use axum::{
 };
 use llm_access_core::store::ProviderKiroRoute;
 use llm_access_kiro::{
-    anthropic::converter::get_context_window_size, parser::decoder::EventStreamDecoder,
-    request_limits::MAX_INPUT_CONTENT_CHARS, wire::Event,
+    anthropic::converter::get_context_window_size, request_limits::MAX_INPUT_CONTENT_CHARS,
+    wire::Event,
 };
 use rand::Rng;
 use serde_json::{json, Value};
@@ -398,19 +398,6 @@ fn kiro_body_is_content_length_exceeded(bytes: &Bytes) -> bool {
 }
 pub fn kiro_events_contain_content_length_exceeded(events: &[Event]) -> bool {
     events.iter().any(kiro_event_is_content_length_exceeded)
-}
-pub fn kiro_chunk_contains_content_length_exceeded(chunk: &Bytes) -> bool {
-    let mut decoder = EventStreamDecoder::new();
-    let _ = decoder.feed(chunk);
-    decoder.decode_iter().any(|result| {
-        let Ok(frame) = result else {
-            return false;
-        };
-        Event::from_frame(frame)
-            .ok()
-            .as_ref()
-            .is_some_and(kiro_event_is_content_length_exceeded)
-    })
 }
 fn kiro_event_is_content_length_exceeded(event: &Event) -> bool {
     match event {

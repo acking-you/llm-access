@@ -31,6 +31,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct OpenCodeReviewAttempt {
+    pub protocol_attempts: super::upstream_protocol::Trace,
     pub provider_type: &'static str,
     pub key_id: String,
     pub model: &'static str,
@@ -93,6 +94,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
                     error_class: Some("review_key_limit"),
                     usage_event_id: None,
                     planned_usage_event_id: None,
+            protocol_attempts: Default::default(),
                     latency_ms: 0,
                     global_admitted: false,
                 }),
@@ -123,6 +125,7 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
             error_class: Some("review_task_failed"),
             usage_event_id: None,
             planned_usage_event_id: None,
+            protocol_attempts: Default::default(),
             latency_ms: elapsed_ms(started),
             global_admitted: global_admitted.load(Ordering::Acquire),
         })
@@ -143,6 +146,7 @@ async fn run<P: StructuredReviewPolicy>(
         error_class: Some("review_unavailable"),
         usage_event_id: None,
         planned_usage_event_id: None,
+            protocol_attempts: Default::default(),
         latency_ms: 0,
         global_admitted: false,
     };
@@ -210,12 +214,21 @@ async fn run<P: StructuredReviewPolicy>(
     let planned_usage_id = format!("llm-usage-{}", uuid::Uuid::new_v4());
     attempt.planned_usage_event_id = Some(planned_usage_id.clone());
     let response = tokio::time::timeout_at(deadline, async {
-        let mut response = crate::fallback_service::CLIENT.post(url).bearer_auth(secret)
+        let request = crate::fallback_service::CLIENT.post(url).bearer_auth(secret)
             .header("x-llm-review-key-id", &input.review_key.key_id)
             .header("x-llm-review-id", &input.review_id)
             .header("x-llm-review-global-admitted", "1")
             .header("x-llm-review-usage-id", &planned_usage_id)
-            .json(&body).send().await.map_err(|_| ("review_transport", 502, None))?;
+            .json(&body).build().map_err(|_| ("review_transport", 502, None))?;
+        let send = attempt.protocol_attempts.start(super::upstream_protocol::SendInfo {
+            protocol: super::upstream_protocol::Wire::OpencodeDecisions,
+            account: "opencode",
+            model: Some(MODEL),
+            scope: "managed_review",
+        });
+        let result = crate::fallback_service::CLIENT.execute(request).await;
+        send.finish(&result);
+        let mut response = result.map_err(|_| ("review_transport", 502, None))?;
         let status = response.status();
         let usage_id = response.headers().get("x-usage-id").and_then(|value| value.to_str().ok())
             .filter(|value| *value == planned_usage_id)
@@ -246,6 +259,7 @@ async fn run<P: StructuredReviewPolicy>(
             return OpenCodeReviewOutcome::Failed(attempt);
         },
         Err(_) => {
+            attempt.protocol_attempts.timed_out();
             attempt.error_class = Some("review_timeout");
             attempt.status_code = 504;
             return OpenCodeReviewOutcome::Failed(attempt);

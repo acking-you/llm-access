@@ -302,6 +302,13 @@ async fn decision_executes_thinking_guard_policy_over_native_and_responses() {
             "responses={responses} usage={:?}",
             usage.attempts
         );
+        for attempt in &usage.attempts {
+            let sends = serde_json::json!(attempt.protocol_attempts);
+            assert_eq!(sends.as_array().expect("physical sends").len(), 1);
+            assert_eq!(sends[0]["protocol"], if responses { "kiro_responses" } else { "kiro_generate" });
+            assert_eq!(sends[0]["status_code"], 200);
+            assert_eq!(sends[0]["model"], MODEL);
+        }
         for (path, body) in captures.lock().expect("captures").iter() {
             assert_eq!(
                 path,
@@ -410,6 +417,7 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
         token_source: "upstream",
         usage_complete: true,
         upstream_called: Some(true),
+        protocol_attempts: Default::default(),
     };
     accounting::add_record_usage(&mut event, &key, &BTreeMap::new(), &[&call])
         .expect("merge usage");
@@ -648,6 +656,17 @@ async fn decision_pool_cancellation_retains_fallback_usage_and_releases_lease() 
         4
     );
     assert!(!usage.attempts[1].usage_complete);
+    let attempts = serde_json::to_value(&usage.attempts).expect("attempts");
+    for (index, attempt) in usage.attempts.iter().enumerate() {
+        let sends = attempts[index]["protocol_attempts"]
+            .as_array()
+            .expect("sends");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["protocol"], "kiro_generate");
+        assert_eq!(sends[0]["scope"], "review");
+        assert_eq!(sends[0]["account_name"], attempt.account_name);
+        assert!(!sends[0].to_string().contains("Fixture evidence"));
+    }
     assert_eq!(usage.routing.stop_reason, Some("interrupted"));
     assert_eq!(pool.scheduler.load_snapshots(["cancel-b"])[0].0, 0);
     // A later stage skips the cooling primary, instead of trying to acquire its

@@ -1,10 +1,5 @@
 //! Thinking-mode prefix generation and injection into the current turn.
 
-use crate::{
-    anthropic::types::{MessagesRequest, Thinking},
-    wire::UserInputMessage,
-};
-
 // Generates the legacy XML thinking-mode prefix for budget-driven requests.
 // Adaptive effort uses Kiro Runtime's first-class
 // `additionalModelRequestFields` and therefore must not be duplicated in the
@@ -17,11 +12,11 @@ use crate::{
 // `low`/`medium` can stay minimal, `high` produces short hidden rationale, and
 // `xhigh`/`max` produce materially deeper hidden reasoning in both buffered and
 // streaming paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EffortSchemaPath {
-    OutputConfig,
-    Reasoning,
-}
+pub use crate::canonical::EffortSchemaPath;
+use crate::{
+    anthropic::types::{MessagesRequest, Thinking},
+    wire::UserInputMessage,
+};
 
 pub fn additional_model_request_fields(
     req: &MessagesRequest,
@@ -51,7 +46,7 @@ pub fn additional_model_request_fields_for_effort(
     }
 }
 
-fn has_thinking_tags(content: &str) -> bool {
+pub fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>")
         || content.contains("<max_thinking_length>")
         || content.contains("<thinking_effort>")
@@ -61,36 +56,32 @@ pub fn apply_legacy_budget_thinking_prefix(
     thinking: Option<&Thinking>,
     user_input: &mut UserInputMessage,
 ) {
-    let Some(thinking) = thinking.filter(|thinking| thinking.thinking_type == "enabled") else {
-        return;
-    };
-    let prefix = format!(
-        "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</max_thinking_length>",
-        thinking.budget_tokens
-    );
-    apply_prefix(user_input, prefix);
+    if let Some(prefix) = budget_prefix(thinking) {
+        apply_prefix(user_input, prefix);
+    }
 }
 
-/// Encode thinking in the current turn for models without a structured effort
-/// field.
-pub fn apply_legacy_thinking_prefix(req: &MessagesRequest, user_input: &mut UserInputMessage) {
-    if req
-        .thinking
-        .as_ref()
-        .is_none_or(|thinking| thinking.thinking_type != "adaptive")
-    {
-        apply_legacy_budget_thinking_prefix(req.thinking.as_ref(), user_input);
-        return;
+fn budget_prefix(thinking: Option<&Thinking>) -> Option<String> {
+    let thinking = thinking.filter(|thinking| thinking.thinking_type == "enabled")?;
+    Some(format!(
+        "<thinking_mode>enabled</thinking_mode><max_thinking_length>{}</max_thinking_length>",
+        thinking.budget_tokens
+    ))
+}
+
+/// Return a semantic instruction for models without a structured effort field.
+pub fn legacy_thinking_prefix(req: &MessagesRequest) -> Option<String> {
+    if req.thinking.as_ref()?.thinking_type != "adaptive" {
+        return budget_prefix(req.thinking.as_ref());
     }
     let effort = req
         .output_config
         .as_ref()
         .map(|config| config.effective_effort())
         .unwrap_or(crate::anthropic::DEFAULT_KIRO_REASONING_EFFORT.as_str());
-    let prefix = format!(
+    Some(format!(
         "<thinking_mode>adaptive</thinking_mode><thinking_effort>{effort}</thinking_effort>"
-    );
-    apply_prefix(user_input, prefix);
+    ))
 }
 
 fn apply_prefix(user_input: &mut UserInputMessage, prefix: String) {

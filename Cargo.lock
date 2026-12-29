@@ -5032,6 +5032,7 @@ dependencies = [
  "llm-access-kiro-accounts",
  "llm-access-kiro-cache",
  "llm-access-kiro-import",
+ "llm-access-kiro-ir",
  "llm-access-kiro-wire",
  "llm-access-support",
  "lru",
@@ -5092,6 +5093,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "llm-access-kiro-ir"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "llm-access-kiro-wire",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

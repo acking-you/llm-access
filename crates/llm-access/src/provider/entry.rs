@@ -125,9 +125,11 @@ async fn provider_entry_inner(
         };
         let normalization_started = std::time::Instant::now();
         let limit = super::resolve_max_request_body_bytes(config.max_request_body_bytes);
+        let mut responses_body = None;
         if responses {
-            match llm_access_kiro_responses::prepare(request, limit).await {
-                Ok((messages, adapter)) => {
+            match llm_access_kiro_responses::prepare_with_original(request, limit).await {
+                Ok((messages, adapter, original)) => {
+                    responses_body = Some(original);
                     request = messages;
                     reply = Some(adapter);
                 },
@@ -158,7 +160,7 @@ async fn provider_entry_inner(
             .cloned();
         let (original, normalization) = audit.unwrap_or_default();
         context.set_instruction_normalization(
-            original,
+            responses_body.unwrap_or(original),
             normalization,
             image_pruning,
             normalization_started

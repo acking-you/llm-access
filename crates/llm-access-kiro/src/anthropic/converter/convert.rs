@@ -1,6 +1,5 @@
-//! Conversion pipeline: turns a normalized request into a Kiro
-//! `ConversationState` by assembling history and the current user turn,
-//! merging consecutive same-role messages, and deduplicating documents.
+//! Lower normalized client blocks to ordered, paired canonical turns.
+//! Materialize the legacy projection only for explicit replay callers.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,26 +18,24 @@ use super::{
     schema::request_message_contains_image,
     system::build_injected_system_content,
     thinking::apply_legacy_budget_thinking_prefix,
-    tool_name::{collect_history_tool_names, create_placeholder_tool, map_tool_name},
-    tool_pairing::{
-        prune_orphaned_history_tool_results, remove_orphaned_tool_uses, validate_tool_pairing,
-    },
+    tool_name::{create_placeholder_tool, map_tool_name},
+    tool_pairing::pair,
     tool_result::{extract_tool_result_attachments, extract_tool_result_content},
     tools::{append_structured_output_tool, convert_tools},
     validate::validate_messages_request,
-    ConversionError, ConversionResult, KiroRequestProfile, NormalizedRequest,
-    ProcessedMessageContent, ResolvedConversationId, EMPTY_DOCUMENT_PLACEHOLDER,
-    EMPTY_TOOL_RESULT_PLACEHOLDER, KIRO_MAX_CONVERSATION_DOCUMENTS,
-    KIRO_MAX_CURRENT_MESSAGE_IMAGES,
+    CanonicalInput, ConversionError, ConversionResult, KiroRequestProfile, NormalizedRequest,
+    ResolvedConversationId, KIRO_MAX_CONVERSATION_DOCUMENTS, KIRO_MAX_CURRENT_MESSAGE_IMAGES,
 };
 #[cfg(test)]
 use crate::anthropic::types::MessagesRequest;
 use crate::{
-    anthropic::types::ContentBlock,
+    anthropic::types::{ContentBlock, Message as ClientMessage},
+    canonical::{
+        generate, Assistant, AssistantPart, Conversation, Media, Output, Session, Turn, UserPart,
+    },
     wire::{
-        AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
-        HistoryUserMessage, KiroDocument, KiroImage, Message, ReasoningContent, ReasoningText,
-        ToolResult, ToolUseEntry, UserInputMessage, UserInputMessageContext, UserMessage,
+        AssistantMessage, HistoryAssistantMessage, KiroImage, Message, ReasoningContent,
+        ReasoningText, ToolUseEntry,
     },
 };
 
@@ -183,14 +180,32 @@ pub fn convert_normalized_request_with_resolved_session_and_profile(
     Ok(converted)
 }
 
-/// Build the conversation before the selected account's reasoning controls
-/// are applied.
+/// Compatibility API for cache anchors and the offline replay tool.
 pub fn convert_kiro_conversation(
     normalized: NormalizedRequest,
     request_validation_enabled: bool,
     resolved_conversation: ResolvedConversationId,
     profile: Option<&KiroRequestProfile>,
 ) -> Result<ConversionResult, ConversionError> {
+    let input =
+        lower_kiro_request(normalized, request_validation_enabled, resolved_conversation, profile)?;
+    Ok(ConversionResult {
+        conversation_state: generate::project(&input.canonical, false, None),
+        system_prompt: input.canonical.instructions.clone(),
+        tool_name_map: input.tool_name_map,
+        session_tracking: input.session_tracking,
+        has_history_images: input.has_history_images,
+        structured_output_tool_name: input.structured_output_tool_name,
+    })
+}
+
+/// Resolve session, model and tools once before selecting an account.
+pub fn lower_kiro_request(
+    normalized: NormalizedRequest,
+    request_validation_enabled: bool,
+    resolved_conversation: ResolvedConversationId,
+    profile: Option<&KiroRequestProfile>,
+) -> Result<CanonicalInput, ConversionError> {
     let req = &normalized.request;
     let model_id = profile
         .and_then(|profile| profile.upstream_model_id.clone())
@@ -204,72 +219,86 @@ pub fn convert_kiro_conversation(
         return Err(ConversionError::EmptyMessages);
     }
     let current_range = current_user_message_range(messages)?;
-    let current_messages = messages[current_range.clone()].iter().collect::<Vec<_>>();
     let has_history_images = messages[..current_range.start]
         .iter()
         .any(request_message_contains_image);
-
-    let mut user_input = merge_current_user_messages(&current_messages, &model_id)?;
     let mut tool_name_map = HashMap::new();
     let mut tools = convert_tools(&req.tools, &mut tool_name_map);
     let structured_output_tool_name = append_structured_output_tool(req, &mut tools);
     let system_prompt =
         build_injected_system_content(req, structured_output_tool_name.as_deref(), profile);
-    let mut history = build_history(
-        &messages[..current_range.start],
-        &model_id,
-        &mut tool_name_map,
-        system_prompt.as_deref(),
-    )?;
-    dedupe_history_and_current_documents(&mut history, &mut user_input)?;
-    prune_orphaned_history_tool_results(&mut history);
-    let current_tool_results = user_input.user_input_message_context.tool_results.clone();
-    let (validated_tool_results, orphaned_tool_use_ids) =
-        validate_tool_pairing(&history, &current_tool_results);
-    remove_orphaned_tool_uses(&mut history, &orphaned_tool_use_ids);
-
-    // Inject placeholder tool specs for tools that appear in history but
-    // are not in the current tool set, so Kiro accepts the conversation.
-    let existing_tool_names: HashSet<String> = tools
-        .iter()
-        .map(|tool| tool.tool_specification.name.to_lowercase())
-        .collect();
-    for tool_name in collect_history_tool_names(&history) {
-        if !existing_tool_names.contains(&tool_name.to_lowercase()) {
-            tools.push(create_placeholder_tool(&tool_name));
-        }
-    }
-
-    let mut context = user_input.user_input_message_context.clone();
-    if !tools.is_empty() {
-        context = context.with_tools(tools);
-    }
-    context = context.with_tool_results(validated_tool_results);
-    user_input = user_input.with_context(context).with_origin("AI_EDITOR");
-
-    let mut conversation_state = ConversationState::new(resolved_conversation.conversation_id)
-        .with_root_conversation_id(resolved_conversation.root_conversation_id)
-        .with_chat_trigger_type("MANUAL")
-        .with_agent_task_type("vibe")
-        .with_current_message(CurrentMessage::new(user_input))
-        .with_history(history);
-    if let Some(metadata) = req.metadata.as_ref() {
-        if let Some(id) = metadata.agent_continuation_id.as_deref() {
+    let mut session = Session {
+        conversation_id: resolved_conversation.conversation_id,
+        root: Some(resolved_conversation.root_conversation_id),
+        ..Session::default()
+    };
+    if let Some(metadata) = &req.metadata {
+        if let Some(id) = &metadata.agent_continuation_id {
             if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
                 return Err(invalid_request("invalid metadata.agent_continuation_id"));
             }
-            conversation_state.agent_continuation_id = Some(id.to_string());
+            session.continuation = Some(id.clone());
         }
-        if let Some(task_type) = metadata.agent_task_type.as_deref() {
-            if !matches!(task_type, "vibe" | "spectask") {
-                return Err(invalid_request("metadata.agent_task_type must be vibe or spectask"));
-            }
-            conversation_state.agent_task_type = Some(task_type.to_string());
+        session.spec = match metadata.agent_task_type.as_deref() {
+            Some("spectask") => true,
+            Some("vibe") | None => false,
+            Some(_) => {
+                return Err(invalid_request("metadata.agent_task_type must be vibe or spectask"))
+            },
+        };
+    }
+    let mut history = Vec::new();
+    for group in messages[..current_range.start].chunk_by(|a, b| a.role == b.role) {
+        match group.first().map(|m| m.role.as_str()) {
+            Some("user") => history.push(Turn::User(user_parts(group, InvalidImagePolicy::Drop)?)),
+            Some("assistant") => {
+                assistant_phases(group, &model_id, &mut tool_name_map, &mut history)?
+            },
+            _ => {},
         }
     }
-    Ok(ConversionResult {
-        conversation_state,
-        system_prompt,
+    let mut current = user_parts(&messages[current_range], InvalidImagePolicy::Reject)?;
+    pair(&mut history, &mut current);
+    let mut documents = HashSet::new();
+    for turn in &mut history {
+        if let Turn::User(parts) = turn {
+            limit_media(parts, &mut documents, false);
+        }
+    }
+    limit_media(&mut current, &mut documents, true);
+    if documents.len() > KIRO_MAX_CONVERSATION_DOCUMENTS {
+        return Err(invalid_request(format!(
+            "Too many documents attached ({}). Maximum is {} per conversation.",
+            documents.len(),
+            KIRO_MAX_CONVERSATION_DOCUMENTS
+        )));
+    }
+    // Keep declarations for tools which are present only in replayed history.
+    let mut declared: HashSet<_> = tools
+        .iter()
+        .map(|t| t.tool_specification.name.to_lowercase())
+        .collect();
+    for turn in &history {
+        if let Turn::Assistant(phase) = turn {
+            for part in &phase.parts {
+                if let AssistantPart::Call(call) = part {
+                    if declared.insert(call.name.to_lowercase()) {
+                        tools.push(create_placeholder_tool(&call.name));
+                    }
+                }
+            }
+        }
+    }
+    let canonical = std::sync::Arc::new(Conversation {
+        model: model_id,
+        session,
+        instructions: system_prompt,
+        history,
+        current,
+        tools,
+    });
+    Ok(CanonicalInput {
+        canonical,
         tool_name_map,
         session_tracking: resolved_conversation.session_tracking,
         has_history_images,
@@ -277,82 +306,90 @@ pub fn convert_kiro_conversation(
     })
 }
 
-// Extracts text, images, documents, and tool_results from a message's
-// polymorphic `content` field (string or array of typed blocks).
-fn process_message_content(
-    content: &serde_json::Value,
-    invalid_image_policy: InvalidImagePolicy,
-) -> Result<ProcessedMessageContent, ConversionError> {
-    let mut text_parts = Vec::new();
-    let mut images = Vec::new();
-    let mut documents = Vec::new();
-    let mut tool_results = Vec::new();
-    match content {
-        serde_json::Value::String(text) => text_parts.push(text.clone()),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                if let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone()) {
-                    match block.block_type.as_str() {
-                        "text" => {
-                            if let Some(text) = block.text.filter(|text| !text.trim().is_empty()) {
-                                text_parts.push(text);
-                            }
-                        },
-                        "image" => {
-                            if let Some(source) = block.source {
-                                if let Some(image) =
-                                    image_from_source(source, invalid_image_policy)?
-                                {
-                                    images.push(image);
-                                }
-                            }
-                        },
-                        "document" => {
-                            if let Some(source) = block.source {
-                                if let Some(document) =
-                                    kiro_document_from_block(block.name, source)?
-                                {
-                                    documents.push(document);
-                                }
-                            }
-                        },
-                        "tool_result" => {
-                            if let Some(tool_use_id) = block.tool_use_id {
-                                let (tool_result_images, tool_result_documents) =
-                                    extract_tool_result_attachments(&block.content)?;
-                                let has_tool_result_attachments = !tool_result_images.is_empty()
-                                    || !tool_result_documents.is_empty();
-                                images.extend(tool_result_images);
-                                documents.extend(tool_result_documents);
-                                let mut result_content =
-                                    extract_tool_result_content(&block.content);
-                                if result_content.trim().is_empty() && has_tool_result_attachments {
-                                    result_content = EMPTY_TOOL_RESULT_PLACEHOLDER.to_string();
-                                }
-                                let is_error = block.is_error.unwrap_or(false);
-                                let mut result = if is_error {
-                                    ToolResult::error(&tool_use_id, result_content)
-                                } else {
-                                    ToolResult::success(&tool_use_id, result_content)
-                                };
-                                result.status =
-                                    Some(if is_error { "error" } else { "success" }.to_string());
-                                tool_results.push(result);
-                            }
-                        },
-                        _ => {},
+fn user_parts(
+    messages: &[ClientMessage],
+    policy: InvalidImagePolicy,
+) -> Result<Vec<UserPart>, ConversionError> {
+    let mut parts = Vec::new();
+    for message in messages {
+        if let Some(text) = message.content.as_str().filter(|s| !s.is_empty()) {
+            parts.push(UserPart::Text(text.into()));
+            continue;
+        }
+        for item in message.content.as_array().into_iter().flatten() {
+            let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone()) else { continue };
+            match block.block_type.as_str() {
+                "text" => {
+                    if let Some(text) = block.text.filter(|s| !s.trim().is_empty()) {
+                        parts.push(UserPart::Text(text));
                     }
-                }
+                },
+                "image" => {
+                    if let Some(source) = block.source {
+                        if let Some(image) = image_from_source(source, policy)? {
+                            parts.push(UserPart::Media(Media::Image(image)));
+                        }
+                    }
+                },
+                "document" => {
+                    if let Some(source) = block.source {
+                        if let Some(document) = kiro_document_from_block(block.name, source)? {
+                            parts.push(UserPart::Media(Media::Document(document)));
+                        }
+                    }
+                },
+                "tool_result" => {
+                    if let Some(id) = block.tool_use_id {
+                        let (images, documents) = extract_tool_result_attachments(&block.content)?;
+                        parts.push(UserPart::Output(Output {
+                            id,
+                            failed: block.is_error.unwrap_or(false),
+                            text: extract_tool_result_content(&block.content),
+                            media: images
+                                .into_iter()
+                                .map(Media::Image)
+                                .chain(documents.into_iter().map(Media::Document))
+                                .collect(),
+                        }));
+                    }
+                },
+                _ => {},
             }
-        },
-        _ => {},
+        }
     }
-    Ok(ProcessedMessageContent {
-        text: text_parts.join("\n"),
-        images,
-        documents,
-        tool_results,
-    })
+    Ok(parts)
+}
+
+fn limit_media(parts: &mut Vec<UserPart>, documents: &mut HashSet<String>, current: bool) {
+    let count = parts
+        .iter()
+        .map(|part| match part {
+            UserPart::Media(Media::Image(_)) => 1,
+            UserPart::Output(result) => result
+                .media
+                .iter()
+                .filter(|m| matches!(m, Media::Image(_)))
+                .count(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    let mut skip = if current { count.saturating_sub(KIRO_MAX_CURRENT_MESSAGE_IMAGES) } else { 0 };
+    let mut keep = |media: &Media| match media {
+        Media::Document(doc) => documents.insert(doc.name.clone()),
+        Media::Image(_) if skip > 0 => {
+            skip -= 1;
+            false
+        },
+        Media::Image(_) => true,
+    };
+    parts.retain_mut(|part| match part {
+        UserPart::Media(item) => keep(item),
+        UserPart::Output(result) => {
+            result.media.retain(&mut keep);
+            true
+        },
+        UserPart::Text(_) => true,
+    });
 }
 
 /// How to treat an image block whose payload fails decoding/validation.
@@ -384,167 +421,120 @@ fn image_from_source(
     }
 }
 
-// Builds the Kiro history from Anthropic messages that precede the current
-// trailing user turn. Injects stable system prompt text as a synthetic
-// user/assistant turn pair at the start, then merges consecutive same-role
-// messages into single turns.
-fn build_history(
-    messages: &[crate::anthropic::types::Message],
-    model_id: &str,
-    tool_name_map: &mut HashMap<String, String>,
-    system_prompt: Option<&str>,
-) -> Result<Vec<Message>, ConversionError> {
-    let mut history = Vec::new();
-    if let Some(system_content) = system_prompt {
-        history.push(Message::User(HistoryUserMessage::new(system_content, model_id)));
-        history.push(Message::Assistant(HistoryAssistantMessage::new(
-            "I will follow these instructions.",
-        )));
-    }
-
-    let mut user_buffer = Vec::new();
-    let mut assistant_buffer = Vec::new();
-
-    for message in messages {
-        if message.role == "user" {
-            if !assistant_buffer.is_empty() {
-                history.extend(convert_assistant_history(
-                    &assistant_buffer,
-                    model_id,
-                    tool_name_map,
-                )?);
-                assistant_buffer.clear();
-            }
-            user_buffer.push(message);
-        } else if message.role == "assistant" {
-            if !user_buffer.is_empty() {
-                history.push(Message::User(merge_user_messages(&user_buffer, model_id)?));
-                user_buffer.clear();
-            }
-            assistant_buffer.push(message);
-        }
-    }
-
-    if !assistant_buffer.is_empty() {
-        history.extend(convert_assistant_history(&assistant_buffer, model_id, tool_name_map)?);
-    }
-    if !user_buffer.is_empty() {
-        history.push(Message::User(merge_user_messages(&user_buffer, model_id)?));
-    }
-
-    Ok(history)
-}
-
-fn merge_current_user_messages(
-    messages: &[&crate::anthropic::types::Message],
-    model_id: &str,
-) -> Result<UserInputMessage, ConversionError> {
-    let mut content_parts = Vec::new();
-    let mut images = Vec::new();
-    let mut documents = Vec::new();
-    let mut tool_results = Vec::new();
-    for message in messages {
-        let processed = process_message_content(&message.content, InvalidImagePolicy::Reject)?;
-        if !processed.text.is_empty() {
-            content_parts.push(processed.text);
-        }
-        images.extend(processed.images);
-        documents.extend(processed.documents);
-        tool_results.extend(processed.tool_results);
-    }
-    let content = content_parts.join("\n");
-    if images.len() > KIRO_MAX_CURRENT_MESSAGE_IMAGES {
-        let keep_from = images.len() - KIRO_MAX_CURRENT_MESSAGE_IMAGES;
-        images.drain(0..keep_from);
-    }
-    dedupe_documents_in_place(&mut documents, &mut HashSet::new());
-    let mut user_message = UserInputMessage::new(&content, model_id);
-    if !images.is_empty() {
-        user_message = user_message.with_images(images);
-    }
-    if !documents.is_empty() {
-        user_message = user_message.with_documents(documents);
-    }
-    if !tool_results.is_empty() {
-        user_message = user_message
-            .with_context(UserInputMessageContext::new().with_tool_results(tool_results));
-    }
-    Ok(user_message)
-}
-
-fn merge_user_messages(
-    messages: &[&crate::anthropic::types::Message],
-    model_id: &str,
-) -> Result<HistoryUserMessage, ConversionError> {
-    let mut content_parts = Vec::new();
-    let mut images = Vec::new();
-    let mut documents = Vec::new();
-    let mut tool_results = Vec::new();
-    for message in messages {
-        let processed = process_message_content(&message.content, InvalidImagePolicy::Drop)?;
-        if !processed.text.is_empty() {
-            content_parts.push(processed.text);
-        }
-        images.extend(processed.images);
-        documents.extend(processed.documents);
-        tool_results.extend(processed.tool_results);
-    }
-    let content = content_parts.join("\n");
-    let mut user_message = UserMessage::new(&content, model_id);
-    if !images.is_empty() {
-        user_message = user_message.with_images(images);
-    }
-    dedupe_documents_in_place(&mut documents, &mut HashSet::new());
-    if !documents.is_empty() {
-        user_message = user_message.with_documents(documents);
-    }
-    if !tool_results.is_empty() {
-        user_message = user_message
-            .with_context(UserInputMessageContext::new().with_tool_results(tool_results));
-    }
-    Ok(HistoryUserMessage {
-        user_input_message: user_message,
-    })
-}
-
-fn dedupe_documents_in_place(documents: &mut Vec<KiroDocument>, seen: &mut HashSet<String>) {
-    documents.retain(|document| seen.insert(document.name.clone()));
-}
-
-fn dedupe_history_and_current_documents(
-    history: &mut [Message],
-    current: &mut UserInputMessage,
+// Preserve interleaved calls and prose. Only legacy sealed envelopes need
+// their original phase-bound replay validation before entering the same IR.
+fn assistant_phases(
+    group: &[ClientMessage],
+    model: &str,
+    names: &mut HashMap<String, String>,
+    history: &mut Vec<Turn>,
 ) -> Result<(), ConversionError> {
-    let mut seen = HashSet::new();
-    for message in history.iter_mut() {
-        if let Message::User(user_message) = message {
-            dedupe_documents_in_place(&mut user_message.user_input_message.documents, &mut seen);
+    if group
+        .iter()
+        .filter_map(|m| m.content.as_array())
+        .flatten()
+        .any(|b| {
+            b["type"] == "redacted_thinking"
+                && b["data"].as_str().is_some_and(super::replay::is_envelope)
+        })
+    {
+        let messages = group.iter().collect::<Vec<_>>();
+        for message in convert_assistant_history(&messages, model, names)? {
+            if let Message::Assistant(phase) = message {
+                history
+                    .push(Turn::Assistant(Assistant::from_phase(phase.assistant_response_message)));
+            }
         }
+        return Ok(());
     }
-    dedupe_documents_in_place(&mut current.documents, &mut seen);
-    if seen.len() > KIRO_MAX_CONVERSATION_DOCUMENTS {
-        return Err(invalid_request(format!(
-            "Too many documents attached ({}). Maximum is {} per conversation.",
-            seen.len(),
-            KIRO_MAX_CONVERSATION_DOCUMENTS
-        )));
-    }
-    for message in history.iter_mut() {
-        if let Message::User(user_message) = message {
-            ensure_document_content_placeholder(
-                &mut user_message.user_input_message.content,
-                &user_message.user_input_message.documents,
-            );
+    let mut phase = Assistant::default();
+    let mut has_seal = false;
+    for message in group {
+        let mut prose = String::new();
+        let mut unsealed = String::new();
+        if let Some(text) = message.content.as_str() {
+            prose.push_str(text);
         }
+        let mut first_text = true;
+        let flush =
+            |phase: &mut Assistant, prose: &mut String, unsealed: &mut String, first: &mut bool| {
+                let mut text = std::mem::take(prose);
+                if !unsealed.is_empty() {
+                    let thinking = std::mem::take(unsealed);
+                    text = if text.is_empty() {
+                        format!("<thinking>{thinking}</thinking>")
+                    } else {
+                        format!("<thinking>{thinking}</thinking>\n\n{text}")
+                    };
+                }
+                if !text.trim().is_empty() {
+                    if *first
+                        && phase
+                            .parts
+                            .iter()
+                            .any(|part| matches!(part, AssistantPart::Text(_)))
+                    {
+                        text.insert_str(0, "\n\n");
+                    }
+                    phase.parts.push(AssistantPart::Text(text));
+                    *first = false;
+                }
+            };
+        for item in message.content.as_array().into_iter().flatten() {
+            let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone()) else { continue };
+            let part = match block.block_type.as_str() {
+                "text" => {
+                    if let Some(text) = block.text.filter(|s| !s.trim().is_empty()) {
+                        prose.push_str(&text);
+                    }
+                    continue;
+                },
+                "thinking" => {
+                    let Some(text) = block.thinking.filter(|s| !s.is_empty()) else { continue };
+                    let Some(signature) = block.signature.filter(|s| !s.is_empty()) else {
+                        unsealed.push_str(&text);
+                        continue;
+                    };
+                    AssistantPart::Reasoning(ReasoningContent::ReasoningText {
+                        reasoning_text: ReasoningText {
+                            text,
+                            signature,
+                        },
+                    })
+                },
+                "redacted_thinking" => {
+                    let Some(redacted_content) = block.data.filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    AssistantPart::Reasoning(ReasoningContent::RedactedContent {
+                        redacted_content,
+                    })
+                },
+                "tool_use" => {
+                    let (Some(id), Some(name)) = (block.id, block.name) else { continue };
+                    let name = map_tool_name(&name, names);
+                    AssistantPart::Call(
+                        ToolUseEntry::new(id, name)
+                            .with_input(block.input.unwrap_or_else(|| serde_json::json!({}))),
+                    )
+                },
+                _ => continue,
+            };
+            flush(&mut phase, &mut prose, &mut unsealed, &mut first_text);
+            if matches!(part, AssistantPart::Reasoning(_)) {
+                if has_seal {
+                    history.push(Turn::Assistant(std::mem::take(&mut phase)));
+                }
+                has_seal = true;
+            }
+            phase.parts.push(part);
+        }
+        flush(&mut phase, &mut prose, &mut unsealed, &mut first_text);
     }
-    ensure_document_content_placeholder(&mut current.content, &current.documents);
+    if !phase.parts.is_empty() {
+        history.push(Turn::Assistant(phase));
+    }
     Ok(())
-}
-
-fn ensure_document_content_placeholder(content: &mut String, documents: &[KiroDocument]) {
-    if content.trim().is_empty() && !documents.is_empty() {
-        *content = EMPTY_DOCUMENT_PLACEHOLDER.to_string();
-    }
 }
 
 // Native history permits consecutive assistant records. Preserve sealed phases
