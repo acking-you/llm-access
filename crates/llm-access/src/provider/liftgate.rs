@@ -15,7 +15,10 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::{
-    content_review::{review_protected_handoff, ExplicitApproval},
+    content_review::{
+        apply_content_reviews, review_protected_handoff, ContentGate, ContentReviewInput,
+        ExplicitApproval,
+    },
     ProviderDispatchDeps,
 };
 use crate::global_request_limiter::{GlobalRequestLimiter, LiftgateDenial, LIFTGATE_RPM};
@@ -61,6 +64,7 @@ pub(super) async fn with_catalog_fixture<F: std::future::Future>(
 }
 
 struct Service {
+    ledger: llm_access_handoff::Ledger,
     catalog: catalog::Catalog,
     client: reqwest::Client,
     authorization: HeaderValue,
@@ -118,6 +122,7 @@ impl Service {
             .connect_timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            ledger: llm_access_handoff::Ledger::default(),
             catalog: catalog::Catalog::default(),
             client,
             authorization,
@@ -135,7 +140,9 @@ impl Service {
     }
 }
 
-pub(crate) fn initialize() -> anyhow::Result<()> {
+pub(crate) fn initialize(
+    cache: Option<llm_access_handoff::RequestCacheConfig>,
+) -> anyhow::Result<()> {
     match std::env::var("LLM_ACCESS_LIFTGATE_CLAUDE_CODE_ENABLED").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("0") => return Ok(()),
         Ok("1") => {},
@@ -143,12 +150,69 @@ pub(crate) fn initialize() -> anyhow::Result<()> {
     }
     let directory = std::env::var_os("CREDENTIALS_DIRECTORY")
         .context("missing service credential directory for Liftgate")?;
-    let service = Service::load(Path::new(&directory))?;
+    let mut service = Service::load(Path::new(&directory))?;
+    service.ledger = llm_access_handoff::Ledger::new(cache)?;
     SERVICE
         .set(Arc::new(service))
         .map_err(|_| anyhow::anyhow!("Liftgate already initialized"))?;
     tracing::info!(rpm = LIFTGATE_RPM, "protected Liftgate handoff ready");
     Ok(())
+}
+
+pub(super) fn ledger() -> Option<llm_access_handoff::Ledger> {
+    service().map(|s| s.ledger.clone())
+}
+
+/// Read one sanitized service receipt on explicit demand. The endpoint is
+/// derived exclusively from the fixed local peer and the credential never
+/// leaves this process. This request shares admission with model calls.
+pub(crate) async fn detail(
+    id: &str,
+    usage_id: &str,
+    limiter: &GlobalRequestLimiter,
+) -> Result<Value, axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    if !llm_access_handoff::valid_pair(id, usage_id) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let service = service().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let origin = service
+        .base()
+        .strip_suffix("/p/claude-code/v1")
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    limiter.admit_liftgate().await.map_err(|e| match e {
+        LiftgateDenial::Full {
+            ..
+        } => StatusCode::TOO_MANY_REQUESTS,
+        LiftgateDenial::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    let mut response = service
+        .client
+        .get(format!("{origin}/api/recovery/{id}"))
+        .timeout(Duration::from_secs(4))
+        .header(header::AUTHORIZATION, service.authorization.clone())
+        .header("x-lg-usage-id", usage_id)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if response.status() != StatusCode::OK {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > 4096 {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    llm_access_handoff::detail(&bytes, id, usage_id).ok_or(StatusCode::BAD_GATEWAY)
 }
 
 /// Inventory reads and editing never initiate upstream traffic.
@@ -165,7 +229,7 @@ pub(crate) fn policy() -> Value {
         .as_ref()
         .map_or_else(|| catalog::Catalog::default().view(), |s| s.catalog.view());
     json!({"enabled":service.is_some(),"model":catalog["latest"]["sonnet"],"rpm":LIFTGATE_RPM,
-        "catalog":catalog, "content_only":true,
+        "catalog":catalog, "content_only":true,"review_trigger":"keyword_hit",
         "window_seconds":60,"before":"grok","requires_content_approval":true})
 }
 
@@ -192,17 +256,91 @@ pub(super) struct Turn(Arc<Mutex<TurnState>>);
 #[derive(Default)]
 struct TurnState {
     gate: Option<Screening>,
+    entry: Option<ReviewedEntry>,
     visited: bool,
+}
+
+// A fresh Turn is created for each authenticated client request. Only a
+// successful semantic decision can be shared between native attempts.
+struct ReviewedEntry {
+    digest: [u8; 32],
+    approval: ExplicitApproval,
+    diagnostics: Value,
+}
+
+fn fingerprint(body: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(body).into()
 }
 
 enum Screening {
     Disabled,
     PolicyChanged,
-    NeedsReview,
+    Unchecked,
     Approved(ExplicitApproval, Value),
 }
 
 impl Turn {
+    pub(super) async fn review_entry(
+        &self,
+        screening: crate::moderation::ModerationScreening,
+        key: &AuthenticatedKey,
+        body: &[u8],
+        deps: &ProviderDispatchDeps,
+    ) -> ContentGate {
+        use crate::moderation::ModerationScreening;
+        let gate = &deps.moderation_gate;
+        if let ModerationScreening::Review(hit) = &screening {
+            if let Some(entry) = &self.0.lock().entry {
+                if entry.diagnostics["content_review"]["review_id"] == hit.review_id
+                    && hit.scan.current(gate, &key.key_id).is_ok()
+                    && entry.approval.current(gate, &key.key_id).is_ok()
+                    && entry.digest == fingerprint(body)
+                {
+                    let mut diagnostics = entry.diagnostics.clone();
+                    diagnostics["content_review"]["reused_for_attempt"] = json!(true);
+                    return ContentGate::Allow {
+                        diagnostics: Some(diagnostics),
+                        approval: Some(entry.approval.clone()),
+                    };
+                }
+            }
+        }
+        let verdict = apply_content_reviews(
+            [screening],
+            gate,
+            key,
+            ContentReviewInput {
+                client_body: body,
+                normalized_body: body,
+            },
+            deps,
+        )
+        .await;
+        if let ContentGate::Allow {
+            approval: Some(proof),
+            diagnostics: Some(report),
+        } = &verdict
+        {
+            self.0.lock().entry = Some(ReviewedEntry {
+                digest: fingerprint(body),
+                approval: proof.clone(),
+                diagnostics: report.clone(),
+            });
+        }
+        verdict
+    }
+
+    /// Explicit graphs add the two gateway-owned conversation IDs. Rebind
+    /// solely at that site, before the admitted request enters the graph.
+    pub(super) fn graph_envelope(&self, original: &[u8], admitted: &[u8]) {
+        if let Some(entry) = &mut self.0.lock().entry {
+            if entry.digest == fingerprint(original) {
+                entry.digest = fingerprint(admitted);
+            }
+        }
+    }
+
     /// Share one handoff across all native retries and all graph segments.
     pub(super) fn screened(
         &self,
@@ -216,10 +354,10 @@ impl Turn {
         }
         state.gate = Some(match (enabled, approval, diagnostics) {
             (false, _, _) => Screening::Disabled,
-            (true, Some(token), Some(report)) => {
-                Screening::Approved(token, report["content_review"].clone())
+            (true, Some(token), report) => {
+                Screening::Approved(token, report.map_or(Value::Null,|d|d["content_review"].clone()))
             },
-            (true, None, None) => Screening::NeedsReview,
+            (true, None, None) => Screening::Unchecked,
             _ => Screening::PolicyChanged,
         });
     }
@@ -250,7 +388,8 @@ pub(super) struct Route {
 
 pub(super) struct Approved {
     pub(super) model: String,
-    _proof: ExplicitApproval,
+    proof: ExplicitApproval,
+    gate: Arc<crate::moderation::ModerationGate>,
     service: Arc<Service>,
     limiter: Arc<GlobalRequestLimiter>,
 }
@@ -271,18 +410,8 @@ impl Route {
             state.gate.take()
         };
         let (approval, reason, review) = match screening {
-            Some(Screening::Approved(token, report)) => (Some(token), "entry_approved", report),
-            Some(Screening::NeedsReview) => {
-                let (token, report) = review_protected_handoff(key, body, &self.reviewer).await;
-                let reason = if token.is_some() {
-                    "handoff_approved"
-                } else if report["review_completed"] == true {
-                    "review_blocked"
-                } else {
-                    "review_failed"
-                };
-                (token, reason, report)
-            },
+            Some(Screening::Approved(token, report)) => review_protected_handoff(key,body,&self.reviewer,token,report).await,
+            Some(Screening::Unchecked)=>(None,"keyword_scan_incomplete",Value::Null),
             Some(Screening::Disabled) => (None, "moderation_disabled", Value::Null),
             Some(Screening::PolicyChanged) => (None, "policy_changed", Value::Null),
             None => (None, "unreviewed", Value::Null),
@@ -310,7 +439,8 @@ impl Route {
         }
         let allowed = approval.map(|proof| Approved {
             model,
-            _proof: proof,
+            proof,
+            gate: Arc::clone(&self.reviewer.moderation_gate),
             service: self.service.clone(),
             limiter: self.limiter.clone(),
         });
@@ -326,16 +456,40 @@ impl Approved {
         &self.service.client
     }
 
+    pub(super) fn ledger(&self) -> &llm_access_handoff::Ledger {
+        &self.service.ledger
+    }
+
     pub(super) async fn request(
         &self,
+        key: &str,
         messages: bool,
-    ) -> Result<reqwest::RequestBuilder, LiftgateDenial> {
-        self.limiter.admit_liftgate().await?;
+        link: HeaderValue,
+    ) -> Result<reqwest::RequestBuilder, (&'static str, Option<u64>)> {
+        // A retry can outlive a policy reload or a session ban. Verify the
+        // in-memory proof immediately before every physical send.
+        let check = || {
+            self.proof
+                .current(&self.gate, key)
+                .map_err(|code| (code, None))
+        };
+        check()?;
+        self.limiter
+            .admit_liftgate()
+            .await
+            .map_err(|denial| match denial {
+                LiftgateDenial::Full {
+                    retry_after_ms,
+                } => ("liftgate_rpm_exceeded", Some(retry_after_ms)),
+                LiftgateDenial::Unavailable => ("liftgate_limiter_unavailable", None),
+            })?;
+        check()?;
         let path = if messages { "messages" } else { "responses" };
         let mut request = self
             .service
             .client
             .post(format!("{}/{path}", self.base()))
+            .header(llm_access_handoff::HANDOFF, link)
             .header(header::AUTHORIZATION, self.service.authorization.clone());
         if messages {
             request = request.header("anthropic-version", "2023-06-01");

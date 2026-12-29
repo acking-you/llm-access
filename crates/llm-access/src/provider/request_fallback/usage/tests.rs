@@ -42,6 +42,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         previous_usage_event_id: None,
     };
     let collector = Arc::new(ChainStore {
+        observed_tools: Mutex::default(),
         protocol_trace: Default::default(),
         inner: Arc::new(RequestUsageStore {
             inner: store.clone(),
@@ -674,5 +675,100 @@ async fn large_fallback_payload_is_retained_once_only_when_requested() {
             attempt["routing_diagnostics_json"]["moderation_fallback_chain"]["previous_attempts"]
                 .is_null()
         }));
+    }
+}
+
+#[tokio::test]
+async fn client_reply_observes_only_final_output_and_preserves_receipt_consistency() {
+    for (source, stream, consume) in [
+        ("grok", false, true),
+        ("kiro", true, true),
+        ("liftgate", true, true),
+        ("grok", true, false),
+        ("grok", false, false),
+    ] {
+        let ledger = llm_access_handoff::Ledger::default();
+        let (store, context, collector) = fixture();
+        let headers = axum::http::HeaderMap::new();
+        let mut body = json!({"messages":[{"role":"user","content":"hello"}]});
+        let issuer = ledger.issuer("key", &headers, &body).await;
+        *collector.observed_tools.lock() = Some((issuer, Default::default()));
+        let completion = CURRENT
+            .scope(context.clone(), async { Completion::new(collector.clone()) })
+            .await;
+        let model = match source {
+            "grok" => "grok-4.7",
+            "kiro" => "claude-opus-5-5",
+            _ => "claude-sonnet-5-6",
+        };
+        let mut diag = json!({"request_chain":collector.root});
+        if source != "kiro" {
+            diag["moderation_fallback"] = json!({"attempted":true,"target_provider":if source=="grok"{"cursor"}else{crate::provider::liftgate::PROVIDER},"target_model":model});
+        }
+        if source == "liftgate" {
+            diag["liftgate_recovery"] = json!({"receipt_verified":true,"stage":"P2","stream_finished":true,"status":"running","files":"reclaimed"});
+        }
+        let mut event = collector.base.clone();
+        event.mapped_model = Some(model.to_owned());
+        event.status_code = 200;
+        event.routing_diagnostics_json = Some(diag.to_string());
+        collector
+            .apply_usage_rollup(&event)
+            .await
+            .expect("physical event");
+        drop(collector);
+        let call =
+            json!({"type":"tool_use","id":"toolu_repeat","name":"read","input":{"path":"test"}});
+        let output = json!({"type":"message","role":"assistant","content":[call]});
+        let response = if stream {
+            let mut bytes = String::new();
+            for v in [
+                json!({"type":"content_block_start","index":0,"content_block":call}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_stop"}),
+            ] {
+                bytes.push_str(&format!(
+                    "event: {}\ndata: {v}\n\n",
+                    v["type"].as_str().expect("type")
+                ));
+            }
+            ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], bytes).into_response()
+        } else {
+            Json(output.clone()).into_response()
+        };
+        let response = completion.respond(response);
+        if consume {
+            let bytes = to_bytes(response.into_body(), 65536).await.expect("body");
+            if !stream {
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).expect("json"), output);
+            }
+        } else {
+            drop(response);
+        }
+        let event = recorded(&store).await;
+        let detail: Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("request chain"),
+        )
+        .expect("json");
+        let layer = &detail["request_chain"]["attempts"][0]["routing_diagnostics_json"];
+        assert_eq!(event.status_code, if consume { 200 } else { 499 });
+        if source == "liftgate" {
+            assert_eq!(detail["liftgate_recovery"]["status"], "waiting");
+            assert_eq!(detail["liftgate_recovery"], layer["liftgate_recovery"]);
+        }
+        body["messages"].as_array_mut().expect("messages").extend([output,
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_repeat","content":"done"}]})]);
+        let link = ledger
+            .link("key", &headers, &body, &context.id, model)
+            .await;
+        let result = link.pending(model, "anthropic_messages");
+        assert_eq!(result["source"], if consume { source } else { "unknown" });
+        if consume {
+            assert_eq!(result["source_model"], model);
+            assert_eq!(result["source_usage_id"], context.id);
+        }
     }
 }

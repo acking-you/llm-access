@@ -139,6 +139,40 @@
   flex-shrink: 0;
 }
 
+.fb-sol-option {
+  display: flex;
+  align-items: flex-start;
+  padding: 12px 14px;
+  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.fb-sol-option > input[type="checkbox"] {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--primary);
+}
+.fb-sol-option small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted-foreground, var(--faint));
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+}
+.fb-summary-chain .fb-sol-tag, .fb-end .fb-sol-tag {
+  padding: 6px 10px;
+  color: var(--foreground);
+  background: var(--card-2);
+  border: 1px dashed var(--faint);
+  border-radius: 6px;
+  font: 12px var(--font-mono, monospace);
+}
+
 /* ReviewChain shared editorial box */
 .fb-review {
   margin: 4px 0;

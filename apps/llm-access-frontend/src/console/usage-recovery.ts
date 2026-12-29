@@ -1,0 +1,125 @@
+import type { JsonObject, Tone } from "./model";
+
+const stageNames = {
+  P0: "P0 · 原会话续接", P1: "P1 · 增量恢复", P2: "P2 · 历史导入", P3: "P3 · 交回原链", fresh: "新会话",
+};
+const sources = { client: "客户端", grok: "Grok", kiro: "Kiro", liftgate: "Liftgate", other: "其他上游", unknown: "来源未核实" };
+const statuses = {
+  loading: "加载中", running: "已接收", waiting: "等待工具结果", completed: "本轮完成",
+  failed: "本轮失败", cancelled: "已取消", unknown: "缺少可验证回执",
+};
+const triggers = {
+  ordinary: "新会话", live: "原生会话增量", resume: "已验证原生会话，发送增量",
+  large_history: "长对话", large_tool_history: "长对话含外部工具结果",
+  external_tools: "跨上游接续工具结果", input_limit: "规范化输入超限", both: "跨上游工具结果且输入超限",
+};
+const methods = {
+  direct: "直接提交", live_tool: "原会话接收工具结果", live_prefix: "复用在线会话", native_resume: "从原生检查点恢复",
+  transcript_fork: "从历史副本启动新会话", inline_history: "短历史随请求提交", reader: "分段只读导入",
+};
+const reuseReasons = {
+  first_turn: "首次请求", awaiting_tool: "匹配等待中的工具调用", exact_prefix: "历史前缀一致",
+  verified_checkpoint: "已核验检查点", no_checkpoint: "无匹配检查点", ambiguous: "分支不唯一",
+  foreign_results: "工具来自其他上游", no_text_boundary: "没有已完成的文字回复", large_delta: "新增内容超过直贴阈值",
+};
+const files = {
+  none: "无临时文件", staging: "写入中", present: "待回收", reclaimed: "已回收", cleanup_failed: "回收失败",
+};
+const reasons = {
+  invalid_batch: "工具调用与结果无法一一匹配", attachment_limit: "当前消息的图片超过上限",
+  input_limit: "规范化输入超限", incomplete_read: "历史分段未全部确认", reader_unavailable: "只读导入服务不可用",
+  scope_conflict: "会话或工具归属无法验证", mixed_source: "工具结果来自不同请求", unverified_login: "登录身份未核实",
+  history_too_large: "单次历史超过文件上限", context_limit: "超出模型上下文窗口",
+  storage_unavailable: "恢复存储不可用", capacity: "恢复存储空间不足", integrity: "历史校验失败",
+  input_unconfirmed: "未收到精确输入确认", prepare_timeout: "回车前准备超时", paste_timeout: "粘贴超时",
+  suffix_timeout: "等待输入尾部超时", ack_timeout: "回车后确认超时", image_prefix: "附件标签不匹配",
+  text_mismatch: "文本不匹配", missing_expectation: "重复或意外提交", session_mismatch: "会话不匹配",
+  prompt_mismatch: "轮次不匹配", invalid_callback: "回调格式异常", unexpected_callback: "意外回调",
+  hook_size: "回调超限", hook_queue: "回调队列异常",
+  not_acknowledged: "CLI 未确认加载", rejected: "历史未获接收", interrupted: "恢复中断",
+  cancelled: "恢复已取消", upstream: "上游未完成本轮", upstream_failed: "上游返回错误",
+  expired: "原生会话已过期", invalid_reference: "恢复引用无效", replay: "检测到重复执行",
+  receipt_missing: "未收到可验证的恢复回执", receipt_invalid: "回执与本次请求不匹配",
+  liftgate_rpm_exceeded: "共享窗口已满", liftgate_limiter_unavailable: "限流服务不可用",
+  unverified_fork: "CLI 未确认文件恢复，未提交增量", instance_busy: "实例忙", tool_turn_missing: "未匹配活动会话", legacy_buffer_limit: "旧版缓冲区超限",
+  output_buffer_limit: "显示输出超限", event_queue_limit: "事件队列超限", terminal_limit: "终端未读数据超限",
+  tool_id_limit: "工具调用标识过多", probe_limit: "CLI 探测输出超限", headers_timeout: "等待响应头超时，提交状态未知",
+  transport_uncertain: "连接中断，提交状态未知", incomplete_body: "上游响应未完整读取",
+};
+
+function object(value: unknown): JsonObject {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+}
+
+function named(data: Record<string, string>, key: unknown, fallback = "未记录") {
+  return typeof key === "string" && Object.hasOwn(data, key) ? data[key] : fallback;
+}
+
+function usageId(value: unknown) {
+  return typeof value === "string" && /^llm-usage-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:-\d{1,4})?$/.test(value) ? value : "";
+}
+
+function label(value: unknown) {
+  return typeof value === "string" && /^[\w./:+@ -]{1,128}$/.test(value) ? value : "";
+}
+
+export function recoveryInfo(value: unknown) {
+  const row = object(value);
+  if (row.instance !== "claude-code" || typeof row.id !== "string" || !/^[a-f0-9]{32}$/.test(row.id)) return null;
+  const usage = usageId(row.usage_id);
+  const sourceId = usageId(row.source_usage_id);
+  const transfer = object(row.transfer);
+  const failed = row.stage === "P3" || row.status === "failed" || row.status === "cancelled";
+  const via = named(stageNames, row.failed_stage, "");
+  const stage = named(stageNames, row.stage, "恢复阶段未知");
+  const sent = row.sent_to_liftgate === true || row.receipt_verified === true;
+  const verified = row.receipt_verified === true;
+  const submitted = verified && Number(transfer.submitted_ms) > 0;
+  const acknowledged = verified && Number(row.acknowledged_ms) > 0;
+  const reading = Number(transfer.reader_parts) > 0;
+  const confirmed = acknowledged && (!reading || transfer.reader_parts === transfer.confirmed_parts);
+  const imported = row.stage === "P2" || row.failed_stage === "P2";
+  const status = sent ? named(statuses, row.status, "状态未知") : "未发送";
+  const trigger = named(triggers, transfer.trigger, "");
+  const method = verified ? named(methods, transfer.method, "") : "";
+  const reuse = method ? named(reuseReasons, transfer.reuse, "") : "";
+  const session = verified && typeof row.session_ref === "string" && /^[0-9a-f]{24}$/.test(row.session_ref) ? row.session_ref : "";
+  const bodySource = named({ display: "MessageDisplay", stop: "Stop", transcript: "记录补全" }, transfer.text_source, "正文");
+  const latency = (label: string, ms: unknown, fallback: unknown) => {
+    if (!verified) return "";
+    if (typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0) return label + " · " + ms.toLocaleString("en-US") + " ms";
+    if (typeof fallback === "number" && Number.isSafeInteger(fallback) && fallback >= 0) return "网关收到 · " + fallback.toLocaleString("en-US") + " ms";
+    return "";
+  };
+  const summaryTime = latency("公开摘要", transfer.first_summary_ms, transfer.relay_summary_ms);
+  const textTime = latency(bodySource, transfer.first_text_ms, transfer.relay_text_ms);
+  const publicSummary = summaryTime || (method && row.status === "completed" ? "未收到公开摘要" : "—");
+  const failure = named(reasons, row.fallback_reason, "") || named(reasons, row.failure, "");
+  const tone: Tone = failed ? "warning" : !verified || row.status === "loading" || (imported && !confirmed)
+    ? "neutral" : row.status === "completed" ? "success" : "info";
+  const source = [named(sources, row.source), label(row.source_model)].filter(Boolean).join(" · ");
+  const target = ["claude-code", label(row.model)].filter(Boolean).join(" · ");
+  const trimCause = [transfer.count_exceeded === true && "数量", transfer.bytes_exceeded === true && "体积"].filter(Boolean).join("和");
+  const fileState = named(files, row.files);
+  const terminal = verified ? object(transfer.terminal) : {};
+  const issue = named(reasons, terminal.issue, "");
+  const cli = verified && transfer.method === "live_tool" && acknowledged ? "工具结果已交付" : submitted ? "已提交" : terminal.enter_sent === true ? "已回车，确认缺失"
+    : !sent || (verified && failed && (terminal.enter_sent === false || Number(transfer.prompt_bytes) === 0)) ? "未提交" : "提交未确认";
+  const detailPath = sent && usage ? "/admin/llm-gateway/liftgate-recoveries/" + row.id + "?usage_id=" + usage : "";
+  const loading = !imported ? "" : confirmed ? "完整加载" : failed ? "未完整加载" : "加载待确认";
+  return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, tone, source, target, trimCause,
+    method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
+}
+
+// A successful final Grok call does not erase a preceding P3 handoff.
+// Use per-attempt data, never duplicate the consolidated final attempt.
+export function recoverySummary(diagnostics: JsonObject) {
+  const rows = object(diagnostics.request_chain).attempts;
+  const records = Array.isArray(rows) ? rows.map(item => object(object(item).routing_diagnostics_json).liftgate_recovery) : [];
+  const all = records.map(recoveryInfo).filter(r => r !== null);
+  const last = all.at(-1) ?? recoveryInfo(diagnostics.liftgate_recovery);
+  if (!last) return null;
+  const removed = Number(last.transfer.removed) || 0;
+  return { label: last.stage + (all.length > 1 ? " × " + all.length : ""), tone: last.tone,
+    title: [last.via, last.method, last.trigger, last.status, last.failure, removed > 0 && ("裁剪 " + removed + " 张历史图片")].filter(Boolean).join(" · ") };
+}

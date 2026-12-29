@@ -257,22 +257,34 @@ async fn kiro_fallback_round_trips_admin_hot_auth_and_restart() {
             .fallback
             .enabled
     );
-    for enabled in [true, false] {
+    for (index, (enabled, sol_pool_fallback)) in
+        [(false, true), (true, true), (true, false), (false, false)]
+            .into_iter()
+            .enumerate()
+    {
         let expected = FallbackConfig {
             enabled,
+            sol_pool_fallback,
             first_output_timeout_seconds: Some(7),
             ..Default::default()
         };
         let saved = repo
             .patch_admin_key("key-1", AdminKeyPatch {
                 fallback: Some(expected.clone()),
-                updated_at_ms: updated_at + if enabled { 1 } else { 2 },
+                updated_at_ms: updated_at + index as i64 + 1,
                 ..Default::default()
             })
             .await
             .expect("patch")
             .expect("key");
         assert_eq!(saved.fallback, expected);
+        let legacy: String = sqlx_core::query_scalar::query_scalar(
+            "SELECT codex_fallback::text FROM llm_key_route_config WHERE key_id='key-1'",
+        )
+        .fetch_one(&repo.client.pool)
+        .await
+        .expect("legacy column");
+        assert!(!legacy.contains("sol_pool_fallback"));
         let restarted = PostgresControlRepository::connect(&url, None)
             .await
             .expect("restart");

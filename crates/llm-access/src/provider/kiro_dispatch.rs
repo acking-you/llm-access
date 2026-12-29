@@ -45,7 +45,7 @@ use super::{
         maybe_dispatch_anthropic_upstream_pool, AnthropicUpstreamDispatchOutcome,
     },
     client::provider_client,
-    content_review::{apply_content_reviews, ContentGate, ContentReviewInput},
+    content_review::ContentGate,
     errors::{
         anthropic_json_error_body, kiro_events_contain_content_length_exceeded,
         kiro_input_content_too_long_message, kiro_proactive_compact_message,
@@ -662,7 +662,11 @@ pub async fn dispatch_kiro_proxy(
         .is_some();
     // Direct channels can invoke nested moderation. Keep their futures outside
     // the native preprocessing state, as with the admitted graph handoff below.
-    let (request, snapshot_preamble) = if graph_entry || claude_auto {
+    let sol_attempt = request
+        .extensions()
+        .get::<super::request_fallback::AutomaticRequest>()
+        .is_some_and(|attempt| attempt.sol.is_some());
+    let (request, snapshot_preamble) = if graph_entry || claude_auto || sol_attempt {
         (request, Default::default())
     } else {
         match Box::pin(maybe_dispatch_anthropic_upstream_pool(key.clone(), request, deps.clone()))
@@ -797,6 +801,27 @@ async fn dispatch_kiro_inner(
             ));
         },
     };
+    let sol_pool = automatic
+        .as_ref()
+        .and_then(|request| request.sol.as_deref());
+    if let Some(pool) = sol_pool {
+        routes.retain(|route| pool.permits(route));
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
+                "sol_authorized_accounts": routes.len(),
+                "effective_model": super::review_pool::SOL_MODEL,
+            })
+            .to_string(),
+        );
+        if routes.is_empty() {
+            return KiroDispatchOutcome::Response(kiro_json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "No eligible Sol account for this key",
+            ));
+        }
+    }
     if let Some(automatic) = &automatic {
         let mut candidates = automatic.pool.candidates.lock();
         if candidates.is_empty() {
@@ -883,7 +908,12 @@ async fn dispatch_kiro_inner(
     // into a user turn and must not make it the text inspected by the guard.
     let thinking_guard_payload =
         super::kiro_thinking_guard::public_guard_payload(&payload, &requested_model);
-    let managed_model = kiro_model_registry.resolve(&requested_model);
+    let sol = sol_pool.is_some();
+    let managed_model = kiro_model_registry.resolve(if sol {
+        super::review_pool::SOL_MODEL
+    } else {
+        &requested_model
+    });
     if managed_model.as_ref().is_some_and(|model| !model.enabled) {
         return KiroDispatchOutcome::Response(kiro_json_error(
             StatusCode::BAD_REQUEST,
@@ -891,10 +921,14 @@ async fn dispatch_kiro_inner(
             &format!("model `{requested_model}` is disabled"),
         ));
     }
-    let authoritative_model_profile = managed_model
+    let authoritative_model_profile = sol || managed_model
         .as_ref()
         .is_some_and(|model| model.authoritative_target);
-    if let Some(model) = managed_model
+    if sol {
+        // This terminal pool is authorized for exactly one concrete ID. No
+        // public aliases or per-key mappings can redirect this attempt.
+        payload.model = super::review_pool::SOL_MODEL.to_owned();
+    } else if let Some(model) = managed_model
         .as_ref()
         .filter(|_| authoritative_model_profile)
     {
@@ -953,7 +987,7 @@ async fn dispatch_kiro_inner(
     };
     let model_group_preferred_account_names =
         kiro_model_group_preferred_account_names_for_model(&routes, preference_model);
-    let route_mcp_web_search = websearch::should_route_mcp_web_search(&payload);
+    let route_mcp_web_search = !sol && websearch::should_route_mcp_web_search(&payload);
     let continued_session = automatic
         .as_ref()
         .and_then(|automatic| automatic.kiro_session.lock().clone());
@@ -1026,17 +1060,7 @@ async fn dispatch_kiro_inner(
         .as_ref()
         .map(|a| a.liftgate.clone())
         .unwrap_or_default();
-    match apply_content_reviews(
-        [moderation_screening],
-        &moderation_gate,
-        &key,
-        ContentReviewInput {
-            client_body: &body,
-            normalized_body: &body,
-        },
-        &guard_deps,
-    )
-    .await
+    match liftgate.review_entry(moderation_screening, &key, &body, &guard_deps).await
     {
         ContentGate::Allow { diagnostics, approval } => {
             liftgate.screened(routes[0].moderation_enabled && !moderation_fallback_hop,
@@ -1051,7 +1075,7 @@ async fn dispatch_kiro_inner(
             source,
         } => {
             let mut diagnostics = diagnostics;
-            if source.allows_fallback() && !moderation_fallback_hop
+            if !sol && source.allows_fallback() && !moderation_fallback_hop
                 && (diagnostics.is_some() || key.fallback.graph.is_none()) {
                 if let Some(fallback_config) = ModerationFallbackConfig::for_review(
                     &runtime_config, &key, &requested_model,
@@ -1301,12 +1325,15 @@ async fn dispatch_kiro_inner(
             );
         }
     }
+    let pinned_upstream = if sol {
+        Some(super::review_pool::SOL_MODEL.to_owned())
+    } else {
+        kiro_model_registry.upstream_model_id(&effective_model)
+    };
     let mut normalized = match normalize_and_validate_kiro_request(
         &payload,
         routes[0].request_validation_enabled,
-        kiro_model_registry
-            .upstream_model_id(&effective_model)
-            .as_deref(),
+        pinned_upstream.as_deref(),
     )
     .await
     {
@@ -1370,7 +1397,7 @@ async fn dispatch_kiro_inner(
         parts
             .extensions
             .insert(super::request_fallback::kiro::GraphAdmitted {
-                liftgate,
+                liftgate: liftgate.clone(),
                 session: super::request_fallback::KiroRequestSession {
                     identity: resolved_session.clone(),
                     diagnostics: diagnostics["kiro_session"].clone(),
@@ -1392,9 +1419,11 @@ async fn dispatch_kiro_inner(
         metadata["kiro:conversation_id"] = serde_json::json!(resolved_session.conversation_id);
         metadata["kiro:root_conversation_id"] =
             serde_json::json!(resolved_session.root_conversation_id);
+        let admitted = graph_body.to_string();
+        liftgate.graph_envelope(&body, admitted.as_bytes());
         return KiroDispatchOutcome::Admitted(Box::new(Request::from_parts(
             parts,
-            Body::from(graph_body.to_string()),
+            Body::from(admitted),
         )));
     }
     if normalized.image_preprocessing.image_count > 0 {
@@ -1571,12 +1600,12 @@ async fn dispatch_kiro_inner(
     // Synced upstream models route by their exact id. Other unknown model
     // names are accepted only after account-scoped discovery; either way the
     // selected route below must independently advertise the same model.
-    let synced_model = kiro_model_registry.is_upstream_model(&effective_model);
+    let synced_model = sol || kiro_model_registry.is_upstream_model(&effective_model);
     let native_model = synced_model || map_model(&effective_model).is_none();
     if synced_model {
         request_profile
             .get_or_insert_with(KiroRequestProfile::default)
-            .upstream_model_id = kiro_model_registry.upstream_model_id(&effective_model);
+            .upstream_model_id = pinned_upstream;
     } else if native_model {
         // These are catalog lookups only. Keep them separate from selections
         // so a successful lookup is never mistaken for an inference call.
@@ -1646,7 +1675,7 @@ async fn dispatch_kiro_inner(
     ) {
         Ok(conversion) => conversion,
         Err(err) => {
-            if matches!(err, ConversionError::UnsupportedModel(_)) {
+            if !sol && matches!(err, ConversionError::UnsupportedModel(_)) {
                 let mut replay = Request::builder()
                     .method(request_method)
                     .uri(request_uri)
@@ -1723,8 +1752,7 @@ async fn dispatch_kiro_inner(
     // The native model switch stays on the same account and conversation. It
     // consumes the caller's completed tool results as input to the next model.
     // The relay still stops fallback after downstream output or hosted tools.
-    let policy_fallback = routes[0]
-        .policy_fallback_enabled
+    let policy_fallback = (!sol && routes[0].policy_fallback_enabled)
         .then(|| KiroPolicyFallbackPlan {
             context_compaction_enabled: key.kiro_context_compaction_enabled,
             implicit_model_effort: implicit_model_effort.clone(),
@@ -1747,6 +1775,13 @@ async fn dispatch_kiro_inner(
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
     let upstream_model_id = conversion.canonical.model.clone();
+    if sol && upstream_model_id != super::review_pool::SOL_MODEL {
+        return KiroDispatchOutcome::Response(kiro_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "Sol model binding changed",
+        ));
+    }
     let key_permit = match super::request_fallback::kiro::admit(
         &key,
         &routes[0],
@@ -2055,18 +2090,22 @@ async fn dispatch_kiro_inner(
         }
         // Bundled aliases also resolve to an exact upstream ID. The selected
         // account must advertise it before inference, just like a synced model.
-        let unavailable = capabilities.catalog_available && capabilities.model.is_none();
+        let excluded =
+            sol_pool.is_some_and(|pool| !capabilities.catalog_available || !pool.permits(&route));
+        let unavailable =
+            excluded || (capabilities.catalog_available && capabilities.model.is_none());
         annotate_selection(
             &mut usage_meta,
             serde_json::json!({
              "upstream_model":upstream_model_id,
-             "capability":if unavailable {"not_listed"} else if capabilities.catalog_available {"listed"} else {"not_checked"}
+             "capability":if excluded {"sol_pool_ineligible"} else if unavailable {"not_listed"} else if capabilities.catalog_available {"listed"} else {"not_checked"}
             }),
         );
         if unavailable {
             annotate_selection(
                 &mut usage_meta,
-                serde_json::json!({"exit_reason":"model_not_listed","model_cooldown_seconds":180}),
+                if excluded { serde_json::json!({"exit_reason":"sol_pool_ineligible"}) }
+                else {serde_json::json!({"exit_reason":"model_not_listed","model_cooldown_seconds":180})},
             );
             exclude_kiro_routing_identity(
                 &routes,

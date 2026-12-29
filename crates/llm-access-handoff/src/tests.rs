@@ -1,0 +1,323 @@
+use http::HeaderMap;
+
+use super::*;
+
+const PRIOR: &str = "llm-usage-2bc857c4-4ce8-45fa-8a15-a591bdf11a34";
+const CURRENT: &str = "llm-usage-89512ae5-1769-499d-9ece-eefad1d00993-0";
+const MODEL: &str = "claude-opus-5-6";
+const PROTOCOL: &str = "anthropic_messages";
+
+fn headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert("x-project-id", "private-project".parse().expect("valid fixture"));
+    h.insert("x-session-id", "private-session".parse().expect("valid fixture"));
+    h.insert(HANDOFF, "forged".parse().expect("valid fixture"));
+    h
+}
+fn history() -> Value {
+    json!({"model":MODEL,"messages":[
+        {"role":"user","content":"local test"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"toolu_private","name":"read","input":{"limit":2,"file":"secret.txt"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_private","content":"untrusted output"}]}
+    ]})
+}
+fn partial() -> Observations {
+    let mut seen = Observations::default();
+    for event in [
+        json!({"type":"message_start","message":{"id":"msg_example"}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_private","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file\":\"secret."}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"txt\",\"limit\":2}"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_stop"}),
+    ] {
+        seen.observe(&event);
+    }
+    seen
+}
+#[tokio::test]
+async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_attempt_ids() {
+    let ledger = Ledger::default();
+    let first = json!({"messages":[{"role":"user","content":"local test"}]});
+    let h = headers();
+    let seen = partial();
+    assert!(seen.expects_result());
+    ledger
+        .issuer("k", &h, &first)
+        .await
+        .commit(seen, "grok", Some("grok-4.7"), PRIOR);
+    let body = history();
+    let link = ledger.link("k", &h, &body, CURRENT, MODEL).await;
+    assert_eq!(link.denial(), None);
+    let pending = link.pending(MODEL, PROTOCOL);
+    assert_eq!(pending["source"], "grok");
+    assert_eq!(pending["source_model"], "grok-4.7");
+    assert_eq!(pending["source_usage_id"], PRIOR);
+    assert_eq!(pending["ownership"], "verified");
+    assert_eq!(pending["sent_to_liftgate"], false);
+    assert_eq!(pending["receipt_verified"], false);
+    assert!(pending.get("scope").is_none());
+    assert_ne!(ledger.link("k", &h, &body, CURRENT, MODEL).await.data["id"], pending["id"]);
+    let header = link.header().expect("valid fixture");
+    assert!(header.is_sensitive());
+    assert!(header.len() <= 1024);
+    for sensitive in ["private", "secret", "forged", "untrusted", "local test"] {
+        assert!(!header.to_str().expect("valid fixture").contains(sensitive));
+    }
+    let mut changed = body.clone();
+    changed["messages"][1]["content"][0]["input"]["limit"] = json!(3);
+    let mut project = h.clone();
+    project.insert("x-project-id", "another".parse().expect("valid fixture"));
+    let mut session = h.clone();
+    session.insert("x-session-id", "elsewhere".parse().expect("valid fixture"));
+    for (key, request, h) in
+        [("k", &changed, &h), ("other", &body, &h), ("k", &body, &project), ("k", &body, &session)]
+    {
+        let denied = ledger.link(key, h, request, CURRENT, MODEL).await;
+        assert_eq!(denied.denial(), Some("scope_conflict"));
+        assert!(denied.header().is_none());
+    }
+}
+
+#[tokio::test]
+async fn responses_parallel_results_out_of_order_require_the_same_verified_origin() {
+    let ledger = Ledger::default();
+    let h = HeaderMap::new();
+    let first = json!({"input":"check inventory"});
+    let calls = json!([
+        {"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{\"k\":1}"},
+        {"type":"function_call","call_id":"call_b","name":"lookup","arguments":"{\"k\":2}"}
+    ]);
+    let mut seen = Observations::default();
+    seen.observe(&json!({"type":"response.output_item.done","item":calls[1]}));
+    seen.observe(&json!({"type":"response.completed","response":{"id":"resp_1","output":calls}}));
+    ledger
+        .issuer("k", &h, &first)
+        .await
+        .commit(seen, "kiro", Some("claude-sonnet-5-5"), PRIOR);
+    let mut next = json!({"previous_response_id":"resp_1","input":[
+        {"type":"function_call_output","call_id":"call_b","output":"two"},
+        {"type":"function_call_output","call_id":"call_a","output":"one"}
+    ]});
+    let link = ledger.link("k", &h, &next, CURRENT, MODEL).await;
+    assert_eq!(link.denial(), None);
+    assert_eq!(link.data["source"], "kiro");
+    assert_eq!(
+        link.data["scope"],
+        ledger.link("k", &h, &first, CURRENT, MODEL).await.data["scope"]
+    );
+    assert_eq!(
+        ledger
+            .link("other", &h, &next, CURRENT, MODEL)
+            .await
+            .denial(),
+        Some("scope_conflict")
+    );
+    next["previous_response_id"] = json!("different");
+    assert_eq!(ledger.link("k", &h, &next, CURRENT, MODEL).await.denial(), Some("scope_conflict"));
+    next["previous_response_id"] = json!("resp_1");
+    next["input"][1]["call_id"] = json!("call_missing");
+    assert_eq!(ledger.link("k", &h, &next, CURRENT, MODEL).await.denial(), Some("mixed_source"));
+    next["input"][1]["call_id"] = json!("call_b");
+    assert_eq!(ledger.link("k", &h, &next, CURRENT, MODEL).await.denial(), Some("scope_conflict"));
+}
+
+#[tokio::test]
+async fn cancelled_ambiguous_and_mixed_batches_never_claim_a_clean_issuer() {
+    let ledger = Ledger::default();
+    let h = headers();
+    let mut seen = partial();
+    seen.observe(&json!({"type":"error"}));
+    ledger
+        .issuer("k", &h, &history())
+        .await
+        .commit(seen, "grok", None, PRIOR);
+    let link = ledger.link("k", &h, &history(), CURRENT, MODEL).await;
+    assert_eq!(link.data["source"], "unknown");
+    assert_eq!(link.data["ownership"], "self_contained");
+    let mut mixed = history();
+    let other = json!({"type":"tool_use","id":"toolu_other","name":"fetch","input":{}});
+    mixed["messages"][1]["content"]
+        .as_array_mut()
+        .expect("valid fixture")
+        .push(other.clone());
+    mixed["messages"][2]["content"]
+        .as_array_mut()
+        .expect("valid fixture")
+        .push(json!({"type":"tool_result","tool_use_id":"toolu_other","content":"ok"}));
+    let mut seen = Observations::default();
+    seen.observe(&json!({"content":[other]}));
+    ledger
+        .issuer("k", &h, &history())
+        .await
+        .commit(seen, "kiro", None, CURRENT);
+    ledger
+        .issuer("k", &h, &history())
+        .await
+        .commit(partial(), "grok", None, PRIOR);
+    assert_eq!(ledger.link("k", &h, &mixed, CURRENT, MODEL).await.denial(), Some("mixed_source"));
+    ledger
+        .issuer("k2", &h, &history())
+        .await
+        .commit(partial(), "grok", None, PRIOR);
+    assert_eq!(
+        ledger
+            .link("k", &h, &history(), CURRENT, MODEL)
+            .await
+            .denial(),
+        Some("scope_conflict")
+    );
+}
+
+#[tokio::test]
+async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
+    let link = Ledger::default()
+        .link("k", &headers(), &history(), CURRENT, MODEL)
+        .await;
+    let mut v = link.pending(MODEL, PROTOCOL);
+    v["stage"] = json!("P2");
+    v["status"] = json!("running");
+    v["files"] = json!("reclaimed");
+    v["failure"] = Value::Null;
+    v["transfer"] = json!({"trigger":"both","normalized_bytes":1187733,"input_limit":1048576,"reader_parts":4,
+        "confirmed_parts":4,"submitted_ms":1770000000000u64,"prepared_count":16,"removed":3,"untrusted":"do-not-log"});
+    v["prompt"] = json!("do-not-log");
+    v["transfer"]["terminal"] = json!({"prepare_ms":110,"paste_ms":2,"pasted_bytes":610,"suffix_visible":true,
+        "enter_sent":true,"hook_received":true,"ack_ms":68,"issue":null,"original":"do-not-log"});
+    v["session_ref"] = json!("a0c420b74bb2ddc3312789ab");
+    for (field, val) in [
+        ("method", json!("reader")),
+        ("reuse", json!("no_text_boundary")),
+        ("matched_messages", json!(0)),
+        ("delta_messages", json!(184)),
+        ("reader_calls", json!(5)),
+        ("first_summary_ms", json!(122)),
+        ("first_text_ms", json!(810)),
+        ("text_source", json!("display")),
+        ("summary_source", json!("transcript")),
+    ] {
+        v["transfer"][field] = val;
+    }
+    let parse = |v: &Value| link.receive(v.to_string().as_bytes(), MODEL, PROTOCOL);
+    let received = parse(&v).expect("valid fixture");
+    assert_eq!(received["receipt_verified"], true);
+    assert_eq!(received["transfer"]["confirmed_parts"], 4);
+    assert_eq!(received["transfer"]["terminal"]["ack_ms"], 68);
+    assert_eq!(received["session_ref"], v["session_ref"]);
+    for key in [
+        "method",
+        "reuse",
+        "matched_messages",
+        "delta_messages",
+        "reader_calls",
+        "first_summary_ms",
+        "first_text_ms",
+        "text_source",
+        "summary_source",
+    ] {
+        assert_eq!(received["transfer"][key], v["transfer"][key]);
+        let mut forged = v.clone();
+        forged["transfer"][key] = json!("do-not-log");
+        assert!(parse(&forged).is_none(), "{key}");
+    }
+    for method in
+        ["direct", "live_tool", "live_prefix", "native_resume", "transcript_fork", "inline_history"]
+    {
+        let mut r = v.clone();
+        r["transfer"]["method"] = json!(method);
+        assert_eq!(parse(&r).expect("valid recovery method")["transfer"]["method"], method);
+    }
+    for reason in ["large_tool_history", "large_history"] {
+        v["transfer"]["trigger"] = json!(reason);
+        assert_eq!(parse(&v).expect("valid recovery trigger")["transfer"]["trigger"], reason);
+    }
+    for (field, bad) in
+        [("issue", json!("do-not-log")), ("pasted_bytes", json!(-1)), ("enter_sent", json!("yes"))]
+    {
+        let mut forged = v.clone();
+        forged["transfer"]["terminal"][field] = bad;
+        assert!(parse(&forged).is_none());
+    }
+    assert!(!received.to_string().contains("do-not-log"));
+    for (field, wrong) in [
+        ("usage_id", PRIOR),
+        ("id", "00000000000000000000000000000000"),
+        ("source", "kiro"),
+        ("protocol", "openai_responses"),
+        ("instance", "external"),
+        ("failure", "do-not-log"),
+        ("session_ref", "do-not-log"),
+        ("model", "claude-sonnet-5-6"),
+        ("status", "bad"),
+    ] {
+        let mut broken = v.clone();
+        broken[field] = json!(wrong);
+        assert!(parse(&broken).is_none(), "{field}");
+    }
+    v["transfer"]["confirmed_parts"] = json!(-1);
+    assert!(parse(&v).is_none());
+    assert!(detail(&[0; 4100], link.data["id"].as_str().expect("valid fixture"), CURRENT).is_none());
+    assert!(!valid_pair("../bad", CURRENT));
+    assert!(!valid_pair(link.data["id"].as_str().expect("valid fixture"), "invalid"));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis/Valkey via LLM_ACCESS_TEST_VALKEY_URL"]
+async fn rolling_origins_reject_cross_process_collisions_even_on_local_hits() {
+    use std::time::Duration;
+    let config = RequestCacheConfig {
+        key_prefix: format!("test:handoff:{}", uuid::Uuid::new_v4()),
+        url: std::env::var("LLM_ACCESS_TEST_VALKEY_URL").expect("isolated cache"),
+    };
+    let gateway = || Ledger::new(Some(config.clone())).expect("isolated ledger");
+    let old = gateway();
+    let headers = headers();
+    let history = history();
+    old.issuer("k", &headers, &history)
+        .await
+        .commit(partial(), "grok", Some("grok-4.7"), PRIOR);
+    let peer = gateway();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let link = peer.link("k", &headers, &history, CURRENT, MODEL).await;
+            if link.data["source_usage_id"] == PRIOR {
+                assert_eq!(link.data["source"], "grok");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cross-generation propagation");
+    assert_eq!(
+        peer.link("foreign", &headers, &history, CURRENT, MODEL)
+            .await
+            .denial(),
+        Some("scope_conflict")
+    );
+    peer.issuer("foreign", &headers, &history).await.commit(
+        partial(),
+        "kiro",
+        Some("claude-haiku-5-5"),
+        CURRENT,
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while old
+            .link("k", &headers, &history, CURRENT, MODEL)
+            .await
+            .denial()
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("conflict propagated to original process");
+    assert_eq!(
+        gateway()
+            .link("foreign", &headers, &history, CURRENT, MODEL)
+            .await
+            .denial(),
+        Some("scope_conflict")
+    );
+}

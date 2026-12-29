@@ -19,6 +19,7 @@ duckdb-bundled = ["duckdb-runtime", "llm-access-store/duckdb-bundled"]
 llm-access-console = { path = "../llm-access-console", optional = true }
 llm-access-erased = { path = "../llm-access-erased" }
 llm-access-geoip = { path = "../llm-access-geoip" }
+llm-access-handoff = { path = "../llm-access-handoff" }
 llm-access-admission = { path = "../llm-access-admission" }
 llm-access-refresh = { path = "../llm-access-refresh" }
 llm-access-sse = { path = "../llm-access-sse" }

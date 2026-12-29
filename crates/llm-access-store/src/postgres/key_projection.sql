@@ -30,7 +30,8 @@ r.moderation_enabled, r.moderation_fallback_enabled,
 (COALESCE(r.codex_fallback, '{}'::jsonb)
     || jsonb_strip_nulls(jsonb_build_object(
         'review_kiro_key_id', r.review_kiro_key_id,
-        'review_opencode_key_id', r.review_opencode_key_id
+        'review_opencode_key_id', r.review_opencode_key_id,
+        'sol_pool_fallback', COALESCE(r.kiro_sol_pool_fallback, FALSE)
     )))::text AS fallback,
 r.cursor_cache_hit_rate_bps::text, r.reasoning_effort::text, r.reasoning_mode::text,
 r.codex_full_request_logging_enabled AS full_request_logging_enabled,

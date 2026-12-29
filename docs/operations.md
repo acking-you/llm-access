@@ -55,3 +55,50 @@ or unsafe. Keep the private source file in its original owner account.
 Do not put credentials in CLI arguments, URLs, environment variables or the
 fallback service catalog. The private fallback service inventory exposes
 only the policy and availability of this [handoff](fallback-routing-graph.md#protected-liftgate-handoff).
+
+Upgrade the co-located gateway first. Verify the authenticated directory and
+recovery store on the same instance before sending protected handoffs. Review
+the current recovery state in the Liftgate dashboard. It owns all temporary
+files and garbage collection. The llm-access console can fetch one sanitized
+record through the private admin API with a matching recovery ID and Usage ID.
+The lookup uses the existing service credential and shares the rolling
+20-request window with the catalog, handoffs and retries. It runs on demand
+and has no periodic refresh. Reading a snapshot already present in Usage
+uses no extra request.
+
+Distinguish a loopback send from a confirmed CLI submission. An unverified
+fork has no delta to retry on that session. A missing acknowledgement after
+Enter has an unknown delivery outcome. Never resubmit it to the same node.
+Use the content-free terminal receipt to separate paste, suffix and
+authenticated hook failures. Check the
+`transfer` section of the attempt for normalized input, the effective prompt
+limit, reader acknowledgements and image pruning. An oversized prompt can
+use a protected import. A context budget failure, display overflow or full
+event queue requires its own diagnosis. A failed or cancelled import may
+retain temporary files until the configured cleanup window expires.
+
+## Enabling the terminal Sol pool
+
+Apply migration 132 before enabling the new binary. The additive
+`llm_key_route_config.kiro_sol_pool_fallback` column defaults to false.
+Existing readers can still decode `codex_fallback`. Configure the shared
+private reviewer with an enabled pool including `gpt-5.6-sol`. Verify
+ready accounts in the review pool before saving the terminal switch on
+individual inference keys. Turning off that switch removes this segment
+without rewriting the graph or touching the reviewer. See
+[terminal selection](fallback-routing-graph.md#terminal-sol-pool).
+
+## Local liveness requests
+
+An authenticated Kiro Messages or Responses request with a single user
+text of `ping` (case insensitive, ignoring surrounding whitespace) and
+only basic generation controls can receive `pong` without a route or model.
+JSON and SSE responses carry `x-llm-access-local: ping`. Usage records
+`special_request_type=local_ping`, zero model tokens and credits, and no
+protocol attempts. A probe only establishes that the gateway can respond.
+Use the normal model workflow to verify provider permissions.
+
+The original body must fit 8 KiB. Instructions, prior turns, response IDs,
+attachments, tool definitions and structured output options follow ordinary
+routing. Authentication, active session bans and request limits still apply.
+A required moderation review takes the normal policy path.

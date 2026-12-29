@@ -15,7 +15,7 @@ use super::{
     ProviderDispatchDeps, StructuredReviewKind,
 };
 use crate::moderation::{
-    commit_reviewed_moderation_block, ModerationGate, ModerationReviewCandidate,
+    commit_reviewed_moderation_block, KeywordScan, ModerationGate, ModerationReviewCandidate,
     ModerationScreening,
 };
 
@@ -210,14 +210,32 @@ impl StructuredReviewPolicy for ContentReviewPolicy {
     }
 }
 
-/// A capability issued by the semantic reviewer, never parsed from headers,
-/// Usage diagnostics, a local keyword miss, or an administrative override.
+/// Local evidence for one request. It can only originate in an actual
+/// keyword scan. A match must also have an explicit structured allow.
 #[derive(Clone)]
-pub(super) struct ExplicitApproval(());
+pub(super) struct ExplicitApproval(Proof);
+
+#[derive(Clone)]
+enum Proof {
+    Clear(KeywordScan),
+    Reviewed(KeywordScan),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl ExplicitApproval {
+    pub(super) fn current(&self, gate: &ModerationGate, key: &str) -> Result<(), &'static str> {
+        match &self.0 {
+            Proof::Clear(scan) | Proof::Reviewed(scan) => scan.current(gate, key).map(|_| ()),
+            #[cfg(test)]
+            Proof::Fixture => Ok(()),
+        }
+    }
+}
 
 #[cfg(test)]
 pub(super) fn fixture_approval() -> ExplicitApproval {
-    ExplicitApproval(())
+    ExplicitApproval(Proof::Fixture)
 }
 
 pub(super) enum ContentGate {
@@ -256,11 +274,13 @@ pub(super) async fn apply_content_reviews(
     deps: &ProviderDispatchDeps,
 ) -> ContentGate {
     let mut candidates = Vec::new();
+    let mut clearance = None;
     for screening in screenings {
         match screening {
             ModerationScreening::Allow => {
                 continue;
             },
+            ModerationScreening::Clear(scan) => clearance=Some(scan),
             ModerationScreening::ExistingBlock {
                 review_id,
             } => {
@@ -289,7 +309,7 @@ pub(super) async fn apply_content_reviews(
     else {
         return ContentGate::Allow {
             diagnostics: None,
-            approval: None,
+            approval: clearance.map(|scan|ExplicitApproval(Proof::Clear(scan))),
         };
     };
     let candidate = candidates.remove(primary_index);
@@ -306,7 +326,7 @@ pub(super) async fn apply_content_reviews(
             if decision.outcome == ContentOutcome::Allow {
                 ContentGate::Allow {
                     diagnostics: Some(diagnostics),
-                    approval: Some(ExplicitApproval(())),
+                    approval: Some(ExplicitApproval(Proof::Reviewed(candidate.scan.clone()))),
                 }
             } else {
                 let review_id = candidate.review_id.clone();
@@ -402,40 +422,80 @@ pub(super) async fn apply_content_reviews(
     }
 }
 
-/// A keyword miss does not approve a protected handoff. Review only if the
-/// scheduler actually reaches it. Keep this content-only decision separate
-/// from keyword enforcement, session bans and Thinking Guard.
+/// A request with no matching content keyword goes no further than the
+/// local matcher. Reuse a reviewed match across models and retries. Only
+/// newly discovered tool-call evidence can start a handoff-specific review.
 pub(super) async fn review_protected_handoff(
     key: &AuthenticatedKey,
     body: &[u8],
     deps: &ProviderDispatchDeps,
-) -> (Option<ExplicitApproval>, Value) {
+    proof: ExplicitApproval,
+    mut entry: Value,
+) -> (Option<ExplicitApproval>, &'static str, Value) {
     use std::time::{Duration, Instant};
 
+    let (scan, reviewed) = match &proof.0 {
+        Proof::Clear(scan) => (scan, false),
+        Proof::Reviewed(scan) => (scan, true),
+        #[cfg(test)]
+        Proof::Fixture => return (Some(proof), "entry_approved", entry),
+    };
+    let mut report = json!({"scope":"liftgate","review_policy":handoff::POLICY,
+        "keyword_checked":true,"keyword_scan_ms":scan.elapsed_ms,"keyword_count":scan.patterns,
+        "matched":reviewed,"review_attempted":false,"review_completed":false,"upstream_allowed":false});
+    let failed = |mut value: Value, reason: &'static str| {
+        value["review_failure_kind"] = json!(reason);
+        (None, reason, value)
+    };
+    let matcher = match scan.current(&deps.moderation_gate, &key.key_id) {
+        Ok(matcher) => matcher,
+        Err(kind) => return failed(report, kind),
+    };
+    if reviewed {
+        if !entry.is_object() {
+            return failed(report, "review_failed");
+        }
+        entry["keyword_checked"] = json!(true);
+        entry["keyword_scan_ms"] = json!(scan.elapsed_ms);
+        entry["keyword_count"] = json!(scan.patterns);
+        entry["review_completed"] = json!(true);
+        entry["review_policy"] = json!(handoff::POLICY);
+        return (Some(proof), "entry_approved", entry);
+    }
+    let started = Instant::now();
+    let hit = handoff::tool_hit(&matcher, body);
+    report["tool_scan_ms"] = json!(started.elapsed().as_millis());
+    let hit = match hit {
+        Ok(None) => {
+            report["upstream_allowed"] = json!(true);
+            report["keyword_action"] = json!("allow");
+            return (Some(proof), "keyword_clear", report);
+        },
+        Err(kind) => return failed(report, kind),
+        Ok(Some(hit)) => hit,
+    };
     let started = Instant::now();
     let review_id = format!("liftgate-review-{}", uuid::Uuid::new_v4());
-    let mut report = json!({
-        "review_id":review_id,"matched":false,"scope":"liftgate",
-        "review_policy":handoff::POLICY,
-        "review_attempted":true,"review_completed":false,"upstream_allowed":false,
-    });
+    report["review_id"] = json!(review_id);
+    report["matched"] = json!(true);
+    report["match_scope"] = json!("tool_call");
+    report["matched_keyword"] = json!(hit.keyword);
     let review = async {
         let transcript = ReviewTranscript::content(body, body);
         if transcript.is_empty() {
             return Err("review_empty_transcript");
         }
-        let config = deps
-            .admin_config_store
-            .get_admin_runtime_config()
-            .await
+        let config = deps.admin_config_store.get_admin_runtime_config().await
             .map_err(|_| "runtime_config_unavailable")?;
         let definitions = deps
             .moderation_gate
-            .all_review_categories()
+            .review_category_definitions(&hit.categories)
             .await
             .map_err(|_| "review_category_lookup_failed")?;
-        let signals = handoff::content_signals(definitions)?;
+        let signals = handoff::content_signals(hit, definitions)?;
+        report["matched_categories"] = json!(signals.categories);
         report["review_category_count"] = json!(signals.category_definitions.len());
+        report["review_attempted"] = json!(true);
         let result = run_structured_review(
             StructuredReviewRequest {
                 review_id: &review_id,
@@ -481,11 +541,19 @@ pub(super) async fn review_protected_handoff(
             report["review_model"] = json!(decision.route.model);
             report["review_usage_event_id"] = json!(decision.route.usage_event_id);
             report["review_pool"] = json!(decision.route.pool);
-            (allowed.then_some(ExplicitApproval(())), report)
+            if allowed {
+                if let Err(kind)=proof.current(&deps.moderation_gate,&key.key_id) {
+                    report["upstream_allowed"]=json!(false);
+                    return failed(report,kind);
+                }
+                (Some(proof),"handoff_approved",report)
+            } else {
+                (None,"review_blocked",report)
+            }
         },
         Err(kind) => {
             report["review_failure_kind"] = json!(kind);
-            (None, report)
+            (None, "review_failed",report)
         },
     }
 }

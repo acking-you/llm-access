@@ -52,6 +52,7 @@ export default function GraphEditor({
   review,
   onRetryReview,
   legacy,
+  terminalSol = false,
   onClose,
   onApply,
 }: {
@@ -59,6 +60,7 @@ export default function GraphEditor({
   review: ReviewChainState;
   onRetryReview?: () => void;
   legacy: boolean;
+  terminalSol?: boolean;
   onClose: () => void;
   onApply: (graph: RouteGraph) => void;
 }) {
@@ -492,6 +494,7 @@ export default function GraphEditor({
         <div className="fb-body">
           <FallbackCanvas
             entryLabel="Kiro API"
+            terminalSol={terminalSol}
             alias={alias}
             graph={graph}
             model={model}

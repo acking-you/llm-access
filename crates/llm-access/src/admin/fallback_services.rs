@@ -68,6 +68,42 @@ pub(crate) async fn save_family_mappings(
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryQuery {
+    usage_id: String,
+}
+
+pub(crate) async fn liftgate_recovery_detail(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RecoveryQuery>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let result = crate::provider::liftgate::detail(
+        &id,
+        &query.usage_id,
+        state.provider_state.liftgate_limiter(),
+    )
+    .await;
+    let (status, body) = match result {
+        Ok(body) => (StatusCode::OK, body),
+        Err(status) => (
+            status,
+            json!({"error":match status {
+                StatusCode::NOT_FOUND=>"Recovery record expired or not found",
+                StatusCode::TOO_MANY_REQUESTS=>"Liftgate request window full",
+                StatusCode::BAD_REQUEST=>"Invalid recovery reference",
+                _=>"Liftgate details unavailable",
+            }}),
+        ),
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
 pub(crate) async fn list_fallback_services(
     State(state): State<HttpState>,
     headers: HeaderMap,

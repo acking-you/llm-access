@@ -57,3 +57,22 @@ test("Usage distinguishes an admitted busy instance from missing tool context an
   assert.equal(liftgateDecision(event, "unrelated busy error").failed, false);
   assert.equal(liftgateDecision({ ...event, liftgate_admission: { allowed: false } }, old).failed, false);
 });
+
+test("Usage distinguishes a checked keyword miss, a real model review and a missing snapshot", () => {
+  const review = { review_policy: "liftgate_keywords_v2", keyword_checked: true, keyword_scan_ms: 5,
+    tool_scan_ms: 1, matched: false, review_attempted: false, keyword_action: "allow" };
+  const report = { provider: "liftgate-claude-code", approved: true, reason: "keyword_clear", review };
+  const shown = () => liftgateDecision({ liftgate: report, liftgate_admission: { allowed: true } });
+  assert.equal(shown().label, "Liftgate · 规则通过");
+  assert.match(shown().detail, /规则扫描 6 ms · 模型复核 0 次/);
+  assert.equal(shown().reviewUsageId, "");
+  report.reason = "handoff_approved";
+  report.review = { ...review, matched: true, match_scope: "tool_call", review_attempted: true,
+    review_usage_event_id: "review-1", review_latency_ms: 620, review_model: "reviewer" };
+  assert.equal(shown().label, "Liftgate · 复核通过");
+  assert.match(shown().detail, /工具参数命中关键词 · 模型复核 620 ms/);
+  assert.equal(shown().reviewUsageId, "review-1");
+  const skipped = liftgateDecision({ liftgate: { ...report, approved: false, review: null, reason: "keyword_snapshot_stale" } });
+  assert.equal(skipped.allowed, false);
+  assert.match(skipped.detail, /词库刷新失败/);
+});

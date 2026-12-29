@@ -4783,6 +4783,7 @@ dependencies = [
  "llm-access-cursor-protocol",
  "llm-access-erased",
  "llm-access-geoip",
+ "llm-access-handoff",
  "llm-access-kiro",
  "llm-access-kiro-responses",
  "llm-access-managed-protocol",
@@ -5016,6 +5017,22 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "llm-access-handoff"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "http",
+ "llm-access-valkey",
+ "parking_lot",
+ "redis",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

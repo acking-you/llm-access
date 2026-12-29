@@ -34,42 +34,52 @@ impl AutoModeProtocol {
     }
 
     pub(super) fn response(self, model: &str, stream: bool, usage: Value) -> Response {
-        let mut message = json!({
-            "id":format!("msg_auto_{}", uuid::Uuid::new_v4().simple()),
-            "type":"message", "role":"assistant", "model":model,
-            "content":[{"type":"text","text":self.text()}],
-            "stop_reason":"end_turn", "stop_sequence":null, "usage":usage,
-        });
-        if !stream {
-            return Json(message).into_response();
-        }
-        message["content"] = json!([]);
-        message["stop_reason"] = Value::Null;
-        // Anthropic message_start precedes output; message_delta carries the
-        // final cumulative output count, matching the buffered response.
-        message["usage"]["output_tokens"] = json!(0);
-        let events = [
-            json!({"type":"message_start","message":message}),
-            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":self.text()}}),
-            json!({"type":"content_block_stop","index":0}),
-            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":usage}),
-            json!({"type":"message_stop"}),
-        ];
-        let mut body = String::new();
-        for event in events {
-            body.push_str("event: ");
-            body.push_str(event["type"].as_str().expect("event type"));
-            body.push_str("\ndata: ");
-            body.push_str(&event.to_string());
-            body.push_str("\n\n");
-        }
-        Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from(body))
-            .expect("local classifier stream")
+        local_text_response("auto", self.text(), model, stream, usage)
     }
+}
+
+pub(super) fn local_text_response(
+    source: &str,
+    text: &str,
+    model: &str,
+    stream: bool,
+    usage: Value,
+) -> Response {
+    let mut message = json!({
+        "id":format!("msg_{source}_{}", uuid::Uuid::new_v4().simple()),
+        "type":"message", "role":"assistant", "model":model,
+        "content":[{"type":"text","text":text}],
+        "stop_reason":"end_turn", "stop_sequence":null, "usage":usage,
+    });
+    if !stream {
+        return Json(message).into_response();
+    }
+    message["content"] = json!([]);
+    message["stop_reason"] = Value::Null;
+    // Anthropic message_start precedes output; message_delta carries the
+    // final cumulative output count, matching the buffered response.
+    message["usage"]["output_tokens"] = json!(0);
+    let events = [
+        json!({"type":"message_start","message":message}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":usage}),
+        json!({"type":"message_stop"}),
+    ];
+    let mut body = String::new();
+    for event in events {
+        body.push_str("event: ");
+        body.push_str(event["type"].as_str().expect("event type"));
+        body.push_str("\ndata: ");
+        body.push_str(&event.to_string());
+        body.push_str("\n\n");
+    }
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from(body))
+        .expect("local text stream")
 }
 
 pub(super) fn detect(headers: &HeaderMap, payload: &MessagesRequest) -> Option<AutoModeProtocol> {

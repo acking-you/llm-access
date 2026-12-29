@@ -250,6 +250,69 @@ fn evaluate(
     (summary, accounts)
 }
 
+
+/// Membership is a snapshot of the private pool, never an inference key or
+/// credential. The caller's own route set and limits remain authoritative.
+pub(super) const SOL_MODEL: &str = "gpt-5.6-sol";
+
+pub(super) struct SolPool {
+    pub summary: Summary,
+    identities: HashSet<String>,
+    policy: Policy,
+}
+
+impl SolPool {
+    pub(super) fn permits(&self, route: &ProviderKiroRoute) -> bool {
+        self.identities.contains(&route.routing_identity)
+            && funded_route(route)
+            && review_membership(route, &self.policy)
+                .is_some_and(|(membership, _)| membership.state == State::Eligible)
+    }
+}
+
+/// Reuse the current daily catalog. A failed business request must never
+/// initiate a new pool-wide scan or change the configured reviewer.
+pub(super) async fn sol_pool(
+    key: &AuthenticatedKey,
+    deps: &ProviderDispatchDeps,
+) -> Result<SolPool, &'static str> {
+    let config = deps
+        .admin_config_store
+        .get_admin_runtime_config()
+        .await
+        .map_err(|_| "configuration_unavailable")?;
+    let reviewer = resolve_review_key(&config, deps)
+        .await
+        .map_err(|_| "reviewer_unavailable")?;
+    if reviewer.key_id == key.key_id
+        || !reviewer
+            .fallback
+            .review_pool
+            .as_ref()
+            .is_some_and(|policy| policy.models.iter().any(|model| model == SOL_MODEL))
+    {
+        return Err("sol_not_in_review_pool");
+    }
+    let policy = Policy {
+        models: vec![SOL_MODEL.to_owned()],
+    };
+    let routes = candidates(&reviewer, deps).await?;
+    let (summary, accounts) = evaluate(&routes, &policy, deps);
+    let identities = routes
+        .into_iter()
+        .zip(accounts)
+        .filter(|(_, account)| {
+            account.blocked_by.is_none() && account.membership.state == State::Eligible
+        })
+        .map(|(route, _)| route.routing_identity)
+        .collect();
+    Ok(SolPool {
+        summary,
+        identities,
+        policy,
+    })
+}
+
 pub(super) async fn select(
     key: &AuthenticatedKey,
     policy: &Policy,

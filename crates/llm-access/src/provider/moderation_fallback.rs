@@ -5,7 +5,6 @@ mod chain;
 mod custom_service;
 mod graph;
 mod protected;
-
 use std::{io, sync::Arc, time::Duration};
 
 use async_stream::stream;
@@ -31,6 +30,7 @@ use llm_access_core::{
 };
 use llm_access_responses::usage::{extract_usage_from_bytes, UsageBreakdown};
 use llm_access_support::sse::SseDecoder;
+pub(super) use protected::is_grok;
 use serde_json::{json, Value};
 
 use super::{
@@ -448,26 +448,62 @@ async fn dispatch_fallback_attempt(
         &trace,
     );
 
+    let messages = input.endpoint.ends_with("/messages");
+    let wire_protocol = if messages { "anthropic_messages" } else { "openai_responses" };
+    let mut recovery = None;
     let (client, mut request) = if let Some(approved) = handoff {
-        let messages = input.endpoint.ends_with("/messages");
-        match approved.request(messages).await {
+        let usage_id = trace
+            .request_chain
+            .as_ref()
+            .map_or(trace.source_usage_event_id.as_str(), |c| c.request_usage_event_id.as_str());
+        let body = serde_json::from_slice::<Value>(&input.client_body).unwrap_or_default();
+        let link = approved
+            .ledger()
+            .link(
+                &input.key.key_id,
+                &input.request_headers,
+                &body,
+                usage_id,
+                input.original_model.as_deref().unwrap_or(&target_model),
+            )
+            .await;
+        let mut pending = link.pending(&target_model, wire_protocol);
+        let Some(header) = link.header() else {
+            let reason = link.denial().unwrap_or("invalid_reference");
+            pending["failure"] = json!(reason);
+            merge_routing_diagnostics_json(&mut input.usage_meta,&json!({
+                "liftgate_recovery":pending,"liftgate_admission":{"allowed":false,"reason":reason}
+            }).to_string());
+            protected::record_failure(&mut input.usage_meta, reason);
+            let mut response = fallback_preflight_failure(
+                &mut input,
+                protocol_family,
+                StatusCode::BAD_GATEWAY,
+                "Liftgate recovery ownership could not be verified",
+                reason,
+                &trace,
+            )
+            .await;
+            response
+                .headers_mut()
+                .insert("x-should-retry", header::HeaderValue::from_static("false"));
+            return response;
+        };
+        match approved.request(&input.key.key_id,messages, header).await {
             Ok(request) => {
+                pending["sent_to_liftgate"] = json!(true);
                 merge_routing_diagnostics_json(
                     &mut input.usage_meta,
-                    r#"{"liftgate_admission":{"allowed":true}}"#,
+                    &json!({"liftgate_admission":{"allowed":true},"liftgate_recovery":pending})
+                        .to_string(),
                 );
+                recovery = Some(link);
                 (approved.client(), request)
             },
-            Err(denial) => {
-                use crate::global_request_limiter::LiftgateDenial;
-                let (reason, retry_after_ms) = match denial {
-                    LiftgateDenial::Full {
-                        retry_after_ms,
-                    } => ("liftgate_rpm_exceeded", Some(retry_after_ms)),
-                    LiftgateDenial::Unavailable => ("liftgate_limiter_unavailable", None),
-                };
+            Err((reason,retry_after_ms)) => {
+                pending["failure"] = json!(reason);
                 merge_routing_diagnostics_json(&mut input.usage_meta,
-                    &json!({"liftgate_admission":{"allowed":false,"reason":reason,"retry_after_ms":retry_after_ms}}).to_string());
+                    &json!({"liftgate_recovery":pending,"liftgate_admission":{"allowed":false,"reason":reason,"retry_after_ms":retry_after_ms}}).to_string());
                 let mut response = fallback_preflight_failure(
                     &mut input,
                     protocol_family,
@@ -602,6 +638,36 @@ async fn dispatch_fallback_attempt(
         },
     };
     input.usage_meta.mark_upstream_headers();
+    let mut response = response;
+    let mut protected_veto = false;
+    if let Some(link) = &recovery {
+        use llm_access_handoff::RECEIPT;
+        let receipt = if response.headers().get_all(RECEIPT).iter().count() == 1 {
+            response
+                .headers()
+                .get(RECEIPT)
+                .and_then(|v| link.receive(v.as_bytes(), &target_model, wire_protocol))
+        } else {
+            None
+        };
+        if let Some(receipt) = receipt {
+            // A verified receipt owns the submission, even if an SSE error
+            // arrives before its first visible output. Never retry it in place.
+            protected_veto = true;
+            if let Some(reason) = receipt["failure"].as_str() {
+                protected::record_failure(&mut input.usage_meta, reason);
+            }
+            merge_routing_diagnostics_json(
+                &mut input.usage_meta,
+                &json!({"liftgate_recovery":receipt}).to_string(),
+            );
+        } else if response.headers().contains_key(RECEIPT) {
+            protected_veto = true;
+            protected::record_failure(&mut input.usage_meta, "receipt_invalid");
+        }
+    }
+    response.headers_mut().remove(llm_access_handoff::RECEIPT);
+    response.headers_mut().remove(llm_access_handoff::HANDOFF);
     let response = custom_service::transport_response(response, input.config.node.as_ref());
     let response = if let Some(prepared) = custom {
         custom_service::adapt(response, prepared, &target_model).await
@@ -627,14 +693,22 @@ async fn dispatch_fallback_attempt(
     }
     let upstream_streaming = is_event_stream(&response_headers);
     if upstream_streaming && !buffer_stream {
-        return streaming_response(response, response_headers, ModerationFallbackStreamingInput {
-            status,
-            protocol_family,
-            input,
-            upstream_body,
-            target_model,
-            trace,
-        });
+        let mut downstream = streaming_response(
+            response,
+            response_headers,
+            ModerationFallbackStreamingInput {
+                status,
+                protocol_family,
+                input,
+                upstream_body,
+                target_model,
+                trace,
+            },
+        );
+        if protected_veto {
+            downstream.extensions_mut().insert(protected::NoRetry);
+        }
+        return downstream;
     }
 
     let response_body = match read_limited_body(response).await {
@@ -695,6 +769,9 @@ async fn dispatch_fallback_attempt(
         false,
     );
     if !status.is_success() {
+        if protected_veto {
+            response_headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
+        }
         capture_error_bytes(&mut input.usage_meta, &response_body);
         if let Some(reason) = handoff.and_then(|_| protected::session_failure(status, &response_body)) {
             response_headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
@@ -778,16 +855,16 @@ fn streaming_response(
     streaming: ModerationFallbackStreamingInput,
 ) -> Response {
     passthrough_streaming_response(
-            response,
-            response_headers,
-            streaming.protocol_family,
-            ModerationFallbackStreamGuard::new(
-                streaming.input,
-                streaming.status,
-                streaming.upstream_body,
-                streaming.target_model,
-                streaming.trace,
-            ),
+        response,
+        response_headers,
+        streaming.protocol_family,
+        ModerationFallbackStreamGuard::new(
+            streaming.input,
+            streaming.status,
+            streaming.upstream_body,
+            streaming.target_model,
+            streaming.trace,
+        ),
     )
 }
 
@@ -862,6 +939,7 @@ impl FallbackResponseCapture {
 }
 
 struct ModerationFallbackStreamGuard {
+    public_output: protected::PublicOutput,
     protected: bool,
     control_store: Arc<dyn ControlStore>,
     key: AuthenticatedKey,
@@ -892,6 +970,7 @@ impl ModerationFallbackStreamGuard {
         trace: ModerationFallbackTrace,
     ) -> Self {
         Self {
+            public_output:Default::default(),
             protected: input.config.provider_type == liftgate::PROVIDER,
             control_store: input.control_store,
             key: input.key,
@@ -921,6 +1000,7 @@ impl ModerationFallbackStreamGuard {
     }
 
     fn update_observer(&mut self, observer: &FallbackSseObserver) {
+        self.public_output = observer.public_output;
         self.usage = observer.usage();
         self.usage_details = observer.provider_usage_details();
         if let Some(error) = observer.terminal_error.as_deref() {
@@ -948,6 +1028,9 @@ impl ModerationFallbackStreamGuard {
     }
 
     fn finalize_diagnostics(&mut self) {
+        if self.protected {
+            self.public_output.save(&mut self.usage_meta);
+        }
         if should_capture_request_details(self.status, self.capture_success_details, false)
             && !self.response_capture.bytes.is_empty()
         {
@@ -1036,6 +1119,22 @@ async fn fallback_preflight_failure(
     capture_error_message(&mut input.usage_meta, message);
     input.usage_meta.capture_error_class(error_class);
     input.usage_meta.mark_stream_finish();
+    // A timeout or broken response does not prove that the local CLI never
+    // received the request. A second start could replay an accepted turn.
+    let ambiguous = input.config.provider_type == liftgate::PROVIDER
+        && matches!(error_class, "moderation_fallback_transport" | "moderation_fallback_body");
+    if ambiguous {
+        protected::record_failure(
+            &mut input.usage_meta,
+            if status == StatusCode::GATEWAY_TIMEOUT {
+                "headers_timeout"
+            } else if error_class == "moderation_fallback_transport" {
+                "transport_uncertain"
+            } else {
+                "incomplete_body"
+            },
+        );
+    }
     merge_fallback_diagnostics(
         &mut input.usage_meta,
         &input.review_id,
@@ -1055,7 +1154,16 @@ async fn fallback_preflight_failure(
         trace,
     )
     .await;
-    fallback_error_response(protocol_family, &input.endpoint, status, &trace.source_usage_event_id)
+    let mut response = fallback_error_response(
+        protocol_family,
+        &input.endpoint,
+        status,
+        &trace.source_usage_event_id,
+    );
+    if ambiguous {
+        response.extensions_mut().insert(protected::NoRetry);
+    }
+    response
 }
 
 fn merge_fallback_diagnostics(
@@ -1229,7 +1337,8 @@ fn forwarded_request_headers(headers: &HeaderMap) -> HeaderMap {
 }
 
 fn should_forward_request_header(name: &HeaderName) -> bool {
-    !matches!(
+    !name.as_str().starts_with("x-lg-")
+        && !matches!(
         name.as_str(),
         "authorization"
             | "accept-encoding"
@@ -1333,7 +1442,8 @@ fn build_downstream_response(status: StatusCode, headers: &HeaderMap, body: Body
 }
 
 fn should_forward_response_header(name: &HeaderName) -> bool {
-    !matches!(
+    !name.as_str().starts_with("x-lg-")
+        && !matches!(
         name.as_str(),
         "connection"
             | "keep-alive"
@@ -1539,7 +1649,10 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         request_body_bytes: record.meta.request_body_bytes,
         quota_failover_count: record.meta.quota_failover_count,
         retry: record.meta.retry.clone(),
-        routing_diagnostics_json: record.meta.protocol_diagnostics(),
+        routing_diagnostics_json: protected::final_diagnostics(
+            record.meta.protocol_diagnostics(),
+            record.status,
+        ),
         input_uncached_tokens: record.usage.input_uncached_tokens,
         input_cached_tokens: record.usage.input_cached_tokens,
         output_tokens: record.usage.output_tokens,
@@ -1585,6 +1698,7 @@ async fn persist_fallback_usage_event(
 }
 
 struct FallbackSseObserver {
+    public_output: protected::PublicOutput,
     effective_model: Option<String>,
     protocol_family: ProtocolFamily,
     decoder: SseDecoder,
@@ -1603,6 +1717,7 @@ struct FallbackSseObserver {
 impl FallbackSseObserver {
     fn new(protocol_family: ProtocolFamily) -> Self {
         Self {
+            public_output:Default::default(),
             effective_model: None,
             protocol_family,
             decoder: SseDecoder::new(MAX_FALLBACK_RESPONSE_BYTES),
@@ -1681,6 +1796,8 @@ impl FallbackSseObserver {
             self.effective_model = Some(model.to_owned());
         }
         let value_type = value.get("type").and_then(Value::as_str);
+        self.public_output
+            .observe(event_type.as_deref().or(value_type), &value);
         self.terminal |= matches!(
             event_type.as_deref().or(value_type),
             Some("response.completed" | "response.incomplete" | "message_stop")

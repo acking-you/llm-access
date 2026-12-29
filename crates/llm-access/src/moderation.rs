@@ -576,6 +576,7 @@ pub enum ModerationDecision {
 /// intentionally held back until the model returns `block`; keyword recall by
 /// itself is not a policy decision.
 pub(crate) struct ModerationReviewCandidate {
+    pub scan: KeywordScan,
     pub review_id: String,
     pub matched_keyword: String,
     pub matched_categories: Vec<String>,
@@ -583,9 +584,51 @@ pub(crate) struct ModerationReviewCandidate {
     record: NewModerationBannedSession,
 }
 
+/// The capability is scoped to this admitted request. Only the matcher can
+/// construct it. Disabled rules, empty input and a missing snapshot never can.
+#[derive(Clone)]
+pub(crate) struct KeywordScan {
+    key: String,
+    session: String,
+    policy: String,
+    usable: bool,
+    pub elapsed_ms: u64,
+    pub patterns: usize,
+}
+
+impl KeywordScan {
+    pub(crate) fn current(
+        &self,
+        gate: &ModerationGate,
+        key: &str,
+    ) -> Result<Arc<ModerationMatcher>, &'static str> {
+        let state = gate
+            .state
+            .read()
+            .map_err(|_| "keyword_snapshot_unavailable")?;
+        if self.key != key || !self.usable || !state.loaded || state.keyword_count == 0 {
+            return Err("keyword_scan_incomplete");
+        }
+        if gate.last_refresh_failure_at_ms.load(Ordering::Relaxed) != 0 {
+            return Err("keyword_snapshot_stale");
+        }
+        if state.keyword_set_hash != self.policy {
+            return Err("policy_changed");
+        }
+        if state.banned.contains_key(&self.session) {
+            return Err("session_blocked");
+        }
+        state.matcher.clone().ok_or("keyword_snapshot_unavailable")
+    }
+}
+
 pub(crate) enum ModerationScreening {
+    /// No proof. The ordinary gate can be dormant.
     Allow,
-    ExistingBlock { review_id: String },
+    Clear(KeywordScan),
+    ExistingBlock {
+        review_id: String,
+    },
     Review(Box<ModerationReviewCandidate>),
 }
 
@@ -667,7 +710,7 @@ fn enforce_moderation_scoped(
     required_category: Option<&str>,
 ) -> ModerationDecision {
     match screen_moderation_scoped(gate, request, extract_text, required_category) {
-        ModerationScreening::Allow => ModerationDecision::Allow,
+        ModerationScreening::Allow | ModerationScreening::Clear(_) => ModerationDecision::Allow,
         ModerationScreening::ExistingBlock {
             review_id,
         } => ModerationDecision::Block {
@@ -711,7 +754,18 @@ fn screen_moderation_scoped(
         ModerationPrecheck::Scan(plan) => {
             // Normalize through the matcher's keyword-seeded analyzer so keyword
             // spans survive as tokens in the request's surrounding Chinese.
-            let scanned = plan.matcher.normalize(&extract_text());
+            let started = std::time::Instant::now();
+            let text = extract_text();
+            let scanned = plan.matcher.normalize(&text);
+            let checked = || KeywordScan {
+                key: request.key.key_id.clone(),
+                session: session_key.clone(),
+                policy: plan.keyword_set_hash.clone(),
+                usable: !text.trim().is_empty() && required_category.is_none()
+                    && gate.last_refresh_failure_at_ms.load(Ordering::Relaxed) == 0,
+                elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                patterns: plan.matcher.pattern_count(),
+            };
             // Enumerate every term-boundary hit and block on the first exact hit
             // that was not reviewed. Rebuilding the public hit identity inside
             // the predicate keeps moved occurrences and overlapping keywords
@@ -732,8 +786,9 @@ fn screen_moderation_scoped(
                     !suppressed_hit_keys.contains(&hit_key)
                 },
             ) else {
-                return ModerationScreening::Allow;
+                return ModerationScreening::Clear(checked());
             };
+            let scan = checked();
             let hit_key = moderation_hit_key(&session_key, &scanned, &hit);
             let review_id = hit_key.clone();
             let match_prefix_sha256 = moderation_match_prefix_sha256(&scanned, hit.match_start);
@@ -762,6 +817,7 @@ fn screen_moderation_scoped(
                 banned_at_ms: now_ms(),
             };
             ModerationScreening::Review(Box::new(ModerationReviewCandidate {
+                scan,
                 review_id,
                 matched_keyword: record.matched_keyword.clone(),
                 matched_categories: record.matched_categories.clone(),

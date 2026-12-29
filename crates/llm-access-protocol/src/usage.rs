@@ -205,7 +205,7 @@ pub fn redacted_headers_json(headers: &HeaderMap) -> String {
     let mut map = BTreeMap::<String, Vec<String>>::new();
     for name in headers.keys() {
         let key = name.as_str().to_ascii_lowercase();
-        let sensitive = is_sensitive_header_name(&key);
+        let sensitive = is_sensitive_header_name(&key) || key.starts_with("x-lg-");
         let values = headers
             .get_all(name)
             .iter()

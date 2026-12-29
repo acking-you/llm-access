@@ -33,6 +33,7 @@ function Preview({ value, protectedRoute, inventory }: { value: JsonObject; prot
           </span>)}
         </li>;
       })}
+      {value.sol_pool_fallback === true && <li><b>Sol 末级</b><span>gpt-5.6-sol · 前序失败且尚未输出</span></li>}
     </ol>}
   </section>;
 }
@@ -46,7 +47,9 @@ function ProtectedRoute({ policy, inventory }: { policy: JsonObject; inventory: 
       return <div key={id}><small>{familyLabel(id)} · {rule.target ? "自定义" : "默认"}</small><code>{rule.model}</code></div>;
     })}</div> : <b>{text(policy.model)}</b>}
     <p>所有 Key、协议与重试共享每 {numberValue(policy.window_seconds)} 秒 {numberValue(policy.rpm)} 次上限。</p>
-    <p>仅在 Kiro 推理路由首次选中 Grok 时尝试。内容审核明确通过才可转发，未审核、拒绝、超时、出错或超限时跳过。{policy.content_only ? "节点仅做内容审核，不使用 Thinking Guard 判定。" : ""}全局阻断仍然生效。</p>
+    <p>仅在 Kiro 推理路由首次选中 Grok 时尝试。{policy.review_trigger === "keyword_hit"
+      ? "先查内容关键词。未命中时直接通过规则检查，命中才调用审核模型，已复核通过的结果会复用。词库不可用、审核关闭、拒绝、超时、出错或超限时跳过。"
+      : "内容审核明确通过才可转发，未审核、拒绝、超时、出错或超限时跳过。"}{policy.content_only ? "节点仅做内容审核，不使用 Thinking Guard 判定。" : ""}全局阻断仍然生效。</p>
   </section>;
 }
 
@@ -109,6 +112,7 @@ function Editor({ item, data, onBack }: { item: JsonObject; data: JsonObject; on
     </div>
     <div className="ops-split" inert={busy}>
       <KiroFallbackEditor value={draft} guardEnabled={guard} guardSavedEnabled={guard}
+        protectedRoute={!!policy.enabled && !!item.moderation_enabled}
         onChange={value => { setDraft(value); setNotice(""); setError(""); }} />
       <div className="route-tools">
         <ProtectedRoute policy={policy} inventory={inventory} />
@@ -178,7 +182,7 @@ export default function FallbackPage() {
           const steps = graph ? orderedStages(graph).map(stage => stage.name) : listAt(config, "targets").map(target => text(target.model));
           return <button className="route-record" key={text(key.id)} disabled={!key.id || !isObject(key.fallback)} onClick={() => setSelected(key)}>
             <span><b>{text(key.name)}</b><small>{text(key.id)}</small></span>
-            <span>{[graph?.start_from_graph ? "API" : "Kiro", ...withLiftgate(steps, !!policy?.enabled && !!key.moderation_enabled && !graph)].join(" → ")}</span>
+            <span>{[graph?.start_from_graph ? "API" : "Kiro", ...withLiftgate(steps, !!policy?.enabled && !!key.moderation_enabled && !graph), ...(config.sol_pool_fallback ? ["gpt-5.6-sol"] : [])].join(" → ")}</span>
             <Pill tone={key.kiro_thinking_guard_enabled ? "info" : "neutral"}>{key.kiro_thinking_guard_enabled ? "Guard 已开" : "Guard 已关"}</Pill>
             <span>{graph ? "路由图" : "顺序配置"} →</span>
           </button>;

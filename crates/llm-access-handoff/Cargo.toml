@@ -1,0 +1,21 @@
+[package]
+name = "llm-access-handoff"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Scoped tool origin and bounded recovery receipts for the local Liftgate peer"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+http.workspace = true
+llm-access-valkey = { path = "../llm-access-valkey" }
+parking_lot.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid = { version = "1.24", features = ["v4"] }

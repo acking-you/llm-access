@@ -155,7 +155,7 @@ function Rules({ inventory, reload }: { inventory: MappingInventory; reload: () 
           <h2>生效条件</h2>
           {protectedNode ? <>
             {!saved.liftgate.enabled && <Pill tone="warning">节点未启用</Pill>}
-            <p>仅在 Grok 前尝试。内容审核明确通过才会转发，全局阻断和共享限额仍生效。</p>
+            <p>仅在 Grok 前尝试。内容关键词未命中时走规则审批，命中时须通过模型复核。全局阻断和共享限额仍生效。</p>
             <p>默认将 Fable 发送到最新 Opus。GPT 和其他未识别系列默认使用最新 Sonnet。</p>
             <p>首次同步前使用内置目录。同步后仅可选择实例列出的模型。模型下架时将跳过本节点。</p>
           </> : <p>仅适用于路由图中已匹配的透传节点。节点自定别名和加权子路由优先。未映射时保留原始模型。</p>}

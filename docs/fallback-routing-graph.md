@@ -62,6 +62,35 @@ the full replacement as `mappings` to
 HTTP 409. Removing a rule restores its default. Remove a custom service's
 rules before deleting the service.
 
+## Terminal Sol pool
+
+An inference key can opt in with `fallback.sol_pool_fallback=true`. The
+switch defaults to false and works with both ordered targets and graphs.
+A native-only graph stays native-only. A graph with a selected Grok stage
+keeps Grok ahead of this final segment. The service never adds a Grok
+stage on behalf of this switch.
+
+The last segment runs only after normal admission and a recoverable
+failure before visible output. Examples include an upstream 429 or a
+service timeout. A gateway quota or concurrency denial, reviewed content
+block, session ban, refusal, client disconnect or committed output stops
+the request. This segment cannot initiate another managed fallback.
+An existing semantic allow is reusable for the same request, keyword hit,
+session and current policy. Changed bodies or stale policy cannot reuse it.
+
+Only the concrete `gpt-5.6-sol` model is eligible. Intersect the original
+key's authorized routes with the private review pool's ready identities.
+Require positive credit above the account floor, a recent complete catalog
+without Claude, Sol access and consent. Recheck eligibility on the hydrated
+account. The normal scheduler, account concurrency caps, proxy, RPM window
+and cooldowns apply. Selection uses the existing catalog and initiates no
+pool scan. The classifier key is never used for inference or billing.
+
+Usage preserves the client's model, the prior failure and the selected
+account. `sol_pool_fallback` records pool counts, previous status, whether
+a physical send occurred and any skip reason. Only an observed protocol
+attempt establishes the mapped Sol model. A busy pool has no inferred send.
+
 ## Protected Liftgate handoff
 
 With the service enabled, operational Kiro routing can try Liftgate Claude
@@ -71,15 +100,22 @@ Only the fixed local Claude Code service accepts this handoff. It uses the
 corresponding Messages or Responses protocol. Model selection cannot
 change the service, credential, protocol or position in the chain.
 
-A completed content approval is required. A keyword miss with screening
-enabled invokes a structured content review before the handoff. The
-`liftgate_content_v1` policy evaluates substantive content, including text
-inside instructions, files and tool results. Project reminders, prompt
-injection language and Thinking Guard signals alone are outside its scope.
-The entry policy still enforces its own blocks. Disabled
-screening, missing evidence, refusal, timeout or error skips Liftgate. Global
-stops and node-specific review rules still apply. Neither a content rejection
-route nor a Thinking Guard rejection route can use the protected handoff.
+The protected handoff accepts a request-scoped content decision. The
+`liftgate_keywords_v2` policy reuses the entry scan of user messages and tool
+results. An active matcher with no applicable hit approves the request
+locally. A hit requires a completed model allow. That decision is reused.
+The handoff checks any extra generated tool arguments using the same
+matcher and allowlist. Only an in-scope hit can start a separate model
+review. Control-only categories such as prompt injection and Thinking
+Guard do not trigger this review. Global blocks remain authoritative.
+Usage distinguishes `keyword_clear`, `entry_approved` and `handoff_approved`
+and reports scanner and review latencies separately.
+
+Screening disabled, empty input, missing or stale rules, a policy change,
+a session ban, refusal, timeout or error prevents a protected send. The
+admission path revalidates the rule set and session before each retry.
+Neither a content rejection nor a Thinking Guard rejection route can use
+the protected handoff.
 
 Each physical attempt, including one possible pre-output retry on 502, 503
 or 504, consumes a slot in the same rolling 20-start, 60-second budget.
@@ -104,6 +140,59 @@ An explicit busy Claude Code instance or an unmatched tool result is recorded
 in `liftgate_failure`, including SSE errors after HTTP 200. Neither starts a
 second attempt on that instance. Output already sent is never replayed.
 The pending target remains subject to the existing global stops.
+
+### Claude Code recovery and Usage
+
+A completed client response can issue tool calls. The gateway records the
+final provider, model and Usage ID against digests of the visible calls,
+their normalized arguments and their owner. The owner includes the API key
+identity and available conversation and project identifiers. The local index
+has 32,768 slots and a 24-hour lifetime. When Valkey is configured, gateway
+generations exchange the same metadata under this lifetime. Conflicting
+claims disable the binding. A self-contained transcript without a known issuer
+keeps its source marked unknown. Partial batches, conflicting owners and mixed
+origins cannot claim native continuation.
+
+After approval the gateway generates a fresh recovery ID and sends scoped
+metadata only to the fixed loopback instance. Client headers in the
+`x-lg-` namespace are discarded. A matching response receipt is projected
+onto `liftgate_recovery` in the physical attempt. Unknown fields are dropped.
+The projected record omits credential material, the owning digest, paths,
+message text, tool arguments and images.
+
+| Stage | What the receipt proves |
+| --- | --- |
+| P0 | The service matched a live tool turn. |
+| P1 | A warm prefix or a verified native checkpoint matched. Only the delta is delivered. |
+| P2 | A new session loads a private history export or a paired tool batch. Check both the method and acknowledgement. Fragment reads require an additional final confirmation. |
+| P3 | The handoff failed. The selected fallback can run subject to its existing policy. |
+| fresh | This was an ordinary new session. |
+
+For a P3 attempt, `failed_stage` identifies the interrupted step. A missing
+receipt leaves CLI submission unconfirmed. A timeout after dispatch, a broken
+body or a verified receipt prevents another start on the same node. The
+remaining graph preserves global blocking and the existing output boundary.
+An ordinary HTTP failure before acceptance still follows the retry policy.
+
+Liftgate prefers the last complete assistant answer as the boundary for a
+native transcript fork. It submits only the remaining messages. Original
+normalized messages identify the next prefix even when the outgoing copy
+omits older images. On a cold start, the default 128 KiB paste threshold
+leaves space before the terminal's 1 MiB hard limit. Large inputs without a
+usable boundary can use an acknowledged, session-scoped reader. A missing
+fork confirmation prevents submission of a partial conversation.
+
+The recovery panel in Usage shows the original and target model, protocol,
+normalized prompt budget, submitted input, history size and acknowledgement,
+image counts and sizes, pruning reason and file state. Match the anonymous
+session reference, prefix length, delta length and reader calls across
+attempts. An SSE receipt can precede the first model output. Usage marks
+first public summary and body timings measured at the relay separately
+from events recorded by Liftgate. Empty or signed-only blocks contribute no
+summary. Summary events reflect available public blocks. They may arrive
+close to the answer. The interactive CLI does not guarantee per-token
+updates. A source link is shown only for a recorded earlier Usage ID. The original request snapshot remains
+visible when the operator fetches the current state from Liftgate.
 
 ## Accounting
 

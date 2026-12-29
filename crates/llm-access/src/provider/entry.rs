@@ -27,14 +27,43 @@ pub async fn provider_entry_handler(
     provider_entry(state, request).await
 }
 /// Authenticate a provider request before handing it to provider dispatch.
-pub async fn provider_entry(state: ProviderState, request: Request<Body>) -> Response {
+pub async fn provider_entry(state: ProviderState, mut request: Request<Body>) -> Response {
+    // Service metadata is minted only after the protected handoff is approved.
+    // Discard spoofed copies before recording the request or selecting a peer.
+    strip_local_handoff(request.headers_mut());
     let responses = llm_access_core::routes::is_responses_path(request.uri().path());
-    let response = scoped_entry(state, request).await;
+    let mut response = scoped_entry(state, request).await;
+    strip_local_handoff(response.headers_mut());
     if responses {
         llm_access_kiro_responses::normalize_error(response).await
     } else {
         response
     }
+}
+
+fn strip_local_handoff(headers: &mut HeaderMap) {
+    let names: Vec<_> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-lg-"))
+        .cloned()
+        .collect();
+    for name in names {
+        headers.remove(name);
+    }
+}
+
+#[test]
+fn liftgate_metadata_is_private_in_both_directions() {
+    let mut headers = HeaderMap::new();
+    for name in ["x-lg-handoff", "x-lg-recovery", "x-lg-usage-id"] {
+        headers.append(name, "forged".parse().expect("header"));
+        headers.append(name, "forged-again".parse().expect("header"));
+    }
+    headers.insert("x-llm-usage-id", "keep".parse().expect("header"));
+    assert!(!llm_access_core::headers::serialize_headers_json(&headers).contains("forged"));
+    strip_local_handoff(&mut headers);
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers["x-llm-usage-id"], "keep");
 }
 
 async fn scoped_entry(state: ProviderState, request: Request<Body>) -> Response {
@@ -110,6 +139,7 @@ async fn provider_entry_inner(
     let _activity_guard = state.request_activity.start(&key.key_id);
     let responses = llm_access_core::routes::is_responses_path(request.uri().path());
     let mut reply = None;
+    let mut probe = None;
     if responses || super::instructions::supports(&request) {
         let config = match state.admin_config_store.get_admin_runtime_config().await {
             Ok(config) => config,
@@ -159,6 +189,9 @@ async fn provider_entry_inner(
             .get::<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>()
             .cloned();
         let (original, normalization) = audit.unwrap_or_default();
+        if key.provider_type == "kiro" && super::instructions::supports(&prepared) {
+            probe = super::local_probe::Probe::parse(responses_body.as_ref(), &original, limit);
+        }
         context.set_instruction_normalization(
             responses_body.unwrap_or(original),
             normalization,
@@ -176,11 +209,28 @@ async fn provider_entry_inner(
         context: context.clone(),
         key_id: key.key_id.clone(),
     });
-    let response = state.dispatcher.dispatch(key.clone(), request, deps).await;
-    let response = match reply {
+    let synthetic = match probe {
+        Some(probe) => {
+            probe
+                .answer(&key, request.method(), request.uri(), request.headers(), &deps)
+                .await
+        },
+        None => None,
+    };
+    let local = synthetic.as_ref().is_some_and(|r| r.status().is_success());
+    let response = match synthetic {
+        Some(response) => response,
+        None => state.dispatcher.dispatch(key.clone(), request, deps).await,
+    };
+    let mut response = match reply {
         Some(adapter) => adapter.finish(response, context.id.clone()).await,
         None => response,
     };
+    if local && response.status().is_success() {
+        response
+            .headers_mut()
+            .insert("x-llm-access-local", axum::http::HeaderValue::from_static("ping"));
+    }
     if !response.status().is_success() {
         context
             .record_unhandled(state.control_store.clone(), Some(&key), response.status())

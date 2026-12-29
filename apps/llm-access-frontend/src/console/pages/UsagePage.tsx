@@ -4,6 +4,7 @@ import { reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
+import { recoverySummary } from "../usage-recovery";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
@@ -868,6 +869,8 @@ function streamPresentation(row: JsonObject): StreamPresentation {
 function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const badges: UsageBadge[] = [];
+  const recovery = recoverySummary(diagnostics);
+  if (recovery) badges.push(recovery);
   const physical = protocolName(diagnostics.upstream_protocol);
   if (physical) badges.push({ label: physical, tone: "info", title: "最后一次实际发送的上游协议" });
   const compaction = asObject(diagnostics.kiro_context_compaction);
@@ -881,6 +884,11 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   });
   const handoff = liftgateDecision(diagnostics, row.error_message);
   if (handoff) badges.push({ label: handoff.label, tone: handoff.allowed && !handoff.failed ? "info" : "warning", title: handoff.detail });
+  const sol = asObject(diagnostics.sol_pool_fallback);
+  if (sol.terminal === true) badges.push({
+    label: sol.skipped ? "Sol · 未发送" : "Sol · 末级", tone: sol.skipped ? "warning" : "info",
+    title: "前序 HTTP " + text(sol.previous_status) + " · 末级模型 " + text(sol.model),
+  });
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
@@ -888,6 +896,11 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const reviews = reviewRecords(diagnostics).map(record => reviewPresentation(row, record));
   const safeguards = asObject(diagnostics.claude_code_safeguards);
   const legacyAutoMode = asObject(diagnostics.claude_code_auto_mode);
+  const ping = asObject(diagnostics.local_ping);
+  if (ping.synthetic_response === true && ping.upstream_called === false) badges.push({
+    label: "本地探活 · 零上游", tone: "info",
+    title: "网关直接返回 pong，没有调用审核或推理模型，不消耗账号积分。此结果仅表示网关可达。",
+  });
   const decisionGroups = decisionRuns(safeguards);
   const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
   if (safeguards.synthetic_response === true || legacyAutoMode.synthetic_response === true) badges.push({ label: "Claude Code 判定 · 直接允许", tone: "warning", title: "此 Key 配置为直接允许，未调用判定模型。" });
@@ -1473,6 +1486,8 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
     : 0;
   const stream = streamPresentation(detail);
   const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
+  const probe = asObject(diagnostics.local_ping);
+  const localPing = probe.synthetic_response === true && probe.upstream_called === false;
   const inputTokens = numberValue(detail.input_uncached_tokens) + numberValue(detail.input_cached_tokens);
   const cursorTokens = cursorUsageTokens(detail);
   const timeouts = kiroTimeoutPresentation(detail);
@@ -1510,17 +1525,26 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
-      {!diagnostics.request_chain && <UsageModelDecision diagnostics={diagnostics} row={detail} onOpenEvent={props.onOpenEvent} />}
+      {localPing && <DetailSection title="本地探活">
+        <KeyValueGrid items={[
+          { label: "请求 → 响应", value: "ping → pong" },
+          { label: "交付方式", value: probe.stream === true ? "本地 SSE" : "本地 JSON" },
+          { label: "上游请求", value: "0 次" },
+          { label: "模型用量", value: "0 Token · 0 积分" },
+        ]} />
+        <p className="console-muted">网关直接应答，没有使用上游账号。模型权限和可用性需要单独核验。</p>
+      </DetailSection>}
+      {!localPing && !diagnostics.request_chain && <UsageModelDecision diagnostics={diagnostics} row={detail} onOpenEvent={props.onOpenEvent} />}
       {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
-      {!diagnostics.request_chain && (diagnostics.protocol_attempts || diagnostics.upstream_protocol || (diagnostics.client_protocol && detail.provider_type === "kiro" && !reviewAttempts.length && !safeguards.synthetic_response)) ?
+      {!localPing && !diagnostics.request_chain && (diagnostics.protocol_attempts || diagnostics.upstream_protocol || (diagnostics.client_protocol && detail.provider_type === "kiro" && !reviewAttempts.length && !safeguards.synthetic_response)) ?
         <DetailSection title="实际协议">
           {diagnostics.client_protocol ? <p className="console-muted">客户端入口 · {protocolName(diagnostics.client_protocol)}</p> : null}
           <UsageProtocolTimeline diagnostics={diagnostics} showMissing />
         </DetailSection> : null}
-      <UsageAccountAttempts detail={detail} />
-      {!diagnostics.request_chain && <AccountTimeline diagnostics={diagnostics} />}
+      {!localPing && <UsageAccountAttempts detail={detail} />}
+      {!localPing && !diagnostics.request_chain && <AccountTimeline diagnostics={diagnostics} />}
       <KiroSessionUsage diagnostics={diagnostics} />
       <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
       <DetailSection title="请求概览">
@@ -1528,9 +1552,9 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           { label: "Event ID", value: text(detail.id) },
           { label: "时间", value: formatTime(detail.created_at) },
           { label: "Key", value: `${text(detail.key_name)} · ${text(detail.key_id)}` },
-          { label: "账号", value: text(detail.account_name) },
+          { label: "账号", value: localPing ? "本地应答" : text(detail.account_name) },
           { label: "请求模型", value: model.requested || "—" },
-          { label: "映射模型", value: model.effective || model.requested || "—" },
+          { label: "映射模型", value: localPing ? "未调用模型" : model.effective || model.requested || "—" },
           { label: "模型配置", value: model.profile || "—" },
           { label: "Endpoint", value: text(detail.endpoint) },
           { label: "客户端", value: `${text(detail.client_ip)} · ${text(detail.ip_region)}` },

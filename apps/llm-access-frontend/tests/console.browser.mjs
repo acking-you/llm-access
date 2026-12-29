@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { boardFixture, verifyBoard, verifyIdleBoard, verifyNarrowBoard } from "./claude-access.fixture.mjs";
 import { mappings, saveMappings, verifyMappings, verifyNarrowMappings } from "./model-mappings.fixture.mjs";
+import { recoveryFixture, verifyRecovery } from "./usage-recovery.fixture.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
 
 const key = {
@@ -29,6 +30,7 @@ const poolTrace = { summary: pool.summary, model: "gpt-5.6-sol", account_name: "
   usage_event_id: "demo-guard", protocol_attempts: [{ attempt: 1, account_name: "fixture-0", model: "gpt-5.6-sol", protocol: "kiro_responses", outcome: "completed", status_code: 200 }] };
 const writes = [];
 const board = boardFixture();
+const recovery = recoveryFixture();
 const peer = createServer(async (req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   let body = "";
@@ -112,6 +114,7 @@ const peer = createServer(async (req, res) => {
     banned_at_ms: Date.now(), review_status: "completed", review_decision: "keep_banned",
   }] };
   if (path.endsWith("/review")) result = { reviewed: true, banned: true };
+  result = recovery.response(new URL(req.url, "http://localhost")) ?? result;
   res.setHeader("content-type", "application/json");
   res.end(JSON.stringify(result));
 });
@@ -143,6 +146,7 @@ try {
   await page.goto(address);
   await page.getByText("内部审核", { exact: true }).waitFor();
   await shot("overview");
+  await verifyRecovery(page, address, recovery, shot);
   await page.goto(address + "/usage?usage_id=demo-chain");
   const history = page.getByLabel("账号尝试与模型能力");
   await history.getByText("kiro-alpha").waitFor();
@@ -174,14 +178,24 @@ try {
   await page.locator(".route-record").click();
   await page.getByLabel("请求模型", { exact: true }).fill("claude-sonnet-4-6");
   await page.getByText("已启用", { exact: true }).first().waitFor();
+  const sol = page.getByRole("switch", { name: "启用 Sol 末级回退" });
+  assert.equal(await sol.isChecked(), false);
+  await sol.check();
+  await page.getByText("Sol 末级", { exact:true }).waitFor();
+  await page.getByText("gpt-5.6-sol · 前序失败且尚未输出").waitFor();
+  await page.getByText(/未命中时直接通过规则检查/).first().waitFor();
+  assert.deepEqual(await page.locator(".fb-summary-chain > span").allTextContents(),
+    ["Kiro 主账号池", "Liftgate（审核通过）", "cursor / grok-4.7", "末级 · gpt-5.6-sol"]);
   await shot("fallback");
   await page.getByLabel("响应头超时秒数").fill("18");
   await page.getByRole("button", { name: "保存路由" }).click();
   await page.getByText("已保存并载入", { exact: false }).waitFor();
   assert.deepEqual(Object.keys(writes.at(-1)[1]), ["fallback"]);
   assert.equal(key.fallback.first_output_timeout_seconds, 18);
+  assert.equal(key.fallback.sol_pool_fallback, true);
   await page.getByRole("button", { name: "转换并编辑路由图" }).click();
   await page.locator(".fb-header").waitFor();
+  await page.locator(".fb-end").getByText("末级 · gpt-5.6-sol").waitFor();
   await shot("canvas");
   await page.locator(".fb-node").filter({ has: page.locator(".fb-provider-dot.cursor") }).first().click();
   await page.getByText("审核与重试", { exact: true }).click();
@@ -199,6 +213,7 @@ try {
   await page.getByRole("button", { name: "保存路由" }).click();
   await page.getByText("已保存并载入", { exact: false }).waitFor();
   assert.deepEqual(key.fallback.targets, []);
+  assert.equal(key.fallback.sol_pool_fallback, true);
   assert.equal(key.fallback.graph.stages.length, 2);
   assert.equal(writes.length, 3);
   const cursor = key.fallback.graph.stages.flatMap(stage => stage.nodes).find(node => node.provider_type === "cursor");
@@ -258,6 +273,7 @@ try {
   await history.getByText("kiro-beta").waitFor();
   await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await shot("mobile-usage-chain");
+  await verifyRecovery(page, address, recovery, shot, true);
   await verifyIdleBoard(browser, address, board);
   assert.deepEqual(errors, []);
 } finally {

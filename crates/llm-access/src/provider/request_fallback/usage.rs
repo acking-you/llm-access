@@ -6,6 +6,8 @@ use llm_access_core::{
 
 use super::*;
 
+mod handoff;
+
 pub(super) struct Outcome {
     status: u16,
     error: Option<String>,
@@ -208,6 +210,9 @@ impl Completion {
                 );
                 return Response::from_parts(parts, Body::from(body));
             }
+            if response.status().is_success() && self.store.observed_tools.lock().is_some() {
+                return self.observe_buffered(response);
+            }
             self.finish(response.status().as_u16(), None);
             return response;
         }
@@ -237,6 +242,7 @@ impl Completion {
                             Ok(events) => for event in events {
                                 use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
                                 let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
+                                self.observe_output(&value);
                                 match classify_sse_attempt(&event, Default::default(), false) {
                                     SsePreludeDecision::Failure(status, message) => {
                                         // The Kiro relay embeds a terminal HTTP failure's
@@ -373,9 +379,9 @@ impl ChainStore {
             self.base.created_at_ms,
             &attempts,
         )?;
-        let attempt_details: Vec<_> = indices
+        let mut attempt_details: Vec<_> = indices
             .iter()
-            .zip(&attempts)
+            .zip(&mut attempts)
             .map(|(index, attempt)| {
                 let mut detail = attempt
                     .routing_diagnostics_json
@@ -386,6 +392,7 @@ impl ChainStore {
                 // Use only the physical sends owned by this layer.
                 let trace = self.protocol_trace.at(*index);
                 trace.append_to(&mut detail);
+                sol::observe(attempt, &mut detail);
                 trace.attach_usage(
                     &self.root.request_usage_event_id,
                     attempt.account_name.as_deref(),
@@ -452,6 +459,15 @@ impl ChainStore {
             }
         }
         let mut event = attempts.pop().unwrap_or_else(|| self.base.clone());
+        if (200..300).contains(&self.outcome.get_mut().status)
+            && (200..300).contains(&event.status_code)
+        {
+            if let (Some((issuer, seen)), Some(last)) =
+                (self.observed_tools.get_mut().take(), attempt_details.last_mut())
+            {
+                handoff::record(issuer, seen, &mut event, last, &self.root.request_usage_event_id);
+            }
+        }
         let original_outcome = event.status_code;
         let outcome = self.outcome.get_mut();
         event.event_id.clone_from(&self.root.request_usage_event_id);
@@ -582,6 +598,12 @@ impl ChainStore {
             accounts: accounting.account_model_deltas,
         })?;
         diagnostics["billing_scope"] = json!("request");
+        if let Some(sol) = attempt_details
+            .last()
+            .and_then(|last| last["routing_diagnostics_json"].get("sol_pool_fallback"))
+        {
+            diagnostics["sol_pool_fallback"] = sol.clone();
+        }
         // Last selected and last sent can differ when the final node fails
         // preflight. The list badge must agree with the detailed send log.
         if let Some(last) = attempt_details

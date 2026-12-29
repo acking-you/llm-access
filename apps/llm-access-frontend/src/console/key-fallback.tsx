@@ -1,6 +1,7 @@
 import { ArrowDown, GitBranch, Maximize2 } from "lucide-react";
-import { lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
+import { Fragment, lazy, Suspense, useEffect, useId, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
+import { withLiftgate } from "./liftgate";
 import { ReviewerSelect } from "./ReviewerSelect";
 import { gatewayApi } from "./gateway-api";
 import { asArray, asObject, text, type JsonObject } from "./model";
@@ -14,6 +15,7 @@ const GraphEditor = lazy(() => import("./fallback-editor"));
 export function defaultKiroFallback(): JsonObject {
   return {
     enabled: false,
+    sol_pool_fallback: false,
     first_output_timeout_seconds: 10,
     graph: null,
     targets: [
@@ -28,20 +30,28 @@ export function KiroFallbackEditor({
   onChange,
   guardEnabled = false,
   guardSavedEnabled = false,
+  protectedRoute = false,
 }: {
   value: JsonObject;
   onChange: (value: JsonObject) => void;
   guardEnabled?: boolean;
   guardSavedEnabled?: boolean;
+  protectedRoute?: boolean;
 }) {
   const reviewerSelectId = useId();
+  const terminalSol = value.sol_pool_fallback === true && !value.review_pool;
   const [showReviewer, setShowReviewer] = useState(false);
   const [open, setOpen] = useState(false);
   const [reviewState, setReviewState] = useState<ReviewChainState>({ status: "loading" });
   const [reviewRevision, setReviewRevision] = useState(0);
   const initial = useMemo(() => graphFromConfig(value), [value]);
   const graph = value.graph ? initial : null;
-  const stages = graph ? orderedStages(graph) : [];
+  const steps = graph
+    ? orderedStages(graph).map(stage => stage.name + " · " + stage.nodes.length + " 个节点")
+    : withLiftgate(asArray(value.targets).map(target => {
+        const item = asObject(target);
+        return text(item.provider_type) + ":" + text(item.model);
+      }), protectedRoute).map(label => label.replace(/^cursor:/, "cursor / "));
   useEffect(() => {
     if (!guardEnabled) return;
     const controller = new AbortController();
@@ -79,7 +89,7 @@ export function KiroFallbackEditor({
           {graph ? "打开编排画布" : "转换并编辑路由图"}
         </button>
       </div>
-      <p className="fb-muted">配置可用服务后自动启用回退；请求校验、审核、额度和并发限制仍在入口执行。</p>
+      <p className="fb-muted">配置可用服务后自动启用回退。入口仍会校验请求、审核内容，并检查额度和并发限制。</p>
       <ReviewChain state={review} onRetry={retryReview} />
       <details onToggle={event => setShowReviewer(event.currentTarget.open)}>
         <summary>用作共享审核 Key 时的设置</summary>
@@ -96,20 +106,17 @@ export function KiroFallbackEditor({
         <span>
           {`Kiro ${graph?.start_from_graph ? "API 入口" : "主账号池"}`}
         </span>
-        <ArrowDown size={15} />
-        {graph
-          ? stages.map((stage) => (
-              <span key={stage.id}>
-                {stage.name} · {stage.nodes.length} 个节点
-              </span>
-            ))
-          : asArray(value.targets).map((target, i) => (
-              <span key={i}>
-                {text(asObject(target).provider_type)} /{" "}
-                {text(asObject(target).model)}
-              </span>
-            ))}
+        {steps.map((step, i) => <Fragment key={i}>
+          <ArrowDown size={15} />
+          <span>{step}</span>
+        </Fragment>)}
+        {terminalSol && <><ArrowDown size={15} /><span className="fb-sol-tag">末级 · gpt-5.6-sol</span></>}
       </div>
+      {!value.review_pool && <label className="fb-sol-option">
+        <input type="checkbox" role="switch" aria-label="启用 Sol 末级回退" checked={terminalSol}
+          onChange={event => onChange({ ...value, sol_pool_fallback: event.target.checked })} />
+        <span><b>Sol 末级回退</b><small>上游限流、超时或服务错误且尚未输出时，尝试审核池中的 gpt-5.6-sol。仅使用本 Key 有权访问的可用账号，共享账号限额。策略阻断时停止。</small></span>
+      </label>}
       <p className="fb-muted">
         {graph
           ? "节点之间始终传递原始请求模型；别名仅在当前节点调用上游时生效。"
@@ -129,6 +136,7 @@ export function KiroFallbackEditor({
               onRetryReview={retryReview}
               initial={initial}
               legacy={!graph}
+              terminalSol={terminalSol}
               onClose={() => setOpen(false)}
               onApply={(next) => {
                 onChange({ ...value, graph: json(next), targets: [] });

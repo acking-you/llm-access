@@ -15,6 +15,7 @@ import { useFallbackConnections } from "./fallback-connections";
 
 interface CanvasProps {
   entryLabel?: string;
+  terminalSol?: boolean;
   graph: RouteGraph;
   model: string;
   alias?: (node: RouteNode) => string | undefined;
@@ -31,6 +32,7 @@ interface CanvasProps {
 
 export function FallbackCanvas({
   entryLabel = "Kiro API",
+  terminalSol = false,
   graph,
   model,
   alias,
@@ -336,7 +338,7 @@ export function FallbackCanvas({
         })}
         <div className="fb-end">
           <span />
-          全部匹配渠道耗尽后返回最终错误
+          {terminalSol ? <b className="fb-sol-tag">末级 · gpt-5.6-sol</b> : "全部匹配渠道耗尽后返回最终错误"}
         </div>
       </div>
     </div>

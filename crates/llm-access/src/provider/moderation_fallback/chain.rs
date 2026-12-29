@@ -442,7 +442,7 @@ pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
 }
 
 fn response_retry_vetoed(response: &Response) -> bool {
-    response
+    response.extensions().get::<protected::NoRetry>().is_some() || response
         .headers()
         .get("x-should-retry")
         .and_then(|value| value.to_str().ok())

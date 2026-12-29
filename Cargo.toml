@@ -10,6 +10,7 @@ members = [
     "crates/llm-access-dispatch",
     "crates/llm-access-erased",
     "crates/llm-access-geoip",
+    "crates/llm-access-handoff",
     "crates/llm-access-kiro-accounts",
     "crates/llm-access-kiro-cache",
     "crates/llm-access-kiro-import",

@@ -233,6 +233,10 @@ impl ProviderState {
             .snapshot_stats(config, Instant::now())
     }
 
+    pub(crate) fn liftgate_limiter(&self) -> &crate::global_request_limiter::GlobalRequestLimiter {
+        &self.global_request_limiter
+    }
+
     pub(crate) fn set_global_request_limiter(
         &mut self,
         limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,

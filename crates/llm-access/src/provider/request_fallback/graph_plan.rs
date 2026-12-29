@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 #[derive(Clone)]
 pub(in crate::provider) enum Segment {
     Native(Option<Value>),
+    Sol,
     External(Option<FallbackGraph>),
 }
 
 impl Segment {
     pub(in crate::provider) fn is_native(&self) -> bool {
-        matches!(self, Self::Native(_))
+        matches!(self, Self::Native(_) | Self::Sol)
     }
 }
 

@@ -7,6 +7,103 @@ use llm_access_core::store::{
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct NoRetry;
+
+/// Streaming receipts precede the model output. Observe the first public
+/// deltas at this relay without storing text or issuing a second LG request.
+#[derive(Default, Clone, Copy)]
+pub(super) struct PublicOutput {
+    summary: Option<i64>,
+    text: Option<i64>,
+}
+
+impl PublicOutput {
+    pub(super) fn observe(&mut self, event: Option<&str>, data: &Value) {
+        if self.summary.is_some() && self.text.is_some() {
+            return;
+        }
+        let delta = &data["delta"];
+        let (slot, content) = match event {
+            Some("response.reasoning_summary_text.delta") => (&mut self.summary, delta),
+            Some("response.output_text.delta") => (&mut self.text, delta),
+            Some("content_block_delta") if delta["type"] == "thinking_delta" => {
+                (&mut self.summary, &delta["thinking"])
+            },
+            Some("content_block_delta") if delta["type"] == "text_delta" => {
+                (&mut self.text, &delta["text"])
+            },
+            _ => return,
+        };
+        if slot.is_none() && content.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            *slot = Some(now_millis());
+        }
+    }
+
+    pub(super) fn save(self, meta: &mut ProviderUsageMetadata) {
+        let Some(mut root) = meta
+            .routing_diagnostics_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        else {
+            return;
+        };
+        let Some(row) = root
+            .get_mut("liftgate_recovery")
+            .filter(|row| row["receipt_verified"] == true)
+        else {
+            return;
+        };
+        let Some(started) = row["created_ms"].as_i64().filter(|ms| *ms > 0) else { return };
+        let Some(transfer) = row.get_mut("transfer").filter(|v| v.is_object()) else { return };
+        for (field, at) in [("relay_summary_ms", self.summary), ("relay_text_ms", self.text)] {
+            if let Some(ms) = at
+                .and_then(|v| v.checked_sub(started))
+                .filter(|ms| (0..=86_400_000).contains(ms))
+            {
+                transfer[field] = json!(ms);
+            }
+        }
+        meta.routing_diagnostics_json = Some(root.to_string());
+    }
+}
+
+pub(super) fn final_diagnostics(raw: Option<String>, status: StatusCode) -> Option<String> {
+    let raw = raw?;
+    if !raw.contains("\"liftgate_recovery\"") {
+        return Some(raw);
+    }
+    let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
+        return Some(raw);
+    };
+    let reason = data.pointer("/liftgate_failure/reason").cloned();
+    if let Some(receipt) = data.get_mut("liftgate_recovery") {
+        let valid = receipt["receipt_verified"] == true;
+        receipt["attempt_status"] = json!(status.as_u16());
+        if !status.is_success() || valid && receipt["stage"] == "P3" {
+            let fallback = reason
+                .or_else(|| receipt.get("failure").filter(|v| v.is_string()).cloned())
+                .unwrap_or_else(|| json!("upstream_failed"));
+            receipt["fallback_reason"] = fallback;
+            if receipt["stage"] != "P3" {
+                receipt["failed_stage"] = receipt["stage"].clone();
+                receipt["stage"] = json!("P3");
+            }
+            if receipt["status"] != "cancelled" {
+                receipt["status"] = json!("failed");
+            }
+        } else if valid && receipt["status"] == "running" {
+            // The header is issued before SSE completion. A successful API
+            // turn may now be waiting for a new native tool response.
+            receipt["stream_finished"] = json!(true);
+        } else if !valid {
+            receipt["status"] = json!("unknown");
+            receipt["stage"] = Value::Null;
+        }
+    }
+    Some(data.to_string())
+}
+
 pub(super) struct Handoff {
     pub target: graph::ResolvedTarget,
     pub approved: liftgate::Approved,
@@ -25,6 +122,34 @@ pub(super) fn session_reason(message: &str) -> Option<&'static str> {
     match message.trim() {
         BUSY => Some("instance_busy"),
         NO_TOOL_TURN => Some("tool_turn_missing"),
+        m if m.ends_with("Claude Code did not confirm delivery of the exact input") => Some("input_unconfirmed"),
+        m if m.ends_with("Claude Code input preparation timed out before Enter. The prompt was not submitted") => Some("prepare_timeout"),
+        m if m.ends_with("Claude Code input confirmation timed out after Enter. Delivery is unknown") => Some("ack_timeout"),
+        m if m.contains("Claude Code session exceeded a buffer limit") => {
+            Some("legacy_buffer_limit")
+        },
+        m if m.contains("Claude Code did not confirm all history fragments") => {
+            Some("incomplete_read")
+        },
+        m if m.contains("Claude Code transcript exceeds the model context budget") => {
+            Some("context_limit")
+        },
+        m if m.contains("Claude Code prompt exceeds the normalized") => Some("input_limit"),
+        m if m.contains("Claude Code reached the ") => {
+            let (_, field) = m.split_once("Claude Code reached the ")?;
+            let (field, limit) = field.split_once(" limit (")?;
+            limit.strip_suffix(')')?.parse::<usize>().ok()?;
+            match field {
+                "pending driver events" => Some("event_queue_limit"),
+                "unread terminal bytes or frames" => Some("terminal_limit"),
+                "display bytes" | "display batches" | "out-of-order display batches" => {
+                    Some("output_buffer_limit")
+                },
+                "tool call identifiers" => Some("tool_id_limit"),
+                "probe bytes" => Some("probe_limit"),
+                _ => None,
+            }
+        },
         _ => None,
     }
 }
@@ -39,7 +164,8 @@ pub(super) fn session_failure(status: StatusCode, body: &[u8]) -> Option<&'stati
         (StatusCode::BAD_GATEWAY, BUSY) | (StatusCode::BAD_REQUEST, NO_TOOL_TURN) => {
             session_reason(message)
         },
-        _ => None,
+        (_, BUSY | NO_TOOL_TURN) => None,
+        _ => session_reason(message),
     }
 }
 
@@ -50,7 +176,7 @@ pub(super) fn record_failure(meta: &mut ProviderUsageMetadata, reason: &str) {
     );
 }
 
-pub(super) fn is_grok(model: &str) -> bool {
+pub(in crate::provider) fn is_grok(model: &str) -> bool {
     let name = model
         .rsplit([':', '/'])
         .next()

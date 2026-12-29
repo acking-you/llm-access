@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { liftgateDecision } from "./liftgate";
+import { UsageRecovery } from "./UsageRecovery";
 import { familyLabel, sourceLabel } from "./model-families";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
 import { protocolName, protocolTarget } from "./usage-protocol";
@@ -8,6 +9,28 @@ import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, text, type JsonObject } from "./model";
 import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+
+function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
+  const sol = asObject(diagnostics.sol_pool_fallback);
+  if (sol.terminal !== true) return null;
+  const pool = asObject(sol.pool);
+  const skipped: Record<string, string> = {
+    no_ready_account: "当前没有空闲且符合条件的账号",
+    sol_not_in_review_pool: "审核池未启用 Sol",
+    reviewer_unavailable: "无法读取审核池",
+    configuration_unavailable: "无法读取策略",
+    admission_required: "未取得入口许可",
+    pre_dispatch: "发送前检查未通过",
+  };
+  const counts = typeof pool.ready === "number" ? "池内可用 " + pool.ready + " / " + text(pool.eligible) : "";
+  return <section className="usage-liftgate-review" aria-label="Sol 末级回退">
+    <p><Pill tone={sol.skipped ? "warning" : "info"}>{sol.skipped ? "已跳过" : "Sol 末级"}</Pill>{" "}
+      {text(sol.model)} · 前序 HTTP {text(sol.previous_status)}</p>
+    <p>{[counts, typeof diagnostics.sol_authorized_accounts === "number" && "本 Key 可选 " + diagnostics.sol_authorized_accounts,
+      asObject(diagnostics.content_review).reused_for_attempt === true && "沿用本次审核结果",
+      sol.skipped && (skipped[text(sol.skipped)] || "账号池不可用")].filter(Boolean).join(" · ")}</p>
+  </section>;
+}
 
 export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   diagnostics: JsonObject; row: JsonObject; onOpenEvent: (id: string) => void;
@@ -27,6 +50,8 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
       {handoff.reviewUsageId && handoff.reviewUsageId !== row.id &&
         <button type="button" className="ghost" onClick={() => onOpenEvent(handoff.reviewUsageId)}>查看内容审核 Usage</button>}
     </div>}
+    <SolDecision diagnostics={diagnostics} />
+    <UsageRecovery diagnostics={diagnostics} onOpenEvent={onOpenEvent} />
     {typeof graph.mapped_family === "string" && <p>系列映射 · {familyLabel(graph.mapped_family)} · <code>
       {text(graph.requested_model)} → {text(graph.upstream_model)}</code></p>}
   </>;
@@ -81,7 +106,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
-        const role = target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
+        const role = asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
         const providerId = text(trace.cursor_usage_event_id, "");
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
@@ -94,7 +119,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
             </header>
             <UsageModelDecision diagnostics={diagnostics} row={row} onOpenEvent={onOpenEvent} />
             <AccountTimeline diagnostics={diagnostics} />
-            {!handoff?.limited && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
+            {!handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}

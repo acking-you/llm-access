@@ -683,6 +683,11 @@ const POSTGRES_MIGRATIONS: &[SqlMigration] = &[
         name: "fallback_model_mappings",
         sql: include_str!("../migrations/postgres/0131_fallback_model_mappings.sql"),
     },
+    SqlMigration {
+        version: 132,
+        name: "kiro_sol_pool_fallback",
+        sql: include_str!("../migrations/postgres/0132_kiro_sol_pool_fallback.sql"),
+    },
 ];
 
 /// Return target DuckDB migrations in execution order.

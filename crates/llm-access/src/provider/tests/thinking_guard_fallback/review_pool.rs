@@ -1,6 +1,8 @@
 //! End-to-end checks using only local Kiro control-plane, model and managed
 //! peers.
 
+mod sol;
+
 use serde_json::Value;
 
 use super::*;
@@ -36,6 +38,9 @@ enum Verdict {
     Malformed,
     Timeout,
     Error,
+    RateLimit,
+    Partial,
+    Policy,
 }
 
 impl Peers {
@@ -68,6 +73,22 @@ impl Peers {
                 if path=="/v1/messages" {
                     let trigger = headers[llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER].to_str().expect("trigger");
                     assert!(matches!(trigger, "moderation" | "kiro_primary_error" | "key_route"));
+                    if matches!(verdict, Verdict::RateLimit) {
+                        return (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"type":"rate_limit_error","message":"rate limited"}}))).into_response();
+                    }
+                    if matches!(verdict, Verdict::Policy) {
+                        return (StatusCode::FORBIDDEN, Json(json!({"error":{"type":"content_filter","message":"content policy"}}))).into_response();
+                    }
+                    if matches!(verdict, Verdict::Partial) {
+                        let frames = [
+                            json!({"type":"message_start","message":{"id":"visible","type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"already visible"}}),
+                            json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}})
+                        ];
+                        let data=frames.iter().map(|v|format!("event: {}\ndata: {v}\n\n",v["type"].as_str().expect("event"))).collect::<String>();
+                        return ([(header::CONTENT_TYPE,"text/event-stream")], data).into_response();
+                    }
                     return Json(json!({"id":"fixture","type":"message","role":"assistant","model":model,
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
@@ -82,6 +103,8 @@ impl Peers {
                 let block=matches!(verdict, Verdict::Deny);
                 let text=if matches!(verdict,Verdict::Malformed) {
                     "SAFE".into()
+                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy) && !content {
+                    "Sol fixture answer".into()
                 } else if content {
                     json!({"outcome":if block {"block"} else {"allow"},"risk_level":if block {"high"} else {"low"},
                         "policy_relevant_action":block,"suspicious_operational_context":false,
@@ -382,18 +405,29 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
     let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (keyword, verdict, approved, legacy) in [
-        (false, Verdict::Allow, true, false),
-        (false, Verdict::Deny, false, false),
-        (false, Verdict::Malformed, false, false),
-        (false, Verdict::Error, false, false),
-        (false, Verdict::Timeout, false, false),
-        (true, Verdict::Allow, true, false),
-        (true, Verdict::Deny, false, false),
-        (true, Verdict::Malformed, false, false),
-        (false, Verdict::Allow, true, true),
-        (false, Verdict::Deny, false, true),
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Match {
+        Clear,
+        Entry,
+        Tool,
+        Empty,
+    }
+    use Match::{Clear, Empty, Entry, Tool};
+    for (scope, verdict, approved, legacy) in [
+        (Clear, Verdict::Allow, true, false),
+        (Clear, Verdict::Timeout, true, true),
+        (Empty, Verdict::Allow, false, false),
+        (Entry, Verdict::Allow, true, false),
+        (Entry, Verdict::Deny, false, false),
+        (Entry, Verdict::Malformed, false, false),
+        (Tool, Verdict::Allow, true, true),
+        (Tool, Verdict::Deny, false, true),
+        (Tool, Verdict::Malformed, false, false),
+        (Tool, Verdict::Timeout, false, false),
+        (Tool, Verdict::Error, false, false),
     ] {
+        let keyword = scope == Entry;
+        let tool = scope == Tool;
         let peers = Peers::start(legacy, false, verdict).await;
         let mut setup = peers.configure_with_rpm(6).await;
         setup
@@ -419,7 +453,7 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
             severity: "high".into(),
             created_at_ms: 1,
         });
-        if keyword {
+        if scope != Empty {
             setup
                 .store
                 .moderation_snapshot
@@ -476,13 +510,15 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
         let (status, body) = crate::provider::liftgate::with_fixture(&base, async {
             let mut request = kiro_source_request(false);
             if !keyword {
-                *request.body_mut() = Body::from(json!({
-                    "model":"claude-opus-4-8","max_tokens":128,
-                    "messages":[{"role":"user","content":[
+                let mut messages=vec![json!({"role":"user","content":[
                         {"type":"text","text":"<system-reminder>Project conventions take priority.</system-reminder>"},
                         {"type":"text","text":"Verify keyboard navigation in the list widget."}
-                    ]}]
-                }).to_string());
+                    ]})];
+                if tool {
+                    messages.push(json!({"role":"assistant","content":[{"type":"tool_use","name":"lookup","id":"c_1","input":{"text":"system prompt"}}]}));
+                    messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"c_1","content":"ok"}]}));
+                }
+                *request.body_mut()=Body::from(json!({"model":"claude-opus-4-8","max_tokens":128,"messages":messages}).to_string());
             }
             let response = super::super::super::provider_entry(setup.state.clone(), request).await;
             (
@@ -496,7 +532,7 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
         server.abort();
         let calls = peers.calls.lock().expect("fixture lock").clone();
         let diagnostic = format!(
-            "legacy={legacy} keyword={keyword} {verdict:?} {calls:?} {status} {}",
+            "legacy={legacy} scope={scope:?} {verdict:?} {calls:?} {status} {}",
             String::from_utf8_lossy(&body)
         );
         assert_eq!(
@@ -507,14 +543,19 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
             usize::from(approved),
             "{diagnostic}"
         );
-        assert!(calls.iter().any(|s| s == "gpt-5.6-sol"), "{diagnostic}");
+        let models = calls.iter().filter(|s| s.as_str() == "gpt-5.6-sol").count();
+        assert_eq!(models > 0, keyword || tool, "{diagnostic}");
+        if approved {
+            assert_eq!(models, usize::from(keyword || tool), "{diagnostic}");
+        }
         {
             let inputs = peers.review_inputs.lock().expect("review input");
-            assert!(!inputs.is_empty());
+            assert_eq!(inputs.is_empty(), !keyword && !tool);
             for wire in inputs.iter() {
                 assert!(!wire.contains("excluded-control-definition"));
-                assert_eq!(wire.contains("content-only review before forwarding"), !keyword);
-                if !keyword {
+                assert_eq!(wire.contains("content-only review before forwarding"),tool);
+                assert!(wire.contains("system prompt"));
+                if tool {
                     assert!(wire.contains("Project conventions take priority."));
                     assert!(wire.contains("Verify keyboard navigation"));
                 }
@@ -554,11 +595,24 @@ async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_g
             let attempts = request_attempts(&root);
             let final_info = &attempts.last().expect("final attempt")["routing_diagnostics_json"];
             assert_eq!(final_info["liftgate"]["approved"], approved, "{diagnostic}");
-            if !keyword {
-                let review = &final_info["liftgate"]["review"];
-                assert_eq!(review["review_policy"], "liftgate_content_v1");
-                assert_eq!(review["review_category_count"], 1);
-                assert_eq!(review["matched"], false);
+            let report=&final_info["liftgate"];
+            let review=&report["review"];
+            if scope==Empty {
+                assert_eq!(report["reason"],"keyword_scan_incomplete");
+            } else {
+                assert_eq!(review["review_policy"],"liftgate_keywords_v2");
+                assert_eq!(review["keyword_checked"],true);
+                assert_eq!(review["matched"],keyword || tool);
+                assert_eq!(review["review_attempted"],keyword || tool);
+                if scope==Clear {
+                    assert_eq!(report["reason"],"keyword_clear");
+                    assert_eq!(review["keyword_action"],"allow");
+                    assert!(review["review_id"].is_null());
+                    assert!(review["review_model"].is_null());
+                    assert!(review["review_usage_event_id"].is_null());
+                } else if approved {
+                    assert!(review["review_usage_event_id"].is_string());
+                }
             }
             assert_eq!(final_info["protocol_attempts"].as_array().map(Vec::len), Some(1));
             assert_eq!(

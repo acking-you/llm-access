@@ -26,6 +26,10 @@ pub struct FallbackConfig {
     /// non-Claude accounts for both synchronous review kinds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_pool: Option<super::kiro_review::Policy>,
+    /// Try verified non-Claude Kiro accounts for gpt-5.6-sol only after
+    /// ordinary pre-output failover has exhausted the configured chain.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sol_pool_fallback: bool,
     /// Explicit graph mode. Legacy targets must be empty when a graph is set.
     pub graph: Option<super::FallbackGraph>,
     /// Opt in to managed failover after native account selection.
@@ -45,6 +49,7 @@ impl Default for FallbackConfig {
             review_kiro_key_id: None,
             review_opencode_key_id: None,
             review_pool: None,
+            sol_pool_fallback: false,
             graph: None,
             enabled: false,
             first_output_timeout_seconds: Some(10),
@@ -61,6 +66,9 @@ impl FallbackConfig {
     pub fn normalize(mut self) -> Result<Self, &'static str> {
         if self.review_kiro_key_id.is_some() {
             return Err("set the shared reviewer through kiro_review_key_id");
+        }
+        if self.sol_pool_fallback && self.review_pool.is_some() {
+            return Err("the private reviewer cannot use the Sol inference fallback");
         }
         if let Some(pool) = &self.review_pool {
             pool.validate()?;

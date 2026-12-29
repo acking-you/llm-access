@@ -45,6 +45,7 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 | Shared cache and optional analytics | `llm-access-valkey`, `llm-access-analytics` |
 | Cursor and Grok Build | `llm-access-cursor`, `llm-access-cursor-protocol` |
 | OpenCode | `llm-access-opencode-gateway`, `llm-access-opencode` |
+| [Liftgate origin and recovery](fallback-routing-graph.md#claude-code-recovery-and-usage) | `llm-access-handoff` correlates completed tool batches, checks ownership and validates service receipts. |
 | Common managed protocol and account policy | `llm-access-managed-protocol`, `llm-access-anthropic-pool` |
 | Review, OAuth, host telemetry and process utilities | `llm-access-ai-review`, `llm-access-oauth`, `llm-access-monitor`, `llm-access-support` |
 

@@ -37,6 +37,7 @@ mod kiro_timeout;
 mod kiro_usage;
 pub(crate) mod liftgate;
 mod limiter;
+mod local_probe;
 mod moderation_fallback;
 mod request_fallback;
 mod response_model;

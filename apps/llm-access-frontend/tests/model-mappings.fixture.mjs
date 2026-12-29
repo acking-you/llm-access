@@ -6,7 +6,7 @@ export const mappings = {
   services: [{ id: "test", name: "自建节点" }],
   families: [...claude, "gpt", "gpt-pro", "gpt-mini", "gpt-nano", "gpt-codex", "gpt-sol", "gpt-luna", "gpt-terra", "gpt-astra"],
   model_mappings: [],
-  liftgate: { enabled: true, rpm: 20, window_seconds: 60, model: latest.sonnet, content_only: true,
+  liftgate: { enabled: true, rpm: 20, window_seconds: 60, model: latest.sonnet, content_only: true, review_trigger: "keyword_hit",
     catalog: { models: Object.values(latest), latest, source: "instance", otherwise: "latest:sonnet",
       defaults: { opus: "latest:opus", fable: "latest:opus", haiku: "latest:haiku", sonnet: "latest:sonnet" } } },
 };

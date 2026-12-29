@@ -32,6 +32,7 @@ use super::{
 };
 
 mod graph_plan;
+mod sol;
 use graph_plan::Segment;
 pub(super) mod kiro;
 mod usage;
@@ -40,6 +41,7 @@ mod usage;
 pub(crate) struct AutomaticRequest {
     pub(super) liftgate: super::liftgate::Turn,
     pub(super) protocol_trace: super::upstream_protocol::Trace,
+    pub(super) sol: Option<Arc<super::review_pool::SolPool>>,
     pub chain: UsageRequestChain,
     pub trigger: &'static str,
     pub diagnostics: Value,
@@ -206,6 +208,7 @@ async fn dispatch_proxy(
         },
     };
     let model_fallback_configured = configured(&config, &key) || key.fallback.enabled;
+    let sol_enabled = sol::enabled(&config, &key, &request);
     if request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
@@ -215,7 +218,7 @@ async fn dispatch_proxy(
     {
         return request_error(StatusCode::PAYLOAD_TOO_LARGE, "request body is too large");
     }
-    if model_fallback_configured {
+    if model_fallback_configured || sol_enabled {
         if let Err(message) = key.fallback.clone().normalize() {
             return super::kiro_error::kiro_json_error(
                 StatusCode::BAD_REQUEST,
@@ -287,15 +290,18 @@ async fn dispatch_proxy(
         }
         // Buffered native responses already rotate accounts inside dispatch.
         // Only install the stream retry owner where that extra boundary exists.
-        if segments.is_empty() && !routing.stream {
+        if !sol_enabled && segments.is_empty() && !routing.stream && super::liftgate::ledger().is_none() {
             return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps).await;
         }
+    }
+    if sol_enabled {
+        segments.push_back(Segment::Sol);
     }
     let id = uuid::Uuid::new_v4().to_string();
     let capacity = key.fallback.graph.as_ref().map_or_else(
         || key.fallback.targets.len().clamp(1, 8),
         |graph| graph.attempt_capacity(),
-    ) + super::liftgate::extra_attempts();
+    ) + super::liftgate::extra_attempts() + usize::from(sol_enabled);
     let mut ids: Vec<_> = (0..=capacity)
         .map(|index| format!("llm-usage-{id}-{index}"))
         .collect();
@@ -313,7 +319,18 @@ async fn dispatch_proxy(
     let planned_ids = Arc::new(Mutex::new(chain.attempt_usage_event_ids.clone()));
     let progress = Arc::new(Mutex::new(0));
     let endpoint = endpoint(parts.uri.path());
+    let (model, observed_tools) = {
+        let value = serde_json::from_slice::<Value>(&body).ok();
+        let observed =
+            if let (Some(ledger), Some(value)) = (super::liftgate::ledger(), value.as_ref()) {
+                Some((ledger.issuer(&key.key_id, &parts.headers, value).await, Default::default()))
+            } else {
+                None
+            };
+        (value.and_then(|v| v["model"].as_str().map(str::to_owned)), observed)
+    };
     let journal = Arc::new(ChainStore {
+        observed_tools: Mutex::new(observed_tools),
         protocol_trace: Default::default(),
         inner: deps.control_store.clone(),
         original: body.clone(),
@@ -339,15 +356,14 @@ async fn dispatch_proxy(
             endpoint,
             request_body_bytes: Some(body.len().min(i64::MAX as usize) as i64),
             request_headers_json: llm_access_core::headers::serialize_headers_json(&parts.headers),
-            model: serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|value| value["model"].as_str().map(str::to_owned)),
+            model,
             ..Default::default()
         },
     });
     let completion = usage::Completion::new(journal.clone());
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
+        sol: None,
         liftgate: parts.extensions.get::<kiro::GraphAdmitted>().map(|entry| entry.liftgate.clone()).unwrap_or_default(),
         protocol_trace: journal.protocol_trace.clone(),
         chain,
@@ -405,7 +421,7 @@ async fn resolve_initial_response(response: Response, pending: PendingFallback) 
         return response;
     }
     if response.extensions().get::<KiroTurnRefused>().is_some() {
-        if pending.segments.is_empty() || !pending.upstream_refusal() {
+        if pending.segments.is_empty() || !pending.upstream_refusal() || !pending.allows_failure(403, KIRO_TURN_REFUSED) {
             return response;
         }
         return pending
@@ -466,6 +482,7 @@ async fn dispatch_segment(
     let mut parts = parts.clone();
     let mut key = key.clone();
     match segment {
+        Segment::Sol => sol::dispatch(key, parts, body.clone(), deps.clone(), automatic).await,
         Segment::Native(node) => {
             automatic.kiro_level_retries = Arc::default();
             if let Some(node) = node {
@@ -520,6 +537,11 @@ impl PendingFallback {
         // Only a typed refusal from this exact native attempt may advance.
         // Local moderation, existing session bans and unclassified 403s keep
         // their terminal semantics.
+        if matches!(self.segments.front(), Some(Segment::Sol))
+            && !self.automatic.kiro_refusals.lock().is_empty()
+        {
+            return false;
+        }
         (status == 403 && self.upstream_refusal()) || kiro::allows_failure(status, message)
     }
 
@@ -727,7 +749,7 @@ fn streaming_primary(response: Response, mut pending: PendingFallback) -> Respon
                     let may_retry = !pending.segments.is_empty()
                         && !pending.automatic.stopped.load(std::sync::atomic::Ordering::Acquire)
                         && pending.key.fallback.graph.as_ref().is_none_or(|graph| graph.continue_after_stream_failure)
-                        && pending.upstream_refusal();
+                        && pending.upstream_refusal() && pending.allows_failure(403, KIRO_TURN_REFUSED);
                     may_retry.then_some(KIRO_TURN_REFUSED)
                 });
                 if !prelude_keepalive_sent
@@ -873,6 +895,7 @@ struct RelayFailure {
 /// Collect attempts in memory; persist one complete request after all provider
 /// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
+    observed_tools: Mutex<Option<(llm_access_handoff::Issuer, llm_access_handoff::Observations)>>,
     protocol_trace: super::upstream_protocol::Trace,
     inner: Arc<dyn ControlStore>,
     original: Bytes,

@@ -384,6 +384,10 @@ fn router_with_global_limiter(
             post(admin::probe_fallback_models),
         )
         .route(
+            "/admin/llm-gateway/liftgate-recoveries/{id}",
+            get(admin::liftgate_recovery_detail),
+        )
+        .route(
             "/admin/llm-gateway/fallback-model-mappings",
             post(admin::save_family_mappings).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)),
         )
@@ -706,7 +710,7 @@ async fn provider_entry_handler(
 
 /// Run the HTTP server until interrupted.
 pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
-    provider::liftgate::initialize()?;
+    provider::liftgate::initialize(config::resolve_request_cache_config(&config.storage)?)?;
     let service_runtime = runtime::LlmAccessRuntime::from_storage_config(&config.storage).await?;
     allocator::collect_process_allocator();
     let cluster_role = match service_runtime.cluster_state() {
@@ -1700,6 +1704,35 @@ mod tests {
             .expect("body");
         let body = String::from_utf8(body.to_vec()).expect("utf8 body");
         assert!(body.contains("Admin endpoint is local-only"));
+    }
+
+    #[tokio::test]
+    async fn liftgate_recovery_lookup_is_private_read_only_and_requires_a_scoped_reference() {
+        let usage = "llm-usage-d697715c-eb46-4c7e-a50d-3828f41d1346";
+        let valid = "8a17b99af44d4e798a6eea94d43fb56c";
+        for (host, method, id, usage, status) in [
+            ("example.org", "GET", valid, usage, StatusCode::FORBIDDEN),
+            ("localhost", "POST", valid, usage, StatusCode::METHOD_NOT_ALLOWED),
+            ("localhost", "GET", "not-an-id", usage, StatusCode::BAD_REQUEST),
+            ("localhost", "GET", valid, "malformed", StatusCode::BAD_REQUEST),
+            ("localhost", "GET", valid, usage, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .header(header::HOST, host)
+                .uri(format!("/admin/llm-gateway/liftgate-recoveries/{id}?usage_id={usage}"));
+            if host != "localhost" {
+                request = request.header("x-forwarded-for", "198.51.100.10");
+            }
+            let res = test_router()
+                .oneshot(request.body(Body::empty()).expect("lookup"))
+                .await
+                .expect("response");
+            assert_eq!(res.status(), status);
+            if matches!(status, StatusCode::BAD_REQUEST | StatusCode::SERVICE_UNAVAILABLE) {
+                assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            }
+        }
     }
 
     #[tokio::test]

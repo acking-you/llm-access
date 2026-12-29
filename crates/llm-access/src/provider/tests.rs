@@ -46,6 +46,7 @@ mod kiro_images;
 mod kiro_low_load;
 mod kiro_safeguards;
 mod kiro_safeguards_live;
+mod local_probe;
 
 use super::ProviderDispatcher;
 
@@ -751,7 +752,11 @@ impl llm_access_core::store::native::ControlStore for RecordingControlStore {
             "review-secret"=>("review-key", "review-key", "kiro", "anthropic"),
             _ => return Ok(None),
         };
-        let fallback = self.fallback.lock().expect("fallback").clone();
+        let mut fallback = self.fallback.lock().expect("fallback").clone();
+        if secret == "review-secret" && fallback.sol_pool_fallback {
+            fallback = Default::default();
+            fallback.review_pool = Some(Default::default());
+        }
         Ok(Some(AuthenticatedKey {
             request_max_concurrency: Some(1),
             request_min_start_interval_ms:None,

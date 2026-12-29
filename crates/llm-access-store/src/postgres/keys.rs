@@ -36,7 +36,8 @@ impl PostgresControlRepository {
                     (COALESCE(r.codex_fallback, '{}'::jsonb)
                         || jsonb_strip_nulls(jsonb_build_object(
                             'review_kiro_key_id', r.review_kiro_key_id,
-                            'review_opencode_key_id', r.review_opencode_key_id
+                            'review_opencode_key_id', r.review_opencode_key_id,
+                            'sol_pool_fallback', COALESCE(r.kiro_sol_pool_fallback, FALSE)
                         )))::text AS fallback,
                     r.request_max_concurrency, r.request_min_start_interval_ms,
                     COALESCE(r.cursor_cache_hit_rate_bps, 8000) AS cursor_cache_hit_rate_bps,
@@ -520,6 +521,7 @@ impl PostgresControlRepository {
         // Older independent provider binaries read all keys and reject unknown
         // fields in codex_fallback. Store this new selector in its own column.
         let mut stored_fallback = route.fallback.clone();
+        let sol_pool_fallback = std::mem::take(&mut stored_fallback.sol_pool_fallback);
         let review_kiro_key_id = stored_fallback.review_kiro_key_id.take();
         let review_opencode_key_id = stored_fallback.review_opencode_key_id.take();
         let review_policy = super::review_policy::take(&mut stored_fallback)?;
@@ -575,14 +577,14 @@ impl PostgresControlRepository {
              reasoning_effort,
                 reasoning_mode, kiro_context_compaction_enabled, kiro_low_load_routing_enabled,
                 kiro_claude_auto_approve_enabled, review_kiro_key_id, review_opencode_key_id,
-                kiro_image_pruning_enabled, kiro_review_policy
+                kiro_image_pruning_enabled, kiro_review_policy, kiro_sol_pool_fallback
              ) VALUES (
                 $1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, \
              $16, $17,
                 $18, $19::jsonb, $20::jsonb, $21, COALESCE($22::jsonb, '{}'::jsonb),
                 COALESCE($23::jsonb, '{}'::jsonb), $24, $25, $26, $27::jsonb, $28, $29, $30, $31, \
              $32,
-                $33, $34, $35, $36, $37::jsonb
+                $33, $34, $35, $36, $37::jsonb, $38
              )
              ON CONFLICT(key_id) DO UPDATE SET
                 route_strategy = EXCLUDED.route_strategy,
@@ -622,7 +624,8 @@ impl PostgresControlRepository {
                 review_kiro_key_id = EXCLUDED.review_kiro_key_id,
                 review_opencode_key_id = EXCLUDED.review_opencode_key_id,
                 kiro_image_pruning_enabled = EXCLUDED.kiro_image_pruning_enabled,
-                kiro_review_policy = EXCLUDED.kiro_review_policy",
+                kiro_review_policy = EXCLUDED.kiro_review_policy,
+                kiro_sol_pool_fallback = EXCLUDED.kiro_sol_pool_fallback",
         )
         .bind(&route.key_id)
         .bind(&route.route_strategy)
@@ -661,6 +664,7 @@ impl PostgresControlRepository {
         .bind(&review_opencode_key_id)
         .bind(route.kiro_image_pruning_enabled)
         .bind(review_policy)
+        .bind(sol_pool_fallback)
         .execute(&mut **tx)
         .await
         .context("upsert key route")?;
