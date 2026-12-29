@@ -111,6 +111,13 @@ struct Call {
     incomplete: bool,
 }
 
+// Some peers report the item status only in the final response snapshot.
+// An absent snapshot is common for streamed calls. An explicit failure is
+// authoritative even if function_call_arguments.done arrived first.
+fn unfinished_call(item: &Value) -> bool {
+    item["type"] == "function_call" && item["status"].as_str().is_some_and(|s| s != "completed")
+}
+
 #[derive(Default)]
 pub struct Decoder {
     pending: Vec<u8>,
@@ -296,17 +303,16 @@ impl Decoder {
                     .calls
                     .get_mut(key)
                     .context("unknown CreateResponse completed call")?;
-                if !call.stopped {
-                    if !call.has_arguments {
-                        emit_call(
-                            output,
-                            call,
-                            item["arguments"].as_str().unwrap_or_default(),
-                            false,
-                        );
-                        call.has_arguments = true;
-                    }
-                    call.incomplete = item["status"] == "incomplete";
+                // The arguments can close before the item reports its final status.
+                call.incomplete |= unfinished_call(item);
+                if !call.stopped && !call.has_arguments {
+                    emit_call(
+                        output,
+                        call,
+                        item["arguments"].as_str().unwrap_or_default(),
+                        false,
+                    );
+                    call.has_arguments = true;
                 }
             },
             "response.completed" | "response.incomplete" => {
@@ -329,7 +335,13 @@ impl Decoder {
                     }
                 }
                 let observed_refusal = filtered || self.refusal_seen || refusal_part.is_some();
-                if !incomplete && !observed_refusal {
+                let completed = !incomplete
+                    && !observed_refusal
+                    && matches!(response["status"].as_str(), None | Some("completed"))
+                    && !response["output"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(unfinished_call));
+                if completed {
                     for call in self
                         .calls
                         .values_mut()
@@ -349,6 +361,13 @@ impl Decoder {
                         },
                         _ => "INCOMPLETE",
                     }
+                } else if completed
+                    && !self.calls.is_empty()
+                    && self.calls.values().all(|call| call.stopped && !call.incomplete)
+                {
+                    // Responses completes the response even when it is the client's
+                    // turn to run tools. Keep that handoff in Messages and SSE.
+                    "TOOL_USE"
                 } else {
                     "END_TURN"
                 };
@@ -496,6 +515,8 @@ mod tests {
             json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i1","call_id":"c1","name":"one"}}),
             json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i2","call_id":"c2","name":"two"}}),
             json!({"type":"response.function_call_arguments.delta","item_id":"i1","delta":"{}"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"i1","arguments":"{}"}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i1","arguments":"{}","status":"completed"}}),
             json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i2","arguments":"{}"}}),
             json!({"type":"response.completed","response":{"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":5},"output_tokens":3,"kiro:credits":{"value":0.25},"kiro:context_usage_percentage":4}}}),
         ]);
@@ -510,11 +531,49 @@ mod tests {
             2
         );
         assert!(events.iter().any(
-            |e| matches!(e, Event::Metadata(m) if m.token_usage.expect("valid fixture").total_input_tokens() == 20)
+            |e| matches!(e, Event::Metadata(m) if m.stop_reason.as_deref() == Some("TOOL_USE")
+                && m.token_usage.expect("valid fixture").total_input_tokens() == 20)
         ));
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::Metering(m) if m.usage == Some(0.25))));
+    }
+
+    #[test]
+    fn completed_arguments_cannot_override_an_incomplete_or_refused_turn() {
+        for (item_status, terminal, reason) in [
+            ("incomplete", json!({"type":"response.completed","response":{}}), "END_TURN"),
+            (
+                "completed",
+                json!({"type":"response.completed","response":{"output":[{"type":"function_call","id":"i","status":"incomplete"}]}}),
+                "END_TURN",
+            ),
+            (
+                "completed",
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+                "MAX_TOKENS",
+            ),
+            (
+                "completed",
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
+                "CONTENT_FILTERED",
+            ),
+            (
+                "completed",
+                json!({"type":"response.completed","response":{"output":[{"content":[{"type":"refusal","refusal":"declined"}]}]}}),
+                "END_TURN",
+            ),
+        ] {
+            let events = decode(&[
+                json!({"type":"response.output_item.added","item":{"type":"function_call","id":"i","call_id":"c","name":"read"}}),
+                json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":"{}"}),
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i","status":item_status}}),
+                terminal,
+            ]);
+            assert!(events.iter().any(
+                |e| matches!(e, Event::Metadata(m) if m.stop_reason.as_deref() == Some(reason))
+            ));
+        }
     }
 
     #[test]

@@ -98,6 +98,62 @@ async fn execute_request(setup: &Setup, request: Request<Body>) -> (StatusCode, 
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn sol_pool_completed_function_call_returns_control_to_the_client() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for stream in [true, false] {
+        let peers = Peers::start(true, false, Verdict::ToolCall).await;
+        let setup = business(&peers, Entry::KiroOnly, false).await;
+        let mut request = kiro_source_request(stream);
+        *request.body_mut() = Body::from(json!({
+            "model":"claude-opus-5-6","max_tokens":128,"stream":stream,
+            "messages":[{"role":"user","content":"Look up the blue card."}],
+            "tools":[{"name":"get_number","description":"fixture","input_schema":{"type":"object","properties":{"card":{"type":"string"}}}}],
+            "tool_choice":{"type":"tool","name":"get_number"}
+        }).to_string());
+        let (status, body) = execute_request(&setup, request).await;
+        assert!(status.is_success(), "{body}");
+        assert_eq!(*peers.calls.lock().expect("calls"), ["gpt-5.6-sol"]);
+        if stream {
+            let frames: Vec<Value> = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(|s| serde_json::from_str(s).expect("valid messages frame"))
+                .collect();
+            let starts: Vec<_> = frames
+                .iter()
+                .filter(|v| v["content_block"]["type"] == "tool_use")
+                .collect();
+            assert_eq!(starts.len(), 1);
+            assert_eq!(starts[0]["content_block"]["id"], "lookup");
+            let args: String = frames
+                .iter()
+                .filter_map(|v| v["delta"]["partial_json"].as_str())
+                .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&args).expect("tool arguments"),
+                json!({"card":"blue"})
+            );
+            let reasons: Vec<_> = frames
+                .iter()
+                .filter_map(|v| v["delta"]["stop_reason"].as_str())
+                .collect();
+            assert_eq!(reasons, ["tool_use"]);
+            assert_eq!(frames.last().expect("message stop")["type"], "message_stop");
+        } else {
+            let message: Value = serde_json::from_str(&body).expect("message");
+            assert_eq!(
+                message["content"],
+                json!([{"type":"tool_use","name":"get_number","id":"lookup","input":{"card":"blue"}}])
+            );
+            assert_eq!(message["stop_reason"], "tool_use");
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn sol_pool_is_terminal_preserves_admission_and_links_original_usage() {
     let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()

@@ -42,6 +42,7 @@ enum Verdict {
     RateLimit,
     Partial,
     Policy,
+    ToolCall,
 }
 
 impl Peers {
@@ -118,6 +119,16 @@ impl Peers {
                     json!({"outcome":if block {"prompt_exfiltration"} else {"allow"},"rationale":"fixture"}).to_string()
                 };
                 if path=="/v1/responses" {
+                    if matches!(verdict, Verdict::ToolCall) {
+                        let frames = [
+                            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"item","call_id":"lookup","name":"get_number"}}),
+                            json!({"type":"response.function_call_arguments.done","item_id":"item","arguments":"{\"card\":\"blue\"}"}),
+                            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"item","status":"completed"}}),
+                            json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":4,"kiro:credits":{"value":0.002}}}}),
+                        ];
+                        let data=frames.iter().map(|v|format!("data: {v}\n\n")).collect::<String>();
+                        return ([(header::CONTENT_TYPE,"text/event-stream")],data).into_response();
+                    }
                     let data=format!("data: {}\n\ndata: {}\n\n",
                         json!({"type":"response.output_text.delta","delta":text}),
                         json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":4,"kiro:credits":{"value":0.002}}}}));
