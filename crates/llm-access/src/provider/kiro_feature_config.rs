@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
-use llm_access_kiro::{auth_file::DEFAULT_KIRO_VERSION, control_plane::FeatureConfiguration};
+use llm_access_kiro::{
+    auth_file::DEFAULT_KIRO_VERSION,
+    control_plane::{feature_query, FeatureConfiguration},
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -161,7 +164,7 @@ async fn fetch_kiro_feature_config(
     let client = provider_client(route.proxy.as_ref()).context("build Kiro Runtime client")?;
     let request = client
         .get(&url)
-        .query(&[("origin", "AI_EDITOR"), ("version", DEFAULT_KIRO_VERSION)])
+        .query(&feature_query(DEFAULT_KIRO_VERSION,&[]))
         .timeout(FEATURE_CONFIG_TIMEOUT);
     let response = add_kiro_feature_config_headers(
         request,

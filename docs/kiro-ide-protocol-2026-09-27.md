@@ -1,5 +1,32 @@
 # Kiro IDE request alignment
 
+## Stable 1.7.54 alignment (2026-12-29)
+
+The stable [macOS arm64 release](https://prod.download.desktop.kiro.dev/releases/stable/darwin-arm64/signed/1.7.54/kiro-ide-1.7.54-stable-darwin-arm64.dmg)
+has application commit `15711abe6565d86b328f100e448d4a2740e492ad`, Agent 1.1.1534
+and KAS 0.66.172. The agent bundle SHA-256 on macOS and Linux x64 is
+`47af96d126985d88f34752c875389408c5fb5aedfdbd3b91f3a269e99b21d007`.
+The static shape comparison against 1.5.49 found 91 runtime and 95 control
+plane definitions. The model listing inputs, pagination, and generation
+contracts remain compatible.
+
+Feature discovery sends the release version and supports repeated optional
+`include` parameters. The gateway requests only regular feature configuration.
+Optional attestation material is neither requested nor retained. The wire
+crate distinguishes stored model-picker settings from explicit patches and
+decodes notifications, profile metadata and new client error fields. Desktop
+preference writes and notification polling are outside the gateway request
+path. User visibility never overrides a key policy or account availability.
+
+A complete account catalog supplies positive entries for five minutes.
+A model missing from it or explicitly rejected with `INVALID_MODEL_ID` cools
+for three minutes on the matching routing identity, region, profile and
+control endpoint. Reads do not extend the timer. Untargeted empty catalogs
+refresh after 30 seconds. Errors during pagination do not publish a snapshot.
+Cool-down state is process-local. Usage reports filtered accounts separately
+from generation attempts. Each new dispatch permits at most ten uncached
+catalog misses independently of the generation retry limit.
+
 ## Stable 1.5.49 alignment (2026-11-29)
 
 The Linux stable feed advertised [IDE 1.5.49](https://prod.download.desktop.kiro.dev/releases/stable/linux-x64/signed/1.5.49/tar/kiro-ide-1.5.49-stable-linux-x64.tar.gz),

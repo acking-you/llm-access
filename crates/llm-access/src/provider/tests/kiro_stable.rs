@@ -61,24 +61,24 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                 ] {
                     std::env::set_var(name, &base);
                 }
-                let preferred =
-                    BTreeMap::from([(model.to_string(), vec!["unsupported".to_string()])]);
-                let routes =
-                    [("unsupported", "unsupported-token"), ("supported", "supported-token")].map(
-                        |(name, token)| {
-                            let mut route = kiro_route_for_account(name, token);
-                            route.model_group_preferred_account_names = preferred.clone();
-                            route
-                        },
-                    );
+                // Put five misses ahead of the only advertised account. They
+                // must not exhaust a five-account generation retry budget.
+                let absent=if available {5} else {1};
+                let names=(0..absent).map(|i|format!("unsupported-{i}")).collect::<Vec<_>>();
+                let preferred=BTreeMap::from([(model.to_string(),names.clone())]);
+                let mut routes=names.iter().map(|name|kiro_route_for_account(name,name)).collect::<Vec<_>>();
+                routes.push(kiro_route_for_account("supported","supported-token"));
+                for route in &mut routes {
+                    route.model_group_preferred_account_names=preferred.clone();
+                }
                 let store = Arc::new(RecordingControlStore::default());
                 let state = super::super::ProviderState::new(
                     store.clone(),
                     Arc::new(StaticMultiKiroRouteStore {
-                        kiro_routes: routes.to_vec(),
+                        kiro_routes: routes,
                     }),
                 );
-                let response = super::super::provider_entry(state, Request::builder().method("POST")
+                let response = super::super::provider_entry(state.clone(), Request::builder().method("POST")
                     .uri("/api/kiro-gateway/v1/messages").header("x-api-key", "valid-secret")
                     .header(header::CONTENT_TYPE,"application/json")
                     .body(Body::from(json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"Hello"}],"stream":stream}).to_string())).expect("request")).await;
@@ -90,6 +90,17 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                         .to_vec(),
                 )
                 .expect("UTF-8");
+                if !available {
+                    // A new request with an entirely cold session still skips
+                    // both negative entries before scheduler admission.
+                    let before=state.kiro_request_scheduler.last_started_snapshot();
+                    let retry=super::super::provider_entry(state,Request::builder().method("POST")
+                        .uri("/api/kiro-gateway/v1/messages").header("x-api-key","valid-secret")
+                        .header(header::CONTENT_TYPE,"application/json")
+                        .body(Body::from(json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"fresh session"}],"stream":stream}).to_string())).expect("retry")).await;
+                    assert_eq!(retry.status(),StatusCode::BAD_REQUEST);
+                    assert_eq!(state.kiro_request_scheduler.last_started_snapshot(),before);
+                }
                 for name in [
                     "KIRO_UPSTREAM_BASE_URL",
                     "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
@@ -98,13 +109,12 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                     std::env::remove_var(name);
                 }
                 server.abort();
-                wait_for_usage_event_count(&store, 1).await;
+                wait_for_usage_event_count(&store, if available {1} else {2}).await;
                 let calls = calls.lock().expect("calls").clone();
                 {
                     let events = store.usage_events.lock().expect("events");
                     let diagnostics: Value = serde_json::from_str(
-                        events
-                            .last()
+                        events.iter().find(|event| event.account_name.as_deref()==Some("supported"))
                             .expect("usage")
                             .routing_diagnostics_json
                             .as_deref()
@@ -117,23 +127,19 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                     let attempts = detail["kiro_cache_routing"]["attempts"]
                         .as_array()
                         .expect("account history");
-                    assert_eq!(attempts.len(), 2);
-                    assert_eq!(attempts[0]["selected_account"], "unsupported");
-                    assert_eq!(attempts[0]["capability"], "not_listed");
-                    assert_eq!(attempts[0]["exit_reason"], "model_not_listed");
-                    assert_eq!(attempts[1]["selected_account"], "supported");
-                    assert_eq!(
-                        attempts[1]["capability"],
-                        if available { "listed" } else { "not_listed" }
-                    );
-                    assert_eq!(
-                        attempts[1]["upstream_model"],
-                        llm_access_kiro::anthropic::converter::map_model(model).expect("model")
-                    );
-                    assert_eq!(
-                        events.last().expect("usage").account_name.as_deref(),
-                        Some("supported")
-                    );
+                    assert_eq!(attempts.len(),absent+1);
+                    for check in &attempts[..absent] {
+                        assert!(check["selected_account"].as_str().expect("account").starts_with("unsupported-"));
+                        assert_eq!(check["capability"],"not_listed");
+                        assert_eq!(check["exit_reason"],"model_not_listed");
+                    }
+                    let last=&attempts[absent];
+                    assert_eq!(last["selected_account"],"supported");
+                    assert_eq!(last["capability"],if available {"listed"} else {"not_listed"});
+                    assert_eq!(last["upstream_model"],llm_access_kiro::anthropic::converter::map_model(model).expect("model"));
+                    if !available {
+                        assert!(events.iter().any(|event|event.routing_diagnostics_json.as_deref().is_some_and(|json|json.contains("kiro_model_cooldown"))));
+                    }
                 }
                 let accounts = store
                     .usage_events

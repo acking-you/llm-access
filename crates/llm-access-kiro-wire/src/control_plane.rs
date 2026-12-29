@@ -4,6 +4,43 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Query parameters for feature discovery. Keep the profile in its header.
+/// Optional includes are repeated query parameters, never a comma-joined list.
+pub fn feature_query<'a>(version: &'a str, include: &[&'a str]) -> Vec<(&'static str, &'a str)> {
+    let mut query = vec![("origin", "AI_EDITOR"), ("version", version)];
+    query.extend(include.iter().map(|value| ("include", *value)));
+    query
+}
+
+/// GET operation for notifications.
+pub const LIST_NOTIFICATIONS: &str = "/List-Notifications";
+/// GET operation for stored preferences.
+pub const GET_USER_PREFERENCE: &str = "/Get-User-Preference";
+/// POST operation for explicit preference patches.
+pub const SET_USER_PREFERENCE: &str = "/Set-User-Preference";
+
+/// Query parameters for the notification feed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationQuery<'a> {
+    /// Active profile.
+    pub profile_arn: &'a str,
+    /// Client origin, when provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'a str>,
+    /// Desktop release version, when provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<&'a str>,
+}
+
+/// Optional settings exposed by a profile.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptInFeatures {
+    /// Employee benefit preference, if present.
+    pub employee_discount: Option<EmployeeDiscount>,
+}
+
 /// Runtime flags. Deliberately discard optional sensitive fields during
 /// decoding.
 #[derive(Deserialize)]
@@ -117,6 +154,12 @@ mod tests {
 
     #[test]
     fn picker_patch_keeps_other_preferences_and_runtime_flags_separate() {
+        assert_eq!(feature_query("1.7.54", &["a", "b"]), [
+            ("origin", "AI_EDITOR"),
+            ("version", "1.7.54"),
+            ("include", "a"),
+            ("include", "b")
+        ]);
         let prefs: UserPreferences = serde_json::from_value(
             json!({"modelPicker":{"hidden":["a"],"order":["b"]},"extra":true}),
         )
