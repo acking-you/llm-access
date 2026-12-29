@@ -6325,7 +6325,8 @@ async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_brandi
     let mut route = static_kiro_route();
     route.policy_fallback_enabled = true;
     route.policy_fallback_model = "claude-opus-4-6".to_string();
-    route.account_request_rpm_limit = 1;
+    // One catalog lookup plus the original inference exhaust both slots.
+    route.account_request_rpm_limit = 2;
     let store = Arc::new(RecordingControlStore::default());
     let route_store: Arc<dyn ProviderRouteStore> = Arc::new(StaticRouteStore {
         kiro_route: route,

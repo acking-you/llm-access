@@ -319,6 +319,12 @@ impl ModerationGate {
         Ok(())
     }
 
+    pub(crate) async fn all_review_categories(&self) -> anyhow::Result<Vec<ModerationCategory>> {
+        let mut categories = self.store.list_moderation_categories().await?;
+        categories.sort_by(|left, right| left.code.cmp(&right.code));
+        Ok(categories)
+    }
+
     /// Load the managed definitions for the category codes attached to one
     /// keyword hit. Review prompts need the operator-authored label,
     /// description, and severity rather than guessing policy semantics from a
@@ -332,9 +338,8 @@ impl ModerationGate {
             return Ok(Vec::new());
         }
         let wanted = codes.iter().map(String::as_str).collect::<HashSet<_>>();
-        let mut categories = self.store.list_moderation_categories().await?;
+        let mut categories = self.all_review_categories().await?;
         categories.retain(|category| wanted.contains(category.code.as_str()));
-        categories.sort_by(|left, right| left.code.cmp(&right.code));
         Ok(categories)
     }
 

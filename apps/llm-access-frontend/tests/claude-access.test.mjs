@@ -3,12 +3,41 @@ import assert from "node:assert/strict";
 import { account, accessPage, now } from "./claude-access.fixture.mjs";
 import {
   allAccounts, applyChecks, compareAccounts, counts, describeAccount, failedRequest, loadInventory,
-  loginLabel, matchesAccount,
+  absenceTime, dayMs, loginLabel, matchesAccount, nextDashboardRead,
 } from "../src/console/claude-access.ts";
 import { accountSends } from "../src/console/usage-chain.ts";
 
 const rows = Array.from({ length: 450 }, (_, i) => account(i));
 const load = (list = rows) => loadInventory(async offset => accessPage(list, offset), new AbortController().signal);
+
+test("a dormant board reads once after the Beijing midnight window, no 30 s polling", () => {
+  const midnight = Date.parse("2026-07-01T00:00:00+08:00");
+  const due = midnight + 1815000;
+  assert.equal(nextDashboardRead(midnight - 1), due);
+  assert.equal(nextDashboardRead(midnight + 60000), due);
+  assert.equal(nextDashboardRead(due - 1), due);
+  assert.equal(nextDashboardRead(due), due + dayMs);
+  assert.equal(nextDashboardRead(due + 30_000), due + dayMs);
+  assert.equal(absenceTime({ first_at_ms: midnight, through_ms: midnight + 179999 }), "2026-07-01 00:00–00:02");
+  assert.equal(absenceTime({ first_at_ms: midnight, through_ms: midnight }), "2026-07-01 00:00:00");
+});
+
+test("daily evidence, historic absence and recovery stay independent of the model cooldown", async () => {
+  const view = await load([account(0), account(1), account(120)]);
+  assert.equal(view.rotation.interval_ms, 11180);
+  assert.ok(view.absenceHistoryAvailable);
+  const filter = status => row => matchesAccount(row, { ...allAccounts, status });
+  const list = view.rows.map(row => describeAccount(row, now + 180001, "latest"));
+  assert.equal(list.filter(filter("everAbsent")).length, 2);
+  assert.equal(list.filter(filter("recovered")).length, 1);
+  assert.equal(list.filter(filter("denied")).length, 1);
+  assert.equal(list[0].stale, false);
+  assert.ok(list[0].canCheck);
+  assert.equal(list[2].access, "absent");
+  assert.equal(describeAccount(view.rows[2], now, "day").access, "unknown");
+  assert.equal(describeAccount(view.rows[2], now - 1, "day").access, "absent");
+  assert.equal([...list].sort(compareAccounts("absence")).at(-1), list[0]);
+});
 
 test("reads all pages and refuses partial, duplicate or changing inventories", async () => {
   const pages = [];
@@ -17,7 +46,7 @@ test("reads all pages and refuses partial, duplicate or changing inventories", a
     return accessPage(rows, offset);
   }, new AbortController().signal);
   assert.deepEqual(pages, [0, 200, 400]);
-  const list = view.rows.map(row => describeAccount(row, now, "current"));
+  const list = view.rows.map(row => describeAccount(row, now, "day"));
   assert.deepEqual(counts(list), { available: 12, limited: 3, absent: 105, skipped: 289, unknown: 41 });
   assert.equal(list.filter(row => row.canCheck).length, 41);
   assert.equal(list.filter(row => matchesAccount(row, { ...allAccounts, status: "enabled" })).length, 251);
@@ -34,14 +63,14 @@ test("stale, empty, unknown, disabled and depleted never prove a loss of Claude"
   const empty = { ...account(1), catalog: { age_ms: 0, claude: [], model_count: 0 } };
   const unknown = { ...account(5), remaining: null, skip_reason: "unknown_balance", catalog: null };
   const view = await load([account(120), empty, unknown, account(256), account(190)]);
-  const list = view.rows.map(row => describeAccount(row, now, "current"));
+  const list = view.rows.map(row => describeAccount(row, now, "day"));
   assert.deepEqual(list.map(r => r.access), ["unknown", "unknown", "skipped", "skipped", "skipped"]);
   assert.deepEqual(list.map(r => r.canCheck), [true, false, false, false, false]);
-  assert.equal(describeAccount(view.rows[0], now - 1, "current").access, "absent");
+  assert.equal(describeAccount(view.rows[0], now - 1, "day").access, "absent");
   const previous = describeAccount(view.rows[0], now, "latest");
   assert.equal(previous.access, "absent");
   assert.ok(previous.stale);
-  assert.equal(describeAccount(view.rows[1], now + 30_000, "current").canCheck, true);
+  assert.equal(describeAccount(view.rows[1], now + 30_000, "day").canCheck, true);
   assert.equal(describeAccount(view.rows[1], now + 30_000, "latest").access, "unknown");
 });
 
@@ -53,8 +82,8 @@ test("a failed scan keeps older evidence and unordered results map only to the s
   ] };
   const changed = applyChecks(view, ["sample-120", "sample-121"], result);
   assert.equal(changed.rows[0].checkedAt, view.rows[0].checkedAt);
-  assert.equal(describeAccount(changed.rows[0], now, "current").access, "unknown");
-  assert.equal(describeAccount(changed.rows[1], now, "current").access, "available");
+  assert.equal(describeAccount(changed.rows[0], now, "day").access, "unknown");
+  assert.equal(describeAccount(changed.rows[1], now, "day").access, "available");
   assert.throws(() => applyChecks(view, ["missing", "sample-121"], result), /不完整/);
 });
 
@@ -63,20 +92,20 @@ test("login, issue, runtime capacity and activity filter independently from Clau
   assert.equal(loginLabel("AWS_Builder-ID", "idc"), "Builder ID");
   assert.equal(loginLabel("aws", "idc"), "AWS");
   const view = await load([account(0), account(1), account(4), account(120), account(256)]);
-  const [first, retry, cooling, reserve, disabled] = view.rows.map(row => describeAccount(row, now, "current"));
+  const [first, retry, cooling, reserve, disabled] = view.rows.map(row => describeAccount(row, now, "day"));
   assert.equal(retry.state, "ready");
   assert.ok(matchesAccount(retry, { ...allAccounts, login: "AWS", access: "available", status: "failed", search: "IDc" }));
   assert.ok(matchesAccount({ ...disabled, issue_kind: "suspended" }, { ...allAccounts, status: "suspended" }));
   assert.ok(matchesAccount({ ...disabled, issue_kind: "auth_401" }, { ...allAccounts, status: "auth_401" }));
   assert.equal(cooling.state, "cooling");
-  assert.equal(describeAccount(cooling, now + 60_000, "current").state, "ready");
-  assert.equal(describeAccount({ ...first, in_flight: 2 }, now, "current").state, "busy");
-  assert.equal(describeAccount({ ...first, rpm: { started: 2, pending: 0, retry_after_ms: 1200 } }, now, "current").state, "rpm");
+  assert.equal(describeAccount(cooling, now + 60_000, "day").state, "ready");
+  assert.equal(describeAccount({ ...first, in_flight: 2 }, now, "day").state, "busy");
+  assert.equal(describeAccount({ ...first, rpm: { started: 2, pending: 0, retry_after_ms: 1200 } }, now, "day").state, "rpm");
   assert.equal(reserve.state, "reserve");
   assert.ok(reserve.canCheck);
   assert.ok(matchesAccount(reserve, { ...allAccounts, status: "blocked" }));
   assert.ok(reserve.active24h);
-  assert.ok(!describeAccount(reserve, now + 86400000, "current").active24h);
+  assert.ok(!describeAccount(reserve, now + 86400000, "day").active24h);
   assert.ok(!disabled.active24h);
   assert.equal([reserve, first, disabled].sort(compareAccounts("recent"))[0], first);
 });

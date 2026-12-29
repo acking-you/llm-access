@@ -13,7 +13,7 @@ pub(crate) async fn list_fallback_services(
     match state.admin_config_store.get_admin_runtime_config().await {
         Ok(config) => (
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"services":config.fallback_services})),
+            Json(json!({"services":config.fallback_services,"liftgate":crate::provider::liftgate::policy()})),
         )
             .into_response(),
         Err(_) => internal_error("Failed to load fallback services").into_response(),
@@ -27,6 +27,9 @@ pub(crate) async fn save_fallback_service(
 ) -> Response {
     if let Err(response) = ensure_admin_access(&headers) {
         return response.into_response();
+    }
+    if crate::provider::liftgate::reserved_url(&service.base_url) {
+        return bad_request("Reserved Liftgate service endpoint").into_response();
     }
     let _guard = config::RUNTIME_CONFIG_UPDATE_LOCK.lock().await;
     let mut config = match state.admin_config_store.get_admin_runtime_config().await {
@@ -54,7 +57,7 @@ pub(crate) async fn save_fallback_service(
     {
         Ok(config) => (
             [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"services":config.fallback_services})),
+            Json(json!({"services":config.fallback_services,"liftgate":crate::provider::liftgate::policy()})),
         )
             .into_response(),
         Err(_) => internal_error("Failed to save fallback service").into_response(),

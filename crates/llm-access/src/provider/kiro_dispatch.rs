@@ -256,6 +256,7 @@ async fn dispatch_kiro_review_fallback(input: KiroReviewFallbackInput<'_>) -> Re
         },
     };
     dispatch_moderation_fallback(ModerationFallbackInput {
+        liftgate: None,
         key: key.clone(),
         provider_type: ProviderType::Kiro,
         endpoint: endpoint.to_string(),
@@ -419,6 +420,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     plan: &KiroPolicyFallbackPlan,
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
+    rpm_limiter: &RpmLimiter,
     cache_simulator: &llm_access_kiro::cache_sim::KiroCacheSimulator,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<Option<KiroPolicyFallbackRequest>, String> {
@@ -477,7 +479,8 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
 
     let upstream_model_id = &conversion.canonical.model;
     let capabilities =
-        resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id).await?;
+        resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id, rpm_limiter)
+            .await?;
     if capabilities.catalog_available && capabilities.model.is_none() {
         return Err(format!(
             "configured Kiro policy fallback model `{upstream_model_id}` unavailable on this \
@@ -1009,6 +1012,10 @@ async fn dispatch_kiro_inner(
         },
         || moderation_text_for_kiro(&payload),
     );
+    let liftgate = automatic
+        .as_ref()
+        .map(|a| a.liftgate.clone())
+        .unwrap_or_default();
     match apply_content_reviews(
         [moderation_screening],
         &moderation_gate,
@@ -1021,12 +1028,13 @@ async fn dispatch_kiro_inner(
     )
     .await
     {
-        ContentGate::Allow {
-            diagnostics: Some(diagnostics),
-        } => merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string()),
-        ContentGate::Allow {
-            diagnostics: None,
-        } => {},
+        ContentGate::Allow { diagnostics, approval } => {
+            liftgate.screened(routes[0].moderation_enabled && !moderation_fallback_hop,
+                approval, diagnostics.as_ref());
+            if let Some(diagnostics) = diagnostics {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            }
+        },
         ContentGate::Block {
             review_id,
             diagnostics,
@@ -1352,6 +1360,7 @@ async fn dispatch_kiro_inner(
         parts
             .extensions
             .insert(super::request_fallback::kiro::GraphAdmitted {
+                liftgate,
                 session: super::request_fallback::KiroRequestSession {
                     identity: resolved_session.clone(),
                     diagnostics: diagnostics["kiro_session"].clone(),
@@ -1584,7 +1593,7 @@ async fn dispatch_kiro_inner(
                 Err(_) => "route_hydration_failed",
                 Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
                     &route,
-                    route_store.as_ref(), Some(&effective_model),
+                    route_store.as_ref(), Some(&effective_model), &rpm_limiter,
                 )
                 .await
                 {
@@ -1940,6 +1949,7 @@ async fn dispatch_kiro_inner(
                 &route,
                 route_store.as_ref(),
                 &upstream_model_id,
+                &rpm_limiter,
             )
             .await
             {
@@ -4033,6 +4043,7 @@ async fn call_kiro_generate_for_route_inner(
         }
         if status == StatusCode::BAD_REQUEST && transient_invalid_model_cooldown(&body).is_some() {
                 super::kiro_capabilities::reject_model(route, model);
+                super::claude_access::observe_rejection(route, route_store, model).await;
                 annotate_selection(usage_meta,serde_json::json!({"runtime_rejection":"INVALID_MODEL_ID","model_cooldown_seconds":180}));
             return Err(failure.with_kind(KiroRouteFailureKind::RetryNext));
         }

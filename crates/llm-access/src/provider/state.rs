@@ -280,6 +280,24 @@ impl ForcedProxyRouteStore {
     }
 }
 impl llm_access_core::store::native::ProviderRouteStore for ForcedProxyRouteStore {
+    async fn update_kiro_claude_history(
+        &self,
+        name: &str,
+        digest: &str,
+        update: llm_access_core::store::KiroClaudeUpdate,
+    ) -> anyhow::Result<bool> {
+        self.inner
+            .update_kiro_claude_history(name, digest, update)
+            .await
+    }
+
+    async fn kiro_claude_history(
+        &self,
+        names: &[String],
+    ) -> anyhow::Result<llm_access_core::store::KiroClaudeHistories> {
+        self.inner.kiro_claude_history(names).await
+    }
+
     async fn resolve_kiro_route(
         &self,
         key: &AuthenticatedKey,

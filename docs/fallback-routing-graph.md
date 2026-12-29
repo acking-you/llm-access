@@ -33,6 +33,28 @@ behavior. Convert a list to a graph for individual permissions.
 The [review pool](kiro-review-pool.md) chooses a classifier. These node
 settings govern the separate decision to forward an original request.
 
+## Protected Liftgate handoff
+
+With the service enabled, operational Kiro routing can try Liftgate Claude
+Code immediately before the first selected Grok target. Weighted, ordered
+and managed selection happens first. The chosen Grok target remains pending.
+Only the fixed local Sonnet service accepts this handoff. It uses the
+corresponding Messages or Responses protocol. The editor shows the policy
+as a read-only step. It cannot be selected as a custom service or probe.
+
+A completed content approval is required. A keyword miss with screening
+enabled invokes a structured content review before the handoff. Disabled
+screening, missing evidence, refusal, timeout or error skips Liftgate. Global
+stops and node-specific review rules still apply. Neither a content rejection
+route nor a Thinking Guard rejection route can use the protected handoff.
+
+Each physical attempt, including one possible pre-output retry on 502, 503
+or 504, consumes a slot in the same rolling 20-start, 60-second budget.
+The configured shared limiter fails closed. A full window skips the service
+without queuing a start. Usage includes the review under `liftgate`, the
+per-attempt reservation under `liftgate_admission` and physical sends in
+`protocol_attempts`. A rejected reservation has no upstream send.
+
 ## Accounting
 
 Each parent request owns one usage record. Attempts retain their provider,

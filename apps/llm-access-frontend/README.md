@@ -68,22 +68,29 @@ Usage. The dashboard covers disabled accounts and accounts outside the review
 pool. Active means enabled. Readiness also considers the credit floor,
 concurrency, pacing, RPM and cooldowns. Individual keys may impose more limits.
 
-The current view counts a usable Claude listing separately from listings
-that require consent or have only cooling models. A complete nonempty catalog
-without Claude establishes absence for 180 seconds. Empty or expired results
-remain unconfirmed. Switch to the latest record to see older observations.
-Catalog evidence and last physical sends are local to this gateway process.
-The 24-hour activity count also includes durable usage rollups. Rollups have
-no HTTP status. The detail view checks matching physical sends in the six most
-recent Usage records returned for that account. A later fallback can have
-its own HTTP result.
+The default view shows the latest confirmed directory for each eligible
+account. Switch to the last 24 hours to exclude older observations.
+A complete, nonempty directory with no Claude entry establishes absence.
+The first known observation remains after recovery. A historical batch shows
+its observation interval in Beijing time. An individual model refusal, an
+empty page, a timeout or a failed lookup cannot establish family-wide loss.
 
-Automatic refresh only reads the private snapshot. Manual verification
-checks missing and expired catalogs in the current selection through each
-account's configured route. It consumes RPM and concurrency without invoking
-a model. Disabled, depleted and unhealthy accounts and unknown balances are
-skipped. A positive balance at or below the reserve can be checked, but the
-reserve still blocks inference. The normal suspension policy remains active.
+The dashboard reads a snapshot when opened, on operator request and once
+after the midnight sweep while left open. Returning to a tab causes no
+network refresh. **读取最新记录** only reads the private snapshot. **强制刷新**
+visits the eligible accounts in the current filter. The detail drawer also
+offers a single-account check. Recent observations are reused for 180
+seconds, or 30 seconds for an empty list. Neither interval starts a timer
+for upstream requests. Each lookup uses that account's configured route,
+RPM limit and concurrency lease. No inference is performed. Accounts with
+unknown or depleted balances, disabled accounts and unhealthy accounts are
+skipped. The reserve floor continues to protect inference.
+
+Directory history survives a restart. The latest on-wire send belongs to the
+current process. Activity over 24 hours also includes durable usage rollups,
+which lack HTTP status. The drawer links only to a matching physical send in
+the six most recent Usage records returned for that account. A new send can
+be visible before the journal is ingested. Use **重新核对** to match it again.
 
 ## Verification
 

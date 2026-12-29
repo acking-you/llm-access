@@ -221,13 +221,15 @@ export function ConsoleApp() {
     };
   }, [sidebarOpen]);
 
+  const dailyDashboard = route === "claude-access";
   useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
     void check();
+    if (dailyDashboard) return () => { cancelled = true; };
     const timer = window.setInterval(() => void check(), 30_000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [connectionOpen]);
+  }, [connectionOpen, dailyDashboard]);
 
   const filteredRoutes = useMemo(() => {
     const normalized = query.trim().toLowerCase();

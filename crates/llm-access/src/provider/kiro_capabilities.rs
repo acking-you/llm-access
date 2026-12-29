@@ -307,7 +307,7 @@ fn deserialize_default_model<'de, D: serde::Deserializer<'de>>(
     Ok(Option::<DefaultModel>::deserialize(deserializer)?.map(|model| model.model_id))
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AvailableModel {
     pub model_id: String,
@@ -378,6 +378,9 @@ struct CatalogEntry {
 
 #[derive(Default)]
 struct CatalogState {
+    // Daily inventories are shared by all keys. An explicit model rejection
+    // has an independent short deadline and overrides a positive listing.
+    daily: bool,
     snapshot: Option<(Instant, ListAvailableModelsResponse)>,
     // Snapshot before removing a runtime-rejected model. Losing just one
     // Claude model does not make this a non-Claude account.
@@ -388,6 +391,9 @@ struct CatalogState {
 
 impl CatalogState {
     fn publish(&mut self, now: Instant, catalog: &ListAvailableModelsResponse) {
+        self.daily = claude_access::rotation::configured() && !catalog.models.is_empty();
+        self.rejected
+            .retain(|_, at| now.saturating_duration_since(*at) < MODEL_COOLDOWN);
         self.listing = claude_access::Listing::from_catalog(catalog);
         self.snapshot = Some((now, catalog.clone()));
     }
@@ -400,7 +406,7 @@ impl CatalogState {
         use llm_access_core::store::kiro_review::Model;
         let (at, catalog) = self.snapshot.as_ref()?;
         let age = now.saturating_duration_since(*at);
-        if age >= MODEL_COOLDOWN {
+        if age >= self.directory_ttl(MODEL_COOLDOWN) {
             return None;
         }
         let models = catalog
@@ -413,6 +419,14 @@ impl CatalogState {
             })
             .collect::<Vec<_>>();
         Some((policy.classify(self.listing.has_claude(), &models), age.as_secs()))
+    }
+
+    fn directory_ttl(&self, otherwise: Duration) -> Duration {
+        if self.daily {
+            claude_access::rotation::INVENTORY_TTL
+        } else {
+            otherwise
+        }
     }
 
     fn availability(&self, model: &str, now: Instant) -> Option<bool> {
@@ -430,7 +444,12 @@ impl CatalogState {
         }
         let (at, catalog) = self.snapshot.as_ref()?;
         let listed = catalog.models.iter().any(|item| item.model_id == model);
-        let ttl = if listed { CAPABILITY_CACHE_TTL } else { MODEL_COOLDOWN };
+        if !listed && self.rejected.contains_key(model) {
+            // One upstream rejection contradicted the directory. Recheck
+            // only on real traffic once its three minutes have elapsed.
+            return None;
+        }
+        let ttl = self.directory_ttl(if listed { CAPABILITY_CACHE_TTL } else { MODEL_COOLDOWN });
         (now.duration_since(*at) < ttl).then_some(listed)
     }
 
@@ -439,7 +458,7 @@ impl CatalogState {
             .retain(|_, at| now.duration_since(*at) < MODEL_COOLDOWN);
         self.rejected.entry(model.to_owned()).or_insert(now);
         // At expiry the rejected model must be rediscovered, even if its
-        // positive cache would otherwise still have two minutes left.
+        // positive directory would otherwise still be fresh.
         if let Some((_, catalog)) = &mut self.snapshot {
             catalog.models.retain(|item| item.model_id != model);
         }
@@ -546,15 +565,17 @@ pub(super) async fn resolve_kiro_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     target: Option<&str>,
+    rpm: &super::RpmLimiter,
 ) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
-    resolve_catalog(route, route_store, target, false).await
+    resolve_catalog(route, route_store, target, false, rpm).await
 }
 
 pub(super) async fn refresh_review_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
+    rpm: &super::RpmLimiter,
 ) -> anyhow::Result<()> {
-    resolve_catalog(route, route_store, None, true).await?;
+    resolve_catalog(route, route_store, None, true, rpm).await?;
     Ok(())
 }
 
@@ -563,6 +584,7 @@ async fn resolve_catalog(
     route_store: &dyn ProviderRouteStore,
     target: Option<&str>,
     review: bool,
+    rpm: &super::RpmLimiter,
 ) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
     if control_plane_isolated() {
         return Ok(None);
@@ -578,10 +600,8 @@ async fn resolve_catalog(
                     at.elapsed()
                         < if catalog.models.is_empty() {
                             EMPTY_CATALOG_TTL
-                        } else if review {
-                            MODEL_COOLDOWN
                         } else {
-                            CAPABILITY_CACHE_TTL
+                            state.directory_ttl(if review { MODEL_COOLDOWN } else { CAPABILITY_CACHE_TTL })
                         }
                 },
             };
@@ -592,13 +612,14 @@ async fn resolve_catalog(
     }
     let catalog = tokio::time::timeout(
         Duration::from_secs(30),
-        fetch_model_catalog(route, route_store, None),
+        fetch_model_catalog(route, route_store, &claude_access::CatalogBudget::new(route, rpm)),
     )
     .await??;
     let mut state = entry.state.lock().expect("catalog state");
     let now = Instant::now();
     state.publish(now, &catalog);
-    if let Some(model) = target.filter(|id| !catalog.models.iter().any(|item| item.model_id == *id))
+    if let Some(model) =
+        target.filter(|id| !state.daily && !catalog.models.iter().any(|item| item.model_id == *id))
     {
         state.reject(model, now);
     }
@@ -619,7 +640,12 @@ pub(crate) async fn fetch_kiro_model_catalog_for_sync(
         .context("Kiro catalog account busy or cooling down")?;
     let entry = catalog_entry(route);
     let _refresh = entry.refresh.lock().await;
-    let catalog = fetch_model_catalog(route, route_store, None).await?;
+    let catalog = fetch_model_catalog(
+        route,
+        route_store,
+        &claude_access::CatalogBudget::new(route, &provider.rpm_limiter),
+    )
+    .await?;
     entry
         .state
         .lock()
@@ -640,6 +666,7 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     model_id: &str,
+    rpm: &super::RpmLimiter,
 ) -> Result<KiroRuntimeCapabilities, String> {
     let cache_key = format!("{}\0{model_id}", catalog_key(route));
     let unavailable = || KiroRuntimeCapabilities {
@@ -659,7 +686,14 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
         }
     }
     // Fetch the catalog first. A miss requires no feature or inference call.
-    let result = resolve_kiro_model_catalog(route, route_store, Some(model_id)).await;
+    let result = resolve_kiro_model_catalog(route, route_store, Some(model_id), rpm).await;
+    if result
+        .as_ref()
+        .is_err_and(|err| err.is::<claude_access::Limited>())
+    {
+        // Quota exhaustion is neither a capability result nor a health signal.
+        return Err("Kiro catalog rate limit".to_string());
+    }
     let result = match result {
         Ok(catalog) => {
             if model_available(route,model_id)==Some(false) {
@@ -773,6 +807,73 @@ fn feature_gate(env: &str, remote: Option<bool>, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// A client listing models must not cause a full inventory refresh. Only use
+/// the key's routed identities. These observations are for display; inference
+/// still checks a cold target and respects separate runtime rejections.
+async fn observed_models(
+    routes: &[ProviderKiroRoute],
+    store: &dyn ProviderRouteStore,
+) -> anyhow::Result<Vec<ListAvailableModelsResponse>> {
+    let mut catalogs = Vec::new();
+    let mut missing = Vec::new();
+    for route in routes {
+        let snapshot = MODEL_CATALOG_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&catalog_key(route)).cloned())
+            .and_then(|entry| {
+                entry
+                    .state
+                    .lock()
+                    .ok()?
+                    .snapshot
+                    .as_ref()
+                    .map(|(_, c)| c.clone())
+            });
+        if let Some(catalog) = snapshot.filter(|c| !c.models.is_empty()) {
+            catalogs.push(catalog);
+        } else {
+            missing.push(route);
+        }
+    }
+    for batch in missing.chunks(200) {
+        let names = batch
+            .iter()
+            .map(|r| r.account_name.clone())
+            .collect::<Vec<_>>();
+        let mut history = store.kiro_claude_history(&names).await?;
+        for route in batch {
+            let key = (
+                route.account_name.clone(),
+                claude_access::identity_digest(&route.routing_identity),
+            );
+            let Some(observation) = history.remove(&key).and_then(|h| h.latest) else { continue };
+            // Projected historical imports describe Claude, not every
+            // non-Claude model. Never treat them as full public catalogs.
+            if observation.listed.len() != observation.model_count {
+                continue;
+            }
+            let mut models = Vec::new();
+            for model_id in observation.listed {
+                if observation.claude.get(&model_id) == Some(&false) {
+                    continue;
+                }
+                models.push(AvailableModel {
+                    model_id,
+                    ..Default::default()
+                });
+            }
+            if !models.is_empty() {
+                catalogs.push(ListAvailableModelsResponse {
+                    models,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    Ok(catalogs)
+}
+
 /// Lists models visible to this key's routed accounts. Managed aliases retain
 /// their own names/prompts while capabilities come from the upstream target.
 pub(super) async fn public_models(
@@ -792,8 +893,14 @@ pub(super) async fn public_models(
     let mut seen = std::collections::HashSet::new();
     let routes = routes
         .into_iter()
-        .filter(|route| seen.insert(route.routing_identity.clone()));
-    let mut catalogs = futures_util::stream::iter(routes)
+        .filter(|route| seen.insert(route.routing_identity.clone())).collect::<Vec<_>>();
+    let nightly = claude_access::rotation::configured();
+    let recorded = if nightly {
+        observed_models(&routes, deps.route_store.as_ref()).await?
+    } else {
+        Vec::new()
+    };
+    let mut catalogs = futures_util::stream::iter(routes.into_iter().filter(move |_| !nightly))
         .map(|route| async move {
             let Some(_lease) = discovery_lease(&deps.kiro_request_scheduler,&route) else {
                 let entry=catalog_entry(&route);
@@ -806,12 +913,13 @@ pub(super) async fn public_models(
             )
             .await
             .map_err(|_| anyhow::anyhow!("model discovery route could not be hydrated"))?;
-            resolve_kiro_model_catalog(&route, deps.route_store.as_ref(), None).await
+            resolve_kiro_model_catalog(&route, deps.route_store.as_ref(), None, &deps.rpm_limiter).await
         })
-        .buffer_unordered(4);
+        .buffer_unordered(4)
+        .chain(futures_util::stream::iter(recorded.into_iter().map(|c| Ok(Some(c)))));
     let mut models = std::collections::BTreeMap::new();
     let mut defaults = std::collections::BTreeSet::new();
-    let mut isolated_runtime = false;
+    let mut isolated_runtime = nightly;
     let mut error = None;
     while let Some(catalog) = catalogs.next().await {
         let catalog = match catalog {
@@ -983,7 +1091,7 @@ fn cache_capability_result(
 async fn fetch_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
-    budget: Option<&claude_access::CatalogBudget<'_>>,
+    budget: &claude_access::CatalogBudget<'_>,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
     let endpoint = control_plane_base_url(context.auth.effective_api_region());
@@ -1007,7 +1115,7 @@ async fn fetch_model_catalog(
         }
         let url = format!("{endpoint}/List-Available-Models");
         let response =
-            match send_list_available_models(&client, &url, &query, &context.access_token, &context.auth, budget).await {
+            match send_list_available_models(&client, &url, &query, &context.access_token, &context.auth, Some(budget)).await {
                 Err(err) if err.is::<super::kiro_suspension::Denied>() => {
                     return Err(super::kiro_suspension::disable(route, route_store, Some(&context.access_token)).await.into());
                 },
@@ -1026,6 +1134,9 @@ async fn fetch_model_catalog(
         }
         next_token = page.next_token.filter(|token| !token.is_empty());
         if next_token.is_none() {
+            // Only a finished pagination sequence is evidence. Observe the raw
+            // listing before runtime model rejection can remove entries.
+            claude_access::observe(route, route_store, &catalog).await;
             return Ok(catalog);
         }
     }
@@ -1052,6 +1163,7 @@ async fn send_list_available_models(
             auth,
             attempt,
         )?;
+        claude_access::rotation::pace().await;
         if let Some(budget) = budget {
             budget.start()?;
         }
@@ -1630,6 +1742,32 @@ mod stable_catalog_tests {
             .0
             .models
             .is_empty());
+    }
+
+    #[test]
+    fn daily_catalog_does_not_rotate_on_ordinary_traffic_or_hide_a_runtime_rejection() {
+        let now = Instant::now();
+        let mut state = CatalogState::default();
+        let catalog = serde_json::from_value(
+            serde_json::json!({"models":[{"modelId":"glm-5"},{"modelId":"other"}]}),
+        )
+        .expect("complete daily directory");
+        state.publish(now, &catalog);
+        state.daily = true;
+        let later = now + Duration::from_secs(12 * 3600);
+        assert_eq!(state.availability("glm-5", later), Some(true));
+        assert_eq!(state.availability("claude-opus-4-8", later), Some(false));
+        assert!(state
+            .review_membership(later, &Default::default())
+            .is_some());
+        state.reject("glm-5", later);
+        assert_eq!(state.availability("glm-5", later + Duration::from_secs(179)), Some(false));
+        assert_eq!(state.availability("glm-5", later + super::MODEL_COOLDOWN), None);
+        assert_eq!(state.availability("other", later + super::MODEL_COOLDOWN), Some(true));
+        assert_eq!(
+            state.availability("other", now + super::claude_access::rotation::INVENTORY_TTL),
+            None
+        );
     }
 
     #[test]

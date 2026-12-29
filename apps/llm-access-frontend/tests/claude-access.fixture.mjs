@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 export const now = Date.now();
+const midnight = Math.floor((now + 8 * 3600000) / 86400000 + 1) * 86400000 - 8 * 3600000;
 export function account(index) {
   const active = index < 251;
   const funded = index < 161;
@@ -24,8 +25,12 @@ export function account(index) {
     pacing_ms: 0, account_cooldown_ms: index === 4 ? 60_000 : 0, proxy_cooldown_ms: 0,
     last_metered: index < 125 ? { model: "glm-5", last_used_at_ms: now - (index + 1) * 80_000 } : null,
     last_request: index < 6 ? request : null,
+    first_claude_absence: index === 1 || (index >= 15 && index <= 120)
+      ? { first_at_ms: now - 2 * 86400000, through_ms: now - 2 * 86400000 + 120000, source: "archive" } : null,
+    last_claude_denial: index === 1 ? { model: "claude-opus-5.5", at_ms: now - 2 * 86400000 } : null,
+    next_catalog_check_at_ms: funded ? midnight + 11180 * index : null,
     catalog: index > 120 ? null : {
-      age_ms: index === 120 ? 180000 : 21000, model_count: 11,
+      age_ms: index === 120 ? 86400000 : 21000, model_count: 11,
       claude: available ? [{ id: "claude-opus-5.5", condition: "available" }, { id: "claude-sonnet-4.6", condition: "cooldown" }]
         : limited ? [{ id: "claude-opus-5.5", condition: "consent" }] : [],
     },
@@ -34,14 +39,22 @@ export function account(index) {
 
 export function accessPage(rows, offset, limit = 200) {
   return { accounts: rows.slice(offset, offset + limit), total: rows.length, offset, has_more: offset + limit < rows.length,
+    absence_history_available: true,
+    rotation: { enabled: true, window_seconds: 1800, eligible: 161, interval_ms: 11180, inventory_stale: false,
+      window_start_ms: midnight, refreshed: 161, failed: 0, skipped: 0 },
     generated_at: now, catalog_ttl_seconds: 180, empty_ttl_seconds: 30, history_available: true, batch_size: 12 };
 }
 
 export function boardFixture() {
   const rows = Array.from({ length: 450 }, (_, i) => account(i));
   const checks = [];
+  const reads = [];
+  let clock = now;
   function respond(url, body) {
-    if (!url.pathname.endsWith("/refresh")) return accessPage(rows, Number(url.searchParams.get("offset")));
+    if (!url.pathname.endsWith("/refresh")) {
+      reads.push(Number(url.searchParams.get("offset")));
+      return { ...accessPage(rows, reads.at(-1)), generated_at: clock };
+    }
     const names = JSON.parse(body).accounts;
     assert.ok(names.length > 0 && names.length <= 12);
     checks.push(...names);
@@ -54,7 +67,7 @@ export function boardFixture() {
     });
     return { generated_at: now, results: results.reverse() };
   }
-  return { checks, respond };
+  return { reads, checks, respond, setClock: time => { clock = time; } };
 }
 
 export async function verifyBoard(page, address, fixture, shot) {
@@ -65,13 +78,27 @@ export async function verifyBoard(page, address, fixture, shot) {
   assert.equal(await grid.count(), 450);
   assert.equal(await table.locator("tbody tr").count(), 24);
   assert.equal(fixture.checks.length, 0);
+  await page.getByText("每日 00:00–00:30").waitFor();
+  assert.equal(await page.getByText(/自动刷新 30s/).count(), 0);
+  assert.deepEqual(fixture.reads, [0, 200, 400]);
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await shot("accounts");
+  assert.equal(fixture.reads.length, 3);
+  await page.getByRole("button", { name: "读取最新记录" }).click();
+  await page.waitForFunction(() => !document.querySelector(".ka-page .spin"));
+  assert.deepEqual(fixture.reads, [0, 200, 400, 0, 200, 400]);
+  assert.equal(fixture.checks.length, 0);
   await grid.first().focus();
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog", { name: "账号详情" });
   await dialog.getByText("sample-001", { exact: true }).waitFor();
   await dialog.getByText("HTTP 429").waitFor();
+  await dialog.getByText("首次发现无 Claude").waitFor();
+  await dialog.getByText(/最近单模型拒绝/).waitFor();
+  await dialog.getByText("下次预计核验").waitFor();
+  await dialog.getByText("未匹配 Usage · 重新核对").waitFor();
+  assert.equal(await dialog.locator('a[href*="usage_id=demo-chain"]').count(), 0);
   await shot("account-detail");
   await page.keyboard.press("Escape");
   await page.locator(".ka-totals").getByRole("button", { name: /有 Claude/ }).click();
@@ -82,16 +109,16 @@ export async function verifyBoard(page, address, fixture, shot) {
   await page.getByLabel("账号状态", { exact: true }).selectOption("failed");
   assert.equal(await table.locator("tbody tr").count(), 1);
   await page.getByRole("button", { name: "重置", exact: true }).click();
-  await page.getByRole("button", { name: "最近记录", exact: true }).click();
+  await page.getByRole("button", { name: "最近核验", exact: true }).click();
   assert.equal(await page.locator(".ka-matrix .ka-stale").count(), 1);
-  await page.getByRole("button", { name: "当前有效", exact: true }).click();
+  await page.getByRole("button", { name: "24h 内", exact: true }).click();
   await page.getByLabel("搜索账号", { exact: true }).fill("sample-12");
-  await page.getByRole("button", { name: "核验目录 (10)" }).click();
+  await page.getByRole("button", { name: "强制刷新 (10)" }).click();
   await page.getByText("核验结束 10 / 10").waitFor();
   assert.equal(fixture.checks.length, 10);
   assert.ok(fixture.checks.every(name => name.startsWith("sample-12")));
   await page.getByRole("button", { name: "重置", exact: true }).click();
-  await page.getByRole("button", { name: "核验目录 (31)" }).click();
+  await page.getByRole("button", { name: "强制刷新 (31)" }).click();
   await page.getByText("核验结束 31 / 31").waitFor();
   assert.equal(new Set(fixture.checks).size, 41);
   assert.equal(fixture.checks.length, 41);
@@ -108,4 +135,33 @@ export async function verifyNarrowBoard(page, address, shot) {
   await page.getByRole("dialog", { name: "账号详情" }).waitFor();
   await shot("mobile-account-detail");
   await page.keyboard.press("Escape");
+}
+
+export async function verifyIdleBoard(browser, address, fixture) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  const noon = Date.parse("2026-07-03T12:00:00+08:00");
+  const from = fixture.reads.length;
+  const checks = fixture.checks.length;
+  fixture.setClock(noon);
+  try {
+    await page.clock.install({ time: new Date(noon) });
+    await page.goto(address + "/kiro/claude-access");
+    await page.locator(".ka-matrix button").nth(449).waitFor();
+    await page.clock.fastForward(11 * 3600000);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.clock.fastForward(3600000 + 25 * 60000);
+    assert.deepEqual(fixture.reads.slice(from), [0, 200, 400]);
+    fixture.setClock(noon + 13 * 3600000);
+    const completed = page.waitForResponse(response => response.url().includes("claude-access?limit=200&offset=400"));
+    await page.clock.fastForward(35 * 60000);
+    await completed;
+    await page.waitForFunction(() => !document.querySelector(".ka-page .spin"));
+    await page.clock.fastForward(12 * 3600000);
+    assert.deepEqual(fixture.reads.slice(from), [0, 200, 400, 0, 200, 400]);
+    assert.equal(fixture.checks.length, checks);
+  } finally {
+    fixture.setClock(now);
+    await page.close();
+  }
 }

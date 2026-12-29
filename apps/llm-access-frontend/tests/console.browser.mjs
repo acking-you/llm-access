@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { boardFixture, verifyBoard, verifyNarrowBoard } from "./claude-access.fixture.mjs";
+import { boardFixture, verifyBoard, verifyIdleBoard, verifyNarrowBoard } from "./claude-access.fixture.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
 
 const key = {
@@ -93,7 +93,8 @@ const peer = createServer(async (req, res) => {
   if (path.endsWith("/review-keys")) result = { selected: { id: "review", name: "内部审核", review_opencode_key_id: null } };
   if (path.endsWith("/keys")) result = { total: 1, keys: [key] };
   if (path.endsWith("/keys/kiro-team")) result = Object.assign(key, JSON.parse(body));
-  if (path.endsWith("/fallback-services")) result = { services: [] };
+  if (path.endsWith("/fallback-services")) result = { services: [],
+    liftgate: { enabled: true, rpm: 20, window_seconds: 60, model: "claude-sonnet-5-5" } };
   if (path.endsWith("/loop")) result = { enabled: true, interval_seconds: 60, batch_limit: 20 };
   if (path.endsWith("/runs") || path.endsWith("/model-profiles")) result = [];
   if (path.endsWith("/keywords")) result = { keywords: [], stats: { loaded: true, keyword_count: 186, banned_session_count: 1, blocked_requests_total: 203, allowlist_keyword_count: 9 } };
@@ -155,6 +156,7 @@ try {
   await page.getByText("循环运行中").waitFor();
   await shot("ai");
   await page.goto(address + "/policy/fallback");
+  await page.getByText(/所有 Key、协议与重试共享每 60 秒 20 次上限/).waitFor();
   await page.locator(".route-record").click();
   await page.getByLabel("请求模型", { exact: true }).fill("claude-sonnet-4-6");
   await page.getByText("已启用", { exact: true }).first().waitFor();
@@ -223,6 +225,7 @@ try {
   await reviews.nth(1).evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await shot("mobile-pool-usage");
   await page.goto(address + "/policy/fallback");
+  await page.getByText(/所有 Key、协议与重试共享每 60 秒 20 次上限/).waitFor();
   await page.locator(".route-record").click();
   await page.getByLabel("请求模型", { exact: true }).waitFor();
   await shot("mobile-fallback");
@@ -239,6 +242,7 @@ try {
   await history.getByText("kiro-beta").waitFor();
   await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await shot("mobile-usage-chain");
+  await verifyIdleBoard(browser, address, board);
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

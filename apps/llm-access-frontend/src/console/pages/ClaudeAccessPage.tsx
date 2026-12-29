@@ -4,7 +4,7 @@ import { ErrorNotice, LoadingBlock, PageHeader, Pager, Panel } from "../componen
 import { formatTime } from "../model";
 import {
   type Access, type AccountView, type Activity, type Check, type Evidence, type Filters, type Order,
-  accessLabels, allAccounts, checkLabels, compareAccounts, describeAccount, failedRequest, matchesAccount, orders, stateLabels,
+  absenceTime, accessLabels, allAccounts, checkLabels, compareAccounts, describeAccount, failedRequest, matchesAccount, orders, stateLabels,
 } from "../claude-access";
 import { type Progress, useClaudeAccess } from "../use-claude-access";
 import { AccountDetail, ago, balance, LoginIcon, requestLabel, statusLabel } from "./ClaudeAccountDetail";
@@ -15,6 +15,7 @@ const pageSize = 24;
 const statusOptions: Record<Activity, string> = {
   all: "全部状态", enabled: "Active · 已启用", last24h: "24h 活跃", inFlight: "并发占用中",
   failed: "最近请求异常", unseen: "无请求记录", blocked: "已启用但未就绪",
+  everAbsent: "曾发现无 Claude", recovered: "已恢复 Claude", denied: "单模型被拒绝",
   auth_401: "认证失败", suspended: "上游暂停", ...stateLabels,
 };
 
@@ -46,13 +47,16 @@ function Recent({ row, now }: { row: AccountView; now: number }) {
 
 function AccessCell({ row, now, outcome }: { row: AccountView; now: number; outcome?: Check["outcome"] }) {
   const listed = row.catalog?.claude.length ?? 0;
+  const first = row.first_claude_absence;
   const note = outcome && outcome !== "cached" && outcome !== "refreshed" ? checkLabels[outcome] :
-    row.stale ? "已过期 · " + ago(row.checkedAt, now) :
+    row.stale ? "上次核验 · " + ago(row.checkedAt, now) :
     row.catalog ? (row.catalog.model_count ? (listed ? listed + " 款" : row.catalog.model_count + " 款其他模型") : "空目录") + " · " + ago(row.checkedAt, now) :
     row.skip_reason ? stateLabels[row.skip_reason] : "暂无目录";
   return <>
     <span className={"ka-tag ka-" + row.access}>{accessLabels[row.access]}</span>
     <small title={row.checkedAt ? "目录时间 " + formatTime(row.checkedAt) : note}>{note}</small>
+    {first && <small className="ka-first" title={"北京时间首次发现缺失 " + absenceTime(first)}>首次缺失 {absenceTime(first, true)}</small>}
+    {row.last_claude_denial && !first && <small title={row.last_claude_denial.model}>曾拒绝单个模型</small>}
   </>;
 }
 
@@ -77,8 +81,8 @@ function AccountsTable({ rows, now, select, progress }: {
 }
 
 export default function ClaudeAccessPage() {
-  const { view, error, busy, read, check, stop, dismiss, progress, now, automatic, setAutomatic } = useClaudeAccess();
-  const [evidence, setEvidence] = useState<Evidence>("current");
+  const { view, error, busy, read, check, stop, dismiss, progress, now } = useClaudeAccess();
+  const [evidence, setEvidence] = useState<Evidence>("latest");
   const [filters, setFilters] = useState<Filters>(allAccounts);
   const [order, setOrder] = useState<Order>("access");
   const [offset, setOffset] = useState(0);
@@ -100,19 +104,29 @@ export default function ClaudeAccessPage() {
     <PageHeader eyebrow="KIRO · ACCOUNTS" title="账号看板"
       description="查看全量账号的 Claude 权限、登录方式和最近请求。"
       actions={<>
-        <label className="ka-auto"><input type="checkbox" checked={automatic} onChange={e => setAutomatic(e.target.checked)} />自动刷新 30s</label>
-        <button disabled={!!busy} onClick={() => void read()}><RefreshCw size={14} className={busy === "read" ? "spin" : ""} />刷新</button>
+        <button disabled={!!busy} title="读取最新记录，不向上游发起核验" onClick={() => void read()}>
+          <RefreshCw size={14} className={busy === "read" ? "spin" : ""} />读取最新记录</button>
         {checking ? <button onClick={stop}><Square size={14} />停止核验</button> :
           <button className="primary" disabled={!!busy || !pending} onClick={() => void check(filtered)}
-            title="仅核验筛选范围内缺失或过期的目录，沿用各账号代理和请求限额，不调用付费模型。">
-            <ListChecks size={16} />核验目录{view && " (" + pending + ")"}</button>}
+            title="立即核验筛选内可查询的账号，沿用各账号代理、冷却和请求限额，不调用付费模型。">
+            <ListChecks size={16} />强制刷新{view && " (" + pending + ")"}</button>}
       </>} />
     {error && <ErrorNotice error={error} onRetry={() => void read()} />}
     {progress && <ScanResult progress={progress} running={checking} dismiss={dismiss} />}
     {!view && !error && <LoadingBlock label="正在读取账号和用量快照" />}
     {view && <>
       {!view.historyAvailable && <div className="ka-warning">部分计量记录暂不可用，近期活跃统计可能偏低。</div>}
-      {evidence === "latest" && <div className="ka-warning">最近记录包含已过期的目录，统计仅代表各账号上一次核验结果。</div>}
+      {!view.absenceHistoryAvailable && <div className="ka-warning">权限历史暂不可用，首次缺失时间可能不完整。</div>}
+      {view.rotation?.inventory_stale && <div className="ka-warning">夜间核验暂时无法读取账号列表，已保留上次记录。</div>}
+      <div className="ka-schedule">
+        {view.rotation?.enabled ? <>
+          <strong>每日 00:00–00:30</strong>
+          <span>北京时间 · {view.rotation.eligible} 个账号错峰核验{view.rotation.interval_ms > 0 && " · 约每 " + (view.rotation.interval_ms / 1000).toFixed(1) + " 秒一个"}</span>
+          {view.rotation.refreshed + view.rotation.failed + view.rotation.skipped > 0 &&
+            <span>本轮成功 {view.rotation.refreshed} · 跳过 {view.rotation.skipped} · 失败 {view.rotation.failed}</span>}
+        </> : <strong>夜间自动核验未开启</strong>}
+        <span>日常请求同步记录权限变化</span>
+      </div>
       <Totals rows={rows} filters={filters} change={change} />
       <div className="ka-distribution">
         <Distribution rows={rows} filters={filters} change={change} matching={matching} select={select}
@@ -148,7 +162,8 @@ export default function ClaudeAccessPage() {
       </Panel>
       <div className="ka-notes">
         <p>24h 活跃按最近实际发送或历史计量统计。Active 表示账号已启用，余额、并发与冷却可能影响调度。点击账号可查看最近请求和 Usage。</p>
-        <p>目录有效期 {view.ttl} 秒，空目录 {view.emptyTtl} 秒后可重查。只有非空目录可判定权限。核验仅查询筛选范围内的过期或缺失目录，使用账号代理和 RPM 配额，跳过已禁用、积分耗尽、余额未知或状态异常的账号。</p>
+        <p>页面只在打开、每晚核验结束后或手动操作时读取快照。强制刷新只查筛选内的模型目录，沿用账号代理和 RPM 配额，跳过已禁用、积分耗尽、余额未知或状态异常的账号。</p>
+        <p>同一目录 {view.ttl} 秒内复用，空目录 {view.emptyTtl} 秒后可手动重查。只有完整、非空的目录才能确认无 Claude。首次缺失表示最早的观测时间，历史批次只保留核验区间。</p>
       </div>
       {current && <AccountDetail key={current.name} row={current} busy={!!busy} now={now} history={view.historyAvailable}
         close={() => select(null)} check={() => { select(null); void check([current]); }} />}

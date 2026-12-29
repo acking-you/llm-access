@@ -5,6 +5,8 @@ const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 struct Chain {
+    handoff: Option<protected::Handoff>,
+    inserted: bool,
     continue_after_stream_failure: bool,
     node_attempt: u8,
     managed_index: usize,
@@ -70,6 +72,8 @@ impl Chain {
             .collect()
         });
         Self {
+            handoff: None,
+            inserted: false,
             continue_after_stream_failure,
             node_attempt: 0,
             managed_index: 0,
@@ -116,6 +120,7 @@ impl Chain {
     fn has_next(&self) -> bool {
         !self.terminated
             && (self.retry_at.is_some()
+                || self.handoff.is_some()
                 || self.next_managed_route
                 || self.next_index < self.targets.len())
     }
@@ -147,6 +152,11 @@ impl Chain {
         if let Some(at) = retry {
             tokio::time::sleep_until(at).await;
             self.node_attempt += 1;
+        } else if self.handoff.take().is_some() {
+            // Resume exactly the Grok route already selected before the
+            // handoff. No second draw and no inherited retry or time budget.
+            self.node_attempt = 0;
+            self.node_started = tokio::time::Instant::now();
         } else if std::mem::take(&mut self.next_managed_route) {
             self.managed_index += 1;
             self.node_attempt = 0;
@@ -161,13 +171,28 @@ impl Chain {
                 &mut self.targets[self.active_index],
             );
         }
-        let resolved = &self.targets[self.active_index];
+        if retry.is_none() && !self.inserted && self.input.liftgate.is_some() {
+            let resolved = &self.targets[self.active_index];
+            let target = resolved
+                .managed_routes
+                .get(self.managed_index)
+                .map_or(&resolved.target, |r| &r.target);
+            if protected::is_grok(&target.model) {
+                self.handoff = protected::before_grok(&mut self.input).await;
+                self.inserted = self.handoff.is_some();
+                self.node_started = tokio::time::Instant::now();
+            }
+        }
+        let resolved = self
+            .handoff
+            .as_ref()
+            .map_or(&self.targets[self.active_index], |h| &h.target);
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
         let mut input = self.input.clone();
         input.usage_meta.protocol_trace =
             input.usage_meta.protocol_trace.at(self.executed_attempts);
-        let mut node = self.targets[self.active_index].node.clone();
+        let mut node = resolved.node.clone();
         if let Some(node) = &mut node {
             node.deadline = node
                 .policy
@@ -252,8 +277,8 @@ impl Chain {
             &mut input.usage_meta,
             &json!({
                 "moderation_fallback_chain": {
-                    "attempt": self.active_index + 1,
-                    "target_count": self.targets.len(),
+                    "attempt": self.active_index + 1 + usize::from(self.inserted && self.handoff.is_none()),
+                    "target_count": self.targets.len() + usize::from(self.inserted),
                     "account_model_chain": std::iter::once(target.model.clone()).chain(input.config.additional_targets.iter().map(|target| target.model.clone())).collect::<Vec<_>>(),
                     "previous_attempts": self.failures,
                     "buffer_text_until_tool_or_terminal": false,
@@ -265,7 +290,7 @@ impl Chain {
             .to_string(),
         );
         self.trace = Some(trace.clone());
-            dispatch_fallback_attempt(input, trace).await
+        dispatch_fallback_attempt(input, trace, self.handoff.as_ref().map(|h| &h.approved)).await
     }
 
     fn failed(
@@ -275,7 +300,10 @@ impl Chain {
         retry_after: Option<Duration>,
         retry_vetoed: bool,
     ) {
-        let resolved = &self.targets[self.active_index];
+        let resolved = self
+            .handoff
+            .as_ref()
+            .map_or(&self.targets[self.active_index], |h| &h.target);
         let managed_route = resolved.managed_routes.get(self.managed_index);
         let target = managed_route.map_or(&resolved.target, |route| &route.target);
         let trace = self.trace.as_ref().expect("attempt has trace");
@@ -283,7 +311,7 @@ impl Chain {
             self.last_compatible_failure = Some((status, trace.source_usage_event_id.clone()));
         }
         self.failures.push(json!({
-            "attempt": self.active_index + 1,
+            "attempt": self.active_index + 1 + usize::from(self.inserted && self.handoff.is_none()),
             "provider_type": target.provider_type,
             "model": target.model,
             "status_code": status,
@@ -292,7 +320,7 @@ impl Chain {
             "error": message.chars().take(2048).collect::<String>(),
             "source_usage_event_id": trace.source_usage_event_id,
             "provider_usage_event_id": trace.cursor_usage_event_id,
-            "node_id": self.targets[self.active_index].node.as_ref().map(|node| &node.node_id),
+            "node_id": resolved.node.as_ref().map(|node| &node.node_id),
             "node_attempt": self.node_attempt + 1,
             "managed_route_id": managed_route.map(|route| &route.id),
         }));
@@ -305,7 +333,7 @@ impl Chain {
             }
             return;
         }
-        if let Some(node) = &self.targets[self.active_index].node {
+        if let Some(node) = &resolved.node {
             let policy = &node.policy;
             if !retry_vetoed
                 && policy.retry_statuses.contains(&status)
@@ -617,6 +645,7 @@ mod tests {
             ModerationFallbackConfig::for_key(&AdminRuntimeConfig::default(), &key, "model-0");
         let limiter = Arc::new(crate::provider::RequestLimiter::default());
         ModerationFallbackInput {
+            liftgate: None,
             key,
             config,
             provider_type: ProviderType::Opencode,
@@ -1042,6 +1071,7 @@ mod tests {
             key.fallback.first_output_timeout_seconds = Some(1);
         }
         let response = dispatch(ModerationFallbackInput {
+            liftgate: None,
             key,
             provider_type: if responses { ProviderType::Opencode } else { ProviderType::Kiro },
             endpoint: endpoint.into(),

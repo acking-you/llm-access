@@ -131,7 +131,7 @@ async fn discover_one(
         if !funded_route(&hydrated) {
             return false;
         }
-        refresh_review_catalog(&hydrated, deps.route_store.as_ref())
+        refresh_review_catalog(&hydrated, deps.route_store.as_ref(), &deps.rpm_limiter)
             .await
             .is_ok()
     };
@@ -161,7 +161,11 @@ fn evaluate(
 ) -> (Summary, Vec<Account>) {
     let mut summary = Summary {
         candidates: routes.len(),
-        catalog_ttl_seconds: super::kiro_capabilities::MODEL_COOLDOWN.as_secs(),
+        catalog_ttl_seconds: if super::claude_access::rotation::configured() {
+            super::claude_access::rotation::INVENTORY_TTL.as_secs()
+        } else {
+            super::kiro_capabilities::MODEL_COOLDOWN.as_secs()
+        },
         ..Default::default()
     };
     let scheduler = &deps.kiro_request_scheduler;

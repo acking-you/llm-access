@@ -38,6 +38,7 @@ mod usage;
 
 #[derive(Clone)]
 pub(crate) struct AutomaticRequest {
+    pub(super) liftgate: super::liftgate::Turn,
     pub(super) protocol_trace: super::upstream_protocol::Trace,
     pub chain: UsageRequestChain,
     pub trigger: &'static str,
@@ -291,10 +292,11 @@ async fn dispatch_proxy(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    let mut ids: Vec<_> = (0..=key.fallback.graph.as_ref().map_or_else(
+    let capacity = key.fallback.graph.as_ref().map_or_else(
         || key.fallback.targets.len().clamp(1, 8),
         |graph| graph.attempt_capacity(),
-    ))
+    ) + super::liftgate::extra_attempts();
+    let mut ids: Vec<_> = (0..=capacity)
         .map(|index| format!("llm-usage-{id}-{index}"))
         .collect();
     if let Some(root) = super::request_usage::current_id() {
@@ -346,6 +348,7 @@ async fn dispatch_proxy(
     let completion = usage::Completion::new(journal.clone());
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
+        liftgate: parts.extensions.get::<kiro::GraphAdmitted>().map(|entry| entry.liftgate.clone()).unwrap_or_default(),
         protocol_trace: journal.protocol_trace.clone(),
         chain,
         trigger: "kiro_primary_error",

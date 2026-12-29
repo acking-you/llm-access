@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Save } from "lucide-react";
+import { withLiftgate } from "../liftgate";
 import { gatewayApi } from "../gateway-api";
 import { ErrorNotice, PageHeader, Pager, Pill, Toolbar } from "../components";
 import { KiroFallbackEditor } from "../key-fallback";
@@ -9,7 +10,7 @@ import { useConsoleLoad } from "../use-console-load";
 
 const limit = 20;
 
-function Preview({ value }: { value: JsonObject }) {
+function Preview({ value, protectedRoute }: { value: JsonObject; protectedRoute: boolean }) {
   const [model, setModel] = useState("");
   const graph = useMemo(() => graphFromConfig(value), [value]);
   return <section className="ops-card">
@@ -23,7 +24,7 @@ function Preview({ value }: { value: JsonObject }) {
         return <li key={stage.id}><b>{stage.name}</b>
           {!matches.length && <span>跳过 · 无匹配节点</span>}
           {matches.map(row => <span key={row.id}>
-            {stage.nodes.find(node => node.id === row.id)?.name} → {row.upstream}
+            {stage.nodes.find(node => node.id === row.id)?.name} → {withLiftgate([row.upstream], protectedRoute).join(" → ")}
             {row.standby ? " · 后备" : ""} · {Math.round(row.share * 100)}%
           </span>)}
         </li>;
@@ -32,7 +33,16 @@ function Preview({ value }: { value: JsonObject }) {
   </section>;
 }
 
-function Editor({ item, onBack }: { item: JsonObject; onBack: () => void }) {
+function ProtectedRoute({ policy }: { policy: JsonObject | null }) {
+  if (!policy || !policy.enabled) return null;
+  return <section className="ops-card">
+    <h2>Liftgate Claude Code <Pill tone="info">Grok 前置</Pill></h2>
+    <p><b>{text(policy.model)}</b> · 所有 Key、协议与重试共享每 {numberValue(policy.window_seconds)} 秒 {numberValue(policy.rpm)} 次上限。</p>
+    <p>仅在 Kiro 推理路由首次选中 Grok 时尝试。内容审核明确通过才可转发，未审核、拒绝、超时、出错或超限时跳过。全局阻断仍然生效。</p>
+  </section>;
+}
+
+function Editor({ item, policy, onBack }: { item: JsonObject; policy: JsonObject | null; onBack: () => void }) {
   const [saved, setSaved] = useState(asObject(item.fallback));
   const [draft, setDraft] = useState(saved);
   const [busy, setBusy] = useState(false);
@@ -91,7 +101,8 @@ function Editor({ item, onBack }: { item: JsonObject; onBack: () => void }) {
       <KiroFallbackEditor value={draft} guardEnabled={guard} guardSavedEnabled={guard}
         onChange={value => { setDraft(value); setNotice(""); setError(""); }} />
       <div className="route-tools">
-        <Preview value={draft} />
+        <ProtectedRoute policy={policy} />
+        <Preview value={draft} protectedRoute={!!policy?.enabled && !!item.moderation_enabled} />
         {!draft.graph && <section className="ops-card">
           <h2>顺序链响应头超时</h2>
           <p>每次尝试等待上游响应头的秒数，留空关闭。转换为路由图后，超时由各节点控制。</p>
@@ -110,6 +121,15 @@ function Editor({ item, onBack }: { item: JsonObject; onBack: () => void }) {
 
 export default function FallbackPage() {
   const [query, setQuery] = useState("");
+  const [policy, setPolicy] = useState<JsonObject | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void gatewayApi.request<JsonObject>("/admin/llm-gateway/fallback-services", { signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setPolicy(asObject(data.liftgate)); })
+      .catch(() => { if (!controller.signal.aborted) setUnavailable(true); });
+    return () => controller.abort();
+  }, []);
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<JsonObject>({});
   const applyPage = useCallback((data: JsonObject) => {
@@ -127,10 +147,12 @@ export default function FallbackPage() {
   const fetchPage = useCallback((signal: AbortSignal) => gatewayApi.keys("kiro",
     new URLSearchParams({ q: query.trim(), limit: String(limit), offset: String(offset) }).toString(), signal), [query, offset]);
   const { load, loading, error } = useConsoleLoad(fetchPage, applyPage);
-  if (selected) return <Editor item={selected} onBack={() => { setSelected(null); void load(); }} />;
+  if (selected) return <Editor item={selected} policy={policy} onBack={() => { setSelected(null); void load(); }} />;
   const keys = listAt(page, "keys");
   return <div className="console-page">
     <PageHeader eyebrow="ROUTING" title="Fallback 链" description="选择 Kiro 密钥，检查审核依赖、预演模型匹配或编辑推理路由。" />
+    {unavailable && <p role="status">暂时无法读取受保护节点的策略，以下仅展示密钥配置。</p>}
+    <ProtectedRoute policy={policy} />
     <section className="ops-card">
       <Toolbar search={query} searchPlaceholder="搜索密钥名称或 ID" onSearch={value => { setOffset(0); setQuery(value); }}>
         <a href="/console/usage">查看实际请求 ↗</a>
@@ -143,7 +165,7 @@ export default function FallbackPage() {
           const steps = graph ? orderedStages(graph).map(stage => stage.name) : listAt(config, "targets").map(target => text(target.model));
           return <button className="route-record" key={text(key.id)} disabled={!key.id || !isObject(key.fallback)} onClick={() => setSelected(key)}>
             <span><b>{text(key.name)}</b><small>{text(key.id)}</small></span>
-            <span>{[graph?.start_from_graph ? "API" : "Kiro", ...steps].join(" → ")}</span>
+            <span>{[graph?.start_from_graph ? "API" : "Kiro", ...withLiftgate(steps, !!policy?.enabled && !!key.moderation_enabled && !graph)].join(" → ")}</span>
             <Pill tone={key.kiro_thinking_guard_enabled ? "info" : "neutral"}>{key.kiro_thinking_guard_enabled ? "Guard 已开" : "Guard 已关"}</Pill>
             <span>{graph ? "路由图" : "顺序配置"} →</span>
           </button>;

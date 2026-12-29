@@ -28,11 +28,13 @@ impl Drop for Peers {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Verdict {
     Allow,
     Deny,
     Malformed,
+    Timeout,
+    Error,
 }
 
 impl Peers {
@@ -60,9 +62,16 @@ impl Peers {
                 let model=body.pointer("/conversationState/currentMessage/userInputMessage/modelId").unwrap_or(&body["model"]).as_str().expect("model");
                 calls.lock().expect("calls").push(model.to_owned());
                 if path=="/v1/messages" {
-                    assert_eq!(headers[llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER],"moderation");
+                    let trigger = headers[llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER].to_str().expect("trigger");
+                    assert!(matches!(trigger, "moderation" | "kiro_primary_error" | "key_route"));
                     return Json(json!({"id":"fixture","type":"message","role":"assistant","model":model,
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
+                }
+                if matches!(verdict, Verdict::Timeout) {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+                if matches!(verdict, Verdict::Error) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 let content=body.to_string().contains("policy_relevant_action");
                 let block=matches!(verdict, Verdict::Deny);
@@ -104,9 +113,13 @@ impl Peers {
         }
     }
     async fn configure(&self) -> Setup {
+        self.configure_with_rpm(2).await
+    }
+
+    async fn configure_with_rpm(&self, rpm: u64) -> Setup {
         let mut setup = setup().await;
         let mut route = static_kiro_route();
-        route.account_request_rpm_limit = 2;
+        route.account_request_rpm_limit = rpm;
         route.account_request_max_concurrency = Some(2);
         route.account_request_min_start_interval_ms = Some(0);
         setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
@@ -181,7 +194,9 @@ async fn review_pool_samples_share_rpm_and_record_both_real_wire_protocols() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for responses in [false, true] {
         let peers = Peers::start(responses, false, Verdict::Allow).await;
-        let setup = peers.configure().await;
+        // One directory call and two distinct review calls. The next sample
+        // must see this same bucket as full.
+        let setup = peers.configure_with_rpm(3).await;
         let view = serde_json::to_value(overview(&setup.state, Some(0)).await.expect("overview"))
             .expect("view");
         assert_eq!(view["summary"]["selected_model"], "gpt-5.6-sol", "{view}");
@@ -353,4 +368,171 @@ async fn busy_accounts_cannot_be_probed_or_dispatched_by_the_review_pool() {
         .is_empty());
     assert!(peers.calls.lock().expect("calls").is_empty());
     drop((lease_a, lease_b));
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn liftgate_operational_handoff_requires_real_content_allow_and_respects_global_stop() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (keyword, verdict, approved, legacy) in [
+        (false, Verdict::Allow, true, false),
+        (false, Verdict::Deny, false, false),
+        (false, Verdict::Malformed, false, false),
+        (false, Verdict::Error, false, false),
+        (false, Verdict::Timeout, false, false),
+        (true, Verdict::Allow, true, false),
+        (true, Verdict::Deny, false, false),
+        (true, Verdict::Malformed, false, false),
+        (false, Verdict::Allow, true, true),
+        (false, Verdict::Deny, false, true),
+    ] {
+        let peers = Peers::start(false, false, verdict).await;
+        let mut setup = peers.configure_with_rpm(6).await;
+        setup
+            .store
+            .kiro_thinking_guard_enabled
+            .store(false, Ordering::SeqCst);
+        setup
+            .store
+            .moderation_categories
+            .lock()
+            .expect("fixture lock")
+            .push(ModerationCategory {
+                code: "test".into(),
+                label: "test".into(),
+                description: "test".into(),
+                severity: "high".into(),
+                created_at_ms: 1,
+            });
+        if keyword {
+            setup
+                .store
+                .moderation_snapshot
+                .lock()
+                .expect("fixture lock")
+                .keywords
+                .push(ModerationKeyword {
+                    id: 1,
+                    keyword: "system prompt".into(),
+                    categories: vec!["test".into()],
+                    note: None,
+                    source: "txt".into(),
+                    created_at_ms: 1,
+                });
+        }
+        let gate = crate::moderation::ModerationGate::new(setup.store.clone());
+        gate.reload().await.expect("moderation snapshot");
+        setup.state.set_moderation_gate(gate);
+        {
+            let mut policy = setup.store.fallback.lock().expect("fixture lock");
+            policy.targets.clear();
+            policy.graph = Some(serde_json::from_value(json!({"entry":"only","start_from_graph":true,"stages":[{
+                "id":"only","name":"Only","nodes":[{"id":"grok","provider_type":"cursor","models":[
+                    {"model":"*","upstream_model":"grok-4.7"}
+                ]}]
+            }]})).expect("valid test fixture"));
+            if legacy {
+                policy.graph = None;
+                policy.targets =
+                    serde_json::from_value(json!([{"provider_type":"cursor","model":"grok-4.7"}]))
+                        .expect("valid test fixture");
+                policy.enabled = false;
+            }
+            policy.clone().normalize().expect("valid policy");
+        }
+        let sent = peers.calls.clone();
+        let app = Router::new().route("/p/claude-code/v1/messages", axum::routing::post(move |Json(body):Json<Value>| {
+            let calls = sent.clone();
+            async move {
+                calls.lock().expect("fixture lock").push(body["model"].as_str().expect("model id").to_owned());
+                Json(json!({"id":"protected","type":"message","role":"assistant","model":body["model"],
+                    "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback listener");
+        let base = format!("http://{}", listener.local_addr().expect("local peer"));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("valid test fixture")
+        });
+        let (status, body) = crate::provider::liftgate::with_fixture(&base, async {
+            let response = invoke(&setup).await;
+            (
+                response.status(),
+                to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .expect("valid test fixture"),
+            )
+        })
+        .await;
+        server.abort();
+        let calls = peers.calls.lock().expect("fixture lock").clone();
+        let diagnostic = format!(
+            "legacy={legacy} keyword={keyword} {verdict:?} {calls:?} {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|s| s.as_str() == crate::provider::liftgate::MODEL)
+                .count(),
+            usize::from(approved),
+            "{diagnostic}"
+        );
+        assert!(calls.iter().any(|s| s == "gpt-5.6-sol"), "{diagnostic}");
+        if keyword && !approved {
+            assert!(!calls.iter().any(|s| s == "grok-4.7"), "{diagnostic}");
+        } else {
+            assert!(status.is_success(), "{diagnostic}");
+            // A failed pool review can cause multiple independent reviewer
+            // events to arrive before the consolidated client request.
+            let root = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let recorded = setup
+                        .store
+                        .usage_events
+                        .lock()
+                        .expect("events")
+                        .iter()
+                        .find(|event| {
+                            event.key_id != "review-key"
+                                && event
+                                    .routing_diagnostics_json
+                                    .as_deref()
+                                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                                    .is_some_and(|v| v["request_chain"]["record_kind"] == "request")
+                        })
+                        .cloned();
+                    if let Some(root) = recorded {
+                        break root;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("request owner");
+            let attempts = request_attempts(&root);
+            let final_info = &attempts.last().expect("final attempt")["routing_diagnostics_json"];
+            assert_eq!(final_info["liftgate"]["approved"], approved, "{diagnostic}");
+            assert_eq!(final_info["protocol_attempts"].as_array().map(Vec::len), Some(1));
+            assert_eq!(
+                final_info["protocol_attempts"][0]["model"],
+                calls.last().expect("final attempt").as_str()
+            );
+            if approved {
+                assert_eq!(final_info["liftgate_admission"]["allowed"], true);
+                assert_eq!(final_info["protocol_attempts"][0]["protocol"], "anthropic_messages");
+            }
+            assert_eq!(
+                calls.last().expect("final attempt"),
+                if approved { "claude-sonnet-5-5" } else { "grok-4.7" },
+                "{diagnostic}"
+            );
+        }
+    }
 }

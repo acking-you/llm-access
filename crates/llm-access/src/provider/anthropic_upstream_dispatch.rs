@@ -860,12 +860,14 @@ async fn enforce_direct_anthropic_moderation(
     {
         ContentGate::Allow {
             diagnostics: Some(diagnostics),
+            ..
         } => {
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta))
         },
         ContentGate::Allow {
             diagnostics: None,
+            ..
         } => DirectAnthropicModerationOutcome::Allow(Box::new(usage_meta)),
         ContentGate::Block {
             review_id,
@@ -909,6 +911,7 @@ async fn enforce_direct_anthropic_moderation(
                     },
                 };
                 let response = dispatch_moderation_fallback(ModerationFallbackInput {
+                    liftgate: None,
                     key: input.key.clone(),
                     provider_type: ProviderType::Kiro,
                     endpoint: input.endpoint.to_string(),

@@ -286,15 +286,22 @@ pub(crate) async fn list_claude_access(
         .iter()
         .map(|a| a.name.clone())
         .collect::<Vec<_>>();
-    let history = state
-        .admin_account_usage_store
-        .latest_account_usage(ProviderType::Kiro, &names)
-        .await;
+    let route_store = state.provider_state.route_store();
+    let (history, absences) = tokio::join!(
+        state
+            .admin_account_usage_store
+            .latest_account_usage(ProviderType::Kiro, &names),
+        route_store.kiro_claude_history(&names),
+    );
+    let absence_history_available = absences.is_ok();
+    let rotation = provider::claude_access::rotation::status();
     let history_available = history.is_ok();
     let accounts = provider::claude_access::rows(
         &state.provider_state,
         page.accounts,
         history.unwrap_or_default(),
+        absences.unwrap_or_default(),
+        &rotation,
     );
     (
         [(header::CACHE_CONTROL, "no-store")],
@@ -306,6 +313,8 @@ pub(crate) async fn list_claude_access(
             "has_more": page.has_more,
             "generated_at": now_ms(),
             "history_available": history_available,
+            "absence_history_available": absence_history_available,
+            "rotation": rotation,
             "catalog_ttl_seconds": provider::claude_access::TTL_SECONDS,
             "empty_ttl_seconds": provider::claude_access::EMPTY_SECONDS,
             "batch_size": provider::claude_access::BATCH,

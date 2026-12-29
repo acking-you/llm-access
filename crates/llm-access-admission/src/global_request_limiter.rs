@@ -21,6 +21,21 @@ use tokio::sync::Semaphore;
 const DEADLINE: Duration = Duration::from_secs(2);
 const MAX_ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Fixed egress ceiling across all keys, protocols, routes and retries.
+pub const LIFTGATE_RPM: u64 = 20;
+const LIFTGATE_SCOPE: &str = "liftgate-claude-code";
+
+/// A protected handoff cannot start without a confirmed reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiftgateDenial {
+    /// This rolling window already contains the maximum number of starts.
+    Full {
+        /// Earliest time until a slot can expire, in milliseconds.
+        retry_after_ms: u64,
+    },
+    /// The shared counter could not be updated reliably.
+    Unavailable,
+}
 // Redis TIME is shared by all callers; accepted starts survive process
 // restarts. Rejections do not grow the set. When a live limit is lowered, wait
 // for enough old starts to expire, not merely the first one.
@@ -195,9 +210,33 @@ impl GlobalRequestLimiter {
             .context("read global admission runtime configuration")?
             .global_request_rpm_limit;
         anyhow::ensure!((1..=1_000_000).contains(&limit), "invalid global RPM limit");
+        self.reserve(None, limit, request_id).await
+    }
+
+    /// Deduct one physical Liftgate start just before dispatch. Never wait for
+    /// a slot, borrow the ingress budget or fall back to a local counter when
+    /// the configured shared cache is unavailable.
+    pub async fn admit_liftgate(&self) -> Result<(), LiftgateDenial> {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let reserve = self.reserve(Some(LIFTGATE_SCOPE), LIFTGATE_RPM, &request_id);
+        match tokio::time::timeout(DEADLINE, reserve).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(rejection))) => Err(LiftgateDenial::Full {
+                retry_after_ms: rejection.retry_after_ms,
+            }),
+            _ => Err(LiftgateDenial::Unavailable),
+        }
+    }
+
+    async fn reserve(
+        &self,
+        scope: Option<&str>,
+        limit: u64,
+        request_id: &str,
+    ) -> anyhow::Result<Result<(), AdmissionRejection>> {
         match &self.backend {
             Backend::Local(limiter) => {
-                Ok(match limiter.try_reserve("global", limit, Instant::now()) {
+                Ok(match limiter.try_reserve(scope.unwrap_or("global"), limit, Instant::now()) {
                     Ok(reservation) => {
                         reservation.commit();
                         Ok(())
@@ -211,8 +250,9 @@ impl GlobalRequestLimiter {
                 connection,
                 key,
             } => {
+                let scoped_key = scope.map(|name| format!("{key}:{name}"));
                 let (admitted, wait): (u8, u64) = redis::Script::new(ADMIT)
-                    .key(key)
+                    .key(scoped_key.as_deref().unwrap_or(key))
                     .arg(limit)
                     .arg(request_id)
                     .invoke_async(&mut connection.clone())

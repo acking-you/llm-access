@@ -17,7 +17,23 @@ export type LastRequest = {
   usage_id: string | null;
 };
 
+export type Absence = { first_at_ms: number; through_ms: number; source: "catalog" | "archive" | "snapshot" };
+type Rotation = {
+  enabled: boolean;
+  inventory_stale: boolean;
+  eligible: number;
+  window_start_ms: number;
+  window_seconds: number;
+  interval_ms: number;
+  refreshed: number;
+  skipped: number;
+  failed: number;
+};
+
 type AccountRow = {
+  first_claude_absence?: Absence | null;
+  last_claude_denial?: { at_ms: number; model: string } | null;
+  next_catalog_check_at_ms?: number | null;
   name: string;
   provider: string | null;
   auth_method: string;
@@ -49,6 +65,8 @@ export type AccessPage = {
   catalog_ttl_seconds: number;
   empty_ttl_seconds: number;
   history_available: boolean;
+  absence_history_available?: boolean;
+  rotation?: Rotation;
   offset: number;
   total: number;
   has_more: boolean;
@@ -84,8 +102,31 @@ export type Inventory = {
   emptyTtl: number;
   batch: number;
   historyAvailable: boolean;
+  absenceHistoryAvailable: boolean;
+  rotation?: Rotation;
 };
-export type Evidence = "current" | "latest";
+export type Evidence = "latest" | "day";
+export const dayMs = 86_400_000;
+
+// Refresh a long-lived page once, after the nightly sweep finishes in UTC+8.
+export function nextDashboardRead(now: number, windowSeconds = 1800) {
+  const offset = 8 * 3_600_000 - windowSeconds * 1000 - 15_000;
+  return (Math.floor((now + offset) / dayMs) + 1) * dayMs - offset;
+}
+
+const beijing = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+});
+export const localStamp = (ms: number) => beijing.format(ms);
+
+export function absenceTime(first: Absence, short = false) {
+  const start = localStamp(first.first_at_ms);
+  const end = localStamp(first.through_ms);
+  const from = start.slice(short ? 5 : 0, short || first.through_ms > first.first_at_ms ? 16 : 19);
+  if (first.through_ms === first.first_at_ms || start.slice(0, 16) === end.slice(0, 16)) return from;
+  return from + "–" + end.slice(start.slice(0, 10) === end.slice(0, 10) ? 11 : 0, 16);
+}
 export type AccountView = Account & {
   login: string;
   state: State;
@@ -108,6 +149,7 @@ export async function loadInventory(
   const byName = new Map<string, Account>();
   let total: number | undefined;
   let historyAvailable = true;
+  let absenceHistoryAvailable = true;
   const mismatch = new Error("账号列表在读取时发生变化，请刷新重试。");
   while (true) {
     signal.throwIfAborted();
@@ -119,6 +161,7 @@ export async function loadInventory(
         !Number.isSafeInteger(page.batch_size) || page.batch_size < 1 || page.batch_size > 12 ||
         !(page.catalog_ttl_seconds > 0 && page.empty_ttl_seconds > 0 && page.generated_at > 0)) throw mismatch;
     historyAvailable &&= page.history_available;
+    absenceHistoryAvailable &&= page.absence_history_available === true;
     for (const row of page.accounts) {
       if (!row.name || byName.has(row.name) || byName.size >= total) throw mismatch;
       byName.set(row.name, { ...row, observedAt: page.generated_at,
@@ -128,6 +171,7 @@ export async function loadInventory(
     if (!page.has_more) return {
       rows: [...byName.values()], serverTime: page.generated_at, receivedAt: Date.now(), batch: page.batch_size,
       ttl: page.catalog_ttl_seconds, emptyTtl: page.empty_ttl_seconds, historyAvailable,
+      absenceHistoryAvailable, rotation: page.rotation,
     };
   }
 }
@@ -171,20 +215,21 @@ function accountState(account: Account, elapsed: number): State {
 }
 
 export function describeAccount(account: Account, now: number, evidence: Evidence): AccountView {
-  const stale = !!account.catalog && now >= account.expiresAt;
+  const protectedByCooldown = !!account.catalog && now < account.expiresAt;
+  const stale = !!account.catalog && now - (account.checkedAt ?? 0) >= dayMs;
   const elapsed = Math.max(0, now - account.observedAt);
   const state = accountState(account, elapsed);
   const skip = !account.enabled || !!account.skip_reason || account.remaining === null || account.remaining <= 0;
   const catalog = evidence === "latest" || !stale ? account.catalog : null;
   let access: Access = skip ? "skipped" : "unknown";
-  if (catalog && catalog.model_count > 0) {
+  if (!skip && catalog && catalog.model_count > 0) {
     access = !catalog.claude.length ? "absent" : catalog.claude.some(m => m.condition === "available") ? "available" : "limited";
   }
   const recentAt = Math.max(account.last_request?.started_at_ms ?? 0, account.last_metered?.last_used_at_ms ?? 0);
   return {
     ...account, state, access, recentAt, stale, login: loginLabel(account.provider, account.auth_method),
     active24h: recentAt > 0 && recentAt > now - 86_400_000,
-    canCheck: !skip && (!account.catalog || stale),
+    canCheck: !skip && !protectedByCooldown,
   };
 }
 
@@ -193,7 +238,7 @@ export function failedRequest(request: LastRequest | null) {
     || (request.status_code ?? 0) >= 400 || (request.layer_status ?? 0) >= 400);
 }
 
-export type Activity = "all" | "enabled" | "last24h" | "inFlight" | "failed" | "unseen" | "blocked" | "auth_401" | "suspended" | State;
+export type Activity = "everAbsent" | "recovered" | "denied" | "all" | "enabled" | "last24h" | "inFlight" | "failed" | "unseen" | "blocked" | "auth_401" | "suspended" | State;
 export type Filters = { login: string; access: Access | "all"; status: Activity; search: string };
 export const allAccounts: Filters = { login: "", access: "all", status: "all", search: "" };
 
@@ -205,6 +250,10 @@ export function matchesAccount(row: AccountView, filters: Filters) {
     row.last_metered?.model, ...row.catalog?.claude.map(m => m.id) ?? []].some(s => s?.toLowerCase().includes(query))) return false;
   switch (filters.status) {
     case "all": return true;
+    case "everAbsent": return !!row.first_claude_absence;
+    case "recovered": return !!row.first_claude_absence && row.access === "available"
+      && (row.checkedAt ?? 0) > row.first_claude_absence.through_ms;
+    case "denied": return !!row.last_claude_denial;
     case "enabled": return row.enabled;
     case "last24h": return row.active24h;
     case "inFlight": return row.in_flight > 0;
@@ -217,7 +266,7 @@ export function matchesAccount(row: AccountView, filters: Filters) {
   }
 }
 
-export const orders = { access: "权限优先", recent: "最近活跃", balance: "剩余积分", name: "账号名称" };
+export const orders = { access: "权限优先", recent: "最近活跃", balance: "剩余积分", absence: "最早发现缺失", name: "账号名称" };
 export type Order = keyof typeof orders;
 const rank: Record<Access, number> = { available: 0, limited: 1, absent: 2, unknown: 3, skipped: 4 };
 const collator = new Intl.Collator("zh-CN", { numeric: true, sensitivity: "base" });
@@ -225,6 +274,10 @@ export function compareAccounts(order: Order) {
   return (a: AccountView, b: AccountView) => {
     if (order === "access") {
       const diff = rank[a.access] - rank[b.access] || Number(b.state === "ready") - Number(a.state === "ready");
+      if (diff) return diff;
+    }
+    if (order === "absence") {
+      const diff = (a.first_claude_absence?.first_at_ms ?? Infinity) - (b.first_claude_absence?.first_at_ms ?? Infinity);
       if (diff) return diff;
     }
     if (order === "balance" && a.remaining !== b.remaining) return (b.remaining ?? -Infinity) - (a.remaining ?? -Infinity);

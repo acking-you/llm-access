@@ -155,6 +155,22 @@ impl PostgresControlRepository {
     }
 }
 impl ProviderRouteStore for PostgresControlRepository {
+    async fn update_kiro_claude_history(
+        &self,
+        name: &str,
+        digest: &str,
+        update: core_store::KiroClaudeUpdate,
+    ) -> anyhow::Result<bool> {
+        self.update_claude_history(name, digest, update).await
+    }
+
+    async fn kiro_claude_history(
+        &self,
+        names: &[String],
+    ) -> anyhow::Result<core_store::KiroClaudeHistories> {
+        self.load_claude_history(names).await
+    }
+
     async fn resolve_cursor_route_candidates(
         &self,
         key: &AuthenticatedKey,

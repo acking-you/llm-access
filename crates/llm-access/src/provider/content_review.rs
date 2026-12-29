@@ -207,8 +207,18 @@ impl StructuredReviewPolicy for ContentReviewPolicy {
     }
 }
 
+/// A capability issued by the semantic reviewer, never parsed from headers,
+/// Usage diagnostics, a local keyword miss, or an administrative override.
+#[derive(Clone)]
+pub(super) struct ExplicitApproval(());
+
+#[cfg(test)]
+pub(super) fn fixture_approval() -> ExplicitApproval {
+    ExplicitApproval(())
+}
+
 pub(super) enum ContentGate {
-    Allow { diagnostics: Option<Value> },
+    Allow { diagnostics: Option<Value>, approval: Option<ExplicitApproval> },
     Block { review_id: String, diagnostics: Option<Value>, source: ModerationBlockSource },
     ReviewFailed { review_id: String, failure: ReviewFailure, diagnostics: Value },
 }
@@ -276,6 +286,7 @@ pub(super) async fn apply_content_reviews(
     else {
         return ContentGate::Allow {
             diagnostics: None,
+            approval: None,
         };
     };
     let candidate = candidates.remove(primary_index);
@@ -292,6 +303,7 @@ pub(super) async fn apply_content_reviews(
             if decision.outcome == ContentOutcome::Allow {
                 ContentGate::Allow {
                     diagnostics: Some(diagnostics),
+                    approval: Some(ExplicitApproval(())),
                 }
             } else {
                 let review_id = candidate.review_id.clone();
@@ -333,6 +345,7 @@ pub(super) async fn apply_content_reviews(
                     }
                     ContentGate::Allow {
                         diagnostics: Some(diagnostics),
+                        approval: None,
                     }
                 }
             }
@@ -382,6 +395,99 @@ pub(super) async fn apply_content_reviews(
                 failure,
                 diagnostics,
             }
+        },
+    }
+}
+
+/// A keyword miss does not approve a protected handoff. Review only if the
+/// scheduler actually reaches it. Use all managed categories without inventing
+/// a keyword match or a synthetic session ban.
+pub(super) async fn review_protected_handoff(
+    key: &AuthenticatedKey,
+    body: &[u8],
+    deps: &ProviderDispatchDeps,
+) -> (Option<ExplicitApproval>, Value) {
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let review_id = format!("liftgate-review-{}", uuid::Uuid::new_v4());
+    let mut report = json!({
+        "review_id":review_id,"matched":false,"scope":"liftgate",
+        "review_attempted":true,"review_completed":false,"upstream_allowed":false,
+    });
+    let review = async {
+        let transcript = ReviewTranscript::content(body, body);
+        if transcript.render().trim().is_empty() {
+            return Err("review_empty_transcript");
+        }
+        let config = deps
+            .admin_config_store
+            .get_admin_runtime_config()
+            .await
+            .map_err(|_| "runtime_config_unavailable")?;
+        let definitions = deps
+            .moderation_gate
+            .all_review_categories()
+            .await
+            .map_err(|_| "review_category_lookup_failed")?;
+        if definitions.is_empty() {
+            return Err("review_categories_empty");
+        }
+        let result = run_structured_review(
+            StructuredReviewRequest {
+                review_id: &review_id,
+                source_key: key,
+                transcript,
+                signals: ReviewSignals {
+                    keywords: Vec::new(),
+                    categories: definitions.iter().map(|d| d.code.clone()).collect(),
+                    category_definitions: definitions,
+                    matched_context: None,
+                },
+            },
+            &ContentReviewPolicy,
+            &config,
+            deps,
+        )
+        .await;
+        if let Err(failure) = &result {
+            if failure.should_record_synthetic_usage {
+                record_synthetic_review_failure(
+                    &review_id,
+                    StructuredReviewKind::Content,
+                    key,
+                    &config,
+                    failure.status(),
+                    failure,
+                    deps,
+                )
+                .await;
+            }
+        }
+        result.map_err(|failure| failure.kind)
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), review)
+        .await
+        .unwrap_or(Err("review_timeout"));
+    report["review_latency_ms"] = json!(started.elapsed().as_millis());
+    match outcome {
+        Ok(decision) => {
+            let allowed = decision.outcome == ContentOutcome::Allow;
+            if let (Some(fields), Value::Object(details)) =
+                (report.as_object_mut(), ContentReviewPolicy.decision_diagnostics(&decision))
+            {
+                fields.extend(details);
+            }
+            report["review_completed"] = json!(true);
+            report["upstream_allowed"] = json!(allowed);
+            report["review_model"] = json!(decision.route.model);
+            report["review_usage_event_id"] = json!(decision.route.usage_event_id);
+            report["review_pool"] = json!(decision.route.pool);
+            (allowed.then_some(ExplicitApproval(())), report)
+        },
+        Err(kind) => {
+            report["review_failure_kind"] = json!(kind);
+            (None, report)
         },
     }
 }

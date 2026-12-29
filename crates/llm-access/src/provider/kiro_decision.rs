@@ -417,6 +417,7 @@ async fn call_attempt<P: DecisionPolicy>(
                 // eligible account without cooling its ordinary Kiro traffic.
                 entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::RetryNext);
                 super::kiro_capabilities::reject_model(client.route,client.target.model());
+                super::claude_access::observe_rejection(client.route, client.route_store, client.target.model()).await;
                 entry.upstream_error_class = Some(if matches!(client.target, Target::Pool { .. }) { "review_model_unavailable" } else { "classifier_model_unavailable" });
             }
             entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(

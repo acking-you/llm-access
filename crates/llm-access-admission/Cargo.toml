@@ -23,4 +23,5 @@ llm-access-valkey = { path = "../llm-access-valkey" }
 llm-access-core = { path = "../llm-access-core", default-features = false }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 futures-util = "0.3"

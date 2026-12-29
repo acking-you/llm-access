@@ -16,7 +16,11 @@ pub(super) struct Prepared {
     pub restore_names: BTreeMap<String, String>,
 }
 
-pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<Prepared, String> {
+pub(super) fn prepare(
+    input: &ModerationFallbackInput,
+    body: &Bytes,
+    handoff: Option<&liftgate::Approved>,
+) -> Result<Prepared, String> {
     let node = input.config.node.as_ref().expect("custom node context");
     let protocol = node.protocol.expect("custom protocol");
     let endpoint = input.endpoint.as_str();
@@ -119,7 +123,10 @@ pub(super) fn prepare(input: &ModerationFallbackInput, body: &Bytes) -> Result<P
     }
     Ok(Prepared {
         body: Bytes::from(serde_json::to_vec(&value).map_err(|error| error.to_string())?),
-        url: endpoint_url(&input.config.base_url, route)?,
+        url: match handoff {
+            Some(approved) => crate::fallback_service::build_endpoint_url(approved.base(), route)?,
+            None => endpoint_url(&input.config.base_url, route)?,
+        },
         protocol,
         messages_downstream,
         restore_names,

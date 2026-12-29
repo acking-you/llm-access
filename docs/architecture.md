@@ -84,7 +84,17 @@ records the actual account before retries and fallback. It holds no prompts,
 upstream URLs or credentials. `POST /admin/kiro-gateway/claude-access/refresh`
 accepts an `accounts` array of 1–12 distinct names. Each catalog request
 uses the shared account lease and RPM limiter. The result does not rewrite
-the global model registry.
+the global model registry. The read exposes a rotation summary, the next
+scheduled slot, the first confirmed Claude absence and a separate latest
+single-model rejection. Errors reading historical rows are reported
+independently of usage availability.
+
+Migration 0130 adds per-identity inventory observations and a monotonic
+nightly claim. A complete, nonempty directory advances the latest snapshot.
+An earlier negative advances the first observation without overwriting a
+later recovery. The dashboard omits identity digests and private route data.
+The [runtime switches](operations.md#optional-kiro-services) are process
+configuration, independent of browser lifetime.
 
 `GET /admin/llm-gateway/review-keys` returns the selected Kiro reviewer.
 Use `provider=kiro` or `provider=opencode` to list eligible choices with

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { liftgateDecision } from "./liftgate";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
 import { protocolName, protocolTarget } from "./usage-protocol";
 import { gatewayApi } from "./gateway-api";
@@ -52,6 +53,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     <ol className="console-fallback-route-list">
       {attempts.map((row, index) => {
         const diagnostics = usageDiagnostics(row);
+        const handoff = liftgateDecision(diagnostics);
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
@@ -64,10 +66,11 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
           <div className="console-fallback-route-body">
             <header>
               <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
-              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>本次 HTTP {text(row.status_code)}</Pill>
+              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
+            {handoff && <p><Pill tone={handoff.allowed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>}
             <AccountTimeline diagnostics={diagnostics} />
-            <UsageProtocolTimeline diagnostics={diagnostics} showMissing />
+            {!handoff?.limited && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}

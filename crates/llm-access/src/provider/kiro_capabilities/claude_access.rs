@@ -2,6 +2,8 @@
 //! another account's permissions or an individual runtime denial cannot
 //! establish the absence of the Claude family.
 
+pub(crate) mod rotation;
+
 use std::{
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
@@ -10,9 +12,14 @@ use std::{
 use futures_util::{stream, StreamExt};
 use llm_access_core::{
     rpm_limiter::RpmLoadSnapshot,
-    store::{kiro_review::is_claude, AdminKiroAccount, AdminLatestAccountUsage, ProviderKiroRoute},
+    store::{
+        kiro_review::is_claude, AdminKiroAccount, AdminLatestAccountUsage, KiroCatalogObservation,
+        KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories, KiroClaudeUpdate,
+        ProviderKiroRoute, ProviderRouteStore,
+    },
 };
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::{
     catalog_entry, catalog_key_for, consent_granted, control_plane_isolated, discovery_lease,
@@ -31,8 +38,67 @@ const PARALLEL: usize = 3;
 static MANUAL_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PARALLEL);
 const TIMEOUT: Duration = Duration::from_secs(7);
 
-/// Original listing, before runtime rejection removes any models. Store only
-/// Claude IDs and consent flags in addition to the existing catalog cache.
+pub(crate) fn identity_digest(identity: &str) -> String {
+    format!("{:x}", Sha256::digest(identity.as_bytes()))
+}
+
+async fn record(
+    route: &ProviderKiroRoute,
+    store: &dyn ProviderRouteStore,
+    update: KiroClaudeUpdate,
+) {
+    let digest = identity_digest(&route.routing_identity);
+    let write = store.update_kiro_claude_history(&route.account_name, &digest, update);
+    if !matches!(tokio::time::timeout(Duration::from_secs(1), write).await, Ok(Ok(_))) {
+        tracing::warn!("failed to persist Kiro catalog evidence");
+    }
+}
+
+pub(super) async fn observe(
+    route: &ProviderKiroRoute,
+    store: &dyn ProviderRouteStore,
+    catalog: &ListAvailableModelsResponse,
+) {
+    if catalog.models.is_empty() {
+        return;
+    }
+    let listing = Listing::from_catalog(catalog);
+    record(
+        route,
+        store,
+        KiroClaudeUpdate::Catalog(KiroCatalogObservation {
+            at_ms: crate::provider::util::now_millis(),
+            model_count: listing.count,
+            claude: listing.consent,
+            listed: catalog
+                .models
+                .iter()
+                .map(|model| model.model_id.clone())
+                .collect(),
+        }),
+    )
+    .await;
+}
+
+pub(in crate::provider) async fn observe_rejection(
+    route: &ProviderKiroRoute,
+    store: &dyn ProviderRouteStore,
+    model: &str,
+) {
+    if is_claude(model) {
+        record(
+            route,
+            store,
+            KiroClaudeUpdate::Denial(KiroClaudeDenial {
+                at_ms: crate::provider::util::now_millis(),
+                model: model.to_owned(),
+            }),
+        )
+        .await;
+    }
+}
+
+/// Original Claude IDs and consent flags, prior to runtime rejection.
 #[derive(Default)]
 pub(super) struct Listing {
     count: usize,
@@ -179,6 +245,9 @@ pub(crate) struct Row {
     credit_floor: f64,
     skip_reason: Option<Skip>,
     catalog: Option<Catalog>,
+    first_claude_absence: Option<KiroClaudeAbsence>,
+    next_catalog_check_at_ms: Option<i64>,
+    last_claude_denial: Option<KiroClaudeDenial>,
     in_flight: usize,
     concurrency_limit: u64,
     rpm: RpmLoadSnapshot,
@@ -194,6 +263,8 @@ pub(crate) fn rows(
     provider: &ProviderState,
     accounts: Vec<AdminKiroAccount>,
     mut history: BTreeMap<String, AdminLatestAccountUsage>,
+    mut observations: KiroClaudeHistories,
+    rotation: &rotation::Status,
 ) -> Vec<Row> {
     let scheduler = &provider.kiro_request_scheduler;
     let loads = scheduler.load_snapshots(accounts.iter().map(identity));
@@ -227,7 +298,23 @@ pub(crate) fn rows(
                 "error" => "error",
                 _ => "unknown",
             };
+            let evidence = observations.remove(&(account.name.clone(), identity_digest(identity(&account)))).unwrap_or_default();
+            let live = account_catalog(&account);
+            let catalog = match (live,evidence.latest) {
+                (Some(live), _) if live.model_count > 0 => Some(live),
+                (_, Some(snapshot)) => Some(Catalog {
+                    age_ms: crate::provider::util::now_millis().saturating_sub(snapshot.at_ms).max(0) as u64,
+                    model_count: snapshot.model_count,
+                    claude: snapshot.claude.into_iter().map(|(id, granted)| Model {
+                        id, condition: if granted { Condition::Available } else { Condition::Consent },
+                    }).collect(),
+                }),
+                (live, None) => live,
+            };
             Row {
+                next_catalog_check_at_ms: rotation.estimate(&account.name),
+                first_claude_absence: evidence.first,
+                last_claude_denial: evidence.denial,
                 last_request: upstream_protocol::latest(&account.name),
                 last_metered: history.remove(&account.name),
                 account_cooldown_ms: scheduler
@@ -253,7 +340,7 @@ pub(crate) fn rows(
                 cache_status,
                 last_checked_at: account.cache.last_checked_at,
                 last_success_at: account.cache.last_success_at,
-                catalog: account_catalog(&account),
+                catalog,
                 skip_reason: skip(account.disabled, remaining, Some(&account.cache.status)),
                 name: account.name,
                 auth_method: account.auth_method,
@@ -277,7 +364,7 @@ pub(super) struct CatalogBudget<'a> {
 }
 
 #[derive(Debug)]
-struct Limited;
+pub(super) struct Limited;
 impl std::fmt::Display for Limited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Kiro catalog rate limit")
@@ -285,7 +372,14 @@ impl std::fmt::Display for Limited {
 }
 impl std::error::Error for Limited {}
 
-impl CatalogBudget<'_> {
+impl<'a> CatalogBudget<'a> {
+    pub(super) fn new(route: &ProviderKiroRoute, limiter: &'a RpmLimiter) -> Self {
+        Self {
+            limiter,
+            scope: kiro_rpm_scope(&route.routing_identity),
+            limit: route.account_request_rpm_limit,
+        }
+    }
     pub(super) fn start(&self) -> anyhow::Result<()> {
         self.limiter
             .try_reserve(&self.scope, self.limit, Instant::now())
@@ -325,7 +419,7 @@ pub(crate) async fn refresh(
     let results: Vec<_> = stream::iter(names)
         .map(|name| async move {
             let result = if enabled.contains(&name) {
-                tokio::time::timeout(TIMEOUT, refresh_one(provider, &name))
+                tokio::time::timeout(TIMEOUT, refresh_one(provider, &name, None))
                     .await
                     .unwrap_or(Err(Outcome::Timeout))
             } else {
@@ -358,7 +452,11 @@ pub(crate) async fn refresh(
         .collect()
 }
 
-async fn refresh_one(provider: &ProviderState, name: &str) -> Result<(Outcome, Catalog), Outcome> {
+async fn refresh_one(
+    provider: &ProviderState,
+    name: &str,
+    night: Option<i64>,
+) -> Result<(Outcome, Catalog), Outcome> {
     if control_plane_isolated() {
         return Err(Outcome::Unavailable);
     }
@@ -372,12 +470,13 @@ async fn refresh_one(provider: &ProviderState, name: &str) -> Result<(Outcome, C
         .flatten()
         .filter(|r| r.account_name == name)
         .ok_or(Outcome::Unavailable)?;
-    check_route(provider, &route).await
+    check_route(provider, &route, night).await
 }
 
 async fn check_route(
     provider: &ProviderState,
     route: &ProviderKiroRoute,
+    night: Option<i64>,
 ) -> Result<(Outcome, Catalog), Outcome> {
     let remaining = route
         .cached_remaining_credits
@@ -408,35 +507,55 @@ async fn check_route(
     {
         return Err(Outcome::Cooldown);
     }
+    if night.is_some()
+        && scheduler
+            .load_snapshots(std::iter::once(route.routing_identity.as_str()))
+            .first()
+            .is_some_and(|(in_flight, _)| *in_flight > 0)
+    {
+        return Err(Outcome::Busy);
+    }
     let _lease = discovery_lease(scheduler, route).ok_or(Outcome::Busy)?;
-    let budget = CatalogBudget {
-        limiter: &provider.rpm_limiter,
-        scope: kiro_rpm_scope(&route.routing_identity),
-        limit: route.account_request_rpm_limit,
-    };
-    if budget
+    let budget = CatalogBudget::new(route, &provider.rpm_limiter);
+    let load = budget
         .limiter
-        .snapshot(&budget.scope, budget.limit, Instant::now())
-        .retry_after_ms
-        > 0
+        .snapshot(&budget.scope, budget.limit, Instant::now());
+    if load.retry_after_ms > 0
+        || (night.is_some() && budget.limit > 1 && load.observed >= budget.limit - 1)
     {
         return Err(Outcome::Rpm);
     }
-    let catalog = fetch_model_catalog(route, provider.route_store.as_ref(), Some(&budget))
+    if let Some(midnight) = night {
+        let claimed = provider
+            .route_store
+            .update_kiro_claude_history(
+                &route.account_name,
+                &identity_digest(&route.routing_identity),
+                KiroClaudeUpdate::ClaimNight(midnight),
+            )
+            .await
+            .map_err(|_| Outcome::Failed)?;
+        if !claimed {
+            return Err(Outcome::Skipped);
+        }
+    }
+    let catalog = fetch_model_catalog(route, provider.route_store.as_ref(), &budget)
         .await
-        .map_err(|err| {
-            if err.is::<Limited>() {
-                Outcome::Rpm
-            } else if err.is::<kiro_suspension::Outcome>() {
-                Outcome::Suspended
-            } else {
-                Outcome::Failed
-            }
-        })?;
+        .map_err(catalog_failure)?;
     let now = Instant::now();
     let mut state = entry.state.lock().map_err(|_| Outcome::Failed)?;
     state.publish(now, &catalog);
     Ok((Outcome::Refreshed, describe(&state, now).ok_or(Outcome::Failed)?))
+}
+
+fn catalog_failure(err: anyhow::Error) -> Outcome {
+    if err.is::<Limited>() {
+        Outcome::Rpm
+    } else if err.is::<kiro_suspension::Outcome>() {
+        Outcome::Suspended
+    } else {
+        Outcome::Failed
+    }
 }
 
 #[cfg(test)]

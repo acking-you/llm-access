@@ -28,3 +28,30 @@
   binary matches the intended child-repository revision, restart counters are
   stable, and a focused health or real gateway request succeeds. A transient
   connection refusal during restart is not the final result.
+
+## Optional Kiro services
+
+Enable `LLM_ACCESS_KIRO_CATALOG_ROTATION=1` on the primary API with
+background workers enabled. Every Beijing day, one deterministic slot per
+eligible identity is assigned from 00:00 through 00:30, end exclusive.
+Admission uses the same account and proxy cooldowns, concurrency leases and
+RPM reservations as foreground traffic. Busy accounts and missed slots are
+skipped. The worker never replays a backlog. A PostgreSQL claim prevents
+repeat upstream starts after a restart. The estimate is reconciled at
+midnight. Reading the private dashboard or listing public models causes no
+upstream inventory sweep in this mode.
+
+Normal requests reuse full nonempty directories through the next nightly
+window, up to 24 hours and 30 minutes. Cold accounts can discover capabilities
+when needed. A rejected model has a separate three-minute cooldown. Manual
+verification is bounded and can update the directory sooner. Only finished
+nonempty catalogs count toward the first observed absence.
+
+Enable `LLM_ACCESS_LIFTGATE_CLAUDE_CODE_ENABLED=1` only alongside the local
+gateway. Supply the service credential named `llm-access-liftgate.key`
+through systemd LoadCredential and use the same request-cache namespace on
+every serving process. The API fails startup if the credential is missing
+or unsafe. Keep the private source file in its original owner account.
+Do not put credentials in CLI arguments, URLs, environment variables or the
+fallback service catalog. The private fallback service inventory exposes
+only the policy and availability of this [handoff](fallback-routing-graph.md#protected-liftgate-handoff).

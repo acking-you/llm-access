@@ -6,7 +6,7 @@ import { formatTime, listAt } from "../model";
 import { accountSends, usagePermalink } from "../usage-chain";
 import { protocolName } from "../usage-protocol";
 import {
-  type AccountView, type LastRequest, accessLabels, failedRequest, issueLabels, stateLabels,
+  type AccountView, type LastRequest, absenceTime, accessLabels, localStamp, failedRequest, issueLabels, stateLabels,
 } from "../claude-access";
 
 export function ago(at: number | null, now: number) {
@@ -44,7 +44,7 @@ export function LoginIcon({ login }: { login: string }) {
   </span>;
 }
 
-function RequestItem({ request }: { request: LastRequest }) {
+function RequestItem({ request, recheck }: { request: LastRequest; recheck?: () => void }) {
   const scope = request.scope === "review" ? "审核" : request.scope === "hosted_tool" ? "工具" :
     request.scope === "inference" ? "推理" : "请求";
   return <div className="ka-send">
@@ -52,7 +52,8 @@ function RequestItem({ request }: { request: LastRequest }) {
       <strong>{request.model || scope}</strong>
       <span className={failedRequest(request) ? "ka-failed" : "ka-response"}>{requestLabel(request)}</span>
       {request.layer_status !== null && <span>本次路由 {request.layer_status}</span>}
-      {request.usage_id && <a href={usagePermalink("", request.usage_id)}>Usage<ArrowUpRight size={13} /></a>}
+      {recheck ? <button className="ghost ka-recheck" onClick={recheck}>未匹配 Usage · 重新核对</button> :
+        request.usage_id && <a href={usagePermalink("", request.usage_id)}>Usage<ArrowUpRight size={13} /></a>}
     </div>
     <small>{formatTime(request.started_at_ms)} · {scope} · {protocolName(request.protocol)}
       {request.elapsed_ms !== null && " · " + (request.status_code ? "响应头 " : "耗时 ") + request.elapsed_ms + " ms"}</small>
@@ -62,21 +63,31 @@ function RequestItem({ request }: { request: LastRequest }) {
 function AccountHistory({ row }: { row: AccountView }) {
   const [sends, setSends] = useState<LastRequest[] | null>(null);
   const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [loading, setLoading] = useState(true);
   useEffect(() => {
     const controller = new AbortController();
+    setLoading(true);
+    setError(false);
     const signal = controller.signal;
     void gatewayApi.usage({ provider: "kiro", account_name: row.name, source: "all", limit: 6 }, signal)
       .then(result => { if (!signal.aborted) setSends(accountSends(listAt(result, "events"), row.name)); })
-      .catch(() => { if (!signal.aborted) setError(true); });
+      .catch(() => { if (!signal.aborted) setError(true); })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [row.name]);
+  }, [row.name, attempt]);
   const live = row.last_request;
-  const records = sends?.filter(s => !live || live.started_at_ms !== s.started_at_ms || live.protocol !== s.protocol) ?? [];
-  const requests = (live ? [live, ...records] : records).sort((a, b) => b.started_at_ms - a.started_at_ms).slice(0, 4);
+  // The journal can lag an on-wire send. Only link to a persisted event
+  // whose account, timestamp and protocol actually match this send.
+  const recorded = live && sends?.find(s => s.started_at_ms === live.started_at_ms && s.protocol === live.protocol);
+  const pending = live && !recorded ? { ...live, usage_id: null } : null;
+  const requests = [...(pending ? [pending] : []), ...(sends ?? [])]
+    .sort((a, b) => b.started_at_ms - a.started_at_ms).slice(0, 4);
   return <section>
     <h3>最近请求<a href={"/console/usage?" + new URLSearchParams({ provider: "kiro", account: row.name, source: "all" })}>按账号查看 Usage<ArrowUpRight size={13} /></a></h3>
-    {requests.map((send, i) => <RequestItem request={send} key={send.started_at_ms + "-" + i} />)}
-    {error ? <p>暂时无法读取历史 Usage。</p> : !sends ? <p role="status">正在核对历史发送记录…</p> :
+    {requests.map((send, i) => <RequestItem request={send} key={send.started_at_ms + "-" + i}
+      recheck={send === pending && !loading ? () => setAttempt(n => n + 1) : undefined} />)}
+    {error ? <p>暂时无法读取历史 Usage。</p> : loading ? <p role="status">正在核对历史发送记录…</p> :
       !requests.length && <p>近期记录中没有可确认的上游发送。</p>}
     {row.last_metered && <p>最近计量 · {formatTime(row.last_metered.last_used_at_ms)} · {row.last_metered.model}</p>}
     <p>合并本次运行捕获的最近发送和该账号最近 6 条 Usage 中匹配的 Kiro 请求。HTTP 是上游响应头状态，路由结果可能因流式中断而不同。</p>
@@ -99,7 +110,7 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
     footer={<div className="ka-detail-actions">
       <a href={"/console/kiro/accounts?" + new URLSearchParams({ q: row.name })}>打开账号池<ArrowUpRight size={14} /></a>
       <button disabled={busy || !row.canCheck} onClick={check}><ScanSearch size={15} />
-        {row.canCheck ? "核验此账号" : row.skip_reason ? "已跳过" : "目录有效期内"}</button>
+        {row.canCheck ? "强制刷新此账号" : row.skip_reason ? "已跳过" : "目录冷却中"}</button>
     </div>}>
     <div className="ka-detail">
       <div className="ka-detail-title">
@@ -109,13 +120,21 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
       <section>
         <h3>Claude 权限 <span className={"ka-tag ka-" + row.access}>{accessLabels[row.access]}</span></h3>
         {catalog ? <>
-          <p>{row.stale ? "历史目录已过期" : "最近目录"} · {formatTime(row.checkedAt)} · {catalog.model_count} 个模型</p>
+          <p>{row.stale ? "最近核验已超过 24h" : "最近核验"} · {row.checkedAt && localStamp(row.checkedAt)} · {catalog.model_count} 个模型</p>
           {catalog.claude.length ? <ul>{catalog.claude.map(m => <li key={m.id}>
             <code>{m.id}</code><span>{conditions[m.condition]}{row.stale && "（当时）"}</span>
           </li>)}</ul> : <p>{catalog.model_count ? "这份目录中未列出 Claude。" : "返回空目录，无法判断 Claude 权限。"}</p>}
         </> : <p>暂无该账号的模型目录。</p>}
         {row.skip_reason && <p>跳过核验 · {stateLabels[row.skip_reason]}</p>}
-        <p>目录可用性与账号调度状态独立。核验沿用账号代理和限额，只查询模型目录。</p>
+        <dl>
+          <div><dt>首次发现无 Claude</dt><dd>{row.first_claude_absence ? absenceTime(row.first_claude_absence) : "暂无记录"}</dd></div>
+          {row.next_catalog_check_at_ms && !row.skip_reason &&
+            <div><dt>下次预计核验</dt><dd>{localStamp(row.next_catalog_check_at_ms)}</dd></div>}
+        </dl>
+        {row.first_claude_absence && <p>北京时间 · {row.first_claude_absence.source === "archive" ? "历史核验批次" :
+          row.first_claude_absence.source === "snapshot" ? "历史目录快照" : "完整模型目录"}，实际权限变更可能更早。</p>}
+        {row.last_claude_denial && <p>最近单模型拒绝 · {localStamp(row.last_claude_denial.at_ms)} · <code>{row.last_claude_denial.model}</code>。单次拒绝只记录该模型。</p>}
+        <p>目录可用性与账号调度状态独立。以上时间为北京时间，核验沿用账号代理和限额。</p>
       </section>
       <AccountHistory row={row} />
       {!history && <p>部分历史计量暂不可用。</p>}

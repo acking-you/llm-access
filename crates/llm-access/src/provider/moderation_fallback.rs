@@ -4,6 +4,7 @@
 mod chain;
 mod custom_service;
 mod graph;
+mod protected;
 
 use std::{io, sync::Arc, time::Duration};
 
@@ -34,7 +35,7 @@ use serde_json::{json, Value};
 
 use super::{
     errors::{anthropic_json_error, openai_surface_error_response},
-    response_model,
+    liftgate, response_model,
     usage_meta::{
         capture_client_request_body_json, capture_error_bytes, capture_error_message,
         capture_response_body, capture_upstream_request_body_json, captured_body_json,
@@ -52,6 +53,8 @@ use crate::fallback_service::CLIENT as FALLBACK_CLIENT;
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackInput {
+    /// Issued only by the admitted Kiro operational fallback path.
+    pub liftgate: Option<liftgate::Route>,
     pub key: AuthenticatedKey,
     pub provider_type: ProviderType,
     pub endpoint: String,
@@ -312,10 +315,25 @@ fn fallback_account_label(meta: &ProviderUsageMetadata) -> String {
 async fn dispatch_fallback_attempt(
     mut input: ModerationFallbackInput,
     trace: ModerationFallbackTrace,
+    handoff: Option<&liftgate::Approved>,
 ) -> Response {
     let protocol_family = resolved_protocol_family(input.provider_type, &input.endpoint);
+    if handoff.is_none()
+        && (liftgate::reserved_url(&input.config.base_url)
+            || input.config.provider_type == liftgate::PROVIDER)
+    {
+        return fallback_preflight_failure(
+            &mut input,
+            protocol_family,
+            StatusCode::FORBIDDEN,
+            "Reserved Liftgate service endpoint",
+            "liftgate_direct_forbidden",
+            &trace,
+        )
+        .await;
+    }
     let api_key = input.config.api_key.trim();
-    if api_key.is_empty() {
+    if handoff.is_none() && api_key.is_empty() {
         return fallback_preflight_failure(
             &mut input,
             protocol_family,
@@ -374,7 +392,7 @@ async fn dispatch_fallback_attempt(
         .as_ref()
         .is_some_and(|node| node.protocol.is_some())
     {
-        match custom_service::prepare(&input, &upstream_body) {
+        match custom_service::prepare(&input, &upstream_body, handoff) {
             Ok(prepared) => {
                 upstream_body = prepared.body.clone();
                 Some(prepared)
@@ -430,55 +448,103 @@ async fn dispatch_fallback_attempt(
         &trace,
     );
 
-    let mut request = FALLBACK_CLIENT
-        .post(upstream_url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(upstream_body.clone());
-    if let Some(prepared) = &custom {
-        request = crate::fallback_service::authenticate(request, prepared.protocol, api_key);
-        if prepared.protocol == llm_access_core::store::FallbackServiceProtocol::AnthropicMessages {
-            if let Some(beta) = input.request_headers.get("anthropic-beta") {
-                request = request.header("anthropic-beta", beta);
-            }
+    let (client, mut request) = if let Some(approved) = handoff {
+        let messages = input.endpoint.ends_with("/messages");
+        match approved.request(messages).await {
+            Ok(request) => {
+                merge_routing_diagnostics_json(
+                    &mut input.usage_meta,
+                    r#"{"liftgate_admission":{"allowed":true}}"#,
+                );
+                (approved.client(), request)
+            },
+            Err(denial) => {
+                use crate::global_request_limiter::LiftgateDenial;
+                let (reason, retry_after_ms) = match denial {
+                    LiftgateDenial::Full {
+                        retry_after_ms,
+                    } => ("liftgate_rpm_exceeded", Some(retry_after_ms)),
+                    LiftgateDenial::Unavailable => ("liftgate_limiter_unavailable", None),
+                };
+                merge_routing_diagnostics_json(&mut input.usage_meta,
+                    &json!({"liftgate_admission":{"allowed":false,"reason":reason,"retry_after_ms":retry_after_ms}}).to_string());
+                let mut response = fallback_preflight_failure(
+                    &mut input,
+                    protocol_family,
+                    if retry_after_ms.is_some() {
+                        StatusCode::TOO_MANY_REQUESTS
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                    "Liftgate request admission declined",
+                    reason,
+                    &trace,
+                )
+                .await;
+                response
+                    .headers_mut()
+                    .insert("x-should-retry", header::HeaderValue::from_static("false"));
+                return response;
+            },
         }
     } else {
-        request = request
-            .headers(forwarded_request_headers(&input.request_headers))
-            .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
-            .header("x-api-key", api_key)
-            .header(MODERATION_FALLBACK_HOP_HEADER, "1")
-            .header(llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER, &trace.trigger)
-            .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
-            .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
-            .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
-            .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
-            .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider);
-        if let Some(chain) = &trace.request_chain {
-            request = request.header(
-                llm_access_core::usage::REQUEST_CHAIN_HEADER,
-                serde_json::to_string(&chain.header_view()).expect("request chain serializes"),
-            );
-        }
-        if input.config.provider_type == "cursor" {
-            if let Some(seconds) = input.key.fallback.first_output_timeout_seconds {
+        (&*FALLBACK_CLIENT, FALLBACK_CLIENT.post(upstream_url))
+    };
+    request = request
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(upstream_body.clone());
+    // Never copy client, hop or custom node headers to the protected route.
+    if handoff.is_none() {
+        if let Some(prepared) = &custom {
+            request = crate::fallback_service::authenticate(request, prepared.protocol, api_key);
+            if prepared.protocol
+                == llm_access_core::store::FallbackServiceProtocol::AnthropicMessages
+            {
+                if let Some(beta) = input.request_headers.get("anthropic-beta") {
+                    request = request.header("anthropic-beta", beta);
+                }
+            }
+        } else {
+            request = request
+                .headers(forwarded_request_headers(&input.request_headers))
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .header("x-api-key", api_key)
+                .header(MODERATION_FALLBACK_HOP_HEADER, "1")
+                .header(llm_access_core::usage::MODERATION_FALLBACK_TRIGGER_HEADER, &trace.trigger)
+                .header(MODERATION_FALLBACK_INVOCATION_HEADER, &trace.invocation_id)
+                .header(MODERATION_FALLBACK_SOURCE_USAGE_HEADER, &trace.source_usage_event_id)
+                .header(MODERATION_FALLBACK_CURSOR_USAGE_HEADER, &trace.cursor_usage_event_id)
+                .header(MODERATION_FALLBACK_SOURCE_KEY_HEADER, &trace.source_key_id)
+                .header(MODERATION_FALLBACK_SOURCE_PROVIDER_HEADER, &trace.source_provider);
+            if let Some(chain) = &trace.request_chain {
                 request = request.header(
-                    "x-llm-access-upstream-headers-timeout-ms",
-                    seconds.saturating_mul(1000),
+                    llm_access_core::usage::REQUEST_CHAIN_HEADER,
+                    serde_json::to_string(&chain.header_view()).expect("request chain serializes"),
+                );
+            }
+            if input.config.provider_type == "cursor" {
+                if let Some(seconds) = input.key.fallback.first_output_timeout_seconds {
+                    request = request.header(
+                        "x-llm-access-upstream-headers-timeout-ms",
+                        seconds.saturating_mul(1000),
+                    );
+                }
+                request = request.header(
+                    "x-llm-access-cursor-cache-rate-bps",
+                    input.key.cursor_cache_hit_rate_bps,
                 );
             }
             request = request
-                .header("x-llm-access-cursor-cache-rate-bps", input.key.cursor_cache_hit_rate_bps);
-        }
-        request = request
-            .header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str())
-            .header("x-llm-access-reasoning-mode", input.key.reasoning_mode.as_str());
-        if !trace.review_id.is_empty() {
-            request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
-        }
-        if protocol_family == ProtocolFamily::Anthropic
-            && !input.request_headers.contains_key("anthropic-version")
-        {
-            request = request.header("anthropic-version", "2023-06-01");
+                .header("x-llm-access-reasoning-effort", input.key.reasoning_effort.as_str())
+                .header("x-llm-access-reasoning-mode", input.key.reasoning_mode.as_str());
+            if !trace.review_id.is_empty() {
+                request = request.header(MODERATION_FALLBACK_REVIEW_HEADER, &trace.review_id);
+            }
+            if protocol_family == ProtocolFamily::Anthropic
+                && !input.request_headers.contains_key("anthropic-version")
+            {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
         }
     }
     // An explicit graph deadline bounds this node, including managed pool
@@ -501,8 +567,7 @@ async fn dispatch_fallback_attempt(
         model: Some(&target_model),
         scope: if custom.is_some() { "fallback" } else { "managed_hop" },
     };
-    let sending =
-        send_upstream_request(&FALLBACK_CLIENT, request, &mut input.usage_meta, None, info);
+    let sending = send_upstream_request(client, request, &mut input.usage_meta, None, info);
     let received = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, sending).await {
             Ok(result) => {
@@ -1971,6 +2036,7 @@ mod tests {
             .try_acquire("fallback-drop-test".to_string(), None, None)
             .expect("permit");
         let input = ModerationFallbackInput {
+            liftgate: None,
             key: test_key(),
             provider_type: ProviderType::Kiro,
             endpoint: "/v1/messages".into(),
@@ -2126,6 +2192,7 @@ mod tests {
             .with_request_body(&original_body, 1);
 
         let response = dispatch_moderation_fallback(ModerationFallbackInput {
+            liftgate: None,
             key: test_key(),
             provider_type: ProviderType::Kiro,
             endpoint: "/v1/messages".to_string(),

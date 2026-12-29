@@ -16,6 +16,7 @@ pub(in crate::provider) struct GraphEntry;
 
 #[derive(Clone)]
 pub(in crate::provider) struct GraphAdmitted {
+    pub liftgate: super::super::liftgate::Turn,
     pub session: KiroRequestSession,
     pub permit: Arc<super::super::LimitPermit>,
     pub diagnostics: Value,
@@ -228,6 +229,7 @@ pub(super) async fn dispatch(
         .as_bool()
         .unwrap_or(false);
     Box::pin(dispatch_moderation_fallback(ModerationFallbackInput {
+        liftgate: automatic.liftgate.route(&deps),
         key,
         provider_type: ProviderType::Kiro,
         endpoint: "/v1/messages".into(),

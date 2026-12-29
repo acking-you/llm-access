@@ -3,6 +3,7 @@ import { UsageReviewPath } from "../UsageReviewPath";
 import { reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
+import { liftgateDecision } from "../liftgate";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
@@ -878,6 +879,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     tone: moderation.role === "source" ? "warning" : "info",
     title: moderation.reviewId ? `Review ID: ${moderation.reviewId}` : "未记录 Review ID",
   });
+  const handoff = liftgateDecision(diagnostics);
+  if (handoff) badges.push({ label: handoff.label, tone: handoff.allowed ? "info" : "warning", title: handoff.detail });
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });

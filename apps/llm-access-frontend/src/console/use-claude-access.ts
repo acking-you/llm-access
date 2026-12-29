@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type AccountView, type Check, type Inventory, applyChecks, loadInventory } from "./claude-access";
+import { type AccountView, type Check, type Inventory, applyChecks, loadInventory, nextDashboardRead } from "./claude-access";
 import { gatewayApi } from "./gateway-api";
 
 export type Progress = { total: number; done: number; stopped: boolean; outcomes: Map<string, Check["outcome"]> };
@@ -9,7 +9,6 @@ export function useClaudeAccess() {
   const [busy, setBusy] = useState<"read" | "check" | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState("");
-  const [automatic, setAutomatic] = useState(true);
   const [clock, setClock] = useState(Date.now);
   const active = useRef<AbortController | null>(null);
 
@@ -36,29 +35,28 @@ export function useClaudeAccess() {
 
   useEffect(() => {
     void read();
-    const clockId = window.setInterval(() => setClock(Date.now()), 5000);
     return () => {
-      window.clearInterval(clockId);
       active.current?.abort();
       active.current = null;
     };
   }, [read]);
 
   useEffect(() => {
-    if (!automatic) return;
-    const refresh = () => {
-      if (document.visibilityState === "visible") void read();
-    };
-    const timer = window.setInterval(refresh, 30_000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [automatic, read]);
+    if (!view?.rotation?.enabled) return;
+    const due = nextDashboardRead(view.serverTime, view.rotation.window_seconds);
+    const timer = window.setTimeout(() => void read(), Math.max(0, due - view.serverTime - (Date.now() - view.receivedAt)));
+    return () => window.clearTimeout(timer);
+  }, [read, view]);
+
+  // Update local cooldowns and age labels only. No network request or
+  // visibility-change listener is associated with the display clock.
+  useEffect(() => {
+    const clockId = window.setInterval(() => setClock(Date.now()), 60_000);
+    return () => window.clearInterval(clockId);
+  }, []);
 
   // Freeze the filtered selection for one run. Never rescan a failure in a
-  // loop or turn the read-only refresh timer into upstream model discovery.
+  // loop or trigger upstream model discovery without an operator action.
   async function check(selection: AccountView[]) {
     if (!view || active.current) return;
     const names = selection.filter(row => row.canCheck).map(row => row.name);
@@ -101,7 +99,7 @@ export function useClaudeAccess() {
 
   const now = view ? view.serverTime + Math.max(0, clock - view.receivedAt) : clock;
   return {
-    view, busy, progress, error, automatic, setAutomatic, now, read, check,
+    view, busy, progress, error, now, read, check,
     stop: () => active.current?.abort(), dismiss: () => setProgress(null),
   };
 }

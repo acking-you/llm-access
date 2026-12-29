@@ -119,6 +119,42 @@ async fn shared_pair() -> Option<(Arc<Config>, Arc<GlobalRequestLimiter>, Arc<Gl
     Some((config, first, second))
 }
 
+async fn assert_liftgate_budget(
+    first: Arc<GlobalRequestLimiter>,
+    second: Arc<GlobalRequestLimiter>,
+) {
+    let mut workers = tokio::task::JoinSet::new();
+    for n in 0..80 {
+        let limiter = if n % 2 == 0 { first.clone() } else { second.clone() };
+        workers.spawn(async move { limiter.admit_liftgate().await });
+    }
+    let mut accepted = 0;
+    while let Some(task) = workers.join_next().await {
+        match task.expect("admit task") {
+            Ok(()) => accepted += 1,
+            Err(LiftgateDenial::Full {
+                retry_after_ms,
+            }) => assert!((1..=60_000).contains(&retry_after_ms)),
+            Err(other) => panic!("unexpected denial {other:?}"),
+        }
+    }
+    assert_eq!(accepted, 20);
+    first.admit().await.expect("independent ingress budget");
+    assert!(matches!(second.admit_liftgate().await, Err(LiftgateDenial::Full { .. })));
+}
+
+#[tokio::test]
+async fn liftgate_uses_one_fixed_local_window() {
+    let limiter = GlobalRequestLimiter::local(Arc::new(Config::default()));
+    assert_liftgate_budget(limiter.clone(), limiter).await;
+}
+
+#[tokio::test]
+async fn liftgate_shares_a_distinct_window_between_data_planes() {
+    let Some((_, first, second)) = shared_pair().await else { return };
+    assert_liftgate_budget(first, second).await;
+}
+
 #[tokio::test]
 async fn two_data_planes_share_atomic_capacity_and_restart_history() {
     let Some((config, first, second)) = shared_pair().await else { return };

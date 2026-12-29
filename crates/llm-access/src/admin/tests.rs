@@ -326,9 +326,18 @@ async fn claude_access_keeps_all_states_and_strips_credentials_and_provider_erro
         &state,
         vec![active, disabled, empty, missing],
         history,
+        BTreeMap::from([
+            (("safe".to_string(), provider::claude_access::identity_digest("user-safe")),
+                core_store::KiroClaudeHistory { first: Some(core_store::KiroClaudeAbsence { first_at_ms: 1000, through_ms: 1000, source: "catalog".into() }), ..Default::default() }),
+            (("empty".to_string(), provider::claude_access::identity_digest("previous-account")),
+                core_store::KiroClaudeHistory { first: Some(core_store::KiroClaudeAbsence { first_at_ms: 1500, through_ms: 1600, source: "archive".into() }), ..Default::default() }),
+        ]),
+        &Default::default(),
     ))
     .expect("rows");
     assert_eq!(rows[0]["enabled"], true);
+    assert_eq!(rows[0]["first_claude_absence"]["first_at_ms"], 1000);
+    assert!(rows[2]["first_claude_absence"].is_null());
     assert!(rows[0]["skip_reason"].is_null());
     assert!(rows[0]["last_request"].is_null());
     assert_eq!(rows[0]["last_metered"]["last_used_at_ms"], 2000);

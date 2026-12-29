@@ -30,8 +30,13 @@
   color: var(--muted-foreground);
 }
 .ka-page :is(p, small), .ka-detail :is(p, small) { margin: 0; }
-.ka-auto { color: var(--muted-foreground); display: inline-flex; gap: 6px; font-size: 12px; align-items: center; cursor: pointer; margin-right: 5px; }
-.ka-auto input { margin: 0; width: 14px; height: 14px; min-height: 0; accent-color: var(--primary); }
+.ka-schedule {
+  display: flex; align-items: baseline; gap: 4px 14px; flex-wrap: wrap; margin: -4px 0 16px;
+  color: var(--muted-foreground); font-size: 12.5px; line-height: 1.5; font-variant-numeric: tabular-nums;
+}
+.ka-schedule strong { font-weight: 580; color: var(--foreground); }
+.ka-table small.ka-first { white-space: normal; font-size: 11px; font-variant-numeric: tabular-nums; }
+.ka-send .ka-recheck { margin-left: auto; min-height: 24px; padding: 2px 6px; font-size: 12px; }
 .ka-warning, .ka-progress {
   padding: 11px 16px; margin-bottom: 14px; border-radius: 8px; font-size: 13px;
   color: var(--warning); background: var(--warning-soft);
@@ -257,7 +262,6 @@
   .ka-logins button { grid-template-columns: minmax(0,1fr) auto; padding: 8px 6px; gap: 6px; }
   .ka-logins .ka-bar { grid-column: 1/-1; }
   .ka-logins .ka-login-icon { display: none; }
-  .ka-auto { margin-right: auto; }
   .ka-page .console-page-actions > button { flex: none; padding-inline: 10px; }
   .ka-table td[data-label]::before { display: block; margin-bottom: 3px; }
 }
@@ -265,5 +269,4 @@
   .ka-totals svg { display: none; }
   .ka-totals button { padding-inline: 6px; }
   .ka-logins .console-panel-body { grid-template-columns: 1fr; }
-  .ka-auto { flex-basis: 100%; }
 }

@@ -97,9 +97,10 @@ pub use kiro_account::{
     classify_admin_kiro_account_issue, kiro_error_is_auth_401, AdminAccountsSummary,
     AdminKiroAccount, AdminKiroAccountIssue, AdminKiroAccountPageQuery, AdminKiroAccountPatch,
     AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate,
-    KiroStatusRefreshTarget, NewAdminKiroAccount, ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL,
-    ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401, ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED,
-    ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
+    KiroCatalogObservation, KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories,
+    KiroClaudeHistory, KiroClaudeUpdate, KiroStatusRefreshTarget, NewAdminKiroAccount,
+    ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
+    ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
 };
 pub use kiro_model_profile::{
     AdminKiroModelProfile, KiroSystemPromptTokenOffset, UpsertAdminKiroModelProfile,

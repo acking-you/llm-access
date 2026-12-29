@@ -229,6 +229,24 @@ pub trait AdminModelCatalogStore: Send + Sync {
 /// Provider route/account resolution used by data-plane dispatch.
 #[llm_access_erased::erased(ErasedProviderRouteStore)]
 pub trait ProviderRouteStore: Send + Sync {
+    /// Apply one observation, or claim tonight's single check atomically.
+    fn update_kiro_claude_history(
+        &self,
+        _name: &str,
+        _identity_digest: &str,
+        _update: super::KiroClaudeUpdate,
+    ) -> impl std::future::Future<Output = anyhow::Result<bool>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Read only the evidence belonging to this private inventory page.
+    fn kiro_claude_history(
+        &self,
+        _names: &[String],
+    ) -> impl std::future::Future<Output = anyhow::Result<super::KiroClaudeHistories>> + Send {
+        async { Ok(Default::default()) }
+    }
+
     /// Resolve Cursor account candidates allowed by an authenticated key.
     fn resolve_cursor_route_candidates(
         &self,

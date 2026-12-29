@@ -20,7 +20,7 @@ export function Totals({ rows, filters, change }: Props) {
       filter: { access: "available" }, active: filters.access === "available" },
     { label: "无 Claude", icon: CircleMinus, value: totals.absent, hint: "目录未列出", color: "absent",
       filter: { access: "absent" }, active: filters.access === "absent" },
-    { label: "待核验", icon: CircleDashed, value: totals.unknown, hint: rows.filter(r => r.stale && r.canCheck).length + " 份目录过期", color: "unknown",
+    { label: "待核验", icon: CircleDashed, value: totals.unknown, hint: rows.filter(r => r.stale && !r.skip_reason).length + " 份超过 24h", color: "unknown",
       filter: { access: "unknown" }, active: filters.access === "unknown" },
     { label: "暂跳过", icon: Clock3, value: totals.skipped, hint: rows.length - enabled + " 已禁用", color: "skipped",
       filter: { access: "skipped" }, active: filters.access === "skipped" },
@@ -89,8 +89,8 @@ export function Distribution({ rows, filters, change, matching, select, now, evi
   const first = focused ?? rows.find(r => matching.has(r.name)) ?? rows[0];
   return <Panel title="Claude 权限分布" meta="每格一个账号" className="ka-map"
     actions={<div className="ka-modes" aria-label="目录依据">
-      <button aria-pressed={evidence === "current"} onClick={() => setEvidence("current")}>当前有效</button>
-      <button aria-pressed={evidence === "latest"} onClick={() => setEvidence("latest")}>最近记录</button>
+      <button aria-pressed={evidence === "latest"} onClick={() => setEvidence("latest")}>最近核验</button>
+      <button aria-pressed={evidence === "day"} onClick={() => setEvidence("day")}>24h 内</button>
     </div>}>
     <div className="ka-legend">
       {keys.map(key => <button className={"ka-" + key} key={key} aria-pressed={filters.access === key}
@@ -104,16 +104,16 @@ export function Distribution({ rows, filters, change, matching, select, now, evi
       }}>
       {rows.map(row => <button key={row.name} tabIndex={first === row ? 0 : -1}
         className={"ka-" + row.access + (matching.has(row.name) ? "" : " ka-muted") + (row.stale && evidence === "latest" ? " ka-stale" : "")}
-        aria-label={[row.name, row.login, accessLabels[row.access], statusLabel(row), row.stale ? "目录过期" : ""].join(" ")}
+        aria-label={[row.name, row.login, accessLabels[row.access], statusLabel(row), row.stale ? "超过 24 小时" : ""].join(" ")}
         onFocus={() => setFocus(row.name)} onMouseEnter={() => setOver(row.name)} onClick={() => select(row.name)} />)}
     </div>
     <div className="ka-preview" aria-live="polite">
       {preview ? <>
         <strong title={preview.name}>{preview.name}</strong><span>{preview.login}</span>
-        <span className={"ka-text ka-" + preview.access}>{accessLabels[preview.access]}{preview.stale && " · 已过期"}</span>
+        <span className={"ka-text ka-" + preview.access}>{accessLabels[preview.access]}{preview.stale && " · 超过 24h"}</span>
         <span>{statusLabel(preview)}</span>
         <span>{preview.last_request ? requestLabel(preview.last_request) + " · " : ""}{ago(preview.recentAt, now)}</span>
-      </> : evidence === "latest" ? "包含过期目录，斜线格仅代表上次核验结果。" : "点击色块查看账号详情。目录仅代表已列出的模型，实际调用以请求记录为准。"}
+      </> : evidence === "latest" ? "按各账号最近一次核验统计。斜线表示超过 24 小时，点击色块查看详情。" : "点击色块查看账号详情。目录仅代表已列出的模型，实际调用以请求记录为准。"}
     </div>
   </Panel>;
 }

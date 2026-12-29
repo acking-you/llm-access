@@ -307,15 +307,19 @@ pub fn router_with_simulator(
     runtime: runtime::LlmAccessRuntime,
 ) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>) {
     let limiter = global_request_limiter::GlobalRequestLimiter::local(runtime.admin_config_store());
-    let (app, simulator, _) = router_with_global_limiter(runtime, limiter);
+    let (app, simulator, _, _) = router_with_global_limiter(runtime, limiter);
     (app, simulator)
 }
 
 fn router_with_global_limiter(
     runtime: runtime::LlmAccessRuntime,
     limiter: Arc<global_request_limiter::GlobalRequestLimiter>,
-) -> (Router, Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>, Arc<provider::KiroSessionAffinity>)
-{
+) -> (
+    Router,
+    Arc<llm_access_kiro::cache_sim::KiroCacheSimulator>,
+    Arc<provider::KiroSessionAffinity>,
+    provider::ProviderState,
+) {
     let request_activity = Arc::new(activity::RequestActivityTracker::new());
     let geoip = runtime.geoip();
     let mut provider_state = provider::ProviderState::new_with_config_store_activity_and_latency(
@@ -337,7 +341,7 @@ fn router_with_global_limiter(
     let kiro_cache_simulator = provider_state.kiro_cache_simulator();
     let session_persistence = provider_state.session_affinity();
     let state = HttpState {
-        provider_state,
+        provider_state: provider_state.clone(),
         cluster_state: runtime.cluster_state(),
         geoip,
         request_activity,
@@ -620,7 +624,7 @@ fn router_with_global_limiter(
         .with_state(state)
         .layer(middleware::from_fn(request_context::request_context_middleware))
         .layer(cors_layer());
-    (app, kiro_cache_simulator, session_persistence)
+    (app, kiro_cache_simulator, session_persistence, provider_state)
 }
 
 /// Build the HTTP router, discarding the cache simulator handle. Retained for
@@ -698,6 +702,7 @@ async fn provider_entry_handler(
 
 /// Run the HTTP server until interrupted.
 pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
+    provider::liftgate::initialize()?;
     let service_runtime = runtime::LlmAccessRuntime::from_storage_config(&config.storage).await?;
     allocator::collect_process_allocator();
     let cluster_role = match service_runtime.cluster_state() {
@@ -719,10 +724,15 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         admin_config_store.clone(),
     )
     .await?;
-    let (app, kiro_cache_simulator, session_persistence) =
+    let (app, kiro_cache_simulator, session_persistence, provider_state) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
     let mut status_workers = tokio::task::JoinSet::new();
     if background_enabled {
+        if provider::claude_access::rotation::configured() {
+            status_workers.spawn(provider::claude_access::rotation::run(
+                provider_state, service_runtime.admin_kiro_account_store(),
+            ));
+        }
         status_workers.spawn(llm_access_refresh::run(
             kiro_status::refresh_provider(&service_runtime),
             llm_access_refresh::RefreshSchedulerConfig::from_env(),
@@ -1022,7 +1032,7 @@ mod tests {
         for _ in 0..240 {
             limiter.admit().await.expect("fill admission budget");
         }
-        let (app, _, _) = super::router_with_global_limiter(runtime, limiter);
+        let (app, _, _, _) = super::router_with_global_limiter(runtime, limiter);
         for path in llm_access_core::routes::PUBLIC_PROVIDER_ROUTES
             .iter()
             .map(|route| route.path)

@@ -53,7 +53,7 @@ async fn live_thinking_guard_policy_matches_four_way_semantics() {
     println!("LIVE_KIRO_REVIEW create_response_enabled={}", features.create_response_enabled);
     if std::env::var_os("KIRO_LIVE_CHECK_CATALOG").is_some() {
         let catalog =
-            super::super::kiro_capabilities::resolve_kiro_model_catalog(&route, store.as_ref(),None)
+            super::super::kiro_capabilities::resolve_kiro_model_catalog(&route, store.as_ref(),None, &Default::default())
                 .await;
         println!(
             "LIVE_KIRO_REVIEW catalog_has_classifier={:?}",

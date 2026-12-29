@@ -55,6 +55,7 @@ mod groups;
 mod json;
 mod keys;
 mod kiro_account;
+mod kiro_claude_history;
 mod kiro_credit_usage;
 mod kiro_model;
 mod model_catalog;
@@ -3189,6 +3190,63 @@ model:"cursor-test".into(),
         assert_eq!(oldest_summary.missing_balance_count, 0);
         assert_eq!(oldest_summary.total_limit, 400.0);
         assert_eq!(oldest_summary.total_remaining, 130.0);
+    }
+
+    #[tokio::test]
+    async fn kiro_claude_history_is_identity_bound_monotonic_and_claimed_once_per_night(
+    ) -> anyhow::Result<()> {
+        use llm_access_core::store::{KiroCatalogObservation, KiroClaudeDenial, KiroClaudeUpdate};
+        let Ok(database_url) = std::env::var("TEST_POSTGRES_URL") else { return Ok(()) };
+        let _guard = test_db_guard().await;
+        reset_test_db(&database_url).await?;
+        seed_test_kiro_account_page_fixture(&database_url).await?;
+        let repo = super::PostgresControlRepository::connect(&database_url, None).await?;
+        let name = "kiro-credit";
+        let digest = "a".repeat(64);
+        let send = |update| repo.update_claude_history(name, &digest, update);
+        let (a, b) = tokio::try_join!(
+            send(KiroClaudeUpdate::ClaimNight(1000)),
+            send(KiroClaudeUpdate::ClaimNight(1000))
+        )?;
+        assert_ne!(a, b);
+        assert!(!send(KiroClaudeUpdate::ClaimNight(999)).await?);
+        assert!(send(KiroClaudeUpdate::ClaimNight(2000)).await?);
+        let names = vec![name.to_owned()];
+        let id = (name.to_owned(), digest.clone());
+        send(KiroClaudeUpdate::Denial(KiroClaudeDenial {
+            at_ms: 5000,
+            model: "claude-opus-5".into(),
+        }))
+        .await?;
+        assert!(repo.load_claude_history(&names).await?[&id].first.is_none());
+        let catalog = |at_ms, id: &str| {
+            KiroClaudeUpdate::Catalog(KiroCatalogObservation {
+                at_ms,
+                model_count: 1,
+                listed: vec![id.to_owned()],
+                claude: if id.starts_with("claude-") {
+                    [(id.to_owned(), true)].into()
+                } else {
+                    Default::default()
+                },
+            })
+        };
+        send(catalog(4000, "glm")).await?;
+        send(catalog(6000, "claude-sonnet-5-5")).await?;
+        send(catalog(3000, "glm")).await?;
+        let reloaded = super::PostgresControlRepository::connect(&database_url, None).await?;
+        assert!(
+            !reloaded
+                .update_claude_history(name, &digest, KiroClaudeUpdate::ClaimNight(2000))
+                .await?
+        );
+        let result = reloaded.load_claude_history(&names).await?;
+        let row = &result[&id];
+        assert_eq!(row.first.as_ref().expect("absence").first_at_ms, 3000);
+        assert_eq!(row.latest.as_ref().expect("recovered").at_ms, 6000);
+        assert_eq!(row.denial.as_ref().expect("single rejection").at_ms, 5000);
+        assert!(!result.contains_key(&(name.to_owned(), "b".repeat(64))));
+        Ok(())
     }
 
     #[tokio::test]

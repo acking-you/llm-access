@@ -572,6 +572,7 @@ pub(super) async fn stream_kiro_turn(
                 &plan,
                 &ctx.route,
                 ctx.route_store.as_ref(),
+                ctx.rpm_limiter.as_ref(),
                 ctx.kiro_cache_simulator.as_ref(),
                 &mut ctx.usage_meta,
             )
@@ -959,6 +960,7 @@ pub(super) async fn stream_kiro_turn(
                                     &plan,
                                     &guard.route,
                                     route_store.as_ref(),
+                                    rpm_limiter.as_ref(),
                                     kiro_cache_simulator.as_ref(),
                                         &mut guard.usage_meta,
                                 )
@@ -1920,6 +1922,7 @@ pub(super) async fn non_stream_kiro_turn(
                     &plan,
                     &ctx.route,
                     ctx.route_store.as_ref(),
+                    ctx.rpm_limiter.as_ref(),
                     ctx.kiro_cache_simulator.as_ref(),
                     &mut usage_meta,
                 )

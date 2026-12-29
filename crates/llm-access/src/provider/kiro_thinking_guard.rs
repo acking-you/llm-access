@@ -548,6 +548,7 @@ async fn dispatch_guard_fallback(
     diagnostics["kiro_thinking_guard"]["review_fallback"] = json!(true);
     diagnostics["kiro_thinking_guard"]["review_action"] = json!("route_to_approved_node");
     let input = ModerationFallbackInput {
+        liftgate: None,
         key: context.key.clone(),
         provider_type: llm_access_core::provider::ProviderType::Kiro,
         endpoint: context.endpoint.to_owned(),

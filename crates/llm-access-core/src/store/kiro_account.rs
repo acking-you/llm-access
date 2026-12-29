@@ -5,6 +5,65 @@ use serde::{Deserialize, Serialize};
 
 use super::{DEFAULT_KIRO_STATUS_REFRESH_MAX_INTERVAL_SECONDS, KEY_STATUS_ACTIVE};
 
+/// First complete, non-empty catalog without a Claude family entry.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct KiroClaudeAbsence {
+    /// Earliest possible observation time in Unix milliseconds.
+    pub first_at_ms: i64,
+    /// Upper end of the observation window, equal to the start for exact
+    /// timestamps.
+    pub through_ms: i64,
+    /// Origin of the evidence (catalog, archive or snapshot).
+    pub source: String,
+}
+
+/// Latest complete nonempty directory, including model IDs and Claude consent.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KiroCatalogObservation {
+    /// Unix milliseconds when the final page arrived.
+    pub at_ms: i64,
+    /// Number of models across all pages.
+    pub model_count: usize,
+    /// Exact model IDs used for key-scoped listing after an API restart.
+    #[serde(default)]
+    pub listed: Vec<String>,
+    /// Model IDs and corresponding consent status.
+    pub claude: std::collections::BTreeMap<String, bool>,
+}
+
+/// An observed model rejection does not imply loss of the entire family.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KiroClaudeDenial {
+    /// Time of the upstream rejection.
+    pub at_ms: i64,
+    /// Actual Claude model that received INVALID_MODEL_ID.
+    pub model: String,
+}
+
+/// Smallest persistent view needed by the private dashboard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KiroClaudeHistory {
+    /// Earliest verified negative, retained across recovery.
+    pub first: Option<KiroClaudeAbsence>,
+    /// Last complete catalog, including recovered permission.
+    pub latest: Option<KiroCatalogObservation>,
+    /// Last model-specific negative during traffic.
+    pub denial: Option<KiroClaudeDenial>,
+}
+
+/// Evidence updates never edit credential, routing or account state.
+pub enum KiroClaudeUpdate {
+    /// Reserve a given UTC+8 midnight once, before any network I/O.
+    ClaimNight(i64),
+    /// Record a successful, non-empty catalog.
+    Catalog(KiroCatalogObservation),
+    /// Remember a single rejected model independently.
+    Denial(KiroClaudeDenial),
+}
+
+/// Private lookup by account name and digest of the routing identity.
+pub type KiroClaudeHistories = std::collections::BTreeMap<(String, String), KiroClaudeHistory>;
+
 const fn default_kiro_channel_rpm_limit() -> u64 {
     super::DEFAULT_KIRO_CHANNEL_RPM_LIMIT
 }

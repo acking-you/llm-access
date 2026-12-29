@@ -35,6 +35,7 @@ pub(crate) mod kiro_suspension;
 mod kiro_thinking_guard;
 mod kiro_timeout;
 mod kiro_usage;
+pub(crate) mod liftgate;
 mod limiter;
 mod moderation_fallback;
 mod request_fallback;

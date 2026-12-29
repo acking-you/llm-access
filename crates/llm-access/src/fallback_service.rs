@@ -16,6 +16,13 @@ pub(crate) static CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::Lazy
 });
 
 pub(crate) fn endpoint_url(base: &str, endpoint: &str) -> Result<String, String> {
+    if crate::provider::liftgate::reserved_url(base) {
+        return Err("Reserved Liftgate service endpoint".into());
+    }
+    build_endpoint_url(base, endpoint)
+}
+
+pub(crate) fn build_endpoint_url(base: &str, endpoint: &str) -> Result<String, String> {
     let mut url = url::Url::parse(base).map_err(|_| "Invalid custom service base URL")?;
     let path = url.path().trim_end_matches('/');
     let path = if path.is_empty() { "/v1" } else { path };
