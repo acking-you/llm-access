@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 
 use super::ProviderUsageMetadata;
 
+mod activity;
+pub(super) use activity::{latest, Recent};
+
 /// Describes the actual encoder paired with the outgoing HTTP request.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +88,8 @@ pub(super) struct SendInfo<'a> {
 
 #[derive(Clone, Debug, Serialize)]
 struct Attempt {
+    #[serde(skip)]
+    activity_id: Option<u64>,
     attempt: usize,
     protocol: Wire,
     endpoint: Option<&'static str>,
@@ -178,6 +183,7 @@ impl Trace {
         {
             if send.outcome == "cancelled" {
                 send.outcome = "timeout";
+                activity::finish(send);
             }
         }
     }
@@ -190,7 +196,8 @@ impl Trace {
             layer.omitted = layer.omitted.saturating_add(1);
         }
         let attempt = layer.omitted + layer.sends.len() + 1;
-        layer.sends.push(Attempt {
+        let mut send = Attempt {
+            activity_id: None,
             attempt,
             protocol: info.protocol,
             endpoint: info.protocol.endpoint(),
@@ -201,7 +208,9 @@ impl Trace {
             elapsed_ms: None,
             status_code: None,
             outcome: "in_flight",
-        });
+        };
+        send.activity_id = activity::start(&send);
+        layer.sends.push(send);
         InFlight {
             trace: self.clone(),
             attempt,
@@ -247,6 +256,7 @@ impl Drop for InFlight {
             send.elapsed_ms =
                 Some(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
             send.outcome = self.outcome;
+            activity::finish(send);
         }
     }
 }

@@ -1,4 +1,5 @@
 import type { JsonObject, Tone } from "./model";
+import type { LastRequest } from "./claude-access";
 
 function object(value: unknown): JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
@@ -36,6 +37,35 @@ export function usageRequestedModel(row: JsonObject): string {
 export function requestChainAttempts(row: JsonObject): JsonObject[] | null {
   const chain = object(usageDiagnostics(row).request_chain);
   return chain.record_kind === "request" && Array.isArray(chain.attempts) ? chain.attempts.map(object) : null;
+}
+
+/** Usage's top-level status may belong to the managed fallback. Only return
+ * physical Kiro sends to the requested account, with no prompts or URLs. */
+export function accountSends(events: JsonObject[], account: string): LastRequest[] {
+  const sends: LastRequest[] = [];
+  const number = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+  for (const event of events) {
+    const layers = requestChainAttempts(event) ?? [event];
+    for (const layer of layers) {
+      const attempts = usageDiagnostics(layer).protocol_attempts;
+      if (!Array.isArray(attempts)) continue;
+      attempts.map(object).forEach((row, i) => {
+        if (row.account_name !== account || typeof row.protocol !== "string" ||
+            !["kiro_generate", "kiro_responses", "kiro_mcp"].includes(row.protocol)) return;
+        const time = number(row.started_at_ms);
+        if (!time || time < 0) return;
+        sends.push({
+          protocol: row.protocol, scope: typeof row.scope === "string" ? row.scope : "",
+          model: typeof row.model === "string" ? row.model : null, started_at_ms: time,
+          elapsed_ms: number(row.elapsed_ms), status_code: number(row.status_code),
+          outcome: typeof row.outcome === "string" ? row.outcome : "",
+          layer_status: i === attempts.length - 1 && layer.account_name === account ? number(layer.status_code) : null,
+          usage_id: typeof event.id === "string" ? event.id : null,
+        });
+      });
+    }
+  }
+  return sends.sort((a, b) => b.started_at_ms - a.started_at_ms);
 }
 
 export function requestChainIds(chain: JsonObject): string[] {

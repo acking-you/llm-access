@@ -26,7 +26,6 @@ const PAGE: usize = 24;
 const LIVE_DISCOVERY: usize = 4;
 const MAX_CANDIDATES: usize = 4096;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-static REFRESHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub(super) struct Summary {
@@ -111,7 +110,9 @@ async fn discover_one(
     deps: ProviderDispatchDeps,
     timeout: Duration,
 ) -> bool {
-    let Ok(Ok(_slot)) = tokio::time::timeout(timeout, REFRESHES.acquire()).await else {
+    let Ok(Ok(_slot)) =
+        tokio::time::timeout(timeout, super::kiro_capabilities::CATALOG_SLOTS.acquire()).await
+    else {
         return false;
     };
     if super::errors::proxy_cooldown_key_for_route(&route).is_some_and(|key| {

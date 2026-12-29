@@ -264,6 +264,106 @@ pub(crate) async fn delete_admin_kiro_account_group(
 }
 
 
+/// Read all account states, independent of review keys and routing eligibility.
+/// Page projection never resolves credentials or makes an upstream request.
+pub(crate) async fn list_claude_access(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<AdminListQuery>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let Ok(page) = state
+        .admin_kiro_account_store
+        .list_admin_kiro_accounts_page(admin_page_request(query))
+        .await
+    else {
+        return internal_error("Failed to list Kiro access").into_response();
+    };
+    let names = page
+        .accounts
+        .iter()
+        .map(|a| a.name.clone())
+        .collect::<Vec<_>>();
+    let history = state
+        .admin_account_usage_store
+        .latest_account_usage(ProviderType::Kiro, &names)
+        .await;
+    let history_available = history.is_ok();
+    let accounts = provider::claude_access::rows(
+        &state.provider_state,
+        page.accounts,
+        history.unwrap_or_default(),
+    );
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "accounts": accounts,
+            "total": page.total,
+            "limit": page.limit,
+            "offset": page.offset,
+            "has_more": page.has_more,
+            "generated_at": now_ms(),
+            "history_available": history_available,
+            "catalog_ttl_seconds": provider::claude_access::TTL_SECONDS,
+            "empty_ttl_seconds": provider::claude_access::EMPTY_SECONDS,
+            "batch_size": provider::claude_access::BATCH,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccessRefresh {
+    accounts: Vec<String>,
+}
+
+pub(crate) async fn refresh_claude_access(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Json(request): Json<AccessRefresh>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let mut seen = HashSet::new();
+    if !(1..=provider::claude_access::BATCH).contains(&request.accounts.len())
+        || request
+            .accounts
+            .iter()
+            .any(|name| name.trim().is_empty() || name.len() > 512 || !seen.insert(name))
+    {
+        return bad_request("Provide a bounded list of distinct Kiro account names")
+            .into_response();
+    }
+    // Recheck the authoritative enabled set even if the dashboard was left
+    // open, or a caller submits a disabled name directly.
+    let Ok(targets) = state
+        .admin_kiro_account_store
+        .list_kiro_status_refresh_targets()
+        .await
+    else {
+        return internal_error("Failed to load Kiro inventory").into_response();
+    };
+    let enabled = targets
+        .into_iter()
+        .filter(|row| !row.disabled && seen.contains(&row.name))
+        .map(|row| row.name)
+        .collect();
+    let results =
+        provider::claude_access::refresh(&state.provider_state, &enabled, request.accounts).await;
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "results": results,
+            "generated_at": now_ms(),
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) async fn list_admin_kiro_accounts(
     State(state): State<HttpState>,
     headers: HeaderMap,

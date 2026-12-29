@@ -76,6 +76,16 @@ The [React app](../apps/llm-access-frontend/README.md) owns operational
 screens and saves. The public Yew site links to this console. Keep write
 contracts, validation, read-back and the public Kiro examples in sync.
 
+The private [account dashboard](../apps/llm-access-frontend/README.md#account-dashboard)
+reads `GET /admin/kiro-gateway/claude-access` in pages. It joins inventory
+with the local scheduler, per-identity model catalog and a batch read of
+the latest account rollups. A bounded projection of Kiro wire attempts
+records the actual account before retries and fallback. It holds no prompts,
+upstream URLs or credentials. `POST /admin/kiro-gateway/claude-access/refresh`
+accepts an `accounts` array of 1–12 distinct names. Each catalog request
+uses the shared account lease and RPM limiter. The result does not rewrite
+the global model registry.
+
 `GET /admin/llm-gateway/review-keys` returns the selected Kiro reviewer.
 Use `provider=kiro` or `provider=opencode` to list eligible choices with
 `q`, `id` and `offset`. Pages contain only IDs, names and the optional

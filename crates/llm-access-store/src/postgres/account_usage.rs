@@ -285,6 +285,41 @@ fn decode_model_price_row(row: &sqlx_postgres::PgRow) -> anyhow::Result<AdminMod
 }
 
 impl AdminAccountUsageStore for PostgresControlRepository {
+    async fn latest_account_usage(
+        &self,
+        provider_type: ProviderType,
+        names: &[String],
+    ) -> anyhow::Result<
+        std::collections::BTreeMap<String, llm_access_core::store::AdminLatestAccountUsage>,
+    > {
+        use llm_access_core::store::AdminLatestAccountUsage;
+
+        if names.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        self.ensure_connection_alive()?;
+        let rows = query(
+            "SELECT DISTINCT ON (account_name) account_name, model, last_used_at_ms
+             FROM llm_account_model_usage_rollups
+             WHERE provider_type = $1 AND account_name = ANY($2::text[])
+               AND last_used_at_ms IS NOT NULL
+             ORDER BY account_name, last_used_at_ms DESC, model",
+        )
+        .bind(provider_type.as_storage_str())
+        .bind(names)
+        .fetch_all(&self.client.pool)
+        .await
+        .context("load latest per-account usage for inventory page")?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((row.try_get("account_name")?, AdminLatestAccountUsage {
+                    model: row.try_get("model")?,
+                    last_used_at_ms: row.try_get("last_used_at_ms")?,
+                }))
+            })
+            .collect()
+    }
+
     async fn get_admin_account_usage(
         &self,
         provider_type: ProviderType,

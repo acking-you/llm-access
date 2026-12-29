@@ -78,7 +78,7 @@ use errors::{
     transient_invalid_model_cooldown, SameAccountRetryReason,
 };
 pub(crate) use kiro_capabilities::{
-    fetch_kiro_model_catalog_for_sync, ListAvailableModelsResponse,
+    claude_access, fetch_kiro_model_catalog_for_sync, ListAvailableModelsResponse,
 };
 pub(crate) use kiro_dispatch::call_kiro_generate_for_route;
 #[cfg(test)]

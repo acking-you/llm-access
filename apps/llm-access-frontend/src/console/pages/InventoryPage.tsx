@@ -616,6 +616,8 @@ export function InventoryPage(props: { kind: InventoryKind }) {
             </>
           ) : (
             <>
+              {props.kind === "kiro-accounts" || props.kind === "kiro-status" ?
+                <a href="/console/kiro/claude-access">Claude 权限看板</a> : null}
               <RefreshButton loading={loading} onClick={() => void load()} />
             </>
           )

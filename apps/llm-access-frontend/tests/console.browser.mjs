@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { boardFixture, verifyBoard, verifyNarrowBoard } from "./claude-access.fixture.mjs";
 const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
 
 const key = {
@@ -26,12 +27,16 @@ const pool = {
 const poolTrace = { summary: pool.summary, model: "gpt-5.6-sol", account_name: "fixture-0", status_code: 200, latency_ms: 1011,
   usage_event_id: "demo-guard", protocol_attempts: [{ attempt: 1, account_name: "fixture-0", model: "gpt-5.6-sol", protocol: "kiro_responses", outcome: "completed", status_code: 200 }] };
 const writes = [];
+const board = boardFixture();
 const peer = createServer(async (req, res) => {
   const path = new URL(req.url, "http://localhost").pathname;
   let body = "";
   for await (const chunk of req) body += chunk;
   if (body) writes.push([path, JSON.parse(body)]);
   let result = {};
+  if (path.startsWith("/admin/kiro-gateway/claude-access")) {
+    result = board.respond(new URL(req.url, "http://localhost"), body);
+  }
   if (path.endsWith("/review-pool")) {
     if (req.method === "POST") {
       const change = JSON.parse(body);
@@ -203,11 +208,13 @@ try {
   await shot("pool-usage");
   await reviews.first().getByText("查看审核池 Usage ↗").click();
   await page.getByText("审核调用失败", { exact: true }).first().waitFor();
+  await verifyBoard(page, address, board, shot);
   await page.goto(address);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByText("内部审核", { exact: true }).waitFor();
   await shot("mobile");
+  await verifyNarrowBoard(page, address, shot);
   await page.goto(address + "/policy/review-pool");
   await page.getByText("fixture-0", { exact: true }).waitFor();
   await shot("mobile-review-pool");

@@ -42,8 +42,8 @@ pub fn default_kiro_policy_fallback_model() -> String {
 }
 
 pub use account_usage::{
-    AccountPricingTokens, AdminAccountModelUsage, AdminAccountUsageSummary, AdminModelTokenPrice,
-    AdminUsageCost, UpsertAdminModelTokenPrice,
+    AccountPricingTokens, AdminAccountModelUsage, AdminAccountUsageSummary,
+    AdminLatestAccountUsage, AdminModelTokenPrice, AdminUsageCost, UpsertAdminModelTokenPrice,
 };
 pub use anthropic_upstream::{
     canonical_anthropic_upstream_pool_mode, cap_anthropic_cache_read_tokens,

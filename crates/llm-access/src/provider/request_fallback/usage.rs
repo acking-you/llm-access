@@ -384,7 +384,13 @@ impl ChainStore {
                     .unwrap_or_else(|| json!({}));
                 // The provider may have been dropped before its finalizer.
                 // Use only the physical sends owned by this layer.
-                self.protocol_trace.at(*index).append_to(&mut detail);
+                let trace = self.protocol_trace.at(*index);
+                trace.append_to(&mut detail);
+                trace.attach_usage(
+                    &self.root.request_usage_event_id,
+                    attempt.account_name.as_deref(),
+                    attempt.status_code.try_into().ok(),
+                );
                 if let Some(object) = detail.as_object_mut() {
                     object.remove("request_chain");
                     object.entry("protocol_attempts").or_insert_with(|| json!([]));

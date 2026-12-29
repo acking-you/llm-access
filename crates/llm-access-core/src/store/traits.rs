@@ -63,6 +63,15 @@ use crate::{provider::ProviderType, usage::UsageEvent};
 /// Admin queries for durable upstream-account usage and model prices.
 #[llm_access_erased::erased(ErasedAdminAccountUsageStore)]
 pub trait AdminAccountUsageStore: Send + Sync {
+    /// Latest model and timestamp for each account on one inventory page.
+    fn latest_account_usage(
+        &self,
+        provider_type: ProviderType,
+        names: &[String],
+    ) -> impl std::future::Future<
+        Output = anyhow::Result<std::collections::BTreeMap<String, super::AdminLatestAccountUsage>>,
+    > + Send;
+
     /// Load cumulative token and current-price cost details for one account.
     fn get_admin_account_usage(
         &self,

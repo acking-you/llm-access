@@ -395,6 +395,11 @@ fn router_with_global_limiter(
             "/admin/llm-access/model-prices",
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
+        .route("/admin/kiro-gateway/claude-access", get(admin::list_claude_access))
+        .route(
+            "/admin/kiro-gateway/claude-access/refresh",
+            post(admin::refresh_claude_access).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/admin/kiro-gateway/model-catalog", get(admin::get_admin_kiro_model_catalog))
         .route("/admin/kiro-gateway/model-catalog/sync", post(admin::sync_admin_kiro_model_catalog))
         .route(
@@ -976,7 +981,7 @@ mod tests {
     static SUPPORT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
-    struct EmptyStore;
+    pub(crate) struct EmptyStore;
 
     impl llm_access_core::store::native::ControlStore for EmptyStore {
         async fn authenticate_bearer_secret(
@@ -1306,6 +1311,65 @@ mod tests {
     }
 
 
+    #[tokio::test]
+    async fn claude_access_is_private_bounded_and_does_not_expose_unconfigured_accounts() {
+        let path = "/admin/kiro-gateway/claude-access";
+        let router = test_router();
+        for (host, status) in
+            [("public.example", StatusCode::FORBIDDEN), ("localhost", StatusCode::OK)]
+        {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("list");
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                let body = to_bytes(response.into_body(), 8192).await.expect("body");
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("page");
+                assert_eq!(json["total"], 0);
+                assert_eq!(json["catalog_ttl_seconds"], 180);
+                assert_eq!(json["batch_size"], 12);
+            }
+        }
+        for (host, names, status) in [
+            ("public.example", vec!["x".to_string()], StatusCode::FORBIDDEN),
+            ("localhost", vec![], StatusCode::BAD_REQUEST),
+            ("localhost", vec![String::from(" ")], StatusCode::BAD_REQUEST),
+            ("localhost", vec![String::from("a"); 2], StatusCode::BAD_REQUEST),
+            ("localhost", vec!["a".repeat(513)], StatusCode::BAD_REQUEST),
+            ("localhost", (0..13).map(|n| n.to_string()).collect(), StatusCode::BAD_REQUEST),
+            ("localhost", vec!["x".repeat(20_000)], StatusCode::PAYLOAD_TOO_LARGE),
+            ("localhost", vec!["missing".to_string()], StatusCode::OK),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("{path}/refresh"))
+                        .header(header::HOST, host)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::json!({"accounts":names}).to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("refresh");
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                let body = to_bytes(response.into_body(), 8192).await.expect("body");
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("checks");
+                assert_eq!(json["results"][0]["outcome"], "skipped");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn router_serves_admin_kiro_model_catalog_for_local_request() {

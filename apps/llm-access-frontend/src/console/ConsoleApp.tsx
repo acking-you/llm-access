@@ -7,6 +7,7 @@ import {
   DatabaseZap,
   BadgeDollarSign,
   Gauge,
+  Grid2X2,
   KeyRound,
   Menu,
   Moon,
@@ -36,6 +37,7 @@ const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => 
 const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
 const KiroRuntimePage = lazy(() => import("./pages/KiroRuntimePage").then(module => ({ default: module.KiroRuntimePage })));
 const ReviewPoolPage = lazy(() => import("./pages/ReviewPoolPage"));
+const ClaudeAccessPage = lazy(() => import("./pages/ClaudeAccessPage"));
 const ModerationPage = lazy(() => import("./pages/ModerationPage").then(module => ({ default: module.ModerationPage })));
 const MonitorPage = lazy(() => import("./pages/MonitorPage").then(module => ({ default: module.MonitorPage })));
 const ProxiesPage = lazy(() => import("./pages/ProxiesPage").then(module => ({ default: module.ProxiesPage })));
@@ -72,6 +74,7 @@ type RouteId =
   | "requests"
   | "kiro-runtime"
   | "kiro-accounts"
+  | "claude-access"
   | "kiro-status"
   | "kiro-keys"
   | "kiro-groups"
@@ -102,6 +105,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "journal", path: "/console/journal", label: "日志归档", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
   { id: "requests", path: "/console/requests", label: "申请与赞助", description: "审核 Kiro 密钥申请与赞助记录", icon: ShieldCheck, group: "Kiro" },
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
+  { id: "claude-access", path: "/console/kiro/claude-access", label: "账号看板", description: "Claude 权限、登录方式与最近请求", icon: Grid2X2, group: "Kiro" },
   { id: "kiro-accounts", path: "/console/kiro/accounts", label: "账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
   { id: "kiro-status", path: "/console/kiro/health", label: "账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
   { id: "kiro-keys", path: "/console/kiro/keys", label: "访问密钥", description: "缓存、模型、fallback 和路由", icon: KeyRound, group: "Kiro" },
@@ -484,6 +488,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "kiro-runtime": return <KiroRuntimePage onNavigate={navigate} />;
     case "fallback": return <FallbackPage />;
     case "review-pool": return <ReviewPoolPage />;
+    case "claude-access": return <ClaudeAccessPage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;
     case "runtime-settings": return <SettingsPage />;

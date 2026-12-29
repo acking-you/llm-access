@@ -293,6 +293,57 @@ fn sample_kiro_account(name: &str, remaining: f64, limit: f64) -> core_store::Ad
     }
 }
 
+#[tokio::test]
+async fn claude_access_keeps_all_states_and_strips_credentials_and_provider_errors() {
+    use std::sync::Arc;
+    let state = provider::ProviderState::new(
+        Arc::new(crate::tests::EmptyStore),
+        Arc::new(core_store::EmptyProviderRouteStore),
+    );
+    let mut active = sample_kiro_account("safe", 1.0, 50.0);
+    active.email = Some("secret@example.test".into());
+    active.machine_id = Some("secret-id".into());
+    active.source_db_path = Some("/secret".into());
+    active.profile_arn = Some("secret-arn".into());
+    active.effective_proxy_url = Some("http://user:secret@localhost".into());
+    active.issue_summary = Some("secret-error".into());
+    active.cache.error_message = Some("secret-cache".into());
+    active.cache.status = "ready".into();
+    active.cache.last_checked_at = Some(3000);
+    active.minimum_remaining_credits_before_block = 3.0;
+    let mut disabled = active.clone();
+    disabled.name = "disabled".into();
+    disabled.disabled = true;
+    disabled.disabled_reason = Some("TEMPORARILY_SUSPENDED".into());
+    let empty = sample_kiro_account("empty", 0.0, 50.0);
+    let mut missing = sample_kiro_account("unknown", 1.0, 50.0);
+    missing.balance = None;
+    let history = BTreeMap::from([("safe".to_string(), core_store::AdminLatestAccountUsage {
+        model: "glm-5".to_string(),
+        last_used_at_ms: 2000,
+    })]);
+    let rows = serde_json::to_value(provider::claude_access::rows(
+        &state,
+        vec![active, disabled, empty, missing],
+        history,
+    ))
+    .expect("rows");
+    assert_eq!(rows[0]["enabled"], true);
+    assert!(rows[0]["skip_reason"].is_null());
+    assert!(rows[0]["last_request"].is_null());
+    assert_eq!(rows[0]["last_metered"]["last_used_at_ms"], 2000);
+    assert_eq!(rows[0]["last_checked_at"], 3000);
+    assert_eq!(rows[1]["enabled"], false);
+    assert_eq!(rows[1]["issue_kind"], "suspended");
+    assert_eq!(rows[1]["skip_reason"], "disabled");
+    assert_eq!(rows[2]["skip_reason"], "depleted");
+    assert_eq!(rows[3]["skip_reason"], "unknown_balance");
+    let json = rows.to_string();
+    for value in ["secret", "user-safe", "proxy_url", "auth_json", "email", "machine_id"] {
+        assert!(!json.contains(value), "leaked {value}");
+    }
+}
+
 fn sample_kiro_group(id: &str, account_names: &[&str]) -> core_store::AdminAccountGroup {
     core_store::AdminAccountGroup {
         id: id.to_string(),

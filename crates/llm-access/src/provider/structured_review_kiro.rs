@@ -417,6 +417,15 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     {
         return KiroReviewOutcome::AccountingFailed;
     }
+    for call in &usage.attempts {
+        if let Some(id) = &attempt.usage_event_id {
+            call.protocol_attempts.attach_usage(
+                id,
+                Some(&call.account_name),
+                Some(call.status_code),
+            );
+        }
+    }
     match decision {
         Ok(mut value) => {
             let route = super::structured_review::ReviewRoute {

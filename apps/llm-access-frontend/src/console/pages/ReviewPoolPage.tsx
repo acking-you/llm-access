@@ -160,6 +160,7 @@ export default function ReviewPoolPage() {
   return <div className="console-page rp-page">
     <PageHeader eyebrow="KIRO · REVIEW" title="审核池" description="将有积分、目录中没有 Claude 的账号用于内容审核与 Thinking Guard。"
       actions={<>
+        <a href="/console/kiro/claude-access">全量账号看板</a>
         {busy === "scan" ? <button onClick={() => { controller.current?.abort(); setBusy(null); setNote("已停止后续核验。"); }}>停止核验</button> :
           <button disabled={!!busy || dirty || !view} onClick={() => void action("scan")}><ListChecks size={15} />核验目录</button>}
         <button disabled={!!busy || dirty} onClick={() => void action("read")}>刷新</button>

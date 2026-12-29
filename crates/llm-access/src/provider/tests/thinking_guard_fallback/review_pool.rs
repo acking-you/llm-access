@@ -128,6 +128,53 @@ impl Peers {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn claude_access_catalog_respects_slots_rpm_cache_and_does_not_generate() {
+    use crate::provider::claude_access;
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let peers = Peers::start(true, true, Verdict::Allow).await;
+    let setup = peers.configure().await;
+    let state = &setup.state;
+    let enabled = std::collections::HashSet::from(["kiro-a".to_string()]);
+    let check = || async {
+        serde_json::to_value(claude_access::refresh(state, &enabled, vec!["kiro-a".into()]).await)
+            .expect("checks")
+    };
+    let lease = || {
+        state
+            .kiro_request_scheduler
+            .try_acquire("kiro-a", 2, 0, std::time::Instant::now())
+            .expect("slot")
+    };
+    let slots = (lease(), lease());
+    assert_eq!(check().await[0]["outcome"], "busy");
+    drop(slots);
+    let rpm = || {
+        state
+            .rpm_limiter
+            .snapshot("kiro:kiro-a", 2, std::time::Instant::now())
+    };
+    assert_eq!(rpm().observed, 0);
+    let (a, b) = tokio::join!(check(), check());
+    let outcomes = [a[0]["outcome"].as_str(), b[0]["outcome"].as_str()];
+    assert!(outcomes.contains(&Some("refreshed")), "{a}, {b}");
+    assert!(outcomes.contains(&Some("cached")));
+    assert_eq!(a[0]["catalog"]["claude"][0]["id"], "claude-opus-4-8");
+    assert_eq!(a[0]["catalog"]["model_count"], 3);
+    assert_eq!(rpm().observed, 1);
+    crate::provider::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    state
+        .rpm_limiter
+        .try_reserve("kiro:kiro-a", 2, std::time::Instant::now())
+        .expect("second start")
+        .commit();
+    assert_eq!(check().await[0]["outcome"], "rpm");
+    assert!(peers.calls.lock().expect("calls").is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn review_pool_samples_share_rpm_and_record_both_real_wire_protocols() {
     let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()

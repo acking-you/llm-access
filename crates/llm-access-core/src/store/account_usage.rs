@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::ProviderType;
 
+/// Latest durable metering bucket for an account. It does not prove an
+/// upstream HTTP outcome or grant access to any model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminLatestAccountUsage {
+    /// Effective model recorded by the accounting ledger.
+    pub model: String,
+    /// Time of the most recent event in that bucket.
+    pub last_used_at_ms: i64,
+}
+
 /// Raw token counts covered by a durable request-pricing bucket. Non-read input
 /// includes cache writes, matching the original usage-event storage contract.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

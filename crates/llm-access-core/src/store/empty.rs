@@ -117,6 +117,14 @@ impl ManagedAccountStore for EmptyManagedAccountStore {
 
 
 impl AdminAccountUsageStore for EmptyAdminAccountUsageStore {
+    async fn latest_account_usage(
+        &self,
+        _provider_type: ProviderType,
+        _names: &[String],
+    ) -> anyhow::Result<std::collections::BTreeMap<String, super::AdminLatestAccountUsage>> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
     async fn get_admin_account_usage(
         &self,
         _provider_type: ProviderType,

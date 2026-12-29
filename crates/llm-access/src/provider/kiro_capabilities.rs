@@ -27,6 +27,9 @@ use super::{
 };
 use crate::kiro_refresh;
 
+pub(crate) mod claude_access;
+pub(super) static CATALOG_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 const KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV: &str = "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL";
 const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const CAPABILITY_FAILURE_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -378,19 +381,14 @@ struct CatalogState {
     snapshot: Option<(Instant, ListAvailableModelsResponse)>,
     // Snapshot before removing a runtime-rejected model. Losing just one
     // Claude model does not make this a non-Claude account.
-    listed_claude: bool,
+    listing: claude_access::Listing,
     // Runtime rejections override even a recently advertised model.
     rejected: HashMap<String, Instant>,
 }
 
 impl CatalogState {
     fn publish(&mut self, now: Instant, catalog: &ListAvailableModelsResponse) {
-        use llm_access_core::store::kiro_review::is_claude;
-        self.listed_claude = catalog.models.iter().any(|model| {
-            is_claude(&model.model_id)
-                || model.model_name.as_deref().is_some_and(is_claude)
-                || model.model_provider.as_deref().is_some_and(is_claude)
-        });
+        self.listing = claude_access::Listing::from_catalog(catalog);
         self.snapshot = Some((now, catalog.clone()));
     }
 
@@ -411,20 +409,10 @@ impl CatalogState {
             .map(|m| Model {
                 id: &m.model_id,
                 usable: self.availability(&m.model_id, now) == Some(true)
-                    && m.consent_status.as_deref().is_none_or(|status| {
-                        matches!(
-                            status.to_ascii_uppercase().as_str(),
-                            "NOT_REQUIRED"
-                                | "ACCEPTED"
-                                | "GRANTED"
-                                | "CONSENTED"
-                                | "APPROVED"
-                                | ""
-                        )
-                    }),
+                    && consent_granted(m),
             })
             .collect::<Vec<_>>();
-        Some((policy.classify(self.listed_claude, &models), age.as_secs()))
+        Some((policy.classify(self.listing.has_claude(), &models), age.as_secs()))
     }
 
     fn availability(&self, model: &str, now: Instant) -> Option<bool> {
@@ -462,12 +450,25 @@ static MODEL_CATALOG_CACHE: LazyLock<Mutex<HashMap<String, Arc<CatalogEntry>>>> 
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn catalog_key(route: &ProviderKiroRoute) -> String {
+    catalog_key_for(&route.routing_identity, &route.api_region, route.profile_arn.as_deref())
+}
+
+fn consent_granted(model: &AvailableModel) -> bool {
+    model.consent_status.as_deref().is_none_or(|status| {
+        matches!(
+            status.to_ascii_uppercase().as_str(),
+            "NOT_REQUIRED" | "ACCEPTED" | "GRANTED" | "CONSENTED" | "APPROVED" | ""
+        )
+    })
+}
+
+fn catalog_key_for(identity: &str, region: &str, profile: Option<&str>) -> String {
     format!(
         "{}\0{}\0{}\0{}",
-        route.routing_identity,
-        route.api_region,
-        route.profile_arn.as_deref().unwrap_or_default(),
-        control_plane_base_url(&route.api_region)
+        identity,
+        region,
+        profile.unwrap_or_default(),
+        control_plane_base_url(region)
     )
 }
 
@@ -589,9 +590,11 @@ async fn resolve_catalog(
             }
         }
     }
-    let catalog =
-        tokio::time::timeout(Duration::from_secs(30), fetch_model_catalog(route, route_store))
-            .await??;
+    let catalog = tokio::time::timeout(
+        Duration::from_secs(30),
+        fetch_model_catalog(route, route_store, None),
+    )
+    .await??;
     let mut state = entry.state.lock().expect("catalog state");
     let now = Instant::now();
     state.publish(now, &catalog);
@@ -616,7 +619,7 @@ pub(crate) async fn fetch_kiro_model_catalog_for_sync(
         .context("Kiro catalog account busy or cooling down")?;
     let entry = catalog_entry(route);
     let _refresh = entry.refresh.lock().await;
-    let catalog = fetch_model_catalog(route, route_store).await?;
+    let catalog = fetch_model_catalog(route, route_store, None).await?;
     entry
         .state
         .lock()
@@ -980,6 +983,7 @@ fn cache_capability_result(
 async fn fetch_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
+    budget: Option<&claude_access::CatalogBudget<'_>>,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
     let endpoint = control_plane_base_url(context.auth.effective_api_region());
@@ -1003,7 +1007,7 @@ async fn fetch_model_catalog(
         }
         let url = format!("{endpoint}/List-Available-Models");
         let response =
-            match send_list_available_models(&client, &url, &query, &context.access_token, &context.auth).await {
+            match send_list_available_models(&client, &url, &query, &context.access_token, &context.auth, budget).await {
                 Err(err) if err.is::<super::kiro_suspension::Denied>() => {
                     return Err(super::kiro_suspension::disable(route, route_store, Some(&context.access_token)).await.into());
                 },
@@ -1013,6 +1017,9 @@ async fn fetch_model_catalog(
             .json::<ListAvailableModelsResponse>()
             .await
             .context("parse Kiro List-Available-Models")?;
+        if page.models.iter().any(|model| model.model_id.trim().is_empty()) {
+            bail!("Kiro List-Available-Models returned an empty model id");
+        }
         catalog.models.extend(page.models);
         if page.default_model_id.is_some() {
             catalog.default_model_id = page.default_model_id;
@@ -1031,6 +1038,7 @@ async fn send_list_available_models(
     query: &[(&str, String)],
     access_token: &str,
     auth: &llm_access_kiro::auth_file::KiroAuthRecord,
+    budget: Option<&claude_access::CatalogBudget<'_>>,
 ) -> anyhow::Result<reqwest::Response> {
     let mut attempt = 1;
     loop {
@@ -1044,6 +1052,9 @@ async fn send_list_available_models(
             auth,
             attempt,
         )?;
+        if let Some(budget) = budget {
+            budget.start()?;
+        }
         match request.send().await {
             Ok(response) if response.status().is_success() => return Ok(response),
             Ok(response) => {
@@ -1216,6 +1227,7 @@ mod tests {
                     machine_id: Some("a".repeat(64)),
                     ..Default::default()
                 },
+                None,
             )
             .await
             .expect_err("terminal error");

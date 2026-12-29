@@ -3,6 +3,7 @@ import { queryString } from "./model";
 import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
+import type { AccessPage, CheckPage } from "./claude-access";
 
 export type Reviewer = {
   review_pool?: ReviewPoolPolicy;
@@ -103,6 +104,10 @@ export const gatewayApi = {
   },
   getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
+  claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
+    "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
+  checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(
+    "/admin/kiro-gateway/claude-access/refresh", { ...json("POST", { accounts }), signal }, { timeoutMs: 40_000 }),
   config: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/config", { signal }),
   reviewPool: (signal: AbortSignal, offset?: number) => request<PoolView>(
     "/admin/llm-gateway/review-pool" + (offset === undefined ? "" : "/refresh?offset=" + offset),

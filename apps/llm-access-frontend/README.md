@@ -46,6 +46,7 @@ existing isolated manager on port 19194. Keep all of these listeners private.
 | Task | URL |
 |---|---|
 | Kiro metrics, reviewer, cache and journal | `/console` |
+| All Kiro accounts, login methods, Claude access and latest sends | `/console/kiro/claude-access` |
 | Session evidence, human decisions, keywords and allowlist | `/console/policy/moderation` |
 | Asynchronous jobs, model profiles, prompts and rollback | `/console/policy/ai-review` |
 | Per-key inference graph, model preview and request links | `/console/policy/fallback` |
@@ -58,6 +59,31 @@ Saving the route patches only that key's fallback field and loads the normalized
 response. Saving a reusable service in the canvas writes that shared service
 immediately. See the [routing contract](../../docs/fallback-routing-graph.md).
 Historical usage and configured managed targets retain their original identities.
+
+## Account dashboard
+
+Select a login method, permission or operating state to narrow the account
+table. Each square opens one account, including its model IDs and links to
+Usage. The dashboard covers disabled accounts and accounts outside the review
+pool. Active means enabled. Readiness also considers the credit floor,
+concurrency, pacing, RPM and cooldowns. Individual keys may impose more limits.
+
+The current view counts a usable Claude listing separately from listings
+that require consent or have only cooling models. A complete nonempty catalog
+without Claude establishes absence for 180 seconds. Empty or expired results
+remain unconfirmed. Switch to the latest record to see older observations.
+Catalog evidence and last physical sends are local to this gateway process.
+The 24-hour activity count also includes durable usage rollups. Rollups have
+no HTTP status. The detail view checks matching physical sends in the six most
+recent Usage records returned for that account. A later fallback can have
+its own HTTP result.
+
+Automatic refresh only reads the private snapshot. Manual verification
+checks missing and expired catalogs in the current selection through each
+account's configured route. It consumes RPM and concurrency without invoking
+a model. Disabled, depleted and unhealthy accounts and unknown balances are
+skipped. A positive balance at or below the reserve can be checked, but the
+reserve still blocks inference. The normal suspension policy remains active.
 
 ## Verification
 

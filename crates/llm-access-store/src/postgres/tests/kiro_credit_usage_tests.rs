@@ -131,6 +131,19 @@ async fn manual_budget_survives_refresh_replay_and_clear_with_per_account_credit
     assert_eq!(usage.credit_total, 12.5);
     assert_eq!(usage.credit_missing_events, 1);
 
+    let latest = repo
+        .latest_account_usage(ProviderType::Kiro, &["manual-credit".into(), "missing".into()])
+        .await
+        .expect("latest usage");
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest["manual-credit"].last_used_at_ms, 201);
+    assert_eq!(latest["manual-credit"].model, "claude-sonnet-5.5");
+    assert!(repo
+        .latest_account_usage(ProviderType::Cursor, &["manual-credit".into()])
+        .await
+        .expect("provider scope")
+        .is_empty());
+
     // Concurrent replay and a stale/frozen upstream snapshot cannot increase
     // remaining, reset local usage, or debit the batch a second time.
     let (replay, refresh) = tokio::join!(
