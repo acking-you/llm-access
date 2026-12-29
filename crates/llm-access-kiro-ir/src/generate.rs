@@ -93,7 +93,7 @@ pub fn project(
         if let Some(instructions) = &request.instructions {
             history.push(Message::User(HistoryUserMessage::new(instructions, model)));
             history.push(Message::Assistant(HistoryAssistantMessage::new(
-                "I will follow these instructions.",
+                crate::INSTRUCTION_ACK,
             )));
         }
     }

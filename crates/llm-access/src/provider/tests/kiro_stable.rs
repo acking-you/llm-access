@@ -182,8 +182,14 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("environment lock");
-    for (use_responses, toggleable) in [(false, false), (false, true), (true, false), (true, true)]
-    {
+    for (use_responses, toggleable, system_field) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+        (false, true, false),
+    ] {
         super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let captured = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&captured);
@@ -194,7 +200,7 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 if path == "/featureConfiguration" {
                     let key = |name: &str| format!("{:x}",Sha256::digest(format!("kiro-feature-config-key-salt-3e9b1d7a{name}")));
                     return Json(json!({"configuration":{
-                        key("system_field_injection"):true,
+                        key("system_field_injection"):system_field,
                         key("create_response_api"):if use_responses { "create_response" } else { "disabled" }
                     }})).into_response();
                 }
@@ -343,6 +349,7 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             let path = if use_responses { "/v1/responses" } else { "/generateAssistantResponse" };
             assert_eq!(diagnostics["client_protocol"], if responses_client { "openai_responses" } else { "anthropic_messages" });
             assert_eq!(diagnostics["upstream_protocol"], protocol);
+            assert_eq!(diagnostics["kiro_reasoning"]["instruction_placement"], if system_field { "dedicated" } else { "history" });
             let sends = diagnostics["protocol_attempts"].as_array().expect("sends");
             assert_eq!(sends.len(), 1);
             assert_eq!(sends[0]["protocol"], protocol);
@@ -364,14 +371,29 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
         }
         let calls = captured.lock().expect("calls");
         assert_eq!(calls.len(), 8);
+        for (_, _, body) in calls.iter() {
+            let field = if use_responses { "instructions" } else { "systemPrompt" };
+            if system_field {
+                assert_eq!(body[field], "Answer concisely.");
+            } else {
+                assert!(body.get(field).is_none());
+                let content = if use_responses {
+                    "/input/0/content"
+                } else {
+                    "/conversationState/history/0/userInputMessage/content"
+                };
+                assert_eq!(
+                    body.pointer(content).and_then(Value::as_str),
+                    Some("Answer concisely.")
+                );
+            }
+        }
         for (path, _, body) in &calls[6..] {
             if use_responses {
                 assert_eq!(path, "/v1/responses");
-                assert_eq!(body["instructions"], "Answer concisely.");
                 assert!(body.get("conversationState").is_none());
             } else {
                 assert_eq!(path, "/generateAssistantResponse");
-                assert_eq!(body["systemPrompt"], "Answer concisely.");
                 assert!(body.get("input").is_none());
             }
         }
@@ -390,7 +412,6 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             assert_eq!(headers["x-amzn-kiro-fallback"], "0;max=0");
             if use_responses {
                 assert_eq!(path, "/v1/responses");
-                assert_eq!(body["instructions"], "Answer concisely.");
                 assert_eq!(body["model"], "claude-opus-5.5");
                 assert_eq!(
                     body["reasoning"],
@@ -410,7 +431,6 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                 assert_eq!(path, "/generateAssistantResponse");
                 assert_eq!(headers["x-amzn-kiro-mode-identifier"], "spec");
                 assert_eq!(headers[header::ACCEPT], "application/vnd.amazon.eventstream");
-                assert_eq!(body["systemPrompt"], "Answer concisely.");
                 assert_eq!(
                     body["additionalModelRequestFields"],
                     if toggleable {

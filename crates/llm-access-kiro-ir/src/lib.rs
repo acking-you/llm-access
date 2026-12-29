@@ -14,6 +14,8 @@ use serde::Serialize;
 pub mod generate;
 pub mod responses;
 
+const INSTRUCTION_ACK: &str = "I will follow these instructions.";
+
 #[cfg(test)]
 mod tests;
 
@@ -261,7 +263,7 @@ pub struct EffectiveRequest {
     pub protocol: Protocol,
     /// Validated conversation before wire-specific encoding.
     pub conversation: Arc<Conversation>,
-    /// The account's Generate system-prompt capability.
+    /// Dedicated instruction field capability, independent of the transport.
     pub system_field: bool,
     /// Resolved model schema controls, including thinking and effort.
     pub controls: Reasoning,

@@ -42,7 +42,6 @@ fn independent_wires_preserve_semantics_without_cross_transport_padding() {
     let snapshot = conversation();
     let generate = compile(EffectiveRequest::new(snapshot.clone(), Protocol::Generate));
     let mut plan = EffectiveRequest::new(snapshot.clone(), Protocol::Responses);
-    plan.system_field = false;
     plan.controls = Reasoning {
         mode: Some("adaptive".into()),
         effort: Some("high".into()),
@@ -77,6 +76,49 @@ fn independent_wires_preserve_semantics_without_cross_transport_padding() {
     assert!(!responses.to_string().contains("(empty result)"));
     assert_eq!(responses["profileArn"], "test-profile");
     assert_eq!(Arc::strong_count(&snapshot), 1);
+}
+
+#[test]
+fn disabled_instruction_field_keeps_the_original_messages_in_order() {
+    for protocol in [Protocol::Responses, Protocol::Generate] {
+        let snapshot = conversation();
+        let (field, history) = match protocol {
+            Protocol::Responses => ("instructions", "/input"),
+            Protocol::Generate => ("systemPrompt", "/conversationState/history"),
+        };
+        let enabled = EffectiveRequest::new(snapshot.clone(), protocol);
+        let with_field = compile(enabled.clone());
+        let mut disabled = enabled;
+        disabled.system_field = false;
+        let fallback = compile(disabled.clone());
+        assert!(fallback.get(field).is_none());
+        let messages = fallback
+            .pointer(history)
+            .and_then(Value::as_array)
+            .expect("messages");
+        match protocol {
+            Protocol::Responses => {
+                assert_eq!(messages[0], json!({"role":"user","content":"instruction"}));
+                assert_eq!(messages[1], json!({"role":"assistant","content":INSTRUCTION_ACK}));
+            },
+            Protocol::Generate => {
+                assert_eq!(messages[0]["userInputMessage"]["content"], "instruction");
+                assert_eq!(messages[1]["assistantResponseMessage"]["content"], INSTRUCTION_ACK);
+            },
+        }
+        assert_eq!(
+            &messages[2..],
+            with_field
+                .pointer(history)
+                .and_then(Value::as_array)
+                .expect("original")
+        );
+        Arc::make_mut(&mut disabled.conversation).instructions = None;
+        let absent = compile(disabled);
+        assert!(absent.get(field).is_none());
+        assert_eq!(absent.pointer(history), with_field.pointer(history));
+        assert_eq!(snapshot.instructions.as_deref(), Some("instruction"));
+    }
 }
 
 #[test]

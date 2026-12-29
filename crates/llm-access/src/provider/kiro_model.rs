@@ -44,6 +44,11 @@ pub(super) fn record_kiro_reasoning_fields(
     super::usage_meta::merge_routing_diagnostics_json(
         meta,
         &serde_json::json!({"kiro_reasoning": {
+            "instruction_placement": match (&plan.conversation.instructions, plan.system_field) {
+                (None, _) => "none",
+                (Some(_), true) => "dedicated",
+                (Some(_), false) => "history",
+            },
             "wire_fields": wire_fields,
             "thinking_type": payload.thinking.as_ref().map(|thinking| &thinking.thinking_type),
             "policy_effort": payload.output_config.as_ref().and_then(|config| config.effort.as_deref()),

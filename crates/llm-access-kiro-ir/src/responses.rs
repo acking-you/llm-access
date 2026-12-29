@@ -177,6 +177,23 @@ pub fn compile(plan: &EffectiveRequest, profile: Option<&str>) -> serde_json::Re
     let request = &plan.conversation;
     let session = &request.session;
     let mut input = Vec::with_capacity(request.history.len() + 1);
+    // CreateResponse may be enabled before the dedicated instruction field.
+    // In that case keep the established two-message transcript on this wire.
+    let instructions = if plan.system_field {
+        request.instructions.as_deref()
+    } else {
+        if let Some(content) = request.instructions.as_deref() {
+            input.push(Item::Text {
+                role: "user",
+                content,
+            });
+            input.push(Item::Text {
+                role: "assistant",
+                content: crate::INSTRUCTION_ACK,
+            });
+        }
+        None
+    };
     for turn in &request.history {
         match turn {
             Turn::User(parts) => user(&mut input, parts, None),
@@ -224,7 +241,7 @@ pub fn compile(plan: &EffectiveRequest, profile: Option<&str>) -> serde_json::Re
     let body = Body {
         model: &request.model,
         input,
-        instructions: request.instructions.as_deref(),
+        instructions,
         tools,
         stream: true,
         origin: "AI_EDITOR",

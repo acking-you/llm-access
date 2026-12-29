@@ -39,6 +39,12 @@ use `curl -N` for named SSE events. The final event is `response.completed`,
 `response.incomplete` or `response.failed`. An interrupted upstream stream
 cannot produce a successful completion.
 
+Upstream transport and system field support are separate account capabilities.
+Each compiler sends dedicated instructions only when permitted. Otherwise it
+retains the instruction and acknowledgement in the initial history. Usage
+records the placement under `kiro_reasoning.instruction_placement` without recording
+instruction text in the routing diagnostics.
+
 This endpoint is stateless. Omit `store` or set it to `false`. The API
 rejects server-side conversation references, stored prompts, background
 execution and `previous_response_id` with HTTP 400. Keep history on the

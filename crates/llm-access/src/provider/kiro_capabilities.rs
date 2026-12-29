@@ -111,7 +111,7 @@ impl KiroRuntimeCapabilities {
         }
         let mut plan =
             EffectiveRequest::new(conversation, Protocol::select(self.create_response_enabled));
-        plan.system_field = self.create_response_enabled || self.system_prompt_field_enabled;
+        plan.system_field = self.system_prompt_field_enabled;
         plan.controls = self.reasoning(&request, effort.as_deref());
         if plan.controls.is_empty()
             && !plan
