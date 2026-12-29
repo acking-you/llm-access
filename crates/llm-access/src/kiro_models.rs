@@ -446,7 +446,7 @@ fn validate_record(
     );
     match record.kind.as_str() {
         KIRO_MODEL_PROFILE_KIND_CUSTOM => ensure!(
-            !builtins.contains_key(record.model_id.as_str()),
+            builtins.get(record.model_id.as_str()).is_none_or(|model| model.upstream),
             "custom Kiro model collides with built-in `{}`",
             record.model_id
         ),
@@ -640,7 +640,22 @@ mod tests {
         registry
             .replace_upstream_models(vec![upstream_model("claude-lyric-1")])
             .expect("valid catalog");
-        assert!(registry.resolve("house-opus").is_some());
+        // A new upstream id may shadow an existing custom alias. Its stored
+        // target and enabled flag must still take precedence.
+        registry
+            .replace_upstream_models(vec![
+                upstream_model("house-opus"),
+                upstream_model("claude-lyric-1"),
+            ])
+            .expect("upstream collision");
+        assert_eq!(
+            registry
+                .resolve("house-opus")
+                .expect("custom")
+                .target_model_id,
+            "claude-opus-5"
+        );
+        assert!(!registry.is_upstream_model("house-opus"));
         assert!(registry.is_upstream_model("claude-lyric-1"));
 
         let err = registry

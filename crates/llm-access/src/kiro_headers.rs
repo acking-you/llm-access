@@ -159,8 +159,8 @@ mod tests {
     fn legacy_and_refactored_user_agents_match_kiro_1_5_49() {
         for service in [super::KiroAwsService::Runtime, super::KiroAwsService::ControlPlane] {
             for (refactored, custom) in [
-                (false, "KiroIDE-1.5.49-test-machine-KAS/0.66.123-hotfix.2"),
-                (true, "KiroIDE/1.5.49 KAS/0.66.123-hotfix.2 os/linux md/appVersion-1.5.49"),
+                (false, "KiroIDE-1.7.54-test-machine-KAS/0.66.172"),
+                (true, "KiroIDE/1.7.54 KAS/0.66.172 os/linux md/appVersion-1.7.54"),
             ] {
                 let agents = super::kiro_user_agents(service, "1.0.0", "test-machine", refactored);
                 assert_eq!(agents.x_amz_user_agent, format!("aws-sdk-js/1.0.0 {custom}"));
@@ -175,7 +175,7 @@ mod tests {
             "test-machine",
             false,
         );
-        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.5.49-test-machine");
+        assert_eq!(agents.x_amz_user_agent, "aws-sdk-js/1.0.0 KiroIDE-1.7.54-test-machine");
         assert!(!agents.user_agent.contains("KAS/"));
     }
 

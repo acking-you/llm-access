@@ -171,6 +171,13 @@ impl ProviderState {
         self.admin_key_store = store;
     }
 
+    pub(crate) fn kiro_probe_lease(
+        &self,
+        route: &llm_access_core::store::ProviderKiroRoute,
+    ) -> Option<llm_access_kiro::scheduler::KiroRequestLease> {
+        super::kiro_capabilities::discovery_lease(&self.kiro_request_scheduler, route)
+    }
+
     pub(crate) fn route_store(&self) -> Arc<dyn ProviderRouteStore> {
         Arc::clone(&self.route_store)
     }

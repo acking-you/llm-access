@@ -21,9 +21,16 @@ const reasons: Record<string, string> = {
 export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
   const rows = accountTimeline(diagnostics);
   const checks = catalogDiscovery(diagnostics);
-  if (!rows.length && !checks.length) return diagnostics.chain_synthetic
+  const cooldown = asObject(diagnostics.kiro_model_cooldown);
+  const skipped = asArray(cooldown.accounts);
+  if (!rows.length && !checks.length && !skipped.length) return diagnostics.chain_synthetic
     ? <p className="console-muted">补录记录没有保留候选账号和能力检查结果。</p> : null;
   return <>
+    {skipped.length > 0 && <details>
+      <summary>{text(cooldown.model)} · 3 分钟模型冷却 · 跳过 {skipped.length} 个账号</summary>
+      <p>本轮选路未向这些账号发起模型请求。冷却仅适用于当前模型。</p>
+      <p className="mono">{skipped.join(" · ")}</p>
+    </details>}
     {checks.length > 0 && <details>
       <summary>模型预查 · {text(asObject(diagnostics.kiro_catalog_discovery).model)} · {checks.length} 个账号</summary>
       <p>仅查询模型目录，未发起推理。</p>

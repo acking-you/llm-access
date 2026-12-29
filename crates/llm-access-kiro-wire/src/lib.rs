@@ -1,5 +1,6 @@
 //! Wire types, model ids and CRC-checked event streams.
 
+pub mod control_plane;
 pub mod model;
 
 #[allow(

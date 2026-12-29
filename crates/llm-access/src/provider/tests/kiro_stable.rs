@@ -734,3 +734,37 @@ async fn responses_refusal_preserves_diagnostics_and_the_next_turn() {
     assert_eq!(evidence["response_id"], "resp-filter");
     assert_eq!(evidence["message"], "Unavailable for this turn. Bearer [redacted]");
 }
+
+#[test]
+fn discovery_and_rotation_share_identity_slots_and_skip_cached_misses() {
+    use llm_access_kiro::scheduler::KiroRequestScheduler;
+
+    use super::super::kiro_capabilities::{discovery_lease, model_available, reject_model};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    let scheduler = KiroRequestScheduler::new();
+    let mut route = kiro_route_for_account("catalog-lease-account", "test");
+    route.account_request_max_concurrency = Some(2);
+    route.account_request_min_start_interval_ms = Some(0);
+    let mut alias = route.clone();
+    alias.account_name = "alias".into();
+    alias.account_request_max_concurrency = Some(5);
+    let mut routes = [route, alias];
+    super::super::kiro_dispatch::normalize_kiro_limits(&mut routes);
+    let primary = scheduler
+        .try_acquire(&routes[0].routing_identity, 2, 0, std::time::Instant::now())
+        .expect("generation");
+    let checked = discovery_lease(&scheduler, &routes[1]).expect("second slot");
+    assert!(discovery_lease(&scheduler, &routes[1]).is_none());
+    assert!(scheduler
+        .try_acquire(&routes[0].routing_identity, 2, 0, std::time::Instant::now())
+        .is_err());
+    drop(checked);
+    assert!(discovery_lease(&scheduler, &routes[0]).is_some());
+    drop(primary);
+    reject_model(&routes[0], "a");
+    assert_eq!(model_available(&routes[1], "a"), Some(false));
+    assert_eq!(model_available(&routes[0], "b"), None);
+    assert_eq!(model_available(&kiro_route_for_account("other", "other"), "a"), None);
+}

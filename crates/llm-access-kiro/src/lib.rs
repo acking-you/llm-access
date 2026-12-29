@@ -28,4 +28,4 @@ pub use llm_access_kiro_accounts::{
 };
 pub use llm_access_kiro_cache::{cache_policy, cache_sim};
 pub use llm_access_kiro_import::local_import;
-pub use llm_access_kiro_wire::{mcp, parser, responses, wire};
+pub use llm_access_kiro_wire::{control_plane, mcp, parser, responses, wire};

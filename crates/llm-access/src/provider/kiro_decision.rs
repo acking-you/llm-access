@@ -349,6 +349,7 @@ async fn call_attempt<P: DecisionPolicy>(
                 // This account cannot serve the internal model. Try another
                 // eligible account without cooling its ordinary Kiro traffic.
                 entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::RetryNext);
+                super::kiro_capabilities::reject_model(client.route,MODEL);
                 entry.upstream_error_class = Some("classifier_model_unavailable");
             }
             entry.retry_after_ms = super::errors::kiro_retry_after_hint_duration(

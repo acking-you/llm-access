@@ -954,6 +954,16 @@ pub(crate) async fn probe_admin_kiro_account_model(
         Err(response) => return response.into_response(),
     };
     route.proxy = proxy.clone();
+    let Some(_lease) = state.provider_state.kiro_probe_lease(&route) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorResponse {
+                error: "Kiro account busy or cooling down".into(),
+                code: 429,
+            }),
+        )
+            .into_response();
+    };
     let upstream_request =
         build_direct_kiro_model_probe_request(&request.model, route.profile_arn.clone());
     let request_body = match serde_json::to_vec(&upstream_request) {

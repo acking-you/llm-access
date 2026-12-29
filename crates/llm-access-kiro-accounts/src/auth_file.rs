@@ -25,10 +25,10 @@ pub const DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY: u64 = 1;
 pub const DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS: u64 = 0;
 
 /// Default Kiro client version string sent in request headers.
-pub const DEFAULT_KIRO_VERSION: &str = "1.5.49";
+pub const DEFAULT_KIRO_VERSION: &str = "1.7.54";
 
 /// Agent runtime version, distinct from the IDE and extension versions.
-pub const DEFAULT_KAS_VERSION: &str = "0.66.123-hotfix.2";
+pub const DEFAULT_KAS_VERSION: &str = "0.66.172";
 
 /// Default system/OS version string sent in request headers.
 pub const DEFAULT_SYSTEM_VERSION: &str = "linux#6.8.0";

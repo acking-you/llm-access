@@ -57,7 +57,10 @@ use super::{
         transient_invalid_model_cooldown, SameAccountRetryReason,
     },
     kiro_cache_routing::{annotate_selection, CacheRouteInput, CacheRouter},
-    kiro_capabilities::{resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features},
+    kiro_capabilities::{
+        discovery_lease, model_available, resolve_kiro_runtime_capabilities,
+        resolve_kiro_runtime_features,
+    },
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
         rebrand_kiro_for_user, KiroRouteFailure, KiroRouteFailureKind,
@@ -175,9 +178,8 @@ impl KiroLevelRetries {
         self.account_same_retries.store(0, Ordering::Relaxed);
     }
 
-    fn ignore_local_rpm_attempt(&self) {
-        // Local RPM skips spend the shared retry budget, but do not count as
-        // upstream account failures. Dispatch is sequential, including MCP.
+    fn ignore_pre_dispatch_attempt(&self) {
+        // Pre-dispatch skips are not upstream account failures. Dispatch is sequential.
         self.accounts_attempted.fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -190,6 +192,7 @@ impl KiroLevelRetries {
     }
 }
 
+const MAX_CATALOG_MISSES: usize = 10;
 const KIRO_SAME_ACCOUNT_MAX_ATTEMPTS: usize = 4;
 const KIRO_FIRST_EVENT_IDLE_MAX_RETRIES: usize = 2;
 
@@ -477,14 +480,14 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .current_message
         .user_input_message
         .model_id;
-    let capabilities = if plan.context_compaction_enabled
-        || payload.thinking.as_ref().is_some_and(|thinking| {
-            matches!(thinking.thinking_type.as_str(), "enabled" | "adaptive" | "disabled")
-        }) {
-        resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id).await?
-    } else {
-        resolve_kiro_runtime_features(route, route_store).await
-    };
+    let capabilities =
+        resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id).await?;
+    if capabilities.catalog_available && capabilities.model.is_none() {
+        return Err(format!(
+            "configured Kiro policy fallback model `{upstream_model_id}` unavailable on this \
+             account"
+        ));
+    }
     let mut conversation_state = conversion
         .conversation_state_for_system_prompt_field(capabilities.system_prompt_field_enabled);
     let (payload, additional_model_request_fields) = capabilities
@@ -822,7 +825,7 @@ async fn dispatch_kiro_inner(
         }).to_string());
     }
     let rpm_started = Instant::now();
-    normalize_kiro_rpm_limits(&mut routes);
+    normalize_kiro_limits(&mut routes);
     usage_meta.rpm_normalize_ms = Some(clamp_duration_ms(rpm_started.elapsed()));
     let Some(public_path) = normalized_kiro_messages_path(request.uri().path()) else {
         return KiroDispatchOutcome::Response(kiro_json_error(
@@ -1563,7 +1566,18 @@ async fn dispatch_kiro_inner(
         // so a successful lookup is never mistaken for an inference call.
         let mut checks = Vec::new();
         let mut discovered = false;
-        for candidate in routes.iter().take(account_attempt_limit) {
+        let mut probes = 0;
+        for candidate in &routes {
+            if probes >= account_attempt_limit { break; }
+            if model_available(candidate,&effective_model)==Some(false) {
+                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"model_cooldown"}));
+                continue;
+            }
+            let Some(_lease) = discovery_lease(&kiro_request_scheduler,candidate) else {
+                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"busy"}));
+                continue;
+            };
+            probes+=1;
             let result = match hydrate_kiro_route_for_dispatch(
                 candidate.clone(),
                 route_store.as_ref(),
@@ -1573,7 +1587,7 @@ async fn dispatch_kiro_inner(
                 Err(_) => "route_hydration_failed",
                 Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
                     &route,
-                    route_store.as_ref(),
+                    route_store.as_ref(), Some(&effective_model),
                 )
                 .await
                 {
@@ -1716,9 +1730,12 @@ async fn dispatch_kiro_inner(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
-    let upstream_model_id = kiro_model_registry
-        .upstream_model_id(&effective_model)
-        .unwrap_or_else(|| effective_model.clone());
+    let upstream_model_id = conversion
+        .conversation_state
+        .current_message
+        .user_input_message
+        .model_id
+        .clone();
     let key_permit = match super::request_fallback::kiro::admit(
         &key,
         &routes[0],
@@ -1780,7 +1797,59 @@ async fn dispatch_kiro_inner(
             &serde_json::json!({"kiro_session_lineage":{"error":"write_failed"}}).to_string(),
         );
     }
+    // A catalog miss spends no generation retry. Bound cold discovery
+    // separately so an unknown model cannot trigger an unbounded walk of the
+    // account pool.
+    let mut catalog_misses = 0;
+    let mut cooling = Vec::new();
     loop {
+        let mut advertised = HashSet::new();
+        for candidate in &routes {
+            if failed_accounts.contains(&candidate.account_name) {
+                continue;
+            }
+            match model_available(candidate, &upstream_model_id) {
+                Some(false) => {
+                    cooling.push(candidate.account_name.clone());
+                    failed_accounts.insert(candidate.account_name.clone());
+                },
+                Some(true) => {
+                    advertised.insert(candidate.account_name.clone());
+                },
+                None => {},
+            }
+        }
+        if !cooling.is_empty() {
+            merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({
+                "kiro_model_cooldown":{"model":upstream_model_id,"accounts":cooling,"ttl_seconds":180,
+                    "advertised":advertised.len(),"candidates":routes.len()}
+            }).to_string());
+            if !has_remaining_kiro_candidate(&routes, &failed_accounts, "") {
+                let message = "model is not available for the routed accounts";
+                record_kiro_pre_dispatch_failure_response(
+                    KiroPreDispatchFailureRecord {
+                        control_store: control_store.as_ref(),
+                        key: &key,
+                        endpoint: public_path,
+                        model: Some(&effective_model),
+                        status: StatusCode::BAD_REQUEST,
+                        meta: &mut usage_meta,
+                    },
+                    "kiro_model_not_listed",
+                    message,
+                )
+                .await;
+                return KiroDispatchOutcome::Response(kiro_json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    message,
+                ));
+            }
+        }
+        let preferred = model_group_preferred_account_names
+            .as_ref()
+            .filter(|group| group.iter().any(|name| !failed_accounts.contains(name)))
+            .unwrap_or(&advertised);
         let route_started = Instant::now();
         let (route, account_permit) = match (CacheRouter {
             affinity: &kiro_session_affinity,
@@ -1797,7 +1866,7 @@ async fn dispatch_kiro_inner(
                 model: &effective_model,
                 routes: &routes,
                 failed: &failed_accounts,
-                groups: model_group_preferred_account_names.as_ref(),
+                groups: Some(preferred),
                 conversion: Some(&conversion),
                 auxiliary: false,
             },
@@ -1957,19 +2026,17 @@ async fn dispatch_kiro_inner(
         if unavailable {
             annotate_selection(
                 &mut usage_meta,
-                serde_json::json!({"exit_reason":"model_not_listed"}),
+                serde_json::json!({"exit_reason":"model_not_listed","model_cooldown_seconds":180}),
             );
             exclude_kiro_routing_identity(
                 &routes,
                 &mut failed_accounts,
                 &selected_routing_identity,
             );
-            if usage_meta
-                .kiro_level_retries
-                .account_retry_available(account_attempt_limit)
-                && has_remaining_kiro_candidate(&routes, &failed_accounts, "")
-                && usage_meta.kiro_level_retries.try_retry()
-            {
+            usage_meta.kiro_level_retries.ignore_pre_dispatch_attempt();
+            catalog_misses += 1;
+            if catalog_misses < MAX_CATALOG_MISSES && has_remaining_kiro_candidate(&routes,&failed_accounts,"")
+                && usage_meta.kiro_level_retries.first_output_deadline().is_none_or(|deadline| tokio::time::Instant::now()<deadline) {
                 continue;
             }
             let message = "model is not available for the routed accounts";
@@ -2307,7 +2374,7 @@ async fn dispatch_kiro_inner(
             Err(failure) => {
                 record_kiro_failure_diagnostics(&mut usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
-                    usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
+                    usage_meta.kiro_level_retries.ignore_pre_dispatch_attempt();
                 }
                 if failure.status == StatusCode::TOO_MANY_REQUESTS
                     && matches!(failure.kind, KiroRouteFailureKind::RateLimited { .. })
@@ -2894,7 +2961,7 @@ async fn dispatch_kiro_websearch(input: KiroWebsearchDispatch) -> Response {
             Err(failure) => {
                 record_kiro_failure_diagnostics(&mut route_usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
-                    usage_meta.kiro_level_retries.ignore_local_rpm_attempt();
+                    usage_meta.kiro_level_retries.ignore_pre_dispatch_attempt();
                 }
                 if failure.status == StatusCode::TOO_MANY_REQUESTS
                     && matches!(failure.kind, KiroRouteFailureKind::RateLimited { .. })
@@ -3626,10 +3693,7 @@ pub(super) fn classify_kiro_upstream_failure(
     }
     if status == StatusCode::BAD_REQUEST {
         return transient_invalid_model_cooldown(body)
-            .map(|cooldown| KiroUpstreamFailureAction::RateLimited {
-                cooldown,
-                mark_proxy: true,
-            })
+            .map(|_| KiroUpstreamFailureAction::RetryNext)
             .unwrap_or(KiroUpstreamFailureAction::Fatal);
     }
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -3831,6 +3895,7 @@ pub(super) async fn call_kiro_classifier_once(
             )
         })?;
     let route = &hydrated;
+    check_model_cooldown(route, super::kiro_decision::MODEL)?;
     if let Some(profile) = &route.profile_arn {
         request["profileArn"] = serde_json::json!(profile);
     }
@@ -3862,6 +3927,49 @@ pub(super) async fn call_kiro_classifier_once(
         })
 }
 
+fn check_model_cooldown(route: &ProviderKiroRoute, model: &str) -> Result<(), KiroRouteFailure> {
+    if model_available(route, model) == Some(false) {
+        return Err(KiroRouteFailure::synthetic(
+            StatusCode::BAD_REQUEST,
+            "model is cooling down on this account".into(),
+            KiroRouteFailureKind::RetryNext,
+        ));
+    }
+    Ok(())
+}
+
+// Ignore message content and tools when reading the routing field on retries.
+fn generation_model(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RequestModel {
+        conversation_state: Conversation,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Conversation {
+        current_message: Current,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Current {
+        user_input_message: Input,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Input {
+        model_id: String,
+    }
+    Some(
+        serde_json::from_slice::<RequestModel>(body)
+            .ok()?
+            .conversation_state
+            .current_message
+            .user_input_message
+            .model_id,
+    )
+}
+
 async fn call_kiro_generate_for_route_inner(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
@@ -3870,6 +3978,10 @@ async fn call_kiro_generate_for_route_inner(
     request_body: &[u8],
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
+    let model = generation_model(request_body);
+    if let Some(model) = &model {
+        check_model_cooldown(route, model)?;
+    }
     let features = resolve_kiro_runtime_features(route, route_store).await;
     let mut runtime_headers =
         super::kiro_protocol::runtime_headers(&features, usage_meta, request_body);
@@ -3892,6 +4004,7 @@ async fn call_kiro_generate_for_route_inner(
                     return Err(kiro_auth_refresh_failure(&err));
                 },
             };
+        if let Some(model)=&model {check_model_cooldown(route,model)?;}
         let rpm_reservation = if usage_meta.kiro_classifier_request {
             None
         } else {
@@ -3997,6 +4110,13 @@ async fn call_kiro_generate_for_route_inner(
         let headers = response.headers().clone();
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
+        if status == StatusCode::BAD_REQUEST && transient_invalid_model_cooldown(&body).is_some() {
+            if let Some(model)=&model {
+                super::kiro_capabilities::reject_model(route,model);
+                annotate_selection(usage_meta,serde_json::json!({"runtime_rejection":"INVALID_MODEL_ID","model_cooldown_seconds":180}));
+            }
+            return Err(failure.with_kind(KiroRouteFailureKind::RetryNext));
+        }
         let auth_retry_used = force_refresh
             || !features.auth_expiry_retry_enabled
             || usage_meta
@@ -4472,18 +4592,19 @@ fn has_remaining_kiro_candidate(
     })
 }
 
-fn normalize_kiro_rpm_limits(routes: &mut [ProviderKiroRoute]) {
-    let mut limits_by_identity = HashMap::<String, u64>::new();
+pub(super) fn normalize_kiro_limits(routes: &mut [ProviderKiroRoute]) {
+    let mut limits = HashMap::new();
     for route in routes.iter() {
-        limits_by_identity
-            .entry(route.routing_identity.clone())
-            .and_modify(|limit| *limit = (*limit).min(route.account_request_rpm_limit))
-            .or_insert(route.account_request_rpm_limit);
+        let rpm=route.account_request_rpm_limit;
+        let concurrency=route.account_request_max_concurrency.unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY).max(1);
+        let entry=limits.entry(route.routing_identity.clone()).or_insert((rpm,concurrency));
+        entry.0=entry.0.min(rpm);
+        entry.1=entry.1.min(concurrency);
     }
     for route in routes {
-        if let Some(limit) = limits_by_identity.get(&route.routing_identity) {
-            route.account_request_rpm_limit = *limit;
-        }
+        let (rpm,concurrency)=limits[&route.routing_identity];
+        route.account_request_rpm_limit=rpm;
+        route.account_request_max_concurrency=Some(concurrency);
     }
 }
 

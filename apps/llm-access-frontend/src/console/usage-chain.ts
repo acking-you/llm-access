@@ -125,7 +125,7 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
 
 const capabilities: Record<string, string> = {
   route_hydration_failed: "账号加载失败", listed: "目录已列出", not_listed: "目录未列出", discovery_failed: "目录查询失败",
-  not_checked: "未检查", not_applicable: "无需检查",
+  busy: "账号繁忙", model_cooldown: "模型冷却中", not_checked: "未检查", not_applicable: "无需检查",
 };
 const exits: Record<string, string> = {
   route_hydration_failed: "账号加载失败", discovery_failed: "能力查询失败",
@@ -143,7 +143,7 @@ export function accountTimeline(diagnostics: JsonObject) {
       account: value("selected_account"), model: value("upstream_model") || value("cache_model") || value("model"),
       capability: capabilities[value("capability")] ?? "未记录能力检查",
       listed: row.capability === "listed",
-      reason: exits[value("exit_reason")] ?? value("exit_reason"),
+      reason: row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),
       code: typeof row.status_code === "number" ? row.status_code : null,
       decision: value("decision"), affinity: value("fallback_reason"),
     };

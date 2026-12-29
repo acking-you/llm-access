@@ -8,8 +8,7 @@ use std::{
 
 use anyhow::{bail, Context};
 use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
-use llm_access_kiro::auth_file::DEFAULT_KIRO_VERSION;
-use serde::Deserialize;
+use llm_access_kiro::{auth_file::DEFAULT_KIRO_VERSION, control_plane::FeatureConfiguration};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -150,12 +149,6 @@ fn should_skip_feature_config_for_override() -> bool {
         && std::env::var_os(KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL_ENV).is_none()
 }
 
-#[derive(Debug, Deserialize)]
-struct FeatureConfigResponse {
-    #[serde(default)]
-    configuration: HashMap<String, Value>,
-}
-
 async fn fetch_kiro_feature_config(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
@@ -182,11 +175,10 @@ async fn fetch_kiro_feature_config(
     .context("request Kiro featureConfiguration")?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        bail!("Kiro featureConfiguration failed: {status} {body}");
+        bail!("Kiro featureConfiguration failed: {status}");
     }
     let response = response
-        .json::<FeatureConfigResponse>()
+        .json::<FeatureConfiguration>()
         .await
         .context("parse Kiro featureConfiguration")?;
     Ok(KiroFeatureConfig::from_values(&response.configuration))

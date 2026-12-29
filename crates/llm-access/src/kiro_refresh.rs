@@ -1543,7 +1543,7 @@ mod tests {
 
     #[test]
     fn refresh_user_agents_match_desktop_social_and_oidc_clients() {
-        assert_eq!(super::social_refresh_user_agent("test-machine"), "KiroIDE-1.5.49-test-machine");
+        assert_eq!(super::social_refresh_user_agent("test-machine"), "KiroIDE-1.7.54-test-machine");
         assert_eq!(super::idc_refresh_amz_user_agent(), "aws-sdk-js/3.980.0 KiroIDE");
         let oidc = super::idc_refresh_user_agent();
         assert!(oidc.contains("md/nodejs#24.22.3 api/sso-oidc#3.980.0"));

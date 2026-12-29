@@ -357,56 +357,183 @@ pub(crate) struct ModelTokenLimits {
     pub max_output_tokens: Option<u64>,
 }
 
-type CatalogEntry = Arc<tokio::sync::Mutex<Option<(Instant, ListAvailableModelsResponse)>>>;
-static MODEL_CATALOG_CACHE: LazyLock<Mutex<HashMap<String, CatalogEntry>>> =
+pub(super) const MODEL_COOLDOWN: Duration = Duration::from_secs(180);
+const EMPTY_CATALOG_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct CatalogEntry {
+    refresh: tokio::sync::Mutex<()>,
+    state: Mutex<CatalogState>,
+}
+
+#[derive(Default)]
+struct CatalogState {
+    snapshot: Option<(Instant, ListAvailableModelsResponse)>,
+    // Runtime rejections override even a recently advertised model.
+    rejected: HashMap<String, Instant>,
+}
+
+impl CatalogState {
+    fn availability(&self, model: &str, now: Instant) -> Option<bool> {
+        if self
+            .rejected
+            .get(model)
+            .is_some_and(|at| now.duration_since(*at) < MODEL_COOLDOWN)
+        {
+            return Some(false);
+        }
+        // The internal classifier is never advertised in the public model
+        // picker.
+        if model == super::kiro_decision::MODEL {
+            return None;
+        }
+        let (at, catalog) = self.snapshot.as_ref()?;
+        let listed = catalog.models.iter().any(|item| item.model_id == model);
+        let ttl = if listed { CAPABILITY_CACHE_TTL } else { MODEL_COOLDOWN };
+        (now.duration_since(*at) < ttl).then_some(listed)
+    }
+
+    fn reject(&mut self, model: &str, now: Instant) {
+        self.rejected
+            .retain(|_, at| now.duration_since(*at) < MODEL_COOLDOWN);
+        self.rejected.entry(model.to_owned()).or_insert(now);
+        // At expiry the rejected model must be rediscovered, even if its
+        // positive cache would otherwise still have two minutes left.
+        if let Some((_, catalog)) = &mut self.snapshot {
+            catalog.models.retain(|item| item.model_id != model);
+        }
+    }
+}
+
+static MODEL_CATALOG_CACHE: LazyLock<Mutex<HashMap<String, Arc<CatalogEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(super) async fn resolve_kiro_model_catalog(
-    route: &ProviderKiroRoute,
-    route_store: &dyn ProviderRouteStore,
-) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
-    if control_plane_isolated() {
-        return Ok(None);
-    }
-    let key = format!(
+fn catalog_key(route: &ProviderKiroRoute) -> String {
+    format!(
         "{}\0{}\0{}\0{}",
         route.routing_identity,
         route.api_region,
         route.profile_arn.as_deref().unwrap_or_default(),
         control_plane_base_url(&route.api_region)
-    );
-    let entry = {
-        let mut cache = MODEL_CATALOG_CACHE
-            .lock()
-            .map_err(|_| anyhow::anyhow!("model catalog cache poisoned"))?;
-        cache.entry(key).or_default().clone()
-    };
-    let mut cached = entry.lock().await;
-    if let Some((at, catalog)) = cached
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < CAPABILITY_CACHE_TTL)
+    )
+}
+
+fn catalog_entry(route: &ProviderKiroRoute) -> Arc<CatalogEntry> {
+    MODEL_CATALOG_CACHE
+        .lock()
+        .expect("model catalog cache")
+        .entry(catalog_key(route))
+        .or_default()
+        .clone()
+}
+
+pub(super) fn model_available(route: &ProviderKiroRoute, model: &str) -> Option<bool> {
+    let entry = MODEL_CATALOG_CACHE
+        .lock()
+        .ok()?
+        .get(&catalog_key(route))?
+        .clone();
+    let state = entry.state.lock().ok()?;
+    state.availability(model, Instant::now())
+}
+
+pub(super) fn reject_model(route: &ProviderKiroRoute, model: &str) {
+    catalog_entry(route)
+        .state
+        .lock()
+        .expect("catalog state")
+        .reject(model, Instant::now());
+    CAPABILITY_CACHE
+        .lock()
+        .expect("capability cache")
+        .remove(&format!("{}\0{model}", catalog_key(route)));
+}
+
+/// Discovery outside normal dispatch must share the exact same identity
+/// budget as generation. A selected dispatch already owns this lease.
+pub(super) fn discovery_lease(
+    scheduler: &Arc<llm_access_kiro::scheduler::KiroRequestScheduler>,
+    route: &ProviderKiroRoute,
+) -> Option<llm_access_kiro::scheduler::KiroRequestLease> {
+    if scheduler
+        .cooldown_for_account(&route.routing_identity)
+        .is_some()
     {
-        let _ = at;
-        return Ok(Some(catalog.clone()));
+        return None;
     }
-    let catalog = fetch_model_catalog(route, route_store).await?;
-    *cached = Some((Instant::now(), catalog.clone()));
+    scheduler
+        .try_acquire(
+            &route.routing_identity,
+            route
+                .account_request_max_concurrency
+                .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY),
+            route
+                .account_request_min_start_interval_ms
+                .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS),
+            Instant::now(),
+        )
+        .ok()
+}
+
+pub(super) async fn resolve_kiro_model_catalog(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+    target: Option<&str>,
+) -> anyhow::Result<Option<ListAvailableModelsResponse>> {
+    if control_plane_isolated() {
+        return Ok(None);
+    }
+    let entry = catalog_entry(route);
+    let _refresh = entry.refresh.lock().await;
+    {
+        let state = entry.state.lock().expect("catalog state");
+        if let Some((at, catalog)) = &state.snapshot {
+            let fresh = match target {
+                Some(model) => state.availability(model, Instant::now()).is_some(),
+                None => {
+                    at.elapsed()
+                        < if catalog.models.is_empty() {
+                            EMPTY_CATALOG_TTL
+                        } else {
+                            CAPABILITY_CACHE_TTL
+                        }
+                },
+            };
+            if fresh {
+                return Ok(Some(catalog.clone()));
+            }
+        }
+    }
+    let catalog =
+        tokio::time::timeout(Duration::from_secs(30), fetch_model_catalog(route, route_store))
+            .await??;
+    let mut state = entry.state.lock().expect("catalog state");
+    let now = Instant::now();
+    state.snapshot = Some((now, catalog.clone()));
+    if let Some(model) = target.filter(|id| !catalog.models.iter().any(|item| item.model_id == *id))
+    {
+        state.reject(model, now);
+    }
     Ok(Some(catalog))
 }
 
-/// Fetch one route's complete model catalog for an operator sync, bypassing
-/// the per-route discovery cache.
+/// An explicit sync serializes with discovery and publishes only a complete
+/// result.
 pub(crate) async fn fetch_kiro_model_catalog_for_sync(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
+    provider: &super::ProviderState,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     if control_plane_isolated() {
-        bail!(
-            "the Kiro control plane is disabled because the Runtime upstream is overridden \
-             without {KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV}"
-        );
+        bail!("the Kiro control plane is disabled because the Runtime upstream is overridden without {KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV}");
     }
-    fetch_model_catalog(route, route_store).await
+    let _lease = discovery_lease(&provider.kiro_request_scheduler, route)
+        .context("Kiro catalog account busy or cooling down")?;
+    let entry = catalog_entry(route);
+    let _refresh = entry.refresh.lock().await;
+    let catalog = fetch_model_catalog(route, route_store).await?;
+    entry.state.lock().expect("catalog state").snapshot = Some((Instant::now(), catalog.clone()));
+    Ok(catalog)
 }
 
 /// An explicitly replaced Runtime must not contact an unrelated production
@@ -422,27 +549,32 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
     route_store: &dyn ProviderRouteStore,
     model_id: &str,
 ) -> Result<KiroRuntimeCapabilities, String> {
-    let cache_key = format!(
-        "{}\0{}\0{}\0{}",
-        route.routing_identity,
-        route.api_region,
-        route.profile_arn.as_deref().unwrap_or_default(),
-        model_id
-    );
-    if let Some(value) = cached_capabilities(&cache_key) {
-        return value;
+    let cache_key = format!("{}\0{model_id}", catalog_key(route));
+    let unavailable = || KiroRuntimeCapabilities {
+        catalog_available: true,
+        ..KiroRuntimeCapabilities::latest_defaults()
+    };
+    if model_available(route, model_id) == Some(false) {
+        return Ok(unavailable());
     }
-
-    let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
-    let result = resolve_kiro_model_catalog(route, route_store).await;
+    if let Some(value) = cached_capabilities(&cache_key) {
+        // An expired negative snapshot must not resurrect an older positive.
+        if value.is_err() || model_available(route,model_id)==Some(true) || control_plane_isolated() {
+            return value;
+        }
+    }
+    // Fetch the catalog first. A miss requires no feature or inference call.
+    let result = resolve_kiro_model_catalog(route, route_store, Some(model_id)).await;
     let result = match result {
         Ok(catalog) => {
+            if model_available(route,model_id)==Some(false) {
+                CAPABILITY_CACHE.lock().expect("capability cache").remove(&cache_key);
+                return Ok(unavailable());
+            }
+            let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
             capabilities.catalog_available = catalog.is_some();
             capabilities.model = catalog.and_then(|catalog| {
-                catalog
-                    .models
-                    .into_iter()
-                    .find(|model| model.model_id == model_id)
+                catalog.models.into_iter().find(|model| model.model_id == model_id)
             });
             if let Some(schema) = capabilities
                 .model
@@ -543,7 +675,7 @@ pub(super) async fn public_models(
     deps: &super::ProviderDispatchDeps,
 ) -> anyhow::Result<Value> {
     use futures_util::StreamExt;
-    let routes = deps
+    let mut routes = deps
         .route_store
         .resolve_kiro_route_candidates(key)
         .await?
@@ -551,26 +683,34 @@ pub(super) async fn public_models(
     if routes.is_empty() {
         return Ok(serde_json::to_value(deps.kiro_model_registry.public_models_response())?);
     }
+    super::kiro_dispatch::normalize_kiro_limits(&mut routes);
     let mut seen = std::collections::HashSet::new();
     let routes = routes
         .into_iter()
         .filter(|route| seen.insert(route.routing_identity.clone()));
     let mut catalogs = futures_util::stream::iter(routes)
         .map(|route| async move {
+            let Some(_lease) = discovery_lease(&deps.kiro_request_scheduler,&route) else {
+                let entry=catalog_entry(&route);
+                let state=entry.state.lock().expect("catalog state");
+                return state.snapshot.as_ref().filter(|(at,c)| at.elapsed()<if c.models.is_empty(){EMPTY_CATALOG_TTL}else{CAPABILITY_CACHE_TTL}).map(|(_,c)|Some(c.clone())).context("Kiro catalog account busy or cooling down");
+            };
             let route = super::route_selection::hydrate_kiro_route_for_dispatch(
                 route,
                 deps.route_store.as_ref(),
             )
             .await
             .map_err(|_| anyhow::anyhow!("model discovery route could not be hydrated"))?;
-            resolve_kiro_model_catalog(&route, deps.route_store.as_ref()).await
+            resolve_kiro_model_catalog(&route, deps.route_store.as_ref(),None).await
         })
         .buffer_unordered(4);
     let mut models = std::collections::BTreeMap::new();
     let mut defaults = std::collections::BTreeSet::new();
     let mut isolated_runtime = false;
+    let mut error = None;
     while let Some(catalog) = catalogs.next().await {
-        match catalog? {
+        let catalog=match catalog { Ok(value)=>value,Err(cause)=>{error=Some(cause);continue;} };
+        match catalog {
             Some(catalog) => {
                 defaults.extend(catalog.default_model_id);
                 for model in catalog.models {
@@ -578,6 +718,11 @@ pub(super) async fn public_models(
                 }
             },
             None => isolated_runtime = true,
+        }
+    }
+    if models.is_empty() && !isolated_runtime {
+        if let Some(error) = error {
+            return Err(error);
         }
     }
     if isolated_runtime && models.is_empty() {
@@ -1315,6 +1460,28 @@ mod tests {
 #[cfg(test)]
 mod stable_catalog_tests {
     use super::*;
+
+    #[test]
+    fn model_cooldown_is_exact_and_does_not_slide_on_read() {
+        let now = Instant::now();
+        let mut state = CatalogState {
+            snapshot: Some((
+                now,
+                serde_json::from_value(
+                    serde_json::json!({"models":[{"modelId":"one"},{"modelId":"two"}]}),
+                )
+                .expect("models"),
+            )),
+            ..Default::default()
+        };
+        state.reject("one", now);
+        for id in ["one", "missing"] {
+            assert_eq!(state.availability(id, now + Duration::from_secs(179)), Some(false));
+            assert_eq!(state.availability(id, now + Duration::from_secs(180)), None);
+        }
+        assert_eq!(state.availability("two", now + Duration::from_secs(181)), Some(true));
+        assert_eq!(state.availability("two", now + Duration::from_secs(300)), None);
+    }
 
     #[test]
     fn optional_metadata_lists_accept_null_missing_and_empty() {

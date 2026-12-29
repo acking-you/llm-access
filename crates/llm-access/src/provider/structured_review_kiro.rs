@@ -171,13 +171,15 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
             .reserve_usage_request_wait(0)
             .await
             .map_err(|_| (503, "review_kiro_usage_unavailable"))?;
-        let routes = input
+        let mut routes = input
             .deps
             .route_store
             .resolve_kiro_route_candidates(key)
             .await
             .map_err(|_| (503, "review_kiro_route_lookup_failed"))?
             .routes;
+        super::kiro_dispatch::normalize_kiro_limits(&mut routes);
+        routes.retain(|r|super::kiro_capabilities::model_available(r,kiro_decision::MODEL)!=Some(false));
         let first = routes.first().ok_or((503, "review_kiro_no_route"))?;
         let multipliers =
             parse_kiro_billable_model_multipliers_json(&first.billable_model_multipliers_json)

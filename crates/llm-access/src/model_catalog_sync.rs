@@ -158,7 +158,7 @@ pub(crate) async fn sync_kiro_model_catalog(
                 .await
                 .map_err(ModelCatalogSyncError::Internal)?
                 .ok_or_else(|| ModelCatalogSyncError::AccountNotFound(name.to_string()))?;
-            let catalog = fetch_kiro_catalog(&route, route_store.as_ref())
+            let catalog = fetch_kiro_catalog(&route, route_store.as_ref(),state)
                 .await
                 .map_err(ModelCatalogSyncError::Upstream)?;
             (route.account_name, catalog)
@@ -254,7 +254,7 @@ async fn fetch_kiro_catalog_from_any_account(
             continue;
         };
         attempts += 1;
-        match fetch_kiro_catalog(&route, route_store).await {
+        match fetch_kiro_catalog(&route, route_store,state).await {
             Ok(catalog) => return Ok((route.account_name, catalog)),
             Err(error) => {
                 tracing::warn!(
@@ -277,8 +277,9 @@ async fn fetch_kiro_catalog_from_any_account(
 async fn fetch_kiro_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
+    state: &HttpState,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
-    tokio::time::timeout(SYNC_TIMEOUT, fetch_kiro_model_catalog_for_sync(route, route_store))
+    tokio::time::timeout(SYNC_TIMEOUT, fetch_kiro_model_catalog_for_sync(route, route_store, &state.provider_state))
         .await
         .map_err(|_| anyhow!("Kiro List-Available-Models timed out"))
         .and_then(|result| result)

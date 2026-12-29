@@ -179,7 +179,7 @@ pub fn transient_invalid_model_cooldown(body: &str) -> Option<Duration> {
         return None;
     }
     if kiro_error_reason(body).as_deref() == Some("INVALID_MODEL_ID") {
-        return Some(Duration::from_secs(60));
+        return Some(super::kiro_capabilities::MODEL_COOLDOWN);
     }
     None
 }

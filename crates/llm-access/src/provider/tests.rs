@@ -2393,7 +2393,7 @@ fn kiro_upstream_error_classifiers_match_legacy_cooldowns() {
         super::transient_invalid_model_cooldown(
             r#"{"reason":"INVALID_MODEL_ID","message":"Invalid model"}"#
         ),
-        Some(Duration::from_secs(60))
+        Some(Duration::from_secs(180))
     );
 }
 
@@ -4849,7 +4849,7 @@ async fn kiro_generate_headers_include_runtime_middleware_for_external_idp_inter
     assert!(requests[0]
         .x_amz_user_agent
         .as_deref()
-        .is_some_and(|value| value.contains("KiroIDE-1.5.49-")));
+        .is_some_and(|value| value.contains("KiroIDE-1.7.54-")));
     assert!(requests[0]
         .user_agent
         .as_deref()
@@ -7273,7 +7273,7 @@ async fn kiro_dispatch_applies_latest_runtime_feature_configuration() {
         .iter()
         .find(|request| request.path == "/featureConfiguration")
         .expect("feature configuration request");
-    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.5.49");
+    assert_eq!(feature_request.body["query"], "origin=AI_EDITOR&version=1.7.54");
     assert_eq!(feature_request.body["profileArn"], "arn:aws:kiro:test");
     assert!(feature_request
         .user_agent

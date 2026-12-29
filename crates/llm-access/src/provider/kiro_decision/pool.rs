@@ -95,9 +95,15 @@ pub(super) async fn decide<P: DecisionPolicy>(
     let mut last_error = DecisionError::Upstream;
     for account_number in 1..=limit {
         let start = std::time::Instant::now();
+        for route in &pool.routes {
+            if crate::provider::kiro_capabilities::model_available(route,super::MODEL)==Some(false) && failed.insert(route.account_name.clone()) {
+                usage.routing.skipped.push(SkippedAccount{account_name:route.account_name.clone(),reason:"model_cooldown",remaining_ms:None});
+            }
+        }
         // The main request owns this permit. Reacquiring it at concurrency=1
         // would wait on ourselves. A fallback account always gets its own lease.
         let (route, _lease) = if account_number == 1
+            && !failed.contains(&client.route.account_name)
             && identities.contains(&client.route.routing_identity)
             && pool
                 .scheduler
