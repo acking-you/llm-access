@@ -559,7 +559,10 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
     }
     if let Some(value) = cached_capabilities(&cache_key) {
         // An expired negative snapshot must not resurrect an older positive.
-        if value.is_err() || model_available(route,model_id)==Some(true) || control_plane_isolated() {
+        if value.is_err()
+            || model_available(route, model_id) == Some(true)
+            || control_plane_isolated()
+        {
             return value;
         }
     }
@@ -701,7 +704,7 @@ pub(super) async fn public_models(
             )
             .await
             .map_err(|_| anyhow::anyhow!("model discovery route could not be hydrated"))?;
-            resolve_kiro_model_catalog(&route, deps.route_store.as_ref(),None).await
+            resolve_kiro_model_catalog(&route, deps.route_store.as_ref(), None).await
         })
         .buffer_unordered(4);
     let mut models = std::collections::BTreeMap::new();
@@ -709,7 +712,13 @@ pub(super) async fn public_models(
     let mut isolated_runtime = false;
     let mut error = None;
     while let Some(catalog) = catalogs.next().await {
-        let catalog=match catalog { Ok(value)=>value,Err(cause)=>{error=Some(cause);continue;} };
+        let catalog = match catalog {
+            Ok(value) => value,
+            Err(cause) => {
+                error = Some(cause);
+                continue;
+            },
+        };
         match catalog {
             Some(catalog) => {
                 defaults.extend(catalog.default_model_id);

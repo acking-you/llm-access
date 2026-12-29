@@ -448,8 +448,9 @@ fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
         })
         .unwrap_or_default();
     history.push(value.clone());
-    // Bounded even if a future caller accidentally loops without a retry cap.
-    if history.len() > 16 {
+    // Leave room for the separate catalog and generation budgets plus
+    // affinity conflicts. Never let an unbounded caller grow Usage forever.
+    if history.len() > 32 {
         history.remove(0);
     }
     let mut value = value;

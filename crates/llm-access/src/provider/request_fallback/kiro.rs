@@ -206,6 +206,7 @@ pub(super) async fn dispatch(
     if let Some(fields) = automatic.diagnostics.as_object_mut() {
         fields.remove("kiro_cache_routing");
         fields.remove("kiro_catalog_discovery");
+        fields.remove("kiro_model_cooldown");
         fields.remove("aws_bedrock_capability_failures");
     }
     merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());

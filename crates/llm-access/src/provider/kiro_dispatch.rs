@@ -4004,7 +4004,9 @@ async fn call_kiro_generate_for_route_inner(
                     return Err(kiro_auth_refresh_failure(&err));
                 },
             };
-        if let Some(model)=&model {check_model_cooldown(route,model)?;}
+        if let Some(model) = &model {
+            check_model_cooldown(route, model)?;
+        }
         let rpm_reservation = if usage_meta.kiro_classifier_request {
             None
         } else {
@@ -4111,8 +4113,8 @@ async fn call_kiro_generate_for_route_inner(
         let failure = KiroRouteFailure::from_response(response, KiroRouteFailureKind::Fatal).await;
         let body = failure.body_text();
         if status == StatusCode::BAD_REQUEST && transient_invalid_model_cooldown(&body).is_some() {
-            if let Some(model)=&model {
-                super::kiro_capabilities::reject_model(route,model);
+            if let Some(model) = &model {
+                super::kiro_capabilities::reject_model(route, model);
                 annotate_selection(usage_meta,serde_json::json!({"runtime_rejection":"INVALID_MODEL_ID","model_cooldown_seconds":180}));
             }
             return Err(failure.with_kind(KiroRouteFailureKind::RetryNext));
@@ -4595,16 +4597,19 @@ fn has_remaining_kiro_candidate(
 pub(super) fn normalize_kiro_limits(routes: &mut [ProviderKiroRoute]) {
     let mut limits = HashMap::new();
     for route in routes.iter() {
-        let rpm=route.account_request_rpm_limit;
-        let concurrency=route.account_request_max_concurrency.unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY).max(1);
-        let entry=limits.entry(route.routing_identity.clone()).or_insert((rpm,concurrency));
-        entry.0=entry.0.min(rpm);
-        entry.1=entry.1.min(concurrency);
+        let rpm = route.account_request_rpm_limit;
+        let concurrency = route
+            .account_request_max_concurrency
+            .unwrap_or(llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY)
+            .max(1);
+        let entry = limits.entry(route.routing_identity.clone()).or_insert((rpm, concurrency));
+        entry.0 = entry.0.min(rpm);
+        entry.1 = entry.1.min(concurrency);
     }
     for route in routes {
-        let (rpm,concurrency)=limits[&route.routing_identity];
-        route.account_request_rpm_limit=rpm;
-        route.account_request_max_concurrency=Some(concurrency);
+        let (rpm, concurrency) = limits[&route.routing_identity];
+        route.account_request_rpm_limit = rpm;
+        route.account_request_max_concurrency = Some(concurrency);
     }
 }
 

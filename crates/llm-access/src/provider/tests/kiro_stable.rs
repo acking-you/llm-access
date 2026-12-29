@@ -63,13 +63,13 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                 }
                 // Put five misses ahead of the only advertised account. They
                 // must not exhaust a five-account generation retry budget.
-                let absent=if available {5} else {1};
-                let names=(0..absent).map(|i|format!("unsupported-{i}")).collect::<Vec<_>>();
-                let preferred=BTreeMap::from([(model.to_string(),names.clone())]);
-                let mut routes=names.iter().map(|name|kiro_route_for_account(name,name)).collect::<Vec<_>>();
+                let absent = if available { 5 } else { 1 };
+                let names = (0..absent).map(|i| format!("unsupported-{i}")).collect::<Vec<_>>();
+                let preferred = BTreeMap::from([(model.to_string(), names.clone())]);
+                let mut routes = names.iter().map(|name| kiro_route_for_account(name, name)).collect::<Vec<_>>();
                 routes.push(kiro_route_for_account("supported","supported-token"));
                 for route in &mut routes {
-                    route.model_group_preferred_account_names=preferred.clone();
+                    route.model_group_preferred_account_names = preferred.clone();
                 }
                 let store = Arc::new(RecordingControlStore::default());
                 let state = super::super::ProviderState::new(
@@ -93,8 +93,8 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                 if !available {
                     // A new request with an entirely cold session still skips
                     // both negative entries before scheduler admission.
-                    let before=state.kiro_request_scheduler.last_started_snapshot();
-                    let retry=super::super::provider_entry(state,Request::builder().method("POST")
+                    let before = state.kiro_request_scheduler.last_started_snapshot();
+                    let retry = super::super::provider_entry(state.clone(), Request::builder().method("POST")
                         .uri("/api/kiro-gateway/v1/messages").header("x-api-key","valid-secret")
                         .header(header::CONTENT_TYPE,"application/json")
                         .body(Body::from(json!({"model":model,"max_tokens":128,"messages":[{"role":"user","content":"fresh session"}],"stream":stream}).to_string())).expect("retry")).await;
@@ -109,7 +109,7 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                     std::env::remove_var(name);
                 }
                 server.abort();
-                wait_for_usage_event_count(&store, if available {1} else {2}).await;
+                wait_for_usage_event_count(&store, if available { 1 } else { 2 }).await;
                 let calls = calls.lock().expect("calls").clone();
                 {
                     let events = store.usage_events.lock().expect("events");
@@ -127,13 +127,13 @@ async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
                     let attempts = detail["kiro_cache_routing"]["attempts"]
                         .as_array()
                         .expect("account history");
-                    assert_eq!(attempts.len(),absent+1);
+                    assert_eq!(attempts.len(), absent + 1);
                     for check in &attempts[..absent] {
                         assert!(check["selected_account"].as_str().expect("account").starts_with("unsupported-"));
                         assert_eq!(check["capability"],"not_listed");
                         assert_eq!(check["exit_reason"],"model_not_listed");
                     }
-                    let last=&attempts[absent];
+                    let last = &attempts[absent];
                     assert_eq!(last["selected_account"],"supported");
                     assert_eq!(last["capability"],if available {"listed"} else {"not_listed"});
                     assert_eq!(last["upstream_model"],llm_access_kiro::anthropic::converter::map_model(model).expect("model"));

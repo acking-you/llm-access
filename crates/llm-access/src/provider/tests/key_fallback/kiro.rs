@@ -1770,6 +1770,7 @@ async fn catalog_miss_retains_account_before_external_fallback() {
     assert_eq!(attempts[1]["status_code"], 503);
     assert_eq!(attempts[2]["status_code"], 200);
     for target in &attempts[1..] {
+        assert!(target["routing_diagnostics_json"].get("kiro_model_cooldown").is_none());
         assert!(target["routing_diagnostics_json"]
             .get("kiro_cache_routing")
             .is_none());
