@@ -39,6 +39,25 @@ export function requestChainAttempts(row: JsonObject): JsonObject[] | null {
   return chain.record_kind === "request" && Array.isArray(chain.attempts) ? chain.attempts.map(object) : null;
 }
 
+// A reviewer writes its own event. The parent may also carry an identical
+// review_pool trace for context, which must not become a send on the parent.
+function physicalSends(layer: JsonObject): JsonObject[] {
+  const data = usageDiagnostics(layer);
+  const direct = data.protocol_attempts;
+  if (Array.isArray(direct) && direct.length) return direct.map(object);
+  if (data.special_request_type !== "content_review" && data.special_request_type !== "kiro_thinking_guard_review") return [];
+  const native = Array.isArray(data.review_kiro_attempts) ? data.review_kiro_attempts : [];
+  const groups = native.length ? native : [data.review_kiro_attempt];
+  const sends = groups.flatMap(group => {
+    const attempts = object(group).protocol_attempts;
+    return Array.isArray(attempts) ? attempts.map(object) : [];
+  });
+  if (sends.length) return sends;
+  const pool = object(data.review_pool);
+  return typeof layer.id === "string" && layer.id && pool.usage_event_id === layer.id && Array.isArray(pool.protocol_attempts)
+    ? pool.protocol_attempts.map(object) : [];
+}
+
 /** Usage's top-level status may belong to the managed fallback. Only return
  * physical Kiro sends to the requested account, with no prompts or URLs. */
 export function accountSends(events: JsonObject[], account: string): LastRequest[] {
@@ -47,9 +66,8 @@ export function accountSends(events: JsonObject[], account: string): LastRequest
   for (const event of events) {
     const layers = requestChainAttempts(event) ?? [event];
     for (const layer of layers) {
-      const attempts = usageDiagnostics(layer).protocol_attempts;
-      if (!Array.isArray(attempts)) continue;
-      attempts.map(object).forEach((row, i) => {
+      const attempts = physicalSends(layer);
+      attempts.forEach((row, i) => {
         if (row.account_name !== account || typeof row.protocol !== "string" ||
             !["kiro_generate", "kiro_responses", "kiro_mcp"].includes(row.protocol)) return;
         const time = number(row.started_at_ms);

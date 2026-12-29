@@ -110,6 +110,31 @@ test("login, issue, runtime capacity and activity filter independently from Clau
   assert.equal([reserve, first, disabled].sort(compareAccounts("recent"))[0], first);
 });
 
+test("review sends link to their own event and are not repeated from the pool summary", () => {
+  const a = { ...account(1).last_request, scope: "review", account_name: "first" };
+  const b = { ...a, account_name: "another", status_code: 200, protocol: "kiro_generate", started_at_ms: a.started_at_ms + 1200 };
+  const pool = { usage_event_id: "review", protocol_attempts: [a, b] };
+  const event = { id: "review", status_code: 200, account_name: "another" };
+  for (const kind of ["kiro_thinking_guard_review", "content_review"]) {
+    const data = { special_request_type: kind, review_pool: pool, review_kiro_attempts: [
+      { protocol_attempts: [a] }, { protocol_attempts: [b] },
+    ] };
+    const row = { ...event, routing_diagnostics_json: JSON.stringify(data) };
+    const parent = { id: "parent", routing_diagnostics_json: { content_review: data, review_pool: pool } };
+    const peer = { id: "second-review", routing_diagnostics_json: { special_request_type: kind, review_pool: pool } };
+    const first = accountSends([parent, peer, row], "first");
+    assert.equal(first.length, 1);
+    assert.equal(first[0].usage_id, "review");
+    assert.equal(first[0].status_code, 429);
+    assert.equal(first[0].layer_status, null);
+    assert.equal(first[0].scope, "review");
+    assert.equal(accountSends([row], "another")[0].layer_status, 200);
+    assert.equal(accountSends([{ ...event, routing_diagnostics_json: { ...data, protocol_attempts: [a, b] } }], "first").length, 1);
+    assert.equal(accountSends([{ ...event, routing_diagnostics_json: { special_request_type: kind, review_pool: pool } }], "first").length, 1);
+    assert.equal(accountSends([{ ...event, routing_diagnostics_json: { special_request_type: kind, review_kiro_attempt: { protocol_attempts: [a] } } }], "first").length, 1);
+  }
+});
+
 test("only a matching physical send is attributed to the account before fallback", () => {
   const a = { ...account(1).last_request, account_name: "first" };
   const b = { ...a, account_name: "second", status_code: 200, protocol: "kiro_generate" };

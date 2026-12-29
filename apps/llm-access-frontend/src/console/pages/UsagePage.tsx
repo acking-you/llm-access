@@ -879,8 +879,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
     tone: moderation.role === "source" ? "warning" : "info",
     title: moderation.reviewId ? `Review ID: ${moderation.reviewId}` : "未记录 Review ID",
   });
-  const handoff = liftgateDecision(diagnostics);
-  if (handoff) badges.push({ label: handoff.label, tone: handoff.allowed ? "info" : "warning", title: handoff.detail });
+  const handoff = liftgateDecision(diagnostics, row.error_message);
+  if (handoff) badges.push({ label: handoff.label, tone: handoff.allowed && !handoff.failed ? "info" : "warning", title: handoff.detail });
   const upstreamPool = text(diagnostics.upstream_pool, "");
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });

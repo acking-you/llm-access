@@ -9,7 +9,7 @@ export function account(index) {
   const limited = index >= 12 && index < 15;
   const provider = ["BuilderId", "aws", "Google", "github", "Github", "github", "github", "github"][index % 8];
   const request = {
-    protocol: "kiro_responses", scope: "inference", model: "claude-opus-5.5", started_at_ms: now - (index + 1) * 31000,
+    protocol: "kiro_responses", scope: index === 1 ? "review" : "inference", model: index === 1 ? "gpt-5.6-sol" : "claude-opus-5.5", started_at_ms: now - (index + 1) * 31000,
     elapsed_ms: 1260, status_code: index === 1 ? 429 : 200, outcome: "headers_received", layer_status: index === 1 ? null : 200,
     usage_id: "demo-chain",
   };
@@ -50,6 +50,20 @@ export function boardFixture() {
   const checks = [];
   const reads = [];
   let clock = now;
+  let persisted = false;
+  function usage(name) {
+    const row = rows[1];
+    if (name !== row.name) return { events: [] };
+    if (!persisted) {
+      persisted = true;
+      return { events: [] };
+    }
+    const wire = { ...row.last_request, account_name: name };
+    return { events: [{ id: "persisted-review", status_code: 429, account_name: name,
+      routing_diagnostics_json: { special_request_type: "content_review",
+        review_kiro_attempts: [{ protocol_attempts: [wire] }],
+        review_pool: { usage_event_id: "persisted-review", protocol_attempts: [wire] } } }] };
+  }
   function respond(url, body) {
     if (!url.pathname.endsWith("/refresh")) {
       reads.push(Number(url.searchParams.get("offset")));
@@ -67,7 +81,7 @@ export function boardFixture() {
     });
     return { generated_at: now, results: results.reverse() };
   }
-  return { reads, checks, respond, setClock: time => { clock = time; } };
+  return { reads, checks, respond, usage, setClock: time => { clock = time; } };
 }
 
 export async function verifyBoard(page, address, fixture, shot) {
@@ -99,6 +113,12 @@ export async function verifyBoard(page, address, fixture, shot) {
   await dialog.getByText("下次预计核验").waitFor();
   await dialog.getByText("未匹配 Usage · 重新核对").waitFor();
   assert.equal(await dialog.locator('a[href*="usage_id=demo-chain"]').count(), 0);
+  await dialog.getByRole("button", { name: "未匹配 Usage · 重新核对" }).click();
+  const review = dialog.locator('a[href*="usage_id=persisted-review"]');
+  await review.waitFor();
+  assert.equal(await review.count(), 1);
+  assert.equal(await dialog.getByText("HTTP 429").count(), 1);
+  assert.equal(fixture.checks.length, 0);
   await shot("account-detail");
   await page.keyboard.press("Escape");
   await page.locator(".ka-totals").getByRole("button", { name: /有 Claude/ }).click();

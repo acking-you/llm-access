@@ -561,6 +561,11 @@ fn streaming_chain(response: Response, mut chain: Chain) -> Response {
             drop(chunks);
             let (status, message) = failure;
             if status == 499 || client_disconnect(&message) { return; }
+            // A stream can return HTTP 200 before the instance refuses the
+            // turn. Only explicit error events can veto the protected retry.
+            let retry_vetoed = retry_vetoed || (chain.handoff.is_some()
+                && attempt.take_failure_event().is_some()
+                && protected::session_reason(&message).is_some());
             chain.failed(status, message, None, retry_vetoed);
             if attempt.committed() || !chain.continue_after_stream_failure {
                 if let Some(stopped) = &chain.input.config.stopped {

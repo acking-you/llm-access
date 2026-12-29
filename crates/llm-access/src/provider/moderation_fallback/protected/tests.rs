@@ -42,16 +42,30 @@ impl Peer {
                     assert_ne!(model, liftgate::MODEL);
                     assert_eq!(headers[header::AUTHORIZATION], "Bearer fake-grok");
                 }
-                if body["input"] == "stream-fixture" && body["stream"] == true {
+                if protected && body["input"] == "busy-fixture" {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error":{"code":"upstream_unavailable","message":BUSY}}))).into_response();
+                }
+                if protected && body["messages"][0]["content"] == "missing-turn-fixture" {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"type":"error","error":{"type":"invalid_request_error","message":NO_TOOL_TURN}}))).into_response();
+                }
+                if body["input"].as_str().is_some_and(|tag| tag.starts_with("stream-")) && body["stream"] == true {
                     let (kind, value) = if protected {
+                        let message = match body["input"].as_str() {
+                            Some("stream-busy") => BUSY,
+                            Some("stream-missing" | "stream-committed") => NO_TOOL_TURN,
+                            _ => "fixture fault",
+                        };
                         ("response.failed", json!({"type":"response.failed","response":{
-                            "error":{"code":"server_error","message":"fixture fault"}}}))
+                            "error":{"code":"server_error","message":message}}}))
                     } else {
                         ("response.completed", json!({"type":"response.completed","response":{"model":model,
                             "id":"resp_fake","object":"response","status":"completed","output":[],
                             "usage":{"input_tokens":1,"output_tokens":2}}}))
                     };
-                    return ([(header::CONTENT_TYPE,"text/event-stream")],format!("event: {kind}\ndata: {value}\n\n")).into_response();
+                    let prefix = if protected && body["input"] == "stream-committed" {
+                        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"committed\"}\n\n"
+                    } else { "" };
+                    return ([(header::CONTENT_TYPE,"text/event-stream")],format!("{prefix}event: {kind}\ndata: {value}\n\n")).into_response();
                 }
                 let status = if model == "earlier" { StatusCode::BAD_GATEWAY } else { status };
                 if !status.is_success() {
@@ -319,6 +333,78 @@ async fn liftgate_no_proof_or_review_fallback_never_sends_even_with_forged_diagn
         assert!(!send(direct).await.is_success());
         assert_eq!(h.models().len(), 6);
     }).await;
+}
+
+#[tokio::test]
+async fn liftgate_busy_and_missing_tool_turn_resume_grok_without_a_second_start() {
+    let h = Harness::new(StatusCode::OK).await;
+    liftgate::with_fixture(&h.local.url, async {
+        for (n, body) in [
+            json!({"model":"original","messages":[{"role":"user","content":"missing-turn-fixture"}]}),
+            json!({"model":"original","input":"busy-fixture"}),
+        ].into_iter().enumerate() {
+            let mut input = h.input(&allowed(), n);
+            input.body = Bytes::from(body.to_string());
+            input.client_body = input.body.clone();
+            assert_eq!(send(input).await, StatusCode::OK);
+        }
+        assert_eq!(h.models(), [liftgate::MODEL, "grok-4.7", liftgate::MODEL, "grok-4.7"]);
+        let events = h.events(4).await;
+        for reason in ["instance_busy", "tool_turn_missing"] {
+            let matching: Vec<_> = events.iter().filter(|d| d["liftgate_failure"]["reason"] == reason).collect();
+            assert_eq!(matching.len(), 1);
+            assert_eq!(matching[0]["liftgate_failure"]["retryable"], false);
+            assert_eq!(matching[0]["liftgate_admission"]["allowed"], true);
+            assert_eq!(matching[0]["protocol_attempts"][0]["model"], liftgate::MODEL);
+        }
+    }).await;
+    for other in [
+        json!({"message": BUSY}),
+        json!({"error":{"message":"busy"}}),
+        json!({"error":{"message":NO_TOOL_TURN}}),
+    ] {
+        assert_eq!(session_failure(StatusCode::BAD_GATEWAY, other.to_string().as_bytes()), None);
+    }
+}
+
+#[tokio::test]
+async fn liftgate_stream_session_errors_keep_http_evidence_and_never_replay_output() {
+    for (tag, reason, committed) in [
+        ("stream-busy", "instance_busy", false),
+        ("stream-missing", "tool_turn_missing", false),
+        ("stream-committed", "tool_turn_missing", true),
+    ] {
+        let h = Harness::new(StatusCode::OK).await;
+        liftgate::with_fixture(&h.local.url, async {
+            let mut input = h.input(&allowed(), 1);
+            input.body =
+                Bytes::from(json!({"model":"original","input":tag,"stream":true}).to_string());
+            input.client_body = input.body.clone();
+            let response = dispatch_moderation_fallback(input).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .expect("stream");
+            let text = std::str::from_utf8(&body).expect("stream text");
+            if committed {
+                assert!(text.contains("committed"));
+                assert!(!text.contains("response.completed"));
+                assert_eq!(h.models(), [liftgate::MODEL]);
+            } else {
+                assert!(text.contains("response.completed"));
+                assert_eq!(h.models(), [liftgate::MODEL, "grok-4.7"]);
+            }
+            let events = h.events(if committed { 1 } else { 2 }).await;
+            let protected = events
+                .iter()
+                .find(|d| d["liftgate_admission"]["allowed"] == true)
+                .expect("protected attempt");
+            assert_eq!(protected["liftgate_failure"]["reason"], reason);
+            assert_eq!(protected["liftgate_failure"]["retryable"], false);
+            assert_eq!(protected["protocol_attempts"][0]["status_code"], 200);
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

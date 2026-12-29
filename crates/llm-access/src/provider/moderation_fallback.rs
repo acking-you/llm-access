@@ -696,6 +696,10 @@ async fn dispatch_fallback_attempt(
     );
     if !status.is_success() {
         capture_error_bytes(&mut input.usage_meta, &response_body);
+        if let Some(reason) = handoff.and_then(|_| protected::session_failure(status, &response_body)) {
+            response_headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
+            protected::record_failure(&mut input.usage_meta, reason);
+        }
         let unsupported_capability = status == StatusCode::BAD_REQUEST
             && input
                 .config
@@ -858,6 +862,7 @@ impl FallbackResponseCapture {
 }
 
 struct ModerationFallbackStreamGuard {
+    protected: bool,
     control_store: Arc<dyn ControlStore>,
     key: AuthenticatedKey,
     provider_type: ProviderType,
@@ -887,6 +892,7 @@ impl ModerationFallbackStreamGuard {
         trace: ModerationFallbackTrace,
     ) -> Self {
         Self {
+            protected: input.config.provider_type == liftgate::PROVIDER,
             control_store: input.control_store,
             key: input.key,
             provider_type: input.provider_type,
@@ -918,6 +924,11 @@ impl ModerationFallbackStreamGuard {
         self.usage = observer.usage();
         self.usage_details = observer.provider_usage_details();
         if let Some(error) = observer.terminal_error.as_deref() {
+            if self.protected && !self.internal_failure {
+                if let Some(reason) = protected::session_reason(error) {
+                    protected::record_failure(&mut self.usage_meta, reason);
+                }
+            }
             self.mark_internal_failure(error, "moderation_fallback_upstream_error");
         } else if observer.completed_cleanly() {
             self.mark_completed_cleanly();

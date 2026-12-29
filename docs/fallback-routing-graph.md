@@ -54,6 +54,10 @@ The configured shared limiter fails closed. A full window skips the service
 without queuing a start. Usage includes the review under `liftgate`, the
 per-attempt reservation under `liftgate_admission` and physical sends in
 `protocol_attempts`. A rejected reservation has no upstream send.
+An explicit busy Claude Code instance or an unmatched tool result is recorded
+in `liftgate_failure`, including SSE errors after HTTP 200. Neither starts a
+second attempt on that instance. Output already sent is never replayed.
+The pending target remains subject to the existing global stops.
 
 ## Accounting
 

@@ -37,6 +37,10 @@ const peer = createServer(async (req, res) => {
   if (path.startsWith("/admin/kiro-gateway/claude-access")) {
     result = board.respond(new URL(req.url, "http://localhost"), body);
   }
+  if (path.endsWith("/llm-gateway/usage")) {
+    const name = new URL(req.url, "http://localhost").searchParams.get("account_name");
+    if (name) result = board.usage(name);
+  }
   if (path.endsWith("/review-pool")) {
     if (req.method === "POST") {
       const change = JSON.parse(body);

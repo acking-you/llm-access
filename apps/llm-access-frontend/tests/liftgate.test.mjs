@@ -24,3 +24,20 @@ test("Usage separates review, admission and downstream attempts", () => {
   assert.equal(blocked.allowed, false);
   assert.match(blocked.detail, /内容审核拒绝/);
 });
+
+test("Usage distinguishes an admitted busy instance from missing tool context and a quota skip", () => {
+  const admission = { allowed: true };
+  const event = { liftgate: { provider: "liftgate-claude-code", approved: true, reason: "handoff_approved" },
+    liftgate_admission: admission };
+  const busy = liftgateDecision({ ...event, liftgate_failure: { reason: "instance_busy", retryable: false } });
+  assert.ok(busy.allowed && busy.failed && !busy.limited);
+  assert.match(busy.label, /实例忙/);
+  assert.match(busy.detail, /转发前内容审核通过.*本节点不再重试/);
+  const missing = liftgateDecision({ ...event, liftgate_failure: { reason: "tool_turn_missing", retryable: false } });
+  assert.match(missing.label, /未匹配活动会话/);
+  const old = "upstream failed the turn (upstream_unavailable): Claude Code is busy. Finish an active turn before starting another session.";
+  assert.equal(liftgateDecision(event, old).label, busy.label);
+  assert.doesNotMatch(liftgateDecision(event, old).detail, /不再重试/);
+  assert.equal(liftgateDecision(event, "unrelated busy error").failed, false);
+  assert.equal(liftgateDecision({ ...event, liftgate_admission: { allowed: false } }, old).failed, false);
+});

@@ -53,7 +53,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     <ol className="console-fallback-route-list">
       {attempts.map((row, index) => {
         const diagnostics = usageDiagnostics(row);
-        const handoff = liftgateDecision(diagnostics);
+        const handoff = liftgateDecision(diagnostics, row.error_message);
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
@@ -68,7 +68,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
               <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
               <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
-            {handoff && <p><Pill tone={handoff.allowed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>}
+            {handoff && <p><Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>}
             <AccountTimeline diagnostics={diagnostics} />
             {!handoff?.limited && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
