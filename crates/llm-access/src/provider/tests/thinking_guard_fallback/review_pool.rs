@@ -15,6 +15,7 @@ const ENV: [&str; 3] = [
 ];
 
 struct Peers {
+    catalogs: Arc<AtomicUsize>,
     calls: Arc<Mutex<Vec<String>>>,
     review_inputs: Arc<Mutex<Vec<String>>>,
     base: String,
@@ -47,15 +48,19 @@ impl Peers {
     async fn start(responses: bool, claude: bool, verdict: Verdict) -> Self {
         crate::provider::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let catalogs = Arc::new(AtomicUsize::new(0));
+        let counter = catalogs.clone();
         let log = calls.clone();
         let review_inputs = Arc::new(Mutex::new(Vec::new()));
         let inputs = review_inputs.clone();
         let app=Router::new().fallback(move |request: Request<Body>| {
+            let counter = counter.clone();
             let calls=log.clone();
             let inputs = inputs.clone();
             async move {
                 let path=request.uri().path().to_owned();
                 if path=="/List-Available-Models" {
+                    counter.fetch_add(1, Ordering::SeqCst);
                     let mut models=vec![json!({"modelId":"glm-5"}),json!({"modelId":"gpt-5.6-sol"})];
                     if claude { models.push(json!({"modelId":"claude-opus-4-8"})); }
                     return Json(json!({"models":models})).into_response();
@@ -135,6 +140,7 @@ impl Peers {
             std::env::set_var(name, &base);
         }
         Self {
+            catalogs,
             calls,
             review_inputs,
             base,

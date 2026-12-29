@@ -83,8 +83,16 @@ key's authorized routes with the private review pool's ready identities.
 Require positive credit above the account floor, a recent complete catalog
 without Claude, Sol access and consent. Recheck eligibility on the hydrated
 account. The normal scheduler, account concurrency caps, proxy, RPM window
-and cooldowns apply. Selection uses the existing catalog and initiates no
-pool scan. The classifier key is never used for inference or billing.
+and cooldowns apply. A recognized decimal Claude alias absent from the
+native catalog can reach the next configured stage only after the entire
+request passes conversion, validation and admission. The skipped native
+attempt records each capability check without claiming an upstream send.
+
+Selection reuses current catalogs. If no candidate is ready, a cold
+gateway can check at most four unknown, funded accounts authorized for
+both keys within a shared three-second window. Concurrent cold starts
+serialize and recheck the cache. Viewing the dashboard does no discovery.
+The classifier key is never used for inference or billing.
 
 Usage preserves the client's model, the prior failure and the selected
 account. `sol_pool_fallback` records pool counts, previous status, whether

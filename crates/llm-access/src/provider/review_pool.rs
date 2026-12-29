@@ -15,7 +15,7 @@ use llm_access_core::store::{
 use serde::Serialize;
 
 use super::{
-    kiro_capabilities::{discovery_lease, refresh_review_catalog, review_membership},
+    kiro_capabilities::{catalog_key, discovery_lease, refresh_review_catalog, review_membership},
     kiro_dispatch::normalize_kiro_limits,
     route_selection::hydrate_kiro_route_for_dispatch,
     structured_review::resolve_review_key,
@@ -257,13 +257,13 @@ pub(super) const SOL_MODEL: &str = "gpt-5.6-sol";
 
 pub(super) struct SolPool {
     pub summary: Summary,
-    identities: HashSet<String>,
+    scopes: HashSet<String>,
     policy: Policy,
 }
 
 impl SolPool {
     pub(super) fn permits(&self, route: &ProviderKiroRoute) -> bool {
-        self.identities.contains(&route.routing_identity)
+        self.scopes.contains(&catalog_key(route))
             && funded_route(route)
             && review_membership(route, &self.policy)
                 .is_some_and(|(membership, _)| membership.state == State::Eligible)
@@ -296,21 +296,62 @@ pub(super) async fn sol_pool(
     let policy = Policy {
         models: vec![SOL_MODEL.to_owned()],
     };
-    let routes = candidates(&reviewer, deps).await?;
-    let (summary, accounts) = evaluate(&routes, &policy, deps);
-    let identities = routes
-        .into_iter()
-        .zip(accounts)
+    // Scope the cold-start budget to the original caller as well as the
+    // reviewer. Never discover a different profile or region for this key.
+    let allowed: HashSet<_> = candidates(&reviewer, deps)
+        .await?
+        .iter()
+        .filter(|route| funded_route(route))
+        .map(catalog_key)
+        .collect();
+    let mut routes = candidates(key, deps).await?;
+    routes.retain(|route| allowed.contains(&catalog_key(route)));
+    let (mut summary, mut accounts) = evaluate(&routes, &policy, deps);
+    if summary.ready == 0 && summary.unknown > 0 {
+        // One bounded batch even when many callers hit a cold instance
+        // concurrently. Recheck after waiting. No periodic scans or admin
+        // refreshes are required to bootstrap this terminal segment.
+        static COLD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            let _guard = COLD.lock().await;
+            let (current, members) = evaluate(&routes, &policy, deps);
+            if current.ready == 0 {
+                discover_unknown(&routes, &members, deps).await;
+            }
+        })
+        .await;
+        (summary, accounts) = evaluate(&routes, &policy, deps);
+    }
+    let scopes = routes.iter().zip(accounts)
         .filter(|(_, account)| {
             account.blocked_by.is_none() && account.membership.state == State::Eligible
         })
-        .map(|(route, _)| route.routing_identity)
+        .map(|(route, _)| catalog_key(route))
         .collect();
     Ok(SolPool {
         summary,
-        identities,
+        scopes,
         policy,
     })
+}
+
+async fn discover_unknown(
+    routes: &[ProviderKiroRoute],
+    accounts: &[Account],
+    deps: &ProviderDispatchDeps,
+) {
+    let mut cold: Vec<_> = routes
+        .iter()
+        .zip(accounts)
+        .filter(|(_, account)| account.membership.state == State::Unknown)
+        .map(|(route, _)| route.clone())
+        .collect();
+    if !cold.is_empty() {
+        let offset = NEXT.fetch_add(LIVE_DISCOVERY, Ordering::Relaxed) % cold.len();
+        cold.rotate_left(offset);
+        cold.truncate(LIVE_DISCOVERY);
+        discover(cold, deps, Duration::from_secs(3)).await;
+    }
 }
 
 pub(super) async fn select(
@@ -325,23 +366,11 @@ pub(super) async fn select(
     // review out to the entire inventory. Normal dispatch also warms this
     // cache.
     if summary.unknown > 0 && summary.model_rank != Some(1) {
-        let mut cold: Vec<_> = routes
-            .iter()
-            .zip(&accounts)
-            .filter(|(_, account)| account.membership.state == State::Unknown)
-            .map(|(route, _)| route.clone())
-            .collect();
-        if !cold.is_empty() {
-            let offset = NEXT.fetch_add(LIVE_DISCOVERY, Ordering::Relaxed) % cold.len();
-            cold.rotate_left(offset);
-            cold.truncate(LIVE_DISCOVERY);
-            let _ = tokio::time::timeout(
-                Duration::from_secs(3),
-                discover(cold, deps, Duration::from_secs(3)),
-            )
-            .await;
-            (summary, accounts) = evaluate(&routes, policy, deps);
-        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            discover_unknown(&routes, &accounts, deps),
+        ).await;
+        (summary, accounts) = evaluate(&routes, policy, deps);
     }
     let routes = routes
         .into_iter()

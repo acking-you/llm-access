@@ -468,7 +468,7 @@ impl CatalogState {
 static MODEL_CATALOG_CACHE: LazyLock<Mutex<HashMap<String, Arc<CatalogEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn catalog_key(route: &ProviderKiroRoute) -> String {
+pub(super) fn catalog_key(route: &ProviderKiroRoute) -> String {
     catalog_key_for(&route.routing_identity, &route.api_region, route.profile_arn.as_deref())
 }
 

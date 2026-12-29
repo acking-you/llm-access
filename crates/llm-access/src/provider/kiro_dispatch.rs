@@ -715,22 +715,18 @@ async fn dispatch_kiro_inner(
     let ProviderDispatchDeps {
         route_store,
         control_store,
-        independent_control_store,
         geoip,
         admin_config_store,
         kiro_cache_simulator,
         kiro_credit_floor_bursts,
-        request_limiter,
         rpm_limiter,
-        global_request_limiter,
-        anthropic_channel_cooldowns,
         kiro_request_scheduler,
         kiro_session_affinity,
         kiro_latency_ranker,
         request_activity,
-        admin_key_store,
         moderation_gate,
         kiro_model_registry,
+        ..
     } = deps;
     let runtime_config = match admin_config_store.get_admin_runtime_config().await {
         Ok(config) => {
@@ -1602,6 +1598,7 @@ async fn dispatch_kiro_inner(
     // selected route below must independently advertise the same model.
     let synced_model = sol || kiro_model_registry.is_upstream_model(&effective_model);
     let native_model = synced_model || map_model(&effective_model).is_none();
+    let mut unlisted_alias = None;
     if synced_model {
         request_profile
             .get_or_insert_with(KiroRequestProfile::default)
@@ -1664,60 +1661,55 @@ async fn dispatch_kiro_inner(
             request_profile
                 .get_or_insert_with(KiroRequestProfile::default)
                 .upstream_model_id = Some(id);
+        } else if decimal.is_some()
+            && automatic.as_ref().is_some_and(|request| request.next_layer_available)
+        {
+            // A known public alias may be unavailable to this entire native
+            // pool. Validate the complete IR before allowing the next layer.
+            // This profile is never dispatched or marked as advertised.
+            unlisted_alias = Some(KiroRequestProfile {
+                upstream_model_id: Some(base.to_owned()),
+                ..request_profile.clone().unwrap_or_default()
+            });
         }
     }
     normalized.request.clone_from(&payload);
-    let conversion = match lower_kiro_request(
+    let conversion = lower_kiro_request(
         normalized,
         routes[0].request_validation_enabled,
         resolved_session.clone(),
-        request_profile.as_ref(),
-    ) {
+        unlisted_alias.as_ref().or(request_profile.as_ref()),
+    );
+    if !sol
+        && (matches!(&conversion, Err(ConversionError::UnsupportedModel(_)))
+            || (unlisted_alias.is_some() && conversion.is_ok()))
+    {
+        let mut replay = Request::builder()
+            .method(request_method)
+            .uri(request_uri.clone())
+            .version(request_version)
+            .body(Body::from(body.clone()))
+            .expect("replayable Kiro request should build");
+        *replay.headers_mut() = request_headers.clone();
+        if let Some(automatic) = &automatic {
+            replay.extensions_mut().insert(automatic.clone());
+        }
+        if let Some(diagnostics) = &thinking_guard_diagnostics {
+            replay.extensions_mut().insert(diagnostics.clone());
+        }
+        if let Some(response) = dispatch_anthropic_upstream_after_unsupported_kiro_model(
+            key.clone(),
+            replay,
+            guard_deps.clone(),
+        )
+        .await
+        {
+            return KiroDispatchOutcome::Response(response);
+        }
+    }
+    let conversion = match conversion {
         Ok(conversion) => conversion,
         Err(err) => {
-            if !sol && matches!(err, ConversionError::UnsupportedModel(_)) {
-                let mut replay = Request::builder()
-                    .method(request_method)
-                    .uri(request_uri)
-                    .version(request_version)
-                    .body(Body::from(body.clone()))
-                    .expect("replayable Kiro request should build");
-                *replay.headers_mut() = request_headers.clone();
-                if let Some(automatic) = &automatic {
-                    replay.extensions_mut().insert(automatic.clone());
-                }
-                if let Some(diagnostics) = &thinking_guard_diagnostics {
-                    replay.extensions_mut().insert(diagnostics.clone());
-                }
-                if let Some(response) = dispatch_anthropic_upstream_after_unsupported_kiro_model(
-                    key.clone(),
-                    replay,
-                    ProviderDispatchDeps {
-                        route_store: route_store.clone(),
-                        control_store: control_store.clone(),
-                        independent_control_store,
-                        geoip,
-                        admin_config_store,
-                        kiro_cache_simulator: kiro_cache_simulator.clone(),
-                        kiro_credit_floor_bursts: kiro_credit_floor_bursts.clone(),
-                        request_limiter: request_limiter.clone(),
-                        rpm_limiter: rpm_limiter.clone(),
-                        global_request_limiter,
-                        anthropic_channel_cooldowns,
-                        kiro_request_scheduler: kiro_request_scheduler.clone(),
-                        kiro_session_affinity: kiro_session_affinity.clone(),
-                        kiro_latency_ranker: kiro_latency_ranker.clone(),
-                        request_activity: request_activity.clone(),
-                        admin_key_store: admin_key_store.clone(),
-                        moderation_gate: moderation_gate.clone(),
-                        kiro_model_registry: kiro_model_registry.clone(),
-                    },
-                )
-                .await
-                {
-                    return KiroDispatchOutcome::Response(response);
-                }
-            }
             let message = err.to_string();
             let response = kiro_conversion_error_response(err);
             capture_error_message(&mut usage_meta, &message);
@@ -1740,6 +1732,48 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         },
     };
+    let upstream_model_id = conversion.canonical.model.clone();
+    if sol && upstream_model_id != super::review_pool::SOL_MODEL {
+        return KiroDispatchOutcome::Response(kiro_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "Sol model binding changed",
+        ));
+    }
+    let key_permit = match super::request_fallback::kiro::admit(
+        &key,
+        &routes[0],
+        automatic.as_ref(),
+        super::kiro_thinking_guard::KiroThinkingGuardInput {
+            payload: &thinking_guard_payload,
+            meta: &usage_meta,
+            uri: &request_uri,
+            headers: &request_headers,
+            body: &body,
+        },
+        &mut thinking_guard_diagnostics,
+        &guard_deps,
+    )
+    .await
+    {
+        Ok(permit) => permit,
+        Err(response) => return KiroDispatchOutcome::Response(response),
+    };
+    if let Some(diagnostics) = &thinking_guard_diagnostics {
+        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+    }
+    if unlisted_alias.is_some() {
+        capture_client_request_body_json(&mut usage_meta, &body);
+        return unlisted_model_failure(KiroPreDispatchFailureRecord {
+            control_store: control_store.as_ref(),
+            key: &key,
+            endpoint: public_path,
+            model: Some(&effective_model),
+            status: StatusCode::BAD_REQUEST,
+            meta: &mut usage_meta,
+        })
+        .await;
+    }
     let can_use_external_refusal_fallback = current_user_message_range(&payload.messages)
         .is_ok_and(|range| {
             payload.messages[range].iter().all(|message| {
@@ -1774,36 +1808,6 @@ async fn dispatch_kiro_inner(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
-    let upstream_model_id = conversion.canonical.model.clone();
-    if sol && upstream_model_id != super::review_pool::SOL_MODEL {
-        return KiroDispatchOutcome::Response(kiro_json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "api_error",
-            "Sol model binding changed",
-        ));
-    }
-    let key_permit = match super::request_fallback::kiro::admit(
-        &key,
-        &routes[0],
-        automatic.as_ref(),
-        super::kiro_thinking_guard::KiroThinkingGuardInput {
-            payload: &thinking_guard_payload,
-            meta: &usage_meta,
-            uri: &request_uri,
-            headers: &request_headers,
-            body: &body,
-        },
-        &mut thinking_guard_diagnostics,
-        &guard_deps,
-    )
-    .await
-    {
-        Ok(permit) => permit,
-        Err(response) => return KiroDispatchOutcome::Response(response),
-    };
-    if let Some(diagnostics) = &thinking_guard_diagnostics {
-        merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
-    }
     if payload.stream
         && hosted_search.is_none()
         // Some managed fallback models require reasoning. An explicit opt-out
@@ -1872,25 +1876,14 @@ async fn dispatch_kiro_inner(
                     "advertised":advertised.len(),"candidates":routes.len()}
             }).to_string());
             if !has_remaining_kiro_candidate(&routes, &failed_accounts, "") {
-                let message = "model is not available for the routed accounts";
-                record_kiro_pre_dispatch_failure_response(
-                    KiroPreDispatchFailureRecord {
-                        control_store: control_store.as_ref(),
-                        key: &key,
-                        endpoint: public_path,
-                        model: Some(&effective_model),
-                        status: StatusCode::BAD_REQUEST,
-                        meta: &mut usage_meta,
-                    },
-                    "kiro_model_not_listed",
-                    message,
-                )
-                .await;
-                return KiroDispatchOutcome::Response(kiro_json_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    message,
-                ));
+                return unlisted_model_failure(KiroPreDispatchFailureRecord {
+                    control_store: control_store.as_ref(),
+                    key: &key,
+                    endpoint: public_path,
+                    model: Some(&effective_model),
+                    status: StatusCode::BAD_REQUEST,
+                    meta: &mut usage_meta,
+                }).await;
             }
         }
         let preferred = model_group_preferred_account_names
@@ -2814,6 +2807,16 @@ struct KiroPreDispatchFailureRecord<'a> {
     model: Option<&'a str>,
     status: StatusCode,
     meta: &'a mut ProviderUsageMetadata,
+}
+
+async fn unlisted_model_failure(record: KiroPreDispatchFailureRecord<'_>) -> KiroDispatchOutcome {
+    let message = "model is not available for the routed accounts";
+    record_kiro_pre_dispatch_failure_response(record, "kiro_model_not_listed", message).await;
+    KiroDispatchOutcome::Response(kiro_json_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        message,
+    ))
 }
 
 async fn record_kiro_pre_dispatch_failure_response(
