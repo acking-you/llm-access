@@ -719,6 +719,7 @@ fn diagnostics_json(
             "review_usage_event_id": decision.route.usage_event_id,
             "review_pool": decision.route.pool,
             "review_attempted": true,
+            "review_completed": true,
             "review_outcome": decision.outcome.as_str(),
             "review_action": decision.outcome.as_str(),
             "review_risk_level": decision.risk_level.as_str(),

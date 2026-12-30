@@ -104,10 +104,15 @@ pub(super) async fn normalize_error(
             Ok::<_, reqwest::Error>(bytes)
         })
         .await??;
-        let original = serde_json::from_slice::<serde_json::Value>(&bytes)
+        let mut original = serde_json::from_slice::<serde_json::Value>(&bytes)
             .unwrap_or_else(|_| serde_json::json!({"message":String::from_utf8_lossy(&bytes)}));
-        let (_, normalized) =
+        let (_, mut normalized) =
             llm_access_kiro::responses::normalized_error(status.as_u16(), &original);
+        // The wire decoder unwraps `error`. Preserve a sibling usage receipt
+        // so an ambiguous failure cannot be retried as a pre-generation error.
+        if original.get("error").is_some() && !original["usage"].is_null() {
+            normalized["usage"] = original["usage"].take();
+        }
         reqwest::Body::from(serde_json::to_vec(&normalized)?)
     };
     let mut adapted = Response::builder().status(status).body(body)?;
@@ -143,7 +148,11 @@ fn bedrock_input_rejected(body: &[u8]) -> bool {
             Some("REQUEST_BODY_INVALID" | "AWS Bedrock:request_body_invalid")
         )
         && error["type"] == "invalid_request"
-        && error["code"] == "AWS Bedrock:request_body_invalid"
+        // Classification runs before kiro_usage rebrands the error for display.
+        && matches!(
+            error["code"].as_str(),
+            Some("kiro:request_body_invalid" | "AWS Bedrock:request_body_invalid")
+        )
         && error["param"].is_null()
         && error["message"] == "Improperly formed request."
         && error["usage"].is_null()
@@ -183,15 +192,18 @@ mod tests {
     #[test]
     fn sol_rejection_requires_the_specific_unparameterized_envelope() {
         let error = serde_json::json!({"error": {
-            "code":"AWS Bedrock:request_body_invalid", "type":"invalid_request",
+            "code":"kiro:request_body_invalid", "type":"invalid_request",
             "param":null, "message":"Improperly formed request."
         }});
         let (_, mut body) = llm_access_kiro::responses::normalized_error(400, &error);
+        assert_eq!(body["reason"], "REQUEST_BODY_INVALID");
         assert!(bedrock_input_rejected(body.to_string().as_bytes()));
-        body["reason"] = serde_json::json!("REQUEST_BODY_INVALID");
-        assert!(bedrock_input_rejected(body.to_string().as_bytes()));
+        let displayed = super::super::kiro_error::rebrand_kiro_for_user(&body.to_string());
+        assert!(displayed.contains("AWS Bedrock:request_body_invalid"));
+        assert!(bedrock_input_rejected(displayed.as_bytes()));
         for (ptr, value) in [
             ("/createResponseError/code", "invalid_function_parameters"),
+            ("/createResponseError/code", "other:request_body_invalid"),
             ("/createResponseError/message", "content policy"),
             ("/createResponseError/type", "server_error"),
             ("/createResponseError/param", "tools[0]"),
@@ -205,6 +217,27 @@ mod tests {
         body["usage"] = serde_json::json!({"output_tokens":2});
         assert!(!bedrock_input_rejected(body.to_string().as_bytes()));
         assert!(!bedrock_input_rejected(b"Improperly formed request."));
+    }
+
+    #[tokio::test]
+    async fn sol_error_adapter_preserves_usage_inside_and_outside_the_error() {
+        for source in ["outer", "inner"] {
+            let mut body = serde_json::json!({"error":{
+                "type":"invalid_request","code":"kiro:request_body_invalid",
+                "message":"Improperly formed request.","param":null
+            }});
+            let target = if source == "outer" { &mut body } else { &mut body["error"] };
+            target["usage"] = serde_json::json!({"output_tokens":1});
+            let response = Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(reqwest::Body::from(body.to_string()))
+                .expect("fixture");
+            let adapted = normalize_error(response.into())
+                .await
+                .expect("normalize error");
+            let bytes = adapted.bytes().await.expect("read error");
+            assert!(!bedrock_input_rejected(&bytes), "{source}");
+        }
     }
 
     #[tokio::test]

@@ -366,6 +366,7 @@ async fn sol_pool_is_terminal_preserves_admission_and_links_original_usage() {
         }
         if hit {
             assert_eq!(info["content_review"]["reused_for_attempt"], true, "{last}");
+            assert_eq!(info["content_review"]["review_completed"], true);
             let root: Value = serde_json::from_str(owner.routing_diagnostics_json.as_deref().expect("route")).expect("valid JSON");
             let receipts = root["review_receipts"].as_array().expect("root review index");
             assert_eq!(receipts.len(), 1);

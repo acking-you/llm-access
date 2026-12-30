@@ -109,7 +109,7 @@ impl Peers {
                 {
                     let param = matches!(verdict, Verdict::RejectParameter).then_some("tools[0]");
                     return (StatusCode::BAD_REQUEST, Json(json!({"error":{
-                        "code":"AWS Bedrock:request_body_invalid", "type":"invalid_request",
+                        "code":"kiro:request_body_invalid", "type":"invalid_request",
                         "param":param, "message":"Improperly formed request."
                     }}))).into_response();
                 }
