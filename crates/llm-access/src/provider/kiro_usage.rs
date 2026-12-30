@@ -446,7 +446,7 @@ pub fn normalize_kiro_kmodel_name(model: &str) -> &str {
         _ => model,
     }
 }
-fn zero_kiro_usage_summary() -> KiroUsageSummary {
+pub(super) fn zero_kiro_usage_summary() -> KiroUsageSummary {
     KiroUsageSummary {
         input_uncached_tokens: 0,
         input_cached_tokens: 0,

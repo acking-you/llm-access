@@ -79,6 +79,103 @@ async fn business(peers: &Peers, entry: Entry, hit: bool) -> Setup {
     setup
 }
 
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn sol_validation_recovers_only_a_paired_continuation_and_charges_once() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (verdict, stream, paired, expected, success) in [
+        (Verdict::RejectOnce, true, true, 2, true),
+        (Verdict::RejectOnce, false, true, 2, true),
+        (Verdict::RejectAlways, true, true, 2, false),
+        (Verdict::RejectOnce, false, false, 1, false),
+        (Verdict::RejectParameter, true, true, 1, false),
+    ] {
+        let peers = Peers::start(true, false, verdict).await;
+        let mut setup = business(&peers, Entry::KiroOnly, false).await;
+        let routes = ["kiro-a", "kiro-b", "kiro-c"].map(|id| {
+            let mut route = static_kiro_route();
+            route.account_name = id.into();
+            route.routing_identity = id.into();
+            route.account_request_rpm_limit = 2;
+            route.account_request_max_concurrency = Some(2);
+            route.account_request_min_start_interval_ms = Some(0);
+            route
+        });
+        setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
+            kiro_routes: routes.to_vec(),
+        });
+        setup.state.admin_config_store = Arc::new(StaticAdminConfigStore {
+            config: AdminRuntimeConfig {
+                moderation_fallback_base_url: peers.base.clone(),
+                moderation_fallback_api_key: "fixture".into(),
+                kiro_review_key_id: Some("review-key".into()),
+                account_failure_retry_limit: 3,
+                ..Default::default()
+            },
+        });
+        overview(&setup.state, Some(0))
+            .await
+            .expect("eligible routes");
+        let mut request = kiro_source_request(stream);
+        let mut messages = vec![json!({"role":"user","content":"Read the numbered card."})];
+        if paired {
+            messages.extend([
+                json!({"role":"assistant","content":[{"type":"tool_use","id":"call_x","name":"get_number","input":{"card":"blue"}}]}),
+                json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"call_x","content":"17"}]}),
+            ]);
+        }
+        *request.body_mut() = Body::from(json!({
+            "model":"claude-opus-5-6","max_tokens":128,"stream":stream,"messages":messages,
+            "tools":[{"name":"get_number","description":"fixture","input_schema":{"type":"object","properties":{"card":{"type":"string"}}}}]
+        }).to_string());
+        let (status, body) = execute_request(&setup, request).await;
+        let owner = root_usage(&setup).await;
+        let attempts = request_attempts(&owner);
+        let last = attempts.last().expect("terminal");
+        let diag = &last["routing_diagnostics_json"];
+        let sends = diag["protocol_attempts"]
+            .as_array()
+            .expect("physical sends");
+        assert_eq!(sends.len(), expected, "{verdict:?} {status} {body} {diag}");
+        assert_eq!(peers.calls.lock().expect("calls").len(), expected);
+        assert_eq!(sends[0]["status_code"], 400);
+        if expected == 2 {
+            assert_ne!(sends[0]["account_name"], sends[1]["account_name"]);
+            assert_eq!(diag["sol_validation"]["alternate_requested"], true);
+            let sent = peers.review_inputs.lock().expect("inputs");
+            let input =
+                |i: usize| serde_json::from_str::<Value>(&sent[i]).expect("wire")["input"].clone();
+            assert_eq!(input(0), input(1), "never rewrite the original history");
+            assert_eq!(
+                input(1)
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                    .count(),
+                1
+            );
+        }
+        if success {
+            assert!(status.is_success() && body.contains("Sol fixture answer"), "{status} {body}");
+            assert!(owner.billable_tokens > 0);
+            assert_eq!(last["billable_tokens"], owner.billable_tokens);
+        } else if matches!(verdict, Verdict::RejectParameter) {
+            assert!(diag.get("sol_validation").is_none());
+        } else {
+            assert_eq!(owner.status_code, 400);
+            assert_eq!(owner.billable_tokens, 0);
+            assert_eq!(owner.input_uncached_tokens, 0);
+            assert_eq!(owner.output_tokens, 0);
+            assert_eq!(diag["sol_validation"]["rejected_before_generation"], true);
+        }
+        drop(setup);
+        drop(peers);
+    }
+}
+
 async fn execute(setup: &Setup, stream: bool) -> (StatusCode, String) {
     execute_request(setup, kiro_source_request(stream)).await
 }
@@ -269,6 +366,18 @@ async fn sol_pool_is_terminal_preserves_admission_and_links_original_usage() {
         }
         if hit {
             assert_eq!(info["content_review"]["reused_for_attempt"], true, "{last}");
+            let root: Value = serde_json::from_str(owner.routing_diagnostics_json.as_deref().expect("route")).expect("valid JSON");
+            let receipts = root["review_receipts"].as_array().expect("root review index");
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0]["id"], info["content_review"]["review_usage_event_id"]);
+            assert_eq!(receipts[0]["kind"], "content_review");
+            assert_eq!(receipts[0]["status_code"], 200);
+            assert_eq!(receipts[0]["protocol_attempts"][0]["scope"], "review");
+            {
+                let events = setup.store.usage_events.lock().expect("records");
+                let leaf = events.iter().find(|e| e.key_id == "review-key").expect("receipt");
+                assert_eq!(llm_access_core::usage::record::receipt_owner(leaf), Some(owner.event_id.as_str()));
+            }
             assert_eq!(
                 setup
                     .store

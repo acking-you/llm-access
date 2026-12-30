@@ -662,8 +662,12 @@ impl PendingFallback {
             automatic.diagnostics = journal
                 .observed
                 .lock()
-                .get(&current_id)
-                .cloned()
+                .get_mut(&current_id)
+                .map(|previous| {
+                    // Keep only the marker needed for a late real finalizer.
+                    let marker = json!({"chain_synthetic": previous["chain_synthetic"] == true});
+                    std::mem::replace(previous, marker)
+                })
                 .unwrap_or_else(|| json!({}));
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
                 diagnostics.remove("chain_synthetic");
@@ -1052,7 +1056,6 @@ impl llm_access_core::store::native::ControlStore for ChainStore {
                 return Ok(());
             }
         }
-        observed.insert(event.event_id.clone(), diagnostics.clone());
         // The original body is owned once by this collector, never per attempt.
         let capture_request = event.full_request_json.is_some()
             || event.client_request_body_json.is_some()
@@ -1070,6 +1073,7 @@ impl llm_access_core::store::native::ControlStore for ChainStore {
             }
         }
         event.routing_diagnostics_json = Some(diagnostics.to_string());
+        observed.insert(event.event_id.clone(), diagnostics);
         let mut events = self.events.lock();
         events.insert(chain.attempt, event);
         if let Some(last) = events.keys().next_back().copied() {

@@ -57,6 +57,11 @@ const DUCKDB_MIGRATIONS: &[SqlMigration] = &[
         name: "usage_route_resolve",
         sql: include_str!("../migrations/duckdb/0008_usage_route_resolve.sql"),
     },
+    SqlMigration {
+        version: 9,
+        name: "usage_receipts",
+        sql: include_str!("../migrations/duckdb/0009_usage_receipts.sql"),
+    },
 ];
 
 const POSTGRES_MIGRATIONS: &[SqlMigration] = &[

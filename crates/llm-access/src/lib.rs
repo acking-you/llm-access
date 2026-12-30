@@ -735,6 +735,16 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let (app, kiro_cache_simulator, session_persistence, provider_state) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
     let mut status_workers = tokio::task::JoinSet::new();
+    #[cfg(unix)]
+    if let Err(error) = provider::managed_review::start(
+        &provider::managed_review::socket_dir(&config.storage.usage_journal_dir),
+        provider_state.clone(),
+        &mut status_workers,
+    )
+    .await
+    {
+        tracing::error!(%error,"managed keyword matches will fail closed: local reviewer unavailable");
+    }
     if background_enabled {
         if provider::claude_access::rotation::configured() {
             status_workers.spawn(provider::claude_access::rotation::run(

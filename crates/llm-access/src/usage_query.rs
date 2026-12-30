@@ -497,10 +497,13 @@ async fn get_usage_event(
     provider_type: Option<&str>,
 ) -> Response {
     match state.usage_analytics_store.get_usage_event(&event_id).await {
-        Ok(Some(event))
+        Ok(Some(mut event))
             if provider_type.is_none()
                 || provider_type == Some(event.provider_type.as_storage_str()) =>
         {
+            if let Some(raw) = &mut event.routing_diagnostics_json {
+                llm_access_core::usage::record::unpack(raw);
+            }
             Json(detail_from_event(&event)).into_response()
         },
         Ok(_) => axum::http::StatusCode::NOT_FOUND.into_response(),

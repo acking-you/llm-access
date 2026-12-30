@@ -314,7 +314,7 @@ pub(super) async fn inspect_messages(
                 record_synthetic_review_failure(
                     &review_id,
                     super::StructuredReviewKind::KiroThinkingGuard,
-                    key,
+                    &key.key_id,
                     &config,
                     failure.status(),
                     &failure,
@@ -461,8 +461,8 @@ async fn review_request(
     run_structured_review(
         StructuredReviewRequest {
             review_id,
-            source_key: context.key,
-            transcript: ReviewTranscript::latest_user(context.review_text),
+            source_key_id: &context.key.key_id,
+            transcript: ReviewTranscript::latest_user(context.review_text).render(),
             signals: ReviewSignals {
                 keywords: signals.keywords.clone(),
                 categories: signals.categories.clone(),

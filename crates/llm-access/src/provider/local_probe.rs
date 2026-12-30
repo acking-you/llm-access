@@ -172,6 +172,10 @@ impl Probe {
             },
             || moderation_text_for_kiro(&self.payload),
         );
+        super::usage_meta::merge_routing_diagnostics_json(
+            &mut meta,
+            &screening.audit(true, &deps.moderation_gate).to_string(),
+        );
         let denied = match screening {
             ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
             ModerationScreening::ExistingBlock {

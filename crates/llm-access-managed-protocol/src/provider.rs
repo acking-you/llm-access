@@ -166,6 +166,10 @@ pub struct ManagedRequestMetadata {
     pub usage_event_id: Option<String>,
     /// Parent/child moderation fallback identity for trusted internal hops.
     pub moderation_fallback: Option<ModerationFallbackTrace>,
+    /// Linked only after internal reviewer admission authenticates the pair.
+    pub review_request_owner: Option<String>,
+    /// Public policy diagnostics, never copied from inbound headers.
+    pub content_review: Option<serde_json::Value>,
     /// Operator-facing URL reconstructed from trusted reverse-proxy headers.
     pub request_url: String,
     /// Client IP resolved with the same helper as the main llm-access API.

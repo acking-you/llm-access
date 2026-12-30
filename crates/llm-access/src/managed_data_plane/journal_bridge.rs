@@ -184,6 +184,16 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         "responses_adaptation": request.responses_adaptation,
         "client_instruction_normalization": request.request_metadata.client_instruction_normalization,
     });
+    if let Some(review) = request
+        .request_metadata
+        .content_review
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+    {
+        if let Some(target) = routing_diagnostics.as_object_mut() {
+            target.extend(review.clone());
+        }
+    }
     if let Some(link) = request
         .transport_attempts
         .iter()
@@ -193,6 +203,9 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             serde_json::json!("kiro_thinking_guard_review_provider");
         routing_diagnostics["review_id"] = link["review_id"].clone();
         routing_diagnostics["review_key_id"] = link["review_key_id"].clone();
+        if let Some(parent)=&request.request_metadata.review_request_owner{
+            routing_diagnostics["request_owner_id"]=serde_json::json!(parent);
+        }
         routing_diagnostics["billing_scope"] = serde_json::json!("provider_cost");
     }
     if let Some(trace) = request.request_metadata.moderation_fallback.as_ref() {
@@ -694,6 +707,10 @@ mod tests {
             serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("diag"))
                 .expect("json");
         assert_eq!(diag["kiro_request_chain"]["request_usage_event_id"], "primary-source");
+        assert!(llm_access_core::usage::record::receipt_owner(&event).is_none());
+        request.request_metadata.usage_event_id = Some("provider-usage".into());
+        let linked = event_from_completed(&request).expect("linked provider");
+        assert_eq!(llm_access_core::usage::record::receipt_owner(&linked), Some("primary-source"));
     }
 
     fn completed_request() -> CompletedRequest {
@@ -740,6 +757,7 @@ mod tests {
     fn opencode_review_usage_keeps_correlation_cost_and_account_once() {
         let mut request = completed_request();
         request.request_id = "llm-usage-fixture".into();
+        request.request_metadata.review_request_owner = Some("llm-usage-owner".into());
         request.provider = Some("opencode".into());
         request.endpoint = EndpointKind::Decisions;
         request.model = Some("jev-1.13-free".into());
@@ -769,8 +787,32 @@ mod tests {
         .expect("json");
         assert_eq!(diagnostics["review_id"], "review-1");
         assert_eq!(diagnostics["review_key_id"], "review-key");
+        assert_eq!(llm_access_core::usage::record::receipt_owner(&event), Some("llm-usage-owner"));
         assert_eq!(diagnostics["provider_usage_body"]["cost"], 0.0);
         assert_eq!(diagnostics["transport_attempts"][1]["latency_ms"], 12);
+    }
+
+    #[test]
+    fn managed_client_keeps_the_owner_id_after_review() {
+        let mut request = completed_request();
+        request.request_metadata.usage_event_id = Some("llm-usage-owner".into());
+        request.request_metadata.content_review = Some(serde_json::json!({
+            "content_screening":{"state":"matched","review_id":"signal-1"},
+            "content_review":{"review_id":"signal-1","review_completed":true,"review_action":"allow"},
+            "review_receipts":[{"kind":"content_review","id":"receipt-1","status_code":200}]
+        }));
+        for provider in ["opencode", "cursor"] {
+            request.provider = Some(provider.into());
+            let event = event_from_completed(&request).expect("ordinary client");
+            assert_eq!(event.event_id, "llm-usage-owner");
+            assert!(llm_access_core::usage::record::receipt_owner(&event).is_none());
+            let root: serde_json::Value =
+                serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("audit"))
+                    .expect("metadata");
+            assert_eq!(root["review_receipts"][0]["id"], "receipt-1");
+            assert_eq!(root["content_screening"]["state"], "matched");
+            assert_eq!(root["content_review"]["review_action"], "allow");
+        }
     }
 
     #[test]

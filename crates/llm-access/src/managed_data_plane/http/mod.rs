@@ -50,7 +50,7 @@ use crate::{
         AppState,
     },
     moderation::{
-        enforce_key_moderation, moderation_blocked_message, ModerationDecision, ModerationRequest,
+        moderation_blocked_message, screen_key_moderation, ModerationRequest, ModerationScreening,
     },
     provider::LimitRejection,
 };
@@ -332,6 +332,7 @@ async fn shared_policy_gate(
             .as_ref()
             .map(|trace| trace.cursor_usage_event_id.clone()),
         moderation_fallback: moderation_fallback.clone(),
+        review_request_owner: review_global_admitted.then(|| bounded_trace_header(request.headers(),"x-llm-review-request-id")).flatten(),
         request_url: resolve_request_url_from_headers(request.headers(), request.uri()),
         client_ip: extract_client_ip_from_headers(request.headers()),
         request_headers_json: serialize_headers_json(request.headers()),
@@ -376,7 +377,7 @@ async fn shared_policy_gate(
     let (mut request, context) =
         match prepare_request(&state, registry.as_ref(), key, context, request).await {
             Ok(prepared) => prepared,
-            Err(error) => return error.into_response(),
+            Err(error) => return error,
         };
     request.extensions_mut().insert(context.clone());
     attach_context(next.run(request).await, context)
@@ -568,7 +569,7 @@ async fn prepare_request(
     key: AuthenticatedKey,
     context: ManagedRequestContext,
     request: Request,
-) -> Result<(Request, ManagedRequestContext), ManagedGatewayError> {
+) -> Result<(Request, ManagedRequestContext), Response> {
     let path = request.uri().path().to_string();
     if !matches!(
         path.as_str(),
@@ -585,7 +586,7 @@ async fn prepare_request(
     let body_read_started_at = Instant::now();
     let bytes = to_bytes(body, REQUEST_BODY_LIMIT)
         .await
-        .map_err(|_| ManagedGatewayError::invalid_request("request body exceeds 64 MiB"))?;
+        .map_err(|_| ManagedGatewayError::invalid_request("request body exceeds 64 MiB").into_response())?;
     let mut context = context;
     let body_read_ms = elapsed_ms(body_read_started_at);
     context.request_metadata.timing.request_body_read_ms = Some(body_read_ms);
@@ -597,7 +598,7 @@ async fn prepare_request(
         Some(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
     let json_parse_started_at = Instant::now();
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body"))?;
+        .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body").into_response())?;
     if path != "/v1/decisions" {
         context.request_metadata.client_instruction_normalization =
             llm_access_core::client_instructions::normalize(&mut value);
@@ -638,37 +639,116 @@ async fn prepare_request(
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     let moderation_started_at = Instant::now();
-    let moderation_decision = enforce_key_moderation(
-        context.route.moderation_enabled,
-        &state.moderation,
-        ModerationRequest {
-            provider: if state.admin.scope() == crate::AccountScope::Opencode {
-                "opencode"
-            } else {
-                "cursor"
+    if context.request_metadata.moderation_fallback.is_none() {
+        let screening = screen_key_moderation(
+            context.route.moderation_enabled,
+            &state.moderation,
+            ModerationRequest {
+                provider: if state.admin.scope() == crate::AccountScope::Opencode {
+                    "opencode"
+                } else {
+                    "cursor"
+                },
+                key: &key,
+                session_id: session_id.as_deref(),
+                endpoint: &path,
+                model,
+                headers: &headers,
+                body: &bytes,
+                client_ip: &context.request_metadata.client_ip,
             },
-            key: &key,
-            session_id: session_id.as_deref(),
-            endpoint: &path,
-            model,
-            headers: &headers,
-            body: &bytes,
-            client_ip: &context.request_metadata.client_ip,
-        },
-        || llm_access_core::moderation::extract_moderation_text(&value),
-    );
-    let moderation_ms = elapsed_ms(moderation_started_at);
-    context
-        .request_metadata
-        .phase_ms
-        .insert("moderation".to_string(), moderation_ms);
-    match moderation_decision {
-        ModerationDecision::Allow => {},
-        ModerationDecision::Block {
-            review_id,
-        } => {
-            return Err(ManagedGatewayError::permission(moderation_blocked_message(&review_id)));
-        },
+            || llm_access_core::moderation::extract_moderation_text(&value),
+        );
+        let mut audit = screening.audit(context.route.moderation_enabled, &state.moderation);
+        let denial = match screening {
+            ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
+            ModerationScreening::ExistingBlock {
+                review_id,
+            } => Some(ManagedGatewayError::permission(moderation_blocked_message(&review_id))),
+            ModerationScreening::Review(hit) => {
+                use crate::provider::managed_review::{check, Verdict};
+                let review_id = hit.review_id.clone();
+                let owner = context
+                    .request_metadata
+                    .usage_event_id
+                    .get_or_insert_with(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
+                match check(
+                    &state.review_directory,
+                    &state.moderation,
+                    &key.key_id,
+                    owner,
+                    *hit,
+                    &bytes,
+                    &mut audit,
+                )
+                .await
+                {
+                    Verdict::Allow => None,
+                    Verdict::Block => Some(ManagedGatewayError::permission(
+                        moderation_blocked_message(&review_id),
+                    )),
+                    Verdict::Unavailable => {
+                        Some(ManagedGatewayError::unavailable("Content review unavailable"))
+                    },
+                }
+            },
+        };
+        context
+            .request_metadata
+            .phase_ms
+            .insert("moderation".into(), elapsed_ms(moderation_started_at));
+        if let Some(error) = denial {
+            let meta = &mut context.request_metadata;
+            let id = meta
+                .usage_event_id
+                .take()
+                .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
+            let blocked = error.status == axum::http::StatusCode::FORBIDDEN;
+            audit["timing_phases_ms"] = serde_json::json!(meta.phase_ms);
+            let mut timing = meta.timing.clone();
+            timing.latency_ms = meta.started_at.map(elapsed_ms);
+            let event = llm_access_core::usage::UsageEvent {
+                event_id: id.clone(),
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+                provider_type: state.admin.scope().provider_type(),
+                protocol_family: if path.starts_with("/v1/messages") {
+                    ProtocolFamily::Anthropic
+                } else {
+                    ProtocolFamily::OpenAi
+                },
+                key_id: key.key_id.clone(),
+                key_name: key.key_name.clone(),
+                model: Some(model.to_owned()),
+                request_method: parts.method.to_string(),
+                request_url: meta.request_url.clone(),
+                endpoint: path.clone(),
+                client_ip: meta.client_ip.clone(),
+                request_headers_json: meta.request_headers_json.clone(),
+                request_body_bytes: meta.request_body_bytes,
+                full_request_json: meta.full_request_json.take(),
+                timing,
+                routing_diagnostics_json: Some(audit.to_string()),
+                status_code: i64::from(error.status.as_u16()),
+                error_class: Some(
+                    if blocked { "moderation_blocked" } else { "review_unavailable" }.into(),
+                ),
+                error_message: Some(error.message.clone()),
+                session_blocked: blocked,
+                usage_missing: true,
+                credit_usage_missing: true,
+                ..Default::default()
+            };
+            if let Err(failure) = state
+                .usage
+                .accounting
+                .enqueue_reserved(vec![event], meta.usage_reservation.take())
+                .await
+            {
+                tracing::error!(%failure,usage_id=%id,"failed to persist managed review rejection");
+            }
+            return Err(crate::provider::request_usage::attach(error.into_response(), id).await);
+        }
+        context.request_metadata.content_review = Some(audit);
     }
     if path != "/v1/decisions" {
         apply_reasoning_policy(
@@ -684,7 +764,7 @@ async fn prepare_request(
     }
     let bytes = Bytes::from(
         serde_json::to_vec(&value)
-            .map_err(|_| ManagedGatewayError::invalid_request("invalid inference body"))?,
+            .map_err(|_| ManagedGatewayError::invalid_request("invalid inference body").into_response())?,
     );
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
     request.extensions_mut().insert(PreparedJsonRequest {

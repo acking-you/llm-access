@@ -119,6 +119,10 @@ impl UsageEventDetailStore {
                 row.error_body.as_deref(),
                 row.response_body.as_deref(),
             );
+            // A retained route can be much larger than its request summary,
+            // even when the key does not log bodies. Store just the permitted
+            // diagnostics in that case. Never reconstruct discarded bodies.
+            let has_external_payloads=has_external_payloads || row.routing_diagnostics_json.as_deref().is_some_and(|d|d.len()>4096 && d.contains("\"record_kind\""));
             row.detail_object_payload_present = has_external_payloads;
             if !has_external_payloads {
                 row.detail_object_path = None;
@@ -173,9 +177,17 @@ impl UsageEventDetailStore {
                 )
             })?;
         }
-        fs::write(&pack_path, pack.bytes).with_context(|| {
-            format!("failed to write usage detail pack `{}`", pack_path.display())
-        })?;
+        // Readers (including the other process during journal replay) must
+        // never observe an in-place truncate of a previously published pack.
+        let staged = pack_path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&staged, pack.bytes)
+            .and_then(|()| fs::rename(&staged, &pack_path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&staged);
+            })
+            .with_context(|| {
+                format!("failed to publish usage detail pack `{}`", pack_path.display())
+            })?;
         Ok(())
     }
 
@@ -245,8 +257,13 @@ impl DuckDbUsageWriter {
         let inserted_rows = {
             let mut inserted_rows = Vec::new();
             let mut summary_stmt = tx.prepare(insert_usage_event_sql())?;
+            let mut receipt_stmt = tx.prepare(INSERT_RECEIPT)?;
             for row in rows {
-                if execute_usage_event_insert(&mut summary_stmt, row)? > 0 {
+                if row.receipt.is_some() {
+                    if insert_receipt(&mut receipt_stmt,row)? {inserted_rows.push(row);}
+                    continue;
+                }
+                if execute_usage_event_insert(&mut summary_stmt, row, row.detail_object_path.is_some())? > 0 {
                     inserted_rows.push(row);
                 }
             }
@@ -270,8 +287,13 @@ impl DuckDbUsageWriter {
             let mut inserted_rows = Vec::new();
             let mut summary_stmt = tx.prepare(insert_usage_event_sql())?;
             let mut detail_stmt = tx.prepare(insert_usage_event_detail_sql())?;
+            let mut receipt_stmt = tx.prepare(INSERT_RECEIPT)?;
             for row in rows {
-                if execute_usage_event_insert(&mut summary_stmt, row)? > 0 {
+                if row.receipt.is_some() {
+                    if insert_receipt(&mut receipt_stmt,row)? {inserted_rows.push(row);}
+                    continue;
+                }
+                if execute_usage_event_insert(&mut summary_stmt, row, true)? > 0 {
                     inserted_rows.push(row);
                 }
                 execute_usage_event_detail_insert(&mut detail_stmt, row)?;
@@ -318,11 +340,12 @@ impl HotUsageWriter {
     ) -> anyhow::Result<usize> {
         if let Some(detail_store) = &self.detail_store {
             let pack = detail_store.prepare_pack(rows)?;
-            let inserted_count = self.summary.insert_usage_event_summaries(rows)?;
+            // Publish the content-addressed pack before committing any row
+            // that references it. A failed write leaves no partial projection.
             if let Some(pack) = pack {
                 detail_store.put_pack(pack).await?;
             }
-            return Ok(inserted_count);
+            return self.summary.insert_usage_event_summaries(rows);
         }
         self.summary.insert_usage_event_summaries(rows)
     }
@@ -482,10 +505,29 @@ fn proxy_traffic_key(
 }
 
 #[cfg(feature = "duckdb-runtime")]
+const INSERT_RECEIPT: &str = "INSERT INTO usage_receipts (event_id, request_id, created_at_ms, \
+                              payload_gzip)
+    VALUES (?1, ?2, ?3, ?4) ON CONFLICT (event_id) DO NOTHING";
+
+#[cfg(feature = "duckdb-runtime")]
+fn insert_receipt(stmt: &mut duckdb::Statement<'_>, row: &UsageEventRow) -> anyhow::Result<bool> {
+    let event = row.receipt.as_deref().context("missing receipt")?;
+    let owner = llm_access_core::usage::record::receipt_owner(event)
+        .context("missing usage receipt owner")?;
+    let bytes = gzip_json_bytes(event)?;
+    Ok(stmt.execute(duckdb::params![&row.event_id, owner, row.created_at_ms, bytes])? > 0)
+}
+
+#[cfg(feature = "duckdb-runtime")]
 fn execute_usage_event_insert(
     stmt: &mut duckdb::Statement<'_>,
     row: &UsageEventRow,
+    detail_available: bool,
 ) -> anyhow::Result<usize> {
+    let raw = row.routing_diagnostics_json.as_deref();
+    let summary = raw
+        .filter(|_| detail_available)
+        .and_then(llm_access_core::usage::record::list_projection);
     let inserted = stmt.execute(duckdb::params![
         row.source_seq,
         &row.source_event_id,
@@ -533,7 +575,7 @@ fn execute_usage_event_insert(
         row.client_ip.as_deref(),
         row.ip_region.as_deref(),
         &row.request_headers_json,
-        row.routing_diagnostics_json.as_deref(),
+        summary.as_deref().or(raw),
         row.last_message_content.as_deref(),
         row.detail_object_payload_present,
         row.detail_object_path.as_deref(),

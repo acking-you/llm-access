@@ -24,6 +24,10 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
     admission_required: "未取得入口许可",
     pre_dispatch: "发送前检查未通过",
   };
+  const validation = asObject(diagnostics.sol_validation);
+  const sends = Array.isArray(diagnostics.protocol_attempts) ? diagnostics.protocol_attempts.map(asObject) : [];
+  const retry = sends.findIndex(row => row.status_code === 400);
+  const next = retry >= 0 && validation.alternate_requested === true ? sends[retry + 1] : undefined;
   const counts = typeof pool.ready === "number" ? "池内可用 " + pool.ready + " / " + text(pool.eligible) : "";
   return <section className="usage-liftgate-review" aria-label="Sol 末级回退">
     <p><Pill tone={sol.skipped ? "warning" : "info"}>{sol.skipped ? "已跳过" : "Sol 末级"}</Pill>{" "}
@@ -31,6 +35,11 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
     <p>{[counts, typeof diagnostics.sol_authorized_accounts === "number" && "本 Key 可选 " + diagnostics.sol_authorized_accounts,
       asObject(diagnostics.content_review).reused_for_attempt === true && "沿用本次审核结果",
       sol.skipped && (skipped[text(sol.skipped)] || "账号池不可用")].filter(Boolean).join(" · ")}</p>
+    {validation.rejected_before_generation === true && <p>
+      <Pill tone={next?.status_code === 200 ? "info" : "warning"}>输入校验拒绝 · HTTP 400</Pill>{" "}
+      {next ? "已换号 · HTTP " + text(next.status_code) : "未发起第二次请求"}
+      {" · "}拒绝尝试的估算输入 {text(validation.input_estimate)} Token 未计入用量
+    </p>}
   </section>;
 }
 
@@ -134,7 +143,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const target = text(fallback.target_provider, "");
         const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
         const counts = continuationUsage(row, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...row, id: eventId }, diagnostics));
-        const providerId = text(trace.cursor_usage_event_id, "");
+        const providerId = text(trace.cursor_usage_event_id, text(fallback.cursor_usage_event_id, ""));
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
         return <li key={text(row.id)} className={`console-fallback-route-step ${stepClass}`}>

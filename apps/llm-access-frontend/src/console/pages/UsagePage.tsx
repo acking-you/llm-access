@@ -1,6 +1,6 @@
 import { useConsoleLoad } from "../use-console-load";
 import { UsageReviewPath } from "../UsageReviewPath";
-import { reviewRecords, type ReviewRecord } from "../usage-review";
+import { contentChecks, reviewReceipts, reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
@@ -893,6 +893,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (upstreamPool === "direct_anthropic_test") badges.push({ label: "Anthropic 测试", tone: "info" });
   if (upstreamPool === "direct_anthropic") badges.push({ label: "Anthropic 直连", tone: "info" });
 
+  const checks = contentChecks(diagnostics);
+  for (const { label, tone, note } of checks) badges.push({ label, tone, title: note });
   const reviews = reviewRecords(diagnostics).map(record => reviewPresentation(row, record));
   const safeguards = asObject(diagnostics.claude_code_safeguards);
   const legacyAutoMode = asObject(diagnostics.claude_code_auto_mode);
@@ -912,6 +914,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
       label: review.record.pool.fallback_reason ? "审核池未完成" : "审核池 · " + text(review.record.pool.model),
       tone: review.record.pool.fallback_reason ? "warning" : "info",
     });
+    if (checks.length && review.eventRole === "source" && review.record.kind === "content_review") continue;
     const role = review.eventRole === "review" ? "审核调用" : "源请求";
     const result = review.failureKind
       ? `失败 · ${review.failureKind}`
@@ -971,7 +974,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
   const chainRole = requestChainRole(row);
-  if (chainRole) badges.push({ label: chainRole, tone: "info", title: "HTTP 状态属于本次尝试；点击查看整条请求的最终结果" });
+  if (chainRole) badges.push({ label: chainRole, tone: "info", title: asObject(parseJsonObject(row.routing_diagnostics_json).request_chain).record_kind === "request" ?
+    "HTTP 显示客户端最终结果，展开可查看按顺序排列的尝试和内部回执" : "HTTP 显示本次尝试，展开可查看整条请求的最终结果" });
   const status = numberValue(row.status_code);
   const incomplete = row.stream_completed_cleanly === false || row.downstream_disconnect === true;
   badges.push({ label: `HTTP ${status || "—"}${incomplete && status >= 200 && status < 300 ? " · 流未完成" : ""}`, tone: incomplete ? "warning" : status >= 200 && status < 300 ? "success" : "danger" });
@@ -1285,6 +1289,31 @@ function DetailSection(props: { title: string; children: ReactNode }) {
   );
 }
 
+function ScreeningDetail({ diagnostics, onOpen }: { diagnostics: JsonObject; onOpen: (id: string) => void }) {
+  const checks = contentChecks(diagnostics);
+  const receipts = reviewReceipts(diagnostics);
+  if (!checks.length && !receipts.length) return null;
+  const time = (v?: number) => v == null ? "" : v < 1 ? "<1 ms" : formatDuration(v);
+  return <DetailSection title="审核路径">
+    <div className="console-screening">
+      {checks.map((check, index) => <div key={index} className="console-screening-check">
+        <Pill tone={check.tone}>{check.label}</Pill>
+        <span>{check.note}</span>
+        <small>{[check.scanMs != null ? "筛查 " + time(check.scanMs) : "", check.model,
+          check.reviewMs != null ? "复核 " + time(check.reviewMs) : ""].filter(Boolean).join(" · ")}</small>
+      </div>)}
+      {receipts.length > 0 && <details>
+        <summary>{receipts.length} 条审核回执 · 已归入本次请求</summary>
+        {receipts.map(link => <div key={link.id} className="console-screening-check">
+          <span>{link.label}{link.model ? " · " + link.model : ""}</span>
+          {link.status != null && <Pill tone={link.status >= 400 ? "warning" : "neutral"}>HTTP {link.status}</Pill>}
+          <button type="button" className="ghost" onClick={() => onOpen(link.id)}>查看回执</button>
+        </div>)}
+      </details>}
+    </div>
+  </DetailSection>;
+}
+
 function ReviewDetail(props: { review: ReviewPresentation; onOpen: (id: string) => void }) {
   const review = props.review;
   const tone = reviewTone(review);
@@ -1535,6 +1564,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         ]} />
         <p className="console-muted">网关直接应答，没有使用上游账号。模型权限和可用性需要单独核验。</p>
       </DetailSection>}
+      <ScreeningDetail diagnostics={diagnostics} onOpen={props.onOpenEvent} />
       {!localPing && !diagnostics.request_chain && <UsageModelDecision diagnostics={diagnostics} row={detail} onOpenEvent={props.onOpenEvent} />}
       {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}

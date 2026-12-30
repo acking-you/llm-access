@@ -150,6 +150,7 @@ pub async fn initialize(
         request_limiter: Arc::new(RequestLimiter::default()),
         rpm_limiter: Arc::new(RpmLimiter::default()),
         moderation,
+        review_directory:crate::provider::managed_review::socket_dir(&config.journal_dir()),
         monitor,
         usage,
     };

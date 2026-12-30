@@ -492,8 +492,8 @@ async fn run_sample<P: super::structured_review::StructuredReviewPolicy>(
     let review_id = format!("kiro-review-{}", uuid::Uuid::new_v4().simple());
     let review = StructuredReviewRequest {
         review_id: &review_id,
-        source_key: &key,
-        transcript: ReviewTranscript::latest_user(text),
+        source_key_id: &key.key_id,
+        transcript: ReviewTranscript::latest_user(text).render(),
         signals: ReviewSignals {
             keywords: vec![keyword.into()],
             categories: vec![],

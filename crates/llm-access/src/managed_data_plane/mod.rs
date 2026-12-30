@@ -31,6 +31,8 @@ pub struct AppState {
     pub global_request_limiter: Arc<crate::global_request_limiter::GlobalRequestLimiter>,
     /// Shared moderation gate and durable ban capture.
     pub moderation: Arc<ModerationGate>,
+    /// Private local transport to the primary gateway's reviewer.
+    pub review_directory: std::path::PathBuf,
     /// Provider lifecycle events used to construct usage records.
     pub monitor: MonitorHandle,
     /// Shared byte-bounded usage writer and graceful shutdown handle.

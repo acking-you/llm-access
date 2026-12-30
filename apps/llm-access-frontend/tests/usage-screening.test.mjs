@@ -1,0 +1,56 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { contentChecks, reviewReceipts } from "../src/console/usage-review.ts";
+import { accountSends, originalUsageId } from "../src/console/usage-chain.ts";
+
+test("the account dashboard sees the review account once with the parent Usage ID", () => {
+  const send = { account_name: "unit", model: "test", protocol: "kiro_responses", started_at_ms: 123, status_code: 200 };
+  const leaf = { kind: "content_review", id: "review", account_name: "unit", status_code: 200, protocol_attempts: [send] };
+  const event = { id: "request", routing_diagnostics_json: { review_receipts: [leaf, leaf],
+    content_review: { review_pool: leaf }, request_chain: { record_kind: "request", attempts: [{}] } } };
+  const list = accountSends([event], "unit");
+  assert.equal(list.length, 1);
+  assert.equal(list[0].usage_id, "request");
+  assert.equal(list[0].layer_status, 200);
+  assert.deepEqual(accountSends([event], "other"), []);
+});
+
+const screen = { state: "matched", keyword_checked: true, matched: true, review_id: "signal", keyword_scan_ms: 0 };
+const decision = { matched: true, review_id: "signal", review_model: "demo", review_action: "allow",
+  review_attempted: true, review_latency_ms: 15, review_usage_event_id: "receipt" };
+const checked = data => contentChecks({ content_screening: screen, content_review: data })[0];
+
+test("a hit needs an explicit verdict for this signal, never a HTTP status or a Guard result", () => {
+  for (const data of [null, { matched: true }, { ...decision, review_id: "other" },
+    { ...decision, review_completed: false }, { ...decision, review_attempted: false },
+    { ...decision, review_failure_kind: "timeout" }, { ...decision, review_policy_changed: true }]) {
+    assert.equal(checked(data).tone, "warning");
+  }
+  assert.equal(contentChecks({ content_screening: screen, kiro_thinking_guard: decision, status_code: 200 })[0].tone, "warning");
+  assert.equal(checked(decision).tone, "success");
+  assert.equal(checked({ ...decision, review_action: "block" }).tone, "danger");
+  assert.deepEqual(contentChecks({ kiro_thinking_guard: decision }), []);
+});
+
+test("keyword misses and confirmed or unmarked prior bans keep distinct provenance", () => {
+  const scan = data => contentChecks({ content_screening: data })[0];
+  assert.match(scan({ state: "clear", keyword_checked: true, matched: false }).note, /无需调用/);
+  assert.match(scan({ state: "existing_ban", review_confirmed: true }).note, /此前已由模型确认/);
+  assert.match(scan({ state: "existing_ban", review_confirmed: false }).note, /缺少/);
+  assert.equal(scan({ state: "clear" }), undefined);
+});
+
+test("duplicate verdicts across retries collapse, while receipt and parent remain addressable", () => {
+  const reused = { ...decision, reused_for_attempt: true };
+  const attempt = data => ({ routing_diagnostics_json: { content_screening: screen, content_review: data } });
+  const receipt = { kind: "content_review", id: "leaf", status_code: 200, model: "demo" };
+  const root = { request_chain: { attempts: [attempt(decision), attempt(reused)] },
+    review_receipts: [receipt, receipt, null, { id: "" }], content_review: reused };
+  assert.deepEqual(contentChecks(root), [checked(decision)]);
+  assert.equal(checked(reused).reviewMs, undefined);
+  assert.equal(checked(decision).scanMs, 0);
+  assert.deepEqual(reviewReceipts(root), [{ label: "内容审核", id: "leaf", model: "demo", status: 200 }]);
+  for (const links of [{ request_owner_id: "root" }, { kiro_request_chain: { request_usage_event_id: "root" }, moderation_fallback: { source_usage_event_id: "hop" } }]) {
+    assert.equal(originalUsageId({ routing_diagnostics_json: JSON.stringify(links) }), "root");
+  }
+});

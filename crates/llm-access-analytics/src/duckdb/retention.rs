@@ -99,7 +99,7 @@ fn rollover_expired_active_segment(
     state.active_writer = None;
     checkpoint_duckdb_path(&state.active_path, connection_config)?;
     let stats = collect_segment_stats(&state.active_path)?;
-    if stats.row_count == 0 {
+    if stats.event_id_count == 0 {
         state.active_has_rows = false;
         return Ok(0);
     }

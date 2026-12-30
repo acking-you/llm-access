@@ -503,6 +503,21 @@ pub fn collect_segment_stats(path: &Path) -> anyhow::Result<SegmentStats> {
         .collect::<Result<Vec<_>, _>>()
         .context("collect duckdb segment rollups")?;
     let field_rollups = collect_segment_field_rollups(&conn)?;
+    // Receipts have locators and a retention window, but do not contribute
+    // to user request counts, tokens or key filters.
+    let (receipts, first, last): (i64, Option<i64>, Option<i64>) =
+        if duckdb_relation_exists(&conn, "usage_receipts") {
+            conn.query_row(
+                "SELECT count(*),min(created_at_ms),max(created_at_ms) FROM usage_receipts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+        } else {
+            (0, None, None)
+        };
+    let start_ms = start_ms.into_iter().chain(first).min();
+    let end_ms = end_ms.into_iter().chain(last).max();
+    let event_id_count = event_id_count.saturating_add(receipts);
     Ok(SegmentStats {
         start_ms,
         end_ms,
@@ -519,8 +534,13 @@ pub fn collect_segment_stats(path: &Path) -> anyhow::Result<SegmentStats> {
 #[cfg(feature = "duckdb-runtime")]
 pub fn collect_segment_event_ids(path: &Path) -> anyhow::Result<Vec<String>> {
     let conn = DuckDbUsageRepository::open_read_only_conn(path)?;
+    let ids = if duckdb_relation_exists(&conn, "usage_receipts") {
+        "SELECT event_id FROM usage_events UNION ALL SELECT event_id FROM usage_receipts"
+    } else {
+        "SELECT event_id FROM usage_events"
+    };
     let mut event_query = conn
-        .prepare("SELECT event_id FROM usage_events")
+        .prepare(ids)
         .context("prepare archived segment event locator query")?;
     let mut event_rows = event_query
         .query([])
@@ -747,6 +767,7 @@ fn compact_pending_segment_to_local_file(
 ) -> anyhow::Result<PathBuf> {
     let pending_source_conn = DuckDbUsageRepository::open_read_only_conn(pending_path)?;
     let pending_event_columns = duckdb_table_columns(&pending_source_conn, "usage_events")?;
+    let pending_has_receipts = duckdb_relation_exists(&pending_source_conn, "usage_receipts");
     let pending_has_hourly_rollups =
         duckdb_relation_exists(&pending_source_conn, "usage_rollups_hourly");
     let pending_has_daily_rollups =
@@ -778,6 +799,12 @@ fn compact_pending_segment_to_local_file(
     })?;
     let copy_usage_events_sql = compact_copy_usage_events_sql(&pending_event_columns);
     let mut compact_sql_parts = vec![copy_usage_events_sql.as_str()];
+    if pending_has_receipts {
+        compact_sql_parts.push(
+            "INSERT INTO usage_receipts (event_id,request_id,created_at_ms,payload_gzip) SELECT \
+             event_id,request_id,created_at_ms,payload_gzip FROM pending_segment.usage_receipts;",
+        );
+    }
     if pending_has_hourly_rollups {
         compact_sql_parts.push(COMPACT_COPY_USAGE_ROLLUPS_HOURLY_SQL);
     }

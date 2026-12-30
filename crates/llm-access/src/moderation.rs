@@ -409,6 +409,7 @@ impl ModerationGate {
 
     /// Ban a session in memory and persist the capture exactly once. Repeat
     /// calls for an already-banned session key never reach the store.
+    #[cfg(test)]
     pub(crate) fn ban_session(&self, record: NewModerationBannedSession) {
         self.ban_session_inner(record, None);
     }
@@ -473,6 +474,7 @@ impl ModerationGate {
             .contains(review_id)
     }
 
+    #[cfg(test)]
     fn ban_session_inner(
         &self,
         record: NewModerationBannedSession,
@@ -632,6 +634,30 @@ pub(crate) enum ModerationScreening {
     Review(Box<ModerationReviewCandidate>),
 }
 
+impl ModerationScreening {
+    /// The scan precedes any reviewer or fallback attempt. Record provenance
+    /// separately so a previous ban is never rendered as a fresh model call.
+    pub(crate) fn audit(&self, enabled: bool, gate: &ModerationGate) -> serde_json::Value {
+        let value = match self {
+            Self::Allow => {
+                serde_json::json!({"state":if enabled{"inactive"}else{"disabled"},"keyword_checked":false})
+            },
+            Self::Clear(scan) => {
+                serde_json::json!({"state":"clear","keyword_checked":true,"keyword_count":scan.patterns,"keyword_scan_ms":scan.elapsed_ms,"matched":false})
+            },
+            Self::Review(hit) => {
+                serde_json::json!({"state":"matched","keyword_checked":true,"keyword_count":hit.scan.patterns,
+                "keyword_scan_ms":hit.scan.elapsed_ms,"matched":true,"review_id":hit.review_id})
+            },
+            Self::ExistingBlock {
+                review_id,
+            } => serde_json::json!({"state":"existing_ban","keyword_checked":false,
+                "review_id":review_id,"review_confirmed":gate.review_confirmed(review_id)}),
+        };
+        serde_json::json!({"content_screening":value})
+    }
+}
+
 /// Build the common client-facing message for a moderation rejection.
 pub fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
@@ -695,6 +721,7 @@ pub struct ModerationRequest<'a> {
 /// is not already banned), so the caller pays the extraction cost only when it
 /// can change the outcome. Returns [`ModerationDecision::Block`] when the
 /// request must be rejected.
+#[cfg(test)]
 pub(crate) fn enforce_moderation(
     gate: &ModerationGate,
     request: ModerationRequest<'_>,
@@ -703,6 +730,7 @@ pub(crate) fn enforce_moderation(
     enforce_moderation_scoped(gate, request, extract_text, None)
 }
 
+#[cfg(test)]
 fn enforce_moderation_scoped(
     gate: &ModerationGate,
     request: ModerationRequest<'_>,
@@ -829,6 +857,7 @@ fn screen_moderation_scoped(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn commit_moderation_block(
     gate: &ModerationGate,
     candidate: ModerationReviewCandidate,
@@ -865,6 +894,7 @@ pub(crate) async fn commit_reviewed_moderation_block(
 /// Keep this switch outside [`ModerationGate`]. The gate owns one global
 /// in-memory keyword/session snapshot, while the enablement bit belongs to the
 /// key route chosen for this request.
+#[cfg(test)]
 pub fn enforce_key_moderation(
     moderation_enabled: bool,
     gate: &ModerationGate,
@@ -1466,6 +1496,98 @@ mod tests {
         assert_eq!(stats.refresh_failures_total, 1);
     }
 
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_hits_need_a_correlated_receipt_and_explicit_policy_decision() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+
+        use crate::provider::managed_review::{check, Verdict};
+        let dir = std::env::temp_dir().join(format!("rev-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("private review directory");
+        let listener = UnixListener::bind(dir.join("gateway.sock")).expect("review socket");
+        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+            keywords: vec![moderation_keyword(1, "sampleword")],
+            ..Default::default()
+        }));
+        let gate = ModerationGate::new(store.clone());
+        gate.reload().await.expect("load snapshot");
+        let headers = HeaderMap::new();
+        let key = sample_key();
+        let body=br#"{"input":[{"role":"user","content":"document the phrase sampleword"}],"metadata":{"ignored":"hidden-metadata"}}"#;
+        let run = |text: &str| {
+            screen_key_moderation(
+                true,
+                &gate,
+                ModerationRequest {
+                    provider: "cursor",
+                    key: &key,
+                    session_id: Some("sample"),
+                    endpoint: "/v1/responses",
+                    model: "fake",
+                    headers: &headers,
+                    body,
+                    client_ip: "127.0.0.1",
+                },
+                || text.to_owned(),
+            )
+        };
+        assert!(matches!(run("plain text"), ModerationScreening::Clear(_)));
+        for choice in ["unused", "wrong_owner", "missing_receipt", "error", "allow", "block"] {
+            let hit = run("document the phrase sampleword");
+            let mut audit = hit.audit(true, &gate);
+            assert_eq!(audit["content_screening"]["state"], "matched");
+            let ModerationScreening::Review(candidate) = hit else { panic!("candidate required") };
+            let server = async {
+                let (mut socket, _) = listener.accept().await.expect("review client");
+                let mut buffer = vec![0; socket.read_u32().await.expect("size") as usize];
+                socket
+                    .read_exact(&mut buffer)
+                    .await
+                    .expect("read candidate");
+                let data: serde_json::Value = serde_json::from_slice(&buffer).expect("candidate");
+                assert!(data["transcript"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("sampleword")));
+                assert!(!data.to_string().contains("hidden-metadata"));
+                if choice == "unused" {
+                    return;
+                }
+                let reply = json!({"owner":if choice=="wrong_owner"{"wrong"}else{"llm-usage-owner"},
+                "review_id":data["review_id"],"diagnostics":{
+                    "review_receipts":[{"id":"receipt","status_code":200,"kind":"content_review"}],
+                    "content_review":{"review_attempted":true,"review_completed":choice!="error",
+                       "review_usage_event_id":if choice=="missing_receipt"{"unknown"}else{"receipt"},
+                       "review_action":if choice=="block"{"block"}else{"allow"}
+                    }
+                }});
+                let bytes = serde_json::to_vec(&reply).expect("reply");
+                socket.write_u32(bytes.len() as u32).await.expect("size");
+                socket.write_all(&bytes).await.expect("write");
+            };
+            let (outcome, ()) = tokio::join!(
+                check(&dir, &gate, &key.key_id, "llm-usage-owner", *candidate, body, &mut audit),
+                server
+            );
+            assert_eq!(matches!(outcome, Verdict::Allow), choice == "allow");
+            assert_eq!(matches!(outcome, Verdict::Block), choice == "block");
+            assert_eq!(store.records().len(), usize::from(choice == "block"));
+        }
+        let existing = run("other");
+        assert!(matches!(existing, ModerationScreening::ExistingBlock { .. }));
+        assert_eq!(existing.audit(true, &gate)["content_screening"]["review_confirmed"], true);
+        assert!(store.records()[0].review_confirmed);
+        drop(listener);
+        std::fs::remove_dir_all(&dir).expect("remove private review directory");
+    }
 
     #[tokio::test]
     async fn screening_defers_ban_until_review_commits_block() {

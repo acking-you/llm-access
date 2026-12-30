@@ -19,7 +19,95 @@ use serde_json::{json, Value};
 
 tokio::task_local! { pub(super) static CURRENT: Arc<RequestUsage>; }
 
+/// Detached reviewers keep only an ID and a small list of receipt links.
+/// Never hold client bytes, the request lease, or a service future here.
+#[derive(Clone)]
+pub(super) struct Receipts {
+    pub owner: String,
+    links: Arc<parking_lot::Mutex<Vec<Value>>>,
+}
+
+// Only audit ownership crosses the boundary into a delayed stream or the
+// private review service. The request lease and review approvals never do.
+tokio::task_local! { pub(super) static REVIEW_RECEIPTS: Arc<Receipts>; }
+
+impl Receipts {
+    pub(super) fn new(owner: String) -> Self {
+        Self {
+            owner,
+            links: Default::default(),
+        }
+    }
+    pub(super) fn capture() -> Option<Self> {
+        REVIEW_RECEIPTS
+            .try_with(|book| book.as_ref().clone())
+            .ok()
+            .or_else(|| CURRENT.try_with(|c| c.receipts.clone()).ok())
+    }
+    pub(super) fn add(&self, id: &str, kind: &str, status: i64) {
+        self.push(id, json!({"id":id,"kind":kind,"status_code":status}));
+    }
+
+    pub(super) fn add_kiro(
+        &self,
+        id: &str,
+        kind: &str,
+        attempt: &super::structured_review_kiro::KiroReviewAttempt,
+    ) {
+        // The account dashboard reads request summaries, not every child.
+        // Limit its index to recent physical sends, never the full transcript.
+        let mut link = json!({
+            "id": id, "kind": kind, "status_code": attempt.status_code,
+            "model": attempt.model, "account_name": attempt.account_name,
+        });
+        let mut sends = json!(attempt.protocol_attempts);
+        if let Some(list) = sends.as_array_mut() {
+            let omitted = list.len().saturating_sub(8);
+            if omitted != 0 {
+                list.drain(..omitted);
+                link["earlier_sends"] = json!(omitted);
+            }
+            if !list.is_empty() {
+                link["protocol_attempts"] = sends;
+            }
+        }
+        if link.to_string().len() <= 8192 {
+            self.push(id, link);
+        } else {
+            self.add(id, kind, i64::from(attempt.status_code));
+        }
+    }
+
+    fn push(&self, id: &str, link: Value) {
+        let mut entries = self.links.lock();
+        if id != self.owner && entries.len() < 32 && !entries.iter().any(|item| item["id"] == id) {
+            entries.push(link);
+        }
+    }
+    pub(super) fn write(&self, root: &mut Value) {
+        let links = self.links.lock();
+        if !links.is_empty() && root.is_object() {
+            root["review_receipts"] = json!(&*links);
+        }
+    }
+    fn annotate(&self, event: &mut UsageEvent) {
+        if self.links.lock().is_empty() {
+            return;
+        }
+        let mut root = match event.routing_diagnostics_json.as_deref() {
+            Some(raw) => match serde_json::from_str(raw) {
+                Ok(value) => value,
+                Err(_) => return,
+            },
+            None => json!({}),
+        };
+        self.write(&mut root);
+        event.routing_diagnostics_json = Some(root.to_string());
+    }
+}
+
 pub(super) struct RequestUsage {
+    receipts: Receipts,
     pub id: String,
     recorded: AtomicBool,
     method: Method,
@@ -43,24 +131,31 @@ impl RequestUsage {
     /// single final write.
     pub(super) async fn attach_response(self: Arc<Self>, response: Response) -> Response {
         let response = attach(response, self.id.clone()).await;
-        if !llm_access_core::routes::is_responses_path(self.uri.path())
-            || !is_sse(response.headers())
-        {
+        if !is_sse(response.headers()) {
             return response;
         }
+        // A fallback can start when Hyper polls the body, long after the
+        // handler task-local scope ended. Never leak the binding to the next
+        // response polled on the same executor.
+        let book = Arc::new(self.receipts.clone());
+        let meter = llm_access_core::routes::is_responses_path(self.uri.path()).then_some(self);
         response.map(|body| {
-            Body::from_stream(body.into_data_stream().inspect(move |chunk| {
-                if let Ok(bytes) = chunk {
-                    self.response_bytes
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            let mut data = body.into_data_stream();
+            Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+                let item = REVIEW_RECEIPTS.sync_scope(book.clone(), || data.poll_next_unpin(cx));
+                if let (Some(counter), std::task::Poll::Ready(Some(Ok(bytes)))) = (&meter, &item) {
+                    counter.response_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 }
+                item
             }))
         })
     }
 
     pub fn new(method: Method, uri: Uri) -> Arc<Self> {
+        let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
-            id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
+            receipts:Receipts::new(id.clone()),
+            id,
             recorded: AtomicBool::new(false),
             method,
             uri,
@@ -175,7 +270,7 @@ impl RequestUsage {
                     .map(|r| r.provider_type)
             })
             .unwrap_or(ProviderType::Kiro);
-        let event = UsageEvent {
+        let mut event = UsageEvent {
             event_id: self.id.clone(),
             created_at_ms: chrono::Utc::now().timestamp_millis(),
             provider_type: provider,
@@ -217,6 +312,7 @@ impl RequestUsage {
             ),
             ..Default::default()
         };
+        self.receipts.annotate(&mut event);
         if self.admission_error.get().is_some() {
             // The audit already owns a producer lease, so detached audit work
             // stays bounded. Returning the timeout must not wait on the writer.
@@ -354,6 +450,7 @@ impl llm_access_core::store::native::ControlStore for RequestUsageStore {
                 }
             }
             self.context.annotate_instructions(&mut event);
+            self.context.receipts.annotate(&mut event);
         }
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
@@ -524,6 +621,37 @@ mod tests {
     use axum::response::IntoResponse;
 
     use super::*;
+    #[tokio::test]
+    async fn streaming_fallback_keeps_only_its_own_review_owner() {
+        async fn delayed(context: Arc<RequestUsage>) -> Body {
+            let expected = context.id.clone();
+            let data = futures_util::stream::once(async move {
+                tokio::task::yield_now().await;
+                assert!(CURRENT.try_with(|_| ()).is_err());
+                let book = Receipts::capture().expect("delayed reviewer");
+                assert_eq!(book.owner, expected);
+                book.add(&format!("{expected}-leaf"), "content_review", 200);
+                Ok::<_, std::io::Error>(Bytes::from_static(b"data: [DONE]\n\n"))
+            });
+            let response = Response::builder()
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(data))
+                .expect("SSE");
+            context.attach_response(response).await.into_body()
+        }
+        let a = RequestUsage::new(Method::POST, Uri::from_static("/v1/messages"));
+        let b = RequestUsage::new(Method::POST, Uri::from_static("/v1/responses"));
+        let (left, right) = tokio::join!(delayed(a.clone()), delayed(b.clone()));
+        let (left, right) = tokio::join!(to_bytes(left, 2048), to_bytes(right, 2048));
+        assert!(left.is_ok() && right.is_ok());
+        assert!(Receipts::capture().is_none());
+        for parent in [a, b] {
+            let mut root = json!({});
+            parent.receipts.write(&mut root);
+            assert_eq!(root["review_receipts"][0]["id"], format!("{}-leaf", parent.id));
+        }
+    }
+
     #[tokio::test]
     async fn responses_preserves_the_client_envelope_only_for_retained_bodies() {
         let original = Bytes::from_static(br#"{"model":"claude-sonnet-4-6", "input":"hello"}"#);

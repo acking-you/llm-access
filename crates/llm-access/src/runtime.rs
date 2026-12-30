@@ -1013,6 +1013,7 @@ impl UsageAccounting {
     ) -> anyhow::Result<()> {
         for event in &mut events {
             crate::usage_retention::apply_request_body_retention(event);
+            llm_access_core::usage::record::prepare_for_queue(event);
         }
         if let Some(lease) = &reservation {
             lease.account_payload_bytes(events.iter().map(estimate_usage_event_bytes).sum());

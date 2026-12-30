@@ -40,7 +40,8 @@ export function originalUsageId(row: JsonObject): string {
   const diagnostics = usageDiagnostics(row);
   const fallback = object(diagnostics.moderation_fallback);
   const trace = fallback.trace ? object(fallback.trace) : fallback;
-  const candidates = [object(diagnostics.request_chain).request_usage_event_id,
+  const candidates = [diagnostics.request_owner_id, object(diagnostics.request_chain).request_usage_event_id,
+    object(diagnostics.kiro_request_chain).request_usage_event_id,
     object(trace.request_chain).request_usage_event_id, trace.source_usage_event_id];
   return candidates.find((id): id is string => typeof id === "string" && id.trim().length > 0) ?? "";
 }
@@ -85,6 +86,19 @@ export function accountSends(events: JsonObject[], account: string): LastRequest
   const number = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
   for (const event of events) {
     const layers = requestChainAttempts(event) ?? [event];
+    // Internal review calls no longer occupy their own list rows. Only the
+    // owner's explicit receipt index is eligible, not copied policy traces.
+    const children = usageDiagnostics(event).review_receipts;
+    const seen = new Set<string>();
+    if (Array.isArray(children)) {
+      for (const item of children) {
+        const receipt = object(item);
+        if (typeof receipt.id !== "string" || !receipt.id || seen.has(receipt.id) ||
+            !["content_review", "kiro_thinking_guard_review"].includes(String(receipt.kind))) continue;
+        seen.add(receipt.id);
+        layers.push({ ...receipt, routing_diagnostics_json: receipt });
+      }
+    }
     for (const layer of layers) {
       const attempts = physicalSends(layer);
       attempts.forEach((row, i) => {
@@ -208,6 +222,7 @@ const exits: Record<string, string> = {
   model_not_listed: "目录缺少该模型，未发起推理", rate_limited: "上游限流",
   quota_exhausted: "额度耗尽", local_rpm: "本地 RPM 达到上限", auth_refresh_failed: "凭据刷新失败",
   cooldown: "账号进入冷却", retry_next: "上游请求失败", next_layer: "转交下一层", fatal: "不可重试的错误",
+  sol_validation_rejected: "Sol 在生成前拒绝输入，本次尝试未计入用量",
 };
 
 export function accountTimeline(diagnostics: JsonObject) {

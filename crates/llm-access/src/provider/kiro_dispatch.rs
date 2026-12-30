@@ -1052,6 +1052,10 @@ async fn dispatch_kiro_inner(
         },
         || moderation_text_for_kiro(&payload),
     );
+    if !moderation_fallback_hop {
+        let audit = moderation_screening.audit(routes[0].moderation_enabled, &moderation_gate);
+        merge_routing_diagnostics_json(&mut usage_meta, &audit.to_string());
+    }
     let liftgate = automatic
         .as_ref()
         .map(|a| a.liftgate.clone())
@@ -1837,6 +1841,7 @@ async fn dispatch_kiro_inner(
     let mut key_permit = Some(key_permit);
     let mut failed_accounts = HashSet::new();
     let cache_hints = super::kiro_cache_routing::CacheHints::from_canonical(&conversion.canonical);
+    let mut tried_sol_alternate = false;
     let mut capability_failures = Vec::new();
     let mut last_upstream_rate_limit = None::<Bytes>;
     if kiro_session_affinity
@@ -2445,7 +2450,17 @@ async fn dispatch_kiro_inner(
                 usage_meta.mark_upstream_headers();
                 response
             },
-            Err(failure) => {
+            Err(mut failure) => {
+                let rejected = super::kiro_responses::sol_input_rejected(&failure, &request_body);
+                // Only the existing, admitted terminal Sol segment may try
+                // another authorized identity. Never widen the route set or
+                // move a reviewer, issue a same-account replay or edit input.
+                let trial = rejected && !tried_sol_alternate
+                    && sol_pool.is_some_and(|pool| pool.summary.ready > 1)
+                    && super::kiro_responses::paired_continuation(&request_body.plan().conversation);
+                if trial {
+                    failure.kind = KiroRouteFailureKind::RetryNext;
+                }
                 record_kiro_failure_diagnostics(&mut usage_meta, &route, &failure);
                 if matches!(failure.kind, KiroRouteFailureKind::LocalRpmLimited(_)) {
                     usage_meta.kiro_level_retries.ignore_pre_dispatch_attempt();
@@ -2464,16 +2479,38 @@ async fn dispatch_kiro_inner(
                     &kiro_request_scheduler,
                 )
                 .await;
-                if should_failover
+                let will_failover = should_failover
                     && usage_meta
                         .kiro_level_retries
                         .account_retry_available(account_attempt_limit)
-                    && usage_meta.kiro_level_retries.try_retry()
-                {
+                    && usage_meta.kiro_level_retries.try_retry();
+                if rejected {
+                    tried_sol_alternate |= trial && will_failover;
+                    annotate_selection(&mut usage_meta, serde_json::json!({
+                        "exit_reason":"sol_validation_rejected",
+                        "status_code":400,
+                        "billing":"rejected_before_generation",
+                        "retry_action":if will_failover {"different_account"} else {"stop"},
+                    }));
+                    merge_routing_diagnostics_json(
+                        &mut usage_meta,
+                        &serde_json::json!({"sol_validation":{
+                            "reason":"request_body_invalid",
+                            "alternate_requested":tried_sol_alternate,
+                            "input_estimate":request_input_tokens,
+                            "rejected_before_generation":true,
+                        }}).to_string(),
+                    );
+                }
+                if will_failover {
                     usage_meta.mark_failover();
                     continue;
                 }
-                let failure = prefer_saved_kiro_rate_limit(failure, &last_upstream_rate_limit);
+                let failure = if rejected {
+                    failure
+                } else {
+                    prefer_saved_kiro_rate_limit(failure, &last_upstream_rate_limit)
+                };
                 let prompt_too_long_response = kiro_prompt_too_long_response_for_body(
                     failure.status,
                     &failure.body,
@@ -2491,20 +2528,26 @@ async fn dispatch_kiro_inner(
                 usage_meta.mark_stream_finish();
                 let error_response =
                     prompt_too_long_response.unwrap_or_else(|| failure.into_response());
-                let usage = build_kiro_usage_summary(
-                    &effective_model,
-                    KiroUsageInputs {
-                        request_input_tokens,
-                        context_input_tokens: None,
-                        context_usage_min_request_tokens: route.context_usage_min_request_tokens,
-                        output_tokens: 0,
-                        credit_usage: None,
-                        credit_usage_missing: true,
-                        cache_estimation_enabled: false,
-                        upstream_token_usage: None,
-                    },
-                    &cache_ctx,
-                );
+                let usage = if rejected {
+                    // Validation completed without generation. Preserve the
+                    // estimate for debugging, never count it as observed usage.
+                    super::kiro_usage::zero_kiro_usage_summary()
+                } else {
+                    build_kiro_usage_summary(
+                        &effective_model,
+                        KiroUsageInputs {
+                            request_input_tokens,
+                            context_input_tokens: None,
+                            context_usage_min_request_tokens: route.context_usage_min_request_tokens,
+                            output_tokens: 0,
+                            credit_usage: None,
+                            credit_usage_missing: true,
+                            cache_estimation_enabled: false,
+                            upstream_token_usage: None,
+                        },
+                        &cache_ctx,
+                    )
+                };
                 if let Err(err) = record_kiro_usage(KiroUsageRecord {
                     control_store: control_store.as_ref(),
                     key: &key,

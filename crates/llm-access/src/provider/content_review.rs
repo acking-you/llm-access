@@ -380,7 +380,7 @@ pub(super) async fn apply_content_reviews(
                     record_synthetic_review_failure(
                         &candidate.review_id,
                         StructuredReviewKind::Content,
-                        source_key,
+                        &source_key.key_id,
                         &config,
                         failure.status(),
                         &failure,
@@ -531,8 +531,8 @@ pub(super) async fn review_protected_handoff(
                 super::structured_review::run_with_reviewer(
                     StructuredReviewRequest {
                         review_id: &review_id,
-                        source_key: key,
-                        transcript,
+                        source_key_id: &key.key_id,
+                        transcript: transcript.render(),
                         signals,
                     },
                     &HandoffContent,
@@ -549,7 +549,7 @@ pub(super) async fn review_protected_handoff(
                 record_synthetic_review_failure(
                     &review_id,
                     StructuredReviewKind::Content,
-                    key,
+                    &key.key_id,
                     &config,
                     failure.status(),
                     failure,
@@ -682,8 +682,8 @@ async fn review_managed_content(
     run_structured_review(
         StructuredReviewRequest {
             review_id: &candidate.review_id,
-            source_key,
-            transcript: ReviewTranscript::content(input.client_body, input.normalized_body),
+            source_key_id: &source_key.key_id,
+            transcript: ReviewTranscript::content(input.client_body, input.normalized_body).render(),
             signals: ReviewSignals {
                 keywords: evidence.keywords.clone(),
                 categories: evidence.categories.clone(),

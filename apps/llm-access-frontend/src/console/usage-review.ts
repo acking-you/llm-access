@@ -1,4 +1,4 @@
-import type { JsonObject } from "./model";
+import type { JsonObject, Tone } from "./model";
 
 export type ReviewKind = "content_review" | "kiro_thinking_guard";
 export type ReviewRecord = {
@@ -43,6 +43,91 @@ export function reviewRecords(root: JsonObject): ReviewRecord[] {
     }
   }
   return [...result.values()].sort((a,b) => a.kind === b.kind ? 0 : a.kind === "content_review" ? -1 : 1);
+}
+
+type Check = {
+  label: string;
+  note: string;
+  tone: Tone;
+  model: string;
+  review: string;
+  reused: boolean;
+  scanMs?: number;
+  reviewMs?: number;
+};
+
+const value = (v: unknown) => typeof v === "string" ? v : "";
+const ms = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+// A HTTP response, an old ban or an unrelated Thinking Guard receipt cannot
+// establish a content decision. Each result must belong to this signal.
+function contentCheck(source: JsonObject): Check | null {
+  const scan = object(source.content_screening);
+  const decision = object(source.content_review);
+  const review = value(scan.review_id) || value(decision.review_id);
+  const base = { model: "", review, reused: false, scanMs: ms(scan.keyword_scan_ms) };
+  if (scan.state === "existing_ban") return {
+    ...base, label: "沿用已有封禁", tone: "danger",
+    note: scan.review_confirmed === true ? "此前已由模型确认，本次未重审" : "历史记录缺少模型确认标记，本次未重审",
+  };
+  if (scan.state === "disabled" || scan.state === "inactive") return {
+    ...base, label: scan.state === "disabled" ? "入口审核未启用" : "入口未执行筛查",
+    tone: "neutral", note: "此处仅反映入口，节点审核单独记录",
+  };
+  if (scan.state === "clear" && scan.keyword_checked === true && scan.matched === false) return {
+    ...base, label: "入口关键词未命中", note: "无需调用内容审核模型", tone: "neutral",
+  };
+  if (scan.state !== "matched" && decision.matched !== true) return null;
+  if (review && scan.review_id && scan.review_id !== decision.review_id) return {
+    ...base, label: "关键词命中 · 缺少对应结论", note: "未找到同一审核 ID 的结构化判定", tone: "warning",
+  };
+  const timing = ms(decision.review_latency_ms);
+  const model = value(decision.review_model);
+  const failure = value(decision.review_failure_kind);
+  const action = value(decision.review_action) || value(decision.review_outcome);
+  const reused = decision.reused_for_attempt === true;
+  const known = { ...base, model, reused, reviewMs: reused ? undefined : timing };
+  if (failure || decision.review_completed === false || decision.review_attempted === false ||
+      !["allow", "block"].includes(action) || (!decision.review_attempted && !decision.review_usage_event_id)) return {
+    ...known, label: failure ? "关键词命中 · 复核失败" : "关键词命中 · 未确认复核",
+    note: failure || "缺少有效的模型判定，不能据此认定违规", tone: "warning",
+  };
+  if (decision.review_policy_changed === true) return {
+    ...known, label: "命中后策略已变更", note: "旧策略的结论未用于封禁", tone: "warning",
+  };
+  return {
+    ...known,
+    label: "关键词命中 · " + (reused ? "复用" : "模型") + (action === "allow" ? "通过" : "拦截"),
+    note: reused ? "复用本次请求的同一判定" : decision.review_policy_override === true ? "已应用强制策略" : "已收到结构化结论",
+    tone: action === "allow" ? "success" : "danger",
+  };
+}
+
+export function contentChecks(root: JsonObject): Check[] {
+  const attempts = object(root.request_chain).attempts;
+  const sources = Array.isArray(attempts) ? attempts.map(a => object(object(a).routing_diagnostics_json)) : [];
+  const results = new Map<string, Check>();
+  for (const source of [...sources, root]) {
+    const check = contentCheck(source);
+    if (!check) continue;
+    const key = check.review || check.label;
+    const old = results.get(key);
+    if (!old || (old.reused && !check.reused)) results.set(key, check);
+  }
+  return [...results.values()];
+}
+
+export function reviewReceipts(root: JsonObject) {
+  const rows = Array.isArray(root.review_receipts) ? root.review_receipts : [];
+  const ids = new Set<string>();
+  return rows.flatMap(entry => {
+    const row = object(entry);
+    const id = value(row.id);
+    if (!id || ids.has(id)) return [];
+    ids.add(id);
+    const label = row.kind === "content_review" ? "内容审核" : row.kind === "kiro_thinking_guard_review" ? "Thinking Guard" : "审核";
+    return [{ id, label, model: value(row.model), status: typeof row.status_code === "number" ? row.status_code : null }];
+  });
 }
 
 export const poolFailure: Record<string,string> = {

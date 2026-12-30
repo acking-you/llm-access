@@ -57,8 +57,8 @@ pub(super) struct ReviewSignals {
 
 pub(super) struct StructuredReviewRequest<'a> {
     pub review_id: &'a str,
-    pub source_key: &'a AuthenticatedKey,
-    pub transcript: ReviewTranscript,
+    pub source_key_id: &'a str,
+    pub transcript: String,
     pub signals: ReviewSignals,
 }
 
@@ -285,7 +285,7 @@ impl ReviewFailure {
 impl StructuredReviewRequest<'_> {
     pub(super) fn evidence(&self) -> String {
         json!({
-            "review_transcript": self.transcript.render(),
+            "review_transcript": self.transcript,
             "matched_keywords": self.signals.keywords,
             "matched_categories": self.signals.categories,
             "category_definitions": self.signals.category_definitions,
@@ -854,13 +854,14 @@ fn review_failure_status(kind: &str) -> StatusCode {
 pub(super) async fn record_synthetic_review_failure(
     review_id: &str,
     kind: StructuredReviewKind,
-    source_key: &AuthenticatedKey,
+    source_key_id: &str,
     config: &AdminRuntimeConfig,
     status: StatusCode,
     failure: &ReviewFailure,
     deps: &ProviderDispatchDeps,
 ) {
     let Ok(key) = resolve_review_key(config, deps).await else { return };
+    let receipts = super::request_usage::Receipts::capture();
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -877,8 +878,9 @@ pub(super) async fn record_synthetic_review_failure(
         routing_diagnostics_json: Some(
             json!({
                 "special_request_type": kind.special_request_type(),
+                "request_owner_id":receipts.as_ref().map(|r|r.owner.as_str()),
                 "review_id": review_id,
-                "source_key_id": source_key.key_id,
+                "source_key_id": source_key_id,
                 "review_pool": failure.pool,
                 "review_failure_kind": failure.kind
             })
@@ -889,6 +891,7 @@ pub(super) async fn record_synthetic_review_failure(
         error_class: Some(failure.kind.to_string()),
         ..UsageEvent::default()
     };
+    let receipt_id = event.event_id.clone();
     if let Err(err) = deps
         .independent_control_store
         .apply_usage_rollup_owned(event)
@@ -899,6 +902,8 @@ pub(super) async fn record_synthetic_review_failure(
             error = %err,
             "failed to record synthetic structured-review usage"
         );
+    } else if let Some(book)=receipts{
+        book.add(&receipt_id,kind.special_request_type(),i64::from(status.as_u16()));
     }
 }
 

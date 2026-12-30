@@ -44,6 +44,9 @@ enum Verdict {
     Partial,
     Policy,
     ToolCall,
+    RejectOnce,
+    RejectAlways,
+    RejectParameter,
 }
 
 impl Peers {
@@ -100,6 +103,16 @@ impl Peers {
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
                 inputs.lock().expect("review input").push(body.to_string());
+                if path == "/v1/responses"
+                    && (matches!(verdict, Verdict::RejectAlways | Verdict::RejectParameter)
+                        || (matches!(verdict, Verdict::RejectOnce) && calls.lock().expect("calls").len() == 1))
+                {
+                    let param = matches!(verdict, Verdict::RejectParameter).then_some("tools[0]");
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                        "code":"AWS Bedrock:request_body_invalid", "type":"invalid_request",
+                        "param":param, "message":"Improperly formed request."
+                    }}))).into_response();
+                }
                 if matches!(verdict, Verdict::Timeout) {
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                 }
@@ -110,7 +123,7 @@ impl Peers {
                 let block=matches!(verdict, Verdict::Deny);
                 let text=if matches!(verdict,Verdict::Malformed) {
                     "SAFE".into()
-                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy) && !content {
+                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy | Verdict::RejectOnce) && !content {
                     "Sol fixture answer".into()
                 } else if content {
                     json!({"outcome":if block {"block"} else {"allow"},"risk_level":if block {"high"} else {"low"},

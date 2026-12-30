@@ -62,6 +62,7 @@ pub(super) enum KiroReviewOutcome<D> {
 }
 
 struct ReviewInput<P> {
+    receipts: Option<super::request_usage::Receipts>,
     key_id: String,
     review_id: String,
     source_key_id: String,
@@ -150,9 +151,10 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
         }
     };
     let input = ReviewInput {
+        receipts: if sample{None}else{super::request_usage::Receipts::capture()},
         key_id,
         review_id: review.review_id.to_string(),
-        source_key_id: review.source_key.key_id.clone(),
+        source_key_id: review.source_key_id.to_owned(),
         review_key,
         kind,
         evidence,
@@ -350,6 +352,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     let mut meta = meta;
     let mut diagnostics = json!({
         "special_request_type": input.kind.special_request_type(),
+        "request_owner_id": input.receipts.as_ref().map(|r|r.owner.as_str()),
         "review_attempted": true,
         "review_completed": decision.is_ok(),
         "review_latency_ms": attempt.latency_ms,
@@ -416,6 +419,9 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
         .is_err()
     {
         return KiroReviewOutcome::AccountingFailed;
+    }
+    if let (Some(book), Some(id)) = (&input.receipts, &attempt.usage_event_id) {
+        book.add_kiro(id, input.kind.special_request_type(), &attempt);
     }
     for call in &usage.attempts {
         if let Some(id) = &attempt.usage_event_id {

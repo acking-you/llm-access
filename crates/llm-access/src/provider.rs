@@ -9,6 +9,7 @@ mod entry;
 mod errors;
 mod hosted_tools;
 mod instructions;
+pub(crate) mod managed_review;
 pub(crate) mod request_usage;
 use llm_access_managed_protocol::server::stream_relay as fallback_stream;
 mod kiro_cache_routing;

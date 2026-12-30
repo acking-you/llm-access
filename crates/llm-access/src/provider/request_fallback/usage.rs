@@ -370,6 +370,8 @@ impl Drop for Completion {
 
 impl ChainStore {
     fn complete_usage(&mut self) -> anyhow::Result<UsageEvent> {
+        // No further fallback can inspect the live per-hop diagnostic trees.
+        self.observed.get_mut().clear();
         let events = std::mem::take(self.events.get_mut());
         // Move captures rather than cloning the entire chain and its final response.
         let (indices, mut attempts): (Vec<_>, Vec<_>) = events.into_iter().unzip();
@@ -410,7 +412,7 @@ impl ChainStore {
                 {
                     chain.remove("previous_attempts");
                 }
-                json!({
+                let mut entry = json!({
                     "attempt": index,
                     "id": attempt.event_id,
                     "account_name": attempt.account_name,
@@ -434,8 +436,9 @@ impl ChainStore {
                     "retry": attempt.retry,
                     "upstream_request": attempt.upstream_request,
                     "upstream_protocol": detail.get("upstream_protocol"),
-                    "routing_diagnostics_json": detail,
-                })
+                });
+                entry["routing_diagnostics_json"] = detail;
+                entry
             })
             .collect();
         let mut totals = [0i64; 4];
@@ -619,8 +622,8 @@ impl ChainStore {
             "record_kind": "request",
             "complete": true,
             "attempt_count": attempt_details.len(),
-            "attempts": attempt_details,
         });
+        diagnostics["request_chain"]["attempts"] = Value::Array(attempt_details);
         event.routing_diagnostics_json = Some(diagnostics.to_string());
         crate::usage_retention::apply_request_body_retention(&mut event);
         Ok(event)

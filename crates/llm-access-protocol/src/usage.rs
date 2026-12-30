@@ -1,6 +1,7 @@
 //! Provider-neutral usage event contract.
 
 mod body;
+pub mod record;
 use std::collections::BTreeMap;
 
 pub use body::UsageBody;

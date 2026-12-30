@@ -191,13 +191,21 @@ async fn decisions(
     request: Result<Json<DecisionWireRequest>, JsonRejection>,
 ) -> Response {
     let review_link = trusted_review_link(&state, &context, &headers).await;
-    let id = review_link
-        .as_ref()
-        .and_then(|_| header(&headers, "x-llm-review-usage-id"))
-        .filter(|id| {
-            id.strip_prefix("llm-usage-")
-                .and_then(|part| uuid::Uuid::parse_str(part).ok())
-                .is_some_and(|uuid| id == &format!("llm-usage-{uuid}"))
+    // A matched content check already owns a request ID. Keep the
+    // response, monitor and journal on the same ID as the reviewer.
+    let id = context
+        .request_metadata
+        .usage_event_id
+        .clone()
+        .or_else(|| {
+            review_link
+                .as_ref()
+                .and_then(|_| header(&headers, "x-llm-review-usage-id"))
+                .filter(|id| {
+                    id.strip_prefix("llm-usage-")
+                        .and_then(|part| uuid::Uuid::parse_str(part).ok())
+                        .is_some_and(|uuid| id == &format!("llm-usage-{uuid}"))
+                })
         })
         .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
     let monitor = state.managed.monitor.clone();
@@ -206,7 +214,11 @@ async fn decisions(
     let Ok(Json(request)) = request else {
         monitor.provider_selected(&id, "opencode", "", None);
         monitor.request_failed(&id, Some(400), "invalid_request");
-        return error(StatusCode::BAD_REQUEST);
+        let mut response = error(StatusCode::BAD_REQUEST);
+        if let Ok(value) = id.parse() {
+            response.headers_mut().insert("x-usage-id", value);
+        }
+        return response;
     };
     monitor.provider_selected(&id, "opencode", &request.model, None);
     // The detached task finishes upstream usage accounting after client

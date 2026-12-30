@@ -74,8 +74,11 @@ use sql::duckdb_compact_connection_sql;
 static TIERED_SEGMENT_SEALER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One row for the DuckDB `usage_events` wide fact table.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageEventRow {
+    // A linked event has no fact or detail row. Keep only the compressed
+    // receipt input and the columns required for transport rollups.
+    receipt: Option<Box<llm_access_core::usage::UsageEvent>>,
     /// Source CDC sequence, or zero for native standalone events.
     pub source_seq: i64,
     /// Source CDC event id, or this event id for native standalone events.
@@ -227,6 +230,19 @@ pub struct UsageEventRow {
 impl UsageEventRow {
     /// Build a DuckDB fact row from the provider-neutral event.
     pub fn from_usage_event(event: &llm_access_core::usage::UsageEvent) -> Self {
+        if llm_access_core::usage::record::receipt_owner(event).is_some() {
+            let mut receipt = event.clone();
+            llm_access_core::usage::record::strip_receipt_bodies(&mut receipt);
+            return Self {
+                event_id: event.event_id.clone(),
+                created_at_ms: event.created_at_ms,
+                provider_type: event.provider_type.as_storage_str().into(),
+                request_body_bytes: event.request_body_bytes,
+                bytes_streamed: event.stream.bytes_streamed,
+                receipt: Some(Box::new(receipt)),
+                ..Self::default()
+            };
+        }
         let latency_ms = event.timing.latency_ms.or_else(|| {
             event.timing.stream_finish_ms.or_else(|| {
                 match (event.timing.upstream_headers_ms, event.timing.post_headers_body_ms) {
@@ -236,6 +252,7 @@ impl UsageEventRow {
             })
         });
         Self {
+            receipt: None,
             source_seq: 0,
             source_event_id: event.event_id.clone(),
             event_id: event.event_id.clone(),

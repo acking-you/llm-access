@@ -846,6 +846,8 @@ async fn enforce_direct_anthropic_moderation(
         },
         || moderation_text_for_kiro(input.payload),
     );
+    let audit = screening.audit(input.route.moderation_enabled, &deps.moderation_gate);
+    merge_routing_diagnostics_json(&mut usage_meta, &audit.to_string());
     match apply_content_reviews(
         [screening],
         &deps.moderation_gate,

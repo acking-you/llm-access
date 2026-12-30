@@ -115,9 +115,97 @@ pub(super) async fn normalize_error(
     Ok(reqwest::Response::from(adapted))
 }
 
+/// An HTTP rejection from CreateResponse, before a turn or any client output.
+/// A plain 400, a parameter error, policy decision or a failure inside an
+/// accepted stream is not this condition. Do not infer a signature failure.
+pub(super) fn sol_input_rejected(
+    failure: &super::kiro_error::KiroRouteFailure,
+    request: &llm_access_kiro::canonical::Compiled,
+) -> bool {
+    failure.status == StatusCode::BAD_REQUEST
+        && matches!(failure.kind, super::kiro_error::KiroRouteFailureKind::Fatal)
+        && failure.runtime_failure.is_none()
+        && !failure.auth_refresh_failure
+        && request.plan().protocol == Protocol::Responses
+        && request.plan().conversation.model == super::review_pool::SOL_MODEL
+        && bedrock_input_rejected(&failure.body)
+}
+
+fn bedrock_input_rejected(body: &[u8]) -> bool {
+    if body.len() > 16 * 1024 {
+        return false;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(body) else { return false };
+    let error = &root["createResponseError"];
+    root["__type"] == "ValidationException"
+        && matches!(
+            root["reason"].as_str(),
+            Some("REQUEST_BODY_INVALID" | "AWS Bedrock:request_body_invalid")
+        )
+        && error["type"] == "invalid_request"
+        && error["code"] == "AWS Bedrock:request_body_invalid"
+        && error["param"].is_null()
+        && error["message"] == "Improperly formed request."
+        && error["usage"].is_null()
+        && root["usage"].is_null()
+}
+
+/// Restrict the alternate-account trial to a paired client tool continuation.
+/// The original validated IR, tool IDs and previous signatures stay intact.
+pub(super) fn paired_continuation(turn: &llm_access_kiro::canonical::Conversation) -> bool {
+    use llm_access_kiro::canonical::{AssistantPart, Turn, UserPart};
+    let Some(Turn::Assistant(last)) = turn.history.last() else { return false };
+    let mut calls = std::collections::HashSet::new();
+    for part in &last.parts {
+        if let AssistantPart::Call(call) = part {
+            if call.tool_use_id.is_empty() || !calls.insert(call.tool_use_id.as_str()) {
+                return false;
+            }
+        }
+    }
+    if calls.is_empty() {
+        return false;
+    }
+    for part in &turn.current {
+        if let UserPart::Output(reply) = part {
+            if !calls.remove(reply.id.as_str()) {
+                return false;
+            }
+        }
+    }
+    calls.is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sol_rejection_requires_the_specific_unparameterized_envelope() {
+        let error = serde_json::json!({"error": {
+            "code":"AWS Bedrock:request_body_invalid", "type":"invalid_request",
+            "param":null, "message":"Improperly formed request."
+        }});
+        let (_, mut body) = llm_access_kiro::responses::normalized_error(400, &error);
+        assert!(bedrock_input_rejected(body.to_string().as_bytes()));
+        body["reason"] = serde_json::json!("REQUEST_BODY_INVALID");
+        assert!(bedrock_input_rejected(body.to_string().as_bytes()));
+        for (ptr, value) in [
+            ("/createResponseError/code", "invalid_function_parameters"),
+            ("/createResponseError/message", "content policy"),
+            ("/createResponseError/type", "server_error"),
+            ("/createResponseError/param", "tools[0]"),
+            ("/reason", "MODEL_REQUIRES_USER_OPT_IN"),
+            ("/__type", "AccessDeniedException"),
+        ] {
+            let mut changed = body.clone();
+            *changed.pointer_mut(ptr).expect("field") = serde_json::json!(value);
+            assert!(!bedrock_input_rejected(changed.to_string().as_bytes()));
+        }
+        body["usage"] = serde_json::json!({"output_tokens":2});
+        assert!(!bedrock_input_rejected(body.to_string().as_bytes()));
+        assert!(!bedrock_input_rejected(b"Improperly formed request."));
+    }
 
     #[tokio::test]
     async fn buffered_limit_counts_events_and_eof_without_limiting_streaming() {

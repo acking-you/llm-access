@@ -53,6 +53,7 @@ pub(super) enum OpenCodeReviewOutcome<D> {
 }
 
 struct ReviewInput<P> {
+    receipts: Option<super::request_usage::Receipts>,
     key_id: String,
     review_id: String,
     source_key_id: String,
@@ -124,9 +125,10 @@ pub(super) async fn try_first<P: StructuredReviewPolicy>(
     let fallback_key = key_id.clone();
     let global_admitted = Arc::new(AtomicBool::new(global_admitted));
     let input = ReviewInput {
+        receipts: super::request_usage::Receipts::capture(),
         key_id,
         review_id: review.review_id.into(),
-        source_key_id: review.source_key.key_id.clone(),
+        source_key_id: review.source_key_id.to_owned(),
         review_key,
         evidence,
         policy,
@@ -240,8 +242,9 @@ async fn run<P: StructuredReviewPolicy>(
             .header("x-llm-review-key-id", &input.review_key.key_id)
             .header("x-llm-review-id", &input.review_id)
             .header("x-llm-review-global-admitted", "1")
-            .header("x-llm-review-usage-id", &planned_usage_id)
-            .json(&body).build().map_err(|_| ("review_transport", 502, None))?;
+            .header("x-llm-review-usage-id", &planned_usage_id);
+        let request=if let Some(book)=&input.receipts{request.header("x-llm-review-request-id",&book.owner)}else{request};
+        let request=request.json(&body).build().map_err(|_| ("review_transport", 502, None))?;
         let send = attempt.protocol_attempts.start(super::upstream_protocol::SendInfo {
             protocol: super::upstream_protocol::Wire::OpencodeDecisions,
             account: "opencode",
@@ -291,6 +294,9 @@ async fn run<P: StructuredReviewPolicy>(
     attempt.error_class = None;
     attempt.usage_event_id = Some(usage_id);
     let mut diagnostics = json!({"review_pool":input.prior_pool, "special_request_type":input.policy.kind().special_request_type(),"review_id":input.review_id,"source_key_id":input.source_key_id,"review_opencode_attempt":attempt,"usage_accounted_on_opencode_key":true,"billing_scope":"request"});
+    if let Some(book) = &input.receipts {
+        diagnostics["request_owner_id"] = json!(book.owner);
+    }
     if let (Some(target), Some(policy)) =
         (diagnostics.as_object_mut(), input.policy.decision_diagnostics(&decision).as_object())
     {
@@ -314,6 +320,7 @@ async fn run<P: StructuredReviewPolicy>(
         routing_diagnostics_json: Some(diagnostics.to_string()),
         ..UsageEvent::default()
     };
+    let receipt_id = event.event_id.clone();
     let mut decision = decision;
     input
         .policy
@@ -330,6 +337,9 @@ async fn run<P: StructuredReviewPolicy>(
         .is_err()
     {
         return OpenCodeReviewOutcome::AccountingFailed;
+    }
+    if let Some(book) = &input.receipts {
+        book.add(&receipt_id, input.policy.kind().special_request_type(), 200);
     }
     OpenCodeReviewOutcome::Success(decision)
 }

@@ -334,9 +334,37 @@ fn get_usage_event_from_conn(
         .context("prepare duckdb usage event detail query")?;
     match stmt.query_row(duckdb::params![event_id], decode_usage_event_detail_row) {
         Ok(event) => Ok(Some(event)),
-        Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
+        Err(duckdb::Error::QueryReturnedNoRows) => receipt_by_id(conn,event_id),
         Err(err) => Err(err).context("query duckdb usage event detail"),
     }
+}
+#[cfg(feature = "duckdb-runtime")]
+fn receipt_by_id(conn: &duckdb::Connection, event_id: &str) -> anyhow::Result<Option<UsageEvent>> {
+    use std::io::Read;
+    if !duckdb_relation_exists(conn, "usage_receipts") {
+        return Ok(None);
+    }
+    let row: Option<(String, Vec<u8>)> = conn
+        .query_row(
+            "SELECT request_id, payload_gzip FROM usage_receipts WHERE event_id=?1",
+            duckdb::params![event_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((owner, payload)) = row else { return Ok(None) };
+    const RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
+    let mut decoded = Vec::new();
+    flate2::read::GzDecoder::new(payload.as_slice())
+        .take(RECEIPT_BYTES + 1)
+        .read_to_end(&mut decoded)?;
+    anyhow::ensure!(decoded.len() as u64 <= RECEIPT_BYTES, "oversized receipt");
+    let event: UsageEvent = serde_json::from_slice(&decoded)?;
+    anyhow::ensure!(
+        event.event_id == event_id
+            && llm_access_core::usage::record::receipt_owner(&event) == Some(owner.as_str()),
+        "invalid receipt linkage"
+    );
+    Ok(Some(event))
 }
 #[cfg(feature = "duckdb-runtime")]
 fn usage_event_detail_object_ref(

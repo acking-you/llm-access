@@ -10,6 +10,132 @@ use llm_access_core::{
 };
 
 #[cfg(feature = "duckdb-runtime")]
+#[tokio::test]
+async fn receipts_can_precede_their_owner_without_becoming_requests() {
+    use llm_access_core::usage::record::{pack, unpack};
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!(
+        "llm-receipt-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    std::fs::create_dir_all(&root).expect("create temporary database");
+    let config = || super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: root.join("archive"),
+        rollover_bytes: 1,
+        details_dir: Some(root.join("details")),
+    };
+    let repo = super::DuckDbUsageRepository::open_tiered(config()).expect("tiered repository");
+    let mut child = test_usage_event();
+    child.event_id = "receipt".into();
+    child.routing_diagnostics_json=Some(json!({"special_request_type":"content_review","request_owner_id":"owner","review_id":"test","review_completed":true}).to_string());
+    repo.append_usage_events(&[child.clone(), child.clone()])
+        .await
+        .expect("child before request");
+    wait_for_tiered_usage_event(&repo, "receipt").await;
+    let mut source = test_usage_event();
+    source.event_id = "owner".into();
+    source.created_at_ms += 1000;
+    let sample = json!({"events":["no-prompt".repeat(4096)]});
+    let diagnostics = json!({"review_receipts":[{"id":"receipt"}],"kiro_request_normalization":sample,
+        "request_chain":{"record_kind":"request","request_usage_event_id":"owner","attempt_count":2,
+            "attempts":[{"attempt":0,"status_code":429,"routing_diagnostics_json":{"kiro_request_normalization":sample}},
+                        {"attempt":1,"status_code":200,"routing_diagnostics_json":{"kiro_request_normalization":sample}}]}});
+    let mut compact = diagnostics.to_string();
+    pack(&mut compact);
+    source.routing_diagnostics_json = Some(compact);
+    repo.append_usage_event(&source).await.expect("parent");
+    wait_for_archived_duckdb_file_count(&root.join("archive"), 2).await;
+    wait_for_tiered_usage_event(&repo, "owner").await;
+    drop(repo);
+    let repo = super::DuckDbUsageRepository::open_tiered(config()).expect("reopen receipts");
+    let page = repo
+        .list_usage_events(UsageEventQuery {
+            key_id: None,
+            provider_type: None,
+            model: None,
+            account_name: None,
+            endpoint: None,
+            status_code: None,
+            status_kind: None,
+            source: UsageEventSource::All,
+            start_ms: None,
+            end_ms: None,
+            limit: 1,
+            offset: 0,
+        })
+        .await
+        .expect("one source event");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events[0].event_id, "owner");
+    assert!(!page.events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .expect("valid test data")
+        .contains("no-prompt"));
+    let detail = repo
+        .get_usage_event("owner")
+        .await
+        .expect("lookup")
+        .expect("stored event");
+    let mut link = detail.routing_diagnostics_json.expect("valid test data");
+    unpack(&mut link);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&link).expect("valid test data"),
+        diagnostics
+    );
+    let receipt = repo
+        .get_usage_event("receipt")
+        .await
+        .expect("lookup")
+        .expect("stored event");
+    assert_eq!(receipt.billable_tokens, child.billable_tokens);
+    assert_eq!(receipt.routing_diagnostics_json, child.routing_diagnostics_json);
+    assert!(receipt.full_request_json.is_none() && receipt.client_request_body_json.is_none());
+    drop(repo);
+    std::fs::remove_dir_all(&root).expect("clean receipts");
+}
+
+#[cfg(feature = "duckdb-runtime")]
+#[tokio::test]
+async fn projection_is_not_committed_when_writing_detail_fails() {
+    let root = std::env::temp_dir().join(format!(
+        "llm-usage-write-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    let details = root.join("details");
+    std::fs::create_dir_all(&details).expect("test directory");
+    std::fs::write(details.join("packs"), b"obstruction").expect("block writes");
+    let repo = super::DuckDbUsageRepository::open_tiered(super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: root.join("archive"),
+        rollover_bytes: u64::MAX,
+        details_dir: Some(details.clone()),
+    })
+    .expect("repository");
+    let event = test_usage_event();
+    assert!(repo.append_usage_event(&event).await.is_err());
+    assert!(repo
+        .get_usage_event(&event.event_id)
+        .await
+        .expect("lookup")
+        .is_none());
+    std::fs::remove_file(details.join("packs")).expect("enable writes");
+    repo.append_usage_event(&event).await.expect("retry");
+    let stored = repo
+        .get_usage_event(&event.event_id)
+        .await
+        .expect("read")
+        .expect("event");
+    assert_eq!(stored.routing_diagnostics_json, event.routing_diagnostics_json);
+    drop(repo);
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[cfg(feature = "duckdb-runtime")]
 fn test_usage_event() -> UsageEvent {
     UsageEvent {
         event_id: "duckdb-test-event".to_string(),

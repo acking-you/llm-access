@@ -379,9 +379,22 @@ impl RequestUsageAccounting {
         else {
             return Ok(None);
         };
-        let diagnostics: serde_json::Value = serde_json::from_str(raw)?;
-        let Some(value) = diagnostics.get("request_accounting") else { return Ok(None) };
-        let accounting: Self = serde_json::from_value(value.clone())?;
+        // Ignore other fields while deserializing. A long chain can contain
+        // several MiB of route diagnostics that the rollup never reads.
+        #[derive(Deserialize)]
+        struct Envelope {
+            #[serde(default, deserialize_with = "read_accounting")]
+            request_accounting: Option<RequestUsageAccounting>,
+        }
+        fn read_accounting<'de, D: serde::Deserializer<'de>>(
+            de: D,
+        ) -> Result<Option<RequestUsageAccounting>, D::Error> {
+            // Absence is a legacy record. Explicit null is corrupt accounting.
+            RequestUsageAccounting::deserialize(de).map(Some)
+        }
+        let Some(accounting) = serde_json::from_str::<Envelope>(raw)?.request_accounting else {
+            return Ok(None);
+        };
         anyhow::ensure!(accounting.key.key_id == event.key_id, "request accounting key mismatch");
         Ok(Some(accounting))
     }
