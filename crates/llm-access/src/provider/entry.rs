@@ -70,8 +70,7 @@ async fn scoped_entry(state: ProviderState, request: Request<Body>) -> Response 
     if let Ok(context) = super::request_usage::CURRENT.try_with(std::sync::Arc::clone) {
         return provider_entry_inner(state, request, context).await;
     }
-    let context =
-        super::request_usage::RequestUsage::new(request.method().clone(), request.uri().clone());
+    let context = super::request_usage::RequestUsage::from_request(&request);
     let response = super::request_usage::CURRENT
         .scope(context.clone(), provider_entry_inner(state, request, context.clone()))
         .await;

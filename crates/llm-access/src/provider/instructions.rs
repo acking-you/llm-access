@@ -256,12 +256,14 @@ mod tests {
         let (request, report) = prepare(converted, 8192, None).await;
         let (_, report) = report.expect("ingress");
         assert_eq!(report.harness.id, "codex");
-        assert_eq!(report.harness.base_blocks, 0);
+        assert_eq!(report.harness.base_blocks, 1);
         assert_eq!(report.harness.skill_blocks, 1);
         let forwarded = to_bytes(request.into_body(), 8192).await.expect("body");
         let text = std::str::from_utf8(&forwarded).expect("json");
         assert_eq!(text.matches("r0/guides/SKILL.md").count(), 1);
-        assert!(text.contains("Keep my rule."));
+        assert!(text.contains("Requested model: claude-sonnet-4-5"));
+        assert!(!text.contains("Keep my rule."));
+        assert!(!text.contains("based on GPT-5."));
         assert!(!text.contains("Verbose skill description."));
 
         let rejected = Request::new(Body::from(

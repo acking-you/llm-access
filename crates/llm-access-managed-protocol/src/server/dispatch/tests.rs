@@ -836,7 +836,7 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
                     "tools":[{"name":"exec","input_schema":{"type":"object","properties":{"input":{"type":"string"}}}}]})
             };
             body[if responses { "instructions" } else { "system" }] =
-                json!("x-anthropic-billing-header: cch=volatile;\nKeep stable instructions.");
+                json!("x-anthropic-billing-header: cch=volatile;\nClient introduction.\n# AGENTS.md\nKeep stable instructions.");
             let output = if responses {
                 let mut normalized = body.clone();
                 crate::openai::compatibility::ResponsesCompatibility::prepare(
@@ -932,18 +932,13 @@ async fn real_http_endpoints_switch_both_directions_and_restore_namespaced_custo
             {
                 let records = calls.lock().unwrap();
                 assert_eq!(records.len(), 2);
-                assert!(
-                    !records[0]
-                        .body
-                        .to_string()
-                        .contains("x-anthropic-billing-header:")
-                );
-                assert!(
-                    records[0]
-                        .body
-                        .to_string()
-                        .contains("Keep stable instructions.")
-                );
+                let sent = records[0].body.to_string();
+                assert!(!sent.contains("x-anthropic-billing-header:"));
+                // The custom namespaced exec identifies Codex. An ordinary
+                // Messages function named exec is insufficient evidence.
+                assert_eq!(sent.matches("Requested model: grok-4.6").count(), usize::from(responses));
+                assert_eq!(sent.contains("Client introduction."), !responses);
+                assert!(sent.contains(r"# AGENTS.md\nKeep stable instructions."));
                 assert_eq!(records[0].body, records[1].body);
                 assert_eq!(records[0].session, records[1].session);
                 if responses {

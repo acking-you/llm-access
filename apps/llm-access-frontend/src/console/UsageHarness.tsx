@@ -2,6 +2,7 @@ import { ChevronDown, CircleHelp, Clock3, Fingerprint, ListFilter, Monitor, Plug
 import { useState } from "react";
 import { formatBytes, formatTime, type JsonObject } from "./model";
 import { harnesses, harnessIds, harnessScope, readHarness, unknownSources, type HarnessInfo, type HarnessScope } from "./usage-harness";
+import { UsageRewrite } from "./UsageRewrite";
 import "./UsageHarness.css";
 
 function HarnessMark({ info }: { info: HarnessInfo }) {
@@ -21,22 +22,18 @@ export function HarnessBadge({ info }: { info: HarnessInfo }) {
   );
 }
 
-export function UsageHarnessDetail({ diagnostics, onScope }: {
+export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
   diagnostics: JsonObject;
+  detail: JsonObject;
   onScope: (scope: HarnessScope) => void;
 }) {
   const info = readHarness(diagnostics);
-  const blocks = [
-    info.base && `系统提示词 ${info.base} 处`,
-    info.developer && `附加指令 ${info.developer} 处`,
-    info.skills && `含 Skill 目录 ${info.skills} 处`,
-  ].filter(Boolean);
   return (
     <section className="usage-harness-detail" aria-label="客户端识别与提示词处理" data-harness={info.id}>
       <header><span>客户端</span><HarnessBadge info={info} />
         {info.tools > 0 && <span><Wrench size={13} aria-hidden />{info.tools} 个工具</span>}
       </header>
-      <p>{info.reason}{info.id === "unknown" ? "。保留原审核与路由策略，不套用客户端优化。" : info.mark && !info.saved ? "，未应用指令精简。" : ""}</p>
+      <p>{info.reason}{info.id === "unknown" ? "。保留原审核与路由策略，不套用客户端优化。" : ""}</p>
       {info.signature && <div className="harness-fingerprint">
         <Fingerprint size={14} aria-hidden />工具指纹 <code>{info.signature}</code>
         {info.id === "unknown" && <button type="button" className="ghost"
@@ -44,13 +41,7 @@ export function UsageHarnessDetail({ diagnostics, onScope }: {
           <ListFilter size={14} aria-hidden />筛选同类请求
         </button>}
       </div>}
-      {info.saved > 0 && <>
-        <div className="harness-savings"><span>指令精简</span>
-          <strong>{formatBytes(info.before)} → {formatBytes(info.after)}</strong>
-          <b>节省 {formatBytes(info.saved)} · {Math.round(info.saved / info.before * 100)}%</b>
-        </div>
-        {blocks.length > 0 && <p>{blocks.join(" · ")}</p>}
-      </>}
+      <UsageRewrite info={info} detail={detail} />
     </section>
   );
 }

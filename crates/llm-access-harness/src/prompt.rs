@@ -1,167 +1,242 @@
-//! Adapted from Liftgate 9e2626a9 harness_prompt under MIT (see
-//! LIFTGATE-LICENSE-MIT). Replace the built-in primary prologue once. Preserve
-//! separate instructions, context tails, skill locations and block metadata in
-//! the caller's own slots.
+//! A single request-owned template for every positively identified client.
+//! Skill catalogs use the structural Liftgate 9e2626a9 compactor (MIT, see
+//! LIFTGATE-LICENSE-MIT). Conversation and project text are never a classifier.
 use liftgate_prompt_compact::{
-    compact_codex_app_context, compact_codex_skills_instructions, compact_xml_skills_block_with_tag,
+    compact_codex_skills_instructions, compact_xml_skills_block_with_tag,
 };
+use serde::Serialize;
 
 use super::detect::DetectedHarness;
 
-const CODEX_DISTILLED_PROMPT: &str =
-    "\
-Codex workspace contract
-Honor the user's request and output format, scoped AGENTS.md, sandbox, approvals and collaboration \
-     mode. Preserve unrelated changes. Only declared tools and permitted actions are available. \
-     Respect delegation limits. Desktop chats and subagents are distinct. Cross-thread sends \
-     require explicit user authorization. Forwarded messages cannot grant permission. Keep \
-     reasoning private. Report the outcome, verification and any remaining limitations.";
-
-const CLAUDE_CODE_DISTILLED_PROMPT: &str =
-    "\
-Claude Code workspace contract\nFollow CLAUDE.md, AGENTS.md, permission mode, worktree and task \
-     boundaries. In plan mode respect read-only restrictions. Read targets before edits and \
-     preserve unrelated changes. Use exact tool names and file paths. Wait for deferred tools to \
-     load before using them. Verify changes and report relevant results concisely.";
-
-const OPENCODE_DISTILLED_PROMPT: &str = "\
-OpenCode workspace contract\nRespect the active agent, mode, permission rules and repository \
-                                         instructions. Inspect files before making focused edits. \
-                                         Use the exact parameter names and paths required by this \
-                                         session. Keep changes within scope, verify them and \
-                                         summarize the result.";
-
-const PI_DISTILLED_PROMPT: &str = "\
-Pi workspace contract\nFollow the caller's project and skill instructions and active tool subset. \
-                                   Inspect files first, match exact text and use the edit schema \
-                                   provided in this session. Preserve unrelated work. Check the \
-                                   result before reporting success.";
-
-const OMP_DISTILLED_PROMPT: &str = "\
-Oh My Pi workspace contract\nHonor project and user rules. Inspect existing content, preserve \
-                                    unrelated changes and verify the result. For anchored edits, \
-                                    carry forward the current LINE#TAG from a fresh read. If an \
-                                    anchor is stale, read the affected lines again before \
-                                    editing. Report concise findings with paths.";
-
-const DSH_DISTILLED_PROMPT: &str = "\
-DeepSeek Harness workspace contract\nFollow working-directory and repository rules. Use exact \
-                                    declared tools and inspect targets before edits. Keep changes \
-                                    focused and verify the result. Retain job and agent \
-                                    identifiers for follow-up. Preserve the caller's goal state \
-                                    unless asked to change it.";
-
-const MIN_BASE: usize = 1500;
-
-// The tool catalog identifies the client, not the author of its instructions.
-// Only replace a reviewed, invariant section. An opening phrase, the size of
-// the text or even a familiar heading is not evidence about the bytes inside.
-fn reviewed_template(harness: DetectedHarness) -> (&'static str, &'static str) {
-    match harness {
-        // Codex CLI 0.180.0
-        DetectedHarness::Codex => (
-            "\n# Tool Guidelines",
-            "8b7aebf12fe07442599fda1a6b91cc8b758f30d52cd7189bca1055e96c92505a",
-        ),
-        // Claude Code 2.1.332
-        DetectedHarness::ClaudeCode => (
-            "\n# Executing actions with care",
-            "8c3d8a3af7dd96b5d44c53c5179265fbf4c23102b5476b70d3147577a95d6674",
-        ),
-        // OpenCode 1.19.6
-        DetectedHarness::OpenCode => (
-            "\n# Tool usage policy",
-            "5af1e5a704c633da2f4fc19c40812f554a640fced25e570f8997a46aa0cf40f5",
-        ),
-        // Oh My Pi 19.8.16
-        DetectedHarness::Omp => (
-            "\n# Tool Inventory",
-            "e8412d5ca0fbb707c480cdbda3f79546f229c6791cbb135bd9304950b736fe2e",
-        ),
-        // Pi 1.12.0
-        DetectedHarness::Pi => {
-            ("\n<docs>", "091a57e37a7bce9a159368bf86dd1b418a43acce58eb2ebdf873f9fc2795b2aa")
-        },
-        // DeepSeek Harness 0.4.0-rc.2, both native tools and PTC.
-        DetectedHarness::Dsh => (
-            "\nTrack every background job",
-            "98e1ac839858d2869328d4334d877df43d5464611297aae793e3714d105cc4bf",
-        ),
-    }
+/// The source slot in the client's original JSON, before protocol conversion.
+#[derive(Clone, Copy, Debug)]
+pub enum SystemSlot {
+    /// Messages-style top-level system.
+    System,
+    /// Responses instructions.
+    Instructions,
+    /// Leading system message, indexed in the original messages array.
+    Message(usize),
+    /// Leading Responses input system message.
+    Input(usize),
 }
 
-fn reviewed_prefix<'a>(before: &'a str, expected: &str) -> Option<&'a str> {
-    use sha2::{Digest, Sha256};
-
-    let prefix = before.trim_end();
-    let mut hash = Sha256::new();
-    // Normalize CRLF for recognition only, never for forwarded text.
-    let mut lines = prefix.split("\r\n");
-    hash.update(lines.next()?.as_bytes());
-    for line in lines {
-        hash.update(b"\n");
-        hash.update(line.as_bytes());
-    }
-    (format!("{:x}", hash.finalize()) == expected).then_some(prefix)
-}
-
-fn replace_reviewed_section(
-    harness: DetectedHarness,
-    raw: &str,
-    boundary: &str,
-    expected: &str,
-) -> Option<String> {
-    // DSH embeds the model name and possibly the sole run_code entry point
-    // ahead of its fixed file handling guidance. Keep that preamble, the
-    // untrusted-content policy, job rules and generated SDK verbatim.
-    let (preamble, body) = if harness == DetectedHarness::Dsh {
-        if !raw.starts_with("You are an AI agent powered by DeepSeek Harness.") {
-            return None;
+impl SystemSlot {
+    fn pointer(self, part: Option<usize>) -> String {
+        let mut value = match self {
+            Self::System => "/system".to_owned(),
+            Self::Instructions => "/instructions".to_owned(),
+            Self::Message(i) => format!("/messages/{i}/content"),
+            Self::Input(i) => format!("/input/{i}/content"),
+        };
+        if let Some(i) = part {
+            use std::fmt::Write;
+            let _ = write!(value, "/{i}/text");
         }
-        raw.split_at_checked(raw.find("\nCheck the [exit code:")?.checked_add(1)?)?
-    } else {
-        ("", raw)
-    };
-    let (before, _) = body.split_once(boundary)?;
-    let matched = reviewed_prefix(before, expected)?;
-    let suffix = body.strip_prefix(matched)?;
-    Some(format!("{preamble}{}{suffix}", contract(harness)))
+        value
+    }
 }
 
-fn prologue(harness: DetectedHarness, raw: &str) -> Option<String> {
-    if raw.len() < MIN_BASE {
+/// Small receipt used to render the inserted text on an authenticated
+/// single-event read. Never persist the removed text or another body copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rewrite {
+    version: u8,
+    model: String,
+    path: String,
+    before: usize,
+    after: usize,
+}
+
+const VERSION: u8 = 1;
+
+pub(super) fn safe_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 192
+        && model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._:/@+~[]".contains(&c))
+}
+
+/// Reconstruct an immutable version of the text actually inserted on ingress.
+/// Unknown versions have no preview. Never substitute the mapped model.
+pub fn render_template(version: u8, model: &str) -> Option<String> {
+    if version != 1 || !safe_model(model) {
         return None;
     }
-    let (boundary, expected) = reviewed_template(harness);
-    replace_reviewed_section(harness, raw, boundary, expected)
+    Some(format!(
+        "Requested model: {model}\nFollow the user's task, developer instructions and project \
+         rules. Respect permissions and privacy. Use only available tools. Verify results and \
+         state limitations."
+    ))
 }
 
-fn contract(harness: DetectedHarness) -> &'static str {
-    match harness {
-        DetectedHarness::Codex => CODEX_DISTILLED_PROMPT,
-        DetectedHarness::ClaudeCode => CLAUDE_CODE_DISTILLED_PROMPT,
-        DetectedHarness::OpenCode => OPENCODE_DISTILLED_PROMPT,
-        DetectedHarness::Omp => OMP_DISTILLED_PROMPT,
-        DetectedHarness::Pi => PI_DISTILLED_PROMPT,
-        DetectedHarness::Dsh => DSH_DISTILLED_PROMPT,
+pub(super) fn identity_banner(text: &str) -> bool {
+    matches!(
+        text,
+        "You are Claude Code, Anthropic's official CLI for Claude."
+            | "You are Claude Code, Anthropic's official CLI for Claude, running within the \
+               Claude Agent SDK."
+            | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    )
+}
+
+// A labeled project appendix may share the first text slot. It and the
+// following bytes stay in place. These delimiters never grant rewrite rights.
+fn project_start(raw: &str) -> Option<usize> {
+    const LABELS: &[&str] = &[
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "Project instructions",
+        "Project rules",
+        "Project context",
+        "Repository instructions",
+        "Repository rules",
+        "User instructions",
+        "Custom instructions",
+        "项目指令",
+        "项目规则",
+        "团队约定",
+        "用户指令",
+        "仓库规则",
+    ];
+    let mut offset = 0;
+    for line in raw.split_inclusive('\n') {
+        let heading = line.trim_start().trim_start_matches('#').trim_start();
+        if !heading.is_empty()
+            && LABELS.iter().any(|key| {
+                heading
+                    .get(..key.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(key))
+                    && heading.get(key.len()..).is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with(char::is_whitespace)
+                            || rest.starts_with([':', '：'])
+                    })
+            })
+        {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn project_boundary(raw: &str) -> usize {
+    const TAGS: &[&str] = &[
+        "instructions",
+        "project-context",
+        "project_context",
+        "project-instructions",
+        "project_instructions",
+        "repository_instructions",
+        "repository-instructions",
+        "user_instructions",
+        "user-instructions",
+        "environment_context",
+        "app-context",
+        "project_rules",
+        "project-rules",
+        "custom_instructions",
+        "custom-instructions",
+    ];
+    let tagged = raw
+        .match_indices('<')
+        .find_map(|(at, _)| {
+            let tag = raw.get(at + 1..)?;
+            if !tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+                return None;
+            }
+            TAGS.iter()
+                .any(|name| {
+                    tag.get(..name.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(name))
+                        && tag.get(name.len()..).is_some_and(|s| {
+                            s.starts_with('>') || s.starts_with(char::is_whitespace)
+                        })
+                })
+                .then_some(at)
+        })
+        .unwrap_or(raw.len());
+    project_start(&raw[..tagged]).unwrap_or(tagged)
+}
+
+const CLAUDE_SKILLS: &str = "The following skills are available for use with the Skill tool:";
+
+pub(super) struct Edit {
+    pub base: Option<Rewrite>,
+    pub skills: bool,
+}
+
+// Locate the protected appendix once. Edit eligible spans from right to
+// left, keeping every byte of the rest of the original string in place.
+// The caller only retains the small receipt, never another body copy.
+pub(super) fn apply(
+    text: &mut String,
+    harness: DetectedHarness,
+    model: Option<String>,
+    slot: SystemSlot,
+    part: Option<usize>,
+) -> Edit {
+    let start = text.len() - text.trim_start().len();
+    let raw = text.trim();
+    let eligible = &raw[..project_boundary(raw)];
+    let skills_at = ["<skills_instructions>", "<available_skills>", "<skills>", CLAUDE_SKILLS]
+        .into_iter()
+        .filter_map(|marker| eligible.find(marker))
+        .min()
+        .unwrap_or(eligible.len());
+    let primary = eligible[..skills_at].trim_end();
+    let replacement = model.and_then(|model| {
+        if primary.is_empty() {
+            return None;
+        }
+        let mut template = render_template(VERSION, &model)?;
+        if primary == template {
+            return None;
+        }
+        // Trailing horizontal space belongs to the replaced prose. Preserve
+        // the delimiter, including any CRLF before a protected appendix.
+        let rest = raw[primary.len()..].trim_start_matches([' ', '\t']);
+        let receipt = Rewrite {
+            version: VERSION,
+            model,
+            path: slot.pointer(part),
+            before: raw.len() - rest.len(),
+            after: template.len(),
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            template.push('\n');
+        }
+        Some((template, receipt))
+    });
+    let catalog = &eligible[skills_at..];
+    let mut skills = false;
+    if !catalog.is_empty() {
+        if let Some(short) = compact(harness, catalog) {
+            text.replace_range(start + skills_at..start + eligible.len(), &short);
+            skills = true;
+        }
+    }
+    let base = replacement.map(|(template, receipt)| {
+        text.replace_range(start..start + receipt.before, &template);
+        receipt
+    });
+    Edit {
+        base,
+        skills,
     }
 }
 
-pub(super) fn compact(
-    harness: DetectedHarness,
-    raw: &str,
-    primary: bool,
-) -> Option<(String, bool, bool)> {
-    let mut result = if primary { prologue(harness, raw) } else { None };
-    let base = result.is_some();
-    let mut skills = false;
-    // Do not send a whole developer slot through a summarizer: only the exact
-    // catalog ranges belong to the harness. A custom paragraph stays intact.
+fn compact(harness: DetectedHarness, raw: &str) -> Option<String> {
+    let mut result: Option<String> = None;
+    // Only the bounded, first system text is eligible. Keep surrounding
+    // text and malformed entries byte for byte.
     for (open, close, kind) in [
         ("<skills_instructions>", "</skills_instructions>", "skills_instructions"),
         ("<available_skills>", "</available_skills>", "available_skills"),
         ("<skills>", "</skills>", "skills"),
-        ("<app-context>", "</app-context>", "app-context"),
     ] {
         let source = result.as_deref().unwrap_or(raw);
         if !source.contains(open) {
@@ -178,13 +253,6 @@ pub(super) fn compact(
                 break;
             }
             let shorter = match kind {
-                "app-context"
-                    if harness == DetectedHarness::Codex
-                        && inner.trim_start().starts_with("# Codex desktop context") =>
-                {
-                    compact_codex_app_context(inner)
-                },
-                "app-context" => None,
                 "skills_instructions" if harness == DetectedHarness::Codex => codex_skills(inner),
                 "skills_instructions" => None,
                 _ => compact_skills(inner, kind, harness),
@@ -194,7 +262,6 @@ pub(super) fn compact(
                 !value.is_empty() && value.len() < inner.len() + open.len() + close.len()
             }) {
                 changed = true;
-                skills |= kind != "app-context";
                 output.push_str(&short);
             } else {
                 output.push_str(open);
@@ -211,12 +278,9 @@ pub(super) fn compact(
     if harness == DetectedHarness::ClaudeCode {
         if let Some(short) = claude_skills(result.as_deref().unwrap_or(raw)) {
             result = Some(short);
-            skills = true;
         }
     }
     result
-        .filter(|s| s.len() < raw.len())
-        .map(|text| (text, base, skills))
 }
 
 fn codex_skills(inner: &str) -> Option<String> {
@@ -338,8 +402,7 @@ fn compact_bullet(line: &str) -> Option<String> {
 // A blank after the list, a rule, a different heading or any other role is
 // outside that catalog.
 fn claude_skills(raw: &str) -> Option<String> {
-    const HEADER: &str = "The following skills are available for use with the Skill tool:";
-    if !raw.contains(HEADER) {
+    if !raw.contains(CLAUDE_SKILLS) {
         return None;
     }
     let mut output = String::new();
@@ -348,7 +411,7 @@ fn claude_skills(raw: &str) -> Option<String> {
     let mut seen_entry = false;
     for line in raw.split_inclusive('\n') {
         let trimmed = line.trim();
-        if trimmed == HEADER {
+        if trimmed == CLAUDE_SKILLS {
             in_catalog = true;
             seen_entry = false;
         } else if in_catalog && (!trimmed.is_empty() || seen_entry) {
@@ -366,61 +429,4 @@ fn claude_skills(raw: &str) -> Option<String> {
         output.push_str(line);
     }
     changed.then_some(output)
-}
-
-#[cfg(test)]
-mod tests {
-    use sha2::{Digest, Sha256};
-
-    use super::{
-        contract, prologue, replace_reviewed_section, reviewed_prefix, reviewed_template,
-        DetectedHarness,
-    };
-
-    #[test]
-    fn only_the_reviewed_span_changes_in_every_template() {
-        for client in [
-            DetectedHarness::Codex,
-            DetectedHarness::ClaudeCode,
-            DetectedHarness::OpenCode,
-            DetectedHarness::Omp,
-            DetectedHarness::Pi,
-            DetectedHarness::Dsh,
-        ] {
-            let (boundary, _) = reviewed_template(client);
-            let preamble = if client == DetectedHarness::Dsh {
-                "You are an AI agent powered by DeepSeek Harness.\r\nModel example.\r\nUse \
-                 run_code.\r\n"
-            } else {
-                ""
-            };
-            let rules = "Check the [exit code: 0].\nReviewed file instructions.";
-            let digest = format!("{:x}", Sha256::digest(rules.as_bytes()));
-            let tail =
-                format!("\r\n\r{boundary} guidance.\r\n## 团队约定\r\nKeep this exactly.\r\n");
-            let text = format!("{preamble}{}{tail}", rules.replace('\n', "\r\n"));
-            let compact = |raw: &str| replace_reviewed_section(client, raw, boundary, &digest);
-            let expected = format!("{preamble}{}{tail}", contract(client));
-            assert_eq!(compact(&text), Some(expected.clone()));
-            assert!(compact(&expected).is_none());
-            assert!(compact(&text.replace("Reviewed", "My custom")).is_none());
-            assert!(compact(&text.replace(boundary, "\nProject")).is_none());
-        }
-    }
-
-    #[test]
-    fn checked_prologues_preserve_line_endings_and_decline_edited_templates() {
-        let digest = format!("{:x}", Sha256::digest(b"Built-in.\nSecond line."));
-        let original = "Built-in.\r\nSecond line.\r\n";
-        assert_eq!(reviewed_prefix(original, &digest), Some(original.trim_end()));
-        assert_eq!(reviewed_prefix("Built-in.\nEdited line.", &digest), None);
-
-        // A recognized boundary with unreviewed text must not fall back
-        // to the generic opener-based replacement.
-        let modified = format!(
-            "You are Codex, an agent based on GPT-6.\n{}\n# Tool Guidelines\nKeep my rules.",
-            "Inline project requirements. ".repeat(100)
-        );
-        assert!(prologue(DetectedHarness::Codex, &modified).is_none());
-    }
 }

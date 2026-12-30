@@ -11,7 +11,7 @@ export const harnesses = {
   no_tools: { label: "无工具", mark: "" },
   internal: { label: "内部调用", mark: "" },
   unavailable: { label: "未检查", mark: "" },
-  legacy: { label: "历史未采集", mark: "" },
+  legacy: { label: "未记录客户端", mark: "" },
 } as const;
 
 export type HarnessId = keyof typeof harnesses;
@@ -51,6 +51,113 @@ const reasons = new Map<string, string>([
   ["no_match", "工具组合尚未匹配已知客户端"],
 ]);
 
+const productLabels: Record<string, string> = {
+  "claude-desktop": "Claude Desktop", cursor: "Cursor", cline: "Cline", "roo-code": "Roo Code",
+  "kilo-code": "Kilo Code", copilot: "GitHub Copilot", "gemini-cli": "Gemini CLI",
+  "cherry-studio": "Cherry Studio", hermes: "Hermes Agent", openclaw: "OpenClaw",
+  zed: "Zed", goose: "Goose", "kimi-code": "Kimi Code", "qwen-code": "Qwen Code",
+  droid: "Factory Droid", "t3-code": "T3 Code", orca: "Orca", lobehub: "LobeHub",
+  kettu: "Kettu", magpie: "Magpie",
+};
+const libraries: Record<string, string> = {
+  openai: "OpenAI SDK", anthropic: "Anthropic SDK", genai: "Google Gen AI SDK",
+  "ai-sdk": "AI SDK", urllib: "Python urllib", httpx: "HTTPX", requests: "Requests",
+  python: "Python", go: "Go HTTP", cli: "命令行 HTTP", js: "JavaScript HTTP",
+  browser: "浏览器", reqwest: "Reqwest", okhttp: "OkHttp",
+};
+const attributionLabels: Record<string, string> = {
+  user_agent: "User-Agent", app_title: "应用标题", codex_turn: "宿主与轮次头",
+  library: "通用请求库", conflict: "声明冲突",
+};
+
+function labelFor(labels: Record<string, string>, key: unknown): string {
+  return typeof key === "string" && Object.hasOwn(labels, key) ? labels[key] : "";
+}
+function product(id: unknown) {
+  return isId(id) && harnesses[id].mark ? harnesses[id].label : labelFor(productLabels, id);
+}
+
+function readClient(value: unknown) {
+  const hint = record(value);
+  const source = labelFor(attributionLabels, hint.source);
+  if (!source) return;
+  const library = labelFor(libraries, hint.library);
+  const name = hint.source === "library" || hint.source === "conflict" ? "" : product(hint.id);
+  const mark = name && isId(hint.id) ? harnesses[hint.id].mark : "";
+  const host = hint.source === "codex_turn" ? product(hint.host) : "";
+  if (name || library || hint.source === "conflict") return { name, source, mark, host, library };
+}
+
+const keepReasons: Record<string, string> = {
+  budget: "首块超出处理上限，保留原文",
+  no_system: "没有可替换的首个系统块",
+  no_model: "缺少可安全使用的原始模型名",
+  preserved: "首块已是短模板或仅含受保护内容",
+};
+const slotPath = /^\/(?:system|instructions|(?:input|messages)\/\d{1,9}\/content)(?:\/\d{1,9}\/text)?$/;
+
+function receipt(value: unknown) {
+  const change = record(value);
+  const version = count(change.version);
+  const before = count(change.before);
+  const after = count(change.after);
+  if (!version || !before || !after || typeof change.path !== "string" ||
+    !slotPath.test(change.path) ||
+    typeof change.model !== "string" || !/^[a-zA-Z0-9_.:/@+~\[\]-]{1,192}$/.test(change.model)) return;
+  return {version, before, after, model: change.model, path: change.path};
+}
+
+// Called on explicit expand only. Never fetch a body to fill the comparison.
+// Work only on client copies already authorized by the detail endpoint.
+export function originalSlot(detail: JsonObject, path: string): string | undefined {
+  if (!slotPath.test(path)) return;
+  let checked: string | undefined;
+  for (const raw of [detail.client_request_body_json, detail.full_request_json]) {
+    if (typeof raw !== "string" || !raw || raw.length > 2 * 1024 * 1024 || raw === checked) continue;
+    checked = raw;
+    let request: JsonObject;
+    try { request = record(JSON.parse(raw)); } catch { continue; }
+    const body = request.type === "response.create" ? record(request.response) :
+      request.type === "session.update" ? record(request.session) : request;
+    const [field, index, , part] = path.slice(1).split("/");
+    let item = body[field];
+    let block = index;
+    if (field === "messages" || field === "input") {
+      if (!Array.isArray(item)) continue;
+      const message = record(item[Number(index)]);
+      if (message.role !== "system" || (message.type !== undefined && message.type !== "message")) continue;
+      item = message.content;
+      block = part;
+    }
+    if (block !== undefined) {
+      if (!Array.isArray(item)) continue;
+      const entry = record(item[Number(block)]);
+      if (entry.type !== undefined && entry.type !== "text" && entry.type !== "input_text") continue;
+      item = entry.text;
+    }
+    if (typeof item === "string") {
+      if (item.length <= 12_000) return item;
+      const end = /[\uD800-\uDBFF]/.test(item[11_999]) ? 11_999 : 12_000;
+      return item.slice(0, end) + "\n…（仅预览前 12,000 字符）";
+    }
+  }
+}
+
+// UTF-8 lengths come from the ingress receipt. Never guess a boundary in
+// truncated content or when the original slot also contained billing lines.
+export function replacedSpan(original: string, bytes: number): [number, number] | undefined {
+  if (!count(bytes) || original.includes("x-anthropic-billing-header:")) return;
+  const start = original.length - original.trimStart().length;
+  let end = start;
+  for (const char of original.slice(start, 12_000)) {
+    const point = char.codePointAt(0) ?? 0;
+    bytes -= point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    if (bytes < 0) return;
+    end += char.length;
+    if (!bytes) return [start, end];
+  }
+}
+
 // Attribution belongs to the request owner. Never infer it from prompts,
 // model names, provider type, or the last hop in a fallback chain.
 export function readHarness(diagnostics: JsonObject) {
@@ -60,19 +167,23 @@ export function readHarness(diagnostics: JsonObject) {
   const reason = id === "unknown" ? reasons.get(typeof raw.reason === "string" ? raw.reason : "") ?? "客户端签名未识别"
     : id === "no_tools" ? "请求未声明工具，无法判断客户端"
     : id === "internal" ? "网关内部调用，不参与客户端识别"
-    : id === "legacy" ? "这条日志没有客户端识别记录"
+    : id === "legacy" ? "这条日志没有保存客户端识别结果，未计入未知来源"
     : id === "unavailable" ? "未读取到可检查的请求体"
     : "已匹配工具签名";
   const before = mark ? count(raw.bytes_before) : 0;
   const after = mark ? count(raw.bytes_after) : 0;
-  const saved = after > 0 && before > after ? before - after : 0;
+  const changed = before > 0 && after > 0;
+  const saved = changed ? Math.max(0, before - after) : 0;
+  const rewrite = mark && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
+  const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
+  const retained = mark && !rewrite ? labelFor(keepReasons, raw.retained) : "";
   return {
-    id, label, mark, reason, before, after, saved,
+    id, label, mark, reason, before, after, saved, changed, client, rewrite, retained,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
-    base: saved ? count(raw.base_blocks) : 0,
-    developer: saved ? count(raw.developer_blocks) : 0,
-    skills: saved ? count(raw.skill_blocks) : 0,
+    base: changed ? count(raw.base_blocks) : 0,
+    developer: changed ? count(raw.developer_blocks) : 0,
+    skills: changed ? count(raw.skill_blocks) : 0,
   };
 }
 

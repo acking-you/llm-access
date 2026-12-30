@@ -291,6 +291,7 @@ async fn exercise_with_tool(
         .header(header::AUTHORIZATION, "Bearer valid-secret")
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-session-id", "refusal-chain-session")
+        .header(header::USER_AGENT, "Codex_CLI_RS/1.0 (private-machine)")
         .body(Body::from(body.to_string()))
         .expect("request");
     let response = tokio::time::timeout(
@@ -377,7 +378,15 @@ async fn original_harness_controls_compaction_across_fallback() {
         let harness = &diagnostics["harness"];
         assert_eq!(harness["id"], id);
         assert_eq!(harness["tool_count"], 1);
-        assert_eq!(harness["base_blocks"], 0);
+        assert_eq!(harness["client"]["id"], "codex");
+        assert!(!harness.to_string().contains("private-machine"));
+        assert_eq!(harness["base_blocks"], usize::from(id == "codex"));
+        let template = llm_access_core::client_instructions::preview(raw);
+        assert_eq!(template.is_some(), id == "codex");
+        if let Some(short) = &template {
+            assert!(short.contains("Requested model: claude-opus-5.5"));
+            assert!(!short.contains("grok"));
+        }
         assert_eq!(harness["skill_blocks"], usize::from(id == "codex"));
         assert_eq!(harness["signature"].as_str().map(str::len), Some(24));
         assert!(!harness.to_string().contains(tool));
@@ -386,6 +395,10 @@ async fn original_harness_controls_compaction_across_fallback() {
             let wire = call.to_string();
             assert!(wire.contains("Keep stable instructions."));
             assert!(wire.contains("Keep our bilingual index."));
+            assert_eq!(wire.matches("Requested model: claude-opus-5.5").count(), usize::from(id == "codex"));
+            assert_eq!(wire.contains("based on GPT-6"), id == "unknown");
+            assert!(!wire.contains("Requested model: grok"));
+            assert!(wire.contains("grok-4."));
             assert_eq!(wire.contains("Verbose skill description."), id == "unknown");
             assert_eq!(wire.matches("r0/guide/SKILL.md").count(), 1);
         }

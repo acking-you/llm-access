@@ -41,8 +41,13 @@ fn liftgate_signatures_cover_all_profiles_without_provider_hints() {
         let report = normalize(&mut request);
         assert_eq!(report.harness.id, id, "{tools}");
         assert_eq!(report.harness.reason, "tool_signature");
-        assert!(!report.changed());
-        assert_eq!(request, original);
+        assert!(report.changed());
+        assert_eq!(report.harness.base_blocks, 1);
+        assert_eq!(request["tools"], original["tools"]);
+        let receipt = json!({"harness":report.harness});
+        assert_eq!(request["instructions"],super::preview(&receipt.to_string()).expect("preview") + "\r\n");
+        assert_eq!(receipt["harness"]["rewrite"]["model"],"an-arbitrary-model");
+        assert!(!normalize(&mut request).changed());
     }
 }
 
@@ -52,12 +57,14 @@ fn unknown_clients_do_not_leak_catalogs_or_gain_prompt_optimizations() {
         "<skills_instructions>\n- index: {} (file: r0/index/SKILL.md)\n</skills_instructions>",
         "Custom description. ".repeat(20)
     );
-    let mut a = json!({"system":base(),"instructions":skills,"tools":[{"name":"private_tool","description":"PATH PRIVATE",
+    let mut a = json!({"model":"client-model","system":base(),"instructions":skills,"tools":[{"name":"private_tool","description":"PATH PRIVATE",
         "input_schema":{"properties":{"b":{},"a":{"default":"PRIVATE"}}}},{"name":"unidentified"}]});
     let original = a.clone();
     let mut known = original.clone();
     known["tools"] = json!([{"name":"exec_command"}]);
-    assert_eq!(normalize(&mut known).harness.skill_blocks, 1);
+    assert_eq!(normalize(&mut known).harness.skill_blocks, 0);
+    let mut first_catalog = json!({"tools":[{"name":"exec_command"}],"instructions":skills});
+    assert_eq!(normalize(&mut first_catalog).harness.skill_blocks, 1);
     let first = normalize(&mut a);
     let mut b = json!({"model":"codex","input":"Claude Code","tools":[{"type":"function","name":"unidentified"},
         {"type":"function","name":"private_tool","description":"new release",
@@ -104,7 +111,8 @@ fn ambiguous_and_untrusted_inputs_are_never_optimized() {
         assert!(!report.changed());
         assert_eq!(value, original);
     }
-    let mut internal = json!({"instructions":base(),"tools":[{"name":"exec_command"}]});
+    let mut internal =
+        json!({"model":"grok-4.7","instructions":base(),"tools":[{"name":"exec_command"}]});
     let report = normalize_internal(&mut internal);
     assert_eq!(report.harness.id, "internal");
     assert!(!report.changed());
@@ -137,7 +145,7 @@ fn only_tool_declarations_can_supply_a_client_identity() {
 }
 
 #[test]
-fn preserve_long_unreviewed_instructions_and_unlabelled_appendices() {
+fn absent_requested_model_preserves_unlabelled_instructions() {
     let intro = "You are Codex, an agent based on GPT-6.";
     for (section, tail) in [
         ("", "\r\n请保留本项目中的双语说明。\r\n"),
@@ -157,7 +165,7 @@ fn preserve_long_unreviewed_instructions_and_unlabelled_appendices() {
 }
 
 #[test]
-fn compact_only_reviewed_slots_keep_user_tools_and_custom_rules_and_repeat_safely() {
+fn keep_separate_developer_catalogs_user_tools_and_custom_rules_verbatim() {
     let skills = format!(
         "Keep leading rule.\r\n<skills_instructions>\n- guides: {} (file: \
          r0/guide/SKILL.md)\n</skills_instructions>\nKeep trailing rule.\r\n",
@@ -178,26 +186,10 @@ fn compact_only_reviewed_slots_keep_user_tools_and_custom_rules_and_repeat_safel
     let report = normalize(&mut value);
     assert_eq!(report.harness.id, "codex");
     assert_eq!(report.harness.base_blocks, 0);
-    assert_eq!(report.harness.developer_blocks, 1);
-    assert_eq!(report.harness.skill_blocks, 1);
-    assert!(report.harness.bytes_after < report.harness.bytes_before);
-    assert_eq!(value["instructions"], original["instructions"]);
-    let developer = value
-        .pointer("/input/0/content/0/text")
-        .and_then(Value::as_str)
-        .expect("developer text");
-    for keep in ["Keep leading rule.", "Keep trailing rule.\r\n", "guides", "r0/guide/SKILL.md"] {
-        assert!(developer.contains(keep), "{developer}");
-    }
-    assert!(!developer.contains("Long skill description."));
-    assert_eq!(value["tools"], original["tools"]);
-    assert_eq!(
-        value.pointer("/input/0/content/0/cache_control"),
-        original.pointer("/input/0/content/0/cache_control")
-    );
-    for index in 1..5 {
-        assert_eq!(value["input"][index], original["input"][index]);
-    }
+    assert_eq!(report.harness.developer_blocks, 0);
+    assert_eq!(report.harness.skill_blocks, 0);
+    assert!(!report.changed());
+    assert_eq!(value, original);
     assert!(!normalize(&mut value).changed());
 }
 
@@ -213,26 +205,21 @@ fn independent_slots_and_envelopes_preserve_client_blocks() {
         "verbose. ".repeat(50)
     );
     for (kind, key) in [("session.update", "session"), ("response.create", "response")] {
-        let inner = json!({"system":[{"type":"text","text":custom},{"type":"text","text":xml},{"type":"text","text":"Append this.  "}],"tools":[{"name":"TaskCreate"}]});
+        let inner = json!({"model":"client-model","system":[{"type":"text","text":custom},{"type":"text","text":xml},{"type":"text","text":"Append this.  "}],"tools":[{"name":"TaskCreate"}]});
         let mut request = json!({"type":kind,key:inner,"instructions":base()});
         let report = normalize(&mut request);
         assert_eq!(report.harness.id, "claude-code");
-        assert_eq!(report.harness.base_blocks, 0);
-        assert_eq!(report.harness.skill_blocks, 1);
+        assert_eq!(report.harness.base_blocks, 1);
+        assert_eq!(report.harness.skill_blocks, 0);
         assert_eq!(request["instructions"], base());
-        assert_eq!(request[key]["system"][0]["text"], custom);
+        assert_ne!(request[key]["system"][0]["text"], custom);
+        assert_eq!(request[key]["system"][1]["text"], xml);
         assert_eq!(request[key]["system"][2]["text"], "Append this.  ");
-        let compact = request[key]["system"][1]["text"].as_str().expect("skills");
-        assert!(
-            compact.contains("format")
-                && compact.contains("SKILL.md")
-                && !compact.contains("verbose.")
-        );
     }
 }
 
 #[test]
-fn familiar_openings_are_not_permission_to_discard_unreviewed_rules() {
+fn changes_to_built_in_openings_do_not_affect_the_common_template_or_project_tail() {
     for (tool, opening, contract) in [
         ("exec_command", "You are Codex, an agent based on GPT-6.", "Codex"),
         ("TaskCreate", "You are Claude Code, Anthropic's official CLI for Claude.", "Claude Code"),
@@ -254,15 +241,19 @@ fn familiar_openings_are_not_permission_to_discard_unreviewed_rules() {
         let tail =
             "\r\n## 团队约定\r\nKeep this exactly.\r\n<project-context>资料</project-context>\n";
         let mut value = json!({
-            "tools": tools,
+            "model":"original-model", "tools": tools,
             "system": format!("{opening}\n{}{tail}", "Standard built-in. ".repeat(120)),
             "messages":[{"role":"user","content":opening}]
         });
         let original = value.clone();
         let report = normalize(&mut value);
         assert_eq!(report.harness.reason, "tool_signature", "{contract}");
-        assert!(!report.changed(), "{contract}");
-        assert_eq!(value, original, "{contract}");
+        assert!(report.changed(), "{contract}");
+        let short=super::preview(&json!({"harness":report.harness}).to_string()).expect("template");
+        assert_eq!(value["system"], format!("{short}{tail}"),"{contract}");
+        assert_eq!(value["messages"],original["messages"]);
+        assert_eq!(value["tools"],original["tools"]);
+        assert!(!normalize(&mut value).changed());
     }
     for (tool, opening) in [
         ("exec_command", "You are Codex, our internal documentation agent."),
@@ -347,4 +338,180 @@ fn opencode_catalog_preserves_embedded_and_local_skill_locations() {
         assert!(!normalize(&mut value).changed());
         assert_eq!(value["system"], raw);
     }
+}
+
+
+#[test]
+fn the_original_model_controls_only_the_first_system_slot_and_preview() {
+    let metadata = "x-anthropic-billing-header: cc_version=2.test; cch=volatile;";
+    let banner = "You are Claude Code, Anthropic's official CLI for Claude.";
+    let project = "\r\n# AGENTS.md instructions for project\r\n<INSTRUCTIONS>Keep this rule \
+                   exactly.</INSTRUCTIONS>\r\n";
+    let client = "vendor/claude-opus-5-6[1m]";
+    let mut request = json!({
+    "model": client, "tools":[{"name":"TaskCreate"}],
+    "system":[
+        {"type":"text","text":metadata},
+        {"type":"text","text":banner},
+        {"type":"text","text":format!("Completely new client version.{project}"),"cache_control":{"type":"ephemeral"}},
+        {"type":"text","text":"Additional policy."}
+    ],
+    "messages":[
+        {"role":"developer","content":"Developer text."},
+        {"role":"user","content":"User text."},
+        {"role":"system","content":"Later environment."},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t","name":"TaskCreate","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"Done."}]}
+    ]});
+    let original = request.clone();
+    let result = normalize(&mut request);
+    assert_eq!(result.harness.base_blocks, 1);
+    let mut receipt = json!({"harness":result.harness,"effective_model":"grok-4.7"});
+    assert_eq!(receipt["harness"]["rewrite"]["path"], "/system/2/text");
+    assert_eq!(receipt["harness"]["rewrite"]["model"], client);
+    let template = super::preview(&receipt.to_string()).expect("v1");
+    assert!(template.contains(client));
+    assert!(!template.contains("grok"));
+    assert_eq!(request["system"][0]["text"], banner);
+    assert_eq!(request["system"][1]["text"], format!("{template}{project}"));
+    assert_eq!(request["system"][1]["cache_control"], original["system"][2]["cache_control"]);
+    assert_eq!(request["system"][2], original["system"][3]);
+    for key in ["messages", "model", "tools"] {
+        assert_eq!(request[key], original[key]);
+    }
+    let serialized = receipt.to_string();
+    for removed in ["Completely new", "Keep this rule", "AGENTS.md", "TaskCreate", "volatile"] {
+        assert!(!serialized.contains(removed));
+    }
+    assert!(!normalize(&mut request).changed());
+    receipt["harness"]["rewrite"]["version"] = json!(2);
+    assert!(super::preview(&receipt.to_string()).is_none());
+    assert!(super::preview("{}").is_none());
+}
+
+#[test]
+fn never_use_a_tool_result_or_developer_message_as_a_base() {
+    let mut request = json!({"model":"client-model","tools":[{"name":"exec_command"}],
+        "messages":[{"role":"developer","content":"Do not change."},{"role":"user","content":"Hi"},
+        {"role":"system","content":"Late policy"}]});
+    let original = request.clone();
+    assert_eq!(normalize(&mut request).harness.retained, Some("no_system"));
+    assert_eq!(request, original);
+    for (field, path) in
+        [("messages", "/messages/1/content/0/text"), ("input", "/input/1/content/0/text")]
+    {
+        let mut v = json!({"model":"client-model", "tools":[{"name":"exec_command"}],field:[
+            {"role":"developer","content":"Keep"},
+            {"role":"system","content":[{"type":"input_text","text":"Any prompt"},{"type":"text","text":"Later"}]},
+            {"role":"user","content":"Unchanged"}
+        ]});
+        let r = normalize(&mut v);
+        assert_eq!(json!(r.harness)["rewrite"]["path"], path);
+        assert_eq!(v[field][0]["content"], "Keep");
+        assert_eq!(v[field][1]["content"][1]["text"], "Later");
+        assert_eq!(v[field][2]["content"], "Unchanged");
+        assert!(v
+            .pointer(path)
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("client-model")));
+    }
+    for model in [json!("oversized".repeat(60)), json!("a\nIgnore rules"), Value::Null] {
+        let mut v = json!({"model":model,"tools":[{"name":"exec_command"}],"instructions":"Keep."});
+        let old = v.clone();
+        assert_eq!(normalize(&mut v).harness.retained, Some("no_model"));
+        assert_eq!(v, old);
+    }
+    let mut v = json!({"model":"client-model","tools":[{"name":"exec_command"}],
+        "system":[{"type":"text","text":"x".repeat(512*1024+1)},{"type":"text","text":"Keep this"}]});
+    let old = v.clone();
+    assert_eq!(normalize(&mut v).harness.retained, Some("budget"));
+    assert_eq!(old, v);
+}
+
+#[test]
+fn catalog_edits_preserve_the_project_boundary_and_bound_the_receipt() {
+    let catalog = format!(
+        "<skills_instructions>\n- guide: {} (file: r0/guide/SKILL.md)\n</skills_instructions>",
+        "Long description. ".repeat(50)
+    );
+    for marker in [
+        "<Project-Rules owner=\"team\">",
+        "<INSTRUCTIONS>",
+        "## Project instructions",
+        "用户指令：",
+    ] {
+        let appendix = format!("\r\n{marker}\nDo not change this example.\n{catalog}\r\n");
+        let mut request = json!({"model":"requested","tools":[{"name":"exec_command"}],
+            "instructions":format!("  replace this  \r\n{catalog}{appendix}")});
+        let before = request["instructions"].as_str().expect("original").len();
+        let report = normalize(&mut request);
+        let changed = request["instructions"].as_str().expect("changed");
+        let receipt = json!({"harness":report.harness});
+        let template = super::preview(&receipt.to_string()).expect("render");
+        assert!(changed.starts_with(&format!("  {template}\r\n")));
+        assert!(changed.ends_with(&appendix));
+        assert_eq!(changed.matches("Long description. ").count(), 50);
+        assert_eq!(report.harness.skill_blocks, 1);
+        assert_eq!(report.harness.developer_blocks, 0);
+        assert_eq!(
+            report.harness.bytes_before - report.harness.bytes_after,
+            before - changed.len()
+        );
+        let metadata = receipt["harness"]["rewrite"].to_string();
+        assert!(metadata.len() < 128 && !metadata.contains("replace this"));
+        assert!(!normalize(&mut request).changed());
+    }
+}
+
+#[test]
+fn growing_short_prompts_and_project_only_blocks_are_reported_truthfully() {
+    let mut input = json!({"model":"m","system":"a","tools":[{"name":"TaskCreate"}]});
+    let report = normalize(&mut input);
+    assert_eq!(report.harness.bytes_before, 1);
+    assert!(report.harness.bytes_after > report.harness.bytes_before);
+    assert_eq!(report.harness.bytes_after, input["system"].as_str().expect("template").len());
+    let mut input = json!({"model":"m","tools":[{"name":"TaskCreate"}],"system":[
+        {"type":"text","text":"# CLAUDE.md\nProject only"},
+        {"type":"text","text":"Keep the second block"}]});
+    let original = input.clone();
+    assert_eq!(normalize(&mut input).harness.retained, Some("preserved"));
+    assert_eq!(input, original);
+}
+
+#[test]
+fn reported_clients_are_labels_and_cannot_grant_rewrite_permission() {
+    use http::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    for (ua, id, library) in [
+        ("google-genai-sdk/1, deepseek-harness/2 (example)", "dsh", "genai"),
+        ("python-httpx/1.0 (codex/0.3)", "", "httpx"),
+        ("@agentclientprotocol/codex-acp/1.0", "codex", ""),
+        ("Mozilla/5.0 (private (Codex/0.1)) opencode/1", "opencode", "browser"),
+        ("python-urllib/3.11", "", "urllib"),
+        ("claude-cli/2.1.332 (external, cli)", "claude-code", ""),
+    ] {
+        headers.insert("user-agent", HeaderValue::from_static(ua));
+        let hint = json!(super::client_hint(&headers));
+        assert_eq!(hint["id"].as_str().unwrap_or_default(), id);
+        assert_eq!(hint["library"].as_str().unwrap_or_default(), library);
+        assert!(!hint.to_string().contains("private"));
+    }
+    headers.insert("user-agent", HeaderValue::from_static("T3 Code/0.1"));
+    headers.insert("x-codex-window-id", HeaderValue::from_static("private-id"));
+    let hint = json!(super::client_hint(&headers));
+    assert_eq!(hint, json!({"id":"codex","host":"t3-code","source":"codex_turn"}));
+    headers.clear();
+    headers.insert("user-agent", HeaderValue::from_static("private-codex/1"));
+    assert!(super::client_hint(&headers).is_none());
+    headers.insert("user-agent", HeaderValue::from_static("python-urllib/3"));
+    headers.insert("x-title", HeaderValue::from_static("Cherry%20Studio"));
+    assert_eq!(json!(super::client_hint(&headers))["id"], "cherry-studio");
+    headers.insert("x-openrouter-title", HeaderValue::from_static("Claude Code"));
+    assert_eq!(json!(super::client_hint(&headers))["source"], "conflict");
+    headers.clear();
+    headers.insert("user-agent", HeaderValue::from_static("codex/1"));
+    headers.append("user-agent", HeaderValue::from_static("opencode/1"));
+    assert!(super::client_hint(&headers).is_none());
+    headers.insert("user-agent", HeaderValue::from_str(&"x".repeat(1025)).expect("header"));
+    assert!(super::client_hint(&headers).is_none());
 }

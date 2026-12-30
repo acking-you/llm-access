@@ -2,12 +2,15 @@
 //! agent, model, provider, protocol or instruction text counts as identity.
 #![forbid(unsafe_code)]
 
+mod client;
 mod detect;
 mod prompt;
 
 use std::collections::BTreeSet;
 
+pub use client::ClientHint;
 use detect::{DetectedHarness, Tool};
+pub use prompt::{render_template, Rewrite, SystemSlot};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -24,15 +27,25 @@ pub struct HarnessReport {
     pub id: &'static str,
     /// Evidence for the decision. Not a client-supplied label.
     pub reason: &'static str,
+    /// Optional, unauthenticated client or SDK evidence for operators only.
+    /// Independent of the tool decision, filtering, and rewrite permission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientHint>,
+    /// Version, original model and placement of an actual base replacement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<Rewrite>,
+    /// Why a recognized client kept its original first system slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retained: Option<&'static str>,
     /// Number of declarations inspected, before any provider conversion.
     pub tool_count: usize,
     /// Truncated SHA-256 of the sorted tool surface, for grouping unknown
     /// clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
-    /// Primary instruction slots actually shortened.
+    /// First system slots replaced (zero or one).
     pub base_blocks: usize,
-    /// Auxiliary instruction slots actually shortened.
+    /// Legacy counter for auxiliary slots. Developer instructions stay intact.
     pub developer_blocks: usize,
     /// Changed slots containing skill catalogs (can overlap the other counts).
     pub skill_blocks: usize,
@@ -47,6 +60,9 @@ impl Default for HarnessReport {
         Self {
             id: "unavailable",
             reason: "not_inspected",
+            client: None,
+            rewrite: None,
+            retained: None,
             tool_count: 0,
             signature: None,
             base_blocks: 0,
@@ -76,6 +92,7 @@ pub struct Analysis {
     known: Option<DetectedHarness>,
     remaining: usize,
     primary_seen: bool,
+    model: Option<String>,
 }
 
 impl Analysis {
@@ -86,6 +103,7 @@ impl Analysis {
             known: None,
             remaining: MAX_INSTRUCTION_BYTES,
             primary_seen: false,
+            model: None,
         };
         if !request.is_object() {
             return result;
@@ -118,18 +136,27 @@ impl Analysis {
                 result.known = Some(harness);
                 result.report.id = harness.id();
                 result.report.reason = "tool_signature";
+                result.report.retained = Some("no_system");
+                result.model = request.get("model").and_then(Value::as_str)
+                    .filter(|m| prompt::safe_model(m)).map(str::to_owned);
             },
             Err(reason) => result.report.reason = reason,
         }
         result
     }
 
-    /// Rewrite a system or developer text slot in protocol order. Never call
-    /// this on conversation, reasoning, tool result, or tool definition data.
-    pub fn rewrite(&mut self, text: &mut String) {
-        let Some(known) = self.known else { return };
+    /// Visit text in wire order. Only a leading system slot is eligible for
+    /// the fixed template. Never promote a developer slot, tool result or
+    /// later system update into that position.
+    pub fn rewrite(&mut self, text: &mut String, system: Option<SystemSlot>, part: Option<usize>) {
+        let (Some(known), Some(slot)) = (self.known, system) else { return };
+        if self.primary_seen {
+            return;
+        }
         let Some(remaining) = self.remaining.checked_sub(text.len()) else {
             self.remaining = 0;
+            self.primary_seen = true;
+            self.report.retained = Some("budget");
             return;
         };
         self.remaining = remaining;
@@ -137,26 +164,27 @@ impl Analysis {
         if raw.is_empty() {
             return;
         }
-        let primary = !self.primary_seen;
-        // Claude Code may put a standalone identity banner ahead of its real
-        // base.
-        if !(known == DetectedHarness::ClaudeCode
-            && raw.len() < 160
-            && (raw.starts_with("You are Claude Code")
-                || raw.starts_with("You are a Claude agent,")))
-        {
-            self.primary_seen = true;
-        }
-        let Some((replacement, base, skills)) = prompt::compact(known, raw, primary) else {
+        // A separate identity banner in Messages is transport metadata. It
+        // does not identify the client or consume the substantive slot.
+        if known == DetectedHarness::ClaudeCode && prompt::identity_banner(raw) {
             return;
-        };
-        self.report.base_blocks += usize::from(base);
-        self.report.developer_blocks += usize::from(!base);
-        self.report.skill_blocks += usize::from(skills);
-        self.report.bytes_before += raw.len();
-        self.report.bytes_after += replacement.len();
-        let start = text.len() - text.trim_start().len();
-        text.replace_range(start..start + raw.len(), &replacement);
+        }
+        self.primary_seen = true;
+        let before = raw.len();
+        let outer_whitespace = text.len() - before;
+        self.report.retained = Some(if self.model.is_some() { "preserved" } else { "no_model" });
+        let edit = prompt::apply(text, known, self.model.take(), slot, part);
+        if edit.base.is_none() && !edit.skills {
+            return;
+        }
+        if edit.base.is_some() {
+            self.report.retained = None;
+            self.report.base_blocks = 1;
+            self.report.rewrite = edit.base;
+        }
+        self.report.skill_blocks = usize::from(edit.skills);
+        self.report.bytes_before = before;
+        self.report.bytes_after = text.len() - outer_whitespace;
     }
 }
 

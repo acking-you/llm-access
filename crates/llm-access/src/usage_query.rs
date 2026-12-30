@@ -249,6 +249,8 @@ struct AdminUsageEventDetailView {
     event: AdminUsageEventView,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     payload_deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_prompt: Option<String>,
     request_headers_json: String,
     upstream_request: UsageUpstreamRequest,
     client_request_body_json: Option<llm_access_core::usage::UsageBody>,
@@ -596,6 +598,8 @@ fn detail_from_event(record: UsageEventInspection) -> AdminUsageEventDetailView 
     AdminUsageEventDetailView {
         event: AdminUsageEventView::from(&event),
         payload_deferred,
+        harness_prompt: event.routing_diagnostics_json.as_deref()
+            .and_then(llm_access_core::client_instructions::preview),
         request_headers_json: event.request_headers_json,
         upstream_request: event.upstream_request,
         client_request_body_json: event.client_request_body_json,
@@ -1036,12 +1040,19 @@ mod tests {
             UsageDetailView::Inspect
         ));
         assert!(query(json!({"view":"unknown"})).is_err());
+        let mut input = json!({"model":"client-model","system":"private body","tools":[{"name":"exec_command"}]});
+        let report = llm_access_core::client_instructions::normalize(&mut input);
+        let stored = json!({"route":"verified","harness":report.harness}).to_string();
+        assert!(!stored.contains("private body") && !stored.contains("Requested model:"));
         let mut event = llm_access_core::usage::UsageEvent {
             event_id: "request".into(),
-            routing_diagnostics_json: Some(r#"{"route":"verified"}"#.into()),
+            model:Some("different-fallback-model".into()),
+            routing_diagnostics_json: Some(stored.clone()),
             full_request_json: Some("x".repeat(UsageEventInspection::INLINE_BYTES).into()),
             ..Default::default()
         };
+        let summary = to_value(super::AdminUsageEventView::from(&event)).expect("summary");
+        assert!(summary.get("harness_prompt").is_none());
         let inline = UsageEventInspection::from_event(event.clone());
         assert!(!inline.payload_deferred && inline.event.full_request_json.is_some());
         event.response_body = Some("好".into());
@@ -1049,6 +1060,8 @@ mod tests {
             .expect("trace");
         assert_eq!(compact["id"], "request");
         assert_eq!(compact["payload_deferred"], true);
+        assert_eq!(compact["harness_prompt"], input["system"]);
+        assert_eq!(compact["routing_diagnostics_json"], stored);
         assert!(compact["full_request_json"].is_null() && compact["response_body"].is_null());
         let original = to_value(detail_from_event(UsageEventInspection {
             event,

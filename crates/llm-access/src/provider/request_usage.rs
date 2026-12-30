@@ -11,6 +11,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use llm_access_core::{
+    client_instructions::{client_hint, ClientHint, HarnessReport},
     provider::{ProtocolFamily, ProviderType},
     store::{AuthenticatedKey, ControlStore},
     usage::UsageEvent,
@@ -110,6 +111,7 @@ pub(super) struct RequestUsage {
     receipts: Receipts,
     pub id: String,
     recorded: AtomicBool,
+    client: Option<ClientHint>,
     method: Method,
     uri: Uri,
     started_at: std::time::Instant,
@@ -151,12 +153,22 @@ impl RequestUsage {
         })
     }
 
+    pub(super) fn from_request(request: &axum::http::Request<Body>) -> Arc<Self> {
+        Self::start(request.method().clone(), request.uri().clone(), client_hint(request.headers()))
+    }
+
+    #[cfg(test)]
     pub fn new(method: Method, uri: Uri) -> Arc<Self> {
+        Self::start(method, uri, None)
+    }
+
+    fn start(method: Method, uri: Uri, client: Option<ClientHint>) -> Arc<Self> {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
             receipts:Receipts::new(id.clone()),
             id,
             recorded: AtomicBool::new(false),
+            client,
             method,
             uri,
             started_at: std::time::Instant::now(),
@@ -201,6 +213,19 @@ impl RequestUsage {
             elapsed_ms,
         ));
     }
+    fn harness_receipt(&self) -> Value {
+        let default = HarnessReport::default();
+        let report = self
+            .instruction_normalization
+            .get()
+            .map_or(&default, |(_, normalization, _, _)| &normalization.harness);
+        let mut value = json!(report);
+        if let Some(client) = self.client.filter(|_| report.id != "internal") {
+            value["client"] = json!(client);
+        }
+        value
+    }
+
     fn annotate_instructions(&self, event: &mut UsageEvent) {
         let empty = (None, Default::default(), None, 0);
         let (original, report, image_pruning, elapsed_ms) =
@@ -212,7 +237,7 @@ impl RequestUsage {
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         diagnostics["client_instruction_normalization"] = json!(report);
-        diagnostics["harness"] = json!(report.harness);
+        diagnostics["harness"] = self.harness_receipt();
         if let Some(pruning) = image_pruning {
             diagnostics["kiro_image_pruning"] = json!(pruning);
         }
@@ -305,9 +330,7 @@ impl RequestUsage {
                 json!({
                     // This timer starts at ingress. Do not shift it again by
                     // the normalization duration as for a provider-owned clock.
-                    "harness": self.instruction_normalization.get()
-                        .map(|(_, report, _, _)| report.harness.clone())
-                        .unwrap_or_default(),
+                    "harness": self.harness_receipt(),
                     "timing_phases_ms": {
                         "usage_admission_wait": self.admission_wait_ms.load(Ordering::Acquire),
                     },
@@ -373,7 +396,7 @@ pub(crate) async fn middleware(
     {
         return next.run(request).await;
     }
-    let context = RequestUsage::new(request.method().clone(), request.uri().clone());
+    let context = RequestUsage::from_request(&request);
     let response = CURRENT.scope(context.clone(), next.run(request)).await;
     if !response.status().is_success() && response.status() != StatusCode::SWITCHING_PROTOCOLS {
         context

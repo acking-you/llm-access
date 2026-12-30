@@ -18,6 +18,7 @@ use axum::{
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use llm_access_core::{
+    client_instructions::{client_hint, HarnessReport},
     headers::{
         extract_client_ip_from_headers, resolve_request_url_from_headers, serialize_headers_json,
     },
@@ -208,7 +209,7 @@ async fn shared_policy_gate(
                             "harness": if internal {
                                 llm_access_core::client_instructions::HarnessReport::internal()
                             } else {
-                                llm_access_core::client_instructions::HarnessReport::default()
+                                HarnessReport { client: client_hint(request.headers()), ..Default::default() }
                             },
                             "timing_phases_ms": phase_ms,
                         })
@@ -581,6 +582,8 @@ async fn prepare_request(
     request: Request,
     internal: bool,
 ) -> Result<(Request, ManagedRequestContext), Response> {
+    let mut context = context;
+    let client = if internal { None } else { client_hint(request.headers()) };
     let path = request.uri().path().to_string();
     if !matches!(
         path.as_str(),
@@ -590,6 +593,11 @@ async fn prepare_request(
             | "/v1/responses/compact"
             | "/v1/decisions"
     ) {
+        context.request_metadata.client_instruction_normalization.harness = if internal {
+            HarnessReport::internal()
+        } else {
+            HarnessReport { client, ..Default::default() }
+        };
         return Ok((request, context));
     }
     let headers = request.headers().clone();
@@ -598,7 +606,6 @@ async fn prepare_request(
     let bytes = to_bytes(body, REQUEST_BODY_LIMIT)
         .await
         .map_err(|_| ManagedGatewayError::invalid_request("request body exceeds 64 MiB").into_response())?;
-    let mut context = context;
     let body_read_ms = elapsed_ms(body_read_started_at);
     context.request_metadata.timing.request_body_read_ms = Some(body_read_ms);
     context
@@ -622,6 +629,11 @@ async fn prepare_request(
             llm_access_core::client_instructions::normalize(&mut value)
         };
     }
+    context
+        .request_metadata
+        .client_instruction_normalization
+        .harness
+        .client = client;
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
         (path.starts_with("/v1/responses"))

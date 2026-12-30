@@ -1,6 +1,7 @@
 import { useConsoleLoad } from "../use-console-load";
 import { UsageReviewPath } from "../UsageReviewPath";
 import { HarnessBadge, UsageHarnessBar, UsageHarnessDetail } from "../UsageHarness";
+import { HarnessSummary } from "../UsageRewrite";
 import { harnessScope, readHarness, type HarnessScope } from "../usage-harness";
 import { contentChecks, reviewReceipts, reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
@@ -1615,7 +1616,7 @@ function UsageDetail(props: {
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
       {(!props.loading || diagnostics.harness != null) &&
-        <UsageHarnessDetail diagnostics={diagnostics} onScope={props.onHarness} />}
+        <UsageHarnessDetail key={text(detail.id)} diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
       {props.detail.payload_deferred === true && (
         <div className="usage-payload-status">
           <span role="status">
@@ -2179,6 +2180,7 @@ export function UsagePage() {
                     <tr key={text(row.id, String(index))} data-harness={info.id} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="客户端 / 时间">
                         <div className="harness-identity"><HarnessBadge info={info} />
+                          <HarnessSummary info={info} />
                           <strong className="usage-time">{formatTime(row.created_at)}</strong>
                           <span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span>
                         </div>

@@ -83,48 +83,54 @@ Model, provider, transport, client-supplied labels and prompt text do not
 identify the harness. Classification grants no permissions. Admission,
 moderation, rate limits and routing still apply.
 
-The detection rules and workspace contracts follow
+Tool signatures and supported Skill catalogs follow
 [Liftgate at 9e2626a9](https://github.com/acking-you/liftgate/tree/9e2626a92e1ac33403ca124a732f5ebc46d1f97b/crates/liftgate-types/src/harness_prompt).
-The gateway borrows the parsed JSON schemas and shares Liftgate's pinned
-prompt compactor. A positive match enables shortening of recognized built-in
-prologues and supported skill catalogs in system and developer text slots.
-The gateway leaves conversational messages, tool calls, tool results,
-tool definitions and separate project instructions intact. It preserves
-unlabelled additions outside recognized sections.
-Only tool declarations count as evidence. Tool calls or results in the
-catalog and conflicting nested declarations disable client-specific changes.
-Common billing metadata cleanup remains independent. The recorded sizes
-measure changed instruction text in UTF-8 bytes and do not measure billed
-tokens.
+A second, optional `client` label follows the separation of application,
+host and library in [Magpie's client attribution](https://github.com/yetone/magpie/blob/09a4072c5cc2a1b7127f05fde062f9d8ccdd0205/internal/usage/usage.go#L536).
+It reads bounded product headers, ignores comments in User-Agent and can
+identify an app following a generic SDK. For a Codex turn with a recognized
+host it records both names. Only allowlisted labels enter this receipt.
+These are self-reported hints. Even a familiar name leaves an unrecognized
+tool set in the unknown filter with no harness optimization.
 
-A positive identification alone cannot authorize changing a base prompt.
-`reviewed_template` checks the complete stable section before shortening it.
-A modified section or missing marker leaves the base untouched. A client
-update can therefore preserve the icon while showing no base savings.
-Surrounding text stays in place, including permissions, local paths and
-project rules. An unmatched client never reaches this check.
+A recognized profile uses a common, versioned template for the first
+substantive system text. No prompt match or product header is required.
+The gateway records the requested model from the original request before
+mapping or fallback. Invalid or missing model names disable base replacement.
+The template names that requested model and gives short instructions about
+tasks, project rules, permissions, available tools and verification.
 
-| Tested client | First line retained after the reviewed section |
-|---|---|
-| Codex CLI 0.180.0 | `# Tool Guidelines` |
-| Claude Code 2.1.332 | `# Executing actions with care` |
-| OpenCode 1.19.6 | `# Tool usage policy` |
-| Oh My Pi 19.8.16 | `# Tool Inventory` |
-| Pi 1.12.0 | `<docs>` |
-| DeepSeek Harness 0.4.0-rc.2 | `Track every background job` |
+- The eligible slot is top-level `system`, Responses `instructions` or a
+  leading system message in `messages` or `input`. An envelope uses the
+  inner request. Separate Claude Code identity banners, empty slots and
+  common billing metadata are handled before selecting the first text.
+- The gateway preserves subsequent blocks, developer messages, tool schemas,
+  conversation, tool calls and results. It also preserves labeled project
+  appendices in the first block, such as `# AGENTS.md`, `# CLAUDE.md` and
+  `<project-context>`. **Unlabelled custom text mixed into the replaced
+  prefix is replaced too.** Put custom policies in a separate instruction
+  or a clearly labeled project appendix. Common billing cleanup is unchanged.
+- Within that same slot, only supported Skill entries before the protected
+  appendix are eligible for compaction. Unknown or malformed entries remain
+  unchanged. Compaction must shorten the entry. A fixed base template can
+  increase a short prompt's length.
 
-DeepSeek Harness embeds the selected model near the opening. Only the
-static file guidance starting at `Check the [exit code:` is eligible.
-Both native tools and programmatic calls keep the model, tool entry point,
-job and untrusted-content rules, and any generated TypeScript declarations.
+For a replacement, `harness.rewrite` contains the template version, original
+model, original JSON pointer within the client request, and the before and
+after byte lengths of the replaced prefix. The outer `bytes_before` and
+`bytes_after` describe the affected text including any catalog changes,
+excluding unchanged outer whitespace. They measure UTF-8 bytes, not tokens
+or billing. `retained` explains skipped base replacements. Historic receipts
+without `rewrite` can show savings but cannot reconstruct the template.
 
-When updating a template, use a loopback fixture and an empty temporary
-client home. Compare the same prologue under different workspace paths,
-models and appended project instructions. Review the retained section and
-exclude runtime data. Store only the SHA-256 of the trimmed, LF-normalized
-static section before its boundary. Check that an edit within the prefix
-disables that replacement, appends survive and a second pass is unchanged.
-Do not save prompts or derive a template from Usage records.
+The list carries no rendered template or extra request body. The authenticated
+detail and inspection views render `harness_prompt` from a known version
+and original model, checking its recorded length. Preserve old renderers when
+adding versions. The console offers an explicit comparison only against the
+existing retained client body. Deferred payloads require a separate user
+action. The comparison parses at most 2,097,152 UTF-16 code units per candidate
+and previews the first 12,000 characters of the recorded system slot. No
+request payload is collected or fetched solely for this feature.
 
 | Filter | Meaning |
 |---|---|

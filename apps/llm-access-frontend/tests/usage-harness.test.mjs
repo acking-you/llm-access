@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
-import { harnessIds, harnessScope, readHarness, unknownSources } from "../src/console/usage-harness.ts";
+import { harnessIds, harnessScope, originalSlot, readHarness, replacedSpan, unknownSources } from "../src/console/usage-harness.ts";
 
 const signature = "0123456789abcdef01234567";
+
+test("highlight only the complete replaced UTF-8 prefix", () => {
+  const prefix = "工具🚀 task";
+  const full = "  " + prefix + "\r\n# AGENTS.md\nkeep";
+  assert.deepEqual(replacedSpan(full, Buffer.byteLength(prefix)), [2, 2 + prefix.length]);
+  assert.equal(replacedSpan(full, 8), undefined);
+  assert.equal(replacedSpan("x-anthropic-billing-header: marker\nbase", 4), undefined);
+  assert.equal(replacedSpan("x".repeat(12_100), 12_030), undefined);
+});
 
 test("client marks resolve locally and independently of route metadata", async () => {
   const recognized = harnessIds.filter(id => readHarness({ harness: { id } }).mark);
@@ -50,4 +59,49 @@ test("only anonymous unknown signatures and valid representative request IDs sup
   ] }), [{ signature, example: "usage:91", requests: 91, lastSeen: group.last_seen_ms, tools: 3 }]);
   assert.deepEqual(unknownSources({ events: [group] }), []);
   assert.equal(unknownSources({ unknown_harnesses: Array(500).fill(group) }).length, 64);
+});
+
+test("rewrites show actual growth and distinguish SDK evidence from verified tools", () => {
+  const replacement = { version: 1, model: "claude-opus-5-6[1m]", path: "/system/2/text", before: 20, after: 194 };
+  const report = { id: "codex", client: { source: "codex_turn", host: "t3-code", id: "codex" },
+    base_blocks: 1, bytes_before: 20, bytes_after: 194, rewrite: replacement };
+  const info = readHarness({ harness: report, effective_model: "grok-4.7" });
+  assert.deepEqual(info.rewrite, replacement);
+  assert.equal(info.saved, 0);
+  assert.equal(info.changed, true);
+  assert.equal(info.base, 1);
+  assert.equal(info.client.host, "T3 Code");
+  const hint = { source: "user_agent", id: "claude-code", library: "urllib" };
+  const unverified = readHarness({ harness: { ...report, id: "unknown", client: hint } });
+  assert.equal(unverified.client.name, "Claude Code");
+  assert.equal(unverified.client.library, "Python urllib");
+  assert.equal(unverified.id, "unknown");
+  assert.equal(unverified.rewrite, undefined);
+  assert.equal(unverified.changed, false);
+  assert.equal(readHarness({ harness: { id: "internal", client: hint } }).client, undefined);
+  assert.equal(readHarness({ harness: { id: "unknown", client: { ...hint, id: "private-agent" } } }).client.name, "");
+  for (const path of ["/api_key", "/messages/1/output", "/system/../auth", "__proto__", "/headers/authorization"]) {
+    assert.equal(readHarness({ harness: { ...report, rewrite: { ...replacement, path } } }).rewrite, undefined);
+    assert.equal(originalSlot({ full_request_json: '{"api_key":"private"}' }, path), undefined);
+  }
+});
+
+test("only the recorded client system block can be opened without a second payload", () => {
+  const body = JSON.stringify({system: [{text:"banner"}, {text:"old system"}, {text:"appendix"}]});
+  assert.equal(originalSlot({ client_request_body_json: body }, "/system/1/text"), "old system");
+  assert.equal(originalSlot({ upstream_request_body_json: body }, "/system/1/text"), undefined);
+  assert.equal(originalSlot({ full_request_json: "{" }, "/instructions"), undefined);
+  const message = JSON.stringify({type:"response.create",response:{input:[{role:"system",content:"original"}]}});
+  assert.equal(originalSlot({ full_request_json: message }, "/input/0/content"), "original");
+  for (const role of ["user", "developer", "assistant", "tool"]) {
+    const wrong = { messages: [{ role, content: "never" }] };
+    assert.equal(originalSlot({ full_request_json: JSON.stringify(wrong) }, "/messages/0/content"), undefined);
+  }
+  const parts = { messages: [{ role: "system", content: [
+    {type: "tool_result", text: "never"}, {type: "input_text", text: "yes"},
+  ]}] };
+  assert.equal(originalSlot({full_request_json: JSON.stringify(parts)}, "/messages/0/content/0/text"), undefined);
+  assert.equal(originalSlot({full_request_json: JSON.stringify(parts)}, "/messages/0/content/1/text"), "yes");
+  assert.equal(originalSlot({ full_request_json: '{"system":"' + "x".repeat(2 * 1024 * 1024) + '"}' }, "/system"), undefined);
+  assert.match(originalSlot({ full_request_json: JSON.stringify({ instructions: "x".repeat(13000) }) }, "/instructions"), /12,000/);
 });

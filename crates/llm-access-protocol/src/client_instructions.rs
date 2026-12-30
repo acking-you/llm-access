@@ -6,16 +6,29 @@
 //! reimplement these rules. Only tool declarations identify the caller.
 //! Conversation content, reasoning, tool calls and schemas are never rewritten.
 
-use llm_access_harness as harness;
-pub use llm_access_harness::HarnessReport;
+use llm_access_harness::{self as harness, SystemSlot};
+pub use llm_access_harness::{ClientHint, HarnessReport};
 #[cfg(test)]
 #[path = "client_instructions/tests.rs"]
 mod harness_tests;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Retain only bounded, known client labels. Duplicate or non-ASCII values
+/// cannot select a label. Never copy an arbitrary header into diagnostics.
+pub fn client_hint(headers: &http::HeaderMap) -> Option<ClientHint> {
+    ClientHint::read(|name| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?;
+        if values.next().is_some() || value.as_bytes().len() > 1024 {
+            return None;
+        }
+        value.to_str().ok()
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-/// Safe ingress diagnostics; contains no client content.
+/// Safe ingress diagnostics. Excludes prompts, tools and raw headers.
 pub struct Normalization {
     /// Number of recognized client billing metadata lines removed.
     pub stripped_client_billing_metadata_lines: usize,
@@ -30,6 +43,33 @@ impl Normalization {
     pub fn changed(&self) -> bool {
         self.stripped_client_billing_metadata_lines > 0 || self.harness.bytes_before > 0
     }
+}
+
+/// Recreate the exact model-specific template only for a detail read. Older
+/// records and future template versions intentionally have no preview.
+pub fn preview(diagnostics: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Record<'a> {
+        #[serde(borrow)]
+        harness: Attribution<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Attribution<'a> {
+        #[serde(borrow)]
+        rewrite: Receipt<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Receipt<'a> {
+        version: u8,
+        model: &'a str,
+        after: usize,
+    }
+    let receipt = serde_json::from_str::<Record<'_>>(diagnostics)
+        .ok()?
+        .harness
+        .rewrite;
+    harness::render_template(receipt.version, receipt.model)
+        .filter(|text| text.len() == receipt.after)
 }
 
 /// Accept the instruction locations in Messages, Chat Completions and
@@ -77,9 +117,11 @@ fn normalize_with_origin(request: &mut Value, internal: bool) -> Normalization {
 fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> usize {
     let Some(root) = request.as_object_mut() else { return 0 };
     let mut removed = 0;
-    for field in ["system", "instructions"] {
+    for (field, slot) in
+        [("system", SystemSlot::System), ("instructions", SystemSlot::Instructions)]
+    {
         if let Some(content) = root.get_mut(field) {
-            let (count, empty) = clean_content(content, analysis);
+            let (count, empty) = clean_content(content, analysis, Some(slot));
             removed += count;
             if empty {
                 root.remove(field);
@@ -88,16 +130,25 @@ fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> u
     }
     for field in ["messages", "input"] {
         if let Some(Value::Array(messages)) = root.get_mut(field) {
+            let mut index = 0;
+            let mut leading = true;
             messages.retain_mut(|message| {
-                if !matches!(
-                    message.get("role").and_then(Value::as_str),
-                    Some("system" | "developer")
-                ) || message.get("type").is_some_and(|kind| kind != "message")
+                let at = index;
+                index += 1;
+                let role = message.get("role").and_then(Value::as_str);
+                if !matches!(role, Some("system" | "developer"))
+                    || message.get("type").is_some_and(|kind| kind != "message")
                 {
+                    leading = false;
                     return true;
                 }
+                let slot = (leading && role == Some("system")).then_some(if field == "messages" {
+                    SystemSlot::Message(at)
+                } else {
+                    SystemSlot::Input(at)
+                });
                 let Some(content) = message.get_mut("content") else { return true };
-                let (count, empty) = clean_content(content, analysis);
+                let (count, empty) = clean_content(content, analysis, slot);
                 removed += count;
                 !empty
             });
@@ -106,16 +157,23 @@ fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> u
     removed
 }
 
-fn clean_content(content: &mut Value, analysis: &mut harness::Analysis) -> (usize, bool) {
+fn clean_content(
+    content: &mut Value,
+    analysis: &mut harness::Analysis,
+    system: Option<SystemSlot>,
+) -> (usize, bool) {
     match content {
         Value::String(text) => {
             let removed = clean_text(text);
-            analysis.rewrite(text);
+            analysis.rewrite(text, system, None);
             (removed, removed > 0 && text.trim().is_empty())
         },
         Value::Array(parts) => {
             let mut removed = 0;
+            let mut index = 0;
             parts.retain_mut(|part| {
+                let at = index;
+                index += 1;
                 if part
                     .get("type")
                     .is_some_and(|kind| kind != "text" && kind != "input_text")
@@ -124,7 +182,7 @@ fn clean_content(content: &mut Value, analysis: &mut harness::Analysis) -> (usiz
                 }
                 let Some(Value::String(text)) = part.get_mut("text") else { return true };
                 let count = clean_text(text);
-                analysis.rewrite(text);
+                analysis.rewrite(text, system, Some(at));
                 removed += count;
                 count == 0 || !text.trim().is_empty()
             });

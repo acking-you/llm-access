@@ -12,8 +12,9 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 2. The ingress adapters preserve the original request under the existing
    Usage retention policy. Before translating tools or selecting a fallback,
    `llm-access-harness` identifies the client from its original declarations.
-   The protocol adapter visits only system and developer instructions and
-   reports [attribution and compaction](usage-request-records.md#client-harnesses)
+   Only the first substantive system block is eligible for a common template
+   using the requested model. The protocol adapter reports
+   [attribution and compaction](usage-request-records.md#client-harnesses)
    once per request. `llm-access-kiro-responses` normalizes
    [Responses](services.md#kiro-responses-api) for the same instruction,
    image, tool and synchronous review rules as Messages. The public reply
