@@ -30,17 +30,29 @@ fn content_category(name: &str) -> bool {
 /// Untrusted user messages and tool results were already scanned at entry.
 /// Keep call arguments out of the global session-ban scope. A control-only
 /// hit cannot hide a following content keyword.
-pub(super) fn tool_hit(
+pub(super) struct ToolScan {
+    pub wire: Value,
+    pub calls: usize,
+    pub normalized: String,
+}
+
+pub(super) fn scan_tools(
     matcher: &ModerationMatcher,
     body: &[u8],
-) -> Result<Option<ModerationMatch>, &'static str> {
+) -> Result<ToolScan, &'static str> {
     let wire: Value = serde_json::from_slice(body).map_err(|_| "keyword_input_invalid")?;
     if !wire.is_object() || (wire.get("messages").is_none() && wire.get("input").is_none()) {
         return Err("keyword_input_invalid");
     }
+    let mut calls = 0;
     let mut text = String::new();
     let mut add = |item: &Value| {
-        if let Some(value) = item.get("arguments").or_else(|| item.get("input")) {
+        calls += 1;
+        // Never let an alternate argument spelling mask the real input.
+        for value in [item.get("arguments"), item.get("input")]
+            .into_iter()
+            .flatten()
+        {
             if let Some(value) = value.as_str() {
                 text.push_str(value);
             } else {
@@ -64,12 +76,28 @@ pub(super) fn tool_hit(
             }
         }
     }
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(matcher.find_accepted_with_categories(&matcher.normalize(&text), |_, categories, _, _| {
-        categories.is_empty() || categories.iter().any(|c| content_category(c))
-    }))
+    let normalized = if text.trim().is_empty() { String::new() } else { matcher.normalize(&text) };
+    Ok(ToolScan {
+        wire,
+        calls,
+        normalized,
+    })
+}
+
+/// Evaluate the entire normalized stream, including overlapping hits spanning
+/// the old/new boundary. A previously approved occurrence never masks a new
+/// one.
+pub(super) fn find(
+    matcher: &ModerationMatcher,
+    text: &str,
+    after: usize,
+    except: Option<&str>,
+) -> Option<ModerationMatch> {
+    matcher.find_accepted_with_categories(text, |word, categories, _, end| {
+        end > after
+            && Some(word) != except
+            && (categories.is_empty() || categories.iter().any(|c| content_category(c)))
+    })
 }
 
 pub(super) fn content_signals(
@@ -159,6 +187,13 @@ mod tests {
     use super::*;
     use crate::provider::structured_review::{parse_structured_decision, ReviewTranscript};
 
+    fn tool_hit(
+        matcher: &ModerationMatcher,
+        body: &[u8],
+    ) -> Result<Option<ModerationMatch>, &'static str> {
+        Ok(find(matcher, &scan_tools(matcher, body)?.normalized, 0, None))
+    }
+
     fn category(code: &str) -> ModerationCategory {
         ModerationCategory {
             code: code.into(),
@@ -187,6 +222,17 @@ mod tests {
             .expect("readable")
             .expect("content");
         assert_eq!(hit.keyword, "fixture evidence");
+        let repeated = matcher.normalize("fixture evidence fixture evidence");
+        let boundary = matcher.normalize("fixture evidence").len();
+        assert!(find(&matcher, &repeated, boundary, None).is_some());
+        assert!(find(&matcher, &repeated, repeated.len(), None).is_none());
+        assert!(find(
+            &matcher,
+            &repeated,
+            matcher.normalize("fixture evidence fixture").len(),
+            None
+        )
+        .is_some());
         assert!(content_signals(hit.clone(), vec![]).is_err());
         let signals = content_signals(hit, vec![category("cyber"), category("thinking_guard")])
             .expect("signals");

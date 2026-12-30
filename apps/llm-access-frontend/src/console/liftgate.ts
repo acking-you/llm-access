@@ -9,6 +9,8 @@ const explanations: Record<string, string> = {
   keyword_input_invalid: "无法完整检查内容",
   session_blocked: "会话已阻断",
   handoff_approved: "转发前内容审核通过",
+  handoff_reused: "已核验上轮工具结果归属",
+  review_expired: "原审核已过期",
   review_blocked: "内容审核拒绝",
   review_failed: "审核超时、异常或未完成",
   moderation_disabled: "未开启内容审核",
@@ -63,6 +65,9 @@ export function liftgateDecision(diagnostics: JsonObject, error?: unknown) {
   const clear = scoped && review.keyword_checked === true && review.matched === false
     && review.keyword_action === "allow" && review.review_attempted === false;
   const matched = scoped && review.matched === true;
+  const reused = matched && report.reason === "handoff_reused" && review.keyword_checked === true
+    && review.review_reused === true && review.review_attempted === false && review.review_completed === true
+    && review.review_outcome === "allow" && review.upstream_allowed === true;
   const scanMs = Number(review.keyword_scan_ms) + Number(review.tool_scan_ms || 0);
   const timing = (ms: number) => Number.isFinite(ms) && ms >= 0 ? ms > 0 ? ms.toLocaleString("zh-CN") + " ms" : "<1 ms" : "";
   const rationale = typeof review.review_rationale === "string" ? review.review_rationale : "";
@@ -70,14 +75,35 @@ export function liftgateDecision(diagnostics: JsonObject, error?: unknown) {
   const original = typeof report.requested_model === "string" ? report.requested_model : "";
   const mapped = typeof report.model === "string" ? report.model : "";
   const retry = Number(admission.retry_after_ms || 0);
+  const count = (n: unknown, unit: string) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString("zh-CN") + unit : "—";
+  const metrics = reused ? [
+    ["已核验历史", count(review.prior_messages, " 条")],
+    ["历史工具调用", count(review.prior_tool_calls, " 次")],
+    ["新增工具调用", count(review.new_tool_calls, " 次") + " · 未命中"],
+    ["本轮模型复核", "0 次"],
+    ["原审核模型", typeof review.review_model === "string" ? review.review_model : "—"],
+    ["距原审核", typeof review.review_age_ms === "number" ? count(Math.ceil(review.review_age_ms / 1000), " 秒") : "—"],
+  ] : null;
+  const validation = reused && typeof review.reuse_validation_ms === "number" && "复用校验 " + timing(review.reuse_validation_ms);
+  const summary = [
+    validation,
+    explanations[reason] || "未取得明确授权",
+    contentOnly && "仅内容审核",
+    scoped && review.keyword_checked === true && timing(scanMs) && ("规则扫描 " + timing(scanMs)),
+    report.rpm && ("共享上限 " + report.rpm + " 次 / 60 秒"),
+  ].filter(Boolean).join(" · ");
   const detail = [
+    validation,
     explanations[reason] || "未取得明确授权",
     failure && record(diagnostics.liftgate_failure).retryable === false && "本节点不再重试",
     contentOnly && "仅内容审核",
     scoped && review.keyword_checked === true && timing(scanMs) && ("规则扫描 " + timing(scanMs)),
     clear && "模型复核 0 次",
-    matched && (review.match_scope === "tool_call" ? "工具参数命中关键词" : "入口命中关键词"),
-    matched && timing(Number(review.review_latency_ms)) && ("模型复核 " + timing(Number(review.review_latency_ms))),
+    reused && ("历史 " + review.prior_messages + " 条 · 工具调用 " + review.prior_tool_calls + " 次"),
+    reused && ("新增 " + review.new_tool_calls + " 次工具调用未命中 · 本轮模型复核 0 次"),
+    reused && typeof review.review_age_ms === "number" && ("距原审核 " + Math.ceil(review.review_age_ms / 1000) + " 秒"),
+    matched && !reused && (review.match_scope === "tool_call" ? "工具参数命中关键词" : "入口命中关键词"),
+    matched && !reused && timing(Number(review.review_latency_ms)) && ("模型复核 " + timing(Number(review.review_latency_ms))),
     review.review_model && ("审核模型 " + review.review_model),
     review.review_failure_kind, review.review_risk_level,
     catalog.started === true && (catalog.updated ? "目录已更新" : "目录更新失败") + "（计入共享限额）",
@@ -86,9 +112,9 @@ export function liftgateDecision(diagnostics: JsonObject, error?: unknown) {
     retry > 0 && ("约 " + Math.ceil(retry / 1000) + " 秒后恢复"),
     !reviewUsageId && review.review_id && ("审核 ID " + review.review_id),
   ].filter(Boolean).join(" · ");
-  const label = failure ? "Liftgate · " + failure : allowed && clear ? "Liftgate · 规则通过" : allowed && matched ? "Liftgate · 复核通过" : allowed ? "Liftgate · 审核通过" : "Liftgate · 已跳过";
+  const label = failure ? "Liftgate · " + failure : allowed && reused ? "Liftgate · 沿用审核" : allowed && clear ? "Liftgate · 规则通过" : allowed && matched ? "Liftgate · 复核通过" : allowed ? "Liftgate · 审核通过" : "Liftgate · 已跳过";
   return { label, detail, allowed, failed: !!failure, limited: admission.allowed === false,
-    rationale, reviewUsageId, original, mapped, mapping };
+    rationale, reviewUsageId, reused, metrics, summary, original, mapped, mapping };
 }
 
 export function withLiftgate(steps: string[], enabled: boolean, model?: string) {

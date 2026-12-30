@@ -81,6 +81,7 @@ pub(super) fn record(
     event: &mut UsageEvent,
     last: &mut Value,
     usage: &str,
+    turn: &liftgate::Turn,
 ) {
     let diagnostics = &mut last["routing_diagnostics_json"];
     let fallback = &diagnostics["moderation_fallback"];
@@ -101,6 +102,7 @@ pub(super) fn record(
         "kiro"
     };
     let waiting = seen.expects_result();
+    let reply = seen.tool_reply();
     issuer.commit(seen, source, model, usage);
     if source != "liftgate" {
         return;
@@ -108,6 +110,17 @@ pub(super) fn record(
     let Some(receipt) = diagnostics.get_mut("liftgate_recovery") else {
         return;
     };
+    if receipt["receipt_verified"] == true
+        && receipt["usage_id"] == usage
+        && receipt["session_ref"].is_string()
+        && receipt["stage"] != "P3"
+        && (receipt["status"] == "waiting"
+            || (receipt["status"] == "running" && receipt["stream_finished"] == true))
+    {
+        if let Some(reply) = reply {
+            turn.seal_review(usage, reply);
+        }
+    }
     if receipt["receipt_verified"] == true
         && receipt["stream_finished"] == true
         && receipt["status"] == "running"

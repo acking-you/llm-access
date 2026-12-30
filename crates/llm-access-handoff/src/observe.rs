@@ -1,8 +1,10 @@
 //! Observe only the final, client-facing tool batch. Never persist raw
 //! requests, prompts, IDs, outputs or credentials. Handle split Anthropic input
 //! JSON and Responses object/done pairs with a bounded accumulator.
+mod reply;
 use std::collections::BTreeMap;
 
+pub use reply::ToolReply;
 use serde_json::Value;
 
 use super::{digest, safe_name};
@@ -65,6 +67,7 @@ struct Block {
 /// assessing the terminal event, transport status and any cancellations.
 #[derive(Default)]
 pub struct Observations {
+    reply: reply::Blocks,
     blocks: BTreeMap<u64, Block>,
     pub(super) issued: BTreeMap<String, Option<String>>,
     used: usize,
@@ -110,6 +113,7 @@ impl Observations {
         if self.invalid {
             return;
         }
+        self.reply.observe(v);
         match v["type"].as_str() {
             Some("message_start") => self.root(&v["message"]),
             Some("response.completed") => self.root(&v["response"]),
@@ -174,7 +178,15 @@ impl Observations {
     }
     /// A complete tool batch expects a matching client response.
     pub fn expects_result(&self) -> bool {
-        self.is_valid() && self.issued.values().any(Option::is_some)
+        self.tool_count() > 0
+    }
+
+    /// Number of distinct calls expected in the next complete results batch.
+    fn tool_count(&self) -> usize {
+        if !self.is_valid() {
+            return 0;
+        }
+        self.issued.values().filter(|entry| entry.is_some()).count()
     }
     pub(super) fn is_valid(&self) -> bool {
         !self.invalid && self.blocks.is_empty() && !self.issued.is_empty()

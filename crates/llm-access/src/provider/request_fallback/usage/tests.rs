@@ -42,6 +42,7 @@ fn fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
         previous_usage_event_id: None,
     };
     let collector = Arc::new(ChainStore {
+        liftgate:Default::default(),
         observed_tools: Mutex::default(),
         protocol_trace: Default::default(),
         inner: Arc::new(RequestUsageStore {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { ExternalLink, ShieldCheck } from "lucide-react";
 import { liftgateDecision } from "./liftgate";
 import { UsageRecovery } from "./UsageRecovery";
 import { familyLabel, sourceLabel } from "./model-families";
@@ -39,17 +40,29 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   const graph = asObject(diagnostics.fallback_graph);
   const mapping = handoff?.mapping;
   return <>
-    {handoff && <div className="usage-liftgate-review">
-      <p><Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill> {handoff.detail}</p>
-      {handoff.original && handoff.mapped && mapping && <p>
+    {handoff && <section className="usage-liftgate-review lg-rc" aria-label="Liftgate 内容审核">
+      <div className="lg-rc-head">
+        {handoff.reused && <ShieldCheck size={15} aria-hidden="true" />}
+        <Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill>
+        <span>{handoff.reused && handoff.allowed && !handoff.failed ? handoff.summary : handoff.detail}</span>
+      </div>
+      {handoff.metrics && <dl className="lg-rc-grid">
+        {handoff.metrics.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      </dl>}
+      {handoff.original && handoff.mapped && mapping && <div className="lg-rc-context">
         {handoff.allowed ? "准入模型" : "计划模型（未发送）"} · {familyLabel(text(mapping.family, ""))}
         {mapping.override ? " 自定义" : " 默认"} · <code>{handoff.original} → {handoff.mapped}</code>
         {" · " + sourceLabel(text(mapping.source, ""))}
-      </p>}
+      </div>}
       {handoff.rationale && <details><summary>查看审核理由</summary><p>{handoff.rationale}</p></details>}
       {handoff.reviewUsageId && handoff.reviewUsageId !== row.id &&
-        <button type="button" className="ghost" onClick={() => onOpenEvent(handoff.reviewUsageId)}>查看内容审核 Usage</button>}
-    </div>}
+        <div className="lg-rc-actions">
+          <button type="button" className="ghost" onClick={() => onOpenEvent(handoff.reviewUsageId)}>
+            <ExternalLink size={13} aria-hidden="true" />
+            {handoff.reused ? "查看原审核 Usage" : "查看内容审核 Usage"}
+          </button>
+        </div>}
+    </section>}
     <SolDecision diagnostics={diagnostics} />
     <UsageRecovery diagnostics={diagnostics} onOpenEvent={onOpenEvent} />
     {typeof graph.mapped_family === "string" && <p>系列映射 · {familyLabel(graph.mapped_family)} · <code>

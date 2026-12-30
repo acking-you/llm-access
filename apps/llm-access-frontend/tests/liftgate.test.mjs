@@ -72,6 +72,15 @@ test("Usage distinguishes a checked keyword miss, a real model review and a miss
   assert.equal(shown().label, "Liftgate · 复核通过");
   assert.match(shown().detail, /工具参数命中关键词 · 模型复核 620 ms/);
   assert.equal(shown().reviewUsageId, "review-1");
+  report.reason = "handoff_reused";
+  report.review = { ...review, matched: true, review_completed: true, review_reused: true, review_outcome: "allow",
+    review_usage_event_id: "review-1", review_model: "reviewer", upstream_allowed: true, prior_messages: 322,
+    prior_tool_calls: 122, new_tool_calls: 1, review_age_ms: 12_300 };
+  assert.equal(shown().label, "Liftgate · 沿用审核");
+  assert.equal(shown().reviewUsageId, "review-1");
+  assert.match(shown().detail, /历史 322 条 · 工具调用 122 次 · 新增 1 次工具调用未命中 · 本轮模型复核 0 次/);
+  assert.doesNotMatch(shown().detail, /入口命中|工具参数命中|模型复核 [0-9,]+ ms/);
+  assert.equal(liftgateDecision({ liftgate: report, liftgate_admission: { allowed: false, reason: "liftgate_rpm_exceeded" } }).allowed, false);
   const skipped = liftgateDecision({ liftgate: { ...report, approved: false, review: null, reason: "keyword_snapshot_stale" } });
   assert.equal(skipped.allowed, false);
   assert.match(skipped.detail, /词库刷新失败/);

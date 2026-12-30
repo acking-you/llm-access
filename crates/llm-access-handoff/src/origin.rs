@@ -345,17 +345,7 @@ impl Ledger {
         }
     }
 
-    /// Bind one approved physical attempt. Never trust a client assertion
-    /// about its prior provider, model, role or account.
-    pub async fn link(
-        &self,
-        key: &str,
-        headers: &HeaderMap,
-        body: &Value,
-        usage: &str,
-        model: &str,
-    ) -> crate::Link {
-        let mut c = Context::make(key, headers, body);
+    async fn resolve(&self, c: &mut Context) -> (&'static str, Option<Proof>) {
         let mut ids = c.ids.clone();
         if let Some(previous) = &c.previous {
             ids.push(previous.clone());
@@ -408,11 +398,49 @@ impl Ledger {
                 ownership = "mixed";
             }
         }
-        let trusted = source.filter(|_| ownership == "verified");
+        (ownership, source.filter(|_| ownership == "verified").cloned())
+    }
+
+    /// A previous model response is eligible for an incremental content
+    /// check only when the entire set of result IDs has matching, observed
+    /// arguments and a single Liftgate issuer. Never infer it from a header.
+    pub async fn verified_liftgate_parent(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+    ) -> Option<String> {
+        let mut c = Context::make(key, headers, body);
+        if c.invalid
+            || c.previous.is_some()
+            || c.ids.is_empty()
+            || c.ids.len() != c.signatures.len()
+            || c.ids.iter().any(|id| !c.signatures.contains_key(id))
+        {
+            return None;
+        }
+        let (_, parent) = self.resolve(&mut c).await;
+        parent.filter(|p| p.source == "liftgate").map(|p| p.usage)
+    }
+
+    /// Bind one approved physical attempt. Never trust a client assertion
+    /// about its prior provider, model, role or account.
+    pub async fn link(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        usage: &str,
+        model: &str,
+    ) -> crate::Link {
+        let mut c = Context::make(key, headers, body);
+        let empty = c.ids.is_empty() && c.previous.is_none();
+        let (ownership, origin) = self.resolve(&mut c).await;
+        let trusted = origin.as_ref();
         let data = json!({
             "id":uuid::Uuid::new_v4().simple().to_string(),"usage_id":usage,
             "scope":c.scope,"ownership":ownership,
-            "source":trusted.map_or(if ids.is_empty(){"client"}else{"unknown"},|p|p.source.as_str()),
+            "source":trusted.map_or(if empty{"client"}else{"unknown"},|p|p.source.as_str()),
             "source_model":trusted.and_then(|p|p.model.as_ref()),
             "source_usage_id":trusted.map(|p|&p.usage),
             "requested_model":if safe_name(model){model}else{"unknown"}

@@ -47,6 +47,30 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
         .await
         .commit(seen, "grok", Some("grok-4.7"), PRIOR);
     let body = history();
+    assert!(ledger
+        .verified_liftgate_parent("k", &h, &body)
+        .await
+        .is_none());
+    let native = Ledger::default();
+    let calls = partial();
+    let reply = calls.tool_reply().expect("streamed tool");
+    let parts = body["messages"][1]["content"].as_array().expect("calls");
+    assert!(reply.matches(parts, 1));
+    assert!(!reply.matches(parts, 2));
+    let mut extra = parts.clone();
+    extra.push(json!({"type":"text","text":"changed"}));
+    assert!(!reply.matches(&extra, 1));
+    native
+        .issuer("k", &h, &first)
+        .await
+        .commit(calls, "liftgate", Some(MODEL), PRIOR);
+    assert_eq!(
+        native
+            .verified_liftgate_parent("k", &h, &body)
+            .await
+            .as_deref(),
+        Some(PRIOR)
+    );
     let link = ledger.link("k", &h, &body, CURRENT, MODEL).await;
     assert_eq!(link.denial(), None);
     let pending = link.pending(MODEL, PROTOCOL);
@@ -73,6 +97,7 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
     for (key, request, h) in
         [("k", &changed, &h), ("other", &body, &h), ("k", &body, &project), ("k", &body, &session)]
     {
+        assert!(native.verified_liftgate_parent(key, h, request).await.is_none());
         let denied = ledger.link(key, h, request, CURRENT, MODEL).await;
         assert_eq!(denied.denial(), Some("scope_conflict"));
         assert!(denied.header().is_none());
@@ -320,4 +345,45 @@ async fn rolling_origins_reject_cross_process_collisions_even_on_local_hits() {
             .denial(),
         Some("scope_conflict")
     );
+}
+
+#[test]
+fn streamed_tool_reply_binds_order_text_and_summary_without_retainable_content() {
+    let mut seen = Observations::default();
+    for event in [
+        json!({"type":"message_start","message":{"id":"msg_1","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking."}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"opaque"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"工具"}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"一"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_one","name":"query","input":{}}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_two","name":"query","input":{}}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"message_stop"}),
+    ] {
+        seen.observe(&event);
+    }
+    let reply = seen.tool_reply().expect("complete tool batch");
+    let mut blocks = vec![
+        json!({"type":"thinking","thinking":"Checking.","signature":"opaque"}),
+        json!({"type":"text","text":"工具一"}),
+        json!({"type":"tool_use","id":"toolu_one","name":"query","input":{}}),
+        json!({"type":"tool_use","id":"toolu_two","name":"query","input":{}}),
+    ];
+    assert!(reply.matches(&blocks, 2));
+    assert!(!reply.matches(&blocks, 1));
+    assert!(!reply.matches(&blocks[1..], 2));
+    for (index, field) in [(0, "thinking"), (0, "signature"), (1, "text"), (2, "unknown")] {
+        let mut edited = blocks.clone();
+        edited[index][field] = json!("changed");
+        assert!(!reply.matches(&edited, 2));
+    }
+    blocks.swap(2, 3);
+    assert!(!reply.matches(&blocks, 2));
+    seen.observe(&json!({"type":"error"}));
+    assert!(seen.tool_reply().is_none());
 }

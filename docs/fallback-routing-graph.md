@@ -116,8 +116,29 @@ The handoff checks any extra generated tool arguments using the same
 matcher and allowlist. Only an in-scope hit can start a separate model
 review. Control-only categories such as prompt injection and Thinking
 Guard do not trigger this review. Global blocks remain authoritative.
-Usage distinguishes `keyword_clear`, `entry_approved` and `handoff_approved`
-and reports scanner and review latencies separately.
+Usage distinguishes `keyword_clear`, `entry_approved`, `handoff_approved`
+and `handoff_reused`. It reports scan and model latencies separately.
+
+A Messages tool continuation can carry forward an explicit allow for
+unchanged historical tool evidence. The gateway still runs the entry
+gate and scans the full argument stream, including overlapping keywords.
+Only a successful Liftgate reply with a verified waiting receipt can
+supply the next batch. The gateway checks the key and conversation,
+project, exact historical prefix, assistant blocks, tool IDs, arguments,
+complete textual results batch and current review rules. Only ephemeral
+cache markers on content blocks are ignored. A new occurrence of the
+same keyword also requires fresh review. Changed history, additional
+instructions, multiple distinct keywords, opaque results and Responses
+requests retain the full review path on a hit.
+
+The single-use record contains fingerprints and review references. At
+most 256 records live in memory for up to ten minutes from the original
+allow. A restart or concurrent branch without a record requires a fresh
+review on a hit. These records never grant admission to a model. The
+shared rolling limit and per-send checks still apply. For a reused
+decision, `review_reused` and `review_completed` are true,
+`review_attempted` is false and `review_usage_event_id` references the
+original review. No synthetic reviewer charge is added.
 
 Screening disabled, empty input, missing or stale rules, a policy change,
 a session ban, refusal, timeout or error prevents a protected send. The

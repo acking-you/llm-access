@@ -1,6 +1,7 @@
 //! Kiro content-policy adapter for the shared structured-review transport.
 
 mod handoff;
+pub(super) mod history;
 
 use handoff::HandoffContent;
 use llm_access_core::store::AuthenticatedKey;
@@ -431,6 +432,7 @@ pub(super) async fn review_protected_handoff(
     deps: &ProviderDispatchDeps,
     proof: ExplicitApproval,
     mut entry: Value,
+    check: &mut history::Check<'_>,
 ) -> (Option<ExplicitApproval>, &'static str, Value) {
     use std::time::{Duration, Instant};
 
@@ -463,17 +465,31 @@ pub(super) async fn review_protected_handoff(
         return (Some(proof), "entry_approved", entry);
     }
     let started = Instant::now();
-    let hit = handoff::tool_hit(&matcher, body);
-    report["tool_scan_ms"] = json!(started.elapsed().as_millis());
-    let hit = match hit {
-        Ok(None) => {
-            report["upstream_allowed"] = json!(true);
-            report["keyword_action"] = json!("allow");
-            return (Some(proof), "keyword_clear", report);
-        },
+    let tools = match handoff::scan_tools(&matcher, body) {
+        Ok(tools) => tools,
         Err(kind) => return failed(report, kind),
-        Ok(Some(hit)) => hit,
     };
+    let Some(first) = handoff::find(&matcher, &tools.normalized, 0, None) else {
+        report["tool_scan_ms"] = json!(started.elapsed().as_millis());
+        report["upstream_allowed"] = json!(true);
+        report["keyword_action"] = json!("allow");
+        return (Some(proof), "keyword_clear", report);
+    };
+    let mut candidate = check
+        .candidate(&key.key_id, tools.wire, &matcher, &tools.normalized, tools.calls)
+        .await;
+    let new_hit = candidate
+        .as_ref()
+        .and_then(history::Candidate::boundary)
+        .and_then(|offset| handoff::find(&matcher, &tools.normalized, offset, None));
+    let incremental = new_hit.is_none();
+    let hit = new_hit.unwrap_or(first);
+    // A single review signal cannot vouch for a different, co-located
+    // keyword or policy. Keep those histories on the full review path.
+    if handoff::find(&matcher, &tools.normalized, 0, Some(&hit.keyword)).is_some() {
+        candidate = None;
+    }
+    report["tool_scan_ms"] = json!(started.elapsed().as_millis());
     let started = Instant::now();
     let review_id = format!("liftgate-review-{}", uuid::Uuid::new_v4());
     report["review_id"] = json!(review_id);
@@ -481,10 +497,6 @@ pub(super) async fn review_protected_handoff(
     report["match_scope"] = json!("tool_call");
     report["matched_keyword"] = json!(hit.keyword);
     let review = async {
-        let transcript = ReviewTranscript::content(body, body);
-        if transcript.is_empty() {
-            return Err("review_empty_transcript");
-        }
         let config = deps.admin_config_store.get_admin_runtime_config().await
             .map_err(|_| "runtime_config_unavailable")?;
         let definitions = deps
@@ -495,19 +507,43 @@ pub(super) async fn review_protected_handoff(
         let signals = handoff::content_signals(hit, definitions)?;
         report["matched_categories"] = json!(signals.categories);
         report["review_category_count"] = json!(signals.category_definitions.len());
+        let reviewer = super::structured_review::resolve_review_key(&config, deps).await;
+        let rules = reviewer
+            .as_ref()
+            .ok()
+            .and_then(|key| history::Candidate::policy(key, &signals));
+        if incremental
+            && rules.is_some_and(|rules| {
+                candidate
+                    .as_mut()
+                    .is_some_and(|c| c.reuse(check, rules, &mut report))
+            })
+        {
+            return Ok(None);
+        }
+        let transcript = ReviewTranscript::content(body, body);
+        if transcript.is_empty() {
+            return Err("review_empty_transcript");
+        }
         report["review_attempted"] = json!(true);
-        let result = run_structured_review(
-            StructuredReviewRequest {
-                review_id: &review_id,
-                source_key: key,
-                transcript,
-                signals,
+        let result = match reviewer {
+            Ok(reviewer) => {
+                super::structured_review::run_with_reviewer(
+                    StructuredReviewRequest {
+                        review_id: &review_id,
+                        source_key: key,
+                        transcript,
+                        signals,
+                    },
+                    &HandoffContent,
+                    &config,
+                    deps,
+                    reviewer,
+                )
+                .await
             },
-            &HandoffContent,
-            &config,
-            deps,
-        )
-        .await;
+            Err(failure) => Err(failure),
+        };
         if let Err(failure) = &result {
             if failure.should_record_synthetic_usage {
                 record_synthetic_review_failure(
@@ -522,14 +558,20 @@ pub(super) async fn review_protected_handoff(
                 .await;
             }
         }
-        result.map_err(|failure| failure.kind)
+        result
+            .map(|decision| Some((decision, rules)))
+            .map_err(|failure| failure.kind)
     };
     let outcome = tokio::time::timeout(Duration::from_secs(30), review)
         .await
         .unwrap_or(Err("review_timeout"));
-    report["review_latency_ms"] = json!(started.elapsed().as_millis());
-    match outcome {
-        Ok(decision) => {
+    let reason = match outcome {
+        Ok(None) => {
+            report["reuse_validation_ms"] = json!(started.elapsed().as_millis());
+            "handoff_reused"
+        },
+        Ok(Some((decision, rules))) => {
+            report["review_latency_ms"] = json!(started.elapsed().as_millis());
             let allowed = decision.outcome == ContentOutcome::Allow;
             if let (Some(fields), Value::Object(details)) =
                 (report.as_object_mut(), HandoffContent.decision_diagnostics(&decision))
@@ -541,21 +583,25 @@ pub(super) async fn review_protected_handoff(
             report["review_model"] = json!(decision.route.model);
             report["review_usage_event_id"] = json!(decision.route.usage_event_id);
             report["review_pool"] = json!(decision.route.pool);
-            if allowed {
-                if let Err(kind)=proof.current(&deps.moderation_gate,&key.key_id) {
-                    report["upstream_allowed"]=json!(false);
-                    return failed(report,kind);
-                }
-                (Some(proof),"handoff_approved",report)
-            } else {
-                (None,"review_blocked",report)
+            if !allowed {
+                return (None, "review_blocked", report);
             }
+            if let (Some(candidate), Some(rules)) = (candidate, rules) {
+                let _ = candidate.reviewed(check, &matcher, rules, &report);
+            }
+            "handoff_approved"
         },
         Err(kind) => {
+            report["review_latency_ms"] = json!(started.elapsed().as_millis());
             report["review_failure_kind"] = json!(kind);
-            (None, "review_failed",report)
+            return (None, "review_failed", report);
         },
+    };
+    if let Err(kind) = proof.current(&deps.moderation_gate, &key.key_id) {
+        report["upstream_allowed"] = json!(false);
+        return failed(report, kind);
     }
+    (Some(proof), reason, report)
 }
 
 struct ReviewEvidence {

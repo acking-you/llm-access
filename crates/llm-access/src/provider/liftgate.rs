@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 
 use super::{
     content_review::{
-        apply_content_reviews, review_protected_handoff, ContentGate, ContentReviewInput,
+        apply_content_reviews, history, review_protected_handoff, ContentGate, ContentReviewInput,
         ExplicitApproval,
     },
     ProviderDispatchDeps,
@@ -64,6 +64,7 @@ pub(super) async fn with_catalog_fixture<F: std::future::Future>(
 }
 
 struct Service {
+    history: history::History,
     ledger: llm_access_handoff::Ledger,
     catalog: catalog::Catalog,
     client: reqwest::Client,
@@ -122,6 +123,7 @@ impl Service {
             .connect_timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            history:history::History::default(),
             ledger: llm_access_handoff::Ledger::default(),
             catalog: catalog::Catalog::default(),
             client,
@@ -255,6 +257,7 @@ pub(super) struct Turn(Arc<Mutex<TurnState>>);
 
 #[derive(Default)]
 struct TurnState {
+    pending: Option<history::Pending>,
     gate: Option<Screening>,
     entry: Option<ReviewedEntry>,
     visited: bool,
@@ -281,6 +284,13 @@ enum Screening {
 }
 
 impl Turn {
+    pub(super) fn seal_review(&self, usage: &str, reply: llm_access_handoff::ToolReply) {
+        let pending = self.0.lock().pending.take();
+        if let Some(pending) = pending {
+            pending.seal(usage, reply);
+        }
+    }
+
     pub(super) async fn review_entry(
         &self,
         screening: crate::moderation::ModerationScreening,
@@ -389,6 +399,7 @@ pub(super) struct Route {
 pub(super) struct Approved {
     pub(super) model: String,
     proof: ExplicitApproval,
+    review_deadline: Option<std::time::Instant>,
     gate: Arc<crate::moderation::ModerationGate>,
     service: Arc<Service>,
     limiter: Arc<GlobalRequestLimiter>,
@@ -400,6 +411,8 @@ impl Route {
         key: &AuthenticatedKey,
         body: &[u8],
         original_model: &str,
+        headers: &axum::http::HeaderMap,
+        endpoint: &str,
     ) -> Option<(Option<Approved>, Value)> {
         let screening = {
             let mut state = self.turn.0.lock();
@@ -409,9 +422,18 @@ impl Route {
             state.visited = true;
             state.gate.take()
         };
+        let mut check = history::Check {
+            history: &self.service.history,
+            headers,
+            ledger: &self.service.ledger,
+            endpoint,
+            pending: None,
+        };
         let (approval, reason, review) = match screening {
-            Some(Screening::Approved(token, report)) => review_protected_handoff(key,body,&self.reviewer,token,report).await,
-            Some(Screening::Unchecked)=>(None,"keyword_scan_incomplete",Value::Null),
+            Some(Screening::Approved(token, report)) => {
+                review_protected_handoff(key, body, &self.reviewer, token, report, &mut check).await
+            },
+            Some(Screening::Unchecked) => (None, "keyword_scan_incomplete", Value::Null),
             Some(Screening::Disabled) => (None, "moderation_disabled", Value::Null),
             Some(Screening::PolicyChanged) => (None, "policy_changed", Value::Null),
             None => (None, "unreviewed", Value::Null),
@@ -437,9 +459,14 @@ impl Route {
             report["approved"] = json!(false);
             return Some((None, report));
         }
+        let review_deadline = check.pending.as_ref().map(history::Pending::valid_until);
+        if approval.is_some() {
+            self.turn.0.lock().pending = check.pending;
+        }
         let allowed = approval.map(|proof| Approved {
             model,
             proof,
+            review_deadline,
             gate: Arc::clone(&self.reviewer.moderation_gate),
             service: self.service.clone(),
             limiter: self.limiter.clone(),
@@ -469,6 +496,12 @@ impl Approved {
         // A retry can outlive a policy reload or a session ban. Verify the
         // in-memory proof immediately before every physical send.
         let check = || {
+            if self
+                .review_deadline
+                .is_some_and(|until| std::time::Instant::now() >= until)
+            {
+                return Err(("review_expired", None));
+            }
             self.proof
                 .current(&self.gate, key)
                 .map_err(|code| (code, None))

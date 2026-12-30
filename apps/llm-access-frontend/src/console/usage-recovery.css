@@ -55,3 +55,12 @@
   .lg-rc .lg-rc-actions button.ghost { min-height: 36px; }
   .lg-rc .lg-rc-grid { font-size: 11px; overflow-wrap: anywhere; }
 }
+
+.console-usage-detail > .usage-liftgate-review { margin-inline: 16px; }
+.usage-liftgate-review.lg-rc .lg-rc-grid { padding-block: 10px; border-block: 1px solid var(--border); }
+.usage-liftgate-review.lg-rc .lg-rc-grid dd { font-size: 13px; }
+.usage-liftgate-review.lg-rc .lg-rc-head + .lg-rc-context { margin-top: 6px; }
+.usage-liftgate-review.lg-rc .lg-rc-actions .ghost { color: var(--primary); padding-inline: 0 6px; }
+@media (max-width: 640px) {
+  .console-usage-detail > .usage-liftgate-review { margin-inline: 12px; }
+}

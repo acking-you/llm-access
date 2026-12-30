@@ -330,6 +330,7 @@ async fn dispatch_proxy(
         (value.and_then(|v| v["model"].as_str().map(str::to_owned)), observed)
     };
     let journal = Arc::new(ChainStore {
+        liftgate: parts.extensions.get::<kiro::GraphAdmitted>().map(|entry| entry.liftgate.clone()).unwrap_or_default(),
         observed_tools: Mutex::new(observed_tools),
         protocol_trace: Default::default(),
         inner: deps.control_store.clone(),
@@ -364,7 +365,7 @@ async fn dispatch_proxy(
     deps.control_store = journal.clone();
     let mut automatic = AutomaticRequest {
         sol: None,
-        liftgate: parts.extensions.get::<kiro::GraphAdmitted>().map(|entry| entry.liftgate.clone()).unwrap_or_default(),
+        liftgate: journal.liftgate.clone(),
         protocol_trace: journal.protocol_trace.clone(),
         chain,
         trigger: "kiro_primary_error",
@@ -895,6 +896,7 @@ struct RelayFailure {
 /// Collect attempts in memory; persist one complete request after all provider
 /// finalizers release their references. Account costs remain attempt-scoped.
 struct ChainStore {
+    liftgate: super::liftgate::Turn,
     observed_tools: Mutex<Option<(llm_access_handoff::Issuer, llm_access_handoff::Observations)>>,
     protocol_trace: super::upstream_protocol::Trace,
     inner: Arc<dyn ControlStore>,

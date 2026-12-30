@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
 const id = "0f1e2d3c4b5a6987f0123456789abcde";
+const reused = "llm-usage-762dad45-4fb8-4f2a-a101-a40cde7425a9";
 const ping = "llm-usage-c489400a-a6ce-4b45-8cc7-8b79143517ef";
 const usage = "llm-usage-8b002a00-4748-409b-86b9-be7741e3fa21";
 const sol = "llm-usage-974cb308-0569-4b51-af9d-2daef8c229fd";
@@ -41,6 +42,17 @@ export function recoveryFixture() {
         assert.equal(url.searchParams.get("usage_id"), usage);
         return { ...fork, transfer: { ...fork.transfer, first_summary_ms: 4190, first_text_ms: 5030,
           text_source: "display", summary_source: "transcript" }, status: "completed", retired_ms: 1774321111211, unexpected_field: "never-print-this" };
+      }
+      if (url.pathname.endsWith("/usage/" + reused)) {
+        const model = "claude-opus-5-6";
+        const info = { liftgate_admission: { allowed: true }, liftgate: { provider: "liftgate-claude-code", approved: true,
+          reason: "handoff_reused", model, requested_model: model, rpm: 20, mapping: { family: "opus", source: "instance" },
+          review: { review_policy: "liftgate_keywords_v2", keyword_checked: true, keyword_scan_ms: 2, tool_scan_ms: 3,
+            matched: true, match_scope: "tool_call", review_reused: true, review_attempted: false, review_completed: true,
+            upstream_allowed: true, review_outcome: "allow", review_model: "gpt-5.6-sol", review_usage_event_id: sol,
+            prior_messages: 184, prior_tool_calls: 63, new_tool_calls: 2, review_age_ms: 25700 } } };
+        return { id: reused, key_name: "研发环境", provider_type: "kiro", status_code: 200, model,
+          request_method: "POST", request_url: "/v1/messages", routing_diagnostics_json: JSON.stringify(info) };
       }
       if (url.pathname.endsWith("/usage/" + sol)) {
         const model = "gpt-5.6-sol";
@@ -101,7 +113,18 @@ export function recoveryFixture() {
 
 export async function verifyRecovery(page, address, fixture, shot, mobile = false) {
   const before = fixture.count;
-  await page.goto(address + "/usage?usage_id=" + sol);
+  await page.goto(address + "/usage?usage_id=" + reused);
+  await page.getByText("Liftgate · 沿用审核", { exact: true }).first().waitFor();
+  const original = page.getByRole("button", { name: "查看原审核 Usage" }).first();
+  const carried = page.getByLabel("Liftgate 内容审核", { exact: true });
+  await carried.getByText("2 次 · 未命中", { exact: true }).waitFor();
+  await carried.getByText("0 次", { exact: true }).waitFor();
+  await carried.getByText("gpt-5.6-sol", { exact: true }).waitFor();
+  assert.equal(await carried.evaluate(el => [el, ...el.querySelectorAll("dl, dd, button")].every(e => e.scrollWidth <= e.clientWidth + 2)), true);
+  await original.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot(mobile ? "mobile-reused" : "reused");
+  await original.click();
+  await page.waitForURL(url => url.searchParams.get("usage_id") === sol);
   const terminal = page.getByLabel("Sol 末级回退", { exact: true });
   await terminal.getByText(/gpt-5.6-sol · 前序 HTTP 429/).waitFor();
   await terminal.getByText("池内可用 43 / 50 · 本 Key 可选 41").waitFor();

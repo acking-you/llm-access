@@ -198,7 +198,7 @@ pub(super) async fn before_grok(input: &mut ModerationFallbackInput) -> Option<H
     let route = input.liftgate.take()?;
     let original = input.original_model.as_deref().unwrap_or_default();
     let (approved, report) = route
-        .evaluate(&input.key, &input.client_body, original)
+        .evaluate(&input.key, &input.client_body, original,&input.request_headers,&input.endpoint)
         .await?;
     merge_routing_diagnostics_json(&mut input.usage_meta, &json!({"liftgate":report}).to_string());
     let approved = approved?;

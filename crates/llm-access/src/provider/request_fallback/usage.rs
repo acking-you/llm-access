@@ -465,7 +465,7 @@ impl ChainStore {
             if let (Some((issuer, seen)), Some(last)) =
                 (self.observed_tools.get_mut().take(), attempt_details.last_mut())
             {
-                handoff::record(issuer, seen, &mut event, last, &self.root.request_usage_event_id);
+                handoff::record(issuer, seen, &mut event, last, &self.root.request_usage_event_id,&self.liftgate);
             }
         }
         let original_outcome = event.status_code;

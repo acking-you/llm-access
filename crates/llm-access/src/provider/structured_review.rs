@@ -301,8 +301,20 @@ pub(super) async fn run_structured_review<P: StructuredReviewPolicy>(
     config: &AdminRuntimeConfig,
     deps: &ProviderDispatchDeps,
 ) -> Result<P::Decision, ReviewFailure> {
-    let kind = policy.kind();
     let review_key = resolve_review_key(config, deps).await?;
+    run_with_reviewer(review, policy, config, deps, review_key).await
+}
+
+/// The caller can bind a content decision to the same current reviewer policy
+/// it examined, without a second, potentially inconsistent credential lookup.
+pub(super) async fn run_with_reviewer<P: StructuredReviewPolicy>(
+    review: StructuredReviewRequest<'_>,
+    policy: &P,
+    config: &AdminRuntimeConfig,
+    deps: &ProviderDispatchDeps,
+    review_key: AuthenticatedKey,
+) -> Result<P::Decision, ReviewFailure> {
+    let kind = policy.kind();
     let review_evidence = review.evidence();
     let mut opencode_attempt = None;
     let mut review_permit = None;

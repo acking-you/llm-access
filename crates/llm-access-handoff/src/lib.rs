@@ -5,7 +5,7 @@ mod origin;
 
 use http::HeaderValue;
 pub use llm_access_valkey::RequestCacheConfig;
-pub use observe::Observations;
+pub use observe::{Observations, ToolReply};
 pub use origin::{Issuer, Ledger};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -1,6 +1,7 @@
 //! End-to-end checks using only local Kiro control-plane, model and managed
 //! peers.
 
+mod history;
 mod sol;
 
 use serde_json::Value;
