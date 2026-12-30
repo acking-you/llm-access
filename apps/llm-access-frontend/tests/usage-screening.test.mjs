@@ -40,6 +40,33 @@ test("keyword misses and confirmed or unmarked prior bans keep distinct provenan
   assert.equal(scan({ state: "clear" }), undefined);
 });
 
+test("a late decision replaces only its own unfinished keyword scan", () => {
+  const root = {
+    request_chain: { attempts: [{ routing_diagnostics_json: { content_screening: screen } }] },
+    content_review: decision,
+  };
+  const proof = contentChecks(root);
+  assert.equal(proof.length, 1);
+  assert.equal(proof[0].tone, "success");
+  assert.equal(proof[0].scanMs, 0);
+  assert.equal(proof[0].reviewMs, 15);
+  const other = contentChecks({ ...root, content_review: { ...decision, review_id: "other" } });
+  assert.deepEqual(other.map(item => item.tone), ["warning", "success"]);
+  assert.equal(other[1].scanMs, undefined);
+  const failed = { ...decision, review_completed: false, review_failure_kind: "timeout" };
+  const attempt = { routing_diagnostics_json: { content_screening: screen, content_review: failed } };
+  assert.equal(contentChecks({ ...root, request_chain: { attempts: [attempt] } })[0].tone, "warning");
+});
+
+test("an entry miss cannot hide a separate node review", () => {
+  const clear = { state: "clear", matched: false, keyword_checked: true, keyword_scan_ms: 2 };
+  const checks = contentChecks({ content_screening: clear, content_review: decision });
+  assert.deepEqual(checks.map(item => item.tone), ["neutral", "success"]);
+  assert.equal(checks[0].scanMs, 2);
+  assert.equal(checks[1].reviewMs, 15);
+  assert.equal(checks[1].scanMs, undefined);
+});
+
 test("duplicate verdicts across retries collapse, while receipt and parent remain addressable", () => {
   const reused = { ...decision, reused_for_attempt: true };
   const attempt = data => ({ routing_diagnostics_json: { content_screening: screen, content_review: data } });

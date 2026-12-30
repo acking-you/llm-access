@@ -38,7 +38,9 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
     {validation.rejected_before_generation === true && <p>
       <Pill tone={next?.status_code === 200 ? "info" : "warning"}>输入校验拒绝 · HTTP 400</Pill>{" "}
       {next ? "已换号 · HTTP " + text(next.status_code) : "未发起第二次请求"}
-      {" · "}拒绝尝试的估算输入 {text(validation.input_estimate)} Token 未计入用量
+      {" · "}{typeof validation.input_estimate === "number"
+        ? `被拒请求的预估输入（${validation.input_estimate.toLocaleString("zh-CN")} Token）未计入用量`
+        : "被拒请求的预估输入未计入用量"}
     </p>}
   </section>;
 }

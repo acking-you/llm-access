@@ -52,6 +52,7 @@ type Check = {
   model: string;
   review: string;
   reused: boolean;
+  awaitingDecision?: boolean;
   scanMs?: number;
   reviewMs?: number;
 };
@@ -75,11 +76,12 @@ function contentCheck(source: JsonObject): Check | null {
     tone: "neutral", note: "此处仅反映入口，节点审核单独记录",
   };
   if (scan.state === "clear" && scan.keyword_checked === true && scan.matched === false) return {
-    ...base, label: "入口关键词未命中", note: "无需调用内容审核模型", tone: "neutral",
+    ...base, label: "入口关键词未命中", note: "入口无需调用内容审核模型", tone: "neutral",
   };
   if (scan.state !== "matched" && decision.matched !== true) return null;
   if (review && scan.review_id && scan.review_id !== decision.review_id) return {
-    ...base, label: "关键词命中 · 缺少对应结论", note: "未找到同一审核 ID 的结构化判定", tone: "warning",
+    ...base, awaitingDecision: !decision.review_id, label: "关键词命中 · 缺少对应结论",
+    note: "未找到同一审核 ID 的结构化判定", tone: "warning",
   };
   const timing = ms(decision.review_latency_ms);
   const model = value(decision.review_model);
@@ -89,7 +91,8 @@ function contentCheck(source: JsonObject): Check | null {
   const known = { ...base, model, reused, reviewMs: reused ? undefined : timing };
   if (failure || decision.review_completed === false || decision.review_attempted === false ||
       !["allow", "block"].includes(action) || (!decision.review_attempted && !decision.review_usage_event_id)) return {
-    ...known, label: failure ? "关键词命中 · 复核失败" : "关键词命中 · 未确认复核",
+    ...known, awaitingDecision: !failure && decision.review_completed !== false && decision.review_attempted !== false,
+    label: failure ? "关键词命中 · 复核失败" : "关键词命中 · 未确认复核",
     note: failure || "缺少有效的模型判定，不能据此认定违规", tone: "warning",
   };
   if (decision.review_policy_changed === true) return {
@@ -107,12 +110,28 @@ export function contentChecks(root: JsonObject): Check[] {
   const attempts = object(root.request_chain).attempts;
   const sources = Array.isArray(attempts) ? attempts.map(a => object(object(a).routing_diagnostics_json)) : [];
   const results = new Map<string, Check>();
-  for (const source of [...sources, root]) {
+  const add = (source: JsonObject) => {
     const check = contentCheck(source);
-    if (!check) continue;
+    if (!check) return;
     const key = check.review || check.label;
     const old = results.get(key);
-    if (!old || (old.reused && !check.reused)) results.set(key, check);
+    // A streamed attempt may carry the scan while only the owner carries
+    // the completed decision. Correlate by the exact signal in this request.
+    if (!old || (old.awaitingDecision && !check.awaitingDecision) ||
+        (old.reused && !check.reused && !check.awaitingDecision)) {
+      results.set(key, { ...check, scanMs: check.scanMs ?? old?.scanMs });
+    }
+  };
+  for (const source of [...sources, root]) {
+    const scan = object(source.content_screening);
+    const decision = object(source.content_review);
+    if (["clear", "disabled", "inactive"].includes(value(scan.state)) && decision.matched === true) {
+      // A node with independent policy can still review after an entry miss.
+      add({ content_screening: scan });
+      add({ content_review: decision });
+    } else {
+      add(source);
+    }
   }
   return [...results.values()];
 }

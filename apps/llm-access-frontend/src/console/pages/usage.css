@@ -6,7 +6,12 @@
   display: grid;
   gap: 10px;
   min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-field, 6px);
+  background: var(--surface-sunk);
   font-size: 13px;
+  line-height: 1.5;
   overflow-wrap: anywhere;
 }
 
@@ -24,7 +29,12 @@
 }
 
 .console-screening-check small {
-  color: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+.console-screening-check button {
+  color: var(--primary);
 }
 
 .console-screening summary {
@@ -41,7 +51,18 @@
 
 @media (max-width: 620px) {
   .console-screening-check small {
+    margin-inline-start: 0;
     flex-basis: 100%;
+  }
+
+  .console-screening details .console-screening-check {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    column-gap: 6px;
+  }
+
+  .console-screening-check button {
+    padding-inline: 4px;
   }
 }
 
