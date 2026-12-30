@@ -103,11 +103,18 @@ impl Peers {
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
                 inputs.lock().expect("review input").push(body.to_string());
-                if path == "/v1/responses"
+                if matches!(path.as_str(), "/v1/responses" | "/generateAssistantResponse")
                     && (matches!(verdict, Verdict::RejectAlways | Verdict::RejectParameter)
                         || (matches!(verdict, Verdict::RejectOnce) && calls.lock().expect("calls").len() == 1))
                 {
                     let param = matches!(verdict, Verdict::RejectParameter).then_some("tools[0]");
+                    if path == "/generateAssistantResponse" {
+                        let mut error = json!({"message":"Improperly formed request.","reason":"REQUEST_BODY_INVALID"});
+                        if let Some(param) = param {
+                            error["param"] = json!(param);
+                        }
+                        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+                    }
                     return (StatusCode::BAD_REQUEST, Json(json!({"error":{
                         "code":"kiro:request_body_invalid", "type":"invalid_request",
                         "param":param, "message":"Improperly formed request."

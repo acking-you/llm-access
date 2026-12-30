@@ -85,6 +85,12 @@ async fn sol_validation_recovers_only_a_paired_continuation_and_charges_once() {
     let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for responses in [true, false] {
+        verify_sol_validation(responses).await;
+    }
+}
+
+async fn verify_sol_validation(responses: bool) {
     for (verdict, stream, paired, expected, success) in [
         (Verdict::RejectOnce, true, true, 2, true),
         (Verdict::RejectOnce, false, true, 2, true),
@@ -92,7 +98,7 @@ async fn sol_validation_recovers_only_a_paired_continuation_and_charges_once() {
         (Verdict::RejectOnce, false, false, 1, false),
         (Verdict::RejectParameter, true, true, 1, false),
     ] {
-        let peers = Peers::start(true, false, verdict).await;
+        let peers = Peers::start(responses, false, verdict).await;
         let mut setup = business(&peers, Entry::KiroOnly, false).await;
         let routes = ["kiro-a", "kiro-b", "kiro-c"].map(|id| {
             let mut route = static_kiro_route();
@@ -141,22 +147,31 @@ async fn sol_validation_recovers_only_a_paired_continuation_and_charges_once() {
         assert_eq!(sends.len(), expected, "{verdict:?} {status} {body} {diag}");
         assert_eq!(peers.calls.lock().expect("calls").len(), expected);
         assert_eq!(sends[0]["status_code"], 400);
+        let protocol = if responses { "kiro_responses" } else { "kiro_generate" };
+        assert!(sends.iter().all(|send| send["protocol"] == protocol));
         if expected == 2 {
             assert_ne!(sends[0]["account_name"], sends[1]["account_name"]);
             assert_eq!(diag["sol_validation"]["alternate_requested"], true);
             let sent = peers.review_inputs.lock().expect("inputs");
-            let input =
-                |i: usize| serde_json::from_str::<Value>(&sent[i]).expect("wire")["input"].clone();
-            assert_eq!(input(0), input(1), "never rewrite the original history");
-            assert_eq!(
-                input(1)
-                    .as_array()
-                    .expect("items")
-                    .iter()
-                    .filter(|item| item["type"] == "function_call_output")
-                    .count(),
-                1
-            );
+            let wire = |i: usize| serde_json::from_str::<Value>(&sent[i]).expect("wire");
+            let (first, second) = (wire(0), wire(1));
+            if responses {
+                assert_eq!(first["input"], second["input"]);
+                assert_eq!(
+                    second["input"].as_array().expect("items").iter()
+                        .filter(|item| item["type"] == "function_call_output").count(),
+                    1
+                );
+            } else {
+                let first = &first["conversationState"];
+                let second = &second["conversationState"];
+                assert_eq!(first["history"], second["history"]);
+                assert_eq!(first["currentMessage"], second["currentMessage"]);
+                let results = second.pointer("/currentMessage/userInputMessage/userInputMessageContext/toolResults")
+                    .and_then(Value::as_array).expect("Generate tool outputs");
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["toolUseId"], "call_x");
+            }
         }
         if success {
             assert!(status.is_success() && body.contains("Sol fixture answer"), "{status} {body}");

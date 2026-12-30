@@ -185,6 +185,13 @@ pub(super) fn key_entry_from_kiro_snapshot(
             stream_idle_timeout_ms: snapshot.stream_idle_timeout_ms,
             rate_limit_cooldown_seconds: snapshot.rate_limit_cooldown_seconds,
             moderation_enabled: snapshot.moderation_enabled,
+            // These key-wide settings live inside the authenticated part of
+            // the snapshot. A lazy fill must agree with Postgres hydration.
+            moderation_fallback_enabled: snapshot.key.moderation_fallback_enabled,
+            fallback: snapshot.key.fallback,
+            cursor_cache_hit_rate_bps: snapshot.key.cursor_cache_hit_rate_bps,
+            reasoning_effort: snapshot.key.reasoning_effort,
+            reasoning_mode: snapshot.key.reasoning_mode,
             request_validation_enabled: snapshot.request_validation_enabled,
             cache_estimation_enabled: snapshot.cache_estimation_enabled,
             zero_cache_debug_enabled: snapshot.zero_cache_debug_enabled,
@@ -216,7 +223,6 @@ pub(super) fn key_entry_from_kiro_snapshot(
             status_refresh_interval_seconds: snapshot.status_refresh_interval_seconds,
             anthropic_upstream_pool_mode: snapshot.anthropic_upstream_pool_mode,
             model_channel_preferences: snapshot.model_channel_preferences,
-            ..KeyRoutePolicy::default()
         },
     }
 }
@@ -412,5 +418,67 @@ pub(super) fn layer_sample(
         keys_tried,
         keys_hit,
         rows,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valkey_lazy_fill_preserves_the_entire_authenticated_route() {
+        let mut entry = KeyDispatchEntry {
+            key_id: "fixture".into(),
+            key_name: "fixture".into(),
+            key_hash: "fixture".into(),
+            provider_type: "kiro".into(),
+            protocol_family: "anthropic".into(),
+            status: "active".into(),
+            quota_billable_limit: 800,
+            billable_tokens_used: 17,
+            full_request_logging_enabled: false,
+            kiro_thinking_guard_enabled: true,
+            kiro_context_compaction_enabled: true,
+            kiro_claude_auto_approve_enabled: false,
+            kiro_image_pruning_enabled: true,
+            kiro_low_load_routing_enabled: true,
+            route_strategy: "auto".into(),
+            account_group_id: None,
+            selected_account_names: vec!["fixture-account".into()],
+            uses_default_account_pool: true,
+            key_updated_at_ms: 1234,
+            apply_seq: 0,
+            policy: KeyRoutePolicy {
+                moderation_enabled: true,
+                moderation_fallback_enabled: true,
+                thinking_guard_enabled: true,
+                request_max_concurrency: Some(2),
+                cursor_cache_hit_rate_bps: 1357,
+                reasoning_mode: core_store::KeyReasoningMode::Cap,
+                reasoning_effort: core_store::KeyReasoningEffort::High,
+                ..KeyRoutePolicy::default()
+            },
+        };
+        for settings in [
+            serde_json::json!({"sol_pool_fallback":true,"first_output_timeout_seconds":17}),
+            serde_json::json!({"enabled":true,"sol_pool_fallback":true,"targets":[],
+            "graph":{"entry":"stage","stages":[{"id":"stage","name":"only","nodes":[{
+                "id":"n","name":"managed","provider_type":"cursor","models":[{"model":"*"}],
+                "policy":{"allow_moderation_fallback":true,"allow_thinking_guard_fallback":true}
+            }]}]}}),
+            serde_json::json!({"enabled":true,"sol_pool_fallback":false}),
+        ] {
+            let fallback: core_store::FallbackConfig =
+                serde_json::from_value(settings).expect("fixture");
+            entry.policy.fallback = fallback.normalize().expect("valid fixture policy");
+            let expected = kiro_snapshot_from_entry(&entry, 7);
+            let bytes = serde_json::to_vec(&expected).expect("mirror");
+            let restored = key_entry_from_kiro_snapshot(
+                serde_json::from_slice(&bytes).expect("read snapshot"),
+                &entry.key_hash,
+            );
+            assert_eq!(authenticated_key_from_entry(&restored), expected.key);
+            assert_eq!(kiro_snapshot_from_entry(&restored, 7), expected);
+        }
     }
 }

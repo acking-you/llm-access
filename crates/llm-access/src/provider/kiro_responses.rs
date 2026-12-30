@@ -120,7 +120,7 @@ pub(super) async fn normalize_error(
     Ok(reqwest::Response::from(adapted))
 }
 
-/// An HTTP rejection from CreateResponse, before a turn or any client output.
+/// A protocol-specific HTTP rejection before a turn or any client output.
 /// A plain 400, a parameter error, policy decision or a failure inside an
 /// accepted stream is not this condition. Do not infer a signature failure.
 pub(super) fn sol_input_rejected(
@@ -131,9 +131,33 @@ pub(super) fn sol_input_rejected(
         && matches!(failure.kind, super::kiro_error::KiroRouteFailureKind::Fatal)
         && failure.runtime_failure.is_none()
         && !failure.auth_refresh_failure
-        && request.plan().protocol == Protocol::Responses
         && request.plan().conversation.model == super::review_pool::SOL_MODEL
-        && bedrock_input_rejected(&failure.body)
+        && match request.plan().protocol {
+            Protocol::Responses => bedrock_input_rejected(&failure.body),
+            Protocol::Generate => generate_input_rejected(&failure.body),
+        }
+}
+
+/// Generate returns a bare pair, without a CreateResponse error code. Require
+/// that exact object. A receipt, parameter, duplicate or unknown field makes
+/// the result ambiguous, so it must not change billing or permit a retry.
+fn generate_input_rejected(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Rejection<'a> {
+        reason: &'a str,
+        message: &'a str,
+    }
+
+    body.len() <= 512
+        && body.trim_ascii_start().starts_with(b"{")
+        && matches!(
+            serde_json::from_slice::<Rejection<'_>>(body),
+            Ok(Rejection {
+                reason: "REQUEST_BODY_INVALID",
+                message: "Improperly formed request.",
+            })
+        )
 }
 
 fn bedrock_input_rejected(body: &[u8]) -> bool {
@@ -188,6 +212,28 @@ pub(super) fn paired_continuation(turn: &llm_access_kiro::canonical::Conversatio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generate_rejection_is_exact_and_distinct_from_create_response() {
+        let valid = br#" {"message":"Improperly formed request.","reason":"REQUEST_BODY_INVALID"}"#;
+        assert!(generate_input_rejected(valid));
+        assert!(!bedrock_input_rejected(valid));
+        for field in ["usage", "error", "param", "createResponseError", "__type", "details"] {
+            let mut body: serde_json::Value = serde_json::from_slice(valid).expect("fixture");
+            body[field] = serde_json::json!({"input_tokens":32});
+            assert!(!generate_input_rejected(body.to_string().as_bytes()));
+        }
+        for invalid in [
+            "Improperly formed request.",
+            r#"{"message":"Improperly formed request.","reason":"CONTENT_FILTER"}"#,
+            r#"{"reason":"REQUEST_BODY_INVALID","message":"Invalid tools[0]"}"#,
+            r#"{"reason":"LIMIT","message":"Improperly formed request.","reason":"REQUEST_BODY_INVALID"}"#,
+            r#"["REQUEST_BODY_INVALID","Improperly formed request."]"#,
+        ] {
+            assert!(!generate_input_rejected(invalid.as_bytes()));
+        }
+        assert!(!generate_input_rejected(&[&[b' '; 512][..], valid].concat()));
+    }
 
     #[test]
     fn sol_rejection_requires_the_specific_unparameterized_envelope() {
