@@ -13,8 +13,8 @@ use llm_access_core::{
     store::{
         native::{UsageAnalyticsStore, UsageEventSink},
         KiroLatencyRankingQuery, KiroLatencyRankingSnapshot, ProxyTrafficQuery,
-        ProxyTrafficSnapshot, UsageChartPoint, UsageEventPage, UsageEventQuery, UsageFilterOptions,
-        UsageMetricsQuery, UsageMetricsSnapshot,
+        ProxyTrafficSnapshot, UsageChartPoint, UsageEventInspection, UsageEventPage,
+        UsageEventQuery, UsageFilterOptions, UsageMetricsQuery, UsageMetricsSnapshot,
     },
     usage::UsageEvent,
 };
@@ -38,7 +38,7 @@ use super::{
     query::{
         get_usage_event_from_path, get_usage_event_from_tiered, list_usage_events_from_path,
         list_usage_events_from_tiered, list_usage_filter_options_from_path,
-        usage_chart_points_from_single_path, usage_chart_points_from_tiered,
+        usage_chart_points_from_single_path, usage_chart_points_from_tiered, DetailRead,
     },
     retention::{ensure_single_writer, prune_tiered_usage_analytics},
     segment::{
@@ -375,6 +375,39 @@ impl UsageEventSink for DuckDbUsageRepository {
     }
 }
 #[cfg(feature = "duckdb-runtime")]
+impl DuckDbUsageRepository {
+    async fn read_event(
+        &self,
+        event_id: &str,
+        mode: DetailRead,
+    ) -> anyhow::Result<Option<UsageEventInspection>> {
+        let inner = Arc::clone(&self.inner);
+        let event_id = event_id.to_string();
+        // Both layouts use blocking DuckDB and file IO. Keep decompression
+        // and parsing of legacy payloads off the HTTP executor as well.
+        task::spawn_blocking(move || match inner.as_ref() {
+            DuckDbUsageRepositoryInner::Single {
+                state, ..
+            } => {
+                let path = state
+                    .lock()
+                    .map_err(|_| anyhow!("single duckdb state lock poisoned"))?
+                    .path
+                    .clone();
+                Ok(get_usage_event_from_path(&path, &event_id)?.map(|event| mode.project(event)))
+            },
+            DuckDbUsageRepositoryInner::Tiered {
+                state,
+                catalog_backend,
+                ..
+            } => get_usage_event_from_tiered(state, catalog_backend.as_ref(), &event_id, mode),
+        })
+        .await
+        .context("duckdb usage event detail task failed")?
+    }
+}
+
+#[cfg(feature = "duckdb-runtime")]
 impl UsageAnalyticsStore for DuckDbUsageRepository {
     async fn list_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventPage> {
         let inner = Arc::clone(&self.inner);
@@ -402,40 +435,17 @@ impl UsageAnalyticsStore for DuckDbUsageRepository {
     }
 
     async fn get_usage_event(&self, event_id: &str) -> anyhow::Result<Option<UsageEvent>> {
-        let inner = Arc::clone(&self.inner);
-        let event_id = event_id.to_string();
-        match inner.as_ref() {
-            DuckDbUsageRepositoryInner::Single {
-                ..
-            } => {
-                let inner = Arc::clone(&inner);
-                task::spawn_blocking(move || match inner.as_ref() {
-                    DuckDbUsageRepositoryInner::Single {
-                        state, ..
-                    } => {
-                        let path = {
-                            let state = state
-                                .lock()
-                                .map_err(|_| anyhow!("single duckdb state lock poisoned"))?;
-                            state.path.clone()
-                        };
-                        get_usage_event_from_path(&path, &event_id)
-                    },
-                    _ => unreachable!("single branch expected"),
-                })
-                .await
-                .context("duckdb usage event detail task failed")?
-            },
-            DuckDbUsageRepositoryInner::Tiered {
-                config,
-                state,
-                catalog_backend,
-                ..
-            } => {
-                get_usage_event_from_tiered(config, state, catalog_backend.as_ref(), &event_id)
-                    .await
-            },
-        }
+        Ok(self
+            .read_event(event_id, DetailRead::Complete)
+            .await?
+            .map(|record| record.event))
+    }
+
+    async fn inspect_usage_event(
+        &self,
+        event_id: &str,
+    ) -> anyhow::Result<Option<UsageEventInspection>> {
+        self.read_event(event_id, DetailRead::Inspect).await
     }
 
     async fn usage_chart_points(

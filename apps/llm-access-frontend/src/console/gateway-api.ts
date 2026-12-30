@@ -1,6 +1,6 @@
 import type { JsonObject, JsonValue } from "./model";
 import { queryString } from "./model";
-import { fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
+import { fetchAndReadWithLifecycle, fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
 import type { AccessPage, CheckPage } from "./claude-access";
@@ -36,10 +36,10 @@ function isProxyCheckPath(path: string): boolean {
 async function request<T extends JsonValue>(
   path: string,
   init?: RequestInit,
-  options?: { trackRoute?: boolean; timeoutMs?: number },
+  options?: { trackRoute?: boolean; timeoutMs?: number; readBody?: boolean },
 ): Promise<T> {
   const token = adminToken();
-  const response = await fetchWithLifecycle(requestUrl(path), {
+  const config: RequestInit = {
     ...init,
     credentials: "same-origin",
     headers: {
@@ -47,10 +47,18 @@ async function request<T extends JsonValue>(
       ...(token ? { "x-admin-token": token } : {}),
       ...(init?.headers ?? {}),
     },
-  }, {
-    ...options,
+  };
+  const lifecycle = {
+    trackRoute: options?.trackRoute,
     timeoutMs: options?.timeoutMs ?? (isProxyCheckPath(path) ? PROXY_CHECK_TIMEOUT_MS : undefined),
-  });
+  };
+  if (options?.readBody) {
+    return fetchAndReadWithLifecycle(requestUrl(path), config, lifecycle, decodeResponse<T>);
+  }
+  return decodeResponse<T>(await fetchWithLifecycle(requestUrl(path), config, lifecycle));
+}
+
+async function decodeResponse<T extends JsonValue>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = await response.text();
     let message = body.trim();
@@ -178,8 +186,12 @@ export const gatewayApi = {
       { signal },
     );
   },
-  usageDetail: (id: string) =>
-    request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`),
+  usageDetail: (id: string, signal?: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}?view=inspect`,
+      { signal }, { readBody: true }),
+  usageFullDetail: (id: string, signal: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/usage/${encodeURIComponent(id)}`,
+      { signal }, { readBody: true, timeoutMs: 240_000 }),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),
   usageFilters: (provider: UsageQuery["provider"] = "") =>

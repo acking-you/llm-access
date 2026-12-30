@@ -104,15 +104,16 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
   const ids = requestChainIds(chain);
   const signature = ids.join("|");
   useEffect(() => {
+    const controller = new AbortController();
     let active = true;
     setLoading(true);
     setRows([event]);
-    void loadRequestChain(chain, event, id => gatewayApi.usageDetail(id), () => active).then((found) => {
+    void loadRequestChain(chain, event, id => gatewayApi.usageDetail(id, controller.signal), () => active).then((found) => {
       if (!active) return;
       setRows(found);
       setMissing(!found.some(row => row.id === chain.request_usage_event_id));
     }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [signature, event, revision]);
   const owner = text(chain.request_usage_event_id, "");
   const previous = text(chain.previous_usage_event_id, "");

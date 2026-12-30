@@ -8,8 +8,8 @@ use duckdb::OptionalExt;
 use llm_access_core::{
     provider::{ProtocolFamily, ProviderType, RouteStrategy},
     store::{
-        UsageChartPoint, UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind,
-        UsageEventTotals, UsageFilterOptions,
+        UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
+        UsageEventStatusKind, UsageEventTotals, UsageFilterOptions,
     },
     usage::{UsageEvent, UsageRetryDetails, UsageStreamDetails, UsageTiming, UsageUpstreamRequest},
 };
@@ -321,7 +321,7 @@ pub fn get_usage_event_from_path(
     path: &Path,
     event_id: &str,
 ) -> anyhow::Result<Option<UsageEvent>> {
-    Ok(get_usage_event_from_active_paths(path, event_id)?.map(|(event, _)| event))
+    Ok(get_usage_event_with_ref(path, event_id)?.map(|(event, _)| event))
 }
 #[cfg(feature = "duckdb-runtime")]
 fn get_usage_event_from_conn(
@@ -418,19 +418,19 @@ fn usage_event_detail_object_ref(
     }))
 }
 #[cfg(feature = "duckdb-runtime")]
-fn merge_usage_event_detail_payloads(event: &mut UsageEvent, detail: &UsageEventDetailRow) {
-    event.request_headers_json = detail.request_headers_json.clone();
-    event.routing_diagnostics_json = detail.routing_diagnostics_json.clone();
-    event.last_message_content = detail.last_message_content.clone();
-    event.client_request_body_json = detail.client_request_body_json.clone().map(Into::into);
-    event.upstream_request_body_json = detail.upstream_request_body_json.clone().map(Into::into);
-    event.full_request_json = detail.full_request_json.clone().map(Into::into);
-    event.error_message = detail.error_message.clone();
-    event.error_body = detail.error_body.clone();
-    event.response_body = detail.response_body.clone();
+fn merge_usage_event_detail_payloads(event: &mut UsageEvent, detail: UsageEventDetailRow) {
+    event.request_headers_json = detail.request_headers_json;
+    event.routing_diagnostics_json = detail.routing_diagnostics_json;
+    event.last_message_content = detail.last_message_content;
+    event.client_request_body_json = detail.client_request_body_json.map(Into::into);
+    event.upstream_request_body_json = detail.upstream_request_body_json.map(Into::into);
+    event.full_request_json = detail.full_request_json.map(Into::into);
+    event.error_message = detail.error_message;
+    event.error_body = detail.error_body;
+    event.response_body = detail.response_body;
 }
 #[cfg(feature = "duckdb-runtime")]
-fn get_usage_event_from_active_paths(
+fn get_usage_event_with_ref(
     path: &Path,
     event_id: &str,
 ) -> anyhow::Result<Option<(UsageEvent, Option<UsageEventDetailObjectRef>)>> {
@@ -443,59 +443,61 @@ fn get_usage_event_from_active_paths(
     Ok(Some((event, detail_ref)))
 }
 #[cfg(feature = "duckdb-runtime")]
-pub async fn get_usage_event_from_tiered(
-    _config: &TieredDuckDbUsageConfig,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetailRead {
+    Complete,
+    Inspect,
+}
+
+#[cfg(feature = "duckdb-runtime")]
+impl DetailRead {
+    pub(super) fn project(self, event: UsageEvent) -> UsageEventInspection {
+        match self {
+            Self::Complete => UsageEventInspection {
+                event,
+                payload_deferred: false,
+            },
+            Self::Inspect => UsageEventInspection::from_event(event),
+        }
+    }
+}
+
+#[cfg(feature = "duckdb-runtime")]
+pub(super) fn get_usage_event_from_tiered(
     state: &Mutex<TieredDuckDbUsageState>,
     catalog_backend: &TieredUsageCatalogBackend,
     event_id: &str,
-) -> anyhow::Result<Option<UsageEvent>> {
+    mode: DetailRead,
+) -> anyhow::Result<Option<UsageEventInspection>> {
     let (detail_store, active_path) = {
         let state = state
             .lock()
             .map_err(|_| anyhow!("tiered duckdb state lock poisoned"))?;
         (state.detail_store.clone(), state.active_path.clone())
     };
-    if let Some((mut event, detail_ref)) =
-        get_usage_event_from_active_paths(&active_path, event_id)?
-    {
-        if let Some(detail_ref) = detail_ref {
-            if let Some(detail_store) = detail_store.as_ref() {
-                if let Some(detail) = detail_store.get_row_for_ref(event_id, &detail_ref).await? {
-                    merge_usage_event_detail_payloads(&mut event, &detail);
-                }
-            }
-        }
-        return Ok(Some(event));
-    }
-    let Some(segment) = locate_archived_segment(catalog_backend, event_id)? else {
-        return Ok(None);
+    let (mut event, detail_ref) = match get_usage_event_with_ref(&active_path, event_id)? {
+        Some(found) => found,
+        None => {
+            let Some(segment) = locate_archived_segment(catalog_backend, event_id)? else {
+                return Ok(None);
+            };
+            let Some(found) = get_usage_event_with_ref(&segment.archive_path, event_id)? else {
+                return Ok(None);
+            };
+            found
+        },
     };
-    let (mut event, detail_ref) =
-        match get_usage_event_from_archived_paths(&segment.archive_path, event_id)? {
-            Some(event) => event,
-            None => return Ok(None),
-        };
-    if let Some(detail_ref) = detail_ref {
-        if let Some(detail_store) = detail_store.as_ref() {
-            if let Some(detail) = detail_store.get_row_for_ref(event_id, &detail_ref).await? {
-                merge_usage_event_detail_payloads(&mut event, &detail);
-            }
+
+    let mut deferred = false;
+    if let (Some(store), Some(reference)) = (detail_store, detail_ref) {
+        if let Some((detail, skipped)) = store.get_row_for_ref(event_id, &reference, mode)? {
+            merge_usage_event_detail_payloads(&mut event, detail);
+            deferred = skipped;
         }
     }
-    Ok(Some(event))
-}
-#[cfg(feature = "duckdb-runtime")]
-fn get_usage_event_from_archived_paths(
-    path: &Path,
-    event_id: &str,
-) -> anyhow::Result<Option<(UsageEvent, Option<UsageEventDetailObjectRef>)>> {
-    let conn = DuckDbUsageRepository::open_read_only_conn(path)?;
-    let event = match get_usage_event_from_conn(&conn, event_id)? {
-        Some(event) => event,
-        None => return Ok(None),
-    };
-    let detail_ref = usage_event_detail_object_ref(&conn, event_id)?;
-    Ok(Some((event, detail_ref)))
+    let mut record = mode.project(event);
+    record.payload_deferred |= deferred;
+    Ok(Some(record))
 }
 #[cfg(feature = "duckdb-runtime")]
 pub fn locate_archived_segment(

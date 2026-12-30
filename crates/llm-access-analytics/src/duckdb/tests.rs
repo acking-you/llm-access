@@ -846,6 +846,38 @@ async fn duckdb_repository_separates_detail_payloads_from_usage_fact_rows() {
     assert!(root.join("usage-details").join(detail_pack_path).exists());
     assert!(!legacy_details_store_object_path(&root, &heavy).exists());
 
+    let small = repo
+        .inspect_usage_event(&heavy.event_id)
+        .await
+        .expect("inspect short event")
+        .expect("short event");
+    assert!(!small.payload_deferred);
+    assert_usage_event_detail_payloads(&small.event, &heavy);
+
+    let mut large = heavy.clone();
+    large.event_id = "inspect-active".into();
+    large.full_request_json = Some("payload ☁".repeat(65_536).into());
+    repo.append_usage_event(&large)
+        .await
+        .expect("write large active record");
+    let trace = repo
+        .inspect_usage_event(&large.event_id)
+        .await
+        .expect("inspect active record")
+        .expect("active event");
+    assert!(trace.payload_deferred);
+    assert_eq!(trace.event.routing_diagnostics_json, large.routing_diagnostics_json);
+    assert!(trace.event.client_request_body_json.is_none());
+    assert!(trace.event.upstream_request_body_json.is_none());
+    assert!(trace.event.full_request_json.is_none());
+    assert!(trace.event.response_body.is_none());
+    let complete = repo
+        .get_usage_event(&large.event_id)
+        .await
+        .expect("load")
+        .expect("stored");
+    assert_usage_event_detail_payloads(&complete, &large);
+
     let heavy_detail = repo
         .get_usage_event(&heavy.event_id)
         .await
@@ -1751,7 +1783,7 @@ async fn duckdb_tiered_repository_preserves_heavy_detail_payloads_after_rollover
     first.created_at_ms = 1_700_000_000_000;
     first.client_request_body_json = Some(r#"{"client":1}"#.to_string().into());
     first.upstream_request_body_json = Some(r#"{"upstream":1}"#.to_string().into());
-    first.full_request_json = Some(r#"{"full":1}"#.to_string().into());
+    first.full_request_json = Some(r#"{"full":1}"#.repeat(8192).into());
 
     let mut second = test_usage_event();
     second.event_id = "tiered-heavy-active-second".to_string();
@@ -1769,6 +1801,14 @@ async fn duckdb_tiered_repository_preserves_heavy_detail_payloads_after_rollover
 
     wait_for_archived_duckdb_file_count(&root.join("archive"), 2).await;
 
+    let trace = repo
+        .inspect_usage_event(&first.event_id)
+        .await
+        .expect("inspect archived record")
+        .expect("stored archived event");
+    assert!(trace.payload_deferred);
+    assert!(trace.event.full_request_json.is_none());
+    assert_eq!(trace.event.routing_diagnostics_json, first.routing_diagnostics_json);
     let archived_detail = repo
         .get_usage_event(&first.event_id)
         .await

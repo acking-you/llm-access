@@ -469,6 +469,28 @@
   padding: 12px 18px;
 }
 
+.console-usage-page .usage-payload-status {
+  align-items: center;
+  background: color-mix(in oklab, var(--accent) 5%, var(--card));
+  border-block: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px;
+}
+
+.console-usage-page .usage-payload-status > span {
+  flex: 1 1 145px;
+  font-size: 13px;
+}
+
+.console-usage-page .usage-payload-status small {
+  color: var(--muted-foreground);
+  display: block;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
 .console-usage-page .console-usage-detail-links > span {
   color: var(--faint);
   font-size: 11px;

@@ -16,11 +16,22 @@ export function abortPendingRouteRequests(): void {
   pendingRouteRequests.clear();
 }
 
-export async function fetchWithLifecycle(
+export function fetchWithLifecycle(
   input: RequestInfo | URL,
   init: RequestInit = {},
   options: FetchLifecycleOptions = {},
 ): Promise<Response> {
+  return fetchAndReadWithLifecycle(input, init, options, async response => response);
+}
+
+/** Keep cancellation and the deadline attached until the consumer has
+ * finished reading. Headers can arrive long before a large body. */
+export async function fetchAndReadWithLifecycle<T>(
+  input: RequestInfo | URL,
+  init: RequestInit,
+  options: FetchLifecycleOptions,
+  consume: (response: Response) => Promise<T>,
+): Promise<T> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const controller = new AbortController();
   const externalSignal = init.signal;
@@ -43,7 +54,8 @@ export async function fetchWithLifecycle(
   }, timeoutMs);
 
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    const response = await fetch(input, { ...init, signal: controller.signal });
+    return await consume(response);
   } catch (error) {
     if (timedOut) {
       throw new Error(`请求超过 ${Math.ceil(timeoutMs / 1_000)} 秒仍未完成，请重试。`);

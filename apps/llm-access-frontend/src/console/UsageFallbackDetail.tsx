@@ -29,8 +29,9 @@ export function UsageFallbackDetail(props: {
       return;
     }
     let active = true;
+    const controller = new AbortController();
     setRouteLoading(true);
-    void Promise.allSettled(ids.map((id) => gatewayApi.usageDetail(id))).then((results) => {
+    void Promise.allSettled(ids.map((id) => gatewayApi.usageDetail(id, controller.signal))).then((results) => {
       if (!active) return;
       const rows = new Map<string, JsonObject>();
       results.forEach((result, index) => {
@@ -40,7 +41,7 @@ export function UsageFallbackDetail(props: {
     }).finally(() => {
       if (active) setRouteLoading(false);
     });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [routeKey, props.eventId]);
 
   useEffect(() => {

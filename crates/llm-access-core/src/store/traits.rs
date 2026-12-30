@@ -686,6 +686,20 @@ pub trait UsageAnalyticsStore: Send + Sync {
         event_id: &str,
     ) -> impl std::future::Future<Output = anyhow::Result<Option<UsageEvent>>> + Send;
 
+    /// Inspect one route without requiring its large original payloads.
+    fn inspect_usage_event(
+        &self,
+        event_id: &str,
+    ) -> impl std::future::Future<Output = anyhow::Result<Option<super::UsageEventInspection>>> + Send
+    {
+        async move {
+            Ok(self
+                .get_usage_event(event_id)
+                .await?
+                .map(super::UsageEventInspection::from_event))
+        }
+    }
+
     /// Return chart buckets for one key.
     fn usage_chart_points(
         &self,

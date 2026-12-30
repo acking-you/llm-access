@@ -1042,8 +1042,8 @@ function RawEventInspector(props: { detail: JsonObject }) {
   const [open, setOpen] = useState(false);
   return (
     <details className="console-usage-raw" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>完整服务端事件字段</summary>
-      {open ? <JsonInspector value={props.detail} title="完整事件数据（只读）" /> : null}
+      <summary>{props.detail.payload_deferred ? "当前事件字段（未加载原文）" : "完整服务端事件字段"}</summary>
+      {open ? <JsonInspector value={props.detail} title={props.detail.payload_deferred ? "当前事件数据（只读）" : "完整事件数据（只读）"} /> : null}
     </details>
   );
 }
@@ -1485,8 +1485,55 @@ function KiroTimeoutDetail(props: { timeouts: KiroTimeoutPresentation[] }) {
   );
 }
 
+// A route inspection and a raw download have different lifetimes. A slow
+// body must never replace another event, including after cancel + retry.
+function useUsagePayload(summary: JsonObject) {
+  const [loaded, setLoaded] = useState<JsonObject | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  const release = () => {
+    pending.current?.abort();
+    pending.current = null;
+    setBusy(false);
+    setLoaded(null);
+    setFailed(false);
+  };
+  useEffect(() => {
+    release();
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [summary]);
+
+  async function load() {
+    if (pending.current || summary.payload_deferred !== true) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const full = await gatewayApi.usageFullDetail(text(summary.id, ""), controller.signal);
+      if (controller.signal.aborted) return;
+      if (full.id !== summary.id || full.payload_deferred === true) throw new Error("Usage 记录不匹配");
+      setLoaded(full);
+    } catch {
+      if (!controller.signal.aborted) setFailed(true);
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        setBusy(false);
+      }
+    }
+  }
+  return { loaded, busy, failed, load, release };
+}
+
 function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () => void; onOpenEvent: (id: string) => void }) {
-  const detail = props.detail;
+  const payload = useUsagePayload(props.detail);
+  const payloadSection = useRef<HTMLDivElement>(null);
+  const detail = payload.loaded ?? props.detail;
   const model = modelPresentation(detail);
   const status = numberValue(detail.status_code);
   const badges = rowBadges(detail);
@@ -1502,7 +1549,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
           <button type="button" className="icon-btn ghost" aria-label="关闭详情" title="关闭详情" onClick={props.onClose}><X size={16} /></button>
         </header>
         <div className="console-usage-badges">{badges.map((badge, index) => <Pill key={`${badge.label}-${index}`} tone={badge.tone}><span title={badge.title}>{badge.label}</span></Pill>)}</div>
-        <div className="console-detail-loading"><LoaderCircle size={20} className="spin" /><strong>正在加载完整请求详情</strong></div>
+        <div className="console-detail-loading"><LoaderCircle size={20} className="spin" /><strong>正在加载请求链</strong></div>
       </div>
     );
   }
@@ -1555,6 +1602,20 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
+      {props.detail.payload_deferred === true && (
+        <div className="usage-payload-status">
+          <span role="status">
+            {payload.failed ? "原文读取失败，仍可查看请求链" : payload.busy ? "正在读取原文…" :
+              payload.loaded ? "已加载完整报文" : "原文按需读取"}
+            {numberValue(detail.request_body_bytes) > 0 && <small>原请求 {formatBytes(detail.request_body_bytes)}</small>}
+          </span>
+          {payload.loaded && <button type="button" className="ghost"
+            onClick={() => payloadSection.current?.scrollIntoView({ block: "start" })}>定位报文</button>}
+          <button type="button" className="ghost" onClick={payload.busy || payload.loaded ? payload.release : payload.load}>
+            {payload.busy ? "取消加载" : payload.loaded ? "释放原文" : payload.failed ? "重试加载" : "加载完整报文"}
+          </button>
+        </div>
+      )}
       {localPing && <DetailSection title="本地探活">
         <KeyValueGrid items={[
           { label: "请求 → 响应", value: probe.kind === "exact_ok" ? "Reply with exactly: OK → OK" : "ping → pong" },
@@ -1700,22 +1761,28 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
         <CopyBlock title="Routing diagnostics" value={detail.routing_diagnostics_json} />
       </DetailSection>
 
-      <DetailSection title="消息与 Headers">
+      <div ref={payloadSection} />
+      <DetailSection title={detail.payload_deferred ? "请求头" : "消息与 Headers"}>
         <div className="console-payload-grid">
-          <CopyBlock title="Last message" value={detail.last_message_content} />
+          {!detail.payload_deferred && <CopyBlock title="Last message" value={detail.last_message_content} />}
           <CopyBlock title="Request headers" value={detail.request_headers_json} />
           <CopyBlock title="Upstream headers / request metadata" value={detail.upstream_request} />
         </div>
       </DetailSection>
 
       <DetailSection title="完整请求与响应">
-        <div className="console-payload-grid">
+        {detail.payload_deferred ? <div className="usage-payload-status">
+          <span>{payload.busy ? "正在读取原文…" : payload.failed ? "读取失败" : "消息、请求体和响应体尚未加载"}</span>
+          <button type="button" className="ghost" onClick={payload.busy ? payload.release : payload.load}>
+            {payload.busy ? "取消读取" : "读取原文"}
+          </button>
+        </div> : <div className="console-payload-grid">
           <CopyBlock title="Client request body" value={detail.client_request_body_json} />
           <CopyBlock title="Full request" value={detail.full_request_json} />
           <CopyBlock title="Upstream request body" value={detail.upstream_request_body_json} />
           <CopyBlock title="Error body" value={bedrockErrorText(detail.error_body)} />
           <CopyBlock title="Response body" value={detail.response_body} />
-        </div>
+        </div>}
       </DetailSection>
 
       <RawEventInspector key={text(detail.id)} detail={detail} />
@@ -1761,7 +1828,8 @@ export function UsagePage() {
   const [advancedFiltersOpen, setAdvancedFiltersOpen] = useState(false);
   const initialUsageId = useRef(new URLSearchParams(window.location.search).get("usage_id")?.trim() ?? "");
   const [usageId, setUsageId] = useState(initialUsageId.current);
-  const detailRequest = useRef(0);
+  const detailRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => detailRequest.current?.abort(), []);
   const detailPanel = useRef<HTMLElement>(null);
   const keyCache = useRef<Record<string, JsonObject[]>>({});
 
@@ -1824,8 +1892,9 @@ export function UsagePage() {
 
   const openDetail = useCallback(async (row: JsonObject, related = false) => {
     setUsageId(text(row.id, ""));
-    const requestId = detailRequest.current + 1;
-    detailRequest.current = requestId;
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
     const previousSelected = selected;
     const previousDetail = detail;
     setError(null);
@@ -1833,10 +1902,11 @@ export function UsagePage() {
     setDetail(row);
     setDetailLoading(true);
     try {
-      const next = await gatewayApi.usageDetail(text(row.id, ""));
-      if (detailRequest.current === requestId) setDetail(next);
+      const next = await gatewayApi.usageDetail(text(row.id, ""), controller.signal);
+      if (next.id !== row.id) throw new Error("Usage 记录不匹配");
+      if (!controller.signal.aborted) setDetail(next);
     } catch (detailError) {
-      if (detailRequest.current === requestId) {
+      if (!controller.signal.aborted) {
         const message = detailError instanceof Error ? detailError.message : String(detailError);
         setError(`无法加载 Usage ${text(row.id)}：${message}。请核对 ID；新日志可能尚未同步，历史日志可能已过保留期。`);
         if (related) {
@@ -1845,16 +1915,25 @@ export function UsagePage() {
         } else setDetail(row);
       }
     } finally {
-      if (detailRequest.current === requestId) setDetailLoading(false);
+      if (detailRequest.current === controller && !controller.signal.aborted) {
+        detailRequest.current = null;
+        setDetailLoading(false);
+      }
     }
   }, [selected, detail, applied.provider]);
 
   useEffect(() => {
     const id = initialUsageId.current;
-    if (id) {
+    if (!id) return;
+    // Only the mounted effect consumes the deep link, including StrictMode's
+    // setup/cleanup check. An aborted first mount must not lose the lookup.
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
       initialUsageId.current = "";
       void openDetail({ id }, true);
-    }
+    });
+    return () => { active = false; };
   }, [openDetail]);
 
   useEffect(() => {
@@ -2081,7 +2160,7 @@ export function UsagePage() {
 
         {selected && detail ? (
           <aside ref={detailPanel} className="console-usage-inspector" aria-label="Usage 请求详情">
-            <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onOpenEvent={(id) => void openDetail({ id }, true)} onClose={() => { detailRequest.current += 1; setSelected(null); setDetail(null); setDetailLoading(false); }} />
+            <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading} onOpenEvent={(id) => void openDetail({ id }, true)} onClose={() => { detailRequest.current?.abort(); detailRequest.current = null; setSelected(null); setDetail(null); setDetailLoading(false); }} />
           </aside>
         ) : null}
       </div>

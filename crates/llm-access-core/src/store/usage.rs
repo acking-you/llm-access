@@ -9,6 +9,50 @@ use serde::{Deserialize, Serialize};
 use super::proxy::AdminProxyConfig;
 use crate::usage::UsageEvent;
 
+/// Detail data for the inspector. The routing chain, moderation evidence and
+/// accounting are available even if raw bodies require an explicit full read.
+pub struct UsageEventInspection {
+    /// Event after applying the read projection.
+    pub event: UsageEvent,
+    /// At least one original field was intentionally left out of this response.
+    pub payload_deferred: bool,
+}
+
+impl UsageEventInspection {
+    /// Maximum inline payload budget. A packed store may defer earlier when
+    /// the encoded member exceeds this budget, including its diagnostics.
+    pub const INLINE_BYTES: usize = 64 * 1024;
+
+    /// Apply the same policy to inline database rows and older stores.
+    pub fn from_event(mut event: UsageEvent) -> Self {
+        let bytes = [
+            event.last_message_content.as_deref(),
+            event.client_request_body_json.as_deref(),
+            event.upstream_request_body_json.as_deref(),
+            event.full_request_json.as_deref(),
+            event.error_body.as_deref(),
+            event.response_body.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::len)
+        .fold(0usize, usize::saturating_add);
+        let payload_deferred = bytes > Self::INLINE_BYTES;
+        if payload_deferred {
+            event.last_message_content = None;
+            event.client_request_body_json = None;
+            event.upstream_request_body_json = None;
+            event.full_request_json = None;
+            event.error_body = None;
+            event.response_body = None;
+        }
+        Self {
+            event,
+            payload_deferred,
+        }
+    }
+}
+
 /// Aggregated control-plane usage delta for one key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KeyUsageRollupDelta {

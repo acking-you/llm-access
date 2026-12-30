@@ -191,11 +191,12 @@ impl UsageEventDetailStore {
         Ok(())
     }
 
-    pub(super) async fn get_row_for_ref(
+    pub(super) fn get_row_for_ref(
         &self,
         event_id: &str,
         detail_ref: &UsageEventDetailObjectRef,
-    ) -> anyhow::Result<Option<UsageEventDetailRow>> {
+        mode: super::query::DetailRead,
+    ) -> anyhow::Result<Option<(UsageEventDetailRow, bool)>> {
         let pack_path = self.root_dir.join(&detail_ref.relative_path);
         let mut file = match fs::File::open(&pack_path) {
             Ok(file) => file,
@@ -227,11 +228,61 @@ impl UsageEventDetailStore {
                 pack_path.display()
             ));
         }
-        let blob: UsageEventDetailBlob = gunzip_json_bytes(&bytes).with_context(|| {
+        let (blob, deferred) = decode_member(&bytes, mode).with_context(|| {
             format!("failed to decode usage detail pack member `{}`", pack_path.display())
         })?;
-        Ok(Some(blob.into_detail_row(event_id.to_string())))
+        Ok(Some((blob.into_detail_row(event_id.to_string()), deferred)))
     }
+}
+
+/// Read the existing gzip format without building large request and response
+/// strings for the inspector. Probe a bounded prefix of the decoded member:
+/// a highly compressible large request can occupy a very small pack range.
+#[cfg(feature = "duckdb-runtime")]
+fn decode_member(
+    bytes: &[u8],
+    mode: super::query::DetailRead,
+) -> anyhow::Result<(UsageEventDetailBlob, bool)> {
+    use std::io::BufReader;
+
+    use llm_access_core::store::UsageEventInspection;
+
+    if mode == super::query::DetailRead::Complete {
+        return Ok((gunzip_json_bytes(bytes)?, false));
+    }
+    let mut decoder = flate2::read::GzDecoder::new(bytes);
+    let limit = UsageEventInspection::INLINE_BYTES;
+    let mut prefix = Vec::new();
+    decoder
+        .by_ref()
+        .take((limit + 1) as u64)
+        .read_to_end(&mut prefix)?;
+    if prefix.len() <= limit {
+        return Ok((serde_json::from_slice(&prefix)?, false));
+    }
+
+    // Consume the full stream (including the gzip trailer). IgnoredAny skips
+    // strings in the parser without buffering even a single giant base64 field.
+    let reader = BufReader::new(prefix.as_slice().chain(decoder));
+    let trace: UsageEventDetailBlob<serde::de::IgnoredAny> = serde_json::from_reader(reader)?;
+    let deferred = trace.last_message_content.is_some()
+        || trace.client_request_body_json.is_some()
+        || trace.upstream_request_body_json.is_some()
+        || trace.full_request_json.is_some()
+        || trace.error_body.is_some()
+        || trace.response_body.is_some();
+    let blob = UsageEventDetailBlob {
+        request_headers_json: trace.request_headers_json,
+        routing_diagnostics_json: trace.routing_diagnostics_json,
+        error_message: trace.error_message,
+        last_message_content: None,
+        client_request_body_json: None,
+        upstream_request_body_json: None,
+        full_request_json: None,
+        error_body: None,
+        response_body: None,
+    };
+    Ok((blob, deferred))
 }
 #[cfg(feature = "duckdb-runtime")]
 impl DuckDbUsageWriter {
@@ -654,5 +705,37 @@ mod borrowed_detail_tests {
         let decoded: UsageEventDetailBlob =
             gunzip_json_bytes(&borrowed_bytes).expect("legacy decoder");
         assert_eq!(decoded, owned);
+
+        use super::super::query::DetailRead;
+        let (partial, deferred) = decode_member(&borrowed_bytes, DetailRead::Inspect)
+            .expect("read trace from a legacy member");
+        assert!(deferred);
+        assert_eq!(partial.request_headers_json, owned.request_headers_json);
+        assert!(partial.full_request_json.is_none());
+        assert!(partial.client_request_body_json.is_none());
+        assert!(partial.upstream_request_body_json.is_none());
+        assert!(partial.response_body.is_none());
+        let (complete, deferred) =
+            decode_member(&borrowed_bytes, DetailRead::Complete).expect("read original member");
+        assert!(!deferred);
+        assert_eq!(complete, owned);
+        let truncated = &borrowed_bytes[..borrowed_bytes.len() - 3];
+        assert!(decode_member(truncated, DetailRead::Inspect).is_err());
+    }
+
+    #[test]
+    fn a_large_trace_alone_is_complete_even_without_a_payload() {
+        use super::super::query::DetailRead;
+        let diagnostics = "route".repeat(30_000);
+        let encoded = gzip_json_bytes(&serde_json::json!({
+            "request_headers_json":"{}",
+            "routing_diagnostics_json": diagnostics,
+            "error_message": "fixture",
+        }))
+        .expect("test data");
+        let (trace, deferred) = decode_member(&encoded, DetailRead::Inspect).expect("inspect");
+        assert!(!deferred);
+        assert_eq!(trace.routing_diagnostics_json, Some(diagnostics));
+        assert_eq!(trace.error_message.as_deref(), Some("fixture"));
     }
 }

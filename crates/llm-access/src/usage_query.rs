@@ -16,8 +16,8 @@ use axum::{
 use llm_access_core::{
     store::{
         KiroLatencyRankingQuery, ProxyTrafficQuery, UsageAnalyticsStore, UsageChartPoint,
-        UsageEventPage, UsageEventQuery, UsageEventSource, UsageEventStatusKind, UsageMetricsQuery,
-        DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
+        UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
+        UsageEventStatusKind, UsageMetricsQuery, DEFAULT_USAGE_ANALYTICS_RETENTION_DAYS,
     },
     usage::{UsageEvent, UsageUpstreamRequest},
 };
@@ -220,11 +220,29 @@ pub(crate) struct AdminUsageEventView {
     pub(crate) created_at: i64,
 }
 
+/// Omitted for the original complete response used by exports and older
+/// clients.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UsageDetailView {
+    #[default]
+    Full,
+    Inspect,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct UsageDetailQuery {
+    #[serde(default)]
+    view: UsageDetailView,
+}
+
 /// Usage detail response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AdminUsageEventDetailView {
     #[serde(flatten)]
     event: AdminUsageEventView,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    payload_deferred: bool,
     request_headers_json: String,
     upstream_request: UsageUpstreamRequest,
     client_request_body_json: Option<llm_access_core::usage::UsageBody>,
@@ -286,16 +304,18 @@ pub(crate) async fn list_kiro_usage_events(
 pub(crate) async fn get_llm_usage_event(
     State(state): State<UsageQueryState>,
     Path(event_id): Path<String>,
+    Query(request): Query<UsageDetailQuery>,
 ) -> Response {
-    get_usage_event(state, event_id, None).await
+    get_usage_event(state, event_id, None, request.view).await
 }
 
 /// Return one Kiro usage event.
 pub(crate) async fn get_kiro_usage_event(
     State(state): State<UsageQueryState>,
     Path(event_id): Path<String>,
+    Query(request): Query<UsageDetailQuery>,
 ) -> Response {
-    get_usage_event(state, event_id, Some("kiro")).await
+    get_usage_event(state, event_id, Some("kiro"), request.view).await
 }
 
 /// Return chart buckets for a public usage key.
@@ -495,16 +515,24 @@ async fn get_usage_event(
     state: UsageQueryState,
     event_id: String,
     provider_type: Option<&str>,
+    view: UsageDetailView,
 ) -> Response {
-    match state.usage_analytics_store.get_usage_event(&event_id).await {
-        Ok(Some(mut event))
+    let store = &state.usage_analytics_store;
+    let result = match view {
+        UsageDetailView::Full => store.get_usage_event(&event_id).await.map(|row| {
+            row.map(|event| UsageEventInspection {
+                event,
+                payload_deferred: false,
+            })
+        }),
+        UsageDetailView::Inspect => store.inspect_usage_event(&event_id).await,
+    };
+    match result {
+        Ok(Some(record))
             if provider_type.is_none()
-                || provider_type == Some(event.provider_type.as_storage_str()) =>
+                || provider_type == Some(record.event.provider_type.as_storage_str()) =>
         {
-            if let Some(raw) = &mut event.routing_diagnostics_json {
-                llm_access_core::usage::record::unpack(raw);
-            }
-            Json(detail_from_event(&event)).into_response()
+            Json(detail_from_event(record)).into_response()
         },
         Ok(_) => axum::http::StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
@@ -550,16 +578,24 @@ fn usage_retention_days(state: &UsageQueryState) -> u64 {
         .max(1)
 }
 
-fn detail_from_event(event: &UsageEvent) -> AdminUsageEventDetailView {
+fn detail_from_event(record: UsageEventInspection) -> AdminUsageEventDetailView {
+    let UsageEventInspection {
+        mut event,
+        payload_deferred,
+    } = record;
+    if let Some(raw) = &mut event.routing_diagnostics_json {
+        llm_access_core::usage::record::unpack(raw);
+    }
     AdminUsageEventDetailView {
-        event: AdminUsageEventView::from(event),
-        request_headers_json: event.request_headers_json.clone(),
-        upstream_request: event.upstream_request.clone(),
-        client_request_body_json: event.client_request_body_json.clone(),
-        upstream_request_body_json: event.upstream_request_body_json.clone(),
-        full_request_json: event.full_request_json.clone(),
-        error_body: event.error_body.clone(),
-        response_body: event.response_body.clone(),
+        event: AdminUsageEventView::from(&event),
+        payload_deferred,
+        request_headers_json: event.request_headers_json,
+        upstream_request: event.upstream_request,
+        client_request_body_json: event.client_request_body_json,
+        upstream_request_body_json: event.upstream_request_body_json,
+        full_request_json: event.full_request_json,
+        error_body: event.error_body,
+        response_body: event.response_body,
     }
 }
 
@@ -967,9 +1003,54 @@ mod tests {
         };
         let summary =
             serde_json::to_value(super::AdminUsageEventView::from(&event)).expect("summary");
-        let detail = serde_json::to_value(super::detail_from_event(&event)).expect("detail");
+        let detail = serde_json::to_value(super::detail_from_event(
+            super::UsageEventInspection::from_event(event),
+        ))
+        .expect("detail");
+        assert!(detail.get("payload_deferred").is_none());
         assert_eq!(summary["provider_type"], "opencode");
         assert_eq!(detail["provider_type"], "opencode");
+    }
+
+    #[test]
+    fn inspect_preserves_diagnostics_and_never_marks_an_omitted_body_as_empty() {
+        use serde_json::{json, to_value};
+
+        use super::{detail_from_event, UsageDetailQuery, UsageDetailView, UsageEventInspection};
+
+        let query = |value| serde_json::from_value::<UsageDetailQuery>(value);
+        assert!(matches!(query(json!({})).expect("default").view, UsageDetailView::Full));
+        assert!(matches!(
+            query(json!({"view":"inspect"})).expect("projection").view,
+            UsageDetailView::Inspect
+        ));
+        assert!(query(json!({"view":"unknown"})).is_err());
+        let mut event = llm_access_core::usage::UsageEvent {
+            event_id: "request".into(),
+            routing_diagnostics_json: Some(r#"{"route":"verified"}"#.into()),
+            full_request_json: Some("x".repeat(UsageEventInspection::INLINE_BYTES).into()),
+            ..Default::default()
+        };
+        let inline = UsageEventInspection::from_event(event.clone());
+        assert!(!inline.payload_deferred && inline.event.full_request_json.is_some());
+        event.response_body = Some("好".into());
+        let compact = to_value(detail_from_event(UsageEventInspection::from_event(event.clone())))
+            .expect("trace");
+        assert_eq!(compact["id"], "request");
+        assert_eq!(compact["payload_deferred"], true);
+        assert!(compact["full_request_json"].is_null() && compact["response_body"].is_null());
+        let original = to_value(detail_from_event(UsageEventInspection {
+            event,
+            payload_deferred: false,
+        }))
+        .expect("original");
+        assert!(original.get("payload_deferred").is_none());
+        assert_eq!(original["routing_diagnostics_json"], compact["routing_diagnostics_json"]);
+        assert_eq!(original["response_body"], "好");
+        assert_eq!(
+            original["full_request_json"].as_str().map(str::len),
+            Some(UsageEventInspection::INLINE_BYTES)
+        );
     }
 
     #[test]

@@ -45,3 +45,25 @@ invalid reviewer cannot approve the request or create a model-confirmed ban.
 An existing ban is a separate outcome with provenance. Reuse is scoped to a
 verified decision and cannot authorize new evidence or another key. The
 Thinking Guard and the Liftgate content policy remain separate.
+
+## Reading a request in the console
+
+The authenticated LLM and Kiro usage detail routes accept `?view=inspect`.
+The response keeps the request ID, the complete routing diagnostics, accounting
+and audit links. A small event may also include its original fields. When
+`payload_deferred` is true, the last message, client and upstream bodies, full
+request, error body and response body are available through an explicit second
+read of the same ID. An omitted body does not mean the client sent an empty
+request. Without the query parameter the original full response stays unchanged.
+
+The inline budget is 64 KiB. A packed event uses the size of its decoded JSON
+member, including metadata. The reader verifies the stored member digest and
+streams larger members through the JSON decoder, skipping the body strings.
+Older inline rows use the combined size of the six payload fields. Existing
+detail packs and the catalog schema do not change.
+
+The console keeps a single raw download for the selected request. Cancelling,
+choosing another event or leaving the page aborts the outstanding read even
+after headers arrive. Operators can release the loaded body while keeping the
+route visible. Linked attempts use the inspection view and do not trigger
+additional raw downloads.

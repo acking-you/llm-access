@@ -496,17 +496,17 @@ struct UsageEventDetailRow {
 
 #[cfg(feature = "duckdb-runtime")]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct UsageEventDetailBlob {
+struct UsageEventDetailBlob<T = String> {
     request_headers_json: String,
     routing_diagnostics_json: Option<String>,
-    last_message_content: Option<String>,
-    client_request_body_json: Option<String>,
-    upstream_request_body_json: Option<String>,
-    full_request_json: Option<String>,
+    last_message_content: Option<T>,
+    client_request_body_json: Option<T>,
+    upstream_request_body_json: Option<T>,
+    full_request_json: Option<T>,
     error_message: Option<String>,
-    error_body: Option<String>,
+    error_body: Option<T>,
     #[serde(default)]
-    response_body: Option<String>,
+    response_body: Option<T>,
 }
 
 #[cfg(feature = "duckdb-runtime")]
