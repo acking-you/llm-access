@@ -93,6 +93,7 @@ impl Blocks {
 }
 
 /// Non-serializable, fixed-size binding to the assistant's Messages reply.
+#[derive(Clone)]
 pub struct ToolReply {
     order: [u8; 32],
     calls: usize,

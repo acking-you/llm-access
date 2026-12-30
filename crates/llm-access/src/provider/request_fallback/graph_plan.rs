@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub(in crate::provider) enum Segment {
+    Continuation(super::super::liftgate::Continuation),
     Native(Option<Value>),
     Sol,
     External(Option<FallbackGraph>),

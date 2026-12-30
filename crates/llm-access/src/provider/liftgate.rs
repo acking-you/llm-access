@@ -1,6 +1,9 @@
 //! Optional, credential-bound Kiro handoff. The protected client never accepts
 //! a URL, auth header or admission result from the request or catalog.
+mod affinity;
 mod catalog;
+pub(super) use affinity::Continuation;
+mod window;
 use std::{
     io::Read,
     path::Path,
@@ -64,6 +67,8 @@ pub(super) async fn with_catalog_fixture<F: std::future::Future>(
 }
 
 struct Service {
+    affinity: affinity::Bindings,
+    window: window::Window,
     history: history::History,
     ledger: llm_access_handoff::Ledger,
     catalog: catalog::Catalog,
@@ -123,6 +128,8 @@ impl Service {
             .connect_timeout(Duration::from_secs(3))
             .build()?;
         Ok(Self {
+            affinity: affinity::Bindings::default(),
+            window: window::Window::default(),
             history:history::History::default(),
             ledger: llm_access_handoff::Ledger::default(),
             catalog: catalog::Catalog::default(),
@@ -231,7 +238,8 @@ pub(crate) fn policy() -> Value {
         .as_ref()
         .map_or_else(|| catalog::Catalog::default().view(), |s| s.catalog.view());
     json!({"enabled":service.is_some(),"model":catalog["latest"]["sonnet"],"rpm":LIFTGATE_RPM,
-        "catalog":catalog, "content_only":true,"review_trigger":"keyword_hit",
+        "catalog":catalog, "quota":service.as_ref().and_then(|s| s.window.report()),
+        "content_only":true,"review_trigger":"keyword_hit",
         "window_seconds":60,"before":"grok","requires_content_approval":true})
 }
 
@@ -257,6 +265,7 @@ pub(super) struct Turn(Arc<Mutex<TurnState>>);
 
 #[derive(Default)]
 struct TurnState {
+    binding: Option<affinity::Pending>,
     pending: Option<history::Pending>,
     gate: Option<Screening>,
     entry: Option<ReviewedEntry>,
@@ -284,8 +293,19 @@ enum Screening {
 }
 
 impl Turn {
-    pub(super) fn seal_review(&self, usage: &str, reply: llm_access_handoff::ToolReply) {
-        let pending = self.0.lock().pending.take();
+    pub(super) fn seal_review(
+        &self,
+        usage: &str,
+        session: &str,
+        reply: llm_access_handoff::ToolReply,
+    ) {
+        let (pending, binding) = {
+            let mut state = self.0.lock();
+            (state.pending.take(), state.binding.take())
+        };
+        if let Some(binding) = binding {
+            binding.seal(usage, session, reply.clone());
+        }
         if let Some(pending) = pending {
             pending.seal(usage, reply);
         }
@@ -422,6 +442,17 @@ impl Route {
             state.visited = true;
             state.gate.take()
         };
+        // Admission at the key boundary has already run. Avoid even the
+        // node-specific review and catalog refresh for a known closed window.
+        if let Some(backoff) = self.service.window.report() {
+            return Some((
+                None,
+                json!({
+                    "provider":PROVIDER, "rpm":LIFTGATE_RPM, "requested_model":original_model,
+                    "approved":false, "reason":backoff["reason"], "quota":backoff, "sent":false
+                }),
+            ));
+        }
         let mut check = history::Check {
             history: &self.service.history,
             headers,
@@ -461,7 +492,10 @@ impl Route {
         }
         let review_deadline = check.pending.as_ref().map(history::Pending::valid_until);
         if approval.is_some() {
-            self.turn.0.lock().pending = check.pending;
+            let binding = self.service.affinity.prepare(body, endpoint, &model);
+            let mut state = self.turn.0.lock();
+            state.pending = check.pending;
+            state.binding = binding;
         }
         let allowed = approval.map(|proof| Approved {
             model,
@@ -476,6 +510,16 @@ impl Route {
 }
 
 impl Approved {
+    pub(super) fn window(&self) -> Option<Value> {
+        self.service.window.report()
+    }
+
+    pub(super) fn observe_headers(&self, response: &reqwest::Response) -> Option<Value> {
+        self.service
+            .window
+            .observe(response.status(), response.headers())
+    }
+
     pub(super) fn base(&self) -> &str {
         self.service.base()
     }
@@ -496,6 +540,9 @@ impl Approved {
         // A retry can outlive a policy reload or a session ban. Verify the
         // in-memory proof immediately before every physical send.
         let check = || {
+            if let Some((reason, remaining, _)) = self.service.window.remaining() {
+                return Err((reason, Some(remaining)));
+            }
             if self
                 .review_deadline
                 .is_some_and(|until| std::time::Instant::now() >= until)

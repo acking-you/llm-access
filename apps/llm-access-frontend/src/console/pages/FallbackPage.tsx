@@ -39,15 +39,27 @@ function Preview({ value, protectedRoute, inventory }: { value: JsonObject; prot
 }
 
 function ProtectedRoute({ policy, inventory }: { policy: JsonObject; inventory: MappingInventory | null }) {
-  if (!policy || !policy.enabled) return null;
+  const quota = asObject(policy?.quota);
+  const reset = numberValue(quota.reset_ms);
+  const [expired, setExpired] = useState(0);
+  const closed = reset !== expired && reset > Date.now() && reset <= Date.now() + 8 * 86_400_000 &&
+    ["liftgate_quota_window", "liftgate_upstream_429"].includes(text(quota.reason));
+  useEffect(() => {
+    if (!closed) return;
+    const timer = window.setTimeout(() => setExpired(reset), Math.max(0, reset - Date.now()) + 1);
+    return () => window.clearTimeout(timer);
+  }, [closed, reset]);
+  if (!policy?.enabled) return null;
   return <section className="ops-card">
     <h2>Liftgate Claude Code <Pill tone="info">Grok 前置</Pill></h2>
+    {closed && <p role="status"><Pill tone="warning">{quota.window === "five_hour" ? "5 小时额度耗尽" : quota.window === "seven_day" ? "7 天额度耗尽" : "上游限流"}</Pill>{" "}
+      已跳过此节点，预计 {new Date(reset).toLocaleString("zh-CN", { hour12: false })} 恢复。其余节点照常处理。</p>}
     {inventory ? <div className="family-overview">{claudeFamilies.map(id => {
       const rule = mappedTarget(inventory.liftgate.catalog, inventory.model_mappings, liftgate, id);
       return <div key={id}><small>{familyLabel(id)} · {rule.target ? "自定义" : "默认"}</small><code>{rule.model}</code></div>;
     })}</div> : <b>{text(policy.model)}</b>}
     <p>所有 Key、协议与重试共享每 {numberValue(policy.window_seconds)} 秒 {numberValue(policy.rpm)} 次上限。</p>
-    <p>仅在 Kiro 推理路由首次选中 Grok 时尝试。{policy.review_trigger === "keyword_hit"
+    <p>通常在 Grok 之前尝试。已核验归属的工具回传优先交给原会话，额度耗尽时直接跳过。{policy.review_trigger === "keyword_hit"
       ? "先查内容关键词。未命中时直接通过规则检查，命中才调用审核模型，已复核通过的结果会复用。词库不可用、审核关闭、拒绝、超时、出错或超限时跳过。"
       : "内容审核明确通过才可转发，未审核、拒绝、超时、出错或超限时跳过。"}{policy.content_only ? "节点仅做内容审核，不使用 Thinking Guard 判定。" : ""}全局阻断仍然生效。</p>
   </section>;

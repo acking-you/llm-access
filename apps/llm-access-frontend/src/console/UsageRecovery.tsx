@@ -4,7 +4,7 @@ import { CopyValue, Pill } from "./components";
 import { gatewayApi } from "./gateway-api";
 import { formatBytes, formatDuration, formatTime, type JsonObject } from "./model";
 import { protocolName } from "./usage-protocol";
-import { recoveryInfo } from "./usage-recovery";
+import { nativeCacheHitRate, recoveryInfo } from "./usage-recovery";
 import "./usage-recovery.css";
 
 type Recovery = NonNullable<ReturnType<typeof recoveryInfo>>;
@@ -28,9 +28,10 @@ function SessionFacts({ data }: { data: Recovery }) {
     <Metric name="匹配依据">{data.reuse || "—"}</Metric>
     <Metric name="前缀 / 新增消息">{amount(t.matched_messages)} / {amount(t.delta_messages)}</Metric>
     {sample && <>
-      <Metric name="Claude Code 用量">{t.usage_shared ? "共享回复 · 已计入首条请求" : "本次新增"}</Metric>
+      <Metric name="Claude Code 用量">{t.usage_shared ? "共享回复 · 只计一次" : "本次新增"}</Metric>
       <Metric name="普通输入 / 输出">{amount(sample.inputTokens)} / {amount(sample.outputTokens)}</Metric>
       <Metric name="缓存读 / 写">{amount(sample.cachedReadTokens)} / {amount(sample.cachedWriteTokens)}</Metric>
+      <Metric name={t.usage_shared ? "共享回复缓存命中率" : "输入缓存命中率"}>{nativeCacheHitRate(sample)}</Metric>
     </>}
     {data.row.stage === "P0" && Number(t.pruned_prefix_images) > 0 &&
       <Metric name="裁剪前历史一致">沿用原会话，少传 {amount(t.pruned_prefix_images)} 张旧图</Metric>}

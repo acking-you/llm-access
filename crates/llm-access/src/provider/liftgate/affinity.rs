@@ -1,0 +1,181 @@
+//! A route hint, never an approval. A verified peer receipt, exact downstream
+//! batch, original prefix and independent issuer ledger must all agree.
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+
+use axum::http::HeaderMap;
+use llm_access_handoff::ToolReply;
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+
+use super::{catalog, history, service, FamilyMapping};
+
+#[cfg(test)]
+mod tests;
+
+const MAX: usize = 512;
+const TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Default, Clone)]
+pub(super) struct Bindings(Arc<Mutex<VecDeque<Entry>>>);
+
+struct Entry {
+    link: Continuation,
+    reply: ToolReply,
+    prefix: [u8; 32],
+}
+
+#[derive(Clone)]
+pub(in crate::provider) struct Continuation {
+    usage: String,
+    session: String,
+    target: String,
+    issued: Instant,
+}
+
+pub(super) struct Pending {
+    cache: Bindings,
+    prefix: [u8; 32],
+    target: String,
+}
+
+// Transport cache breakpoints can move between requests. Nested arguments,
+// tool results, images and all user/assistant text remain significant.
+fn prefix(body: &Value, messages: &[Value]) -> Option<[u8; 32]> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(
+        &mut hash,
+        &(&body["model"], &body["system"], &body["thinking"], messages.len()),
+    )
+    .ok()?;
+    for message in messages {
+        let mut msg = message.clone();
+        history::normalize_markers(std::slice::from_mut(&mut msg));
+        msg.sort_all_objects();
+        serde_json::to_writer(&mut hash, &msg).ok()?;
+    }
+    Some(hash.finalize().into())
+}
+
+impl Bindings {
+    fn has_live_entries(&self) -> bool {
+        let mut entries = self.0.lock();
+        while entries
+            .front()
+            .is_some_and(|entry| entry.link.issued.elapsed() >= TTL)
+        {
+            entries.pop_front();
+        }
+        !entries.is_empty()
+    }
+
+    pub(super) fn prepare(&self, raw: &[u8], endpoint: &str, target: &str) -> Option<Pending> {
+        if !endpoint.ends_with("/messages") {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(raw).ok()?;
+        if body.get("input").is_some() || body.get("previous_response_id").is_some() {
+            return None;
+        }
+        Some(Pending {
+            cache: self.clone(),
+            prefix: prefix(&body, body["messages"].as_array()?)?,
+            target: target.to_owned(),
+        })
+    }
+}
+
+impl Pending {
+    pub(super) fn seal(self, usage: &str, session: &str, reply: ToolReply) {
+        let mut entries = self.cache.0.lock();
+        entries.retain(|e| e.link.issued.elapsed() < TTL && e.link.usage != usage);
+        if entries.len() >= MAX {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
+            link: Continuation {
+                usage: usage.to_owned(),
+                session: session.to_owned(),
+                target: self.target,
+                issued: Instant::now(),
+            },
+            reply,
+            prefix: self.prefix,
+        });
+    }
+}
+
+impl Continuation {
+    pub(in crate::provider) fn target(&self) -> &str {
+        &self.target
+    }
+    pub(in crate::provider) fn report(&self) -> Value {
+        json!({"priority":true, "reason":"verified_tool_batch", "source_usage_id":self.usage,
+            "session_ref":self.session,"target_model":self.target,"age_ms":self.issued.elapsed().as_millis()})
+    }
+
+    pub(in crate::provider) fn eligible(&self) -> bool {
+        self.issued.elapsed() < TTL && service().is_some_and(|s| s.window.remaining().is_none())
+    }
+
+    pub(in crate::provider) async fn claim(
+        key: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        rules: &[FamilyMapping],
+    ) -> Option<Self> {
+        let service = service()?;
+        if service.window.remaining().is_some()
+            || body.get("input").is_some()
+            || body.get("previous_response_id").is_some()
+        {
+            return None;
+        }
+        let [before @ .., assistant, user] = body["messages"].as_array()?.as_slice() else {
+            return None;
+        };
+        let results = user["content"].as_array()?;
+        if assistant["role"] != "assistant"
+            || user["role"] != "user"
+            || results.is_empty()
+            || !results
+                .iter()
+                .all(|v| v["type"] == "tool_result" && v["tool_use_id"].is_string())
+            || !service.affinity.has_live_entries()
+        {
+            return None;
+        }
+        let parent = service
+            .ledger
+            .verified_liftgate_parent(key, headers, body)
+            .await?;
+        let (model, _) = service
+            .catalog
+            .select(catalog::Choice::new(rules, body["model"].as_str()?));
+        let mut msg = assistant.clone();
+        history::normalize_markers(std::slice::from_mut(&mut msg));
+        let (reply, expected) = {
+            let entries = service.affinity.0.lock();
+            let candidate = entries.iter().find(|e| {
+                e.link.usage == parent && e.link.target == model && e.link.issued.elapsed() < TTL
+            })?;
+            (candidate.reply.clone(), candidate.prefix)
+        };
+        if !reply.matches(msg["content"].as_array()?, results.len())
+            || prefix(body, before)? != expected
+        {
+            return None;
+        }
+        // No request data or hashing under the mutex. Concurrent forks may
+        // race to validate, but only a single one gets the fast path.
+        let mut entries = service.affinity.0.lock();
+        let index = entries.iter().position(|e| {
+            e.link.usage == parent
+                && e.prefix == expected
+                && e.link.target == model
+                && e.link.issued.elapsed() < TTL
+        })?;
+        Some(entries.remove(index)?.link)
+    }
+}

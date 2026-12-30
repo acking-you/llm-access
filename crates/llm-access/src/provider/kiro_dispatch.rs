@@ -1401,6 +1401,11 @@ async fn dispatch_kiro_inner(
                 permit,
                 diagnostics,
             });
+        if parts.extensions.get::<super::liftgate::Continuation>().is_some() {
+            // Preserve the same service scope, request and approval digest
+            // used by the original implicit Kiro -> Liftgate handoff.
+            return KiroDispatchOutcome::Admitted(Box::new(Request::from_parts(parts,Body::from(body))));
+        }
         parts.headers = request_headers.clone();
         let mut graph_body: serde_json::Value =
             serde_json::from_slice(&body).expect("validated request JSON");

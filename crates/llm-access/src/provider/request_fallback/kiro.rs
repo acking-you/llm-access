@@ -159,6 +159,7 @@ pub(super) async fn dispatch(
     request: Request<Body>,
     deps: ProviderDispatchDeps,
     mut automatic: AutomaticRequest,
+    continuation: Option<&super::super::liftgate::Continuation>,
 ) -> Response {
     key.fallback.enabled = true;
     let Some(permit) = automatic.kiro_permit.lock().clone() else {
@@ -217,7 +218,7 @@ pub(super) async fn dispatch(
     merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
     merge_routing_diagnostics_json(&mut meta, &json!({
         "request_chain":automatic.chain,
-        "kiro_key_route":{"mode":"model_chain", "trigger":"kiro_primary_error", "gateway_moderation":"checked_at_kiro_entry"},
+        "kiro_key_route":{"mode":"model_chain", "trigger":if continuation.is_some() {"liftgate_tool_return"} else {automatic.trigger}, "gateway_moderation":"checked_at_kiro_entry"},
         "special_request_type":"kiro_key_fallback",
     }).to_string());
     let mut fallback =
@@ -228,7 +229,7 @@ pub(super) async fn dispatch(
         ["capture_success_details"]
         .as_bool()
         .unwrap_or(false);
-    Box::pin(dispatch_moderation_fallback(ModerationFallbackInput {
+    let input = ModerationFallbackInput {
         liftgate: automatic.liftgate.route(&deps, &config.fallback_model_mappings),
         key,
         provider_type: ProviderType::Kiro,
@@ -245,8 +246,12 @@ pub(super) async fn dispatch(
         control_store: deps.control_store,
         review_id: String::new(),
         review_diagnostics: None,
-    }))
-    .await
+    };
+    if let Some(link) = continuation {
+        return Box::pin(super::super::moderation_fallback::dispatch_continuation(input, link))
+            .await;
+    }
+    Box::pin(dispatch_moderation_fallback(input)).await
 }
 
 #[cfg(test)]

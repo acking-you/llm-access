@@ -104,7 +104,8 @@ const peer = createServer(async (req, res) => {
   if (path.endsWith("/review-keys")) result = { selected: { id: "review", name: "内部审核", review_opencode_key_id: null } };
   if (path.endsWith("/keys")) result = { total: 1, keys: [key] };
   if (path.endsWith("/keys/kiro-team")) result = Object.assign(key, JSON.parse(body));
-  if (path.endsWith("/fallback-services")) result = mappings;
+  if (path.endsWith("/fallback-services")) result = { ...mappings, liftgate: { ...mappings.liftgate,
+    quota: { window: "five_hour", reason: "liftgate_quota_window", reset_ms: Date.now() + 120_000 } } };
   if (path.endsWith("/fallback-model-mappings")) result = saveMappings(body);
   if (path.endsWith("/loop")) result = { enabled: true, interval_seconds: 60, batch_limit: 20 };
   if (path.endsWith("/runs") || path.endsWith("/model-profiles")) result = [];
@@ -275,6 +276,15 @@ try {
   await shot("mobile-usage-chain");
   await verifyRecovery(page, address, recovery, shot, true);
   await verifyIdleBoard(browser, address, board);
+  await page.clock.install();
+  await page.goto(address + "/policy/fallback");
+  const notice = page.getByRole("status").filter({ hasText: "5 小时额度耗尽" });
+  await notice.waitFor();
+  await notice.scrollIntoViewIfNeeded();
+  await shot("mobile-window");
+  await page.clock.fastForward(121_000);
+  await notice.waitFor({ state: "detached" });
+  await page.getByText(/所有 Key、协议与重试共享每 60 秒 20 次上限/).waitFor();
   assert.deepEqual(errors, []);
 } finally {
   await browser?.close();

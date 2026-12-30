@@ -257,6 +257,21 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
         v["transfer"][field] = val;
     }
     let parse = |v: &Value| link.receive(v.to_string().as_bytes(), MODEL, PROTOCOL);
+    for window in ["five_hour_limit", "seven_day_limit"] {
+        let mut refusal = link.pending(MODEL, PROTOCOL);
+        refusal["status"] = json!("failed");
+        refusal["failure"] = json!(window);
+        refusal["files"] = json!("none");
+        let verified = parse(&refusal).expect("typed quota refusal");
+        assert_eq!(verified["stage"], "P3");
+        assert_eq!(verified["failure"], window);
+        assert_eq!(verified["receipt_verified"], true);
+        assert_eq!(verified["sent_to_liftgate"], true);
+        assert!(verified["transfer"]["submitted_ms"].is_null());
+    }
+    let mut late = v.clone();
+    late["transfer"]["reuse"] = json!("expired_tool_results");
+    assert_eq!(parse(&late).expect("late batch")["transfer"]["reuse"], "expired_tool_results");
     let received = parse(&v).expect("valid fixture");
     assert_eq!(received["receipt_verified"], true);
     assert_eq!(received["transfer"]["confirmed_parts"], 4);

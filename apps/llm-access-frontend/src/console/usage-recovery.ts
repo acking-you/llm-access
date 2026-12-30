@@ -1,5 +1,16 @@
 import type { JsonObject, Tone } from "./model";
 
+// Claude Code reports cache reads and writes separately from ordinary
+// input. A partial or empty receipt is not a measured cache miss.
+export function nativeCacheHitRate(sample: JsonObject): string {
+  const values = [sample.inputTokens, sample.cachedReadTokens, sample.cachedWriteTokens];
+  if (!values.every((value): value is number => typeof value === "number" &&
+      Number.isSafeInteger(value) && value >= 0)) return "—";
+  const [ordinary, read, write] = values;
+  const total = ordinary + read + write;
+  return total > 0 && Number.isSafeInteger(total) ? `${(read / total * 100).toFixed(1)}%` : "—";
+}
+
 const stageNames = {
   P0: "P0 · 原会话续接", P1: "P1 · 增量恢复", P2: "P2 · 历史导入", P3: "P3 · 交回原链", fresh: "新会话",
 };
@@ -21,6 +32,7 @@ const reuseReasons = {
   first_turn: "首次请求", awaiting_tool: "匹配等待中的工具调用", exact_prefix: "历史前缀一致",
   verified_checkpoint: "已核验检查点", no_checkpoint: "无匹配检查点", ambiguous: "分支不唯一",
   foreign_results: "工具来自其他上游", no_text_boundary: "没有已完成的文字回复", large_delta: "新增内容超过直贴阈值",
+  expired_tool_results: "原会话已释放，核验迟到的工具结果后恢复",
 };
 const files = {
   none: "无临时文件", staging: "写入中", present: "待回收", reclaimed: "已回收", cleanup_failed: "回收失败",
@@ -38,6 +50,7 @@ const reasons = {
   hook_size: "回调超限", hook_queue: "回调队列异常",
   not_acknowledged: "CLI 未确认加载", rejected: "历史未获接收", interrupted: "恢复中断",
   cancelled: "恢复已取消", upstream: "上游未完成本轮", upstream_failed: "上游返回错误",
+  five_hour_limit: "5 小时额度已耗尽，未提交", seven_day_limit: "7 天额度已耗尽，未提交",
   expired: "原生会话已过期", invalid_reference: "恢复引用无效", replay: "检测到重复执行",
   receipt_missing: "未收到可验证的恢复回执", receipt_invalid: "回执与本次请求不匹配",
   liftgate_rpm_exceeded: "共享窗口已满", liftgate_limiter_unavailable: "限流服务不可用",
@@ -119,8 +132,11 @@ export function continuationUsage(row: JsonObject, diagnostics: JsonObject) {
     .some(n => n != null && n !== 0)) return null;
   const attempts = object(diagnostics.request_chain).attempts;
   const final = Array.isArray(attempts) && attempts.length ? object(attempts.at(-1)) : null;
-  const visit = recoveryInfo((final ? object(final.routing_diagnostics_json) : diagnostics).liftgate_recovery);
-  if (!visit?.verified || visit.failed || !visit.usage || visit.usage !== (final?.id ?? row.id)) return null;
+  const terminal = final ? object(final.routing_diagnostics_json) : diagnostics;
+  const provider = object(terminal.moderation_fallback).target_provider;
+  if (provider && provider !== "liftgate-claude-code") return null;
+  const visit = recoveryInfo(terminal.liftgate_recovery);
+  if (!visit?.verified || visit.failed || !visit.usage || (visit.usage !== row.id && visit.usage !== final?.id)) return null;
   const sample = object(visit.transfer.native_usage);
   const counts = [sample.inputTokens, sample.cachedReadTokens, sample.cachedWriteTokens, sample.outputTokens];
   if (!counts.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) || !counts.some(n => n > 0)) {

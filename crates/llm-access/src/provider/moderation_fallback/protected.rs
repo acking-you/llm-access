@@ -114,13 +114,15 @@ pub(super) struct Handoff {
 // transport errors and all other providers on their normal retry policy.
 const BUSY: &str = "upstream failed the turn (upstream_unavailable): Claude Code is busy. Finish \
                     an active turn before starting another session.";
+const OCCUPIED: &str = "upstream failed the turn (upstream_unavailable): Claude Code is busy. \
+                        Running turns and pending tool results occupy the available sessions.";
 const NO_TOOL_TURN: &str = "upstream failed the turn (invalid_request): Claude Code tool result \
                             has no matching live turn. Check the instance, conversation, model \
                             and call IDs";
 
 pub(super) fn session_reason(message: &str) -> Option<&'static str> {
     match message.trim() {
-        BUSY => Some("instance_busy"),
+        BUSY | OCCUPIED => Some("instance_busy"),
         NO_TOOL_TURN => Some("tool_turn_missing"),
         m if m.ends_with("Claude Code did not confirm delivery of the exact input") => Some("input_unconfirmed"),
         m if m.ends_with("Claude Code input preparation timed out before Enter. The prompt was not submitted") => Some("prepare_timeout"),
@@ -161,10 +163,10 @@ pub(super) fn session_failure(status: StatusCode, body: &[u8]) -> Option<&'stati
     let envelope = serde_json::from_slice::<Value>(body).ok()?;
     let message = envelope.pointer("/error/message")?.as_str()?.trim();
     match (status, message) {
-        (StatusCode::BAD_GATEWAY, BUSY) | (StatusCode::BAD_REQUEST, NO_TOOL_TURN) => {
+        (StatusCode::BAD_GATEWAY, BUSY | OCCUPIED) | (StatusCode::BAD_REQUEST, NO_TOOL_TURN) => {
             session_reason(message)
         },
-        (_, BUSY | NO_TOOL_TURN) => None,
+        (_, BUSY | OCCUPIED | NO_TOOL_TURN) => None,
         _ => session_reason(message),
     }
 }

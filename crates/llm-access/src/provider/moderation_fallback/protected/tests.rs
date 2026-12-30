@@ -144,6 +144,11 @@ impl Peer {
                     return ([(header::CONTENT_TYPE,"text/event-stream")],format!("{prefix}event: {kind}\ndata: {value}\n\n")).into_response();
                 }
                 let status = if model == "earlier" { StatusCode::BAD_GATEWAY } else { status };
+                if protected && status == StatusCode::TOO_MANY_REQUESTS {
+                    return (status, [("retry-after", "1800"),("x-lg-quota-window","five_hour")], Json(json!({
+                        "error":{"type":"rate_limit_error","message":"synthetic reset"}
+                    }))).into_response();
+                }
                 if !status.is_success() {
                     return (status, Json(json!({"error":{"type":"unavailable","message":"synthetic error"}}))).into_response()
                 }
@@ -354,6 +359,43 @@ async fn liftgate_runs_only_immediately_before_grok_and_retries_in_place() {
                 .count(),
             2
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn subscription_window_skips_both_protocols_and_does_not_spend_another_slot() {
+    let h = Harness::new(StatusCode::TOO_MANY_REQUESTS).await;
+    liftgate::with_fixture(&h.local.url, async {
+        let already_approved = allowed()
+            .route(&h.deps, &[])
+            .expect("service")
+            .evaluate(
+                &test_key(),
+                br#"{"messages":[{"role":"user","content":"ok"}]}"#,
+                "original",
+                &HeaderMap::new(),
+                "/v1/messages",
+            )
+            .await
+            .expect("decision")
+            .0
+            .expect("approved");
+        assert_eq!(send(h.input(&allowed(), 0)).await, StatusCode::OK);
+        assert_eq!(send(h.input(&allowed(), 1)).await, StatusCode::OK);
+        assert_eq!(h.models(), [liftgate::MODEL, "grok-4.7", "grok-4.7"]);
+        let events = h.events(3).await;
+        assert!(events
+            .iter()
+            .any(|e| e["liftgate_quota"]["reason"] == "liftgate_quota_window"));
+        assert!(events.iter().any(|e| e["liftgate"]["sent"] == false
+            && e["liftgate"]["reason"] == "liftgate_quota_window"
+            && e["liftgate"]["quota"]["reset_ms"].is_i64()));
+        let id = test_key().key_id;
+        let deny = already_approved
+            .request(&id, true, header::HeaderValue::from_static("fixture"))
+            .await;
+        assert!(matches!(deny, Err(("liftgate_quota_window", Some(_)))));
     })
     .await;
 }

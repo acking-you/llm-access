@@ -94,6 +94,27 @@ pub(super) enum ReviewTrigger {
 }
 
 impl ModerationFallbackConfig {
+    // Eligibility is evaluated on the key's resolved, model-specific plan,
+    // including managed routes. An old session can never add a destination.
+    pub(super) fn includes_grok(&self) -> bool {
+        if let Some(graph) = &self.graph {
+            return graph.iter().any(|target| {
+                if target.managed_routes.is_empty() {
+                    protected::is_grok(&target.target.model)
+                } else {
+                    target
+                        .managed_routes
+                        .iter()
+                        .any(|route| protected::is_grok(&route.target.model))
+                }
+            });
+        }
+        protected::is_grok(&self.model)
+            || self
+                .additional_targets
+                .iter()
+                .any(|t| protected::is_grok(&t.model))
+    }
     /// Explicit opt-in is per receiving node. Filter before any weighted
     /// selection or retries. An empty result preserves the local decision.
     pub(super) fn for_review(
@@ -282,6 +303,45 @@ fn new_moderation_fallback_trace(input: &ModerationFallbackInput) -> ModerationF
 
 pub(super) async fn dispatch_moderation_fallback(input: ModerationFallbackInput) -> Response {
     Box::pin(chain::dispatch(input)).await
+}
+
+pub(super) async fn dispatch_continuation(
+    mut input: ModerationFallbackInput,
+    link: &liftgate::Continuation,
+) -> Response {
+    merge_routing_diagnostics_json(
+        &mut input.usage_meta,
+        &json!({"liftgate_affinity":link.report()}).to_string(),
+    );
+    let handoff = if input.config.includes_grok() && link.eligible() {
+        protected::before_grok(&mut input).await
+    } else {
+        None
+    };
+    let Some(mut handoff) = handoff.filter(|h| link.target() == h.approved.model) else {
+        input.config.provider_type = liftgate::PROVIDER.into();
+        input.config.model = link.target().to_owned();
+        input.config.base_url.clear();
+        let trace = new_moderation_fallback_trace(&input);
+        let protocol = resolved_protocol_family(input.provider_type, &input.endpoint);
+        return fallback_preflight_failure(
+            &mut input,
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Protected continuation unavailable before dispatch",
+            "liftgate_continuation_skipped",
+            &trace,
+        )
+        .await;
+    };
+    if let Some(node) = handoff.target.node.as_mut() {
+        node.stage_id = "tool-continuation".into();
+        node.policy.retries = 0;
+    }
+    // This one physical attempt is an extra segment ahead of the configured
+    // order. It cannot accidentally choose Grok or try the tool result twice.
+    input.config.graph = Some(vec![handoff.target]);
+    Box::pin(chain::run(input, Some(handoff.approved))).await
 }
 
 fn invalid_completed_response(body: &[u8]) -> bool {
@@ -502,8 +562,9 @@ async fn dispatch_fallback_attempt(
             },
             Err((reason,retry_after_ms)) => {
                 pending["failure"] = json!(reason);
+                let quota=approved.window();
                 merge_routing_diagnostics_json(&mut input.usage_meta,
-                    &json!({"liftgate_recovery":pending,"liftgate_admission":{"allowed":false,"reason":reason,"retry_after_ms":retry_after_ms}}).to_string());
+                    &json!({"liftgate_recovery":pending,"liftgate_admission":{"allowed":false,"reason":reason,"retry_after_ms":retry_after_ms,"quota":quota}}).to_string());
                 let mut response = fallback_preflight_failure(
                     &mut input,
                     protocol_family,
@@ -640,6 +701,13 @@ async fn dispatch_fallback_attempt(
     input.usage_meta.mark_upstream_headers();
     let mut response = response;
     let mut protected_veto = false;
+    if let Some(window) = handoff.and_then(|approved| approved.observe_headers(&response)) {
+        protected_veto = true;
+        merge_routing_diagnostics_json(
+            &mut input.usage_meta,
+            &json!({"liftgate_quota":window}).to_string(),
+        );
+    }
     if let Some(link) = &recovery {
         use llm_access_handoff::RECEIPT;
         let receipt = if response.headers().get_all(RECEIPT).iter().count() == 1 {

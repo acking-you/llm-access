@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { continuationUsage, recoveryInfo, recoverySummary } from "../src/console/usage-recovery.ts";
+import { continuationUsage, nativeCacheHitRate, recoveryInfo, recoverySummary } from "../src/console/usage-recovery.ts";
 import { receipt } from "./usage-recovery.fixture.mjs";
+
+test("cache reads are divided by all input including writes, never guessed from an incomplete receipt", () => {
+  const sample = { inputTokens: 20, cachedReadTokens: 750, cachedWriteTokens: 230, outputTokens: 300 };
+  assert.equal(nativeCacheHitRate(sample), "75.0%");
+  assert.equal(nativeCacheHitRate({ ...sample, cachedReadTokens: 0 }), "0.0%");
+  assert.equal(nativeCacheHitRate({ inputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 }), "—");
+  for (const value of [undefined, null, "0", -1, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(nativeCacheHitRate({ ...sample, cachedWriteTokens: value }), "—");
+  }
+});
 
 test("continuations show only a verified final sample without changing incremental accounting", () => {
   const row = { id: receipt.usage_id, status_code: 200, input_uncached_tokens: 0, input_cached_tokens: 0, output_tokens: 0 };
@@ -20,6 +30,10 @@ test("continuations show only a verified final sample without changing increment
   const attempts = [{ ...row, routing_diagnostics_json: diagnostics }];
   const chain = { ...diagnostics, request_chain: { attempts } };
   assert.equal(continuationUsage(row, chain).kind, "shared");
+  attempts[0].id = row.id + "-1";
+  assert.equal(continuationUsage(row, chain).kind, "shared");
+  assert.equal(continuationUsage(row, { ...diagnostics, moderation_fallback: { target_provider: "cursor" } }), null);
+  assert.match(recoveryInfo({ ...visit, transfer: { method: "inline_history", reuse: "expired_tool_results" } }).reuse, /迟到的工具/);
   attempts.push({ id: row.id + "-1", routing_diagnostics_json: {} });
   assert.equal(continuationUsage(row, chain), null);
 });

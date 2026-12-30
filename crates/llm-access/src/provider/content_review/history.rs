@@ -100,7 +100,7 @@ fn digest(value: impl Serialize) -> Option<[u8; 32]> {
 
 // Only top-level transport markers are immaterial. In particular a field
 // named cache_control inside tool arguments, results or metadata is data.
-fn normalize_markers(messages: &mut [Value]) {
+pub(in crate::provider) fn normalize_markers(messages: &mut [Value]) {
     for message in messages {
         for part in message
             .get_mut("content")

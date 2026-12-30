@@ -117,8 +117,8 @@ pub(super) fn record(
         && (receipt["status"] == "waiting"
             || (receipt["status"] == "running" && receipt["stream_finished"] == true))
     {
-        if let Some(reply) = reply {
-            turn.seal_review(usage, reply);
+        if let (Some(reply), Some(session)) = (reply, receipt["session_ref"].as_str()) {
+            turn.seal_review(usage, session, reply);
         }
     }
     if receipt["receipt_verified"] == true

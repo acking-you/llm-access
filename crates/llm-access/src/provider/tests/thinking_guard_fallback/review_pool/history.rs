@@ -118,15 +118,110 @@ async fn liftgate_tool_history_reuses_only_the_verified_batch_and_scans_new_evid
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     exercise(false).await;
     exercise(true).await;
+    implicit().await;
 }
 
-async fn exercise(stream: bool) {
+// The ordinary path is Kiro first. Only an independently confirmed pending
+// batch may preempt it. A 429 on that path restores the original order once,
+// then closes the local window even for a different conversation.
+async fn implicit() {
     let peers = Peers::start(true, false, Verdict::Allow).await;
     let mut setup = peers.configure_with_rpm(20).await;
     setup
         .store
         .kiro_thinking_guard_enabled
         .store(false, Ordering::SeqCst);
+    terms(&setup);
+    let gate = crate::moderation::ModerationGate::new(setup.store.clone());
+    gate.reload().await.expect("moderation snapshot");
+    setup.state.set_moderation_gate(gate);
+    {
+        let mut policy = setup.store.fallback.lock().expect("policy");
+        policy.graph = None;
+        policy.targets =
+            serde_json::from_value(json!([{"provider_type":"cursor","model":"grok-4.7"}]))
+                .expect("grok route");
+        policy.enabled = false;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let handler = move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 2 {
+                return (StatusCode::TOO_MANY_REQUESTS,[("retry-after","30"),("x-lg-quota-window","five_hour")],
+                    Json(json!({"error":{"type":"rate_limit_error","message":"subscription exhausted"}}))).into_response();
+            }
+            tool_turn(n, headers, body)
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("local peer");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let app = Router::new().route("/p/claude-code/v1/messages", axum::routing::post(handler));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("peer") });
+    let run = async {
+        let mut messages = vec![json!({"role":"user","content":"Find the first item."})];
+        for n in 0..4 {
+            let reply = send(&setup, &messages, false).await;
+            let rows = attempts(&setup, n + 1).await;
+            let data = rows.last().expect("diagnostics");
+            let chain: Vec<_> = setup
+                .store
+                .usage_events
+                .lock()
+                .expect("usage")
+                .iter()
+                .filter(|e| e.key_id != "review-key")
+                .filter_map(|e| {
+                    serde_json::from_str::<Value>(e.routing_diagnostics_json.as_ref()?).ok()
+                })
+                .filter(|v| v["request_chain"]["record_kind"] == "request")
+                .filter_map(|v| v["request_chain"]["attempts"].as_array().cloned())
+                .nth(n)
+                .expect("request attempts");
+            match n {
+                0 => {
+                    assert!(chain.len() >= 2, "{chain:?}");
+                    assert!(data["liftgate_affinity"].is_null());
+                },
+                1 => {
+                    assert_eq!(chain.len(), 1, "{chain:?}");
+                    assert_eq!(data["liftgate_affinity"]["priority"], true, "{data}");
+                    assert_eq!(data["liftgate_recovery"]["ownership"], "verified");
+                    assert_eq!(data["liftgate_recovery"]["stage"], "P0");
+                },
+                2 => {
+                    assert_eq!(chain[0]["status_code"], 429, "{chain:?}");
+                    assert_eq!(
+                        chain[0]["routing_diagnostics_json"]["liftgate_affinity"]["priority"],
+                        true
+                    );
+                    assert!(chain.len() >= 3, "{chain:?}");
+                    assert!(data["liftgate_recovery"].is_null());
+                    assert_eq!(data["moderation_fallback"]["target_model"], "grok-4.7");
+                    messages = vec![json!({"role":"user","content":"Find a different item."})];
+                },
+                _ => {
+                    assert_eq!(data["liftgate"]["reason"], "liftgate_quota_window", "{data}");
+                    assert_eq!(data["liftgate"]["sent"], false);
+                    assert_eq!(data["moderation_fallback"]["target_model"], "grok-4.7");
+                },
+            }
+            if n < 2 {
+                assert_eq!(data["liftgate_admission"]["allowed"], true, "turn {n}");
+                messages.push(json!({"role":"assistant","content":reply["content"]}));
+                messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":reply["content"][1]["id"],"content":"ok"}]}));
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    };
+    liftgate::with_fixture(&base, run).await;
+    server.abort();
+}
+
+fn terms(setup: &Setup) {
     setup
         .store
         .moderation_categories
@@ -155,6 +250,16 @@ async fn exercise(stream: bool) {
                 created_at_ms: 1,
             });
     }
+}
+
+async fn exercise(stream: bool) {
+    let peers = Peers::start(true, false, Verdict::Allow).await;
+    let mut setup = peers.configure_with_rpm(20).await;
+    setup
+        .store
+        .kiro_thinking_guard_enabled
+        .store(false, Ordering::SeqCst);
+    terms(&setup);
     let gate = crate::moderation::ModerationGate::new(setup.store.clone());
     gate.reload().await.expect("moderation snapshot");
     setup.state.set_moderation_gate(gate);
@@ -219,6 +324,12 @@ async fn buffered_chain(setup: &Setup, peers: &Peers) {
         let data = rows.last().expect("diagnostics");
         let review = &data["liftgate"]["review"];
         assert_eq!(data["liftgate_admission"]["allowed"], true, "{data}");
+        assert_eq!(data["liftgate_affinity"]["priority"]==true, n>0 && n!=3, "turn {n}: {data}");
+        if n > 0 && n != 3 {
+            assert_eq!(data["liftgate_affinity"]["source_usage_id"], rows[n-1]["liftgate_recovery"]["usage_id"]);
+            assert_eq!(data["liftgate_affinity"]["session_ref"], data["liftgate_recovery"]["session_ref"]);
+            assert_eq!(data["fallback_graph"]["stage_id"],"tool-continuation");
+        }
         assert_eq!(data["liftgate_recovery"]["receipt_verified"], true);
         if n > 0 {
             assert_eq!(data["liftgate_recovery"]["ownership"], "verified", "{data}");
@@ -281,6 +392,7 @@ async fn streamed_chain(setup: &Setup, peers: &Peers) {
         let data = rows.last().expect("diagnostics");
         let review = &data["liftgate"]["review"];
         assert_eq!(data["liftgate_recovery"]["status"], "waiting");
+        assert_eq!(data["liftgate_affinity"]["priority"]==true, n>0 && !changed, "turn {n}: {data}");
         assert_eq!(review["review_attempted"], n == 0 || changed, "turn {n} {review}");
         assert_eq!(peers.review_inputs.lock().expect("reviews").len(), reviews);
         if n > 0 && !changed {

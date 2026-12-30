@@ -10,6 +10,26 @@ test("preview inserts one guarded handoff only for a Grok target", () => {
   assert.deepEqual(withLiftgate(["grok-4.7"], true, "claude-opus-5-6"), ["Liftgate（审核通过） claude-opus-5-6", "grok-4.7"]);
 });
 
+test("an exhausted window separates the initial refusal from unattempted requests", () => {
+  const quota = { reason: "liftgate_quota_window", reset_ms: Date.UTC(2026, 1, 17, 1, 30) };
+  const issued = { provider: "liftgate-claude-code", approved: true, reason: "keyword_clear" };
+  const denied = liftgateDecision({ liftgate: issued, liftgate_admission: { allowed: true }, liftgate_quota: quota });
+  assert.match(denied.label, /订阅额度已耗尽/);
+  assert.equal(denied.failed, true);
+  assert.equal(denied.limited, false);
+  const actual = liftgateDecision({ liftgate: { ...issued, approved: false, reason: quota.reason, quota }, moderation_fallback: { target_provider: "cursor" } });
+  assert.equal(actual.limited, false);
+  const skipped = liftgateDecision({ liftgate: { ...issued, approved: false, reason: quota.reason, quota } });
+  assert.equal(skipped.allowed, false);
+  assert.equal(skipped.failed, false);
+  assert.match(skipped.detail, /订阅额度已耗尽.*未向该节点发送.*预计恢复/);
+  const priority = { priority: true, reason: "verified_tool_batch", session_ref: "1".repeat(24), source_usage_id: "llm-usage-5b7ac3f7-a6e4-4366-86d3-000000000008", age_ms: 3412 };
+  const linked = () => liftgateDecision({ liftgate: issued, liftgate_admission: { allowed: true }, liftgate_affinity: priority });
+  assert.equal(linked().priority.age, 3412);
+  priority.source_usage_id = "unverified";
+  assert.equal(linked().priority, null);
+});
+
 test("blocked handoffs retain rationale, audit link and planned model separately from Grok", () => {
   const report = { provider: "liftgate-claude-code", approved: false, reason: "review_blocked",
     requested_model: "fable", model: "claude-opus-5-6", mapping: { family: "fable", override: false },

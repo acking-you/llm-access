@@ -5,6 +5,7 @@ const MAX_PRELUDE_BYTES: usize = 1024 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 struct Chain {
+    continuation: Option<liftgate::Approved>,
     handoff: Option<protected::Handoff>,
     inserted: bool,
     continue_after_stream_failure: bool,
@@ -72,6 +73,7 @@ impl Chain {
             .collect()
         });
         Self {
+            continuation: None,
             handoff: None,
             inserted: false,
             continue_after_stream_failure,
@@ -291,7 +293,12 @@ impl Chain {
             .to_string(),
         );
         self.trace = Some(trace.clone());
-        dispatch_fallback_attempt(input, trace, self.handoff.as_ref().map(|h| &h.approved)).await
+        let admission = self
+            .handoff
+            .as_ref()
+            .map(|h| &h.approved)
+            .or(self.continuation.as_ref());
+        dispatch_fallback_attempt(input, trace, admission).await
     }
 
     fn failed(
@@ -370,7 +377,15 @@ impl Chain {
 }
 
 pub(super) async fn dispatch(input: ModerationFallbackInput) -> Response {
+    run(input, None).await
+}
+
+pub(super) async fn run(
+    input: ModerationFallbackInput,
+    continuation: Option<liftgate::Approved>,
+) -> Response {
     let mut chain = Chain::new(input);
+    chain.continuation = continuation;
     if !chain.has_next() {
         let trace = new_moderation_fallback_trace(&chain.input);
         let protocol = resolved_protocol_family(chain.input.provider_type, &chain.input.endpoint);

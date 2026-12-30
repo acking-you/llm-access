@@ -8,7 +8,8 @@ import { protocolName, protocolTarget } from "./usage-protocol";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
-import { asObject, text, type JsonObject } from "./model";
+import { asObject, formatDuration, text, type JsonObject } from "./model";
+import { continuationUsage } from "./usage-recovery";
 import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
 function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
@@ -46,6 +47,13 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
         <Pill tone={handoff.allowed && !handoff.failed ? "success" : "warning"}>{handoff.label}</Pill>
         <span>{handoff.reused && handoff.allowed && !handoff.failed ? handoff.summary : handoff.detail}</span>
       </div>
+      {handoff.priority && <div className="lg-rc-actions">
+        <Pill tone="info">工具回传优先</Pill>
+        <span>上轮发出后 {formatDuration(handoff.priority.age)} · 原会话 <code>{handoff.priority.session.slice(0, 8)}</code></span>
+        {handoff.priority.usage !== row.id && <button type="button" className="ghost" onClick={() => onOpenEvent(handoff.priority!.usage)}>
+          <ExternalLink size={13} />查看工具发起记录
+        </button>}
+      </div>}
       {handoff.metrics && <dl className="lg-rc-grid">
         {handoff.metrics.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
       </dl>}
@@ -119,7 +127,8 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
-        const role = asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
+        const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
+        const counts = continuationUsage(row, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...row, id: eventId }, diagnostics));
         const providerId = text(trace.cursor_usage_event_id, "");
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
@@ -134,7 +143,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
             <AccountTimeline diagnostics={diagnostics} />
             {!handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
-            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · 输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</span>}
+            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</>}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
             {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
               <summary>此次会话与缓存路由</summary>

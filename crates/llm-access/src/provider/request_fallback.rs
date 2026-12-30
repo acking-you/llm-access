@@ -251,10 +251,10 @@ async fn dispatch_proxy(
     } else {
         VecDeque::from([Segment::Native(None)])
     };
-    let Some(segment) = segments.pop_front() else {
+    let Some(mut segment) = segments.pop_front() else {
         return request_error(StatusCode::SERVICE_UNAVAILABLE, "No enabled route in graph");
     };
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let body =
         match to_bytes(body, usize::try_from(config.max_request_body_bytes).unwrap_or(usize::MAX))
             .await
@@ -321,6 +321,45 @@ async fn dispatch_proxy(
     let endpoint = endpoint(parts.uri.path());
     let (model, observed_tools) = {
         let value = serde_json::from_slice::<Value>(&body).ok();
+        let mut priority = parts.extensions.remove::<super::liftgate::Continuation>();
+        if priority.is_none()
+            && model_fallback_configured
+            && endpoint.ends_with("/messages")
+            && (explicit || segments.iter().any(|s| matches!(s, Segment::External(_))))
+        {
+            if let Some(wire) = value.as_ref() {
+                priority = super::liftgate::Continuation::claim(
+                    &key.key_id,
+                    &parts.headers,
+                    wire,
+                    &config.fallback_model_mappings,
+                )
+                .await;
+            }
+        }
+        if let Some(link) = priority.filter(|c| {
+            c.eligible()
+                && super::moderation_fallback::ModerationFallbackConfig::for_key(
+                    &config,
+                    &key,
+                    value
+                        .as_ref()
+                        .and_then(|v| v["model"].as_str())
+                        .unwrap_or_default(),
+                )
+                .includes_grok()
+        }) {
+            if parts.extensions.get::<kiro::GraphAdmitted>().is_none() {
+                // Reuse the existing key/session limits, validation and global
+                // screening boundary. This extension never comes from HTTP.
+                parts.extensions.insert(link);
+                parts.extensions.insert(kiro::GraphEntry);
+                return native_dispatch(key, Request::from_parts(parts, Body::from(body)), deps)
+                    .await;
+            }
+            segments.push_front(segment);
+            segment = Segment::Continuation(link);
+        }
         let observed =
             if let (Some(ledger), Some(value)) = (super::liftgate::ledger(), value.as_ref()) {
                 Some((ledger.issuer(&key.key_id, &parts.headers, value).await, Default::default()))
@@ -483,6 +522,10 @@ async fn dispatch_segment(
     let mut parts = parts.clone();
     let mut key = key.clone();
     match segment {
+        Segment::Continuation(link) => {
+            kiro::dispatch(key,Request::from_parts(parts,Body::from(body.clone())),
+                deps.clone(),automatic.clone(),Some(link)).await
+        },
         Segment::Sol => sol::dispatch(key, parts, body.clone(), deps.clone(), automatic).await,
         Segment::Native(node) => {
             automatic.kiro_level_retries = Arc::default();
@@ -506,6 +549,7 @@ async fn dispatch_segment(
                     Request::from_parts(parts, Body::from(body.clone())),
                     deps.clone(),
                     automatic.clone(),
+                    None,
                 )
             .await
         },
@@ -623,6 +667,12 @@ impl PendingFallback {
                 .unwrap_or_else(|| json!({}));
             if let Some(diagnostics) = automatic.diagnostics.as_object_mut() {
                 diagnostics.remove("chain_synthetic");
+                if matches!(segment,Segment::Continuation(_)) {
+                    // The protected turn already has its own Usage attempt.
+                    // Never attribute its receipt or provider to the retry.
+                    diagnostics.retain(|k,_| matches!(k.as_str(),
+                        "content_review"|"kiro_key_route"|"kiro_session"|"kiro_thinking_guard"));
+                }
             }
             let failure_key = if segment.is_native() {
                 "kiro_primary_failure"
