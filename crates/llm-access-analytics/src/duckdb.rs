@@ -379,6 +379,11 @@ fn has_external_detail_payloads(
 }
 
 /// Return the insert statement for the DuckDB `usage_events` fact table.
+///
+/// DuckDB retains conflict buffers for each row-level ON CONFLICT until
+/// commit. Check the primary key within the same transaction instead, also
+/// for details and receipts. Replays affect zero rows and never add traffic
+/// twice. The unique constraint still rejects conflicting concurrent writes.
 pub fn insert_usage_event_sql() -> &'static str {
     "INSERT INTO usage_events (
         source_seq, source_event_id, event_id, created_at_ms, created_at,
@@ -401,8 +406,9 @@ pub fn insert_usage_event_sql() -> &'static str {
         proxy_url_at_event, error_class, session_blocked, error_message,
         response_image_count, upstream_request_method, upstream_request_url,
         upstream_request_headers_json, route_resolve_ms, route_snapshot_ms,
-        route_account_views_ms, rpm_normalize_ms
-     ) VALUES (
+        route_account_views_ms, rpm_normalize_ms,
+        harness_id, harness_signature, harness_tool_count
+     ) SELECT
         ?1, ?2, ?3, ?4, to_timestamp(?4 / 1000.0),
         CAST(to_timestamp(?4 / 1000.0) AS DATE),
         date_trunc('hour', to_timestamp(?4 / 1000.0)),
@@ -410,9 +416,8 @@ pub fn insert_usage_event_sql() -> &'static str {
         ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
         ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46,
         ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61,
-        ?62, ?63, ?64, ?65, ?66, ?67, ?68
-     )
-     ON CONFLICT DO NOTHING"
+        ?62, ?63, ?64, ?65, ?66, ?67, ?68, ?69, ?70, ?71
+     WHERE NOT EXISTS (SELECT 1 FROM usage_events WHERE event_id = ?3)"
 }
 
 #[cfg(feature = "duckdb-runtime")]

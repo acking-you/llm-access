@@ -56,6 +56,12 @@ test("local console separates embedded routes, private peers and failed upstream
     assert.ok((await js.text()).length);
     assert.match(response.headers.get("content-security-policy"), /frame-ancestors 'none'/);
   }
+  for (const mark of ["codex", "claude", "opencode", "pi", "omp", "dsh"]) {
+    const response = await fetch(base + "/harness/" + mark + ".svg");
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /image\/svg\+xml/);
+    assert.match(await response.text(), /<svg viewBox=/);
+  }
   for (const path of ["/assets/missing.js", "/admin/cursor-gateway/accounts", "/api/missing"]) {
     assert.equal((await fetch(base + path)).status, 404);
   }
@@ -75,11 +81,14 @@ test("local console separates embedded routes, private peers and failed upstream
   for (const path of ["/api/ai-review/loop", "/admin/host-monitor/snapshot", "/healthz"]) {
     await (await fetch(base + path, { headers })).text();
   }
+  const usage = "/admin/llm-gateway/usage?source=all&harness=unknown&harness_signature=0123456789abcdef01234567";
+  await (await fetch(base + usage, { headers })).text();
   assert.deepEqual(calls, [
     ["admin", "PATCH", "/admin/kiro-gateway/keys/key-1?q=a%20b", "{}", "fixture", undefined],
     ["review", "GET", "/api/ai-review/loop", "", undefined, undefined],
     ["monitor", "GET", "/admin/host-monitor/snapshot", "", "fixture", undefined],
     ["gateway", "GET", "/healthz", "", undefined, undefined],
+    ["admin", "GET", usage, "", "fixture", undefined],
   ]);
   admin.close();
   admin.closeAllConnections();

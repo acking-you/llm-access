@@ -66,13 +66,18 @@ pub(super) async fn prepare(
     };
     // Existing endpoint validators keep ownership of malformed-JSON errors.
     let mut value = serde_json::from_slice::<serde_json::Value>(&original).ok();
-    let normalization = value
-        .as_mut()
-        .map(client_instructions::normalize)
-        .unwrap_or_default();
+    let from_responses = parts.extensions.remove::<Normalization>();
+    let already_normalized = from_responses.is_some();
+    let normalization = from_responses.unwrap_or_else(|| {
+        value
+            .as_mut()
+            .map(client_instructions::normalize)
+            .unwrap_or_default()
+    });
+    let instructions_changed = !already_normalized && normalization.changed();
     let pruning = image_pruning_limit.and_then(|budget| {
         let value = value.as_mut()?;
-        let before_bytes = if normalization.changed() {
+        let before_bytes = if instructions_changed {
             serde_json::to_vec(value).expect("JSON request").len()
         } else {
             original.len()
@@ -93,7 +98,7 @@ pub(super) async fn prepare(
     if let Some(report) = pruning {
         parts.extensions.insert(report);
     }
-    let body = if normalization.changed() || image_pruning_changed {
+    let body = if instructions_changed || image_pruning_changed {
         let body = Bytes::from(
             serde_json::to_vec(value.as_ref().expect("parsed JSON")).expect("JSON value"),
         );
@@ -226,6 +231,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn responses_use_original_harness_before_lowering_and_keep_one_audit() {
+        let instructions = format!(
+            "You are Codex, a coding agent based on GPT-5.\nKeep my \
+             rule.\n<skills_instructions>\n- guides: {} (file: \
+             r0/guides/SKILL.md)\n</skills_instructions>",
+            "Verbose skill description. ".repeat(42)
+        );
+        let input = json!({"instructions":instructions,"model":"claude-sonnet-4-5","input":"Hello",
+            "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{}}}]});
+        let raw = Bytes::from(input.to_string());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .body(Body::from(raw.clone()))
+            .expect("request");
+        let (converted, _, audit) = llm_access_kiro_responses::prepare_with_original(request, 8192)
+            .await
+            .expect("Responses");
+        assert_eq!(raw, audit);
+        let (request, report) = prepare(converted, 8192, None).await;
+        let (_, report) = report.expect("ingress");
+        assert_eq!(report.harness.id, "codex");
+        assert_eq!(report.harness.base_blocks, 0);
+        assert_eq!(report.harness.skill_blocks, 1);
+        let forwarded = to_bytes(request.into_body(), 8192).await.expect("body");
+        let text = std::str::from_utf8(&forwarded).expect("json");
+        assert_eq!(text.matches("r0/guides/SKILL.md").count(), 1);
+        assert!(text.contains("Keep my rule."));
+        assert!(!text.contains("Verbose skill description."));
+
+        let rejected = Request::new(Body::from(
+            json!({"tools":[{"type":"function","name":"exec_command"}]}).to_string(),
+        ));
+        let Err(response) = llm_access_kiro_responses::prepare_with_original(rejected, 8192).await
+        else {
+            panic!("missing model must fail")
+        };
+        assert_eq!(
+            response
+                .extensions()
+                .get::<client_instructions::HarnessReport>()
+                .expect("rejected attribution")
+                .id,
+            "codex"
+        );
     }
 
     #[tokio::test]

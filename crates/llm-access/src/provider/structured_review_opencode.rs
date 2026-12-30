@@ -293,7 +293,16 @@ async fn run<P: StructuredReviewPolicy>(
     attempt.status_code = 200;
     attempt.error_class = None;
     attempt.usage_event_id = Some(usage_id);
-    let mut diagnostics = json!({"review_pool":input.prior_pool, "special_request_type":input.policy.kind().special_request_type(),"review_id":input.review_id,"source_key_id":input.source_key_id,"review_opencode_attempt":attempt,"usage_accounted_on_opencode_key":true,"billing_scope":"request"});
+    let mut diagnostics = json!({
+        "review_pool": input.prior_pool,
+        "harness": llm_access_core::client_instructions::HarnessReport::internal(),
+        "special_request_type": input.policy.kind().special_request_type(),
+        "review_id": input.review_id,
+        "source_key_id": input.source_key_id,
+        "review_opencode_attempt": attempt,
+        "usage_accounted_on_opencode_key": true,
+        "billing_scope": "request",
+    });
     if let Some(book) = &input.receipts {
         diagnostics["request_owner_id"] = json!(book.owner);
     }

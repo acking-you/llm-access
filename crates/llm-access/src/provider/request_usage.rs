@@ -168,6 +168,20 @@ impl RequestUsage {
             instruction_normalization: std::sync::OnceLock::new(),
         })
     }
+    pub fn set_rejected_harness(
+        &self,
+        harness: llm_access_core::client_instructions::HarnessReport,
+    ) {
+        let _ = self.instruction_normalization.set((
+            None,
+            llm_access_core::client_instructions::Normalization {
+                harness,
+                ..Default::default()
+            },
+            None,
+            0,
+        ));
+    }
     pub fn set_instruction_normalization(
         &self,
         original: Bytes,
@@ -188,11 +202,9 @@ impl RequestUsage {
         ));
     }
     fn annotate_instructions(&self, event: &mut UsageEvent) {
-        let Some((original, report, image_pruning, elapsed_ms)) =
-            self.instruction_normalization.get()
-        else {
-            return;
-        };
+        let empty = (None, Default::default(), None, 0);
+        let (original, report, image_pruning, elapsed_ms) =
+            self.instruction_normalization.get().unwrap_or(&empty);
         let mut diagnostics = event
             .routing_diagnostics_json
             .as_deref()
@@ -200,6 +212,7 @@ impl RequestUsage {
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
         diagnostics["client_instruction_normalization"] = json!(report);
+        diagnostics["harness"] = json!(report.harness);
         if let Some(pruning) = image_pruning {
             diagnostics["kiro_image_pruning"] = json!(pruning);
         }
@@ -290,6 +303,11 @@ impl RequestUsage {
             },
             routing_diagnostics_json: Some(
                 json!({
+                    // This timer starts at ingress. Do not shift it again by
+                    // the normalization duration as for a provider-owned clock.
+                    "harness": self.instruction_normalization.get()
+                        .map(|(_, report, _, _)| report.harness.clone())
+                        .unwrap_or_default(),
                     "timing_phases_ms": {
                         "usage_admission_wait": self.admission_wait_ms.load(Ordering::Acquire),
                     },
@@ -729,6 +747,7 @@ mod tests {
             original.clone(),
             llm_access_core::client_instructions::Normalization {
                 stripped_client_billing_metadata_lines: 1,
+                ..Default::default()
             },
             None,
             7,
@@ -930,10 +949,11 @@ mod tests {
                     .expect("diagnostics"),
             )
             .expect("json");
+            assert_eq!(diagnostics["harness"]["id"], "unavailable");
             assert_eq!(diagnostics["provider"], "fixture");
             assert_eq!(diagnostics["timing_phases_ms"]["usage_admission_wait"], waited);
         }
-        // A timeout is retained with actual latency when a compact audit fits.
+        // A pre-body timeout is retained with actual latency when a compact audit fits.
         store.wait_failed.store(true, Ordering::Release);
         store.pause_audit.store(true, Ordering::Release);
         let timed_out = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
@@ -978,6 +998,7 @@ mod tests {
                     .expect("wait")
                     >= 20
             );
+            assert_eq!(diagnostics["harness"]["id"], "unavailable");
             assert_eq!(events[1].error_class.as_deref(), Some("usage_admission_unavailable"));
         }
         // Capacity errors retain a correlation ID in the process log and must
@@ -989,5 +1010,31 @@ mod tests {
             .await;
         assert!(rejected.recorded.load(Ordering::Acquire));
         assert_eq!(store.events.lock().len(), 2);
+
+        // An ingress rejection owns the full clock and no retained payload.
+        let store = Arc::new(Store::default());
+        let rejected = RequestUsage::new(Method::POST, "/v1/responses".parse().expect("uri"));
+        let mut input = json!({"tools":[{"type":"function","name":"exec_command"}]});
+        rejected.set_instruction_normalization(
+            Bytes::from(input.to_string()),
+            llm_access_core::client_instructions::normalize(&mut input),
+            None,
+            100_000,
+        );
+        rejected
+            .record_unhandled(store.clone(), None, StatusCode::BAD_REQUEST)
+            .await;
+        let events = store.events.lock();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].timing.latency_ms.expect("elapsed") < 100_000);
+        assert!(events[0].client_request_body_json.is_none());
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("audit"),
+        )
+        .expect("diagnostics");
+        assert_eq!(diagnostics["harness"]["id"], "codex");
     }
 }

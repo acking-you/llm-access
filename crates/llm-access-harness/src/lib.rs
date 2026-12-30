@@ -1,0 +1,370 @@
+//! Liftgate's tool-only classifier at the *original* wire boundary. No user
+//! agent, model, provider, protocol or instruction text counts as identity.
+#![forbid(unsafe_code)]
+
+mod detect;
+mod prompt;
+
+use std::collections::BTreeSet;
+
+use detect::{DetectedHarness, Tool};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const MAX_TOOLS: usize = 1024;
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+const MAX_INSTRUCTION_BYTES: usize = 512 * 1024;
+
+/// Compact operator diagnostics. Never store tool names, schemas, paths or
+/// prompts here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessReport {
+    /// Liftgate's stable ID, or a distinct non-match classification.
+    pub id: &'static str,
+    /// Evidence for the decision. Not a client-supplied label.
+    pub reason: &'static str,
+    /// Number of declarations inspected, before any provider conversion.
+    pub tool_count: usize,
+    /// Truncated SHA-256 of the sorted tool surface, for grouping unknown
+    /// clients.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Primary instruction slots actually shortened.
+    pub base_blocks: usize,
+    /// Auxiliary instruction slots actually shortened.
+    pub developer_blocks: usize,
+    /// Changed slots containing skill catalogs (can overlap the other counts).
+    pub skill_blocks: usize,
+    /// Original size of changed instruction slots, in UTF-8 bytes.
+    pub bytes_before: usize,
+    /// Forwarded size of those slots, in UTF-8 bytes.
+    pub bytes_after: usize,
+}
+
+impl Default for HarnessReport {
+    fn default() -> Self {
+        Self {
+            id: "unavailable",
+            reason: "not_inspected",
+            tool_count: 0,
+            signature: None,
+            base_blocks: 0,
+            developer_blocks: 0,
+            skill_blocks: 0,
+            bytes_before: 0,
+            bytes_after: 0,
+        }
+    }
+}
+
+impl HarnessReport {
+    /// A trusted service-to-service hop does not identify a client.
+    pub fn internal() -> Self {
+        Self {
+            id: "internal",
+            reason: "gateway",
+            ..Self::default()
+        }
+    }
+}
+
+/// A single normalized request. Never retain the client's tool catalog.
+pub struct Analysis {
+    /// Attribution plus accounting for instruction slots already visited.
+    pub report: HarnessReport,
+    known: Option<DetectedHarness>,
+    remaining: usize,
+    primary_seen: bool,
+}
+
+impl Analysis {
+    /// Identify the original client from declared tools only.
+    pub fn inspect(request: &Value) -> Self {
+        let mut result = Self {
+            report: HarnessReport::default(),
+            known: None,
+            remaining: MAX_INSTRUCTION_BYTES,
+            primary_seen: false,
+        };
+        if !request.is_object() {
+            return result;
+        }
+        let tools = match request.get("tools") {
+            None | Some(Value::Null) => &[][..],
+            Some(Value::Array(tools)) => tools.as_slice(),
+            Some(_) => {
+                result.report.id = "unknown";
+                result.report.reason = "invalid_catalog";
+                return result;
+            },
+        };
+        if tools.is_empty() {
+            result.report.id = "no_tools";
+            result.report.reason = "no_tools";
+            return result;
+        }
+        result.report.id = "unknown";
+        result.report.tool_count = tools.len();
+        let mut catalog = Catalog::default();
+        if let Err(reason) = catalog.collect(tools, None) {
+            result.report.reason = reason;
+            return result;
+        }
+        result.report.tool_count = catalog.specs.len();
+        result.report.signature = Some(catalog.signature());
+        match detect::identify(&catalog.specs) {
+            Ok(harness) => {
+                result.known = Some(harness);
+                result.report.id = harness.id();
+                result.report.reason = "tool_signature";
+            },
+            Err(reason) => result.report.reason = reason,
+        }
+        result
+    }
+
+    /// Rewrite a system or developer text slot in protocol order. Never call
+    /// this on conversation, reasoning, tool result, or tool definition data.
+    pub fn rewrite(&mut self, text: &mut String) {
+        let Some(known) = self.known else { return };
+        let Some(remaining) = self.remaining.checked_sub(text.len()) else {
+            self.remaining = 0;
+            return;
+        };
+        self.remaining = remaining;
+        let raw = text.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let primary = !self.primary_seen;
+        // Claude Code may put a standalone identity banner ahead of its real
+        // base.
+        if !(known == DetectedHarness::ClaudeCode
+            && raw.len() < 160
+            && (raw.starts_with("You are Claude Code")
+                || raw.starts_with("You are a Claude agent,")))
+        {
+            self.primary_seen = true;
+        }
+        let Some((replacement, base, skills)) = prompt::compact(known, raw, primary) else {
+            return;
+        };
+        self.report.base_blocks += usize::from(base);
+        self.report.developer_blocks += usize::from(!base);
+        self.report.skill_blocks += usize::from(skills);
+        self.report.bytes_before += raw.len();
+        self.report.bytes_after += replacement.len();
+        let start = text.len() - text.trim_start().len();
+        text.replace_range(start..start + raw.len(), &replacement);
+    }
+}
+
+#[derive(Default)]
+struct Catalog<'a> {
+    specs: Vec<Tool<'a>>,
+    names: BTreeSet<String>,
+    surface: Vec<[u8; 32]>,
+    bytes: usize,
+}
+
+// Only caller tools can assert an arbitrary name. Hosted variants may
+// carry their own versioned wire type, but a message, result or unrecognized
+// type named after a client tool must never enable prompt rewriting.
+fn valid_named_tool(kind: &str, name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 512
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    match kind {
+        "function" | "custom" | "client" | "namespace" => true,
+        "apply_patch" | "tool_search" | "image_generation" | "file_search" | "code_interpreter"
+        | "shell" | "local_shell" => name == kind,
+        _ if kind.starts_with("text_editor_") => {
+            matches!(name, "str_replace_editor" | "str_replace_based_edit_tool")
+        },
+        _ if matches!(
+            name,
+            "web_search"
+                | "web_fetch"
+                | "computer"
+                | "code_execution"
+                | "bash"
+                | "memory"
+                | "tool_search_tool_regex"
+                | "tool_search_tool_bm25"
+        ) =>
+        {
+            kind == name
+                || kind
+                    .strip_prefix(name)
+                    .is_some_and(|suffix| suffix.starts_with('_'))
+        },
+        _ => false,
+    }
+}
+
+impl<'a> Catalog<'a> {
+    fn collect(&mut self, tools: &'a [Value], namespace: Option<&str>) -> Result<(), &'static str> {
+        if tools.len() > MAX_TOOLS.saturating_sub(self.specs.len()) {
+            return Err("catalog_limit");
+        }
+        for tool in tools {
+            let kind = match tool.get("type") {
+                None => "function",
+                Some(Value::String(kind)) if !kind.is_empty() && kind.len() <= 128 => kind.as_str(),
+                _ => return Err("invalid_catalog"),
+            };
+            let declaration = match kind {
+                "function" | "custom" => match tool.get(kind) {
+                    Some(_) if tool.get("name").is_some() => return Err("invalid_catalog"),
+                    Some(nested) => nested,
+                    None => tool,
+                },
+                _ => tool,
+            };
+            // Hosted Responses tools have no function envelope. Only map
+            // defined aliases, never promote an arbitrary type to a tool name.
+            let name = match (kind, declaration.get("name")) {
+                ("local_shell", None) => "__codex_local_shell",
+                (
+                    "apply_patch"
+                    | "tool_search"
+                    | "image_generation"
+                    | "file_search"
+                    | "computer_use_preview"
+                    | "computer"
+                    | "code_interpreter"
+                    | "shell",
+                    None,
+                ) => kind,
+                (kind, None) if kind.starts_with("web_search") => kind,
+                (_, Some(Value::String(name))) if valid_named_tool(kind, name) => name.as_str(),
+                _ => return Err("invalid_catalog"),
+            };
+            if kind == "namespace" {
+                let inner = tool
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .filter(|tools| !tools.is_empty() && namespace.is_none())
+                    .ok_or("invalid_catalog")?;
+                self.collect(inner, Some(name))?;
+                continue;
+            }
+            if self.specs.len() >= MAX_TOOLS {
+                return Err("catalog_limit");
+            }
+            let name = namespace.map_or_else(|| name.to_string(), |ns| format!("{ns}.{name}"));
+            if !self.names.insert(name.clone()) {
+                return Err("duplicate_name");
+            }
+            let description = match declaration.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.as_str()),
+                _ => return Err("invalid_catalog"),
+            };
+            self.charge(name.len() + description.map_or(0, str::len))?;
+            let schema = match (declaration.get("input_schema"), declaration.get("parameters")) {
+                (Some(_), Some(_)) => return Err("invalid_catalog"),
+                (a, b) => a.or(b),
+            };
+            // Stable across wire dialects, catalog order and
+            // description/version changes. Only named properties enter the
+            // digest, never descriptions, samples or defaults.
+            let mut hash = Sha256::new();
+            let custom = matches!(kind, "custom" | "apply_patch");
+            hash.update([u8::from(custom)]);
+            hash_field(&mut hash, &name);
+            let format = if let Some(format) = declaration.get("format").filter(|_| custom) {
+                self.charge_value(format, 0)?;
+                format.to_string()
+            } else {
+                String::new()
+            };
+            let properties = if let Some(schema) = schema.filter(|s| !s.is_null() && !custom) {
+                if !schema.is_object() {
+                    return Err("invalid_catalog");
+                }
+                self.charge_value(schema, 0)?;
+                match schema.get("properties") {
+                    Some(Value::Object(properties)) => Some(properties),
+                    None => None,
+                    _ => return Err("invalid_catalog"),
+                }
+            } else {
+                None
+            };
+            if let Some(properties) = properties {
+                let mut keys: Vec<_> = properties.keys().collect();
+                keys.sort_unstable();
+                for key in keys {
+                    hash_field(&mut hash, key);
+                }
+            }
+            self.surface.push(hash.finalize().into());
+            // Hosted tool descriptions and schemas are provider data. Only
+            // their defined aliases, e.g. local_shell, can identify a client.
+            let client = matches!(kind, "client" | "function" | "custom");
+            self.specs.push(Tool {
+                name,
+                description: description.filter(|_| client),
+                custom,
+                format,
+                properties: properties.filter(|_| client),
+            });
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), &'static str> {
+        self.bytes += bytes;
+        if self.bytes > MAX_CATALOG_BYTES {
+            return Err("catalog_limit");
+        }
+        Ok(())
+    }
+
+    // Bound work even for deeply nested schemas and many tiny properties.
+    // Do not serialize ordinary function schemas or retain a duplicate copy.
+    fn charge_value(&mut self, value: &Value, depth: usize) -> Result<(), &'static str> {
+        if depth > 64 {
+            return Err("catalog_limit");
+        }
+        self.charge(8)?;
+        match value {
+            Value::String(s) => self.charge(s.len())?,
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    self.charge(key.len())?;
+                    self.charge_value(field, depth + 1)?;
+                }
+            },
+            Value::Array(items) => {
+                for item in items {
+                    self.charge_value(item, depth + 1)?;
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    fn signature(&mut self) -> String {
+        self.surface.sort_unstable();
+        let mut hash = Sha256::new();
+        hash.update(b"llm-access/tool-surface/v1");
+        for spec in &self.surface {
+            hash.update(spec);
+        }
+        let mut digest = format!("{:x}", hash.finalize());
+        digest.truncate(24);
+        digest
+    }
+}
+
+fn hash_field(hash: &mut Sha256, value: &str) {
+    hash.update((value.len() as u64).to_le_bytes());
+    hash.update(value.as_bytes());
+}

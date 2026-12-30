@@ -351,6 +351,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     };
     let mut meta = meta;
     let mut diagnostics = json!({
+        "harness": llm_access_core::client_instructions::HarnessReport::internal(),
         "special_request_type": input.kind.special_request_type(),
         "request_owner_id": input.receipts.as_ref().map(|r|r.owner.as_str()),
         "review_attempted": true,

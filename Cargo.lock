@@ -4682,6 +4682,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "liftgate-prompt-compact"
+version = "0.3.70"
+source = "git+https://github.com/acking-you/liftgate?rev=9e2626a92e1ac33403ca124a732f5ebc46d1f97b#9e2626a92e1ac33403ca124a732f5ebc46d1f97b"
+dependencies = [
+ "liftgate-ts-sdk-compact",
+]
+
+[[package]]
+name = "liftgate-ts-sdk-compact"
+version = "0.3.70"
+source = "git+https://github.com/acking-you/liftgate?rev=9e2626a92e1ac33403ca124a732f5ebc46d1f97b#9e2626a92e1ac33403ca124a732f5ebc46d1f97b"
+
+[[package]]
 name = "lindera"
 version = "3.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5036,6 +5049,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "llm-access-harness"
+version = "0.1.0"
+dependencies = [
+ "liftgate-prompt-compact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "llm-access-kiro"
 version = "0.1.0"
 dependencies = [
@@ -5131,6 +5154,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "llm-access-managed-protocol",
+ "llm-access-protocol",
  "llm-access-sse",
  "serde_json",
  "tokio",
@@ -5290,6 +5314,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "http",
+ "llm-access-harness",
  "serde",
  "serde_json",
  "url",

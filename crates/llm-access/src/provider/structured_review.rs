@@ -877,6 +877,7 @@ pub(super) async fn record_synthetic_review_failure(
         request_body_bytes: Some(clamp_usize_to_i64(0)),
         routing_diagnostics_json: Some(
             json!({
+                "harness": llm_access_core::client_instructions::HarnessReport::internal(),
                 "special_request_type": kind.special_request_type(),
                 "request_owner_id":receipts.as_ref().map(|r|r.owner.as_str()),
                 "review_id": review_id,

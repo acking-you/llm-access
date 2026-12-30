@@ -1,0 +1,15 @@
+[package]
+name = "llm-access-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Bounded client tool signature recognition and structural instruction compaction"
+
+[lints]
+workspace = true
+
+[dependencies]
+liftgate-prompt-compact = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

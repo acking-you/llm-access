@@ -9,6 +9,7 @@ description = "Request, response, routing and usage contracts without database o
 workspace = true
 
 [dependencies]
+llm-access-harness = { path = "../llm-access-harness" }
 bytes = { workspace = true }
 http = { workspace = true }
 serde = { workspace = true }

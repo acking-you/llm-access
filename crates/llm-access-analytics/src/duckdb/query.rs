@@ -41,12 +41,14 @@ fn list_usage_events_from_conn(
     conn: &duckdb::Connection,
     query: &UsageEventQuery,
 ) -> anyhow::Result<UsageEventPage> {
-    let totals = fetch_usage_event_totals_from_conn(conn, query)?;
+    let mut groups = UnknownGroups::default();
+    let totals = fetch_usage_event_totals_from_conn(conn, query, &mut groups)?;
     let total = totals.event_count;
     let safe_limit = query.limit.min(USAGE_EVENT_PAGE_MAX_LIMIT);
     let safe_offset = query.offset;
     if safe_limit == 0 || safe_offset >= total {
         return Ok(UsageEventPage {
+            unknown_harnesses: groups.finish(),
             total,
             offset: safe_offset,
             limit: safe_limit,
@@ -61,6 +63,7 @@ fn list_usage_events_from_conn(
         fetch_usage_event_summaries_from_conn(conn, query, fetch_count, reverse_offset)?;
     events.reverse();
     Ok(UsageEventPage {
+        unknown_harnesses: groups.finish(),
         total,
         offset: safe_offset,
         limit: safe_limit,
@@ -70,14 +73,45 @@ fn list_usage_events_from_conn(
     })
 }
 #[cfg(feature = "duckdb-runtime")]
+#[derive(Default)]
+struct UnknownGroups(
+    std::collections::BTreeMap<Option<String>, llm_access_core::store::UnknownHarnessGroup>,
+);
+
+impl UnknownGroups {
+    // Visit the active partition first, then the archives in page order.
+    // Keep counting every accepted surface in older segments, even when full.
+    // The page total still counts every request, including omitted groups.
+    fn merge(&mut self, mut group: llm_access_core::store::UnknownHarnessGroup) {
+        if let Some(previous) = self.0.get_mut(&group.signature) {
+            let count = previous.request_count.saturating_add(group.request_count);
+            if (group.last_seen_ms, &group.example_event_id)
+                > (previous.last_seen_ms, &previous.example_event_id)
+            {
+                std::mem::swap(previous, &mut group);
+            }
+            previous.request_count = count;
+        } else if self.0.len() < 64 {
+            self.0.insert(group.signature.clone(), group);
+        }
+    }
+    fn finish(self) -> Vec<llm_access_core::store::UnknownHarnessGroup> {
+        let mut groups: Vec<_> = self.0.into_values().collect();
+        groups.sort_by_key(|g| std::cmp::Reverse((g.request_count, g.last_seen_ms)));
+        groups
+    }
+}
+
 fn fetch_usage_event_totals_from_conn(
     conn: &duckdb::Connection,
     query: &UsageEventQuery,
+    groups: &mut UnknownGroups,
 ) -> anyhow::Result<UsageEventTotals> {
-    let sql = usage_event_totals_sql(conn)?;
-    conn.query_row(
-        &sql,
-        duckdb::params![
+    let breakdown = query.harness.as_ref().is_some_and(|h| h.overview());
+    let sql = usage_event_totals_sql(conn, breakdown)?;
+    let mut stmt = conn.prepare(&sql).context("prepare usage event totals")?;
+    let mut rows = stmt
+        .query(duckdb::params![
             query.key_id.as_deref(),
             query.provider_type.as_deref(),
             query.start_ms,
@@ -86,21 +120,34 @@ fn fetch_usage_event_totals_from_conn(
             query.account_name.as_deref(),
             query.endpoint.as_deref(),
             query.status_code,
-            query.status_kind.map(UsageEventStatusKind::as_query_value)
-        ],
-        |row| {
-            Ok(UsageEventTotals {
-                event_count: i64_to_usize(row.get(0)?),
-                input_uncached_tokens: row.get::<_, i64>(1).map(|value| value.max(0) as u64)?,
-                input_cached_tokens: row.get::<_, i64>(2).map(|value| value.max(0) as u64)?,
-                output_tokens: row.get::<_, i64>(3).map(|value| value.max(0) as u64)?,
-                billable_tokens: row.get::<_, i64>(4).map(|value| value.max(0) as u64)?,
-                credit_total: row.get::<_, f64>(5)?,
-                credit_missing_events: row.get::<_, i64>(6).map(|value| value.max(0) as u64)?,
-            })
-        },
-    )
-    .context("aggregate duckdb usage event totals")
+            query.status_kind.map(UsageEventStatusKind::as_query_value),
+            query.harness.as_ref().map(|h| h.id()),
+            query.harness.as_ref().and_then(|h| h.signature()),
+        ])
+        .context("aggregate duckdb usage event totals")?;
+    let mut totals = UsageEventTotals::default();
+    while let Some(row) = rows.next()? {
+        let part = UsageEventTotals {
+            event_count: i64_to_usize(row.get(0)?),
+            input_uncached_tokens: row.get::<_, i64>(1).map(|value| value.max(0) as u64)?,
+            input_cached_tokens: row.get::<_, i64>(2).map(|value| value.max(0) as u64)?,
+            output_tokens: row.get::<_, i64>(3).map(|value| value.max(0) as u64)?,
+            billable_tokens: row.get::<_, i64>(4).map(|value| value.max(0) as u64)?,
+            credit_total: row.get::<_, f64>(5)?,
+            credit_missing_events: row.get::<_, i64>(6).map(|value| value.max(0) as u64)?,
+        };
+        merge_usage_event_totals(&mut totals, &part);
+        if breakdown {
+            groups.merge(llm_access_core::store::UnknownHarnessGroup {
+                signature: row.get(7)?,
+                last_seen_ms: row.get(8)?,
+                example_event_id: row.get(9)?,
+                tool_count: row.get(10)?,
+                request_count: part.event_count,
+            });
+        }
+    }
+    Ok(totals)
 }
 #[cfg(feature = "duckdb-runtime")]
 fn fetch_usage_event_summaries_from_conn(
@@ -125,6 +172,8 @@ fn fetch_usage_event_summaries_from_conn(
                 query.endpoint.as_deref(),
                 query.status_code,
                 query.status_kind.map(UsageEventStatusKind::as_query_value),
+                query.harness.as_ref().map(|h| h.id()),
+                query.harness.as_ref().and_then(|h| h.signature()),
                 usize_to_i64(limit),
                 usize_to_i64(offset)
             ],
@@ -146,6 +195,7 @@ pub fn list_usage_events_from_tiered(
     let mut total = 0usize;
     let mut totals = UsageEventTotals::default();
     let mut partitions = Vec::new();
+    let mut groups = UnknownGroups::default();
     let mut events = Vec::new();
 
     if query.source.includes_hot() {
@@ -156,7 +206,7 @@ pub fn list_usage_events_from_tiered(
             state.active_path.clone()
         };
         let conn = DuckDbUsageRepository::open_read_only_conn(&active_path)?;
-        let partition_totals = fetch_usage_event_totals_from_conn(&conn, query)?;
+        let partition_totals = fetch_usage_event_totals_from_conn(&conn, query, &mut groups)?;
         let count = partition_totals.event_count;
         total = total.saturating_add(count);
         merge_usage_event_totals(&mut totals, &partition_totals);
@@ -171,7 +221,7 @@ pub fn list_usage_events_from_tiered(
     }
 
     if query.source.includes_archive() {
-        for partition in archived_usage_partitions_for_query(config, catalog_backend, query)? {
+        for partition in archived_usage_partitions_for_query(config, catalog_backend, query, &mut groups)? {
             let count = partition.count;
             total = total.saturating_add(count);
             merge_usage_event_totals(&mut totals, &partition.totals);
@@ -206,6 +256,7 @@ pub fn list_usage_events_from_tiered(
     }
 
     Ok(UsageEventPage {
+        unknown_harnesses: groups.finish(),
         total,
         offset: safe_offset,
         limit: safe_limit,
@@ -260,11 +311,12 @@ fn archived_usage_partitions_for_query(
     _config: &TieredDuckDbUsageConfig,
     catalog_backend: &TieredUsageCatalogBackend,
     query: &UsageEventQuery,
+    groups: &mut UnknownGroups,
 ) -> anyhow::Result<Vec<TieredUsagePartition>> {
     let mut partitions = Vec::new();
     for segment_match in archived_segment_matches_for_query(catalog_backend, query)? {
         let segment = ArchivedUsageSegment::from(segment_match.segment.clone());
-        let totals = if segment_fully_inside(&segment, query) {
+        let totals = if query.harness.is_none() && segment_fully_inside(&segment, query) {
             segment_match.matching_totals.clone().map(Into::into)
         } else {
             None
@@ -273,7 +325,7 @@ fn archived_usage_partitions_for_query(
             Some(totals) => totals,
             None => {
                 let conn = DuckDbUsageRepository::open_read_only_conn(&segment.archive_path)?;
-                fetch_usage_event_totals_from_conn(&conn, query)?
+                fetch_usage_event_totals_from_conn(&conn, query, groups)?
             },
         };
         let count = totals.event_count;
@@ -528,6 +580,7 @@ pub fn usage_chart_points_from_tiered(
         add_usage_chart_points_from_conn(&mut points, &conn, key_id, start_ms, bucket_ms)?;
     }
     let query = UsageEventQuery {
+        harness: None,
         key_id: Some(key_id.to_string()),
         provider_type: None,
         model: None,

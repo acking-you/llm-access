@@ -82,6 +82,8 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
+  harness?: string;
+  harness_signature?: string;
   provider?: "kiro" | "cursor" | "opencode" | "";
   limit?: number;
   offset?: number;
@@ -172,6 +174,8 @@ export const gatewayApi = {
       `/admin/llm-gateway/usage${queryString({
         limit: query.limit ?? 50,
         offset: query.offset ?? 0,
+        harness: query.harness,
+        harness_signature: query.harness_signature,
         key_id: query.key_id,
         model: query.model,
         account_name: query.account_name,
@@ -194,8 +198,11 @@ export const gatewayApi = {
       { signal }, { readBody: true, timeoutMs: 240_000 }),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),
-  usageFilters: (provider: UsageQuery["provider"] = "") =>
-    request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({ provider_type: provider || undefined })}`),
+  usageFilters: (query: Pick<UsageQuery, "provider" | "source" | "harness" | "harness_signature">, signal: AbortSignal) =>
+    request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({
+      provider_type: query.provider, source: query.source,
+      harness: query.harness, harness_signature: query.harness_signature,
+    })}`, { signal }),
   metrics: (providerType: string, source: string, window: string, signal?: AbortSignal) =>
     request<JsonObject>(
       `/admin/llm-gateway/usage/metrics${queryString({

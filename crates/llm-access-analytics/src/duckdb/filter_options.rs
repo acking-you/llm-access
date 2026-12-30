@@ -58,6 +58,10 @@ pub fn list_usage_filter_options_from_tiered(
             UsageFilterOptionField::Account,
             UsageFilterOptionField::Endpoint,
         ] {
+            if query.harness.is_some() {
+                missing_fields.push(field);
+                continue;
+            }
             match catalog_backend
                 .archived_filter_option_values(query, field.catalog_field_name())?
             {
@@ -103,7 +107,9 @@ fn fetch_usage_filter_options_from_conn(
                 query.account_name.as_deref(),
                 query.endpoint.as_deref(),
                 query.status_code,
-                query.status_kind.map(UsageEventStatusKind::as_query_value)
+                query.status_kind.map(UsageEventStatusKind::as_query_value),
+                query.harness.as_ref().map(|filter| filter.id()),
+                query.harness.as_ref().and_then(|filter| filter.signature())
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )
@@ -190,6 +196,7 @@ fn usage_filter_options_where_sql(
         usage_event_filter_column_sql(columns, table_alias, "endpoint", "CAST(NULL AS VARCHAR)");
     let status_code_sql =
         usage_event_filter_column_sql(columns, table_alias, "status_code", "CAST(NULL AS INTEGER)");
+    let harness = super::sql::harness_predicate(columns, table_alias);
     let model_predicate = match cleared_field {
         UsageFilterOptionField::Model => "TRUE".to_string(),
         _ => format!("(?5 IS NULL OR {model_sql} = ?5)"),
@@ -213,7 +220,8 @@ fn usage_filter_options_where_sql(
       AND (?8 IS NULL OR {status_code_sql} = ?8)
       AND (?9 IS NULL
            OR (?9 = 'ok' AND {status_code_sql} = 200)
-           OR (?9 = 'non_ok' AND {status_code_sql} <> 200))"
+           OR (?9 = 'non_ok' AND {status_code_sql} <> 200))
+      AND {harness}"
     )
 }
 #[cfg(feature = "duckdb-runtime")]

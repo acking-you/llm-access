@@ -409,6 +409,7 @@ pub struct EmptyUsageAnalyticsStore;
 impl UsageAnalyticsStore for EmptyUsageAnalyticsStore {
     async fn list_usage_events(&self, query: UsageEventQuery) -> anyhow::Result<UsageEventPage> {
         Ok(UsageEventPage {
+            unknown_harnesses: Vec::new(),
             total: 0,
             offset: query.offset,
             limit: query.limit,

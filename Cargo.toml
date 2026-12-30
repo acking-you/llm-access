@@ -11,6 +11,7 @@ members = [
     "crates/llm-access-erased",
     "crates/llm-access-geoip",
     "crates/llm-access-handoff",
+    "crates/llm-access-harness",
     "crates/llm-access-kiro-accounts",
     "crates/llm-access-kiro-cache",
     "crates/llm-access-kiro-import",
@@ -42,6 +43,8 @@ members = [
 ]
 
 [workspace.dependencies]
+# Match Liftgate's positive tool signatures and prompt/skill compaction at one revision.
+liftgate-prompt-compact = { git = "https://github.com/acking-you/liftgate", rev = "9e2626a92e1ac33403ca124a732f5ebc46d1f97b" }
 postcard = { version = "1.1", features = ["use-std"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

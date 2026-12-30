@@ -1,0 +1,27 @@
+<!--
+From https://github.com/acking-you/liftgate (assets/readme). Marks belong to their owners.
+Adapted from Oh My Pi (https://github.com/can1357/oh-my-pi), Copyright (c) Mario Zechner, Can Bölük, Stencil Labs, Inc.
+
+MIT License
+
+Copyright (c) 2026 acking-you
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg"><style>.p{fill:#24292f}.c{fill:#f97316}.k{fill:#ffffff}@media (prefers-color-scheme:dark){.p{fill:#e6edf3}.c{fill:#f97316}.k{fill:#0d1117}}</style><rect class="p" x="10" y="23" width="100" height="12" rx="2"/><rect class="p" x="25" y="35" width="12" height="62" rx="2"/><rect class="p" x="75" y="35" width="12" height="45" rx="2"/><rect class="c" x="71" y="70" width="20" height="16" rx="3"/><rect class="k" x="76" y="74" width="3" height="8" rx="1"/><rect class="k" x="82" y="74" width="3" height="8" rx="1"/><circle class="c" cx="18" cy="29" r="2" opacity=".85"/><circle class="c" cx="102" cy="29" r="2" opacity=".85"/></svg>

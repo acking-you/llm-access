@@ -42,6 +42,10 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ListUsageEventsRequest {
     #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    harness_signature: Option<String>,
+    #[serde(default)]
     key_id: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -133,6 +137,8 @@ pub(crate) struct AdminUsageEventsResponse {
     pub(crate) retention_days: u64,
     #[serde(default)]
     pub(crate) totals: AdminUsageTotalsView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unknown_harnesses: Vec<llm_access_core::store::UnknownHarnessGroup>,
     pub(crate) events: Vec<AdminUsageEventView>,
     pub(crate) generated_at: i64,
 }
@@ -548,6 +554,7 @@ async fn get_usage_event(
 
 fn response_from_page(page: UsageEventPage, retention_days: u64) -> AdminUsageEventsResponse {
     AdminUsageEventsResponse {
+        unknown_harnesses: page.unknown_harnesses,
         total: page.total,
         offset: page.offset,
         limit: page.limit,
@@ -636,6 +643,10 @@ fn normalize_usage_query(
         None => None,
     };
     Ok(UsageEventQuery {
+        harness: llm_access_core::store::UsageHarnessFilter::parse(
+            request.harness.as_deref(),
+            request.harness_signature,
+        )?,
         key_id: request
             .key_id
             .and_then(|value| normalize_optional_string(&value)),
@@ -1156,6 +1167,37 @@ mod tests {
     }
 
     #[test]
+    fn harness_filters_validate_exact_ids_and_anonymous_signatures() {
+        let query = |id: Option<&str>, fingerprint: Option<&str>| {
+            normalize_usage_query(
+                ListUsageEventsRequest {
+                    harness: id.map(str::to_owned),
+                    harness_signature: fingerprint.map(str::to_owned),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        let digest = "0123456789abcdef01234567";
+        assert!(query(None, None).expect("all").harness.is_none());
+        assert!(query(Some("unknown"), None)
+            .expect("valid")
+            .harness
+            .expect("filter")
+            .overview());
+        let selected = query(Some("unknown"), Some(digest))
+            .expect("valid")
+            .harness
+            .expect("filter");
+        assert!(!selected.overview());
+        assert_eq!(selected.signature(), Some(digest));
+        assert!(query(Some("codex"), Some(digest)).is_err());
+        assert!(query(None, Some(digest)).is_err());
+        assert!(query(Some("unknown"), Some("tool-name")).is_err());
+        assert!(query(Some("client-supplied"), None).is_err());
+    }
+
+    #[test]
     fn normalize_usage_query_preserves_exact_filters() {
         let query = normalize_usage_query(
             ListUsageEventsRequest {
@@ -1241,6 +1283,7 @@ mod tests {
     fn usage_events_response_declares_retention_days() {
         let response = response_from_page(
             UsageEventPage {
+                unknown_harnesses: Vec::new(),
                 total: 0,
                 offset: 0,
                 limit: 20,

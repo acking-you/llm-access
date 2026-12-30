@@ -18,10 +18,8 @@ pub fn insert_usage_event_detail_sql() -> &'static str {
         last_message_content, client_request_body_json,
         upstream_request_body_json, full_request_json, error_message,
         error_body, response_body
-     ) VALUES (
-        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
-     )
-     ON CONFLICT DO NOTHING"
+     ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+     WHERE NOT EXISTS (SELECT 1 FROM usage_event_details WHERE event_id = ?1)"
 }
 #[cfg(feature = "duckdb-runtime")]
 pub fn duckdb_compact_connection_sql(
@@ -125,6 +123,9 @@ pub fn compact_copy_usage_events_sql(columns: &HashSet<String>) -> String {
         compact_source_column_expr(columns, "route_snapshot_ms", "CAST(NULL AS INTEGER)"),
         compact_source_column_expr(columns, "route_account_views_ms", "CAST(NULL AS INTEGER)"),
         compact_source_column_expr(columns, "rpm_normalize_ms", "CAST(NULL AS INTEGER)"),
+        compact_source_column_expr(columns,"harness_id","CAST(NULL AS VARCHAR)"),
+        compact_source_column_expr(columns,"harness_signature","CAST(NULL AS VARCHAR)"),
+        compact_source_column_expr(columns,"harness_tool_count","CAST(NULL AS BIGINT)"),
     ]
     .join(",\n        ");
 
@@ -150,7 +151,8 @@ pub fn compact_copy_usage_events_sql(columns: &HashSet<String>) -> String {
         proxy_url_at_event, error_class, session_blocked, error_message,
         response_image_count, upstream_request_method, upstream_request_url,
         upstream_request_headers_json, route_resolve_ms, route_snapshot_ms,
-        route_account_views_ms, rpm_normalize_ms
+        route_account_views_ms, rpm_normalize_ms,
+        harness_id, harness_signature, harness_tool_count
     )
     SELECT
         {select}
@@ -212,7 +214,23 @@ pub fn usage_event_filter_column_sql(
     }
 }
 #[cfg(feature = "duckdb-runtime")]
+pub(super) fn harness_predicate(columns: &HashSet<String>, table_alias: &str) -> String {
+    let id =
+        usage_event_filter_column_sql(columns, table_alias, "harness_id", "CAST(NULL AS VARCHAR)");
+    let signature = usage_event_filter_column_sql(
+        columns,
+        table_alias,
+        "harness_signature",
+        "CAST(NULL AS VARCHAR)",
+    );
+    format!(
+        "(?10 IS NULL OR COALESCE({id},'legacy') = ?10)
+      AND (?11 IS NULL OR {signature} = ?11)"
+    )
+}
+
 fn usage_event_filter_where_sql(columns: &HashSet<String>, table_alias: &str) -> String {
+    let harness = harness_predicate(columns, table_alias);
     let model_sql =
         usage_event_filter_column_sql(columns, table_alias, "model", "CAST(NULL AS VARCHAR)");
     let account_name_sql = usage_event_filter_column_sql(
@@ -236,7 +254,8 @@ fn usage_event_filter_where_sql(columns: &HashSet<String>, table_alias: &str) ->
       AND (?8 IS NULL OR {status_code_sql} = ?8)
       AND (?9 IS NULL
            OR (?9 = 'ok' AND {status_code_sql} = 200)
-           OR (?9 = 'non_ok' AND {status_code_sql} <> 200))"
+           OR (?9 = 'non_ok' AND {status_code_sql} <> 200))
+      AND {harness}"
     )
 }
 #[cfg(feature = "duckdb-runtime")]
@@ -248,13 +267,42 @@ pub fn list_usage_event_summaries_sql(conn: &duckdb::Connection) -> anyhow::Resu
         "SELECT {select}
     FROM usage_events e
     {where_sql}
-    LIMIT ?10 OFFSET ?11"
+    LIMIT ?12 OFFSET ?13"
     ))
 }
 #[cfg(feature = "duckdb-runtime")]
-pub fn usage_event_totals_sql(conn: &duckdb::Connection) -> anyhow::Result<String> {
+pub fn usage_event_totals_sql(
+    conn: &duckdb::Connection,
+    breakdown: bool,
+) -> anyhow::Result<String> {
     let columns = duckdb_table_columns(conn, "usage_events")?;
     let where_sql = usage_event_filter_where_sql(&columns, "e");
+    // Reuse the totals scan. Old archives without these columns never
+    // contribute to an unknown-client query. Do not read their payloads.
+    let (extra, group) = if breakdown {
+        let signature = usage_event_filter_column_sql(
+            &columns,
+            "e",
+            "harness_signature",
+            "CAST(NULL AS VARCHAR)",
+        );
+        let count = usage_event_filter_column_sql(
+            &columns,
+            "e",
+            "harness_tool_count",
+            "CAST(NULL AS BIGINT)",
+        );
+        (
+            format!(
+                ", {signature} AS surface, MAX(e.created_at_ms) AS last_seen,
+            arg_max(e.event_id,(e.created_at_ms,e.event_id)),
+            coalesce(arg_max({count},(e.created_at_ms,e.event_id)),0)"
+            ),
+            "GROUP BY surface ORDER BY last_seen DESC, surface",
+        )
+    } else {
+        (String::new(), "")
+    };
     // Older segments predate the credit columns; count every row in them as
     // credit-missing instead of failing the query.
     let credit_total_expr = if columns.contains("credit_usage") {
@@ -275,9 +323,9 @@ pub fn usage_event_totals_sql(conn: &duckdb::Connection) -> anyhow::Result<Strin
             COALESCE(sum(e.output_tokens), 0) AS output_tokens,
             COALESCE(sum(e.billable_tokens), 0) AS billable_tokens,
             {credit_total_expr} AS credit_total,
-            {credit_missing_expr} AS credit_missing_events
+            {credit_missing_expr} AS credit_missing_events{extra}
          FROM usage_events e
-         {where_sql}"
+         {where_sql} {group}"
     ))
 }
 #[cfg(feature = "duckdb-runtime")]

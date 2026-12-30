@@ -208,6 +208,16 @@ async fn exercise_with_targets(
     stream: bool,
     fixture: TargetFixture,
 ) -> (u16, String, Vec<serde_json::Value>, usize, Vec<llm_access_core::usage::UsageEvent>) {
+    exercise_with_tool(fault, enabled, stream, fixture, None).await
+}
+
+async fn exercise_with_tool(
+    fault: Fault,
+    enabled: bool,
+    stream: bool,
+    fixture: TargetFixture,
+    tool: Option<&str>,
+) -> (u16, String, Vec<serde_json::Value>, usize, Vec<llm_access_core::usage::UsageEvent>) {
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
     let app = Router::new().route(
@@ -256,6 +266,16 @@ async fn exercise_with_targets(
         },
         "messages":[{"role":"user","content":"hello"}],
     });
+    if let Some(name) = tool {
+        body["tools"] = json!([{"name":name, "description":"Fixture tool",
+            "input_schema":{"type":"object","properties":{}}}]);
+        body["system"] = json!(format!(
+            "You are Codex, an agent based on GPT-6.\n<skills_instructions>\n- guide: {} (file: \
+             r0/guide/SKILL.md)\n</skills_instructions>\nKeep our bilingual \
+             index.\n<project-context>Keep stable instructions.</project-context>",
+            "Verbose skill description. ".repeat(80)
+        ));
+    }
     if matches!(fault, Fault::RefusalAfterToolResult) {
         body["tools"] = json!([{"name":"Read", "input_schema":{"type":"object"}}]);
         body["messages"] = json!([
@@ -328,6 +348,48 @@ async fn exercise_with_targets(
         count.load(Ordering::SeqCst),
         events,
     )
+}
+
+#[tokio::test]
+async fn original_harness_controls_compaction_across_fallback() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    for (tool, id) in [("exec_command", "codex"), ("private_fixture_tool", "unknown")] {
+        let (status, body, calls, _, events) = exercise_with_tool(
+            Fault::Http(502, "unavailable"),
+            true,
+            false,
+            TargetFixture {
+                first_status: 503,
+                second_status: 200,
+                ..Default::default()
+            },
+            Some(tool),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(events.len(), 1);
+        let raw = events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics");
+        let diagnostics: serde_json::Value = serde_json::from_str(raw).expect("json");
+        let harness = &diagnostics["harness"];
+        assert_eq!(harness["id"], id);
+        assert_eq!(harness["tool_count"], 1);
+        assert_eq!(harness["base_blocks"], 0);
+        assert_eq!(harness["skill_blocks"], usize::from(id == "codex"));
+        assert_eq!(harness["signature"].as_str().map(str::len), Some(24));
+        assert!(!harness.to_string().contains(tool));
+        assert_eq!(request_attempts(&events[0]).len(), 3);
+        for call in calls {
+            let wire = call.to_string();
+            assert!(wire.contains("Keep stable instructions."));
+            assert!(wire.contains("Keep our bilingual index."));
+            assert_eq!(wire.contains("Verbose skill description."), id == "unknown");
+            assert_eq!(wire.matches("r0/guide/SKILL.md").count(), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -510,6 +572,8 @@ async fn kiro_native_http_and_timeout_failures_reuse_cursor_then_secondary_chain
                 .expect("Usage diagnostics"),
         )
         .expect("valid diagnostics JSON");
+        assert_eq!(diagnostics["harness"]["id"], "no_tools");
+        assert!(diagnostics["client_instruction_normalization"].get("harness").is_none());
         assert_eq!(
             diagnostics["client_instruction_normalization"]
                 ["stripped_client_billing_metadata_lines"],

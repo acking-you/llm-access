@@ -632,9 +632,99 @@ impl UsageEventStatusKind {
     }
 }
 
+/// Validated harness selection for Usage. Only unidentified clients can be
+/// drilled into by anonymous tool-catalog signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageHarnessFilter {
+    id: &'static str,
+    signature: Option<String>,
+}
+
+impl UsageHarnessFilter {
+    /// Parse an operator filter. Never accept a raw tool name.
+    pub fn parse(
+        id: Option<&str>,
+        signature: Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        const IDS: &[&str] = &[
+            "codex",
+            "claude-code",
+            "opencode",
+            "pi",
+            "omp",
+            "dsh",
+            "unknown",
+            "no_tools",
+            "internal",
+            "legacy",
+            "unavailable",
+        ];
+        let Some(id) = id.filter(|value| !value.is_empty()) else {
+            return if signature.is_some() {
+                Err("harness_signature requires harness=unknown")
+            } else {
+                Ok(None)
+            };
+        };
+        let id = IDS
+            .iter()
+            .copied()
+            .find(|value| *value == id)
+            .ok_or("invalid harness")?;
+        if signature
+            .as_deref()
+            .is_some_and(|value| id != "unknown" || !Self::valid_signature(value))
+        {
+            return Err("invalid harness_signature for this harness");
+        }
+        Ok(Some(Self {
+            id,
+            signature,
+        }))
+    }
+
+    /// Exactly the lowercase digest form emitted by the classifier.
+    pub fn valid_signature(value: &str) -> bool {
+        value.len() == 24
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    }
+
+    /// Stable classification ID.
+    pub fn id(&self) -> &'static str {
+        self.id
+    }
+    /// Optional unknown-client fingerprint.
+    pub fn signature(&self) -> Option<&str> {
+        self.signature.as_deref()
+    }
+    /// Only aggregate when the operator opens the unknown-client overview.
+    pub fn overview(&self) -> bool {
+        self.id == "unknown" && self.signature.is_none()
+    }
+}
+
+/// One anonymous unknown tool surface across the filtered result set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownHarnessGroup {
+    /// Absent for malformed or over-budget catalogs.
+    pub signature: Option<String>,
+    /// Tool count of the representative request.
+    pub tool_count: i64,
+    /// Number of matching requests before pagination.
+    pub request_count: usize,
+    /// Latest occurrence in Unix milliseconds.
+    pub last_seen_ms: i64,
+    /// Request ID for the latest occurrence under the same filters.
+    pub example_event_id: String,
+}
+
 /// Paginated usage-event query used by admin and public compatibility views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageEventQuery {
+    /// Client classification, independent of the selected provider and model.
+    pub harness: Option<UsageHarnessFilter>,
     /// Optional key filter.
     pub key_id: Option<String>,
     /// Optional provider filter.
@@ -685,6 +775,8 @@ pub struct UsageEventTotals {
 /// Usage-event page returned by the analytics store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageEventPage {
+    /// Bounded cross-page breakdown, only for the unknown harness overview.
+    pub unknown_harnesses: Vec<UnknownHarnessGroup>,
     /// Total matching rows.
     pub total: usize,
     /// Page offset.

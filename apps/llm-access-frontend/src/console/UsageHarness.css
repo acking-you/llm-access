@@ -1,0 +1,252 @@
+.usage-harness-bar {
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--foreground);
+}
+
+.usage-harness-controls,
+.usage-harness-controls label,
+.harness-sources header,
+.harness-group-name,
+.harness-group-meta,
+.harness-group-actions,
+.usage-harness-detail header,
+.usage-harness-detail header > span,
+.harness-fingerprint,
+.harness-savings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.usage-harness-controls { padding: 10px 14px; }
+.usage-harness-controls label { font-size: 13px; font-weight: 550; }
+.usage-harness-controls select {
+  width: auto;
+  min-width: 158px;
+  max-width: 100%;
+  font-size: 13px;
+  font-weight: 450;
+}
+.usage-harness-controls .harness-note {
+  margin-inline-start: auto;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.console-usage-page .usage-harness-bar .harness-watch {
+  color: var(--destructive);
+  border: 1px solid color-mix(in srgb, var(--destructive) 25%, transparent);
+}
+.console-usage-page .harness-watch:is([aria-pressed="true"], :hover),
+.console-usage-page .harness-watch > span { background: var(--destructive-soft); }
+.harness-watch > span {
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.harness-identity {
+  display: grid;
+  justify-items: start;
+  gap: 3px;
+  min-width: 140px;
+}
+.harness-identity > .usage-id {
+  color: var(--muted-foreground);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.usage-harness-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--foreground);
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+}
+.usage-harness-badge img { flex: 0 0 auto; }
+.usage-harness-badge[data-harness]:is([data-harness="legacy"],[data-harness="no_tools"],[data-harness="internal"],[data-harness="unavailable"]) {
+  color: var(--muted-foreground);
+  font-weight: 450;
+}
+.usage-harness-badge[data-harness="unknown"] {
+  color: var(--destructive);
+  background: var(--destructive-soft);
+  border-radius: 4px;
+  padding-inline: 5px;
+}
+.console-usage-page .console-usage-table tbody tr[data-harness="unknown"] td {
+  background: color-mix(in srgb, var(--destructive) 5%, var(--card));
+}
+.console-usage-page .console-usage-table tbody tr[data-harness="unknown"]:is(:hover,.selected) td {
+  background: color-mix(in srgb, var(--destructive) 11%, var(--card));
+}
+.console-usage-page .console-usage-table tbody tr[data-harness="unknown"] td:first-child {
+  box-shadow: inset 3px 0 var(--destructive);
+}
+
+.harness-sources {
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+.harness-sources header { gap: 6px 14px; }
+.harness-sources header strong { color: var(--destructive); }
+.harness-sources header span:last-child,
+.harness-sources footer,
+.harness-empty,
+.harness-group-meta span,
+.usage-harness-detail {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  line-height: 1.5;
+}
+.harness-sources header span:last-child { margin-left: auto; }
+.harness-empty { padding: 0 14px 10px; margin: 0; }
+.harness-sources ul {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 340px;
+  overflow: auto;
+}
+.harness-sources li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(142px, .45fr) minmax(240px, 1fr) auto;
+  gap: 6px 12px;
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+.harness-group-name svg { color: var(--destructive); }
+.harness-group-meta { font-variant-numeric: tabular-nums; gap: 4px 16px; }
+.harness-group-meta b { min-width: 58px; }
+.harness-group-actions { justify-content: flex-end; gap: 4px; }
+.console-usage-page .harness-group-actions button { color: var(--primary); font-size: 12px; }
+.harness-sources footer { border-top: 1px solid var(--border); padding-top: 6px; }
+
+.usage-harness-detail {
+  margin: 0 16px 12px;
+  padding: 11px 12px;
+  background: var(--surface-sunk);
+  border: 1px solid var(--border);
+  border-radius: var(--r-field);
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.usage-harness-detail[data-harness="unknown"] {
+  border-inline-start: 3px solid var(--destructive);
+}
+.usage-harness-detail p { margin: 0; }
+.usage-harness-detail header { gap: 6px 12px; }
+.usage-harness-detail header > span { gap: 5px; }
+.harness-fingerprint code { color: var(--foreground); font-size: 12px; }
+.console-usage-page .harness-fingerprint button { color: var(--primary); font-size: 12px; }
+.harness-savings strong { color: var(--foreground); font-weight: 550; }
+.harness-savings b { color: var(--success); font-weight: 550; }
+
+@media (max-width: 960px) {
+  .harness-sources li { grid-template-columns: 1fr auto; }
+  .harness-group-meta { grid-column: 1 / -1; grid-row: 2; }
+  .harness-sources header span:last-child { margin-inline-start: 0; }
+  .usage-harness-controls .harness-note { display: none; }
+}
+@media (max-width: 620px) {
+  .usage-harness-controls { padding: 10px; }
+  .usage-harness-controls label { flex: 1 1 100%; }
+  .usage-harness-controls select { flex: 1; min-width: 0; }
+  .console-usage-page .usage-harness-bar :is(button,select) { min-height: 40px; }
+  .harness-sources { padding-inline: 11px; }
+  .harness-sources li { grid-template-columns: minmax(0, 1fr); }
+  .harness-group-meta { column-gap: 10px; }
+  .harness-group-meta b { min-width: 0; }
+  .harness-group-actions { justify-content: flex-start; }
+  .usage-harness-detail { margin-inline: 10px; }
+}
+
+/* Keep a request and its client marker together on a phone. All nine
+   columns remain available without a horizontal pan to find the source. */
+@media (max-width: 680px) {
+  .console-usage-page .console-usage-list-panel .console-usage-table-wrap {
+    max-height: none;
+    overflow: visible;
+  }
+  .console-usage-page .console-usage-list-panel .console-usage-table,
+  .console-usage-page .console-usage-list-panel .console-usage-table tbody {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+  .console-usage-page .console-usage-list-panel .console-usage-table thead { display: none; }
+  .console-usage-page .console-usage-table tr[data-harness] {
+    border: 0;
+    border-bottom: 5px solid var(--border);
+    border-radius: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin: 0;
+    padding: 0;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] td {
+    display: block;
+    width: auto;
+    min-width: 0;
+    padding: 7px 11px;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    text-align: left;
+    border: 0;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] td:first-child {
+    grid-column: 1 / -1;
+    border-bottom: 1px solid var(--border);
+  }
+  .console-usage-page .console-usage-table tr[data-harness] td:not(:first-child)::before {
+    content: attr(data-label) !important;
+    display: block !important;
+    color: var(--muted-foreground);
+    font-size: 11px;
+    font-weight: 500;
+    margin-bottom: 4px;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] td > :is(strong,span) {
+    margin-left: 0;
+    text-align: left;
+    max-width: 100%;
+    white-space: normal;
+  }
+  .console-usage-page .console-usage-table .harness-identity {
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    gap: 3px 6px;
+    min-width: 0;
+  }
+  .console-usage-page .harness-identity .usage-id {
+    grid-column: 1 / -1;
+    max-width: 100%;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] .usage-token-triplet {
+    display: flex;
+    gap: 5px 10px;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] :is(.console-pill,.console-latency) {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+  .console-usage-page .console-usage-table tr[data-harness] :is(.usage-token-triplet,.usage-latencies,.usage-stream-state) {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    align-items: flex-start;
+    min-width: 0;
+  }
+  .console-usage-page .harness-fingerprint button { min-height: 40px; }
+}

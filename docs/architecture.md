@@ -10,7 +10,11 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
    public request identity. `llm-access-admission` limits both incoming traffic
    and the outstanding work that will reach the journal.
 2. The ingress adapters preserve the original request under the existing
-   Usage retention policy. `llm-access-kiro-responses` normalizes
+   Usage retention policy. Before translating tools or selecting a fallback,
+   `llm-access-harness` identifies the client from its original declarations.
+   The protocol adapter visits only system and developer instructions and
+   reports [attribution and compaction](usage-request-records.md#client-harnesses)
+   once per request. `llm-access-kiro-responses` normalizes
    [Responses](services.md#kiro-responses-api) for the same instruction,
    image, tool and synchronous review rules as Messages. The public reply
    adapter handles JSON and SSE independently of the upstream protocol.
@@ -31,6 +35,7 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
 
 | Responsibility | Owner |
 |---|---|
+| Tool signatures and client-specific instruction compaction | `llm-access-harness` |
 | Provider IDs, shared models, native store APIs | `llm-access-protocol`, `llm-access-core` |
 | Static provider and store implementations | `store::native` traits and provider-specific native traits |
 | Object-safe adapters at runtime boundaries | `llm-access-erased` derives forwarding implementations |

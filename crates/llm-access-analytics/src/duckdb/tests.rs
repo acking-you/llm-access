@@ -38,7 +38,7 @@ async fn receipts_can_precede_their_owner_without_becoming_requests() {
     source.event_id = "owner".into();
     source.created_at_ms += 1000;
     let sample = json!({"events":["no-prompt".repeat(4096)]});
-    let diagnostics = json!({"review_receipts":[{"id":"receipt"}],"kiro_request_normalization":sample,
+    let diagnostics = json!({"harness":{"id":"codex","tool_count":8},"review_receipts":[{"id":"receipt"}],"kiro_request_normalization":sample,
         "request_chain":{"record_kind":"request","request_usage_event_id":"owner","attempt_count":2,
             "attempts":[{"attempt":0,"status_code":429,"routing_diagnostics_json":{"kiro_request_normalization":sample}},
                         {"attempt":1,"status_code":200,"routing_diagnostics_json":{"kiro_request_normalization":sample}}]}});
@@ -52,6 +52,7 @@ async fn receipts_can_precede_their_owner_without_becoming_requests() {
     let repo = super::DuckDbUsageRepository::open_tiered(config()).expect("reopen receipts");
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -75,6 +76,11 @@ async fn receipts_can_precede_their_owner_without_becoming_requests() {
         .as_deref()
         .expect("valid test data")
         .contains("no-prompt"));
+    assert!(page.events[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .expect("summary")
+        .contains("codex"));
     let detail = repo
         .get_usage_event("owner")
         .await
@@ -96,6 +102,148 @@ async fn receipts_can_precede_their_owner_without_becoming_requests() {
     assert!(receipt.full_request_json.is_none() && receipt.client_request_body_json.is_none());
     drop(repo);
     std::fs::remove_dir_all(&root).expect("clean receipts");
+}
+
+#[cfg(feature = "duckdb-runtime")]
+#[tokio::test]
+async fn unknown_harness_groups_span_pages_active_and_archived_rows() {
+    use llm_access_core::store::UsageHarnessFilter;
+    use serde_json::json;
+    let root = std::env::temp_dir().join(format!(
+        "llm-harness-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    let config = |rollover_bytes| super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: root.join("archive"),
+        rollover_bytes,
+        details_dir: Some(root.join("details")),
+    };
+    let make = |number: i64, id: &str, signature: Option<&str>| {
+        let mut event = test_usage_event();
+        event.event_id = format!("surface-{number}");
+        event.created_at_ms += number * 1000;
+        event.routing_diagnostics_json =
+            Some(json!({"harness":{"id":id,"tool_count":3,"signature":signature}}).to_string());
+        event
+    };
+    let first = "0123456789abcdef01234567";
+    let other = "000000000000000000000001";
+    let repo = super::DuckDbUsageRepository::open_tiered(config(1)).expect("archive");
+    let archived = make(1, "unknown", Some(first));
+    let known = make(2, "codex", None);
+    repo.append_usage_events(&[archived, known])
+        .await
+        .expect("archive batch");
+    wait_for_archived_duckdb_file_count(&root.join("archive"), 1).await;
+    wait_for_tiered_usage_event(&repo, "surface-1").await;
+    drop(repo);
+    let repo = super::DuckDbUsageRepository::open_tiered(config(u64::MAX)).expect("hot");
+    let mut filtered_out = make(6, "unknown", Some(first));
+    filtered_out.key_id = "other-key".into();
+    let mut legacy = make(7, "unknown", None);
+    // Legacy events must not change categories during archival.
+    legacy.routing_diagnostics_json =
+        Some(json!({"special_request_type":"content_review"}).to_string());
+    let mut another = make(4, "unknown", Some(other));
+    another.model = Some("different".into());
+    repo.append_usage_events(&[
+        make(3, "no_tools", None),
+        another,
+        make(5, "unknown", Some(first)),
+        filtered_out,
+        legacy,
+        make(8, "internal", None),
+        make(9, "unavailable", None),
+    ])
+    .await
+    .expect("hot batch");
+    wait_for_tiered_usage_event(&repo, "surface-9").await;
+    let mut query = UsageEventQuery {
+        harness: UsageHarnessFilter::parse(Some("unknown"), None).expect("filter"),
+        key_id: Some("key-duckdb".into()),
+        provider_type: None,
+        model: None,
+        account_name: None,
+        endpoint: None,
+        status_code: None,
+        status_kind: None,
+        source: UsageEventSource::All,
+        start_ms: None,
+        end_ms: None,
+        limit: 1,
+        offset: 1,
+    };
+    let page = repo
+        .list_usage_events(query.clone())
+        .await
+        .expect("second page");
+    assert_eq!(page.total, 3);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.unknown_harnesses.len(), 2);
+    let group = &page.unknown_harnesses[0];
+    assert_eq!(group.signature.as_deref(), Some(first));
+    assert_eq!(group.request_count, 2);
+    assert_eq!(group.example_event_id, "surface-5");
+    assert_eq!(group.tool_count, 3);
+    assert_eq!(group.last_seen_ms, test_usage_event().created_at_ms + 5000);
+    query.harness =
+        UsageHarnessFilter::parse(Some("unknown"), Some(first.into())).expect("fingerprint");
+    let page = repo
+        .list_usage_events(query.clone())
+        .await
+        .expect("drill down");
+    assert_eq!(page.total, 2);
+    assert_eq!(page.events[0].event_id, "surface-1");
+    assert!(page.unknown_harnesses.is_empty());
+    let options = repo
+        .list_usage_filter_options(query.clone())
+        .await
+        .expect("scoped models");
+    assert!(!options.models.iter().any(|model| model == "different"));
+    query.limit = 0;
+    for id in ["codex", "no_tools", "internal", "unavailable", "legacy"] {
+        query.harness = UsageHarnessFilter::parse(Some(id), None).expect("harness");
+        let page = repo.list_usage_events(query.clone()).await.expect("filter");
+        assert_eq!(page.total, 1, "{id}");
+        assert!(page.unknown_harnesses.is_empty());
+    }
+    // A flood of novel surfaces cannot grow the overview or make it
+    // undercount retained signatures when the later archive is read.
+    let mut burst: Vec<_> = (10..80)
+        .map(|n| make(n, "unknown", Some(&format!("{n:024x}"))))
+        .collect();
+    burst.push(make(80, "unknown", Some(first)));
+    burst.push(make(81, "unknown", Some("invalid fingerprint")));
+    repo.append_usage_events(&burst).await.expect("burst");
+    wait_for_tiered_usage_event(&repo, "surface-81").await;
+    query.harness = UsageHarnessFilter::parse(Some("unknown"), None).expect("filter");
+    let overview = repo
+        .list_usage_events(query.clone())
+        .await
+        .expect("overview");
+    assert_eq!(overview.total, 75);
+    assert_eq!(overview.unknown_harnesses.len(), 64);
+    let top = &overview.unknown_harnesses[0];
+    assert_eq!(top.signature.as_deref(), Some(first));
+    assert_eq!(top.request_count, 3);
+    assert_eq!(top.example_event_id, "surface-80");
+    assert!(overview
+        .unknown_harnesses
+        .iter()
+        .any(|group| { group.signature.is_none() && group.example_event_id == "surface-81" }));
+    drop(repo);
+    let path = root.join("old.duckdb");
+    create_legacy_usage_archive_without_stream_columns(&path);
+    query.key_id = None;
+    for (id, expected) in [("legacy", 1), ("unknown", 0)] {
+        query.harness = UsageHarnessFilter::parse(Some(id), None).expect("legacy filter");
+        let page =
+            super::query::list_usage_events_from_path(&path, &query).expect("read old columns");
+        assert_eq!(page.total, expected);
+    }
+    std::fs::remove_dir_all(&root).expect("remove fixture");
 }
 
 #[cfg(feature = "duckdb-runtime")]
@@ -391,6 +539,75 @@ fn create_legacy_usage_archive_without_stream_columns(path: &std::path::Path) {
     .expect("create legacy archive schema");
 }
 
+#[cfg(feature = "duckdb-runtime")]
+#[test]
+fn harness_batch_stays_atomic_and_idempotent_with_a_small_memory_budget() -> anyhow::Result<()> {
+    use super::{DuckDbUsageWriter, UsageEventRow};
+
+    let db = duckdb::Connection::open_in_memory()?;
+    db.execute_batch("SET memory_limit='192MB'; SET threads=1;")?;
+    let mut writer = DuckDbUsageWriter::new(db)?;
+    let mut source = test_usage_event();
+    source.routing_diagnostics_json = Some(
+        r#"{"harness":{"id":"unknown","signature":"0123456789abcdef01234567","tool_count":7}}"#
+            .into(),
+    );
+    let mut rows = (0..256)
+        .map(|i| {
+            source.event_id = format!("request-{i}");
+            UsageEventRow::from_usage_event(&source)
+        })
+        .collect::<Vec<_>>();
+    source.event_id = "request-0".into();
+    source.routing_diagnostics_json = Some(r#"{"harness":{"id":"codex"}}"#.into());
+    rows.push(UsageEventRow::from_usage_event(&source));
+    source.event_id = "review".into();
+    source.routing_diagnostics_json = Some(
+        serde_json::json!({
+            "special_request_type":"content_review", "request_owner_id":"request-0",
+            "review_id":"test", "review_completed":true,
+        })
+        .to_string(),
+    );
+    rows.push(UsageEventRow::from_usage_event(&source));
+    rows.push(UsageEventRow::from_usage_event(&source));
+
+    let counts = |writer: &DuckDbUsageWriter| {
+        writer.conn.query_row(
+            "SELECT (SELECT count(*) FROM usage_events),
+                    (SELECT count(*) FROM usage_event_details),
+                    (SELECT count(*) FROM usage_receipts),
+                    (SELECT coalesce(sum(request_count),0)::BIGINT FROM \
+             proxy_traffic_rollups_hourly)",
+            [],
+            |r| Ok([r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+        )
+    };
+    let mut invalid = UsageEventRow::from_usage_event(&test_usage_event());
+    invalid.credit_usage = Some("bad-credit".into());
+    rows.push(invalid);
+    let error = writer
+        .insert_usage_events(&rows)
+        .expect_err("last row must fail");
+    assert!(error.to_string().contains("bad-credit"), "{error}");
+    assert_eq!(counts(&writer)?, [0, 0, 0, 0]);
+    rows.pop();
+
+    assert_eq!(writer.insert_usage_event_summaries_only(&rows)?, 257);
+    assert_eq!(counts(&writer)?, [256, 0, 1, 257]);
+    assert_eq!(writer.insert_usage_events(&rows)?, 0);
+    assert_eq!(writer.insert_usage_events(&rows)?, 0);
+    assert_eq!(counts(&writer)?, [256, 256, 1, 257]);
+    let unknown: i64 = writer.conn.query_row(
+        "SELECT count(*) FROM usage_events WHERE harness_id='unknown'
+         AND harness_signature='0123456789abcdef01234567' AND harness_tool_count=7",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(unknown, 256);
+    Ok(())
+}
+
 #[test]
 fn usage_insert_sql_targets_all_fact_columns_without_runtime_joins() {
     let sql = super::insert_usage_event_sql();
@@ -435,6 +652,9 @@ fn usage_insert_sql_targets_all_fact_columns_without_runtime_joins() {
         "route_snapshot_ms",
         "route_account_views_ms",
         "rpm_normalize_ms",
+        "harness_id",
+        "harness_signature",
+        "harness_tool_count",
     ] {
         assert!(sql.contains(column), "missing column {column}");
     }
@@ -460,6 +680,7 @@ async fn duckdb_repository_persists_usage_events_with_default_feature() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(event.key_id.clone()),
             provider_type: None,
             model: None,
@@ -680,6 +901,7 @@ async fn duckdb_repository_persists_usage_event_batches() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -737,6 +959,7 @@ async fn duckdb_repository_append_usage_events_ignores_segment_local_duplicates(
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(existing.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1120,6 +1343,7 @@ async fn duckdb_repository_round_trips_error_payloads_in_usage_detail() {
     // the lightweight summary/list query without opening the detail view.
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(event.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1249,6 +1473,7 @@ async fn duckdb_repository_lists_usage_events_newest_first_from_append_order() {
 
     let first_page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1272,6 +1497,7 @@ async fn duckdb_repository_lists_usage_events_newest_first_from_append_order() {
 
     let second_page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1295,6 +1521,7 @@ async fn duckdb_repository_lists_usage_events_newest_first_from_append_order() {
 
     let time_filtered_page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1338,6 +1565,7 @@ async fn duckdb_repository_clamps_online_usage_event_pages() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -1362,6 +1590,7 @@ async fn duckdb_repository_clamps_online_usage_event_pages() {
 
     let first_page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -1407,6 +1636,7 @@ async fn list_usage_events_supports_offsets_beyond_two_hundred() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -1490,6 +1720,7 @@ async fn list_usage_events_returns_full_totals_for_filtered_result_set() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some("key-filtered".to_string()),
             provider_type: Some("codex".to_string()),
             model: Some("gpt-5.4".to_string()),
@@ -1558,6 +1789,7 @@ async fn list_usage_events_supports_status_kind_buckets() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some("status-kind-key".to_string()),
             provider_type: None,
             model: None,
@@ -1619,6 +1851,7 @@ async fn list_usage_filter_options_respects_scope_but_not_self_filter() {
 
     let options = repo
         .list_usage_filter_options(UsageEventQuery {
+            harness: None,
             key_id: Some("filter-options-key".to_string()),
             provider_type: None,
             model: Some("gpt-5.4".to_string()),
@@ -1707,6 +1940,7 @@ async fn duckdb_tiered_repository_rolls_over_without_blocking_active_appends() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1729,6 +1963,7 @@ async fn duckdb_tiered_repository_rolls_over_without_blocking_active_appends() {
 
     let second_page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,
@@ -1859,6 +2094,7 @@ async fn duckdb_tiered_repository_reads_legacy_archives_without_stream_columns()
         super::DuckDbUsageRepository::open_tiered(config).expect("open tiered duckdb usage db");
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some("key-duckdb".to_string()),
             provider_type: None,
             model: None,
@@ -1937,6 +2173,7 @@ async fn tiered_usage_filter_options_include_archived_segments() {
     let options = wait_for_usage_filter_options(
         &repo,
         UsageEventQuery {
+            harness: None,
             key_id: Some("tiered-filter-options-key".to_string()),
             provider_type: None,
             model: None,
@@ -2077,6 +2314,7 @@ async fn duckdb_tiered_repository_skips_nonmatching_archives_before_partial_time
         super::DuckDbUsageRepository::open_tiered(config).expect("open tiered duckdb usage db");
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some("key-duckdb".to_string()),
             provider_type: Some("kiro".to_string()),
             model: None,
@@ -2135,6 +2373,7 @@ async fn tiered_archive_totals_limit_zero_can_come_from_catalog_without_opening_
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -2201,6 +2440,7 @@ async fn tiered_archive_model_filter_limit_zero_can_come_from_catalog_without_op
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some("tiered-catalog-model-key".to_string()),
             provider_type: Some("kiro".to_string()),
             model: Some("gpt-5.4".to_string()),
@@ -2273,6 +2513,7 @@ async fn tiered_usage_filter_options_can_come_from_catalog_without_opening_archi
 
     let options = repo
         .list_usage_filter_options(UsageEventQuery {
+            harness: None,
             key_id: Some("tiered-catalog-filter-options-key".to_string()),
             provider_type: Some("kiro".to_string()),
             model: None,
@@ -2377,6 +2618,7 @@ async fn tiered_open_refreshes_missing_catalog_field_rollups() {
 
     let options = repo
         .list_usage_filter_options(UsageEventQuery {
+            harness: None,
             key_id: None,
             provider_type: None,
             model: None,
@@ -2443,6 +2685,7 @@ async fn duckdb_tiered_repository_append_usage_events_allows_archived_duplicates
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(archived.key_id.clone()),
             provider_type: None,
             model: None,
@@ -2609,6 +2852,7 @@ async fn duckdb_tiered_rolls_over_existing_oversized_active_before_append() {
 
     let page = repo
         .list_usage_events(UsageEventQuery {
+            harness: None,
             key_id: Some(first.key_id.clone()),
             provider_type: None,
             model: None,

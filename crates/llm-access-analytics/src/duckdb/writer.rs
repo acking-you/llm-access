@@ -558,7 +558,7 @@ fn proxy_traffic_key(
 #[cfg(feature = "duckdb-runtime")]
 const INSERT_RECEIPT: &str = "INSERT INTO usage_receipts (event_id, request_id, created_at_ms, \
                               payload_gzip)
-    VALUES (?1, ?2, ?3, ?4) ON CONFLICT (event_id) DO NOTHING";
+    SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM usage_receipts WHERE event_id = ?1)";
 
 #[cfg(feature = "duckdb-runtime")]
 fn insert_receipt(stmt: &mut duckdb::Statement<'_>, row: &UsageEventRow) -> anyhow::Result<bool> {
@@ -567,6 +567,41 @@ fn insert_receipt(stmt: &mut duckdb::Statement<'_>, row: &UsageEventRow) -> anyh
         .context("missing usage receipt owner")?;
     let bytes = gzip_json_bytes(event)?;
     Ok(stmt.execute(duckdb::params![&row.event_id, owner, row.created_at_ms, bytes])? > 0)
+}
+
+#[cfg(feature = "duckdb-runtime")]
+#[derive(Default, serde::Deserialize)]
+struct HarnessProjection<'a> {
+    id: Option<&'a str>,
+    signature: Option<&'a str>,
+    tool_count: Option<i64>,
+}
+
+fn harness_projection(raw: Option<&str>) -> HarnessProjection<'_> {
+    #[derive(serde::Deserialize)]
+    struct Diagnostics<'a> {
+        #[serde(borrow)]
+        harness: Option<HarnessProjection<'a>>,
+    }
+    let Some(diagnostics) = raw.and_then(|raw| serde_json::from_str::<Diagnostics<'_>>(raw).ok())
+    else {
+        return HarnessProjection::default();
+    };
+    let mut projection = diagnostics.harness.unwrap_or_default();
+    // Stay consistent with the console and untouched legacy archives. Do
+    // not infer identity from special request types during compaction.
+    projection.id = projection.id.map(|id| {
+        llm_access_core::store::UsageHarnessFilter::parse(Some(id), None)
+            .ok()
+            .flatten()
+            .map_or("unknown", |filter| filter.id())
+    });
+    // Do not index arbitrary strings from imported historical diagnostics.
+    projection.signature = projection.signature.filter(|signature| {
+        projection.id == Some("unknown")
+            && llm_access_core::store::UsageHarnessFilter::valid_signature(signature)
+    });
+    projection
 }
 
 #[cfg(feature = "duckdb-runtime")]
@@ -579,6 +614,7 @@ fn execute_usage_event_insert(
     let summary = raw
         .filter(|_| detail_available)
         .and_then(llm_access_core::usage::record::list_projection);
+    let harness = harness_projection(summary.as_deref().or(raw));
     let inserted = stmt.execute(duckdb::params![
         row.source_seq,
         &row.source_event_id,
@@ -648,6 +684,9 @@ fn execute_usage_event_insert(
         row.route_snapshot_ms,
         row.route_account_views_ms,
         row.rpm_normalize_ms,
+        harness.id,
+        harness.signature,
+        harness.tool_count,
     ])?;
     Ok(inserted)
 }

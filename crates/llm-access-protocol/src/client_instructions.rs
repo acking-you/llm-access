@@ -1,24 +1,34 @@
-//! Provider-neutral normalization of client telemetry in instruction fields.
+//! Provider-neutral normalization of client instructions and harness
+//! attribution.
 //!
 //! Call at JSON ingress, before session/cache identity or routing. Providers
 //! and fallback attempts consume the resulting request; they must not
-//! reimplement these rules. User messages, reasoning, tool data and schemas are
-//! never scanned.
+//! reimplement these rules. Only tool declarations identify the caller.
+//! Conversation content, reasoning, tool calls and schemas are never rewritten.
 
+use llm_access_harness as harness;
+pub use llm_access_harness::HarnessReport;
+#[cfg(test)]
+#[path = "client_instructions/tests.rs"]
+mod harness_tests;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Safe ingress diagnostics; contains no client content.
 pub struct Normalization {
     /// Number of recognized client billing metadata lines removed.
     pub stripped_client_billing_metadata_lines: usize,
+    /// Stored once at the top of Usage diagnostics, independent of body
+    /// retention.
+    #[serde(skip)]
+    pub harness: HarnessReport,
 }
 
 impl Normalization {
     /// Whether the request needs reserialization before routing.
-    pub fn changed(self) -> bool {
-        self.stripped_client_billing_metadata_lines > 0
+    pub fn changed(&self) -> bool {
+        self.stripped_client_billing_metadata_lines > 0 || self.harness.bytes_before > 0
     }
 }
 
@@ -26,31 +36,50 @@ impl Normalization {
 /// Responses. Also handle the explicit envelope in Responses/Realtime WebSocket
 /// frames.
 pub fn normalize(request: &mut Value) -> Normalization {
-    let mut removed = normalize_request(request);
-    match request.get("type").and_then(Value::as_str) {
-        Some("response.create") => {
-            if let Some(response) = request.get_mut("response") {
-                removed += normalize_request(response);
-            }
-        },
-        Some("session.update") => {
-            if let Some(session) = request.get_mut("session") {
-                removed += normalize_request(session);
-            }
-        },
-        _ => {},
+    normalize_with_origin(request, false)
+}
+
+/// Clean billing telemetry on a trusted internal request without reclassifying
+/// or redistilling names and instructions transformed by an upstream adapter.
+pub fn normalize_internal(request: &mut Value) -> Normalization {
+    normalize_with_origin(request, true)
+}
+
+fn normalize_with_origin(request: &mut Value, internal: bool) -> Normalization {
+    let envelope = match request.get("type").and_then(Value::as_str) {
+        Some("response.create") => Some("response"),
+        Some("session.update") => Some("session"),
+        _ => None,
     }
+    .filter(|field| request.get(*field).is_some_and(Value::is_object));
+    let mut analysis = if internal {
+        harness::Analysis::inspect(&Value::Null)
+    } else {
+        harness::Analysis::inspect(
+            envelope
+                .and_then(|field| request.get(field))
+                .unwrap_or(request),
+        )
+    };
+    let removed = if let Some(inner) = envelope.and_then(|field| request.get_mut(field)) {
+        // The inner catalog cannot authorize changes to outer instructions.
+        let count = normalize_request(inner, &mut analysis);
+        count + normalize_request(request, &mut harness::Analysis::inspect(&Value::Null))
+    } else {
+        normalize_request(request, &mut analysis)
+    };
     Normalization {
         stripped_client_billing_metadata_lines: removed,
+        harness: if internal { HarnessReport::internal() } else { analysis.report },
     }
 }
 
-fn normalize_request(request: &mut Value) -> usize {
+fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> usize {
     let Some(root) = request.as_object_mut() else { return 0 };
     let mut removed = 0;
     for field in ["system", "instructions"] {
         if let Some(content) = root.get_mut(field) {
-            let (count, empty) = clean_content(content);
+            let (count, empty) = clean_content(content, analysis);
             removed += count;
             if empty {
                 root.remove(field);
@@ -68,7 +97,7 @@ fn normalize_request(request: &mut Value) -> usize {
                     return true;
                 }
                 let Some(content) = message.get_mut("content") else { return true };
-                let (count, empty) = clean_content(content);
+                let (count, empty) = clean_content(content, analysis);
                 removed += count;
                 !empty
             });
@@ -77,10 +106,11 @@ fn normalize_request(request: &mut Value) -> usize {
     removed
 }
 
-fn clean_content(content: &mut Value) -> (usize, bool) {
+fn clean_content(content: &mut Value, analysis: &mut harness::Analysis) -> (usize, bool) {
     match content {
         Value::String(text) => {
             let removed = clean_text(text);
+            analysis.rewrite(text);
             (removed, removed > 0 && text.trim().is_empty())
         },
         Value::Array(parts) => {
@@ -94,6 +124,7 @@ fn clean_content(content: &mut Value) -> (usize, bool) {
                 }
                 let Some(Value::String(text)) = part.get_mut("text") else { return true };
                 let count = clean_text(text);
+                analysis.rewrite(text);
                 removed += count;
                 count == 0 || !text.trim().is_empty()
             });

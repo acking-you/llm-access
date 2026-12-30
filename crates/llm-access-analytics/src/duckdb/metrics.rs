@@ -840,6 +840,7 @@ fn accumulate_usage_metrics_from_conn(
 #[cfg(feature = "duckdb-runtime")]
 fn usage_metrics_query_as_segment_filter(query: &UsageMetricsQuery) -> UsageEventQuery {
     UsageEventQuery {
+        harness: None,
         key_id: None,
         provider_type: query.provider_type.clone(),
         model: None,

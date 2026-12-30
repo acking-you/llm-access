@@ -67,6 +67,29 @@ pub async fn prepare_with_original(
     let bytes = to_bytes(body, limit).await.map_err(|_| oversized())?;
     let mut value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|_| invalid("Request body must be valid JSON", None))?;
+    // Inspect original function names, namespaces and schema conventions before
+    // compatibility lowering or the Messages adapter can change their identity.
+    let normalization = llm_access_protocol::client_instructions::normalize(&mut value);
+    let (encoded, reply) = match encode_messages(value, limit) {
+        Ok(converted) => converted,
+        Err(mut response) => {
+            response.extensions_mut().insert(normalization.harness);
+            return Err(response);
+        },
+    };
+    parts.extensions.insert(normalization);
+    parts.uri = Uri::from_static("/v1/messages");
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts
+        .headers
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, encoded.len().into());
+    Ok((Request::from_parts(parts, Body::from(encoded)), reply, bytes))
+}
+
+fn encode_messages(mut value: Value, limit: usize) -> Result<(Vec<u8>, Reply), Response> {
     let model = validate(&mut value)?;
     let compatibility = ResponsesCompatibility::prepare(&mut value, OpaqueContextPolicy::Reject)
         .map_err(|error| invalid(&error.to_string(), None))?;
@@ -83,19 +106,11 @@ pub async fn prepare_with_original(
     if encoded.len() > limit {
         return Err(oversized());
     }
-    parts.uri = Uri::from_static("/v1/messages");
-    parts.headers.remove(header::TRANSFER_ENCODING);
-    parts
-        .headers
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, encoded.len().into());
-    Ok((Request::from_parts(parts, Body::from(encoded)), Reply {
+    Ok((encoded, Reply {
         model,
         names,
         compatibility,
-    }, bytes))
+    }))
 }
 
 fn apply_output_options(

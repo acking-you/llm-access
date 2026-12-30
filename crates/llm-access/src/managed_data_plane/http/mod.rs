@@ -160,6 +160,11 @@ async fn shared_policy_gate(
         request.headers(),
     )
     .await;
+    // Only the authenticated gateway can mark a provider or review hop.
+    // A reviewer need not have a parent request ID (e.g. a standalone check).
+    let internal = review_global_admitted
+        || moderation_fallback.is_some()
+        || request.uri().path() == "/v1/decisions";
     let usage_admit_started_at = Instant::now();
     let reservation_result = state
         .usage
@@ -200,6 +205,11 @@ async fn shared_policy_gate(
                     },
                     routing_diagnostics_json: Some(
                         serde_json::json!({
+                            "harness": if internal {
+                                llm_access_core::client_instructions::HarnessReport::internal()
+                            } else {
+                                llm_access_core::client_instructions::HarnessReport::default()
+                            },
                             "timing_phases_ms": phase_ms,
                         })
                         .to_string(),
@@ -375,7 +385,7 @@ async fn shared_policy_gate(
     );
 
     let (mut request, context) =
-        match prepare_request(&state, registry.as_ref(), key, context, request).await {
+        match prepare_request(&state, registry.as_ref(), key, context, request, internal).await {
             Ok(prepared) => prepared,
             Err(error) => return error,
         };
@@ -569,6 +579,7 @@ async fn prepare_request(
     key: AuthenticatedKey,
     context: ManagedRequestContext,
     request: Request,
+    internal: bool,
 ) -> Result<(Request, ManagedRequestContext), Response> {
     let path = request.uri().path().to_string();
     if !matches!(
@@ -599,9 +610,17 @@ async fn prepare_request(
     let json_parse_started_at = Instant::now();
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|_| ManagedGatewayError::invalid_request("invalid JSON request body").into_response())?;
-    if path != "/v1/decisions" {
-        context.request_metadata.client_instruction_normalization =
-            llm_access_core::client_instructions::normalize(&mut value);
+    if path == "/v1/decisions" {
+        context
+            .request_metadata
+            .client_instruction_normalization
+            .harness = llm_access_core::client_instructions::HarnessReport::internal();
+    } else {
+        context.request_metadata.client_instruction_normalization = if internal {
+            llm_access_core::client_instructions::normalize_internal(&mut value)
+        } else {
+            llm_access_core::client_instructions::normalize(&mut value)
+        };
     }
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
@@ -704,6 +723,10 @@ async fn prepare_request(
                 .take()
                 .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
             let blocked = error.status == axum::http::StatusCode::FORBIDDEN;
+            super::journal_bridge::annotate_client(
+                &mut audit,
+                &meta.client_instruction_normalization,
+            );
             audit["timing_phases_ms"] = serde_json::json!(meta.phase_ms);
             let mut timing = meta.timing.clone();
             timing.latency_ms = meta.started_at.map(elapsed_ms);

@@ -9,6 +9,7 @@ description = "Stateless Responses requests on Kiro’s Messages dispatch path"
 workspace = true
 
 [dependencies]
+llm-access-protocol = { path = "../llm-access-protocol" }
 axum = { workspace = true }
 bytes = { workspace = true }
 llm-access-managed-protocol = { path = "../llm-access-managed-protocol" }

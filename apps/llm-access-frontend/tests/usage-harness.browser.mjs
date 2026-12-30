@@ -1,0 +1,191 @@
+// Start a local console or dev server, then set CONSOLE_ORIGIN. Every API
+// route is intercepted. No credentials, live usage data or model calls.
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? "playwright");
+const base = new URL(process.env.CONSOLE_ORIGIN);
+assert.equal(base.protocol, "http:");
+assert.equal(base.hostname, "127.0.0.1");
+const time = Date.UTC(2026, 11, 20, 7, 33, 10);
+const sig = "c740bc8276a8fc920203e766";
+const groups = [54, 12, 7, 5, 3, 2].map((request_count, i) => ({
+  signature: i ? "02c58a028" + i + "ad3f172ee386da" : sig,
+  request_count, last_seen_ms: time - (i + 1) * 163000,
+  tool_count: 7 + 4 * i, example_event_id: "example-" + i,
+}));
+const totalUnknown = groups.reduce((sum, g) => sum + g.request_count, 0);
+const known = ["codex", "claude-code", "unknown", "opencode", "omp", "pi", "dsh", "unknown", "no_tools", "internal", "legacy", "unavailable"];
+function request(id, index, group) {
+  const harness = { id, reason: id === "unknown" ? "no_match" : "tool_signature", tool_count: group?.tool_count ?? 14,
+    signature: group?.signature ?? "b9b91bf685e4cdd714bf1c43" };
+  if (id === "codex") Object.assign(harness, { base_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810 });
+  if (["no_tools", "internal", "unavailable"].includes(id)) Object.assign(harness, { tool_count: 0, signature: null });
+  const endpoint = index % 2 ? "/v1/messages" : "/v1/responses";
+  const status_code = index === 4 ? 429 : 200;
+  return {
+    id: "usage-sample-" + String(index + 1).padStart(3, "0"), key_name: index % 2 ? "开发环境" : "应用服务",
+    account_name: index === 1 ? "a-long-nonprivate-fixture-account" : "team-" + (index % 5 + 1),
+    key_id: "key-sample", provider_type: "kiro",
+    model: index % 2 ? "claude-sonnet-5-5" : "claude-opus-5-6",
+    created_at: time - 23000 * index, endpoint, request_method: "POST", request_url: endpoint,
+    latency_ms: 1281 + index * 137, first_sse_write_ms: 408, stream_completed_cleanly: true,
+    stream_finish_ms: 1220, final_event_type: "message_stop", bytes_streamed: 2048,
+    same_account_retry_count: index === 1 ? 2 : 0, same_account_retry_delay_ms: 12345,
+    quota_failover_count: index === 1 ? 2 : 0,
+    status_code, input_uncached_tokens: 652, input_cached_tokens: 119321, output_tokens: 924,
+    billable_tokens: 4897, credit_usage: 1.32,
+    routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : { harness }),
+  };
+}
+
+const browser = await chromium.launch({
+  headless: true, executablePath: process.env.CHROME_BIN || undefined,
+});
+if (process.env.SHOTS) await mkdir(process.env.SHOTS, { recursive: true });
+const errors = [];
+try {
+  for (const [width, height, colorScheme] of [[1600, 1000, "light"], [390, 844, "light"], [1280, 880, "dark"]]) {
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    const params = [];
+    const rows = new Map();
+    page.setDefaultTimeout(9000);
+    page.on("pageerror", e => errors.push(e.message));
+    page.on("console", m => { if (m.type() === "error") errors.push(m.text().slice(0, 150)); });
+    await context.route("**/*", async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== base.origin) return route.abort();
+      const path = url.pathname;
+      if (!/^\/(admin\/|api\/|healthz|version)/.test(path)) return route.continue();
+      let json = {};
+      if (path.endsWith("/usage")) {
+        const query = Object.fromEntries(url.searchParams);
+        params.push(query);
+        const offset = Number(query.offset) || 0;
+        const group = groups.find(item => item.signature === query.harness_signature);
+        const unknown = query.harness === "unknown";
+        const total = unknown ? group?.request_count ?? totalUnknown : query.harness ? 1 : known.length;
+        const events = Array.from({ length: Math.min(total - offset, Number(query.limit)) }, (_, i) => {
+          const id = query.harness || known[i];
+          const item = request(id, offset + i, id === "unknown" ? group ?? groups[0] : undefined);
+          rows.set(item.id, item);
+          return item;
+        });
+        json = { events, total, offset, current_rpm: 16, current_in_flight: 3, retention_days: 7,
+          totals: { event_count: total, input_uncached_tokens: 5015, input_cached_tokens: 87331, output_tokens: 4853, billable_tokens: 97199, credit_total: 31.84 },
+          unknown_harnesses: unknown && !group ? groups : [] };
+      } else if (path.endsWith("/usage/filter-options")) {
+        json = { models: [], accounts: [], endpoints: [] };
+      } else if (path.includes("/usage/")) {
+        const id = path.split("/").at(-1);
+        const group = groups.find(g => g.example_event_id === id);
+        json = group ? { ...request("unknown", 5, group), id, payload_deferred: true } : rows.get(id) ?? {};
+      }
+      await route.fulfill({ json });
+    });
+
+    const bar = page.locator(".usage-harness-bar");
+    const table = page.locator(".console-usage-table");
+    async function shot(name, locator = bar) {
+      await locator.evaluate(element => element.scrollIntoView({ block: "start" }));
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      });
+      const overflow = await page.evaluate(() => {
+        const selector = ".console-usage-page, .usage-harness-bar, .usage-harness-controls, .harness-sources, .harness-sources li, .usage-harness-detail, .harness-fingerprint";
+        const elements = document.querySelectorAll(innerWidth > 680 ? selector :
+          selector + ", .console-usage-table-wrap, .console-usage-table, .console-usage-table tr[data-harness], .console-usage-table td");
+        return [...elements].filter(e => e.scrollWidth > e.clientWidth + 2 || e.getBoundingClientRect().right > innerWidth + 2)
+          .map(e => [e.className, e.scrollWidth, e.clientWidth]);
+      });
+      assert.deepEqual(overflow, [], name + " at " + width + "px " + JSON.stringify(overflow));
+      if (process.env.SHOTS) await page.screenshot({ path: join(process.env.SHOTS, name + "-" + width + ".png"), animations: "disabled" });
+    }
+    await page.goto(base.origin + "/console/usage?source=all");
+    await table.locator('tr[data-harness="unknown"]').first().waitFor();
+    assert.equal(await table.locator('tr[data-harness="unknown"]').count(), 2);
+    assert.equal(await table.locator(".usage-harness-badge img").count(), 6);
+    await page.waitForFunction(() => [...document.querySelectorAll(".usage-harness-badge img")].every(img => img.complete && img.naturalWidth > 0));
+    if (width > 680) {
+      const layout = await table.evaluate(el => {
+        const wrap = el.parentElement;
+        const header = el.querySelector("th");
+        const row = el.querySelector('tr[data-harness="unknown"] td');
+        const left = wrap.getBoundingClientRect().left;
+        const spills = [...el.querySelectorAll("th, tr[data-harness] td")]
+          .filter(cell => cell.scrollWidth > cell.clientWidth + 2)
+          .map(cell => cell.dataset.label || cell.textContent);
+        wrap.scrollLeft = wrap.scrollWidth;
+        wrap.scrollTop = 60;
+        const offset = cell => Math.abs(cell.getBoundingClientRect().left - left);
+        const result = {
+          spills,
+          overflow: wrap.scrollWidth - wrap.clientWidth,
+          clientOffset: Math.max(offset(header), offset(row)),
+          headerOffset: Math.abs(header.getBoundingClientRect().top - wrap.getBoundingClientRect().top),
+        };
+        wrap.scrollLeft = wrap.scrollTop = 0;
+        return result;
+      });
+      assert.deepEqual(layout.spills, [], "cell contents fit at " + width);
+      if (width >= 1280) assert.ok(layout.overflow <= 2, "all nine columns fit at " + width);
+      assert.ok(layout.clientOffset <= 2 && layout.headerOffset <= 2, JSON.stringify(layout));
+    }
+    await shot("clients");
+    const badge = table.locator('tr[data-harness="codex"] .usage-harness-badge');
+    await badge.click();
+    const detail = page.locator(".usage-harness-detail");
+    await detail.getByText(/节省/).waitFor();
+    assert.match(await detail.textContent(), /Skill/);
+    await shot("optimized", detail.locator("xpath=ancestor::aside"));
+    await page.getByRole("button", { name: "关闭详情" }).click();
+    await bar.locator(".harness-watch").click();
+    const overview = page.getByLabel("未知来源汇总");
+    await overview.getByText(/83 条请求/).waitFor();
+    assert.equal(params.at(-1).source, "all");
+    await shot("unknown");
+    await overview.getByText("查看全部 6 组").click();
+    assert.equal(await overview.locator("li").count(), 6);
+    await overview.getByText("代表请求").first().click();
+    await detail.getByText(/不套用客户端优化/).waitFor();
+    assert.match(await detail.textContent(), new RegExp(sig));
+    await shot("example", detail.locator("xpath=ancestor::aside"));
+    await detail.getByRole("button", { name: "筛选同类请求" }).click();
+    await detail.waitFor({ state: "detached" });
+    await bar.getByLabel("取消指纹筛选").waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("usage_id"), null);
+    await bar.getByLabel("取消指纹筛选").click();
+    await overview.waitFor();
+    await Promise.all([
+      page.waitForResponse(response => response.url().includes("usage?") && response.url().includes(sig)),
+      overview.getByText("筛选同类").first().click(),
+    ]);
+    await bar.getByLabel("取消指纹筛选").waitFor();
+    assert.equal(new URL(page.url()).searchParams.get("harness_signature"), sig);
+    await page.reload();
+    await bar.getByLabel("取消指纹筛选").waitFor();
+    await table.locator('tr[data-harness="unknown"]').first().waitFor();
+    assert.equal(params.at(-1).harness_signature, sig);
+    const nextId = "usage-sample-" + String(Number(params.at(-1).limit) + 1).padStart(3, "0");
+    await page.getByRole("button", { name: "下一页" }).click();
+    await table.getByText(nextId, { exact: true }).waitFor();
+    assert.ok(Number(params.at(-1).offset) > 0);
+    await bar.getByLabel("取消指纹筛选").click();
+    await overview.waitFor();
+    assert.equal(params.at(-1).offset, "0");
+    await bar.getByLabel("客户端 Harness").selectOption("no_tools");
+    await table.locator('tr[data-harness="no_tools"]').waitFor();
+    assert.equal(params.at(-1).harness_signature, undefined);
+    await page.getByRole("button", { name: "重置", exact: true }).click();
+    await table.locator('tr[data-harness="codex"]').waitFor();
+    assert.equal(params.at(-1).harness, undefined);
+    console.log("ok", width, colorScheme, "list, summary, example, inspector, signature deep link, pagination, reset");
+    await context.close();
+  }
+} finally {
+  await browser.close();
+}
+assert.deepEqual(errors, []);

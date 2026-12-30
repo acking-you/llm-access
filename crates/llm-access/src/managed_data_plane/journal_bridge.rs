@@ -75,6 +75,16 @@ impl CompletionSink for ManagedUsageRecorder {
     }
 }
 
+// Denials bypass the completion sink. Use the same bounded, gateway-owned
+// attribution as the normal terminal record, independent of body retention.
+pub(super) fn annotate_client(
+    diagnostics: &mut serde_json::Value,
+    report: &llm_access_core::client_instructions::Normalization,
+) {
+    diagnostics["client_instruction_normalization"] = serde_json::json!(report);
+    diagnostics["harness"] = serde_json::json!(report.harness);
+}
+
 fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
     let key_id = request.key_id.clone()?;
     let key_name = request.key_name.clone()?;
@@ -182,7 +192,6 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
             .map(|usage| usage.estimation()),
         "response_body_truncated": request.response_body_truncated,
         "responses_adaptation": request.responses_adaptation,
-        "client_instruction_normalization": request.request_metadata.client_instruction_normalization,
     });
     if let Some(review) = request
         .request_metadata
@@ -220,6 +229,16 @@ fn event_from_completed(request: &CompletedRequest) -> Option<UsageEvent> {
         routing_diagnostics["moderation_fallback"] =
             serde_json::to_value(trace).unwrap_or(serde_json::Value::Null);
         routing_diagnostics["billing_scope"] = serde_json::Value::String("provider_cost".into());
+    }
+    annotate_client(
+        &mut routing_diagnostics,
+        &request.request_metadata.client_instruction_normalization,
+    );
+    if routing_diagnostics["billing_scope"] == "provider_cost"
+        || request.endpoint == EndpointKind::Decisions
+    {
+        routing_diagnostics["harness"] =
+            serde_json::json!(llm_access_core::client_instructions::HarnessReport::internal());
     }
     if let Some(provider_usage) = request.provider_usage_details.clone().or_else(|| {
         request.response_body.as_deref().and_then(|body| {
@@ -661,6 +680,7 @@ mod tests {
         )
         .expect("diagnostics json");
         assert_eq!(diagnostics["special_request_type"], "moderation_fallback_provider");
+        assert_eq!(diagnostics["harness"]["id"], "internal");
         assert_eq!(diagnostics["billing_scope"], "provider_cost");
         assert_eq!(diagnostics["moderation_fallback"]["source_usage_event_id"], "llm-usage-source");
         assert_eq!(
@@ -795,6 +815,20 @@ mod tests {
     #[test]
     fn managed_client_keeps_the_owner_id_after_review() {
         let mut request = completed_request();
+        let mut body = serde_json::json!({
+            "tools": [{"name": "private_fixture", "description": "private text"}],
+            "input": "private conversation"
+        });
+        request.request_metadata.client_instruction_normalization =
+            llm_access_core::client_instructions::normalize(&mut body);
+        let mut denial = serde_json::json!({"content_screening": {"state": "blocked"}});
+        super::annotate_client(
+            &mut denial,
+            &request.request_metadata.client_instruction_normalization,
+        );
+        assert_eq!(denial["harness"]["id"], "unknown");
+        assert_eq!(denial["content_screening"]["state"], "blocked");
+        assert!(!denial.to_string().contains("private"));
         request.request_metadata.usage_event_id = Some("llm-usage-owner".into());
         request.request_metadata.content_review = Some(serde_json::json!({
             "content_screening":{"state":"matched","review_id":"signal-1"},
@@ -809,6 +843,7 @@ mod tests {
             let root: serde_json::Value =
                 serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("audit"))
                     .expect("metadata");
+            assert_eq!(root["harness"], denial["harness"]);
             assert_eq!(root["review_receipts"][0]["id"], "receipt-1");
             assert_eq!(root["content_screening"]["state"], "matched");
             assert_eq!(root["content_review"]["review_action"], "allow");

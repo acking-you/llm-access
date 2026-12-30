@@ -62,6 +62,11 @@ const DUCKDB_MIGRATIONS: &[SqlMigration] = &[
         name: "usage_receipts",
         sql: include_str!("../migrations/duckdb/0009_usage_receipts.sql"),
     },
+    SqlMigration {
+        version: 10,
+        name: "usage_harness",
+        sql: include_str!("../migrations/duckdb/0010_usage_harness.sql"),
+    },
 ];
 
 const POSTGRES_MIGRATIONS: &[SqlMigration] = &[

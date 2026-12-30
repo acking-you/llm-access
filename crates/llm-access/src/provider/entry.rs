@@ -163,7 +163,13 @@ async fn provider_entry_inner(
                     request = messages;
                     reply = Some(adapter);
                 },
-                Err(response) => {
+                Err(mut response) => {
+                    if let Some(harness) = response
+                        .extensions_mut()
+                        .remove::<llm_access_core::client_instructions::HarnessReport>()
+                    {
+                        context.set_rejected_harness(harness);
+                    }
                     context
                         .record_unhandled(
                             state.control_store.clone(),

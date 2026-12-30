@@ -322,15 +322,92 @@
 .console-usage-page .console-usage-table {
   border-collapse: collapse;
   display: table;
-  min-width: 1420px;
+  min-width: 980px;
   width: 100%;
 }
 
 .console-usage-page .console-usage-table thead {
   display: table-header-group;
-  position: sticky;
-  top: 0;
-  z-index: 2;
+  position: static;
+}
+
+/* Keep the client and request ID in view beside the rightmost usage totals. */
+@media (min-width: 681px) {
+  /* Long stream evidence, model names and retries must not push the
+     rightmost billing column off a laptop screen. */
+  .console-usage-page .console-usage-table {
+    table-layout: fixed;
+  }
+
+  .console-usage-page .console-usage-table th:first-child { width: 168px; }
+  .console-usage-page .console-usage-table th:nth-child(3) { width: 14%; }
+  .console-usage-page .console-usage-table th:nth-child(5) { width: 9%; }
+  .console-usage-page .console-usage-table th:nth-child(6) { width: 9.5%; }
+  .console-usage-page .console-usage-table th:nth-child(7) { width: 11.5%; }
+
+  .console-usage-page .console-usage-table .harness-identity {
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+  }
+
+  .console-usage-page .console-usage-table :is(.usage-id, .usage-cache-path) {
+    max-width: 100%;
+  }
+
+  .console-usage-page .console-usage-table :is(.console-pill, .console-latency),
+  .console-usage-page .console-usage-table td:last-child > :is(strong, span) {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .console-usage-page .console-usage-table .usage-token-triplet {
+    gap: 3px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .console-usage-page .console-usage-table .console-latency {
+    line-height: 1.25;
+    padding-inline: clamp(2px, 3vw - 37px, 6px);
+    text-wrap: balance;
+  }
+
+  .console-usage-page .console-usage-table :is(th, td) {
+    padding-inline: clamp(5px, 5vw - 67px, 14px);
+  }
+
+  .console-usage-page .console-usage-table th {
+    font-family: inherit;
+    font-size: clamp(11px, .875vw, 12px);
+    position: sticky;
+    white-space: normal;
+    word-break: keep-all;
+    text-wrap: balance;
+    top: 0;
+    z-index: 2;
+  }
+
+  .console-usage-page .console-usage-table :is(th, td):first-child {
+    position: sticky;
+    inset-inline-start: 0;
+  }
+
+  .console-usage-page .console-usage-table :is(th, td):first-child::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    inset-inline-end: 0;
+    border-inline-end: 1px solid var(--border);
+  }
+
+  .console-usage-page .console-usage-table th:first-child {
+    z-index: 3;
+  }
+
+  .console-usage-page .console-usage-table td:first-child {
+    background: var(--card);
+    z-index: 1;
+  }
 }
 
 .console-usage-page .console-usage-table tbody {
@@ -376,7 +453,7 @@
 }
 
 .console-usage-page .console-usage-table tbody tr.selected td {
-  background: var(--primary-soft, color-mix(in oklab, var(--primary) 12%, var(--card)));
+  background: color-mix(in srgb, var(--primary) 12%, var(--card));
 }
 
 .console-usage-page .console-usage-table tbody tr.selected td:first-child {
