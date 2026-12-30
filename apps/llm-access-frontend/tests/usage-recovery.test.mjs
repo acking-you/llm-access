@@ -1,7 +1,28 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recoveryInfo, recoverySummary } from "../src/console/usage-recovery.ts";
+import { continuationUsage, recoveryInfo, recoverySummary } from "../src/console/usage-recovery.ts";
 import { receipt } from "./usage-recovery.fixture.mjs";
+
+test("continuations show only a verified final sample without changing incremental accounting", () => {
+  const row = { id: receipt.usage_id, status_code: 200, input_uncached_tokens: 0, input_cached_tokens: 0, output_tokens: 0 };
+  const usage = { inputTokens: 4, cachedReadTokens: 21, cachedWriteTokens: 200, outputTokens: 80 };
+  const visit = { ...receipt, stage: "P0", transfer: { usage_shared: true, native_usage: usage } };
+  const diagnostics = { liftgate_recovery: visit };
+  const result = continuationUsage(row, diagnostics);
+  assert.equal(result.kind, "shared");
+  assert.equal(result.output, 80);
+  assert.equal(row.output_tokens, 0);
+  assert.equal(continuationUsage(row, { liftgate_recovery: receipt }).kind, "unknown");
+  assert.equal(continuationUsage(row, { liftgate_recovery: { ...visit, receipt_verified: false } }), null);
+  assert.equal(continuationUsage({ ...row, id: "other" }, diagnostics), null);
+  assert.equal(continuationUsage({ ...row, output_tokens: 4 }, diagnostics), null);
+  assert.equal(continuationUsage({ ...row, status_code: 503 }, diagnostics), null);
+  const attempts = [{ ...row, routing_diagnostics_json: diagnostics }];
+  const chain = { ...diagnostics, request_chain: { attempts } };
+  assert.equal(continuationUsage(row, chain).kind, "shared");
+  attempts.push({ id: row.id + "-1", routing_diagnostics_json: {} });
+  assert.equal(continuationUsage(row, chain), null);
+});
 
 test("per-visit receipt separates tool source, actual protocol, P2 confirmation and cleanup", () => {
   const state = recoveryInfo(receipt);

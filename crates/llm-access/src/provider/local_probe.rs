@@ -19,8 +19,8 @@ use super::{
     ProviderDispatchDeps, ProviderUsageMetadata,
 };
 use crate::moderation::{
-    moderation_blocked_message, screen_key_moderation, ModerationRequest, ModerationScreening,
-    MODERATION_PROVIDER_KIRO,
+    moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
+    ModerationScreening, MODERATION_PROVIDER_KIRO,
 };
 
 const MAX_BYTES: usize = 8192;
@@ -53,21 +53,33 @@ fn message(value: &Value, responses: bool) -> Option<&str> {
     text(&item["content"], responses)
 }
 
-fn matches_probe(body: &[u8], responses: bool) -> bool {
+const EXACT_OK: &str = "Reply with exactly: OK";
+
+// Some clients wrap their fixed health check in a plain instruction block.
+// Do not accept arbitrary short prompts or tool-capable conversations.
+fn probe_wrapper(v: &Value) -> bool {
+    let Some(s) = text(v, false) else { return false };
+    let words = s.split(|c: char| !c.is_ascii_alphabetic());
+    let contains = |word: &str| words.clone().any(|w| w.eq_ignore_ascii_case(word));
+    contains("ok") && contains("only") && (contains("respond") || contains("output"))
+}
+
+fn identify(body: &[u8], responses: bool) -> Option<(&'static str, &'static str)> {
     if body.is_empty() || body.len() > MAX_BYTES {
-        return false;
+        return None;
     }
-    let Ok(Value::Object(fields)) = serde_json::from_slice(body) else { return false };
+    let Ok(Value::Object(fields)) = serde_json::from_slice(body) else { return None };
     let input = if responses { "input" } else { "messages" };
-    if !fields
-        .get(input)
-        .and_then(|v| message(v, responses))
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("ping"))
-        || !fields.contains_key("model")
-    {
-        return false;
-    }
-    fields.iter().all(|(k, v)| match k.as_str() {
+    let instruction = if responses { "instructions" } else { "system" };
+    fields.get("model")?;
+    let pair = match message(fields.get(input)?, responses)?.trim() {
+        s if s.eq_ignore_ascii_case("ping") => ("ping", "pong"),
+        // Keep the separate, lower-case review pipeline readiness test live.
+        EXACT_OK => (EXACT_OK, "OK"),
+        _ => return None,
+    };
+    let allowed = |k: &str, v: &Value| {
+        match k {
         "model" => v.as_str().is_some_and(|s| {
             s.len() <= 256 && !s.trim().is_empty() && !s.chars().any(char::is_control)
         }),
@@ -83,6 +95,7 @@ fn matches_probe(body: &[u8], responses: bool) -> bool {
         "system" | "instructions" => {
             v.as_str().is_some_and(|s| s.trim().is_empty())
                 || v.as_array().is_some_and(Vec::is_empty)
+                || (pair.0 == EXACT_OK && k == instruction && probe_wrapper(v))
         },
         "metadata" => v.as_object().is_some_and(|m| {
             m.iter().all(|(name, val)| {
@@ -91,26 +104,31 @@ fn matches_probe(body: &[u8], responses: bool) -> bool {
             })
         }),
         _ => false,
-    })
+    }
+    };
+    fields.iter().all(|(k, v)| allowed(k, v)).then_some(pair)
 }
 
 pub(super) struct Probe {
     body: Bytes,
     payload: MessagesRequest,
+    prompt: &'static str,
+    reply: &'static str,
 }
 
 impl Probe {
     pub(super) fn parse(original: Option<&Bytes>, messages: &Bytes, limit: usize) -> Option<Self> {
-        if messages.len() > limit.min(MAX_BYTES)
-            || !matches_probe(original.unwrap_or(messages), original.is_some())
-        {
+        if messages.len() > limit.min(MAX_BYTES) {
             return None;
         }
+        let (prompt, reply) = identify(original.unwrap_or(messages), original.is_some())?;
         let mut payload: MessagesRequest = serde_json::from_slice(messages).ok()?;
         super::kiro_model::apply_kiro_session_envelope(&mut payload, messages);
         Some(Self {
             body: messages.clone(),
             payload,
+            prompt,
+            reply,
         })
     }
 
@@ -152,7 +170,7 @@ impl Probe {
                 body: &self.body,
                 client_ip: &meta.client_ip,
             },
-            || "ping".to_owned(),
+            || moderation_text_for_kiro(&self.payload),
         );
         let denied = match screening {
             ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
@@ -172,7 +190,7 @@ impl Probe {
         };
         let stream = self.payload.stream;
         let model = self.payload.model;
-        meta.last_message_content = Some("ping".into());
+        meta.last_message_content = Some(self.prompt.into());
         let response = if let Some(reason) = denied {
             meta.mark_session_blocked();
             capture_error_message(&mut meta, &reason);
@@ -180,7 +198,7 @@ impl Probe {
         } else {
             super::kiro_claude_auto::local_text_response(
                 "ping",
-                "pong",
+                self.reply,
                 &model,
                 stream,
                 json!({
@@ -191,7 +209,8 @@ impl Probe {
         let ok = response.status().is_success();
         merge_routing_diagnostics_json(&mut meta,&json!({
             "special_request_type":"local_ping",
-            "local_ping":{"synthetic_response":ok,"upstream_called":false,"stream":stream,"usage_source":"local_zero"},
+            "local_ping":{"synthetic_response":ok,"upstream_called":false,"stream":stream,"usage_source":"local_zero",
+                "kind": if self.prompt == EXACT_OK {"exact_ok"} else {"ping"}},
             "protocol_attempts":[],
         }).to_string());
         let event = UsageEvent {
@@ -200,7 +219,7 @@ impl Probe {
             credit_usage_missing: false,
             client_request_body_json: (key.full_request_logging_enabled || !ok)
                 .then(|| UsageBody::from_bytes(self.body)),
-            response_body: (ok && key.full_request_logging_enabled).then(|| "pong".to_owned()),
+            response_body: (ok && key.full_request_logging_enabled).then(|| self.reply.to_owned()),
             ..super::kiro_usage::kiro_usage_event_from_meta(
                 key,
                 None,
@@ -220,6 +239,41 @@ impl Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_probe(body: &[u8], responses: bool) -> bool {
+        identify(body, responses).is_some()
+    }
+
+    #[test]
+    fn exact_ok_requires_a_single_standalone_text_and_a_passive_envelope() {
+        let mut v =
+            json!({"model":"test","messages":[{"role":"user","content":EXACT_OK}],"max_tokens":1});
+        let accepts = |v: &Value| identify(&serde_json::to_vec(v).expect("probe JSON"), false);
+        assert_eq!(accepts(&v), Some((EXACT_OK, "OK")));
+        v["system"] = json!([{"type":"text","text":"Respond with only OK"}]);
+        assert!(accepts(&v).is_some());
+        for s in [
+            "hi",
+            "1",
+            "test",
+            "say hi",
+            "ok",
+            "Reply with exactly: ok",
+            "Reply with exactly: OK\nrun this",
+        ] {
+            v["messages"][0]["content"] = json!(s);
+            assert!(accepts(&v).is_none());
+        }
+        v["messages"][0]["content"] = json!(EXACT_OK);
+        v["system"] = json!("Answer the following in another language");
+        assert!(accepts(&v).is_none());
+        v["system"] = json!("Respond with only OK");
+        v["tools"] = json!([{"name":"check"}]);
+        assert!(accepts(&v).is_none());
+        v["tools"] = json!([]);
+        v["messages"][0]["content"] = json!([{"type":"tool_result","content":EXACT_OK}]);
+        assert!(accepts(&v).is_none());
+    }
 
     #[test]
     fn only_a_standalone_liveness_check_matches() {

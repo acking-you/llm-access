@@ -28,6 +28,7 @@ pub(super) struct RequestUsage {
     admission_wait_ms: AtomicU64,
     response_bytes: AtomicU64,
     admission_error: std::sync::OnceLock<String>,
+    image_history: std::sync::OnceLock<llm_access_handoff::ImageHistory>,
     reservation: std::sync::OnceLock<Option<Arc<dyn llm_access_core::store::UsageRequestLease>>>,
     instruction_normalization: std::sync::OnceLock<(
         Option<Bytes>,
@@ -67,6 +68,7 @@ impl RequestUsage {
             admission_wait_ms: AtomicU64::new(0),
             response_bytes: AtomicU64::new(0),
             admission_error: std::sync::OnceLock::new(),
+            image_history: std::sync::OnceLock::new(),
             reservation: std::sync::OnceLock::new(),
             instruction_normalization: std::sync::OnceLock::new(),
         })
@@ -265,6 +267,33 @@ pub(crate) async fn middleware(
             .await;
     }
     context.attach_response(response).await
+}
+
+pub(super) fn remember_image_history(history: llm_access_handoff::ImageHistory) {
+    let _ = CURRENT.try_with(|context| {
+        let _ = context.image_history.set(history);
+    });
+}
+
+/// A nested request or detached retry must never inherit another turn's proof.
+pub(super) fn handoff_header(
+    usage: &str,
+    link: &llm_access_handoff::Link,
+) -> Option<axum::http::HeaderValue> {
+    CURRENT
+        .try_with(|context| {
+            let history = context.image_history.get().filter(|_| context.id == usage);
+            let report = context
+                .instruction_normalization
+                .get()
+                .and_then(|(_, _, pruning, _)| pruning.as_ref());
+            link.header_with_history(
+                history
+                    .zip(report)
+                    .map(|(history, r)| (history, r.input_images, r.retained_images)),
+            )
+        })
+        .unwrap_or_else(|_| link.header())
 }
 
 pub(super) fn current_id() -> Option<String> {

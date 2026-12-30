@@ -111,6 +111,28 @@ export function recoveryInfo(value: unknown) {
     method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
 }
 
+// A tool continuation may share an assistant message already accounted by an
+// earlier request. Present its sample separately, never as additional spend.
+export function continuationUsage(row: JsonObject, diagnostics: JsonObject) {
+  const status = Number(row.status_code);
+  if (!(status >= 200 && status < 300) || [row.input_uncached_tokens, row.input_cached_tokens, row.output_tokens]
+    .some(n => n != null && n !== 0)) return null;
+  const attempts = object(diagnostics.request_chain).attempts;
+  const final = Array.isArray(attempts) && attempts.length ? object(attempts.at(-1)) : null;
+  const visit = recoveryInfo((final ? object(final.routing_diagnostics_json) : diagnostics).liftgate_recovery);
+  if (!visit?.verified || visit.failed || !visit.usage || visit.usage !== (final?.id ?? row.id)) return null;
+  const sample = object(visit.transfer.native_usage);
+  const counts = [sample.inputTokens, sample.cachedReadTokens, sample.cachedWriteTokens, sample.outputTokens];
+  if (!counts.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) || !counts.some(n => n > 0)) {
+    return { kind: "unknown", label: "未单独计量" } as const;
+  }
+  return {
+    kind: visit.transfer.usage_shared === true ? "shared" : "sample",
+    label: visit.transfer.usage_shared === true ? "共享回复 · 不重复计费" : "Claude Code 回执",
+    input: counts[0], read: counts[1], write: counts[2], output: counts[3],
+  } as const;
+}
+
 // A successful final Grok call does not erase a preceding P3 handoff.
 // Use per-attempt data, never duplicate the consolidated final attempt.
 export function recoverySummary(diagnostics: JsonObject) {

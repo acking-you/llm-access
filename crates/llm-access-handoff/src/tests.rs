@@ -83,6 +83,34 @@ async fn grok_stream_link_verifies_principal_project_arguments_and_uses_fresh_at
     assert!(pending.get("scope").is_none());
     assert_ne!(ledger.link("k", &h, &body, CURRENT, MODEL).await.data["id"], pending["id"]);
     let header = link.header().expect("valid fixture");
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"private-pixels"}});
+    let mut rolling = body.clone();
+    rolling["messages"][0]["content"] = json!([{"type":"text","text":"local test"},image]);
+    let original = json!({"messages":[rolling["messages"][0]]});
+    let encode = |raw: &Value| {
+        let h = ImageHistory::capture(raw).expect("original history");
+        let value = link
+            .header_with_history(Some((&h, 57, 10)))
+            .expect("protected header");
+        assert!(value.is_sensitive() && value.len() <= 1024);
+        assert!(!value
+            .to_str()
+            .expect("ASCII header")
+            .contains("private-pixels"));
+        serde_json::from_slice::<Value>(value.as_bytes()).expect("handoff JSON")["image_history"]
+            .clone()
+    };
+    let proof = encode(&original);
+    assert!(proof["full"].is_string());
+    assert_eq!(encode(&rolling)["parent"], proof["full"]);
+    assert!(!pending
+        .to_string()
+        .contains(proof["full"].as_str().expect("digest")));
+    rolling["messages"][0]["content"][1]["source"]["data"] = json!("different");
+    assert_ne!(encode(&rolling)["parent"], proof["full"]);
+    rolling["messages"][0]["content"][1] = image;
+    rolling["messages"][0]["content"][0]["text"] = json!("different");
+    assert_ne!(encode(&rolling)["parent"], proof["full"]);
     assert!(header.is_sensitive());
     assert!(header.len() <= 1024);
     for sensitive in ["private", "secret", "forged", "untrusted", "local test"] {
@@ -207,6 +235,11 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
     v["transfer"] = json!({"trigger":"both","normalized_bytes":1187733,"input_limit":1048576,"reader_parts":4,
         "confirmed_parts":4,"submitted_ms":1770000000000u64,"prepared_count":16,"removed":3,"untrusted":"do-not-log"});
     v["prompt"] = json!("do-not-log");
+    v["image_history"] = json!({"full":"do-not-log"});
+    v["transfer"]["pruned_prefix_images"] = json!(1);
+    v["transfer"]["native_usage"] = json!({"inputTokens":7,"outputTokens":11,
+        "cachedReadTokens":120,"cachedWriteTokens":90,"secret":"do-not-log"});
+    v["transfer"]["usage_shared"] = json!(true);
     v["transfer"]["terminal"] = json!({"prepare_ms":110,"paste_ms":2,"pasted_bytes":610,"suffix_visible":true,
         "enter_sent":true,"hook_received":true,"ack_ms":68,"issue":null,"original":"do-not-log"});
     v["session_ref"] = json!("a0c420b74bb2ddc3312789ab");
@@ -227,6 +260,11 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
     let received = parse(&v).expect("valid fixture");
     assert_eq!(received["receipt_verified"], true);
     assert_eq!(received["transfer"]["confirmed_parts"], 4);
+    assert_eq!(received["transfer"]["pruned_prefix_images"], 1);
+    assert_eq!(received["transfer"]["native_usage"]["outputTokens"], 11);
+    assert_eq!(received["transfer"]["usage_shared"], true);
+    assert!(received["transfer"]["native_usage"].get("secret").is_none());
+    assert!(received.get("image_history").is_none());
     assert_eq!(received["transfer"]["terminal"]["ack_ms"], 68);
     assert_eq!(received["session_ref"], v["session_ref"]);
     for key in [

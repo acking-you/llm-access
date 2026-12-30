@@ -39,6 +39,17 @@ pub fn prune_request(
     before_bytes: usize,
     byte_limit: usize,
 ) -> ImagePruningReport {
+    prune_with_original(body, before_bytes, byte_limit, |_| {})
+}
+
+/// Inspect the original image-bearing prefix once, without cloning the body
+/// or serializing text-only requests for the handoff.
+pub fn prune_with_original(
+    body: &mut Value,
+    before_bytes: usize,
+    byte_limit: usize,
+    inspect: impl FnOnce(&Value),
+) -> ImagePruningReport {
     let input_images = body["messages"]
         .as_array()
         .into_iter()
@@ -46,6 +57,9 @@ pub fn prune_request(
         .filter(|message| message["role"] == "user")
         .map(|message| count_content(&message["content"], false, 0))
         .sum::<usize>();
+    if input_images > 0 {
+        inspect(body);
+    }
     let mut retained_images = input_images.min(MAX_RETAINED_IMAGES);
     remove_oldest(body, input_images.saturating_sub(retained_images));
     let mut after_bytes =
@@ -214,6 +228,24 @@ mod tests {
         assert_eq!(content[0], image(12));
         assert_eq!(content[1]["text"], "tool text");
         assert_eq!(body["tools"][0]["example"], image(999));
+    }
+
+    #[test]
+    fn snapshot_only_sees_original_image_requests() {
+        let mut plain = serde_json::json!({"messages":[{"role":"user","content":"text"}]});
+        prune_with_original(&mut plain, 1, 1, |_| panic!("no images to capture"));
+        let mut data =
+            serde_json::json!({"messages":[{"role":"user","content":[image(1),image(2)]}]});
+        let mut seen = 0;
+        let report = prune_with_original(&mut data, 1024, 1, |v| {
+            seen = v["messages"][0]["content"]
+                .as_array()
+                .expect("image blocks")
+                .len();
+            assert_eq!(v["messages"][0]["content"][0]["type"], "image");
+        });
+        assert_eq!(seen, 2);
+        assert_eq!(report.removed_images, 2);
     }
 
     #[test]

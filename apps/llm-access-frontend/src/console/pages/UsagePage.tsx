@@ -4,7 +4,7 @@ import { reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
-import { recoverySummary } from "../usage-recovery";
+import { continuationUsage, recoverySummary } from "../usage-recovery";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
@@ -899,7 +899,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const ping = asObject(diagnostics.local_ping);
   if (ping.synthetic_response === true && ping.upstream_called === false) badges.push({
     label: "本地探活 · 零上游", tone: "info",
-    title: "网关直接返回 pong，没有调用审核或推理模型，不消耗账号积分。此结果仅表示网关可达。",
+    title: `网关直接返回 ${ping.kind === "exact_ok" ? "OK" : "pong"}，没有调用审核或推理模型，不消耗账号积分。此结果仅表示网关可达。`,
   });
   const decisionGroups = decisionRuns(safeguards);
   const decisionSwitches = decisionGroups.reduce((sum, run) => sum + run.switches, 0);
@@ -1490,6 +1490,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
   const localPing = probe.synthetic_response === true && probe.upstream_called === false;
   const inputTokens = numberValue(detail.input_uncached_tokens) + numberValue(detail.input_cached_tokens);
   const cursorTokens = cursorUsageTokens(detail);
+  const continuation = !cursorTokens && continuationUsage(detail, diagnostics);
   const timeouts = kiroTimeoutPresentation(detail);
   const headerTimeouts = timeouts.filter((timeout) => timeout.reason === "upstream_headers_timeout");
   const latestHeaderTimeout = headerTimeouts[headerTimeouts.length - 1];
@@ -1527,7 +1528,7 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
       </div>
       {localPing && <DetailSection title="本地探活">
         <KeyValueGrid items={[
-          { label: "请求 → 响应", value: "ping → pong" },
+          { label: "请求 → 响应", value: probe.kind === "exact_ok" ? "Reply with exactly: OK → OK" : "ping → pong" },
           { label: "交付方式", value: probe.stream === true ? "本地 SSE" : "本地 JSON" },
           { label: "上游请求", value: "0 次" },
           { label: "模型用量", value: "0 Token · 0 积分" },
@@ -1633,10 +1634,19 @@ function UsageDetail(props: { detail: JsonObject; loading: boolean; onClose: () 
 
       <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
+          {continuation ? <>
+            <div><span>计数来源</span><strong>{continuation.label}</strong></div>
+            {continuation.kind !== "unknown" && <>
+              <div><span>回复普通输入</span><strong>{compactNumber(continuation.input)}</strong></div>
+              <div><span>回复缓存读 / 写</span><strong>{compactNumber(continuation.read)} / {compactNumber(continuation.write)}</strong></div>
+              <div><span>回复输出</span><strong>{compactNumber(continuation.output)}</strong></div>
+            </>}
+          </> : <>
           <div><span>真实 Input</span><strong>{cursorTokens ? cursorTokens.input === null ? "未报告" : compactNumber(cursorTokens.input) : compactNumber(inputTokens)}</strong></div>
           <div><span>{cursorTokens ? "Cache read" : "Input cached"}</span><strong>{cursorTokens ? cursorTokens.read === null ? "未报告" : compactNumber(cursorTokens.read) : compactNumber(detail.input_cached_tokens)}</strong></div>
           {cursorTokens && <div><span>Cache write</span><strong>{cursorTokens.write === null ? "未报告" : compactNumber(cursorTokens.write)}</strong></div>}
           <div><span>Output</span><strong>{cursorTokens ? cursorTokens.output === null ? "未报告" : compactNumber(cursorTokens.output) : compactNumber(detail.output_tokens)}</strong></div>
+          </>}
           <div><span>Billable</span><strong>{cursorTokens && !cursorTokens.complete ? "计数不完整" : compactNumber(detail.billable_tokens)}</strong></div>
           {cursorTokens ? <><div><span>计数来源</span><strong>{cursorTokens.source}</strong></div><div><span>估算 Input / Output（不计入真实用量）</span><strong>{cursorTokens.estimatedInput === null ? "—" : compactNumber(cursorTokens.estimatedInput)} / {cursorTokens.estimatedOutput === null ? "—" : compactNumber(cursorTokens.estimatedOutput)}</strong></div></> : null}
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
@@ -2009,6 +2019,7 @@ export function UsagePage() {
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);
                   const cursorTokens = cursorUsageTokens(row);
+                  const continuation = !cursorTokens && continuationUsage(row, parseJsonObject(row.routing_diagnostics_json));
                   return (
                     <tr key={text(row.id, String(index))} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
                       <td data-label="时间 / ID"><strong className="usage-time">{formatTime(row.created_at)}</strong><span className="mono usage-id" title={text(row.id)}>{text(row.id)}</span></td>
@@ -2018,7 +2029,15 @@ export function UsagePage() {
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟" className="num"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
-                      <td data-label="Input / Cached / Output" className="num">{cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
+                      <td data-label="Input / Cached / Output" className="num">{continuation ? <>
+                        {continuation.kind !== "unknown" && <div className="usage-token-triplet">
+                          <span title="回复普通输入"><i>I</i>{compactNumber(continuation.input)}</span>
+                          <span title="回复缓存读取"><i>R</i>{compactNumber(continuation.read)}</span>
+                          <span title="回复缓存写入"><i>W</i>{compactNumber(continuation.write)}</span>
+                          <span title="回复输出"><i>O</i>{compactNumber(continuation.output)}</span>
+                        </div>}
+                        <span>{continuation.label}</span>
+                      </> : cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
                       <td data-label="Billable / Credits" className="num"><strong className="tabular">{cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
                     </tr>
                   );

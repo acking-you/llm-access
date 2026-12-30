@@ -1,9 +1,11 @@
 //! Narrow correlation contract between a reviewed request and its loopback
 //! peer. Bodies and authentication headers never enter recovery receipts.
+mod image_history;
 mod observe;
 mod origin;
 
 use http::HeaderValue;
+pub use image_history::ImageHistory;
 pub use llm_access_valkey::RequestCacheConfig;
 pub use observe::{Observations, ToolReply};
 pub use origin::{Issuer, Ledger};
@@ -77,10 +79,25 @@ impl Link {
     /// This is the only private header built from the link, independent of
     /// any client-supplied service metadata.
     pub fn header(&self) -> Option<HeaderValue> {
+        self.header_with_history(None)
+    }
+
+    /// Keep pre-pruning fingerprints out of the public pending/receipt
+    /// object even when the loopback request later fails.
+    pub fn header_with_history(
+        &self,
+        history: Option<(&ImageHistory, usize, usize)>,
+    ) -> Option<HeaderValue> {
         if self.denial().is_some() {
             return None;
         }
-        let raw = self.data.to_string();
+        let raw = if let Some((history, input, retained)) = history {
+            let mut value = self.data.clone();
+            value["image_history"] = history.wire(input, retained)?;
+            value.to_string()
+        } else {
+            self.data.to_string()
+        };
         if raw.len() > 1024 || !raw.is_ascii() {
             return None;
         }
@@ -309,6 +326,7 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
             "matched_messages",
             "delta_messages",
             "archived_images",
+            "pruned_prefix_images",
             "reader_calls",
             "first_summary_ms",
             "first_text_ms",
@@ -323,7 +341,18 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
                 transfer[k] = n.clone();
             }
         }
-        for k in ["count_exceeded", "bytes_exceeded"] {
+        if let Some(usage) = t.get("native_usage").filter(|v| !v.is_null()) {
+            let mut projected = json!({});
+            for k in ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"] {
+                let n = usage.get(k)?;
+                if !small_number(n) {
+                    return None;
+                }
+                projected[k] = n.clone();
+            }
+            transfer["native_usage"] = projected;
+        }
+        for k in ["count_exceeded", "bytes_exceeded", "usage_shared"] {
             if let Some(b) = t.get(k) {
                 transfer[k] = json!(b.as_bool()?);
             }

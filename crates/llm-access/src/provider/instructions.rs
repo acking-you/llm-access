@@ -77,7 +77,17 @@ pub(super) async fn prepare(
         } else {
             original.len()
         };
-        Some(llm_access_kiro::anthropic::image_pruning::prune_request(value, before_bytes, budget))
+        let mut history = None;
+        let report = llm_access_kiro::anthropic::image_pruning::prune_with_original(
+            value,
+            before_bytes,
+            budget,
+            |original| history = llm_access_handoff::ImageHistory::capture(original),
+        );
+        if let Some(history) = history.filter(|_| report.retained_images > 0 && report.within_budget) {
+            super::request_usage::remember_image_history(history);
+        }
+        Some(report)
     });
     let image_pruning_changed = pruning.as_ref().is_some_and(|report| report.changed());
     if let Some(report) = pruning {
@@ -112,10 +122,47 @@ mod tests {
             .header(header::CONTENT_LENGTH, original.len())
             .body(Body::from(original.clone()))
             .expect("request");
-        let (request, audit) = prepare(request, 8192, Some(8192)).await;
-        assert_eq!(audit.expect("audit").0, original);
+        use crate::provider::request_usage::{handoff_header, RequestUsage, CURRENT};
+        let context = RequestUsage::new(Method::POST, "/v1/messages".parse().expect("fixture URL"));
+        let (request, audit) = CURRENT
+            .scope(context.clone(), prepare(request, 8192, Some(8192)))
+            .await;
+        let (raw, normalization) = audit.expect("audit");
+        assert_eq!(raw, original);
+        context.set_instruction_normalization(
+            raw,
+            normalization,
+            request.extensions().get().cloned(),
+            0,
+        );
+        let link = llm_access_handoff::Ledger::default()
+            .link("key", request.headers(), &input, &context.id, "claude-opus-5-6")
+            .await;
+        let read = |id: &str| -> serde_json::Value {
+            let header = handoff_header(id, &link).expect("approved service header");
+            serde_json::from_slice(header.as_bytes()).expect("link")
+        };
+        let proof = CURRENT
+            .scope(context.clone(), async {
+                assert!(read("unrelated")["image_history"].is_null());
+                read(&context.id)["image_history"].clone()
+            })
+            .await;
+        assert!(read(&context.id)["image_history"].is_null());
+        assert_eq!(proof["input"], 12);
+        assert_eq!(proof["retained"], 10);
+        assert_eq!(proof["messages"], 1);
         let (parts, body) = request.into_parts();
         let body = to_bytes(body, 8192).await.expect("body");
+        let clipped = serde_json::from_slice(&body).expect("forwarded JSON");
+        let clipped_history =
+            llm_access_handoff::ImageHistory::capture(&clipped).expect("forwarded history");
+        let clipped_header = link
+            .header_with_history(Some((&clipped_history, 10, 10)))
+            .expect("bounded header");
+        let wrong: serde_json::Value =
+            serde_json::from_slice(clipped_header.as_bytes()).expect("header JSON");
+        assert_ne!(proof["full"], wrong["image_history"]["full"]);
         assert_eq!(parts.headers[header::CONTENT_LENGTH], body.len().to_string());
         assert_eq!(
             parts

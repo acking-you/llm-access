@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 const id = "0f1e2d3c4b5a6987f0123456789abcde";
 const reused = "llm-usage-762dad45-4fb8-4f2a-a101-a40cde7425a9";
 const ping = "llm-usage-c489400a-a6ce-4b45-8cc7-8b79143517ef";
+const exact = "llm-usage-32c156d2-59f1-4b1f-aba4-8b79143517ef";
 const usage = "llm-usage-8b002a00-4748-409b-86b9-be7741e3fa21";
 const sol = "llm-usage-974cb308-0569-4b51-af9d-2daef8c229fd";
 const source = "llm-usage-f55457bf-d5a7-4856-a035-15f96f15d41d";
@@ -45,7 +46,14 @@ export function recoveryFixture() {
       }
       if (url.pathname.endsWith("/usage/" + reused)) {
         const model = "claude-opus-5-6";
-        const info = { liftgate_admission: { allowed: true }, liftgate: { provider: "liftgate-claude-code", approved: true,
+        const live = { ...receipt, usage_id: reused, stage: "P0", source: "liftgate", source_usage_id: usage,
+          model, requested_model: model, source_model: model, session_ref: fork.session_ref, protocol: "anthropic_messages",
+          files: "none", file_bytes: 0, messages: 325, tools: 16, calls: 179, results: 179, elapsed_ms: 8,
+          transfer: { trigger: "live", method: "live_tool", reuse: "awaiting_tool", matched_messages: 323,
+            delta_messages: 1, archived_images: 0, reader_calls: 0, pruned_prefix_images: 1, image_count: 1,
+            native_usage: { inputTokens: 7, outputTokens: 125, cachedReadTokens: 1280, cachedWriteTokens: 264 }, usage_shared: true,
+            image_bytes: 55231, prepared_count: 1, prepared_bytes: 55231, submitted_ms: 1774321101040 } };
+        const info = { liftgate_recovery: live, liftgate_admission: { allowed: true }, liftgate: { provider: "liftgate-claude-code", approved: true,
           reason: "handoff_reused", model, requested_model: model, rpm: 20, mapping: { family: "opus", source: "instance" },
           review: { review_policy: "liftgate_keywords_v2", keyword_checked: true, keyword_scan_ms: 2, tool_scan_ms: 3,
             matched: true, match_scope: "tool_call", review_reused: true, review_attempted: false, review_completed: true,
@@ -77,10 +85,13 @@ export function recoveryFixture() {
           } }),
         };
       }
-      if (url.pathname.endsWith("/usage/" + ping)) {
-        return { id: ping, key_name: "本地测试", provider_type: "kiro", status_code: 200, model: "claude-opus-5-6", request_method: "POST",
+      if (url.pathname.endsWith("/usage/" + ping) || url.pathname.endsWith("/usage/" + exact)) {
+        const ok = url.pathname.endsWith("/usage/" + exact);
+        return { id: ok ? exact : ping, key_name: "本地测试", provider_type: "kiro", status_code: 200, model: "claude-opus-5-6", request_method: "POST",
           request_url: "/v1/messages", routing_diagnostics_json: JSON.stringify({ special_request_type: "local_ping",
-            client_protocol: "anthropic_messages", protocol_attempts: [], local_ping: { synthetic_response: true, upstream_called: false, stream: true } }) };
+            client_protocol: "anthropic_messages", protocol_attempts: [], local_ping: {
+              kind: ok ? "exact_ok" : "ping", synthetic_response: true, upstream_called: false, stream: !ok,
+            } }) };
       }
       if (url.pathname.endsWith("/usage/" + source)) {
         return { id: source, provider_type: "kiro", status_code: 200, model: "grok-4.7", mapped_model: "grok-4.7", request_method: "POST", request_url: "/v1/responses" };
@@ -123,6 +134,15 @@ export async function verifyRecovery(page, address, fixture, shot, mobile = fals
   assert.equal(await carried.evaluate(el => [el, ...el.querySelectorAll("dl, dd, button")].every(e => e.scrollWidth <= e.clientWidth + 2)), true);
   await original.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   await shot(mobile ? "mobile-reused" : "reused");
+  const live = page.getByLabel("Liftgate 会话恢复", { exact: true });
+  await live.getByText("P0 · 原会话续接", { exact: true }).waitFor();
+  await live.getByText("沿用原会话，少传 1 张旧图", { exact: true }).waitFor();
+  await live.getByText("共享回复 · 已计入首条请求", { exact: true }).waitFor();
+  await live.getByText("7 / 125", { exact: true }).waitFor();
+  await page.getByText("共享回复 · 不重复计费", { exact: true }).first().waitFor();
+  await live.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  assert.equal(await live.evaluate(el => [el, ...el.querySelectorAll("dl, dd")].every(e => e.scrollWidth <= e.clientWidth + 2)), true);
+  await shot(mobile ? "mobile-pruned" : "pruned");
   await original.click();
   await page.waitForURL(url => url.searchParams.get("usage_id") === sol);
   const terminal = page.getByLabel("Sol 末级回退", { exact: true });
@@ -136,6 +156,10 @@ export async function verifyRecovery(page, address, fixture, shot, mobile = fals
   await page.getByText("本地 SSE", { exact: true }).waitFor();
   assert.equal(await page.getByText("实际协议", { exact: true }).count(), 0);
   await shot(mobile ? "mobile-ping" : "ping");
+  await page.goto(address + "/usage?usage_id=" + exact);
+  await page.getByText("Reply with exactly: OK → OK", { exact: true }).waitFor();
+  await page.getByText("本地 JSON", { exact: true }).waitFor();
+  await shot(mobile ? "mobile-exact" : "exact");
   await page.goto(address + "/usage?usage_id=" + usage);
   await page.getByText("Liftgate · 规则通过", { exact: true }).first().waitFor();
   await page.getByText(/规则扫描 6 ms · 模型复核 0 次/).first().waitFor();

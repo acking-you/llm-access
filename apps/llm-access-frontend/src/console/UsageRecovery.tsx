@@ -21,11 +21,19 @@ function Metric({ name, children }: { name: string; children: ReactNode }) {
 
 function SessionFacts({ data }: { data: Recovery }) {
   const t = data.transfer;
+  const sample = t.native_usage as JsonObject | undefined;
   if (!data.method) return null;
   return <>
     <Metric name="恢复方式">{data.method}</Metric>
     <Metric name="匹配依据">{data.reuse || "—"}</Metric>
     <Metric name="前缀 / 新增消息">{amount(t.matched_messages)} / {amount(t.delta_messages)}</Metric>
+    {sample && <>
+      <Metric name="Claude Code 用量">{t.usage_shared ? "共享回复 · 已计入首条请求" : "本次新增"}</Metric>
+      <Metric name="普通输入 / 输出">{amount(sample.inputTokens)} / {amount(sample.outputTokens)}</Metric>
+      <Metric name="缓存读 / 写">{amount(sample.cachedReadTokens)} / {amount(sample.cachedWriteTokens)}</Metric>
+    </>}
+    {data.row.stage === "P0" && Number(t.pruned_prefix_images) > 0 &&
+      <Metric name="裁剪前历史一致">沿用原会话，少传 {amount(t.pruned_prefix_images)} 张旧图</Metric>}
     <Metric name="历史图片 / Reader 调用">{amount(t.archived_images)} / {amount(t.reader_calls)}</Metric>
     <Metric name="首段摘要">{data.publicSummary}</Metric>
     <Metric name="首段正文">{data.textTime || "—"}</Metric>
@@ -136,8 +144,9 @@ function Panel({ snapshot, onOpenEvent }: { snapshot: Recovery; onOpenEvent: Ope
       {removed && <> · 裁剪 {amount(transfer.removed)} 张历史图片</>}
     </div>}
     {snapshot.failure && <div className="lg-rc-problem">{snapshot.failed ? "回退原因" : "状态说明"} · {snapshot.failure}</div>}
-    <details className="lg-rc-details" open={snapshot.imported || snapshot.failed || removed}>
-      <summary>提交、导入与附件明细</summary>
+    <details className="lg-rc-details" open={snapshot.imported || snapshot.failed || removed ||
+      (snapshot.verified && (transfer.usage_shared === true || Number(transfer.pruned_prefix_images) > 0))}>
+      <summary>提交、用量、导入与附件明细</summary>
       <Facts data={snapshot} />
       {snapshot.session && <div className="lg-rc-id"><span>匿名会话</span><CopyValue value={snapshot.session} label="匿名会话" /></div>}
       <div className="lg-rc-id"><span>恢复 ID</span><CopyValue value={row.id} label="恢复 ID" /></div>

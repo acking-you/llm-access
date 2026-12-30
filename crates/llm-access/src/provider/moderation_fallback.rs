@@ -468,7 +468,7 @@ async fn dispatch_fallback_attempt(
             )
             .await;
         let mut pending = link.pending(&target_model, wire_protocol);
-        let Some(header) = link.header() else {
+        let Some(header) = super::request_usage::handoff_header(usage_id,&link) else {
             let reason = link.denial().unwrap_or("invalid_reference");
             pending["failure"] = json!(reason);
             merge_routing_diagnostics_json(&mut input.usage_meta,&json!({
