@@ -83,6 +83,32 @@ async fn execute(setup: &Setup, stream: bool) -> (StatusCode, String) {
     execute_request(setup, kiro_source_request(stream)).await
 }
 
+async fn root_usage(setup: &Setup) -> llm_access_core::usage::UsageEvent {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let root = setup
+                .store
+                .usage_events
+                .lock()
+                .expect("events")
+                .iter()
+                .find(|e| {
+                    e.key_id == "key-kiro-usage"
+                        && e.routing_diagnostics_json
+                            .as_ref()
+                            .is_some_and(|s| s.contains("\"record_kind\":\"request\""))
+                })
+                .cloned();
+            if let Some(root) = root {
+                return root;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("root usage")
+}
+
 async fn execute_request(setup: &Setup, request: Request<Body>) -> (StatusCode, String) {
     tokio::time::timeout(Duration::from_secs(8), async {
         let response = crate::provider::provider_entry(setup.state.clone(), request).await;
@@ -105,16 +131,28 @@ async fn sol_pool_completed_function_call_returns_control_to_the_client() {
     for stream in [true, false] {
         let peers = Peers::start(true, false, Verdict::ToolCall).await;
         let setup = business(&peers, Entry::KiroOnly, false).await;
+        setup.store.kiro_context_compaction_enabled.store(true, Ordering::SeqCst);
+        let card = distinct_sample_png_base64(42);
         let mut request = kiro_source_request(stream);
         *request.body_mut() = Body::from(json!({
             "model":"claude-opus-5-6","max_tokens":128,"stream":stream,
-            "messages":[{"role":"user","content":"Look up the blue card."}],
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"Look up the blue card."},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":card}}
+            ]}],
             "tools":[{"name":"get_number","description":"fixture","input_schema":{"type":"object","properties":{"card":{"type":"string"}}}}],
             "tool_choice":{"type":"tool","name":"get_number"}
         }).to_string());
         let (status, body) = execute_request(&setup, request).await;
         assert!(status.is_success(), "{body}");
         assert_eq!(*peers.calls.lock().expect("calls"), ["gpt-5.6-sol"]);
+        assert!(peers.review_inputs.lock().expect("wire").iter().any(|s| s.contains(&card)));
+        let attempts = request_attempts(&root_usage(&setup).await);
+        let last = attempts.last().expect("Sol attempt");
+        assert_eq!(last["mapped_model"], "gpt-5.6-sol");
+        let report = &last["routing_diagnostics_json"]["kiro_context_compaction"];
+        assert_eq!(report["outcome"], "within_budget", "stream={stream} {report}");
+        assert_eq!(report["before"]["estimated_image_tokens"], 2, "stream={stream} {report}");
         if stream {
             let frames: Vec<Value> = body
                 .lines()
@@ -195,29 +233,7 @@ async fn sol_pool_is_terminal_preserves_admission_and_links_original_usage() {
         }
         expected.push("gpt-5.6-sol");
         assert_eq!(calls, expected, "{context}");
-        let owner = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let root = setup
-                    .store
-                    .usage_events
-                    .lock()
-                    .expect("events")
-                    .iter()
-                    .find(|e| {
-                        e.key_id == "key-kiro-usage"
-                            && e.routing_diagnostics_json
-                                .as_ref()
-                                .is_some_and(|s| s.contains("\"record_kind\":\"request\""))
-                    })
-                    .cloned();
-                if let Some(root) = root {
-                    break root;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("root usage");
+        let owner = root_usage(&setup).await;
         let attempts = request_attempts(&owner);
         assert_eq!(owner.model.as_deref(), Some(model));
         assert_eq!(

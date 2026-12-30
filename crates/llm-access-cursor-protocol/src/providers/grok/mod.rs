@@ -1,4 +1,5 @@
 pub mod auth;
+mod balance;
 pub mod client;
 pub mod count_tokens;
 mod protocol;
@@ -42,9 +43,24 @@ use crate::{
 pub struct GrokProvider {
     base_url: String,
     client_version: String,
+    balances: balance::BalanceWindows,
 }
 
 static GROK_ROUTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+enum ManagedRejection {
+    Upstream(client::GrokError),
+    Balance(balance::Balance),
+}
+
+impl IntoResponse for ManagedRejection {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Upstream(error) => map_error(error),
+            Self::Balance(state) => state.response(),
+        }
+    }
+}
 
 impl GrokProvider {
     pub fn new() -> Self {
@@ -56,33 +72,75 @@ impl GrokProvider {
         Self {
             base_url,
             client_version,
+            balances: balance::BalanceWindows::default(),
         }
     }
 
     async fn post_managed(
         &self,
+        model: &str,
         body: &[u8],
         extra_headers: &[(String, String)],
         ctx: &RequestContext,
         streaming: bool,
-    ) -> Result<client::GrokResponse, client::GrokError> {
+    ) -> Result<client::GrokResponse, ManagedRejection> {
+        use balance::Balance;
         let Some(managed) = ctx.managed_context.as_ref() else {
-            return Err(client::GrokError::authentication(
+            return Err(ManagedRejection::Upstream(client::GrokError::authentication(
                 "Grok requests require an llm-access managed key and account route",
-            ));
+            )));
         };
         let candidates = managed.quota_ordered_candidates(
             &[ManagedAccountProvider::Grok],
             ctx.session_id.as_deref(),
             GROK_ROUTE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
         );
+        if candidates.is_empty() {
+            let depleted = managed.depleted_model_accounts(ManagedAccountProvider::Grok);
+            if !depleted.is_empty() {
+                // A local route may memoize the whole-pool decision only
+                // briefly, and never past the earliest known reset.
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                let ttl = depleted
+                    .iter()
+                    .filter_map(|name| {
+                        let reset = managed.model_quota(name, model)?.reset_at?;
+                        let reset = time::OffsetDateTime::parse(
+                            &reset,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()?;
+                        Some(reset.unix_timestamp().saturating_sub(now).clamp(0, 60) as u64)
+                    })
+                    .min()
+                    .unwrap_or(60);
+                let reason = Balance::Snapshot(ttl);
+                for account in depleted {
+                    reason.record(ctx, &account, model);
+                }
+                return Err(ManagedRejection::Balance(reason));
+            }
+        }
         let max_swaps = candidates.len().saturating_sub(1).min(u32::MAX as usize) as u32;
         // Admission failures consume no upstream-attempt budget. Scan the
         // whole model pool before considering a different transport/model.
 
         let mut selected_any = false;
         let mut last_error = None;
+        let mut skipped: Option<Balance> = None;
         for candidate in candidates {
+            // No RPM/concurrency reservation, credential refresh or HTTP call
+            // for a known-empty account. Other authorized accounts stay usable.
+            let admission = match self.balances.admit(&candidate, model) {
+                Ok(admission) => admission,
+                Err(reason) => {
+                    reason.record(ctx, &candidate.account_name, model);
+                    if skipped.is_none_or(|old| reason.delay() < old.delay()) {
+                        skipped = Some(reason);
+                    }
+                    continue;
+                }
+            };
             let selection = if selected_any {
                 match managed.select_failover(candidate, max_swaps) {
                     Ok(Some(selection)) => selection,
@@ -102,6 +160,7 @@ impl GrokProvider {
                 }
             };
             selected_any = true;
+            let account = selection.credential.account_name.clone();
             if let Some(monitor) = ctx.monitor.as_ref() {
                 monitor.account_selected(&ctx.req_id, &selection.credential.account_name);
             }
@@ -110,16 +169,30 @@ impl GrokProvider {
                 .post_selected(selection, body, extra_headers, ctx, streaming)
                 .await
             {
-                Ok(response) => return Ok(response),
-                Err(error) if grok_error_uses_account_failover(&error) => {
+                Ok(response) => {
+                    self.balances.success(&admission);
+                    return Ok(response);
+                },
+                Err(error) => {
+                    if let Some(reason) = self.balances.rejected(&admission, &error) {
+                        reason.record(ctx, &account, model);
+                        return Err(ManagedRejection::Balance(reason));
+                    }
+                    if !grok_error_uses_account_failover(&error) {
+                        return Err(ManagedRejection::Upstream(error));
+                    }
                     last_error = Some(error);
                 },
-                Err(error) => return Err(error),
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
-            client::GrokError::unavailable("No eligible Grok account is available for this key")
+        if let Some(error) = last_error {
+            return Err(ManagedRejection::Upstream(error));
+        }
+        Err(skipped.map(ManagedRejection::Balance).unwrap_or_else(|| {
+            ManagedRejection::Upstream(client::GrokError::unavailable(
+                "No eligible Grok account is available for this key",
+            ))
         }))
     }
 
@@ -291,11 +364,11 @@ impl GrokProvider {
             }
         }
         let upstream = match self
-            .post_managed(&upstream_body, &extra_headers, &ctx, streaming)
+            .post_managed(&model, &upstream_body, &extra_headers, &ctx, streaming)
             .await
         {
             Ok(response) => response,
-            Err(error) => return map_error(error),
+            Err(rejection) => return rejection.into_response(),
         };
         passthrough_response(
             upstream.into_response(),
@@ -404,11 +477,11 @@ impl llm_access_managed_protocol::provider::NativeProvider for GrokProvider {
         protocol::request_context(&mut value, &resolved, &ctx, &mut extra_headers);
         let translated = serde_json::to_vec(&value).expect("JSON value");
         let upstream = match self
-            .post_managed(&translated, &extra_headers, &ctx, true)
+            .post_managed(&resolved, &translated, &extra_headers, &ctx, true)
             .await
         {
             Ok(response) => response,
-            Err(error) => return map_error(error),
+            Err(rejection) => return rejection.into_response(),
         };
         let response_headers = upstream.headers().clone();
         let mut response = if body.stream {

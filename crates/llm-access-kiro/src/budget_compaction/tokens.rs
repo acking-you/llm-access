@@ -23,7 +23,7 @@ impl Counter {
     pub(super) fn new(state: &ConversationState, model: &str) -> Result<Self, String> {
         // Other native model families retain their existing estimate until their
         // own vision-token contracts are implemented.
-        let Some(limits) = claude_limits(model) else {
+        let Some(limits) = ImageBudget::for_model(model) else {
             return Ok(Self {
                 images: None,
             });
@@ -170,7 +170,36 @@ fn claude_limits(model: &str) -> Option<(u32, u64)> {
     Some(if version >= (4, 7) { (2576, 4784) } else { (1568, 1568) })
 }
 
-fn image_tokens(images: &[KiroImage], limits: (u32, u64)) -> Result<u64, String> {
+#[derive(Clone, Copy)]
+enum ImageBudget {
+    Claude((u32, u64)),
+    Gpt56,
+}
+
+impl ImageBudget {
+    fn for_model(model: &str) -> Option<Self> {
+        match model.to_ascii_lowercase().as_str() {
+            "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some(Self::Gpt56),
+            _ => claude_limits(model).map(Self::Claude),
+        }
+    }
+
+    fn estimate(self, width: u32, height: u32) -> Option<u64> {
+        match self {
+            Self::Claude(limits) => Some(visual_tokens(width, height, limits)),
+            Self::Gpt56 => {
+                // Kiro sends normalized images without a detail override.
+                // GPT-5.6 auto uses original detail, 32px patches, and rounds
+                // the 1.2 multiplier up per image. Do not count transport
+                // bytes. https://developers.openai.com/api/docs/guides/images-vision
+                let patches = u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32));
+                (patches <= 30_000).then(|| (patches * 6).div_ceil(5))
+            },
+        }
+    }
+}
+
+fn image_tokens(images: &[KiroImage], limits: ImageBudget) -> Result<u64, String> {
     let mut total = 0u64;
     for (index, image) in images.iter().enumerate() {
         let dimensions = || -> Result<(u32, u32), Box<dyn std::error::Error>> {
@@ -189,7 +218,10 @@ fn image_tokens(images: &[KiroImage], limits: (u32, u64)) -> Result<u64, String>
         if width == 0 || height == 0 {
             return Err(format!("cannot measure native image {index}: zero image dimension"));
         }
-        total = total.saturating_add(visual_tokens(width, height, limits));
+        let cost = limits.estimate(width, height).ok_or_else(|| {
+            format!("cannot measure native image {index}: exceeds the GPT-5.6 limit of 30000 patches")
+        })?;
+        total = total.saturating_add(cost);
     }
     Ok(total)
 }
@@ -288,6 +320,49 @@ mod tests {
         state.current_message.user_input_message.images = vec![png(1672, 941, 0); 2];
         let counter = Counter::new(&state, "claude-opus-5.5").expect("counter");
         assert_eq!(counter.measure(&state, None).estimated_input_tokens, previous);
+    }
+
+    #[test]
+    fn sol_window_counts_current_and_historical_images_once_without_changing_the_wire() {
+        let mut state = ConversationState::new("sol-window");
+        let mut history = HistoryUserMessage::new("Keep these images.", "gpt-5.6-sol");
+        let mut images = Vec::new();
+        for i in 0..10 {
+            // Reproduce the observed transport volume with synthetic files.
+            let mut data = base64::engine::general_purpose::STANDARD
+                .decode(png(320, 192, 0).source.bytes)
+                .expect("PNG");
+            data.resize(if i == 9 { 787_807 } else { 787_801 }, 0);
+            images.push(KiroImage::from_base64(
+                "png",
+                base64::engine::general_purpose::STANDARD.encode(data),
+            ));
+        }
+        state.current_message.user_input_message.images = images.split_off(7);
+        history.user_input_message.images = images;
+        state.history.push(Message::User(history));
+        state.current_message.user_input_message.content = "a".repeat(16_042);
+        let original = serde_json::to_vec(&state).expect("wire");
+        let budget = Budget {
+            input_tokens: 779_999,
+            content_chars: 1_000_000,
+        };
+        let report = compact(&mut state, None, budget, "gpt-5.6-sol").expect("measurement");
+        assert_eq!(report.outcome, "within_budget");
+        assert_eq!(report.after.estimated_image_tokens, 720);
+        assert!(report.after.estimated_input_tokens < 10_000);
+        assert!(report.stages.is_empty());
+        assert_eq!(serde_json::to_vec(&state).expect("unchanged"), original);
+        for model in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
+            let estimator = ImageBudget::for_model(model).expect("supported GPT family");
+            assert_eq!(estimator.estimate(32, 32), Some(2));
+            assert_eq!(estimator.estimate(33, 33), Some(5));
+            assert_eq!(estimator.estimate(3200, 9600), Some(36_000));
+            assert_eq!(estimator.estimate(3201, 9600), None);
+        }
+        state.current_message.user_input_message.content = "x".repeat(4_000_000);
+        let report = compact(&mut state, None, budget, "gpt-5.6-sol").expect("large text");
+        assert_eq!(report.outcome, "cannot_fit");
     }
 
     #[test]
@@ -404,7 +479,7 @@ mod tests {
                 format.extensions_str()[0],
                 base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()),
             );
-            assert_eq!(image_tokens(&[image], (2576, 4784)).expect("image count"), 50);
+            assert_eq!(image_tokens(&[image], ImageBudget::Claude((2576, 4784))).expect("image count"), 50);
         }
     }
 

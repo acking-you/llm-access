@@ -9,6 +9,9 @@ const reasons: Record<string, string> = {
   model_allowance_exhausted: "跳过：模型额度已耗尽",
   account_admission_rejected: "跳过：账号并发或频率限制",
   account_model_pool_exhausted: "账号与模型候选已全部耗尽",
+  grok_balance_exhausted: "Grok 确认余额耗尽",
+  grok_balance_cooldown: "Grok 余额冷却中",
+  grok_balance_checking: "已有请求在确认 Grok 余额",
 };
 
 export function UsageAccountAttempts({ detail }: { detail: JsonObject }) {
@@ -30,9 +33,11 @@ export function UsageAccountAttempts({ detail }: { detail: JsonObject }) {
             <header>
               <strong>{reasons[reason] || (row.retry_scope ? "失败后继续重试" : reason || "路由记录")}</strong>
               {row.status_code ? <Pill tone="warning">HTTP {text(row.status_code)}</Pill> : null}
+              {row.sent_to_upstream === false && <Pill tone="neutral">未发送</Pill>}
             </header>
             {row.account_name ? <p className="mono">账号：{text(row.account_name)} · 模型：{text(row.model)}</p> : null}
             {row.error ? <p>{text(row.error)}</p> : null}
+            {(reason === "grok_balance_exhausted" || reason === "grok_balance_cooldown") && typeof row.retry_after_seconds === "number" && <p>当时距下次可尝试还有 {row.retry_after_seconds} 秒</p>}
             {exhausted ? <p>已尝试 {text(row.selected_pairs)} 个账号与模型组合；账号：{Array.isArray(row.selected_accounts) ? row.selected_accounts.map(String).join("、") || "无" : "未记录"}</p> : null}
           </div>
         </li>;

@@ -95,10 +95,10 @@ fn context() -> RequestContext {
 
 async fn serve(app: Router) -> (GrokProvider, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider = GrokProvider {
-        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
-        client_version: crate::config::grok_client_version(),
-    };
+    let provider = GrokProvider::with_endpoint(
+        format!("http://{}/v1", listener.local_addr().unwrap()),
+        crate::config::grok_client_version(),
+    );
     let task = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -292,6 +292,112 @@ async fn messages_and_responses_send_cli_compatible_requests_over_http() {
                 json!({"type":"input_text","text":"ccp:input_image:literal text"})
             );
         }
+    }
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn depleted_grok_balance_is_scoped_single_flight_and_cancel_safe() {
+    use super::{
+        balance::{Balance, BalanceWindows},
+        client::GrokError,
+    };
+    let windows = BalanceWindows::default();
+    let mut accounts = context()
+        .managed_context
+        .unwrap()
+        .candidates(ManagedAccountProvider::Grok);
+    let first = accounts.pop().unwrap();
+    let other = accounts.pop().unwrap();
+    let model = "grok-4.7";
+    let mut error = GrokError {
+        status: StatusCode::PAYMENT_REQUIRED,
+        message: "invoice unavailable".into(),
+        retry_after: None,
+        should_retry: None,
+    };
+    let ticket = windows.admit(&first, model).unwrap();
+    assert!(windows.rejected(&ticket, &error).is_none());
+    error.message = "Grok Build usage balance exhausted".into();
+    for status in [400, 403, 422, 429, 500] {
+        error.status = StatusCode::from_u16(status).unwrap();
+        assert!(windows.rejected(&ticket, &error).is_none());
+    }
+    error.status = StatusCode::PAYMENT_REQUIRED;
+    assert_eq!(windows.rejected(&ticket, &error), Some(Balance::Exhausted(180)));
+    windows.success(&ticket); // an older in-flight success cannot clear newer evidence
+    assert!(windows.admit(&other, model).is_ok());
+    assert!(windows.admit(&first, "other").is_ok());
+    let mut replaced = first.clone();
+    replaced.access_token = "replaced".into();
+    assert!(windows.admit(&replaced, model).is_ok());
+    replaced = first.clone();
+    replaced.selected_team_id = Some(3);
+    assert!(windows.admit(&replaced, model).is_ok());
+    tokio::time::advance(std::time::Duration::from_millis(179_999)).await;
+    assert!(matches!(windows.admit(&first, model), Err(Balance::Cached(1))));
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    let single = windows.admit(&first, model).unwrap();
+    for _ in 0..64 {
+        assert!(matches!(windows.admit(&first, model), Err(Balance::Checking)));
+    }
+    drop(single);
+    let next = windows.admit(&first, model).unwrap();
+    error.retry_after = Some("29".into());
+    assert_eq!(windows.rejected(&next, &error), Some(Balance::Exhausted(29)));
+    windows.success(&next);
+    assert!(matches!(windows.admit(&first, model), Err(Balance::Cached(29))));
+    tokio::time::advance(std::time::Duration::from_secs(29)).await;
+    let recovered = windows.admit(&first, model).unwrap();
+    windows.success(&recovered);
+    let live = windows.admit(&first, model).unwrap();
+    assert!(windows.admit(&first, model).is_ok());
+    drop(live);
+}
+
+#[tokio::test]
+async fn grok_balance_is_shared_by_responses_and_messages_before_account_admission() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    StatusCode::PAYMENT_REQUIRED,
+                    [("retry-after", "120")],
+                    Json(json!({"error":{"message":"Grok Build usage balance exhausted"}})),
+                )
+            }
+        }),
+    );
+    let (provider, task) = serve(app).await;
+    // Two authorized accounts remain independent. A veto never retries the
+    // failed request. The next request is free to use the funded candidate.
+    for i in 0..4 {
+        let mut ctx = context();
+        ctx.managed_context.as_mut().unwrap().route.key_id = format!("caller-{i}");
+        let response = if i % 2 == 0 {
+            provider
+                .handle_responses(
+                    json!({"input":[],"model":"grok-4.7"}),
+                    "grok-4.7".into(),
+                    ctx,
+                    HeaderMap::new(),
+                )
+                .await
+        } else {
+            let body = serde_json::from_value(json!({"model":"grok-4.7","max_tokens":1024,"messages":[{"role":"user","content":"hello"}]})).unwrap();
+            provider.handle_messages(body, ctx).await
+        };
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert_eq!(
+            response.headers()["x-llm-access-grok-balance"],
+            if i < 2 { "exhausted" } else { "cached" }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), (i + 1).min(2));
     }
     task.abort();
 }
@@ -521,10 +627,7 @@ async fn native_json_and_sse_tag_then_replay_original_grok_state() {
 
 #[tokio::test]
 async fn unsupported_generation_controls_fail_before_any_account_or_upstream_call() {
-    let provider = GrokProvider {
-        base_url: "http://127.0.0.1:1/v1".into(),
-        client_version: "1.0.45".into(),
-    };
+    let provider = GrokProvider::with_endpoint("http://127.0.0.1:1/v1".into(), "1.0.45".into());
     let messages = serde_json::from_value(json!({"model":"grok-4.7","messages":[{"role":"user","content":"hello"}],"max_tokens":1024,"thinking":{"type":"disabled"}})).unwrap();
     let response = provider.handle_messages(messages, context()).await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);

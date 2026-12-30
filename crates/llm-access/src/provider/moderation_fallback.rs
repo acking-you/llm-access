@@ -4,6 +4,7 @@
 mod chain;
 mod custom_service;
 mod graph;
+mod grok_quota;
 mod protected;
 use std::{io, sync::Arc, time::Duration};
 
@@ -841,6 +842,28 @@ async fn dispatch_fallback_attempt(
             response_headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
         }
         capture_error_bytes(&mut input.usage_meta, &response_body);
+        // Only the managed Grok adapter issues this per-attempt diagnostic.
+        // It is descriptive, never authority to change keys or future routes.
+        let grok_balance = (status == StatusCode::PAYMENT_REQUIRED
+            && input.config.provider_type == "cursor"
+            && input.config.node.as_ref().is_none_or(|node| node.protocol.is_none())
+            && protected::is_grok(&target_model))
+            .then(|| response_headers.get("x-llm-access-grok-balance")?.to_str().ok())
+            .flatten()
+            .filter(|state| matches!(*state, "exhausted" | "cached" | "checking" | "snapshot"))
+            .map(str::to_owned);
+        if let Some(state) = grok_balance.as_deref() {
+            let retry_after = response_headers.get(header::RETRY_AFTER)
+                .and_then(|raw| raw.to_str().ok()?.parse::<u64>().ok())
+                .filter(|&seconds| (1..=86_400).contains(&seconds));
+            if response_headers.get("x-should-retry").is_some_and(|value| value == "false") {
+                grok_quota::remember(&input.config, state, retry_after);
+            }
+            merge_routing_diagnostics_json(&mut input.usage_meta, &json!({
+                "grok_balance":{"state":state,"sent_to_upstream":state == "exhausted",
+                    "managed_service_contacted":true,"retry_after_seconds":retry_after}
+            }).to_string());
+        }
         if let Some(reason) = handoff.and_then(|_| protected::session_failure(status, &response_body)) {
             response_headers.insert("x-should-retry", header::HeaderValue::from_static("false"));
             protected::record_failure(&mut input.usage_meta, reason);
@@ -859,6 +882,10 @@ async fn dispatch_fallback_attempt(
             .usage_meta
             .capture_error_class(if unsupported_capability {
                 "fallback_unsupported_capability"
+            } else if grok_balance.as_deref() == Some("exhausted") {
+                "grok_balance_exhausted"
+            } else if grok_balance.is_some() {
+                "grok_balance_skipped"
             } else {
                 "moderation_fallback_upstream"
             });
@@ -1212,6 +1239,12 @@ async fn fallback_preflight_failure(
         &input.config.provider_type,
         trace,
     );
+    if error_class == "grok_balance_skipped" {
+        merge_routing_diagnostics_json(
+            &mut input.usage_meta,
+            &json!({"moderation_fallback":{"attempted":false}}).to_string(),
+        );
+    }
     record_fallback_usage(
         input,
         protocol_family,

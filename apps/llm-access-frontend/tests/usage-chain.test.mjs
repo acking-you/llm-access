@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
+import { grokBalance, loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
 const attempt = (n, status, extra = {}) => ({ provider_type: "kiro", id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
+
+test("only confirmed Grok balance decisions distinguish real requests from local skips", () => {
+  const view = (state, sent, status = 402) => grokBalance({ grok_balance: { state, sent_to_upstream: sent, retry_after_seconds: 91 } }, status);
+  assert.equal(view("exhausted", true).skipped, false);
+  assert.match(view("cached", false).detail, /未请求 Grok.*91 秒/);
+  for (const state of ["snapshot", "checking"]) {
+    assert.equal(view(state, false).skipped, true);
+    assert.doesNotMatch(view(state, false).detail, /91/);
+  }
+  assert.equal(grokBalance({}, 402), null);
+  assert.match(grokBalance({ grok_balance: { state: "snapshot", sent_to_upstream: false, managed_service_contacted: false } }, 402).detail, /未转交/);
+  assert.equal(view("exhausted", false), null);
+  assert.equal(view("cached", true), null);
+  assert.equal(view("cached", false, 200), null);
+  assert.equal(view("unknown", false), null);
+});
 
 test("main-chain 503 is pending until the linked fallback result is known", () => {
   const first = attempt(0, 503);

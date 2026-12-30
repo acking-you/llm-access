@@ -10,7 +10,7 @@ import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, formatDuration, text, type JsonObject } from "./model";
 import { continuationUsage } from "./usage-recovery";
-import { loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+import { grokBalance, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
 function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
   const sol = asObject(diagnostics.sol_pool_fallback);
@@ -38,9 +38,13 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   diagnostics: JsonObject; row: JsonObject; onOpenEvent: (id: string) => void;
 }) {
   const handoff = liftgateDecision(diagnostics, row.error_message);
+  const balance = grokBalance(diagnostics, row.status_code);
   const graph = asObject(diagnostics.fallback_graph);
   const mapping = handoff?.mapping;
   return <>
+    {balance && <section className="usage-liftgate-review" aria-label="Grok 账号余额">
+      <div className="lg-rc-head"><Pill tone="warning">{balance.label}</Pill><span>{balance.detail}</span></div>
+    </section>}
     {handoff && <section className="usage-liftgate-review lg-rc" aria-label="Liftgate 内容审核">
       <div className="lg-rc-head">
         {handoff.reused && <ShieldCheck size={15} aria-hidden="true" />}
@@ -124,6 +128,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
       {attempts.map((row, index) => {
         const diagnostics = usageDiagnostics(row);
         const handoff = liftgateDecision(diagnostics, row.error_message);
+        const balance = grokBalance(diagnostics, row.status_code);
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
@@ -137,14 +142,14 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
           <div className="console-fallback-route-body">
             <header>
               <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
-              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
+              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited || balance?.skipped ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
             <UsageModelDecision diagnostics={diagnostics} row={row} onOpenEvent={onOpenEvent} />
             <AccountTimeline diagnostics={diagnostics} />
-            {!handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
-            {row.error_message ? <p>{text(row.error_message, "")}</p> : null}
+            {!balance?.skipped && !handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
+            {!balance && row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</>}</span>}
-            {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>查看实际 Provider 调用</button> : null}
+            {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>{balance?.skipped ? "查看账号跳过记录" : "查看实际 Provider 调用"}</button> : null}
             {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
               <summary>此次会话与缓存路由</summary>
               <KiroSessionUsage diagnostics={diagnostics} />

@@ -292,12 +292,34 @@ impl Chain {
             })
             .to_string(),
         );
-        self.trace = Some(trace.clone());
         let admission = self
             .handoff
             .as_ref()
             .map(|h| &h.approved)
             .or(self.continuation.as_ref());
+        if admission.is_none() {
+            if let Some(skip) = grok_quota::skip(&input.config) {
+                // Preserve the logical step and fallback policy. No provider
+                // event can exist since even the internal HTTP hop is elided.
+                trace.cursor_usage_event_id.clear();
+                self.trace = Some(trace.clone());
+                let family = resolved_protocol_family(input.provider_type, &input.endpoint);
+                input.usage_meta.upstream_request = Default::default();
+                merge_routing_diagnostics_json(&mut input.usage_meta, &skip.to_string());
+                let mut response = fallback_preflight_failure(
+                    &mut input,
+                    family,
+                    StatusCode::PAYMENT_REQUIRED,
+                    "Grok balance depleted; skipped locally",
+                    "grok_balance_skipped",
+                    &trace,
+                )
+                .await;
+                response.extensions_mut().insert(protected::NoRetry);
+                return response;
+            }
+        }
+        self.trace = Some(trace.clone());
         dispatch_fallback_attempt(input, trace, admission).await
     }
 
@@ -728,6 +750,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn known_empty_local_route_skips_before_rewrite_and_omits_phantom_provider_links() {
+        let mut input = catalog_input();
+        input.config = ModerationFallbackConfig::from(&AdminRuntimeConfig {
+            moderation_fallback_base_url: "http://127.0.0.1:6342".into(),
+            moderation_fallback_api_key: "quota-route-test".into(),
+            moderation_fallback_model: "grok-4.7".into(),
+            ..Default::default()
+        });
+        let store = Arc::new(RecordingStore::default());
+        input.control_store = store.clone();
+        grok_quota::remember(&input.config, "snapshot", Some(60));
+        // The fixture has an empty body. Reaching translation would fail.
+        let mut chain = Chain::new(input);
+        let response = chain.next().await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(response_retry_vetoed(&response));
+        assert!(chain
+            .trace
+            .as_ref()
+            .expect("trace")
+            .cursor_usage_event_id
+            .is_empty());
+        let events = store.events.lock().expect("events");
+        let event = &events[0];
+        assert_eq!(event.status_code, 402);
+        let diag: Value =
+            serde_json::from_str(event.routing_diagnostics_json.as_deref().expect("usage"))
+                .expect("valid usage");
+        assert_eq!(diag["moderation_fallback"]["attempted"], false);
+        assert_eq!(diag["grok_balance"]["managed_service_contacted"], false);
+        assert_eq!(diag["grok_balance"]["sent_to_upstream"], false);
+        assert_eq!(event.billable_tokens, 0);
+    }
+
     #[test]
     fn upstream_veto_skips_node_retries_but_retains_next_node_policy() {
         for veto in [false, true] {
@@ -767,6 +824,7 @@ mod tests {
     #[derive(Clone)]
     enum Reply {
         Http(u16),
+        GrokBalance(&'static str),
         JsonError,
         BrokenBody,
         Success,
@@ -858,6 +916,16 @@ mod tests {
         }
         if matches!(reply, Reply::DelayedSuccess) {
             tokio::time::sleep(Duration::from_secs(31)).await;
+        }
+        if let Reply::GrokBalance(state) = reply {
+            return Response::builder()
+                .status(402)
+                .header("content-type", "application/json")
+                .header("x-llm-access-grok-balance", *state)
+                .header("x-should-retry", "false")
+                .header("retry-after", "91")
+                .body(Body::from(json!({"error":{"message":"quota exhausted"}}).to_string()))
+                .expect("valid balance fixture");
         }
         if let Reply::Http(status) = reply {
             return Response::builder().status(*status).header("content-type", "application/json")
@@ -1364,6 +1432,40 @@ mod tests {
                     successful
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_grok_uses_next_target_without_sleep_or_false_upstream_usage() {
+        for (state, sent) in
+            [("exhausted", true), ("cached", false), ("checking", false), ("snapshot", false)]
+        {
+            let (status, headers, _, seen, events) = tokio::time::timeout(
+                Duration::from_secs(5),
+                exercise(
+                    vec![Reply::GrokBalance(state), Reply::Success, Reply::Success],
+                    false,
+                    false,
+                ),
+            )
+            .await
+            .expect("fallback must not wait through the account cooldown");
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(seen.len(), 2);
+            assert!(!headers.contains_key("x-llm-access-grok-balance"));
+            assert_eq!(events[0].status_code, 402);
+            let diag: Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("routing diagnostics"),
+            )
+            .expect("valid fixture JSON");
+            assert_eq!(diag["grok_balance"]["state"], state);
+            assert_eq!(diag["grok_balance"]["sent_to_upstream"], sent);
+            assert_eq!(diag["grok_balance"]["retry_after_seconds"], 91);
+            assert_eq!(events[0].billable_tokens, 0);
+            assert_eq!(events[1].status_code, 200);
         }
     }
 

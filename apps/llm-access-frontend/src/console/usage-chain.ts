@@ -10,6 +10,26 @@ export function usageDiagnostics(row: JsonObject): JsonObject {
   catch { return {}; }
 }
 
+/** A managed-hop status can be local. Never infer this from HTTP 402 alone. */
+export function grokBalance(diagnostics: JsonObject, status: unknown) {
+  if (status !== 402) return null;
+  const report = object(diagnostics.grok_balance);
+  const state = report.state;
+  const skipped = report.sent_to_upstream === false;
+  if (state === "exhausted" ? report.sent_to_upstream !== true : !skipped) return null;
+  const label = state === "exhausted" ? "Grok 确认余额耗尽"
+    : state === "cached" ? "Grok 余额冷却中"
+    : state === "checking" ? "已有请求在确认 Grok 余额"
+    : state === "snapshot" ? "Grok 额度快照显示已耗尽" : "";
+  if (!label) return null;
+  const delay = report.retry_after_seconds;
+  const wait = typeof delay === "number" && Number.isSafeInteger(delay) && delay > 0 && delay <= 86400 &&
+    (state === "cached" || state === "exhausted") ? ` · 当时距下次可尝试还有 ${delay} 秒` : "";
+  const direct = skipped && report.managed_service_contacted === false;
+  const detail = direct ? "网关已跳过整个账号池，未转交请求内容" : skipped ? "本地跳过，未请求 Grok" : "上游返回 HTTP 402";
+  return { skipped, label, detail: detail + wait };
+}
+
 export function usagePermalink(origin: string, id: string): string {
   return `${origin}/console/usage?${new URLSearchParams({ usage_id: id })}`;
 }

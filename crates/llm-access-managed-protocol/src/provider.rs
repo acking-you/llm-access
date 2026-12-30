@@ -379,6 +379,22 @@ impl ManagedRequestContext {
         candidates
     }
 
+    /// Identify an allowance-only miss without misclassifying a key with no
+    /// authorized route, an unavailable model or excluded retry candidates.
+    pub fn depleted_model_accounts(&self, upstream: ManagedAccountProvider) -> Vec<String> {
+        let model = self.request_model_id(upstream);
+        self.model_candidates(upstream)
+            .into_iter()
+            .filter(|c| {
+                model_quota_exhausted(
+                    self.model_quota(&c.account_name, model.as_deref().unwrap_or_default())
+                        .as_ref(),
+                )
+            })
+            .map(|c| c.account_name)
+            .collect()
+    }
+
     /// Prefer funded accounts while keeping key/session affinity among accounts
     /// in the same ten-percentage-point allowance band. Rendezvous hashing does
     /// not retain conversation payloads or move every session when a peer
@@ -926,6 +942,7 @@ mod tests {
     fn empty_allowance_is_skipped_when_a_funded_candidate_exists() {
         let context =
             quota_context(&["empty", "funded"], &[("empty", Some(0.0)), ("funded", Some(0.25))]);
+        assert_eq!(context.depleted_model_accounts(ManagedAccountProvider::Grok), ["empty"]);
         let candidates = context.candidates(ManagedAccountProvider::Grok);
         assert_eq!(
             candidates
@@ -979,5 +996,13 @@ mod tests {
         ]);
         let candidates = context.candidates(ManagedAccountProvider::Grok);
         assert!(candidates.is_empty());
+        assert_eq!(context.depleted_model_accounts(ManagedAccountProvider::Grok), [
+            "empty-a", "empty-b"
+        ]);
+        assert!(
+            quota_context(&[], &[])
+                .depleted_model_accounts(ManagedAccountProvider::Grok)
+                .is_empty()
+        );
     }
 }
