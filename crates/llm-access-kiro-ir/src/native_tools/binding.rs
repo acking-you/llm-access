@@ -121,7 +121,7 @@ impl Binding {
                 return Err("schema");
             }
             fields.insert(key.to_owned(), Field {
-                required: core,
+                required: false,
                 kind,
             });
         }
@@ -144,8 +144,22 @@ impl Binding {
                 let field = fields
                     .get_mut(name.as_str().ok_or("schema")?)
                     .ok_or("schema")?;
+                if field.required {
+                    return Err("schema");
+                }
                 field.required = true;
             }
+        }
+        // A directory listing may use the client's current directory.
+        // Never invent a path or make that default unusable. Other rules
+        // need explicit operands to have the same meaning on both sides.
+        if rule.target != "list_directory"
+            && !rule
+                .core
+                .iter()
+                .all(|(key, _)| fields.get(*key).is_some_and(|field| field.required))
+        {
+            return Err("schema");
         }
         Ok(Self {
             rule,

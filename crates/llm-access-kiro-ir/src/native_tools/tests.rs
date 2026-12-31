@@ -340,6 +340,47 @@ fn aliases_require_live_declarations_and_never_infer_plugin_namespaces() {
 }
 
 #[test]
+fn directory_defaults_survive_round_trip_and_required_changes_stop_rebinding() {
+    for (family, name) in [("pi", "ls"), ("omp", "ls"), ("opencode", "list")] {
+        let mut list = decl(name, "path");
+        list.tool_specification.input_schema.json["required"] = json!([]);
+        let mut c = ir(vec![list]);
+        let plan = c.bind_client_tools(family, false);
+        assert_eq!(plan.alias(name), Some("list_directory"));
+        assert_eq!(c.tools[0].tool_specification.input_schema.json["required"], json!([]));
+        let mut stream = ToolStream::new(&plan);
+        let calls = stream
+            .push(&call("dir", "list_directory", "{}", true))
+            .expect("default directory");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, name);
+        assert_eq!(calls[0].input, "{}");
+        let mut changed = ir(vec![decl(name, "path")]);
+        assert!(plan.apply_again(&mut changed).is_err());
+        assert_eq!(changed.tools[0].tool_specification.name, name);
+    }
+}
+
+#[test]
+fn ambiguous_effectful_defaults_keep_the_original_function() {
+    for (name, fields) in [
+        ("Bash", "command"),
+        ("Write", "file_path content"),
+        ("Edit", "file_path old_string new_string"),
+    ] {
+        let mut tool = decl(name, fields);
+        tool.tool_specification.input_schema.json["required"] = json!([]);
+        let mut c = ir(vec![tool]);
+        let receipt = c
+            .bind_client_tools("claude-code", false)
+            .receipt()
+            .expect("receipt");
+        assert_eq!(receipt["skipped"]["schema"], 1);
+        assert_eq!(c.tools[0].tool_specification.name, name);
+    }
+}
+
+#[test]
 fn references_and_ambiguous_optional_aliases_stay_untouched() {
     let mut tool = decl("Bash", "command run_in_background");
     let mut c = ir(vec![tool.clone()]);

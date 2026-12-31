@@ -53,6 +53,12 @@ aliases, incompatible schemas or history, and explicit function selection
 also keep the original interface. The gateway never translates a batch to
 several side effects.
 
+Directory listings retain the client's optional current-directory default.
+The adapter never inserts a path. Other operations need explicit required
+operands for their aliases. If a declaration relies on a private default
+for a command, path or replacement, the original tool stays in place.
+Changing a required field invalidates the old mapping on a retry.
+
 ## Limits and rollout
 
 The [switch](operations.md#request-admission) is opt-in. Up to 1,024 tool
