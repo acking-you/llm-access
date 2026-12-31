@@ -172,6 +172,9 @@ pub struct KiroRouteResolveTiming {
     pub filter_build_us: u64,
     /// Number of dispatchable candidate routes after filtering.
     pub candidate_count: u64,
+    /// Routes excluded locally by a credit floor, unavailable balance or 402.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub credit_skipped_count: u64,
     /// Whether this resolve used the bounded SQL schedulable-account fallback.
     pub route_fallback: bool,
     /// Why the resolve left the cached full-candidate path.
@@ -278,6 +281,7 @@ impl KiroRouteResolveTiming {
                 "filter_build_ms": self.filter_build_ms,
                 "filter_build_us": self.filter_build_us,
                 "candidate_count": self.candidate_count,
+                "credit_skipped_count": self.credit_skipped_count,
                 "route_fallback": self.route_fallback,
                 "route_fallback_reason": self.route_fallback_reason,
                 "route_fallback_ms": self.route_fallback_ms,
@@ -355,6 +359,9 @@ impl KiroRouteResolveTiming {
 pub struct KiroRouteResolveReport {
     /// Dispatchable Kiro account candidates for this key.
     pub routes: Vec<ProviderKiroRoute>,
+    /// Key validation and admission must still run when credit prevents
+    /// native dispatch. This sanitized template is never a candidate.
+    pub admission_only: Option<Box<ProviderKiroRoute>>,
     /// Candidate-load timing for this resolve.
     pub timing: KiroRouteResolveTiming,
 }
@@ -364,6 +371,7 @@ impl KiroRouteResolveReport {
     pub fn from_routes(routes: Vec<ProviderKiroRoute>) -> Self {
         let candidate_count = routes.len() as u64;
         Self {
+            admission_only: None,
             timing: KiroRouteResolveTiming {
                 candidate_count,
                 ..KiroRouteResolveTiming::default()
@@ -477,6 +485,55 @@ pub struct ProviderKiroRoute {
     pub minimum_remaining_credits_before_block: f64,
     /// Admin-calibrated account credit limit used to compute remaining credits.
     pub manual_usage_limit: Option<f64>,
+}
+
+/// A missing initial snapshot is allowed only for ordinary traffic with no
+/// reserve. A failed refresh or 402 must never be mistaken for a new account.
+pub fn kiro_credit_allows_dispatch(
+    status: Option<&str>,
+    remaining: Option<f64>,
+    floor: f64,
+) -> bool {
+    !matches!(status, Some("quota_exhausted" | "disabled"))
+        && (super::kiro_review::funded(remaining, floor)
+            || (remaining.is_none() && status.is_none() && floor == 0.0))
+}
+
+impl ProviderKiroRoute {
+    /// Retain the key's policy when no account can run inference. Strip
+    /// account data, credentials and the routing identity before handoff.
+    pub fn into_admission_policy(mut self) -> Box<Self> {
+        self.account_name.clear();
+        self.routing_identity.clear();
+        self.auth_json.clear();
+        self.api_region.clear();
+        self.profile_arn = None;
+        self.proxy = None;
+        self.cached_balance = None;
+        self.cached_cache = None;
+        self.cached_status = Some("disabled".into());
+        self.cached_remaining_credits = None;
+        self.manual_usage_limit = None;
+        Box::new(self)
+    }
+
+    /// Recheck the compact and detailed views. A known block in either wins.
+    pub fn credit_allows_dispatch(&self) -> bool {
+        let balance = self.cached_balance.as_ref().map(|b| b.remaining);
+        let status = self.cached_cache.as_ref().map(|c| c.status.as_str());
+        let floor = self.minimum_remaining_credits_before_block;
+        kiro_credit_allows_dispatch(
+            self.cached_status.as_deref(),
+            self.cached_remaining_credits.or(balance),
+            floor,
+        ) && kiro_credit_allows_dispatch(status, balance.or(self.cached_remaining_credits), floor)
+    }
+
+    /// Reviews and the dedicated model pool never probe an unfunded account.
+    pub fn has_review_credit(&self) -> bool {
+        (self.cached_remaining_credits.is_some() || self.cached_balance.is_some())
+            && self.credit_allows_dispatch()
+    }
 }
 
 /// Refreshed Kiro account credential fields persisted by the provider runtime.

@@ -1336,6 +1336,54 @@ model:"cursor-test".into(),
             .model_group_preferred_account_names
             .contains_key("claude-sonnet-4"));
         assert_eq!(report.timing.candidate_count, 1);
+        // SQL / shared-cache fallback must use the same admission boundary
+        // as the in-memory API, even with only one account on the key.
+        let mut update = kiro_credit_usage_tests::status("kiro-a");
+        update.balance.as_mut().expect("balance").remaining = 0.0;
+        repo.save_admin_kiro_status_cache(update)
+            .await
+            .expect("depletion");
+        let empty = repo
+            .resolve_kiro_route_candidates(&key)
+            .await
+            .expect("zero balance");
+        assert!(empty.routes.is_empty());
+        assert_eq!(empty.timing.credit_skipped_count, 1);
+        assert!(!empty
+            .admission_only
+            .expect("policy")
+            .credit_allows_dispatch());
+        repo.mark_kiro_account_quota_exhausted("kiro-a", "fixture", 200)
+            .await
+            .expect("402");
+        for (at, status) in [(199, "ready"), (200, "ready"), (201, "degraded"), (202, "error")] {
+            let mut late = kiro_credit_usage_tests::status("kiro-a");
+            late.refreshed_at_ms = at;
+            late.cache.status = status.into();
+            repo.save_admin_kiro_status_cache(late)
+                .await
+                .expect("racing refresh");
+            assert!(repo
+                .resolve_kiro_route_candidates(&key)
+                .await
+                .expect("held")
+                .routes
+                .is_empty());
+        }
+        let mut fresh = kiro_credit_usage_tests::status("kiro-a");
+        fresh.refreshed_at_ms = 203;
+        fresh.cache.last_success_at = Some(203);
+        repo.save_admin_kiro_status_cache(fresh)
+            .await
+            .expect("refill");
+        assert_eq!(
+            repo.resolve_kiro_route_candidates(&key)
+                .await
+                .expect("refill")
+                .routes
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

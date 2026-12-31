@@ -99,6 +99,10 @@ struct Attempt {
     started_at_ms: i64,
     elapsed_ms: Option<u64>,
     status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_error_class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cooldown_ms: Option<u64>,
     outcome: &'static str,
 }
 
@@ -129,6 +133,24 @@ impl Serialize for Trace {
 }
 
 impl Trace {
+    /// A decision attempt owns its trace. Annotate only a physical send with
+    /// bounded classifications before the receipt is merged into its owner.
+    pub(super) fn annotate_review_failure(
+        &self,
+        class: Option<&'static str>,
+        cooldown_ms: Option<u64>,
+    ) {
+        if let Some(send) = self
+            .layers
+            .lock()
+            .get_mut(&self.index)
+            .and_then(|layer| layer.sends.last_mut())
+        {
+            send.upstream_error_class = class;
+            send.cooldown_ms = cooldown_ms;
+        }
+    }
+
     pub(super) fn at(&self, index: usize) -> Self {
         Self {
             index,
@@ -207,6 +229,8 @@ impl Trace {
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed_ms: None,
             status_code: None,
+            upstream_error_class: None,
+            cooldown_ms: None,
             outcome: "in_flight",
         };
         send.activity_id = activity::start(&send);

@@ -52,6 +52,9 @@ pub struct AccountLocalThrottle {
 #[derive(Debug, Clone)]
 pub struct KiroRequestScheduler {
     states: Arc<Mutex<HashMap<String, AccountSchedulerState>>>,
+    // One watermark per upstream identity. An older in-flight request may
+    // still hold a stale route after a newer request confirmed a refill.
+    exhausted_at: Arc<Mutex<HashMap<String, i64>>>,
     cooldowns: Arc<Mutex<HashMap<String, AccountCooldownEntry>>>,
     proxy_cooldowns: Arc<Mutex<HashMap<String, AccountCooldownEntry>>>,
     last_started_at: Arc<Mutex<HashMap<String, Instant>>>,
@@ -85,6 +88,7 @@ impl KiroRequestScheduler {
         Arc::new(Self {
             sessions: Arc::new(Mutex::new(sessions::Pool::new(limit, idle_seconds))),
             states: Arc::new(Mutex::new(HashMap::new())),
+            exhausted_at: Default::default(),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             proxy_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             last_started_at: Arc::new(Mutex::new(HashMap::new())),
@@ -215,6 +219,12 @@ impl KiroRequestScheduler {
         })
     }
 
+    /// Subscribe before inspecting slots so a release or 402 between the
+    /// inspection and the first poll cannot be missed.
+    pub fn availability_change(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.notify.notified()
+    }
+
     /// Wait for either a local slot release notification or an optional
     /// timeout, whichever happens first.
     pub async fn wait_for_available(&self, wait: Option<Duration>) {
@@ -227,6 +237,29 @@ impl KiroRequestScheduler {
             },
             None => self.notify.notified().await,
         }
+    }
+
+    /// Publish an observed HTTP 402 before awaiting the durable status write.
+    pub fn mark_quota_exhausted(&self, identity: &str, at_ms: i64) {
+        self.exhausted_at
+            .lock()
+            .entry(identity.to_owned())
+            .and_modify(|at| *at = (*at).max(at_ms))
+            .or_insert(at_ms);
+        self.notify.notify_waiters();
+    }
+
+    /// Timestamp of the most recent 402 headers, independent of how long
+    /// the error body subsequently took to read.
+    pub fn quota_exhausted_at(&self, identity: &str) -> Option<i64> {
+        self.exhausted_at.lock().get(identity).copied()
+    }
+
+    /// A positive balance must have been checked *after* the last 402.
+    /// Rechecking an old snapshot or an alias cannot release that hold.
+    pub fn quota_blocked(&self, identity: &str, funded_at_ms: Option<i64>) -> bool {
+        self.quota_exhausted_at(identity)
+            .is_some_and(|at| funded_at_ms.is_none_or(|confirmed| confirmed <= at))
     }
 
     /// Return the remaining upstream cooldown for `account_name`, or `None` if

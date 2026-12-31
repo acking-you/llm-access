@@ -328,6 +328,7 @@ impl llm_access_core::store::native::ProviderRouteStore for ForcedProxyRouteStor
     ) -> anyhow::Result<KiroRouteResolveReport> {
         let report = self.inner.resolve_kiro_route_candidates(key).await?;
         Ok(KiroRouteResolveReport {
+            admission_only: report.admission_only,
             routes: report
                 .routes
                 .into_iter()

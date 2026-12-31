@@ -2184,7 +2184,108 @@ fn kiro_selection_treats_same_band_accounts_as_equal_for_round_robin() {
 }
 
 #[test]
-fn kiro_selection_prefers_known_credit_before_stale_quota_fallback() {
+fn kiro_dispatch_credit_checks_both_views_and_only_permits_pristine_cold_start() {
+    let mut route = static_kiro_route();
+    route.minimum_remaining_credits_before_block = 3.0;
+    for remaining in [f64::NAN, f64::INFINITY, -1.0, 0.0, 2.99, 3.0] {
+        route.cached_remaining_credits = Some(remaining);
+        assert!(!route.credit_allows_dispatch());
+        assert!(!route.has_review_credit());
+    }
+    route.cached_remaining_credits = Some(3.01);
+    assert!(route.has_review_credit());
+    route.cached_balance.as_mut().expect("detail").remaining = 0.0;
+    assert!(!route.has_review_credit());
+    route.cached_balance = None;
+    route.cached_cache.as_mut().expect("cache").status = "quota_exhausted".into();
+    assert!(!route.credit_allows_dispatch());
+    route.cached_status = None;
+    route.cached_cache = None;
+    route.cached_remaining_credits = None;
+    assert!(!route.credit_allows_dispatch());
+    route.minimum_remaining_credits_before_block = 0.0;
+    assert!(route.credit_allows_dispatch());
+    assert!(!route.has_review_credit());
+    route.cached_status = Some("error".into());
+    assert!(!route.credit_allows_dispatch());
+}
+
+#[tokio::test]
+async fn queued_kiro_selection_wakes_on_402_before_the_busy_lease_is_released() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let mut route = kiro_route_for_selection("sticky", "shared", 5.0, None);
+    route.account_request_max_concurrency = Some(1);
+    let routes = [route];
+    let lease = scheduler
+        .try_acquire("shared", 1, 0, Instant::now())
+        .expect("first lease");
+    let failed = HashSet::new();
+    let mut waiting = Box::pin(super::select_kiro_route_with_account_permit(
+        &scheduler,
+        &routes,
+        &failed,
+        &ranker,
+        Some("sticky"),
+        None,
+        Default::default(),
+    ));
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+        .await
+        .is_err());
+    let changed = scheduler.availability_change();
+    scheduler.mark_quota_exhausted("shared", i64::MAX);
+    tokio::time::timeout(Duration::from_secs(1), changed)
+        .await
+        .expect("notice before first poll");
+    let blocked = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("wake without dropping lease")
+        .expect_err("stale snapshot blocked");
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(lease);
+}
+
+#[tokio::test]
+async fn quota_holds_apply_to_sticky_aliases_and_queued_snapshots_until_refilled() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let mut routes = vec![
+        kiro_route_for_selection("sticky", "shared", 5.0, None),
+        kiro_route_for_selection("alias", "shared", 99.0, None),
+        kiro_route_for_selection("other", "separate", 8.0, None),
+    ];
+    scheduler.mark_quota_exhausted("shared", 101);
+    scheduler.mark_quota_exhausted("shared", 100);
+    let (chosen, _lease) = super::select_kiro_route_with_account_permit(
+        &scheduler,
+        &routes,
+        &HashSet::new(),
+        &ranker,
+        Some("sticky"),
+        None,
+        Default::default(),
+    )
+    .await
+    .expect("other account");
+    assert_eq!(chosen.account_name, "other");
+    routes[0]
+        .cached_cache
+        .as_mut()
+        .expect("cache")
+        .last_success_at = Some(101);
+    assert!(!super::route_selection::credit_available(&routes[0], &scheduler));
+    routes[0]
+        .cached_cache
+        .as_mut()
+        .expect("cache")
+        .last_success_at = Some(102);
+    assert!(super::route_selection::credit_available(&routes[0], &scheduler));
+    assert!(!super::route_selection::credit_available(&routes[1], &scheduler));
+}
+
+#[test]
+fn kiro_selection_never_reintroduces_stale_quota_as_a_fallback() {
     let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::new();
     let routes = vec![
         kiro_route_for_selection("healthy", "healthy-user", 10.0, None),
@@ -2203,7 +2304,7 @@ fn kiro_selection_prefers_known_credit_before_stale_quota_fallback() {
     );
 
     assert_eq!(ordered[0].account_name, "healthy");
-    assert_eq!(ordered[1].account_name, "stale");
+    assert_eq!(ordered.len(), 1);
 }
 
 #[test]

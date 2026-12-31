@@ -236,6 +236,35 @@ async fn execute_request(setup: &Setup, request: Request<Body>) -> (StatusCode, 
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn empty_credit_pool_keeps_admission_before_managed_fallback() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for entry in [Entry::Grok, Entry::Legacy] {
+        for hit in [false, true] {
+            let peers = Peers::start(false, false, Verdict::Allow).await;
+            let mut setup = business(&peers, entry, hit).await;
+            let mut empty = static_kiro_route();
+            empty.cached_remaining_credits = Some(0.0);
+            setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
+                kiro_routes: vec![empty],
+            });
+            let (status, response) = execute(&setup, false).await;
+            let calls = peers.calls.lock().expect("calls");
+            if hit {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert!(response.contains("reviewed hop"));
+                assert_eq!(calls.as_slice(), ["grok-4.7"]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
 async fn sol_pool_completed_function_call_returns_control_to_the_client() {
     let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()

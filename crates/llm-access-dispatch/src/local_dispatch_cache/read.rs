@@ -31,7 +31,7 @@ fn kiro_healthy(view: &KiroRoutingEntry) -> bool {
         return false;
     }
     if let Some(cache_view) = &view.cached_cache {
-        if matches!(cache_view.status.as_str(), "disabled" | "quota_exhausted") {
+        if cache_view.status == "disabled" {
             return false;
         }
     }
@@ -41,30 +41,6 @@ fn kiro_healthy(view: &KiroRoutingEntry) -> bool {
             .as_ref()
             .and_then(|cache| cache.error_message.as_deref()),
     )
-}
-
-fn kiro_schedulable(view: &KiroRoutingEntry) -> bool {
-    if !kiro_healthy(view) {
-        return false;
-    }
-    if view.cached_balance.as_ref().is_some_and(|balance| {
-        balance.remaining <= 0.0 || balance.remaining <= view.minimum_remaining_credits_before_block
-    }) {
-        return false;
-    }
-    true
-}
-
-/// Keep a healthy account with a stale/zero cached balance available as a
-/// bounded dispatch fallback. The request path still prefers accounts with
-/// usable cached credit; this only prevents one stale quota snapshot from
-/// collapsing an otherwise multi-account pool to a single route.
-fn kiro_fallback_schedulable(view: &KiroRoutingEntry) -> bool {
-    kiro_healthy(view)
-        && view.cached_balance.as_ref().is_some_and(|balance| {
-            balance.remaining <= 0.0
-                || balance.remaining <= view.minimum_remaining_credits_before_block
-        })
 }
 
 fn has_terminal_kiro_auth_error(account_error: Option<&str>, cache_error: Option<&str>) -> bool {
@@ -190,6 +166,7 @@ impl LocalDispatchCache {
             self.note_resolve_miss();
             return KiroRouteResolveReport {
                 routes: Vec::new(),
+                admission_only: None,
                 timing: memory_kiro_timing(
                     self,
                     0,
@@ -204,6 +181,7 @@ impl LocalDispatchCache {
         if entry.provider_type != llm_access_core::store::PROVIDER_KIRO {
             return KiroRouteResolveReport {
                 routes: Vec::new(),
+                admission_only: None,
                 timing: memory_kiro_timing(
                     self,
                     0,
@@ -218,24 +196,31 @@ impl LocalDispatchCache {
         let selected = entry.selected_account_names.len() as u64;
         let filter_started = Instant::now();
         let mut routes = Vec::new();
-        let mut fallback_routes = Vec::new();
+        let mut credit_skipped_count = 0;
+        let mut credit_filtered = None;
         let mut loaded = 0u64;
         for name in &entry.selected_account_names {
             let Some(view) = replica.routing.kiro_accounts.get(name) else {
                 continue;
             };
             loaded = loaded.saturating_add(1);
-            if !kiro_schedulable(view) {
-                if kiro_fallback_schedulable(view) {
-                    fallback_routes.push(build_kiro_route(entry, view));
-                }
+            if !kiro_healthy(view) {
+                continue;
+            }
+            if !llm_access_core::store::kiro_credit_allows_dispatch(
+                view.cached_cache.as_ref().map(|cache| cache.status.as_str()),
+                view.cached_balance.as_ref().map(|balance| balance.remaining),
+                view.minimum_remaining_credits_before_block,
+            ) {
+                credit_skipped_count += 1;
+                credit_filtered = Some(view);
                 continue;
             }
             routes.push(build_kiro_route(entry, view));
         }
-        if routes.len() < 2 {
-            routes.extend(fallback_routes);
-        }
+        let admission_only = credit_filtered
+            .filter(|_| routes.is_empty())
+            .map(|view| build_kiro_route(entry, view).into_admission_policy());
         let fill = self.take_fill_trace(&key.key_id);
         drop(replica);
         if loaded == selected {
@@ -245,9 +230,7 @@ impl LocalDispatchCache {
         }
         let filter_build_us = elapsed_us(filter_started);
         let candidate_count = routes.len() as u64;
-        KiroRouteResolveReport {
-            routes,
-            timing: memory_kiro_timing(
+        let mut timing = memory_kiro_timing(
                 self,
                 selected,
                 loaded,
@@ -255,7 +238,12 @@ impl LocalDispatchCache {
                 filter_build_us,
                 elapsed_us(started),
                 fill,
-            ),
+            );
+        timing.credit_skipped_count = credit_skipped_count;
+        KiroRouteResolveReport {
+            routes,
+            timing,
+            admission_only,
         }
     }
 

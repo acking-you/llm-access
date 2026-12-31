@@ -116,6 +116,19 @@ pub(super) struct KiroSelectionPolicy<'a> {
     pub session: Option<&'a SessionAdmission<'a>>,
 }
 
+/// Recheck saved candidates while permits, retries or another key's 402
+/// may have overtaken the original snapshot.
+pub(super) fn credit_available(
+    route: &ProviderKiroRoute,
+    scheduler: &KiroRequestScheduler,
+) -> bool {
+    let confirmed = route
+        .cached_cache
+        .as_ref()
+        .and_then(|cache| cache.last_success_at);
+    route.credit_allows_dispatch() && !scheduler.quota_blocked(&route.routing_identity, confirmed)
+}
+
 /// Pick one Kiro candidate and hold its scheduler lease.
 ///
 /// Candidates are already loaded. This loop is the `routing_wait_ms` clock.
@@ -139,6 +152,7 @@ pub async fn select_kiro_route_with_account_permit(
         model_preferred_account_names.is_some_and(|account_names| !account_names.is_empty());
     let queued_at = Instant::now();
     loop {
+        let changed = scheduler.availability_change();
         let mut saw_local_limit = false;
         let mut shortest_local_wait: Option<Duration> = None;
         let mut saw_upstream_cooldown = false;
@@ -155,6 +169,7 @@ pub async fn select_kiro_route_with_account_permit(
                     routes.iter().find(|route| {
                         route.account_name == account_name
                             && !failed_accounts.contains(&route.account_name)
+                            && credit_available(route, scheduler)
                     })
                 })
                 .filter(|route| {
@@ -285,7 +300,11 @@ pub async fn select_kiro_route_with_account_permit(
                 (None, Some(upstream)) if saw_upstream_cooldown => Some(upstream),
                 (None, _) => None,
             };
-            scheduler.wait_for_available(wait).await;
+            if let Some(wait) = wait {
+                let _ = tokio::time::timeout(wait, changed).await;
+            } else {
+                changed.await;
+            }
             continue;
         }
         if saw_candidate && saw_upstream_cooldown {
@@ -329,6 +348,13 @@ pub async fn hydrate_kiro_route_for_dispatch(
         ));
     };
     let mut route = route;
+    // Credential hydration reads the current account, not the key snapshot.
+    // An intervening balance refresh or 402 must supersede the queued copy.
+    route.cached_remaining_credits = loaded.cached_remaining_credits;
+    route.cached_balance = loaded.cached_balance;
+    route.cached_status = loaded.cached_status;
+    route.cached_cache = loaded.cached_cache;
+    route.minimum_remaining_credits_before_block = loaded.minimum_remaining_credits_before_block;
     route.auth_json = loaded.auth_json;
     if route.profile_arn.is_none() {
         route.profile_arn = loaded.profile_arn;
@@ -364,17 +390,15 @@ fn resolve_kiro_route_region(route: &mut ProviderKiroRoute) {
 /// 1. proxy health: candidates whose proxy is in cooldown sort last (global, so
 ///    a throttled preferred-pool route never shadows a healthy fallback);
 /// 2. exact model-group preference, when configured for the request model;
-/// 3. known usable credit before a stale/zero cached balance (the latter is a
-///    bounded fallback candidate used after quota snapshots filter a pool);
-/// 4. when enabled: lowest in-flight, occupied RPM, then oldest use;
-/// 5. fewest bound affinity sessions (global; only active when `session_counts`
+/// 3. when enabled: lowest in-flight, occupied RPM, then oldest use;
+/// 4. fewest bound affinity sessions (global; only active when `session_counts`
 ///    is supplied for new-session balancing, inert otherwise);
-/// 6. pool rank: the key's preferred pool first, then the remaining pools in
+/// 5. pool rank: the key's preferred pool first, then the remaining pools in
 ///    `KIRO_POOL_STRATEGIES` order;
-/// 7. pool-specific tiebreakers — `balanced`: latency band, last-started,
+/// 6. pool-specific tiebreakers — `balanced`: latency band, last-started,
 ///    remaining credits desc; `credit_first`: remaining credits desc, latency
 ///    band, last-started;
-/// 8. account name, as the deterministic final tiebreaker.
+/// 7. account name, as the deterministic final tiebreaker.
 #[cfg(test)]
 pub fn selection_ordered_kiro_routes<'a>(
     routes: &'a [ProviderKiroRoute],
@@ -405,7 +429,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     policy: &KiroSelectionPolicy<'_>,
 ) -> Vec<&'a ProviderKiroRoute> {
     if routes.len() <= 1 {
-        return routes.iter().collect();
+        return routes.iter().filter(|route| credit_available(route, scheduler)).collect();
     }
 
     #[derive(Clone, Copy)]
@@ -415,7 +439,6 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         proxy_in_cooldown: bool,
         model_preferred: bool,
         session_count: Option<usize>,
-        credit_available: bool,
         last_started_at: Option<Instant>,
         latency_band: Option<i64>,
         remaining_sort: f64,
@@ -461,14 +484,6 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     }
 
     fn compare_model_preferred(left: bool, right: bool) -> Option<std::cmp::Ordering> {
-        match (left, right) {
-            (true, false) => Some(std::cmp::Ordering::Less),
-            (false, true) => Some(std::cmp::Ordering::Greater),
-            _ => None,
-        }
-    }
-
-    fn compare_credit_available(left: bool, right: bool) -> Option<std::cmp::Ordering> {
         match (left, right) {
             (true, false) => Some(std::cmp::Ordering::Less),
             (false, true) => Some(std::cmp::Ordering::Greater),
@@ -583,7 +598,6 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
         // considered.
         compare_proxy_cooldown(left.proxy_in_cooldown, right.proxy_in_cooldown)
             .or_else(|| compare_model_preferred(left.model_preferred, right.model_preferred))
-            .or_else(|| compare_credit_available(left.credit_available, right.credit_available))
             .or_else(|| match (left.load, right.load) {
                 (Some(left_load), Some(right_load)) => {
                     let order = left_load
@@ -656,6 +670,7 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
     let mut sorted = routes
         .iter()
         .enumerate()
+        .filter(|(_, route)| credit_available(route, scheduler))
         .map(|(index, route)| {
             let proxy_key = proxy_cooldown_key_for_route(route);
             let pool_strategy = route_pool_strategy(route);
@@ -685,10 +700,6 @@ fn selection_ordered_kiro_routes_with_model_preference<'a>(
                         .get(route.routing_identity.as_str())
                         .copied()
                         .unwrap_or(0)
-                }),
-                credit_available: route.cached_remaining_credits.is_none_or(|remaining| {
-                    !remaining.is_finite()
-                        || remaining > route.minimum_remaining_credits_before_block
                 }),
                 last_started_at: scheduler_load[index].1,
                 load: rpm_load.as_ref().map(|loads| {

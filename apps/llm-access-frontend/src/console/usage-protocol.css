@@ -48,6 +48,12 @@
 .usage-protocol li + li { border-top: 1px solid var(--border); }
 .usage-protocol-target, .usage-protocol-result { display: grid; gap: 3px; min-width: 0; }
 .usage-protocol-result { justify-items: end; }
+.usage-protocol-reason {
+  color: var(--warning, var(--foreground));
+  font-weight: 550;
+  word-break: keep-all;
+  text-wrap: pretty;
+}
 .usage-protocol code, .usage-protocol-number { font-family: var(--font-mono, var(--mono)); white-space: normal; }
 
 @container (max-width: 540px) {

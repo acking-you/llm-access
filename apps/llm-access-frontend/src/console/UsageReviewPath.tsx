@@ -27,7 +27,9 @@ export function UsageReviewPath({ record, onOpen }: { record: ReviewRecord; onOp
       </div>
       <div className="urp-stages">
         <div><small>目录筛选</small><strong>{text(summary.eligible)} / {text(summary.candidates)} 入池</strong>
-          <span>保有 Claude {text(summary.has_claude)} · 待核验 {text(summary.unknown)}</span></div>
+          <span>保有 Claude {text(summary.has_claude)} · 待核验 {text(summary.unknown)}</span>
+          {typeof summary.credit_skipped_count === "number" && summary.credit_skipped_count > 0 &&
+            <span>余额不足或未确认 · 已跳过 {summary.credit_skipped_count} 个账号</span>}</div>
         <div><small>模型选择{summary.model_rank ? " · 第 " + text(summary.model_rank) + " 顺位" : ""}</small>
           <strong>{hasModel ? text(pool.model) : "未选定"}</strong>
           <span>可用 {text(summary.selected_candidates)} 个 · 繁忙 {text(summary.busy)} 个</span></div>

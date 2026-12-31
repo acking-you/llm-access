@@ -145,9 +145,9 @@ pub use public::{
     PublicAccessKey, PublicSponsor, PublicUsageLookupKey,
 };
 pub use routes::{
-    jwt_expiry_unix_ms, AuthenticatedKey, DispatchLayerSample, DispatchResolvePass,
-    KiroRouteResolveReport, KiroRouteResolveTiming, ProviderKiroAuthUpdate, ProviderKiroRoute,
-    ProviderProxyConfig,
+    jwt_expiry_unix_ms, kiro_credit_allows_dispatch, AuthenticatedKey, DispatchLayerSample,
+    DispatchResolvePass, KiroRouteResolveReport, KiroRouteResolveTiming, ProviderKiroAuthUpdate,
+    ProviderKiroRoute, ProviderProxyConfig,
 };
 /// Statically dispatched store contracts for concrete implementations.
 /// The parent module keeps object-safe names for runtime-selected stores.

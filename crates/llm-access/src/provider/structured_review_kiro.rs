@@ -223,11 +223,21 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
             }
             selected.routes
         } else {
-            let mut routes = input.deps.route_store.resolve_kiro_route_candidates(key).await
-                .map_err(|_| (503, "review_kiro_route_lookup_failed"))?.routes;
-            super::kiro_dispatch::normalize_kiro_limits(&mut routes);
-            routes.retain(|r| super::kiro_capabilities::model_available(r, kiro_decision::MODEL) != Some(false));
+            let report = input.deps.route_store.resolve_kiro_route_candidates(key).await
+                .map_err(|_| (503, "review_kiro_route_lookup_failed"))?;
+            let mut routes = report.routes;
             attempt.model = Some(kiro_decision::MODEL.into());
+            super::kiro_dispatch::normalize_kiro_limits(&mut routes);
+            let had_candidates = !routes.is_empty() || report.timing.credit_skipped_count != 0;
+            routes.retain(|route| route.has_review_credit()
+                && super::route_selection::credit_available(route, &input.deps.kiro_request_scheduler));
+            if routes.is_empty() && had_candidates {
+                return Err((503, "review_kiro_no_funded_account"));
+            }
+            routes.retain(|r| super::kiro_capabilities::model_available(r, kiro_decision::MODEL) != Some(false));
+            if routes.is_empty() && had_candidates {
+                return Err((503, "review_kiro_classifier_cooldown"));
+            }
             routes
         };
         let first = routes.first().ok_or((503, "review_kiro_no_route"))?;
@@ -320,6 +330,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     // The outer budget can expire before call_attempt finishes its own
     // accounting. Only the transport trace proves a physical send.
     for call in &mut usage.attempts {
+        call.protocol_attempts.annotate_review_failure(call.upstream_error_class, call.cooldown_ms);
         if call.upstream_called.is_none() {
             call.upstream_called = Some(call.protocol_attempts.last_account().is_some());
         }

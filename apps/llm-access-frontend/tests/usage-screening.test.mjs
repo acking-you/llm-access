@@ -2,6 +2,29 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { contentChecks, reviewReceipts } from "../src/console/usage-review.ts";
 import { accountSends, originalUsageId } from "../src/console/usage-chain.ts";
+import { protocolTimeline } from "../src/console/usage-protocol.ts";
+
+test("review credit skips have no sends, classifier and balance faults stay distinct", () => {
+  const send = { model: "permission-classifier", protocol: "kiro_generate", status_code: 400 };
+  const fault = { ...send, upstream_error_class: "classifier_model_unavailable", cooldown_ms: 180000 };
+  const attempts = [fault, { ...send, status_code: 402 }, send];
+  const [sent, held] = reviewReceipts({ review_receipts: [
+    { id: "attached", status_code: 502, protocol_attempts: attempts },
+    { id: "held", local_skip: "review_kiro_no_funded_account", status_code: 503, protocol_attempts: [] },
+  ] });
+  const calls = protocolTimeline(sent.trace);
+  assert.match(calls[0].reason, /INVALID_MODEL_ID.*3 分钟/);
+  assert.equal(calls[1].reason, "账号额度耗尽");
+  assert.equal(calls[2].reason, "");
+  assert.equal(sent.skipped, undefined);
+  assert.match(held.skipped, /保留线/);
+  assert.equal(held.trace, undefined);
+  const legacy = { protocol_attempts: [send], upstream_error_class: "classifier_model_unavailable" };
+  assert.match(protocolTimeline(legacy)[0].reason, /INVALID_MODEL_ID/);
+  assert.doesNotMatch(protocolTimeline(legacy)[0].reason, /冷却/);
+  const other = { protocol_attempts: [{ protocol: "anthropic_messages", status_code: 402 }] };
+  assert.equal(protocolTimeline(other)[0].reason, "");
+});
 
 test("the account dashboard sees the review account once with the parent Usage ID", () => {
   const send = { account_name: "unit", model: "test", protocol: "kiro_responses", started_at_ms: 123, status_code: 200 };

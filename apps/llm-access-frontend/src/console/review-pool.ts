@@ -16,6 +16,7 @@ export type PoolView = {
   defaults: ReviewPoolPolicy;
   summary: {
     candidates: number;
+    credit_skipped_count?: number;
     eligible: number;
     unknown: number;
     no_credit: number;

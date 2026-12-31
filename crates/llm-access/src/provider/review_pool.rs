@@ -9,7 +9,7 @@ use std::{
 
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use llm_access_core::store::{
-    kiro_review::{funded, Membership, Policy, State},
+    kiro_review::{Membership, Policy, State},
     AuthenticatedKey, ProviderKiroRoute,
 };
 use serde::Serialize;
@@ -30,6 +30,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 #[derive(Default, Debug, Clone, Serialize)]
 pub(super) struct Summary {
     pub candidates: usize,
+    pub credit_skipped_count: u64,
     pub has_claude: usize,
     pub no_credit: usize,
     pub unknown: usize,
@@ -80,27 +81,33 @@ fn remaining(route: &ProviderKiroRoute) -> Option<f64> {
 }
 
 fn funded_route(route: &ProviderKiroRoute) -> bool {
-    funded(remaining(route), route.minimum_remaining_credits_before_block)
+    route.has_review_credit()
 }
 
 async fn candidates(
     key: &AuthenticatedKey,
     deps: &ProviderDispatchDeps,
-) -> Result<Vec<ProviderKiroRoute>, &'static str> {
-    let mut routes = deps
+) -> Result<(Vec<ProviderKiroRoute>, u64), &'static str> {
+    let report = deps
         .route_store
         .resolve_kiro_route_candidates(key)
         .await
-        .map_err(|_| "review_kiro_route_lookup_failed")?
-        .routes;
+        .map_err(|_| "review_kiro_route_lookup_failed")?;
+    let mut routes = report.routes;
     normalize_kiro_limits(&mut routes);
+    let before = routes.len();
+    routes.retain(|route| {
+        route.has_review_credit()
+            && super::route_selection::credit_available(route, &deps.kiro_request_scheduler)
+    });
+    let skipped = report.timing.credit_skipped_count + (before - routes.len()) as u64;
     if routes.len() > MAX_CANDIDATES {
         return Err("review_pool_too_many_routes");
     }
     routes.sort_by(|left, right| left.account_name.cmp(&right.account_name));
     let mut seen = HashSet::new();
     routes.retain(|r| seen.insert(r.routing_identity.clone()));
-    Ok(routes)
+    Ok((routes, skipped))
 }
 
 // Acquire the same identity lease as inference before hydration or any
@@ -128,7 +135,9 @@ async fn discover_one(
         else {
             return false;
         };
-        if !funded_route(&hydrated) {
+        if !funded_route(&hydrated)
+            || !super::route_selection::credit_available(&hydrated, &deps.kiro_request_scheduler)
+        {
             return false;
         }
         refresh_review_catalog(&hydrated, deps.route_store.as_ref(), &deps.rpm_limiter)
@@ -174,7 +183,8 @@ fn evaluate(
     let now = Instant::now();
     let mut accounts = Vec::with_capacity(routes.len());
     for (route, (in_flight, _)) in routes.iter().zip(loads) {
-        let (membership, age) = if !funded_route(route) {
+        let (membership, age) = if !funded_route(route)
+            || !super::route_selection::credit_available(route, scheduler) {
             (Membership::excluded(State::NoCredit), None)
         } else if let Some((membership, age)) = review_membership(route, policy) {
             (membership, Some(age))
@@ -304,11 +314,12 @@ pub(super) async fn sol_pool(
     // reviewer. Never discover a different profile or region for this key.
     let allowed: HashSet<_> = candidates(&reviewer, deps)
         .await?
+        .0
         .iter()
         .filter(|route| funded_route(route))
         .map(catalog_key)
         .collect();
-    let mut routes = candidates(key, deps).await?;
+    let (mut routes, _) = candidates(key, deps).await?;
     routes.retain(|route| allowed.contains(&catalog_key(route)));
     let (mut summary, mut accounts) = evaluate(&routes, &policy, deps);
     if summary.ready == 0 && summary.unknown > 0 {
@@ -381,7 +392,7 @@ pub(super) async fn select(
     deps: &ProviderDispatchDeps,
 ) -> Result<Selection, &'static str> {
     policy.validate().map_err(|_| "review_pool_invalid")?;
-    let routes = candidates(key, deps).await?;
+    let (routes, credit_skipped_count) = candidates(key, deps).await?;
     let (mut summary, mut accounts) = evaluate(&routes, policy, deps);
     // On cold start sample a few unknown accounts. Never fan a single
     // review out to the entire inventory. Normal dispatch also warms this
@@ -393,6 +404,7 @@ pub(super) async fn select(
         ).await;
         (summary, accounts) = evaluate(&routes, policy, deps);
     }
+    summary.credit_skipped_count = credit_skipped_count;
     let routes = routes
         .into_iter()
         .zip(accounts)
@@ -424,7 +436,7 @@ pub(crate) async fn overview(
     let key = resolve_review_key(&config, &deps)
         .await
         .map_err(|e| e.kind)?;
-    let routes = candidates(&key, &deps).await?;
+    let (routes, credit_skipped_count) = candidates(&key, &deps).await?;
     let enabled = key.fallback.review_pool.is_some();
     let policy = key.fallback.review_pool.unwrap_or_default();
     policy.validate()?;
@@ -448,7 +460,8 @@ pub(crate) async fn overview(
         .map_err(|_| "review_pool_refresh_timeout")?;
         next_offset = (end < routes.len()).then_some(end);
     }
-    let (summary, accounts) = evaluate(&routes, &policy, &deps);
+    let (mut summary, accounts) = evaluate(&routes, &policy, &deps);
+    summary.credit_skipped_count = credit_skipped_count;
     Ok(Overview {
         reviewer_id: key.key_id,
         enabled,

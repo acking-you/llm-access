@@ -99,13 +99,23 @@ pub(super) async fn decide<P: DecisionPolicy>(
     for account_number in 1..=limit {
         let start = std::time::Instant::now();
         for route in &pool.routes {
-            if crate::provider::kiro_capabilities::model_available(route,client.target.model())==Some(false) && failed.insert(route.account_name.clone()) {
-                usage.routing.skipped.push(SkippedAccount{account_name:route.account_name.clone(),reason:"model_cooldown",remaining_ms:None});
+            let reason = if !route.has_review_credit()
+                || !crate::provider::route_selection::credit_available(route, &pool.scheduler) {
+                "no_credit"
+            } else if crate::provider::kiro_capabilities::model_available(route, client.target.model()) == Some(false) {
+                "model_cooldown"
+            } else {
+                continue;
+            };
+            if failed.insert(route.account_name.clone()) {
+                usage.routing.skipped.push(SkippedAccount {account_name: route.account_name.clone(), reason, remaining_ms: None});
             }
         }
         // The main request owns this permit. Reacquiring it at concurrency=1
         // would wait on ourselves. A fallback account always gets its own lease.
         let (route, _lease) = if account_number == 1
+            && client.route.has_review_credit()
+            && crate::provider::route_selection::credit_available(client.route, &pool.scheduler)
             && !failed.contains(&client.route.account_name)
             && identities.contains(&client.route.routing_identity)
             && pool
@@ -247,7 +257,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
             | KiroRouteFailureKind::RetryNextWithCooldown {
                 cooldown,
             } => Some(cooldown.as_millis().min(u128::from(u64::MAX)) as u64),
-            _ => None,
+            _ => entry.cooldown_ms,
         };
         let failure = KiroRouteFailure::synthetic(
             StatusCode::from_u16(entry.status_code).unwrap_or(StatusCode::BAD_GATEWAY),

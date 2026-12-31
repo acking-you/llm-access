@@ -47,6 +47,20 @@ when needed. A rejected model has a separate three-minute cooldown. Manual
 verification is bounded and can update the directory sooner. Only finished
 nonempty catalogs count toward the first observed absence.
 
+Kiro dispatch treats the configured credit reserve as a hard floor, including
+when the last account runs out. A `ready` balance lookup can still report zero.
+Reviews and Sol require a known balance above the floor. Ordinary traffic can
+use a never-checked account only with a zero reserve. A model HTTP 402 blocks
+the upstream identity immediately, including queued requests and aliases.
+Eligibility returns after a newer successful balance check above the floor.
+Review receipts distinguish a local skip from a model request. If the original
+review chain also has no eligible model, review fails closed.
+
+An invalid model ID for `permission-classifier` cools down just that model on
+the affected identity, region and profile. Repeated refusals increase the
+cooldown from 3 to 15, 30 and then 60 minutes. A successful decision or two
+hours without a refusal resets the backoff. This does not revoke Claude access.
+
 Enable `LLM_ACCESS_LIFTGATE_CLAUDE_CODE_ENABLED=1` only alongside the local
 gateway. Supply the service credential named `llm-access-liftgate.key`
 through systemd LoadCredential and use the same request-cache namespace on

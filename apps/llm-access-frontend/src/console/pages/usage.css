@@ -57,11 +57,17 @@
 
   .console-screening details .console-screening-check {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     column-gap: 6px;
+    justify-items: start;
+  }
+
+  .console-screening details .console-screening-check > span:first-child {
+    grid-column: 1 / -1;
   }
 
   .console-screening-check button {
+    grid-column: 2;
     padding-inline: 4px;
   }
 }

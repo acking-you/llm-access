@@ -125,6 +125,7 @@ const KIRO_LEVEL_RETRY_LIMIT: u64 = 9;
 
 #[derive(Debug, Default)]
 pub(super) struct KiroLevelRetries {
+    scheduler: std::sync::OnceLock<Arc<KiroRequestScheduler>>,
     credit_floor_burst: std::sync::OnceLock<Arc<super::kiro_credit_floor_burst::BurstRequest>>,
     used: AtomicU64,
     accounts_attempted: AtomicU64,
@@ -134,6 +135,10 @@ pub(super) struct KiroLevelRetries {
 }
 
 impl KiroLevelRetries {
+    pub(super) fn track_quota(&self, scheduler: &Arc<KiroRequestScheduler>) {
+        self.scheduler.get_or_init(|| scheduler.clone());
+    }
+
     pub(super) fn first_output_deadline(&self) -> Option<tokio::time::Instant> {
         self.first_output_deadline.get().copied()
     }
@@ -771,6 +776,9 @@ async fn dispatch_kiro_inner(
         .kiro_level_retries
         .credit_floor_burst
         .get_or_init(|| kiro_credit_floor_bursts.request(key.key_id.clone()));
+    usage_meta
+        .kiro_level_retries
+        .track_quota(&kiro_request_scheduler);
     let mut thinking_guard_diagnostics = request
         .extensions()
         .get::<super::KiroThinkingGuardDiagnostics>()
@@ -780,12 +788,24 @@ async fn dispatch_kiro_inner(
     }
     // Candidate load only. Permit wait is
     // `select_kiro_route_with_account_permit`.
-    let mut routes = match route_store.resolve_kiro_route_candidates(&key).await {
-        Ok(report) => {
+    let (mut routes, admission_only) = match route_store.resolve_kiro_route_candidates(&key).await {
+        Ok(mut report) => {
             let mut timing = report.timing;
+            // Another request may have received a 402 since the snapshot.
+            let before = report.routes.len();
+            let mut skipped = None;
+            report.routes.retain(|route| {
+                if super::route_selection::credit_available(route, &kiro_request_scheduler) {
+                    return true;
+                }
+                skipped.get_or_insert_with(|| route.clone().into_admission_policy());
+                false
+            });
+            timing.credit_skipped_count += (before - report.routes.len()) as u64;
+            timing.candidate_count = report.routes.len() as u64;
             timing.merge_snapshot_preamble(&snapshot_preamble);
             usage_meta.record_route_resolve(&timing);
-            report.routes
+            (report.routes, report.admission_only.or(skipped))
         },
         Err(_) => {
             return KiroDispatchOutcome::Response(kiro_json_error(
@@ -827,21 +847,21 @@ async fn dispatch_kiro_inner(
                 && !visited.contains(&route.routing_identity)
         });
     }
-    if routes.is_empty() {
+    let rpm_started = Instant::now();
+    normalize_kiro_limits(&mut routes);
+    usage_meta.rpm_normalize_ms = Some(clamp_duration_ms(rpm_started.elapsed()));
+    let Some(key_policy) = routes.first().or(admission_only.as_deref()) else {
         return KiroDispatchOutcome::Response(kiro_json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "api_error",
             "route is not configured",
         ));
-    }
+    };
     if let Some(automatic) = &automatic {
         merge_routing_diagnostics_json(&mut usage_meta, &serde_json::json!({
-            "kiro_key_route":{"mode":"native_pool", "fallback_enabled":automatic.next_layer_available, "capture_success_details":routes[0].full_request_logging_enabled},
+            "kiro_key_route":{"mode":"native_pool", "fallback_enabled":automatic.next_layer_available, "capture_success_details":key_policy.full_request_logging_enabled},
         }).to_string());
     }
-    let rpm_started = Instant::now();
-    normalize_kiro_limits(&mut routes);
-    usage_meta.rpm_normalize_ms = Some(clamp_duration_ms(rpm_started.elapsed()));
     let Some(public_path) = normalized_kiro_messages_path(request.uri().path()) else {
         return KiroDispatchOutcome::Response(kiro_json_error(
             StatusCode::NOT_FOUND,
@@ -927,7 +947,7 @@ async fn dispatch_kiro_inner(
         .filter(|_| authoritative_model_profile)
     {
         payload.model.clone_from(&model.target_model_id);
-    } else if let Err(err) = apply_kiro_model_mapping(&routes[0].model_name_map_json, &mut payload)
+    } else if let Err(err) = apply_kiro_model_mapping(&key_policy.model_name_map_json, &mut payload)
     {
         return KiroDispatchOutcome::Response(kiro_json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1036,7 +1056,7 @@ async fn dispatch_kiro_inner(
     // The switch stays on the route; the global gate keeps only keyword/session
     // snapshot state.
     let moderation_screening = screen_key_moderation(
-        routes[0].moderation_enabled,
+        key_policy.moderation_enabled,
         &moderation_gate,
         ModerationRequest {
             provider: MODERATION_PROVIDER_KIRO,
@@ -1051,7 +1071,7 @@ async fn dispatch_kiro_inner(
         || moderation_text_for_kiro(&payload),
     );
     if !moderation_fallback_hop {
-        let audit = moderation_screening.audit(routes[0].moderation_enabled, &moderation_gate);
+        let audit = moderation_screening.audit(key_policy.moderation_enabled, &moderation_gate);
         merge_routing_diagnostics_json(&mut usage_meta, &audit.to_string());
     }
     let liftgate = automatic
@@ -1061,7 +1081,7 @@ async fn dispatch_kiro_inner(
     match liftgate.review_entry(moderation_screening, &key, &body, &guard_deps).await
     {
         ContentGate::Allow { diagnostics, approval } => {
-            liftgate.screened(routes[0].moderation_enabled && !moderation_fallback_hop,
+            liftgate.screened(key_policy.moderation_enabled && !moderation_fallback_hop,
                 approval, diagnostics.as_ref());
             if let Some(diagnostics) = diagnostics {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
@@ -1083,7 +1103,7 @@ async fn dispatch_kiro_inner(
                 return KiroDispatchOutcome::Response(
                     dispatch_kiro_review_fallback(KiroReviewFallbackInput {
                         key: &key,
-                        route: &routes[0],
+                        route: key_policy,
                         endpoint: public_path,
                         query: request_uri.query(),
                         headers: &request_headers,
@@ -1111,7 +1131,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &requested_model,
                 status: StatusCode::FORBIDDEN,
@@ -1142,7 +1162,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &requested_model,
                 status,
@@ -1165,7 +1185,7 @@ async fn dispatch_kiro_inner(
     if let Some(reply) = claude_auto.filter(|_| key.kiro_claude_auto_approve_enabled) {
         let _permit = match super::request_fallback::kiro::acquire_permit(
             &key,
-            &routes[0],
+            key_policy,
             automatic.as_ref(),
             &guard_deps,
         ) {
@@ -1190,7 +1210,7 @@ async fn dispatch_kiro_inner(
             };
         let output_tokens = token::count_tokens(reply.text()).min(i32::MAX as u64) as i32;
         let (usage, response_usage) = match super::kiro_usage::build_local_kiro_usage(
-            &routes[0],
+            key_policy,
             &effective_model,
             input_tokens,
             output_tokens,
@@ -1214,7 +1234,7 @@ async fn dispatch_kiro_inner(
                     "usage_source":"local_token_estimate",
                     "estimated_input_tokens":input_tokens,
                     "estimated_output_tokens":output_tokens,
-                    "cache_estimation_enabled":routes[0].cache_estimation_enabled,
+                    "cache_estimation_enabled":key_policy.cache_estimation_enabled,
                     "cache_hit_source":"key_policy"
                 }
             })
@@ -1286,7 +1306,7 @@ async fn dispatch_kiro_inner(
                 ));
             },
         };
-    if routes[0].remote_media_resolution_enabled {
+    if key_policy.remote_media_resolution_enabled {
         if let Err(err) = resolve_kiro_remote_media_sources(&mut payload).await {
             let message = err.to_string();
             let response =
@@ -1300,7 +1320,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &effective_model,
                 status: StatusCode::BAD_REQUEST,
@@ -1332,7 +1352,7 @@ async fn dispatch_kiro_inner(
     };
     let mut normalized = match normalize_and_validate_kiro_request(
         &payload,
-        routes[0].request_validation_enabled,
+        key_policy.request_validation_enabled,
         pinned_upstream.as_deref(),
     )
     .await
@@ -1350,7 +1370,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &effective_model,
                 status: StatusCode::BAD_REQUEST,
@@ -1364,7 +1384,7 @@ async fn dispatch_kiro_inner(
     if let Some(mut parts) = graph_parts {
         let permit = match super::request_fallback::kiro::admit(
             &key,
-            &routes[0],
+            key_policy,
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
                 payload: &thinking_guard_payload,
@@ -1393,7 +1413,7 @@ async fn dispatch_kiro_inner(
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
             .unwrap_or_else(|| serde_json::json!({}));
         diagnostics["kiro_key_route"] =
-            serde_json::json!({"capture_success_details":routes[0].full_request_logging_enabled});
+            serde_json::json!({"capture_success_details":key_policy.full_request_logging_enabled});
         parts
             .extensions
             .insert(super::request_fallback::kiro::GraphAdmitted {
@@ -1510,7 +1530,7 @@ async fn dispatch_kiro_inner(
         // only. The main path below uses the contextUsage-accurate gate.
         // Trigger comes from PG runtime config (route.compact_trigger_tokens; 0
         // = off).
-        let trigger = routes[0].compact_trigger_tokens;
+        let trigger = key_policy.compact_trigger_tokens;
         if trigger > 0
             && (request_input_tokens as u64) >= trigger
             && !request_is_compaction_summary(&payload)
@@ -1535,7 +1555,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &effective_model,
                 status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -1548,7 +1568,7 @@ async fn dispatch_kiro_inner(
                 trigger_i32,
             ));
         }
-        if routes[0].full_request_logging_enabled {
+        if key_policy.full_request_logging_enabled {
             capture_client_request_body_json(&mut usage_meta, &body);
         }
         let Some(query) = websearch::extract_search_query(&payload) else {
@@ -1560,7 +1580,7 @@ async fn dispatch_kiro_inner(
         };
         let key_permit = match super::request_fallback::kiro::admit(
             &key,
-            &routes[0],
+            key_policy,
             automatic.as_ref(),
             super::kiro_thinking_guard::KiroThinkingGuardInput {
                 payload: &thinking_guard_payload,
@@ -1579,6 +1599,9 @@ async fn dispatch_kiro_inner(
         };
         if let Some(diagnostics) = &thinking_guard_diagnostics {
             merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+        }
+        if routes.is_empty() {
+            return no_credit_failure(control_store.as_ref(), &key, public_path, &effective_model, &mut usage_meta).await;
         }
         return KiroDispatchOutcome::Response(
             dispatch_kiro_websearch(KiroWebsearchDispatch {
@@ -1627,6 +1650,10 @@ async fn dispatch_kiro_inner(
         let mut probes = 0;
         for candidate in &routes {
             if probes >= account_attempt_limit { break; }
+            if !super::route_selection::credit_available(candidate, &kiro_request_scheduler) {
+                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"no_credit"}));
+                continue;
+            }
             let target = alternative.as_deref().filter(|id| model_available(candidate,id)==Some(true)).unwrap_or(base);
             if model_available(candidate,target)==Some(false) {
                 checks.push(serde_json::json!({"account":candidate.account_name,"capability":"model_cooldown"}));
@@ -1644,6 +1671,7 @@ async fn dispatch_kiro_inner(
             .await
             {
                 Err(_) => "route_hydration_failed",
+                Ok(route) if !super::route_selection::credit_available(&route, &kiro_request_scheduler) => "no_credit",
                 Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
                     &route,
                     route_store.as_ref(), Some(target), &rpm_limiter,
@@ -1685,7 +1713,7 @@ async fn dispatch_kiro_inner(
     normalized.request.clone_from(&payload);
     let conversion = lower_kiro_request(
         normalized,
-        routes[0].request_validation_enabled,
+        key_policy.request_validation_enabled,
         resolved_session.clone(),
         unlisted_alias.as_ref().or(request_profile.as_ref()),
     );
@@ -1730,7 +1758,7 @@ async fn dispatch_kiro_inner(
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,
-                route: &routes[0],
+                route: key_policy,
                 endpoint: public_path,
                 model: &effective_model,
                 status: StatusCode::BAD_REQUEST,
@@ -1751,7 +1779,7 @@ async fn dispatch_kiro_inner(
     }
     let key_permit = match super::request_fallback::kiro::admit(
         &key,
-        &routes[0],
+        key_policy,
         automatic.as_ref(),
         super::kiro_thinking_guard::KiroThinkingGuardInput {
             payload: &thinking_guard_payload,
@@ -1770,6 +1798,16 @@ async fn dispatch_kiro_inner(
     };
     if let Some(diagnostics) = &thinking_guard_diagnostics {
         merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.json);
+    }
+    if routes.is_empty() {
+        return no_credit_failure(
+            control_store.as_ref(),
+            &key,
+            public_path,
+            &effective_model,
+            &mut usage_meta,
+        )
+        .await;
     }
     if unlisted_alias.is_some() {
         capture_client_request_body_json(&mut usage_meta, &body);
@@ -1999,6 +2037,18 @@ async fn dispatch_kiro_inner(
                 return KiroDispatchOutcome::Response(response);
             },
         };
+        if !super::route_selection::credit_available(&route, &kiro_request_scheduler) {
+            annotate_selection(
+                &mut usage_meta,
+                serde_json::json!({"capability":"not_checked","exit_reason":"no_credit","upstream_called":false}),
+            );
+            exclude_kiro_routing_identity(
+                &routes,
+                &mut failed_accounts,
+                &selected_routing_identity,
+            );
+            continue;
+        }
         let capabilities = {
             match resolve_kiro_runtime_capabilities(
                 &route,
@@ -2886,6 +2936,31 @@ struct KiroPreDispatchFailureRecord<'a> {
     model: Option<&'a str>,
     status: StatusCode,
     meta: &'a mut ProviderUsageMetadata,
+}
+
+async fn no_credit_failure(
+    control_store: &dyn llm_access_core::store::ControlStore,
+    key: &AuthenticatedKey,
+    endpoint: &str,
+    model: &str,
+    meta: &mut ProviderUsageMetadata,
+) -> KiroDispatchOutcome {
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    let message = "No eligible Kiro account above the credit reserve";
+    record_kiro_pre_dispatch_failure_response(
+        KiroPreDispatchFailureRecord {
+            control_store,
+            key,
+            endpoint,
+            model: Some(model),
+            status,
+            meta,
+        },
+        "kiro_no_funded_account",
+        message,
+    )
+    .await;
+    KiroDispatchOutcome::Response(kiro_json_error(status, "api_error", message))
 }
 
 async fn unlisted_model_failure(record: KiroPreDispatchFailureRecord<'_>) -> KiroDispatchOutcome {
@@ -3849,6 +3924,7 @@ pub(crate) async fn call_kiro_generate_for_route(
     conversation: Conversation,
 ) -> Result<(Protocol, reqwest::Response), KiroRouteFailure> {
     let mut usage_meta = ProviderUsageMetadata::synthetic_request("POST", upstream_url.clone());
+    check_dispatch_credit(route, &usage_meta)?;
     check_model_cooldown(route, &conversation.model)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
@@ -3950,8 +4026,9 @@ pub(super) async fn call_kiro_classifier_once(
         })?;
     let route = &hydrated;
     use super::kiro_decision::Target;
-    check_model_cooldown(route, target.model())?;
-    let check_pool = || {
+    let check_pool = |usage_meta: &ProviderUsageMetadata| {
+        check_dispatch_credit(route, usage_meta)?;
+        check_model_cooldown(route, target.model())?;
         if let Target::Pool {
             model,
             policy,
@@ -3970,7 +4047,7 @@ pub(super) async fn call_kiro_classifier_once(
         }
         Ok(())
     };
-    check_pool()?;
+    check_pool(usage_meta)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let request_body = compile_single(
@@ -3994,7 +4071,7 @@ pub(super) async fn call_kiro_classifier_once(
         .map_err(|error| kiro_auth_refresh_failure(&error))?;
     // Only the internal auxiliary classifier has a separate budget. A
     // general review model reserves the production account window per send.
-    check_pool()?;
+    check_pool(usage_meta)?;
     let reservation = target
         .rpm()
         .map(|limiter| {
@@ -4022,6 +4099,24 @@ pub(super) async fn call_kiro_classifier_once(
         })
 }
 
+fn check_dispatch_credit(
+    route: &ProviderKiroRoute,
+    meta: &ProviderUsageMetadata,
+) -> Result<(), KiroRouteFailure> {
+    let allowed = match meta.kiro_level_retries.scheduler.get() {
+        Some(scheduler) => super::route_selection::credit_available(route, scheduler),
+        None => route.credit_allows_dispatch(),
+    };
+    if !allowed || (meta.kiro_classifier_request && !route.has_review_credit()) {
+        return Err(KiroRouteFailure::synthetic(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Kiro account does not meet the credit reserve".into(),
+            KiroRouteFailureKind::RetryNext,
+        ));
+    }
+    Ok(())
+}
+
 fn check_model_cooldown(route: &ProviderKiroRoute, model: &str) -> Result<(), KiroRouteFailure> {
     if model_available(route, model) == Some(false) {
         return Err(KiroRouteFailure::synthetic(
@@ -4042,6 +4137,7 @@ async fn call_kiro_generate_for_route_inner(
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<reqwest::Response, KiroRouteFailure> {
     let model = request_body.plan().conversation.model.as_str();
+    check_dispatch_credit(route, usage_meta)?;
     check_model_cooldown(route, model)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
@@ -4066,6 +4162,7 @@ async fn call_kiro_generate_for_route_inner(
                     return Err(kiro_auth_refresh_failure(&err));
                 },
             };
+        check_dispatch_credit(route, usage_meta)?;
         check_model_cooldown(route, model)?;
         let rpm_reservation = if usage_meta.kiro_classifier_request {
             None
@@ -4289,6 +4386,7 @@ pub async fn call_kiro_mcp_for_route(
     request_body: &str,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<McpResponse, KiroRouteFailure> {
+    check_dispatch_credit(route, usage_meta)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let mut runtime_headers = super::kiro_protocol::runtime_headers(&features, usage_meta, None);
@@ -4330,6 +4428,7 @@ pub async fn call_kiro_mcp_for_route(
         };
         attempt += 1;
         runtime_headers.attempt = attempt;
+        check_dispatch_credit(route, usage_meta)?;
         let rpm_reservation = match rpm_limiter.try_reserve(
             &kiro_rpm_scope(&route.routing_identity),
             route.account_request_rpm_limit,
@@ -4637,7 +4736,15 @@ async fn send_kiro_upstream_request_with_headers_timeout(
     )
     .await
     {
-        Ok(result) => Ok(result?),
+        Ok(result) => {
+            let response = result?;
+            if response.status() == StatusCode::PAYMENT_REQUIRED {
+                if let Some(scheduler) = usage_meta.kiro_level_retries.scheduler.get() {
+                    scheduler.mark_quota_exhausted(&route.routing_identity, now_millis());
+                }
+            }
+            Ok(response)
+        },
         Err(_) => {
             usage_meta.protocol_trace.timed_out();
             Err(anyhow::Error::new(KiroUpstreamHeadersTimeout { timeout_ms }))
@@ -4814,14 +4921,22 @@ pub(super) async fn should_failover_after_kiro_route_failure(
 ) -> bool {
     match failure.kind {
         KiroRouteFailureKind::QuotaExhausted => {
+            // Persist the timestamp from the headers. A late error body must
+            // not overwrite a more recent, successfully refreshed balance.
+            let checked_at = scheduler.quota_exhausted_at(&route.routing_identity).unwrap_or_else(|| {
+                let at = now_millis();
+                scheduler.mark_quota_exhausted(&route.routing_identity, at);
+                at
+            });
             let error_message = failure.body_text();
             for account_name in
                 account_names_for_kiro_routing_identity(routes, &route.routing_identity)
             {
                 failed_accounts.insert(account_name.clone());
-                let _ = route_store
-                    .mark_kiro_account_quota_exhausted(&account_name, &error_message, now_millis())
-                    .await;
+                if route_store.mark_kiro_account_quota_exhausted(&account_name, &error_message, checked_at)
+                    .await.is_err() {
+                    tracing::warn!("Could not persist Kiro quota exhaustion, local hold remains active");
+                }
             }
             has_remaining_kiro_candidate(routes, failed_accounts, &route.account_name)
         },

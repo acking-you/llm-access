@@ -24,6 +24,7 @@ function Membership({ view }: { view: PoolView }) {
     ["other", "其余", s.no_credit + s.no_model + s.restricted],
   ] as const;
   return <Panel title="账号分布" meta={s.candidates + " 个候选身份"} className="rp-members">
+    {!!s.credit_skipped_count && <p className="subtle">选池前已跳过 {s.credit_skipped_count} 个余额不足或未确认的账号，未向它们请求模型。</p>}
     <div className="rp-track" aria-hidden="true">
       {segments.map(([key,,count]) => count ? <span key={key} className={key} style={{ flex: count }} /> : null)}
     </div>

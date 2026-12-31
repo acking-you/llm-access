@@ -1909,7 +1909,13 @@ impl AdminKiroAccountStore for PostgresControlRepository {
                     cache_json = EXCLUDED.cache_json,
                     refreshed_at_ms = EXCLUDED.refreshed_at_ms,
                     expires_at_ms = EXCLUDED.expires_at_ms,
-                    last_error = EXCLUDED.last_error";
+                    last_error = EXCLUDED.last_error
+                WHERE (EXCLUDED.refreshed_at_ms >= llm_kiro_status_cache.refreshed_at_ms)
+                  AND (llm_kiro_status_cache.status <> 'quota_exhausted'
+                       OR EXCLUDED.status IN ('quota_exhausted', 'disabled')
+                       OR (EXCLUDED.status = 'ready'
+                           AND EXCLUDED.refreshed_at_ms > llm_kiro_status_cache.refreshed_at_ms
+                           AND jsonb_typeof(EXCLUDED.balance_json) = 'object'))";
         let params: &[&(dyn super::SqlxBindParam + Sync)] = &[
             &update.account_name,
             &update.cache.status,

@@ -220,7 +220,8 @@ const suspensionActions: Record<string, string> = {
 const exits: Record<string, string> = {
   route_hydration_failed: "账号加载失败", discovery_failed: "能力查询失败",
   model_not_listed: "目录缺少该模型，未发起推理", rate_limited: "上游限流",
-  quota_exhausted: "额度耗尽", local_rpm: "本地 RPM 达到上限", auth_refresh_failed: "凭据刷新失败",
+  quota_exhausted: "额度耗尽", kiro_no_funded_account: "没有余额高于保留线的可用账号",
+  local_rpm: "本地 RPM 达到上限", auth_refresh_failed: "凭据刷新失败",
   cooldown: "账号进入冷却", retry_next: "上游请求失败", next_layer: "转交下一层", fatal: "不可重试的错误",
   sol_validation_rejected: "Sol 在生成前拒绝输入，本次尝试未计入用量",
 };

@@ -7,7 +7,7 @@ use llm_access_core::{
 
 use super::{super::PostgresControlRepository, *};
 
-fn status(name: &str) -> AdminKiroStatusCacheUpdate {
+pub(super) fn status(name: &str) -> AdminKiroStatusCacheUpdate {
     AdminKiroStatusCacheUpdate {
         account_name: name.into(),
         balance: Some(AdminKiroBalanceView {

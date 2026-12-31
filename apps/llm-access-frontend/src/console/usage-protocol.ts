@@ -42,6 +42,19 @@ function label(row: JsonObject): { text: string; tone: Tone } {
 const string = (value: unknown) => typeof value === "string" ? value : "";
 const integer = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
+function reviewFailure(row: JsonObject, detail: JsonObject, count: number) {
+  const kiro = ["kiro_generate", "kiro_responses", "kiro_mcp"].includes(string(row.protocol));
+  if (!kiro) return "";
+  if (row.status_code === 402) return "账号额度耗尽";
+  // Older leaf receipts keep their classification on the parent attempt.
+  // Never infer INVALID_MODEL_ID from a generic HTTP 400.
+  const source = count === 1 && !row.upstream_error_class ? detail : row;
+  if (row.status_code !== 400 || !["classifier_model_unavailable", "review_model_unavailable"].includes(string(source.upstream_error_class))) return "";
+  const delay = integer(source.cooldown_ms);
+  const wait = delay && delay > 0 ? " · 冷却 " + Math.ceil(delay / 60000) + " 分钟" : "";
+  return "该账号不支持此审核模型 · INVALID_MODEL_ID" + wait;
+}
+
 // Empty means explicitly observed zero sends. Missing belongs to older Usage
 // records. Never infer a physical send from the client path or selected model.
 export function protocolTimeline(detail: JsonObject) {
@@ -60,6 +73,7 @@ export function protocolTimeline(detail: JsonObject) {
       elapsedMs: integer(row.elapsed_ms),
       managed: row.scope === "managed_hop" || row.scope === "managed_review",
       status: label(row),
+      reason: reviewFailure(row, detail, sends.length),
     };
   });
 }

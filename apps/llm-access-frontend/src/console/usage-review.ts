@@ -93,7 +93,7 @@ function contentCheck(source: JsonObject): Check | null {
       !["allow", "block"].includes(action) || (!decision.review_attempted && !decision.review_usage_event_id)) return {
     ...known, awaitingDecision: !failure && decision.review_completed !== false && decision.review_attempted !== false,
     label: failure ? "关键词命中 · 复核失败" : "关键词命中 · 未确认复核",
-    note: failure || "缺少有效的模型判定，不能据此认定违规", tone: "warning",
+    note: poolFailure[failure] || failure || "缺少有效的模型判定，不能据此认定违规", tone: "warning",
   };
   if (decision.review_policy_changed === true) return {
     ...known, label: "命中后策略已变更", note: "旧策略的结论未用于封禁", tone: "warning",
@@ -156,13 +156,20 @@ export function reviewReceipts(root: JsonObject) {
     if (!id || ids.has(id)) return [];
     ids.add(id);
     const label = row.kind === "content_review" ? "内容审核" : row.kind === "kiro_thinking_guard_review" ? "Thinking Guard" : "审核";
-    return [{ id, label, model: value(row.model), status: typeof row.status_code === "number" ? row.status_code : null }];
+    const reason = value(row.local_skip);
+    const skipped = reason && Array.isArray(row.protocol_attempts) && !row.protocol_attempts.length;
+    return [{ id, label, model: value(row.model), status: typeof row.status_code === "number" ? row.status_code : null,
+      ...(skipped ? { skipped: poolFailure[reason] ?? "本地跳过" } : {}),
+      ...(Array.isArray(row.protocol_attempts) && row.protocol_attempts.length ? { trace: row } : {}),
+    }];
   });
 }
 
 export const poolFailure: Record<string,string> = {
   review_pool_no_eligible_model: "暂无可用账号或模型",
   review_kiro_no_route: "没有可用路由",
+  review_kiro_no_funded_account: "没有已确认余额高于保留线的复审账号",
+  review_kiro_classifier_cooldown: "可用账号的原生复审模型都在冷却",
   review_kiro_timeout: "审核超时",
   review_kiro_account_unavailable: "账号繁忙或冷却",
   review_kiro_upstream_error: "上游调用失败",

@@ -195,6 +195,43 @@ fn merge_delta_does_not_drop_missing_accounts() {
 }
 
 #[test]
+fn credit_reserve_never_repopulates_a_small_pool_and_preserves_admission() {
+    let cache = ready_cache_with_kiro(&["paid", "floor", "zero", "failed"], 0.0);
+    let key = cache.authenticate("hash-1").expect("key");
+    cache.rcu_for_test(|snapshot| {
+        let rows = &mut snapshot.routing.kiro_accounts;
+        let mut floor = kiro_account("floor", 3.0);
+        floor.minimum_remaining_credits_before_block = 3.0;
+        rows.insert("floor".into(), floor);
+        let mut failed = kiro_account("failed", 0.0);
+        failed.cached_balance = None;
+        failed.cached_cache.as_mut().expect("cache").status = "error".into();
+        rows.insert("failed".into(), failed);
+    });
+    let empty = cache.resolve_kiro(&key);
+    assert_eq!(empty.timing.credit_skipped_count, 4);
+    assert!(empty.routes.is_empty());
+    let policy = empty
+        .admission_only
+        .expect("key policy for controlled fallback");
+    assert!(
+        policy.account_name.is_empty() && policy.auth_json.is_empty() && policy.proxy.is_none()
+    );
+    assert!(!policy.credit_allows_dispatch());
+    cache.rcu_for_test(|snapshot| {
+        snapshot
+            .routing
+            .kiro_accounts
+            .insert("paid".into(), kiro_account("paid", 4.0));
+    });
+    let one = cache.resolve_kiro(&key);
+    assert_eq!(one.timing.credit_skipped_count, 3);
+    assert_eq!(one.routes.len(), 1);
+    assert_eq!(one.routes[0].account_name, "paid");
+    assert!(one.admission_only.is_none());
+}
+
+#[test]
 fn quota_exhausted_survives_newer_account_row() {
     let cache = ready_cache_with_kiro(&["a"], 10.0);
     cache.apply_kiro_status(AdminKiroStatusCacheUpdate {

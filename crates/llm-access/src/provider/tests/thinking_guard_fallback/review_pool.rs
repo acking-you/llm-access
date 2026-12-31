@@ -47,6 +47,7 @@ enum Verdict {
     RejectOnce,
     RejectAlways,
     RejectParameter,
+    InvalidClassifierThenExhausted,
 }
 
 impl Peers {
@@ -103,6 +104,16 @@ impl Peers {
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
                 inputs.lock().expect("review input").push(body.to_string());
+                if matches!(verdict, Verdict::InvalidClassifierThenExhausted) {
+                    assert_eq!(model, "permission-classifier");
+                    if calls.lock().expect("calls").len() == 1 {
+                        return (StatusCode::BAD_REQUEST, Json(json!({
+                            "reason":"INVALID_MODEL_ID", "message":"Invalid model",
+                            "detail":"private-upstream-body"
+                        }))).into_response();
+                    }
+                    return (StatusCode::PAYMENT_REQUIRED, Json(json!({"message":"fixture"}))).into_response();
+                }
                 if matches!(path.as_str(), "/v1/responses" | "/generateAssistantResponse")
                     && (matches!(verdict, Verdict::RejectAlways | Verdict::RejectParameter)
                         || (matches!(verdict, Verdict::RejectOnce) && calls.lock().expect("calls").len() == 1))
@@ -251,6 +262,105 @@ async fn claude_access_catalog_respects_slots_rpm_cache_and_does_not_generate() 
         .commit();
     assert_eq!(check().await[0]["outcome"], "rpm");
     assert!(peers.calls.lock().expect("calls").is_empty());
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn native_credit_skip_is_enforced_before_selection_rotation_and_replay() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let peers = Peers::start(false, false, Verdict::InvalidClassifierThenExhausted).await;
+    let mut setup = setup().await;
+    setup.state.admin_config_store = Arc::new(StaticAdminConfigStore {
+        config: AdminRuntimeConfig {
+            kiro_review_key_id: Some("review-key".into()),
+            account_failure_retry_limit: 5,
+            kiro_thinking_guard_timeout_ms: 5000,
+            ..Default::default()
+        },
+    });
+    let mut routes = Vec::new();
+    for (name, credit) in [
+        ("a-cold", None),
+        ("b-empty", Some(0.0)),
+        ("c-low", Some(2.0)),
+        ("d-floor", Some(3.0)),
+        ("e-eligible", Some(10.0)),
+        ("f-eligible", Some(10.0)),
+    ] {
+        let mut route = static_kiro_route();
+        route.account_name = name.to_owned();
+        route.routing_identity = name.to_owned();
+        route.cached_balance = None;
+        route.cached_remaining_credits = credit;
+        if credit.is_none() {
+            route.cached_status = None;
+            route.cached_cache = None;
+        } else {
+            route.minimum_remaining_credits_before_block = 3.0;
+        }
+        routes.push(route);
+    }
+    let mut alias = routes.last().expect("funded").clone();
+    alias.account_name = "g-alias".into();
+    routes.push(alias);
+    setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
+        kiro_routes: routes,
+    });
+    for _ in 0..2 {
+        let response = invoke(&setup).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("local refusal");
+        assert_eq!(peers.calls.lock().expect("calls").len(), 2);
+    }
+    wait_for_usage_event_count(&setup.store, 4).await;
+    let events = setup.store.usage_events.lock().expect("events");
+    let leaves = events
+        .iter()
+        .filter(|event| event.key_id == "review-key")
+        .collect::<Vec<_>>();
+    assert_eq!(leaves.len(), 2);
+    let local: Value = serde_json::from_str(
+        leaves[1]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("local"),
+    )
+    .expect("local receipt");
+    assert_eq!(local["protocol_attempts"], json!([]));
+    assert_eq!(local["local_skip"], "review_kiro_classifier_cooldown");
+    assert!(leaves[1].account_name.is_none());
+    let raw = leaves[0]
+        .routing_diagnostics_json
+        .as_deref()
+        .expect("diagnostics");
+    assert!(!raw.contains("private-upstream-body"));
+    let detail: Value = serde_json::from_str(raw).expect("review diagnostics");
+    let steps = detail["review_kiro_attempts"].as_array().expect("calls");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["account_name"], "e-eligible");
+    assert_eq!(steps[0]["upstream_error_class"], "classifier_model_unavailable");
+    assert_eq!(steps[0]["cooldown_ms"], 180_000);
+    assert_eq!(steps[1]["account_name"], "f-eligible");
+    assert_eq!(steps[1]["upstream_error_class"], "kiro_quota_exhausted");
+    let receipts = events
+        .iter()
+        .filter(|e| e.key_id == "key-kiro-usage")
+        .find_map(|e| {
+            let data: Value = serde_json::from_str(e.routing_diagnostics_json.as_deref()?).ok()?;
+            data.pointer("/review_receipts/0/protocol_attempts")
+                .filter(|v| v.get(0).is_some())
+                .cloned()
+        })
+        .expect("parent receipts");
+    assert_eq!(receipts[0]["status_code"], 400);
+    assert_eq!(receipts[0]["upstream_error_class"], "classifier_model_unavailable");
+    assert_eq!(receipts[0]["cooldown_ms"], 180_000);
+    assert_eq!(receipts[1]["status_code"], 402);
+    assert_eq!(receipts[1]["upstream_error_class"], "kiro_quota_exhausted");
 }
 
 #[tokio::test]

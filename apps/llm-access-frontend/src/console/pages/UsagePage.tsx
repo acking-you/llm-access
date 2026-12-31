@@ -1325,10 +1325,15 @@ function ScreeningDetail({ diagnostics, onOpen }: { diagnostics: JsonObject; onO
       </div>)}
       {receipts.length > 0 && <details>
         <summary>{receipts.length} 条审核回执 · 已归入本次请求</summary>
-        {receipts.map(link => <div key={link.id} className="console-screening-check">
+        {receipts.map(link => <div key={link.id}>
+          <div className="console-screening-check">
           <span>{link.label}{link.model ? " · " + link.model : ""}</span>
-          {link.status != null && <Pill tone={link.status >= 400 ? "warning" : "neutral"}>HTTP {link.status}</Pill>}
+          {link.skipped ? <Pill tone="warning">本地跳过 · 未发送</Pill>
+            : link.status != null && <Pill tone={link.status >= 400 ? "warning" : "neutral"}>复审 HTTP {link.status}</Pill>}
           <button type="button" className="ghost" onClick={() => onOpen(link.id)}>查看回执</button>
+          </div>
+          {link.skipped && <p className="console-muted">{link.skipped}</p>}
+          {link.trace && <UsageProtocolTimeline diagnostics={{ ...link.trace, protocol_attempts_omitted: link.trace.earlier_sends }} />}
         </div>)}
       </details>}
     </div>

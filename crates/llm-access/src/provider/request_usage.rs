@@ -49,6 +49,16 @@ impl Receipts {
         self.push(id, json!({"id":id,"kind":kind,"status_code":status}));
     }
 
+    pub(super) fn add_local_skip(&self, id: &str, kind: &str, status: i64, reason: &'static str) {
+        self.push(
+            id,
+            json!({
+                "id": id, "kind": kind, "status_code": status,
+                "local_skip": reason, "protocol_attempts": [],
+            }),
+        );
+    }
+
     pub(super) fn add_kiro(
         &self,
         id: &str,

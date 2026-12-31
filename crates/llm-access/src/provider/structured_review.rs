@@ -820,6 +820,21 @@ pub(super) async fn record_synthetic_review_failure(
 ) {
     let Ok(key) = resolve_review_key(config, deps).await else { return };
     let receipts = super::request_usage::Receipts::capture();
+    let local_skip =
+        matches!(failure.kind, "review_kiro_no_funded_account" | "review_kiro_classifier_cooldown");
+    let mut diagnostics = json!({
+        "harness": llm_access_core::client_instructions::HarnessReport::internal(),
+        "special_request_type": kind.special_request_type(),
+        "request_owner_id": receipts.as_ref().map(|r| r.owner.as_str()),
+        "review_id": review_id,
+        "source_key_id": source_key_id,
+        "review_pool": failure.pool,
+        "review_failure_kind": failure.kind
+    });
+    if local_skip {
+        diagnostics["protocol_attempts"] = json!([]);
+        diagnostics["local_skip"] = json!(failure.kind);
+    }
     let event = UsageEvent {
         event_id: format!("llm-usage-{}", uuid::Uuid::new_v4()),
         created_at_ms: now_millis(),
@@ -833,18 +848,7 @@ pub(super) async fn record_synthetic_review_failure(
         model: Some(REVIEW_MODEL.to_string()),
         status_code: i64::from(status.as_u16()),
         request_body_bytes: Some(clamp_usize_to_i64(0)),
-        routing_diagnostics_json: Some(
-            json!({
-                "harness": llm_access_core::client_instructions::HarnessReport::internal(),
-                "special_request_type": kind.special_request_type(),
-                "request_owner_id":receipts.as_ref().map(|r|r.owner.as_str()),
-                "review_id": review_id,
-                "source_key_id": source_key_id,
-                "review_pool": failure.pool,
-                "review_failure_kind": failure.kind
-            })
-            .to_string(),
-        ),
+        routing_diagnostics_json: Some(diagnostics.to_string()),
         usage_missing: true,
         error_message: Some(failure.message.clone()),
         error_class: Some(failure.kind.to_string()),
@@ -861,8 +865,13 @@ pub(super) async fn record_synthetic_review_failure(
             error = %err,
             "failed to record synthetic structured-review usage"
         );
-    } else if let Some(book)=receipts{
-        book.add(&receipt_id,kind.special_request_type(),i64::from(status.as_u16()));
+    } else if let Some(book) = receipts {
+        let status = i64::from(status.as_u16());
+        if local_skip {
+            book.add_local_skip(&receipt_id, kind.special_request_type(), status, failure.kind);
+        } else {
+            book.add(&receipt_id, kind.special_request_type(), status);
+        }
     }
 }
 

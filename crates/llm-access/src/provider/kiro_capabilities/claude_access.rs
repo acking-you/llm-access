@@ -219,6 +219,9 @@ fn skip(disabled: bool, remaining: Option<f64>, status: Option<&str>) -> Option<
     if disabled {
         return Some(Skip::Disabled);
     }
+    if status == Some("quota_exhausted") {
+        return Some(Skip::Depleted);
+    }
     let Some(credits) = remaining.filter(|n| n.is_finite()) else {
         return Some(Skip::UnknownBalance);
     };
@@ -296,6 +299,8 @@ pub(crate) fn rows(
                 "ready" => "ready",
                 "disabled" => "disabled",
                 "loading" => "loading",
+                "quota_exhausted" => "quota_exhausted",
+                "degraded" => "degraded",
                 "error" => "error",
                 _ => "unknown",
             };

@@ -302,6 +302,9 @@ async fn call_attempt<P: DecisionPolicy>(
     let mut call_meta = client.seed.clone();
     call_meta.protocol_trace = Default::default();
     call_meta.kiro_classifier_request = true;
+    if let Some(pool) = client.pool {
+        call_meta.kiro_level_retries.track_quota(&pool.scheduler);
+    }
     // Record an in-flight call before awaiting it. Cancellation retains unknown
     // usage instead of silently dropping a possibly billable request.
     let index = usage.attempts.len();
@@ -371,6 +374,9 @@ async fn call_attempt<P: DecisionPolicy>(
         if !response.status().is_success() {
             let status = response.status();
             let headers = response.headers().clone();
+            if status == axum::http::StatusCode::PAYMENT_REQUIRED {
+                entry.upstream_error_class = Some("kiro_quota_exhausted");
+            }
             // Preserve terminal status and retry headers even when the error
             // body is interrupted. A failed 413 body must not trigger failover.
             entry.route_failure = Some(pool::classify_failure(
@@ -408,15 +414,15 @@ async fn call_attempt<P: DecisionPolicy>(
                 &String::from_utf8_lossy(&bytes),
                 client.route.rate_limit_cooldown_seconds,
             ));
-            if !matches!(client.target, Target::Auxiliary)
-                && status == axum::http::StatusCode::BAD_REQUEST
+            if status == axum::http::StatusCode::BAD_REQUEST
                 && super::errors::transient_invalid_model_cooldown(&String::from_utf8_lossy(&bytes))
                     .is_some()
             {
                 // This account cannot serve the internal model. Try another
                 // eligible account without cooling its ordinary Kiro traffic.
                 entry.route_failure = Some(super::kiro_error::KiroRouteFailureKind::RetryNext);
-                super::kiro_capabilities::reject_model(client.route,client.target.model());
+                let cooldown = super::kiro_capabilities::reject_model(client.route, client.target.model());
+                entry.cooldown_ms = Some(cooldown.as_millis() as u64);
                 super::claude_access::observe_rejection(client.route, client.route_store, client.target.model()).await;
                 entry.upstream_error_class = Some(if matches!(client.target, Target::Pool { .. }) { "review_model_unavailable" } else { "classifier_model_unavailable" });
             }
@@ -549,6 +555,9 @@ async fn call_attempt<P: DecisionPolicy>(
     // A later transport failure must not discard an observed refusal or other
     // terminal decision failure and turn it into account failover.
     let result = failure.map_or(result, Err);
+    if result.is_ok() && client.target.model() == MODEL {
+        super::kiro_capabilities::confirm_classifier(client.route, started);
+    }
     if matches!(result, Err(DecisionError::Timeout)) {
         call_meta.protocol_trace.timed_out();
     }

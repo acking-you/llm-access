@@ -208,6 +208,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             timing.total_ms = elapsed_ms(total_started);
             return Ok(KiroRouteResolveReport {
                 routes: Vec::new(),
+                admission_only: None,
                 timing,
             });
         };
@@ -215,6 +216,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             timing.total_ms = elapsed_ms(total_started);
             return Ok(KiroRouteResolveReport {
                 routes: Vec::new(),
+                admission_only: None,
                 timing,
             });
         }
@@ -228,7 +230,7 @@ impl ProviderRouteStore for PostgresControlRepository {
             .await?;
         let filter_started = Instant::now();
         let mut routes = Vec::new();
-        let mut fallback_routes = Vec::new();
+        let mut credit_filtered = None;
         let build_route = |view: crate::request_cache::CachedKiroAccountView| ProviderKiroRoute {
             account_name: view.account_name,
             account_group_id_at_event: account_group_id_at_event.clone(),
@@ -294,7 +296,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 continue;
             }
             if let Some(cache_view) = &view.cached_cache {
-                if matches!(cache_view.status.as_str(), "disabled" | "quota_exhausted") {
+                if cache_view.status == "disabled" {
                     continue;
                 }
             }
@@ -306,22 +308,23 @@ impl ProviderRouteStore for PostgresControlRepository {
             ) {
                 continue;
             }
-            if view.cached_balance.as_ref().is_some_and(|balance| {
-                balance.remaining <= 0.0
-                    || balance.remaining <= view.minimum_remaining_credits_before_block
-            }) {
-                fallback_routes.push(build_route(view));
+            if !core_store::kiro_credit_allows_dispatch(
+                view.cached_cache.as_ref().map(|cache| cache.status.as_str()),
+                view.cached_balance.as_ref().map(|balance| balance.remaining),
+                view.minimum_remaining_credits_before_block,
+            ) {
+                timing.credit_skipped_count += 1;
+                credit_filtered = Some(view);
                 continue;
             }
             routes.push(build_route(view));
-        }
-        if routes.len() < 2 {
-            routes.extend(fallback_routes);
         }
         timing.filter_build_ms = elapsed_ms(filter_started);
         timing.candidate_count = routes.len() as u64;
         timing.total_ms = elapsed_ms(total_started);
         Ok(KiroRouteResolveReport {
+            admission_only: credit_filtered.filter(|_| routes.is_empty())
+                .map(|view| build_route(view).into_admission_policy()),
             routes,
             timing,
         })
@@ -683,7 +686,7 @@ impl ProviderRouteStore for PostgresControlRepository {
                 status: "quota_exhausted".to_string(),
                 refresh_interval_seconds,
                 last_checked_at: Some(checked_at_ms),
-                last_success_at: Some(checked_at_ms),
+                last_success_at: None,
                 error_message: Some(error_message.to_string()),
             },
             refreshed_at_ms: checked_at_ms,

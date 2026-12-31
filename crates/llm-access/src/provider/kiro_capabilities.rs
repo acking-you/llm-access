@@ -387,6 +387,9 @@ struct CatalogState {
     listing: claude_access::Listing,
     // Runtime rejections override even a recently advertised model.
     rejected: HashMap<String, Instant>,
+    // This internal model is absent from public directories. Only explicit
+    // INVALID_MODEL_ID responses can establish or extend its cooldown.
+    classifier_rejection: Option<(Instant, Duration)>,
 }
 
 impl CatalogState {
@@ -430,17 +433,18 @@ impl CatalogState {
     }
 
     fn availability(&self, model: &str, now: Instant) -> Option<bool> {
+        if model == super::kiro_decision::MODEL {
+            return self
+                .classifier_rejection
+                .filter(|(at, delay)| now.saturating_duration_since(*at) < *delay)
+                .map(|_| false);
+        }
         if self
             .rejected
             .get(model)
             .is_some_and(|at| now.duration_since(*at) < MODEL_COOLDOWN)
         {
             return Some(false);
-        }
-        // The internal classifier is never advertised in the public model
-        // picker.
-        if model == super::kiro_decision::MODEL {
-            return None;
         }
         let (at, catalog) = self.snapshot.as_ref()?;
         let listed = catalog.models.iter().any(|item| item.model_id == model);
@@ -453,7 +457,23 @@ impl CatalogState {
         (now.duration_since(*at) < ttl).then_some(listed)
     }
 
-    fn reject(&mut self, model: &str, now: Instant) {
+    fn reject(&mut self, model: &str, now: Instant) -> Duration {
+        if model == super::kiro_decision::MODEL {
+            let mut backoff = MODEL_COOLDOWN;
+            if let Some((at, delay)) = self.classifier_rejection {
+                let age = now.saturating_duration_since(at);
+                // Concurrent responses from one probe window count once.
+                if age < delay {
+                    return delay - age;
+                }
+                if age < Duration::from_secs(7200) {
+                    backoff =
+                        (delay * 2).clamp(Duration::from_secs(900), Duration::from_secs(3600));
+                }
+            }
+            self.classifier_rejection = Some((now, backoff));
+            return backoff;
+        }
         self.rejected
             .retain(|_, at| now.duration_since(*at) < MODEL_COOLDOWN);
         self.rejected.entry(model.to_owned()).or_insert(now);
@@ -461,6 +481,16 @@ impl CatalogState {
         // positive directory would otherwise still be fresh.
         if let Some((_, catalog)) = &mut self.snapshot {
             catalog.models.retain(|item| item.model_id != model);
+        }
+        MODEL_COOLDOWN
+    }
+
+    fn confirm_classifier(&mut self, started: Instant) {
+        if self
+            .classifier_rejection
+            .is_some_and(|(at, _)| at <= started)
+        {
+            self.classifier_rejection = None;
         }
     }
 }
@@ -523,8 +553,16 @@ pub(super) fn model_available(route: &ProviderKiroRoute, model: &str) -> Option<
     state.availability(model, Instant::now())
 }
 
-pub(super) fn reject_model(route: &ProviderKiroRoute, model: &str) {
+pub(super) fn confirm_classifier(route: &ProviderKiroRoute, started: Instant) {
     catalog_entry(route)
+        .state
+        .lock()
+        .expect("catalog state")
+        .confirm_classifier(started);
+}
+
+pub(super) fn reject_model(route: &ProviderKiroRoute, model: &str) -> Duration {
+    let cooldown = catalog_entry(route)
         .state
         .lock()
         .expect("catalog state")
@@ -533,6 +571,7 @@ pub(super) fn reject_model(route: &ProviderKiroRoute, model: &str) {
         .lock()
         .expect("capability cache")
         .remove(&format!("{}\0{model}", catalog_key(route)));
+    cooldown
 }
 
 /// Discovery outside normal dispatch must share the exact same identity
@@ -618,9 +657,11 @@ async fn resolve_catalog(
     let mut state = entry.state.lock().expect("catalog state");
     let now = Instant::now();
     state.publish(now, &catalog);
-    if let Some(model) =
-        target.filter(|id| !state.daily && !catalog.models.iter().any(|item| item.model_id == *id))
-    {
+    if let Some(model) = target.filter(|id| {
+        *id != super::kiro_decision::MODEL
+            && !state.daily
+            && !catalog.models.iter().any(|item| item.model_id == *id)
+    }) {
         state.reject(model, now);
     }
     Ok(Some(catalog))
@@ -1768,6 +1809,36 @@ mod stable_catalog_tests {
             state.availability("other", now + super::claude_access::rotation::INVENTORY_TTL),
             None
         );
+    }
+
+    #[test]
+    fn classifier_rejection_is_isolated_and_backs_off_until_success() {
+        let model = crate::provider::kiro_decision::MODEL;
+        let now = Instant::now();
+        let mut state = CatalogState::default();
+        let catalog = serde_json::from_value(serde_json::json!({
+            "models":[{"modelId":"claude-sonnet-4"}]
+        }))
+        .expect("catalog");
+        state.publish(now, &catalog);
+        assert_eq!(state.availability(model, now), None);
+        assert_eq!(state.reject(model, now), Duration::from_secs(180));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(state.reject(model, later), Duration::from_secs(179));
+        assert_eq!(state.availability("claude-sonnet-4", later), Some(true));
+        assert_eq!(state.availability(model, later), Some(false));
+        let mut at = now + Duration::from_secs(180);
+        for delay in [900, 1800, 3600, 3600] {
+            assert_eq!(state.availability(model, at), None);
+            assert_eq!(state.reject(model, at), Duration::from_secs(delay));
+            state.publish(at, &catalog);
+            state.confirm_classifier(later);
+            at += Duration::from_secs(delay);
+            assert_eq!(state.availability(model, at - Duration::from_millis(1)), Some(false));
+        }
+        state.confirm_classifier(at);
+        assert_eq!(state.reject(model, at), super::MODEL_COOLDOWN);
+        assert_eq!(state.reject(model, at + Duration::from_secs(7201)), super::MODEL_COOLDOWN);
     }
 
     #[test]

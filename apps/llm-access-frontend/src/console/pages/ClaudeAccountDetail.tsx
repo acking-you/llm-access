@@ -95,7 +95,7 @@ function AccountHistory({ row }: { row: AccountView }) {
 }
 
 const conditions = { available: "可用", consent: "待授权", cooldown: "模型冷却" };
-const cacheLabels: Record<string, string> = { ready: "正常", loading: "读取中", error: "异常", disabled: "已停用", unknown: "未知" };
+const cacheLabels: Record<string, string> = { ready: "正常", loading: "读取中", error: "异常", disabled: "已停用", unknown: "未知", quota_exhausted: "上游 402 · 额度耗尽", degraded: "刷新失败，沿用上次余额" };
 
 export function AccountDetail({ row, now, close, check, busy, history }: {
   row: AccountView; now: number; close: () => void; check: () => void; busy: boolean; history: boolean;
