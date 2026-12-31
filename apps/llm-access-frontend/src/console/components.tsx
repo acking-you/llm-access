@@ -431,8 +431,14 @@ function dataCount(value: JsonValue): number {
   return isObject(value) ? Object.keys(value).length : 0;
 }
 
-function VisualScalar(props: { value: JsonValue }) {
+function VisualScalar(props: { value: JsonValue; field?: string }) {
   if (props.value === null) return <span className="console-data-empty">未设置</span>;
+  if (typeof props.value === "boolean" && props.field === "model_confirmed") {
+    return <Pill tone={props.value ? "success" : "warning"}>{props.value ? "已确认" : "未确认"}</Pill>;
+  }
+  if (typeof props.value === "boolean" && props.field === "ok") {
+    return <Pill tone={props.value ? "success" : "warning"}>{props.value ? "成功" : "失败"}</Pill>;
+  }
   if (typeof props.value === "boolean") return <Pill tone={props.value ? "success" : "neutral"}>{props.value ? "已开启" : "已关闭"}</Pill>;
   if (typeof props.value === "number") return <strong className="mono tabular">{props.value.toLocaleString("zh-CN", { maximumFractionDigits: 6 })}</strong>;
   const value = typeof props.value === "string" ? props.value : JSON.stringify(props.value);
@@ -455,7 +461,7 @@ function VisualData(props: { value: JsonValue; depth: number }) {
           return (
             <div className="console-data-row" key={key}>
               <span>{Array.isArray(props.value) ? `项目 ${key}` : fieldLabel(key)}</span>
-              <VisualScalar value={value} />
+              <VisualScalar value={value} field={key} />
             </div>
           );
         }
@@ -607,6 +613,8 @@ export function TypedActionDialog(props: {
 
 function fieldLabel(key: string): string {
   const labels: Record<string, string> = {
+    ok: "操作结果",
+    model_confirmed: "模型核对",
     name: "名称",
     status: "状态",
     mode: "检查模式",

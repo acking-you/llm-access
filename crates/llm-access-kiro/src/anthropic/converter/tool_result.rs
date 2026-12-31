@@ -132,6 +132,6 @@ pub(crate) fn parse_stringified_tool_result_content(
 fn looks_like_tool_result_content_block(value: &serde_json::Value) -> bool {
     matches!(
         value.get("type").and_then(serde_json::Value::as_str),
-        Some("text" | "image" | "document")
+        Some("text" | "image" | "document" | "image_url" | "input_image")
     )
 }

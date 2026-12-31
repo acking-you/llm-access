@@ -93,6 +93,24 @@ host it records both names. Only allowlisted labels enter this receipt.
 These are self-reported hints. Even a familiar name leaves an unrecognized
 tool set in the unknown filter with no harness optimization.
 
+The gateway also compares declared parameter names with known tool profiles.
+It accepts one leading Responses Lite developer catalog. Duplicate catalogs,
+conflicting schemas and mixed families stay unmodified. Plugin names alone
+cannot select a template. Only direct tools count toward shape coverage.
+Matching requires the core fields and at least 80% intersection over union
+across the known fields and the fields present. A unique profile must match
+at least three tools including a distinctive one. It must cover at least half
+the direct tools or have four matches with three or more shared parameters.
+This allows a large plugin catalog without trusting generic file operations.
+
+`tool_shape` records a corroborated match. `tool_signature` records an existing
+positive signature without that additional confirmation. `schema_conflict`
+means a known name was used with incompatible parameters. The optional
+`shape` object contains the leading family and counts for matches, strong
+matches, tools considered and the next score. An inconclusive score can
+explain an unknown source without enabling an optimization. Historical
+records have no such counters. No schema or header text is stored.
+
 A recognized profile uses a common, versioned template for the first
 substantive system text. No prompt match or product header is required.
 The gateway records the requested model from the original request before

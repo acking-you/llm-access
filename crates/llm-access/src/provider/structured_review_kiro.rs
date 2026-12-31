@@ -253,7 +253,10 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
             None,
             KiroSelectionPolicy {
                 low_load: true,
-                rpm: input.pool_policy.as_ref().map(|_| input.deps.rpm_limiter.as_ref()),
+                rpm: super::kiro_dispatch::dispatch_rpm(
+                    &input.deps.rpm_limiter,
+                    input.pool_policy.is_none(),
+                ),
                 session_counts: None,
                 session: None,
             },
@@ -303,6 +306,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
     let meta = ProviderUsageMetadata::synthetic_request("POST", "/internal/kiro-review")
         .with_request_activity(input.deps.request_activity.clone(), &key.key_id);
     let pool = kiro_decision::pool::DecisionPool {
+        rpm: input.deps.rpm_limiter.clone(),
         routes,
         scheduler: input.deps.kiro_request_scheduler.clone(),
         ranker: input.deps.kiro_latency_ranker.clone(),

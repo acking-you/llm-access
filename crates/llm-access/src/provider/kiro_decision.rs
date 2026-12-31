@@ -117,8 +117,8 @@ pub(super) struct AttemptUsage {
 /// and endpoint policies.
 #[derive(Clone, Copy)]
 pub(super) enum Target<'a> {
-    Auxiliary,
-    Classifier,
+    Auxiliary(Option<&'a super::RpmLimiter>),
+    Classifier(Option<&'a super::RpmLimiter>),
     Pool {
         model: &'a str,
         policy: &'a llm_access_core::store::kiro_review::Policy,
@@ -141,7 +141,7 @@ impl<'a> Target<'a> {
             Self::Pool {
                 rpm, ..
             } => Some(rpm),
-            _ => None,
+            Self::Auxiliary(rpm) | Self::Classifier(rpm) => rpm,
         }
     }
 }
@@ -171,11 +171,19 @@ impl<'a> DecisionClient<'a> {
             route_store,
             seed,
             pool: None,
-            target: Target::Auxiliary,
+            target: Target::Auxiliary(None),
         }
     }
 
     pub(super) fn with_pool(mut self, pool: &'a pool::DecisionPool) -> Self {
+        let rpm = super::kiro_dispatch::dispatch_rpm(&pool.rpm, true);
+        self.target = match self.target {
+            Target::Auxiliary(_) => Target::Auxiliary(rpm),
+            Target::Classifier(_) => Target::Classifier(rpm),
+            target @ Target::Pool {
+                ..
+            } => target,
+        };
         self.pool = Some(pool);
         self
     }
@@ -183,7 +191,7 @@ impl<'a> DecisionClient<'a> {
     /// Structured reviews require the native decision endpoint even when a
     /// general-model feature flag selects the Responses API.
     pub(super) fn with_native_transport(mut self) -> Self {
-        self.target = Target::Classifier;
+        self.target = Target::Classifier(self.target.rpm());
         self
     }
 
@@ -257,6 +265,20 @@ async fn call<P: DecisionPolicy>(
             || entry.upstream_called != Some(true)
             || !entry.retry_same_account
         {
+            return result;
+        }
+        if client.target.rpm().is_some_and(|rpm| {
+            rpm.snapshot(
+                &super::kiro_dispatch::kiro_rpm_scope(&client.route.routing_identity),
+                client.route.account_request_rpm_limit,
+                std::time::Instant::now(),
+            )
+            .retry_after_ms
+                > 0
+        }) {
+            // Preserve the original upstream failure. There is no point
+            // sleeping for a retry this identity cannot currently admit.
+            entry.retry_same_account = false;
             return result;
         }
         let delay = entry
@@ -339,7 +361,7 @@ async fn call_attempt<P: DecisionPolicy>(
     let entry = &mut usage.attempts[index];
     let mut failure = None;
     let result = tokio::time::timeout_at(attempt.deadline, async {
-        let (protocol, response) = call_kiro_classifier_once(
+        let (protocol, mut response) = call_kiro_classifier_once(
             client.route,
             client.route_store,
             body,
@@ -438,6 +460,7 @@ async fn call_attempt<P: DecisionPolicy>(
             uncached_input_tokens: estimated_input,
             ..TokenUsage::default()
         });
+        let mut observer = response.extensions_mut().remove::<super::upstream_protocol::ModelObserver>();
         let mut stream = response.bytes_stream();
         let mut decoder = llm_access_kiro::inference::Decoder::new(protocol);
         let mut text = String::new();
@@ -455,6 +478,9 @@ async fn call_attempt<P: DecisionPolicy>(
                 },
                 None => decoder.finish().map_err(|_| DecisionError::Truncated)?,
             };
+            if let Some(observer) = &mut observer {
+                observer.observe(&decoder, &events);
+            }
             for event in events {
                 if let Some(runtime) =
                     llm_access_kiro::anthropic::stream::KiroRuntimeFailure::from_event(&event)
@@ -534,7 +560,11 @@ async fn call_attempt<P: DecisionPolicy>(
                     } => {
                         failure.get_or_insert(DecisionError::Upstream);
                     },
-                    Event::ToolUse(_) | Event::ToolResult(_) => {
+                    Event::PendingTool {
+                        ..
+                    }
+                    | Event::ToolUse(_)
+                    | Event::ToolResult(_) => {
                         failure = Some(DecisionError::UnexpectedTool);
                     },
                     _ => {},

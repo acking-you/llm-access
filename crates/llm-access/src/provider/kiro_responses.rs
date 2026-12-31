@@ -52,10 +52,13 @@ fn charge(remaining: &mut Option<usize>, bytes: usize, events: &[Event]) -> anyh
 }
 
 fn decode_events(
-    response: reqwest::Response,
+    mut response: reqwest::Response,
     protocol: Protocol,
     mut remaining: Option<usize>,
 ) -> EventStream {
+    let mut observer = response
+        .extensions_mut()
+        .remove::<super::upstream_protocol::ModelObserver>();
     let mut chunks = response.bytes_stream();
     async_stream::try_stream! {
         let mut decoder = Decoder::new(protocol);
@@ -63,12 +66,18 @@ fn decode_events(
             let chunk = chunk?;
             charge(&mut remaining, chunk.len(), &[])?;
             let batch = decoder.push(&chunk)?;
+            if let Some(observer) = &mut observer {
+                observer.observe(&decoder, &batch);
+            }
             charge(&mut remaining, 0, &batch)?;
             if !batch.is_empty() {
                 yield batch;
             }
         }
         let tail = decoder.finish()?;
+        if let Some(observer) = &mut observer {
+            observer.observe(&decoder, &tail);
+        }
         charge(&mut remaining, 0, &tail)?;
         if !tail.is_empty() {
             yield tail;

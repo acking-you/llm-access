@@ -496,6 +496,65 @@ fn kiro_probe_eventstream_error_message_prefers_stream_errors() {
 }
 
 #[test]
+fn kiro_probe_checks_generate_evidence_without_trusting_prose() {
+    use llm_access_kiro::{canonical::Protocol::Generate, parser::frame::encode_json_frame};
+    use serde_json::json;
+    let model = "claude-opus-5-6";
+    let mut native = Vec::new();
+    assert!(verify_kiro_probe(Generate, &native, model).is_err());
+    encode_json_frame(
+        &mut native,
+        "event",
+        ":event-type",
+        "assistantResponseEvent",
+        &json!({"content":"claimed model claude-sonnet-5-6", "modelId":"claude-opus-5.6"}),
+    );
+    assert_eq!(verify_kiro_probe(Generate, &native, model), Ok(true));
+    assert!(verify_kiro_probe(Generate, &native, "claude-sonnet-5-6").is_err());
+    encode_json_frame(
+        &mut native,
+        "event",
+        ":event-type",
+        "throttlingError",
+        &json!({"message":"busy"}),
+    );
+    assert!(verify_kiro_probe(Generate, &native, model)
+        .expect_err("runtime error")
+        .contains("busy"));
+}
+
+#[test]
+fn kiro_probe_requires_nonempty_completed_responses_and_detects_model_substitution() {
+    use llm_access_kiro::canonical::Protocol::Responses;
+    use serde_json::json;
+    let model = "gpt-5.6-sol";
+    let mut response = json!({"type":"response.completed","response":{"output":[
+        {"type":"message","content":[{"type":"output_text","text":"OK"}]}
+    ]}});
+    let probe = |event: &serde_json::Value| {
+        verify_kiro_probe(Responses, format!("data: {event}").as_bytes(), model)
+    };
+    assert_eq!(probe(&response), Ok(false));
+    response["response"]["model"] = json!(model);
+    assert_eq!(probe(&response), Ok(true));
+    let created = json!({"type":"response.created","response":{"model":"gpt-5.6"}});
+    let stream = format!("data: {created}\n\ndata: {response}\n");
+    assert!(verify_kiro_probe(Responses, stream.as_bytes(), model).is_err());
+    response["response"]["model"] = json!("gpt-5.6");
+    assert!(probe(&response)
+        .expect_err("different version")
+        .contains("different model"));
+    response["response"]["model"] = json!(model);
+    response["type"] = json!("response.incomplete");
+    assert!(probe(&response).is_err());
+    response["type"] = json!("response.completed");
+    response["response"]["output"][0]["content"][0] = json!({"type":"refusal","refusal":"sorry"});
+    assert!(probe(&response).is_err());
+    response["response"]["output"] = json!([]);
+    assert!(probe(&response).is_err());
+}
+
+#[test]
 fn normalize_key_patch_accepts_partial_kiro_cache_policy_override() {
     let mut request = empty_key_patch_request();
     request.kiro_cache_policy_override_json = Some(Some(

@@ -723,6 +723,35 @@ mod tests {
     }
 
     #[test]
+    fn session_hooks_after_a_reply_do_not_rewrite_the_original_system_prefix() {
+        let user = |role: &str, text: &str| AnthropicMessage {
+            role: role.into(),
+            content: serde_json::json!(text),
+        };
+        let mut req = base_request(vec![
+            user("system", "SessionStart hook additional context: initial"),
+            user("user", "question"),
+        ]);
+        let initial = normalize_request(&req).expect("first turn");
+        req.messages.extend([
+            user("assistant", "answer"),
+            user("system", "SessionStart hook additional context: changed"),
+            user("user", "follow up"),
+        ]);
+        let next = normalize_request(&req).expect("follow up");
+        assert_eq!(
+            serde_json::json!(initial.request.system),
+            serde_json::json!(next.request.system)
+        );
+        assert_eq!(next.request.messages[1].role, "assistant");
+        assert_eq!(
+            next.request.messages[2].content,
+            "<system_context>\nSessionStart hook additional context: changed\n</system_context>"
+        );
+        assert_eq!(next.request.messages[3].content, "follow up");
+    }
+
+    #[test]
     fn normalize_request_filters_dynamic_system_noise_for_cache_stability() {
         let mut req = base_request(vec![
             AnthropicMessage {
@@ -3234,6 +3263,59 @@ mod tests {
                 assert_eq!(message.assistant_response_message.content, "No response requested.");
             },
             other => panic!("expected only assistant history message to remain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn orphan_results_cannot_claim_a_new_tool_alias() {
+        use serde_json::json;
+        for (original, orphan) in [("step:1", "step_1"), ("run", "run__sfdup2")] {
+            let message = |role: &str, content| AnthropicMessage {
+                role: role.into(),
+                content,
+            };
+            let call = || {
+                message(
+                    "assistant",
+                    json!([
+                        {"type":"tool_use","id":original,"name":"inspect","input":{}}
+                    ]),
+                )
+            };
+            let mut messages = vec![message("user", json!("inspect"))];
+            if original == "run" {
+                messages.extend([
+                    call(),
+                    message(
+                        "user",
+                        json!([
+                            {"type":"tool_result","tool_use_id":original,"content":"first"}
+                        ]),
+                    ),
+                ]);
+            }
+            messages.extend([call(), message("user", json!([
+                {"type":"tool_result","tool_use_id":orphan,"content":"unrelated"},
+                {"type":"tool_result","tool_use_id":original,"content":"actual","is_error":true}
+            ]))]);
+            let request = base_request(messages);
+            let result = convert_request(&request).expect("paired history");
+            let current = &result.conversation_state.current_message.user_input_message;
+            let [output] = current.user_input_message_context.tool_results.as_slice() else {
+                panic!("one reply per call");
+            };
+            assert_eq!(output.content[0]["text"], "actual");
+            assert_eq!(output.status.as_deref(), Some("error"));
+            assert_ne!(output.tool_use_id, orphan);
+            let Some(Message::Assistant(message)) = result.conversation_state.history.last() else {
+                panic!("paired call");
+            };
+            let calls = message
+                .assistant_response_message
+                .tool_uses
+                .as_ref()
+                .expect("tool");
+            assert_eq!(calls[0].tool_use_id, output.tool_use_id);
         }
     }
 

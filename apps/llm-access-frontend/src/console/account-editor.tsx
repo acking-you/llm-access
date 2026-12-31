@@ -271,7 +271,13 @@ export function AccountEditor(props: AccountEditorProps) {
       const result = await gatewayApi.mutate(path, method, body);
       setActionResult(result);
       updateAccount(result, fallbackPatch);
-      setSuccess(`${label}已完成。`);
+      if (path.endsWith("/probe-model")) {
+        const confirmed = result.model_confirmed === true;
+        setSuccessTone(confirmed ? "success" : "warning");
+        setSuccess(confirmed ? "上游返回了正文，模型标识与请求一致。" : "上游返回了正文，但未确认实际模型。");
+      } else {
+        setSuccess(`${label}已完成。`);
+      }
       await props.onReload();
       return true;
     } catch (mutationError) {

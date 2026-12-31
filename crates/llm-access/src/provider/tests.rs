@@ -94,6 +94,30 @@ impl super::KiroRemoteMediaFetcher for StaticRemoteMediaFetcher {
 }
 
 #[tokio::test]
+async fn kiro_remote_image_aliases_cannot_widen_network_resolution() {
+    let alias = json!({"type":"image_url","image_url":{"url":"https://example.test/asset"}});
+    let mut payload=serde_json::from_value::<llm_access_kiro::anthropic::types::MessagesRequest>(json!({
+        "model":"claude-sonnet-4-6","max_tokens":64,
+        "messages":[{"role":"user","content":[alias,{"type":"tool_result","tool_use_id":"s","content":[alias]}]}]
+    })).expect("fixture");
+    super::kiro_media::normalize_network_image_aliases(&mut payload);
+    let mut disabled = payload.clone();
+    assert_eq!(super::strip_kiro_remote_media_sources(&mut disabled).len(), 1);
+    assert_eq!(disabled.messages[0].content[0]["content"][0], alias);
+    super::resolve_kiro_remote_media_sources_with_fetcher(
+        &mut payload,
+        &StaticRemoteMediaFetcher {
+            media_type: "image/png",
+            bytes: SAMPLE_PNG_BYTES,
+        },
+    )
+    .await
+    .expect("mock fetch");
+    assert_eq!(payload.messages[0].content[0]["source"]["type"], "base64");
+    assert_eq!(payload.messages[0].content[1]["content"][0], alias);
+}
+
+#[tokio::test]
 async fn kiro_remote_media_resolver_rewrites_url_image_sources() {
     let mut payload = serde_json::from_value::<llm_access_kiro::anthropic::types::MessagesRequest>(
             json!({
@@ -576,6 +600,13 @@ struct StaticKiroWithAnthropicRouteStore {
 }
 
 impl llm_access_core::store::native::ProviderRouteStore for StaticKiroWithAnthropicRouteStore {
+    async fn resolve_kiro_account_route(
+        &self,
+        account_name: &str,
+    ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+        Ok((self.kiro_route.account_name == account_name).then(|| self.kiro_route.clone()))
+    }
+
     async fn resolve_kiro_route(
         &self,
         _key: &AuthenticatedKey,
@@ -5000,7 +5031,9 @@ async fn kiro_mcp_headers_match_streaming_client_middleware_without_chat_only_he
     .await;
     let response = super::call_kiro_mcp_for_route(
         &route,
-        empty_route_store().as_ref(),
+        &StaticRouteStore {
+            kiro_route: route.clone(),
+        },
         &super::RpmLimiter::default(),
         &request_body,
         &mut usage_meta,

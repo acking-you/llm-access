@@ -28,6 +28,9 @@ export function UsageProtocolTimeline({ diagnostics, showMissing = false }: { di
         <div className="usage-protocol-target">
           {call.account && <span>{call.account}</span>}
           {call.model && <code>{call.model}</code>}
+          {call.receipt && <span className={call.receipt.warning ? "usage-protocol-reason" : "console-muted"}>
+            {call.receipt.text}
+          </span>}
           {call.reason && <span className="usage-protocol-reason">{call.reason}</span>}
         </div>
         <div className="usage-protocol-result">

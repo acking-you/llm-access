@@ -27,6 +27,53 @@ fn decoded(block: &Value) -> DynamicImage {
 }
 
 #[test]
+fn inline_image_aliases_apply_only_to_matched_protocol_parts() {
+    let image = encoded_image(8, 8, ImageFormat::Png);
+    let url = format!(
+        "data:IMAGE/PNG;charset=utf-8;base64,{}",
+        image["source"]["data"].as_str().expect("image")
+    );
+    let alias = json!({"type":"image_url","image_url":{"url":url}});
+    let inner = json!([{"type":"input_image","image_url":url}]);
+    for content in [inner.clone(), json!(inner.to_string())] {
+        let mut original = request(json!([alias]));
+        original.messages.push(Message {
+            role: "assistant".into(),
+            content: json!([
+                {"type":"tool_use","id":"result","name":"view","input":{"data":alias}}
+            ]),
+        });
+        original.messages.push(Message{role:"user".into(),content:json!([
+            {"type":"tool_result","tool_use_id":"orphan","content":[{"type":"image_url","image_url":"invalid"}]},
+            {"type":"tool_result","tool_use_id":"result","content":content},
+        ])});
+        let normalized = normalize_request(&original).expect("inline media");
+        assert_eq!(normalized.image_preprocessing.image_count, 2);
+        assert_eq!(original.messages[0].content[0], alias);
+        assert_eq!(normalized.request.messages[0].content[0], image);
+        assert_eq!(normalized.request.messages[1].content[0]["input"]["data"], alias);
+        let result = &normalized.request.messages[2].content[1]["content"];
+        let parsed = result
+            .as_str()
+            .map(|s| serde_json::from_str::<Value>(s).expect("blocks"));
+        assert_eq!(parsed.as_ref().unwrap_or(result)[0], image);
+    }
+}
+
+#[test]
+fn malformed_inline_sources_do_not_become_plain_text_or_remote_fetches() {
+    for url in [
+        "data:image/png;notbase64,YQ==",
+        "data:text/html;base64,YQ==",
+        "https://example.test/private",
+        "data:image/png;base64,",
+    ] {
+        let mut req = request(json!([{"type":"image_url","image_url":url}]));
+        assert!(normalize_images(&mut req).is_err());
+    }
+}
+
+#[test]
 fn preserves_small_images_byte_for_byte_and_only_resizes_above_the_boundary() {
     let small = encoded_image(2000, 10, ImageFormat::Png);
     let large = encoded_image(2001, 10, ImageFormat::Png);

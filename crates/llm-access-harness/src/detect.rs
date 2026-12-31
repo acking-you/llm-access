@@ -29,6 +29,7 @@ impl DetectedHarness {
 
 pub(super) struct Tool<'a> {
     pub name: String,
+    pub direct: bool,
     pub description: Option<&'a str>,
     pub custom: bool,
     pub format: String,
@@ -262,20 +263,13 @@ pub(super) fn identify(client_tools: &[Tool<'_>]) -> Result<DetectedHarness, &'s
                     | "js_repl"
                     | "js_repl_reset"
             )
-            || name.starts_with("mcp__codex_apps__")
-            || name.starts_with("mcp__codex_app.")
-            || name.starts_with("mcp__codex_app__")
             || name.starts_with("codex_app.")
-            || name.starts_with("mcp__codex_tui")
-            || name.starts_with("mcp__node_repl")
-            || name.starts_with("mcp__cua_repl")
             || name.starts_with("multi_agent_v1.")
             || name.starts_with("multi_agent_v2.")
             || name.starts_with("collaboration.")
             || (name == "apply_patch" && spec.custom)
-            || spec
-                .description
-                .is_some_and(|d| d.contains("exec tool declaration:"))
+            || (matches!(name, "exec" | "functions.exec")
+                && spec.description_has(&["exec tool declaration:"]))
         {
             has_codex_strong_identity = true;
             codex_score = codex_score.saturating_add(4);
@@ -332,8 +326,7 @@ pub(super) fn identify(client_tools: &[Tool<'_>]) -> Result<DetectedHarness, &'s
                 | "RemoteTrigger"
                 | "ListMcpResourcesTool"
                 | "ReadMcpResourceTool"
-        ) || name.starts_with("mcp__claude_ai_")
-            || name.starts_with("mcp__plugin_")
+        )
         {
             has_claude_strong_identity = true;
             claude_score = claude_score.saturating_add(4);
@@ -372,9 +365,6 @@ pub(super) fn identify(client_tools: &[Tool<'_>]) -> Result<DetectedHarness, &'s
             || spec.opencode_execute()
             || name.starts_with("opencode_")
             || name.starts_with("opencode.")
-            || spec
-                .description
-                .is_some_and(|d| d.contains("Code Mode runtime") || d.contains("Code Mode catalog"))
         {
             has_opencode_strong_identity = true;
             opencode_score = opencode_score.saturating_add(4);
@@ -415,13 +405,13 @@ pub(super) fn identify(client_tools: &[Tool<'_>]) -> Result<DetectedHarness, &'s
             )
             || name.starts_with("hindsight_")
             || name.starts_with("mnemopi_")
-            || spec.description.is_some_and(|d| {
+            || (matches!(name, "read" | "edit" | "write" | "eval" | "grep" | "bash") && spec.description.is_some_and(|d| {
                 d.contains("help://")
                     || d.contains("omp://")
                     || d.contains("Copy `[FILENAME#TAG]`")
                     || d.contains("Copy [FILENAME#TAG]")
                     || d.contains("Put line ranges in `path`")
-            })
+            }))
         {
             has_omp_identity = true;
             omp_primary_score = omp_primary_score.saturating_add(5);
@@ -454,11 +444,11 @@ pub(super) fn identify(client_tools: &[Tool<'_>]) -> Result<DetectedHarness, &'s
         }
 
         if spec.pi_codemode()
-            || spec.description.is_some_and(|d| {
+            || (matches!(name, "read" | "edit" | "write" | "bash" | "codemode") && spec.description.is_some_and(|d| {
                 d.contains("PI_SESSION_ID")
                     || d.contains("PI_CODING_AGENT")
                     || d.contains("https://pi.dev/")
-            })
+            }))
         {
             has_pi_strong_identity = true;
             pi_score = pi_score.saturating_add(5);

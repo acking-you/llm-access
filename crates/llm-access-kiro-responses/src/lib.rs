@@ -12,7 +12,7 @@ use llm_access_managed_protocol::{
     openai::{
         compatibility::{OpaqueContextPolicy, ResponsesCompatibility},
         request::{prepare_client_functions, FunctionNames},
-        responses_to_messages,
+        responses_to_kiro_messages,
     },
     server::responses::wrap_complete_messages_response,
 };
@@ -93,7 +93,7 @@ fn encode_messages(mut value: Value, limit: usize) -> Result<(Vec<u8>, Reply), R
     let model = validate(&mut value)?;
     let compatibility = ResponsesCompatibility::prepare(&mut value, OpaqueContextPolicy::Reject)
         .map_err(|error| invalid(&error.to_string(), None))?;
-    let mut messages = responses_to_messages(&value)
+    let mut messages = responses_to_kiro_messages(&value)
         .map_err(|error| invalid(&error.to_string(), Some("input")))?;
     if messages.messages.is_empty() {
         return Err(invalid("Provide at least one input message", Some("input")));

@@ -29,6 +29,7 @@ const pool = {
 const poolTrace = { summary: pool.summary, model: "gpt-5.6-sol", account_name: "fixture-0", status_code: 200, latency_ms: 1011,
   usage_event_id: "demo-guard", protocol_attempts: [{ attempt: 1, account_name: "fixture-0", model: "gpt-5.6-sol", protocol: "kiro_responses", outcome: "completed", status_code: 200 }] };
 const writes = [];
+let probeCount = 0;
 const board = boardFixture();
 const recovery = recoveryFixture();
 const peer = createServer(async (req, res) => {
@@ -37,6 +38,14 @@ const peer = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk;
   if (body) writes.push([path, JSON.parse(body)]);
   let result = {};
+  if (path === "/admin/kiro-gateway/accounts") {
+    result = { total: 1, accounts: [{ name: "probe-fixture", status: "active", cache: { status: "active" }, balance: { remaining: 17 } }] };
+  }
+  if (path === "/admin/kiro-gateway/accounts/probe-fixture/probe-model") {
+    assert.equal(req.method, "POST");
+    assert.ok(JSON.parse(body).model);
+    result = { ok: true, model_confirmed: ++probeCount === 2 };
+  }
   if (path.startsWith("/admin/kiro-gateway/claude-access")) {
     result = board.respond(new URL(req.url, "http://localhost"), body);
   }
@@ -242,6 +251,19 @@ try {
   await page.getByText("审核调用失败", { exact: true }).first().waitFor();
   await verifyBoard(page, address, board, shot);
   await verifyMappings(page, address, shot);
+  async function verifyProbe(confirmed) {
+    await page.goto(address + "/kiro/accounts");
+    await page.getByText("probe-fixture", { exact: true }).first().click();
+    await page.getByRole("button", { name: "执行探测" }).click();
+    const notice = page.getByText(confirmed ?
+      "上游返回了正文，模型标识与请求一致。" : "上游返回了正文，但未确认实际模型。", { exact: true });
+    await notice.waitFor();
+    const result = page.locator(".console-account-editor .console-data-row").filter({ hasText: "模型核对" });
+    await result.getByText(confirmed ? "已确认" : "未确认", { exact: true }).waitFor();
+    await notice.evaluate(el => el.scrollIntoView({ block: "center" }));
+    await shot(confirmed ? "mobile-probe-confirmed" : "probe-unconfirmed");
+  }
+  await verifyProbe(false);
   await page.goto(address);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -249,6 +271,8 @@ try {
   await shot("mobile");
   await verifyNarrowBoard(page, address, shot);
   await verifyNarrowMappings(page, address, shot);
+  await verifyProbe(true);
+  assert.equal(probeCount, 2);
   await page.goto(address + "/policy/review-pool");
   await page.getByText("fixture-0", { exact: true }).waitFor();
   await shot("mobile-review-pool");

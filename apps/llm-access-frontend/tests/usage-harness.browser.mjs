@@ -20,7 +20,8 @@ const known = ["codex", "claude-code", "unknown", "opencode", "omp", "pi", "dsh"
 function request(id, index, group) {
   const harness = { id, reason: id === "unknown" ? "no_match" : "tool_signature", tool_count: group?.tool_count ?? 14,
     signature: group?.signature ?? "b9b91bf685e4cdd714bf1c43" };
-  if (id === "codex") Object.assign(harness, { base_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810 });
+  if (id === "codex") Object.assign(harness, { base_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810,
+    reason: "tool_shape", shape: {candidate:"codex",matched:5,strong:2,considered:8,runner_up:1} });
   if (["no_tools", "internal", "unavailable"].includes(id)) Object.assign(harness, { tool_count: 0, signature: null });
   const endpoint = index % 2 ? "/v1/messages" : "/v1/responses";
   const status_code = index === 4 ? 429 : 200;
@@ -36,7 +37,13 @@ function request(id, index, group) {
     quota_failover_count: index === 1 ? 2 : 0,
     status_code, input_uncached_tokens: 652, input_cached_tokens: 119321, output_tokens: 924,
     billable_tokens: 4897, credit_usage: 1.32,
-    routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : { harness }),
+    routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : {
+      harness,
+      ...(id === "codex" ? { protocol_attempts: [{
+        protocol: "kiro_responses", account_name: "team-1", model: "claude-opus-5.6", status_code: 200,
+        model_receipt: {status:"different", reported:"claude-sonnet-5.6"},
+      }] } : {}),
+    }),
   };
 }
 
@@ -95,7 +102,7 @@ try {
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
       const overflow = await page.evaluate(() => {
-        const selector = ".console-usage-page, .usage-harness-bar, .usage-harness-controls, .harness-sources, .harness-sources li, .usage-harness-detail, .harness-fingerprint";
+        const selector = ".console-usage-page, .usage-harness-bar, .usage-harness-controls, .harness-sources, .harness-sources li, .usage-harness-detail, .harness-fingerprint, .usage-protocol, .usage-protocol-target";
         const elements = document.querySelectorAll(innerWidth > 680 ? selector :
           selector + ", .console-usage-table-wrap, .console-usage-table, .console-usage-table tr[data-harness], .console-usage-table td");
         return [...elements].filter(e => e.scrollWidth > e.clientWidth + 2 || e.getBoundingClientRect().right > innerWidth + 2)
@@ -138,9 +145,15 @@ try {
     const badge = table.locator('tr[data-harness="codex"] .usage-harness-badge');
     await badge.click();
     const detail = page.locator(".usage-harness-detail");
-    await detail.getByText(/节省/).waitFor();
+    await detail.locator('.harness-compare[data-impact="less"]').waitFor();
+    assert.match(await detail.locator(".harness-compare-title").textContent(), /−.*85\.2%/);
     assert.match(await detail.textContent(), /Skill/);
+    assert.match(await detail.getByLabel("工具参数匹配").textContent(), /直接声明的工具命中 5 \/ 8.*强匹配 2.*其他客户端最多命中 1/);
     await shot("optimized", detail.locator("xpath=ancestor::aside"));
+    const receipt = page.getByText("模型不同 · 上游回报 claude-sonnet-5.6");
+    await receipt.scrollIntoViewIfNeeded({ timeout: 5000 });
+    await shot("model-receipt", page.locator(".usage-protocol").filter({ has: receipt }));
+    assert.ok(await receipt.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
     await page.getByRole("button", { name: "关闭详情" }).click();
     await bar.locator(".harness-watch").click();
     const overview = page.getByLabel("未知来源汇总");

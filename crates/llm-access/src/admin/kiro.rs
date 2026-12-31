@@ -1091,70 +1091,28 @@ pub(crate) async fn probe_admin_kiro_account_model(
     {
         Ok((protocol, response)) => {
             let upstream_status_code = response.status().as_u16();
-            let bytes = match response.bytes().await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(AdminKiroModelProbeResponse {
-                            ok: false,
-                            account_name: name,
-                            model: request.model,
-                            api_region: route.api_region,
-                            proxy_source: proxy_source.as_str().to_string(),
-                            proxy_url: proxy.map(|value| value.proxy_url),
-                            upstream_status_code,
-                            latency_ms: started_at.elapsed().as_millis().min(i64::MAX as u128)
-                                as i64,
-                            checked_at: now_ms(),
-                            message: format!("failed to read Kiro model probe response: {err}"),
-                        }),
-                    )
-                        .into_response();
-                },
+            let verified = match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                anthropic_upstream_probe::read_limited_response_body(response),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => verify_kiro_probe(protocol, &bytes, &request.model),
+                Ok(Err(error)) => Err(error),
+                Err(_) => Err("Kiro model probe response timed out".into()),
             };
-            let events = match llm_access_kiro::inference::Decoder::decode(protocol, &bytes) {
-                Ok(events) => events,
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_GATEWAY,
-                        Json(AdminKiroModelProbeResponse {
-                            ok: false,
-                            account_name: name,
-                            model: request.model,
-                            api_region: route.api_region,
-                            proxy_source: proxy_source.as_str().to_string(),
-                            proxy_url: proxy.map(|value| value.proxy_url),
-                            upstream_status_code,
-                            latency_ms: started_at.elapsed().as_millis().min(i64::MAX as u128)
-                                as i64,
-                            checked_at: now_ms(),
-                            message: err.to_string(),
-                        }),
-                    )
-                        .into_response();
-                },
+            let (status, model_confirmed, message) = match verified {
+                Ok(true) => (StatusCode::OK, true, "Kiro model probe succeeded".to_owned()),
+                Ok(false) => (
+                    StatusCode::OK,
+                    false,
+                    "Kiro returned text but did not report a model ID".to_owned(),
+                ),
+                Err(error) => (StatusCode::BAD_GATEWAY, false, error),
             };
-            if let Some(message) = kiro_probe_eventstream_error_message(&events) {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(AdminKiroModelProbeResponse {
-                        ok: false,
-                        account_name: name,
-                        model: request.model,
-                        api_region: route.api_region,
-                        proxy_source: proxy_source.as_str().to_string(),
-                        proxy_url: proxy.map(|value| value.proxy_url),
-                        upstream_status_code,
-                        latency_ms: started_at.elapsed().as_millis().min(i64::MAX as u128) as i64,
-                        checked_at: now_ms(),
-                        message,
-                    }),
-                )
-                    .into_response();
-            }
-            Json(AdminKiroModelProbeResponse {
-                ok: true,
+            (status, Json(AdminKiroModelProbeResponse {
+                ok: status.is_success(),
+                model_confirmed,
                 account_name: name,
                 model: request.model,
                 api_region: route.api_region,
@@ -1163,14 +1121,15 @@ pub(crate) async fn probe_admin_kiro_account_model(
                 upstream_status_code,
                 latency_ms: started_at.elapsed().as_millis().min(i64::MAX as u128) as i64,
                 checked_at: now_ms(),
-                message: "Kiro model probe succeeded".to_string(),
-            })
+                message,
+            }))
             .into_response()
         },
         Err(err) => (
             err.status(),
             Json(AdminKiroModelProbeResponse {
                 ok: false,
+                model_confirmed: false,
                 account_name: name,
                 model: request.model,
                 api_region: route.api_region,

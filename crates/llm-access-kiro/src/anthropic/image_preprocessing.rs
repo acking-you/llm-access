@@ -252,7 +252,8 @@ fn contains_image(value: &Value) -> bool {
         return items.iter().any(contains_image);
     }
     match value.get("type").and_then(Value::as_str) {
-        Some("image") => value.pointer("/source/type").and_then(Value::as_str) == Some("base64"),
+        Some("image") => value.get("image_url").is_some() || value.pointer("/source/type").and_then(Value::as_str) == Some("base64"),
+        Some("image_url"|"input_image")=>true,
         // The existing converter recognizes stringified protocol blocks. Parse
         // potentially large tool-result strings on the blocking worker too.
         Some("tool_result") => value
@@ -276,7 +277,7 @@ fn count_images(value: &Value) -> usize {
         return items.iter().map(count_images).sum();
     }
     match value["type"].as_str() {
-        Some("image") => 1,
+        Some("image" | "image_url" | "input_image") => 1,
         Some("tool_result") => {
             let content = &value["content"];
             super::converter::parse_stringified_tool_result_content(Some(content))
@@ -306,6 +307,27 @@ fn normalize_images_with_policy(
     Ok(report)
 }
 
+fn image_url_block(value: &Value) -> bool {
+    matches!(value["type"].as_str(), Some("image_url" | "input_image"))
+        || (value["type"] == "image" && value.get("image_url").is_some())
+}
+
+// Convert inline data only, never dereference an address from a tool result.
+// The existing fetcher handles permitted top-level network sources separately.
+fn lower_inline_image(value: &mut Value, path: &str) -> Result<(), ConversionError> {
+    let field = &value["image_url"];
+    let url = field
+        .as_str()
+        .or_else(|| field["url"].as_str())
+        .ok_or_else(|| invalid(path, "missing image URL"))?;
+    if value.get("source").is_some() {
+        return Err(invalid(path, "conflicting image sources"));
+    }
+    *value = llm_access_support::inline_image::messages_image(url)
+        .map_err(|error| invalid(path, error))?;
+    Ok(())
+}
+
 fn visit_content(
     value: &mut Value,
     path: &str,
@@ -321,6 +343,9 @@ fn visit_content(
             visit_content(item, &format!("{path}.{index}"), depth + 1, report, policy)?;
         }
     } else {
+        if image_url_block(value) {
+            lower_inline_image(value, path)?;
+        }
         match value.get("type").and_then(Value::as_str) {
             Some("image") => {
                 report.image_count += 1;
@@ -337,6 +362,10 @@ fn visit_content(
                         super::converter::parse_stringified_tool_result_content(Some(content))
                     {
                         let previous = report.resized_count + report.omitted_count;
+                        let inline = image_url_block(&parsed)
+                            || parsed
+                                .as_array()
+                                .is_some_and(|parts| parts.iter().any(image_url_block));
                         visit_content(
                             &mut parsed,
                             &format!("{path}.content"),
@@ -344,7 +373,7 @@ fn visit_content(
                             report,
                             policy,
                         )?;
-                        if report.resized_count + report.omitted_count > previous {
+                        if inline || report.resized_count + report.omitted_count > previous {
                             *content = Value::String(parsed.to_string());
                         }
                     } else {

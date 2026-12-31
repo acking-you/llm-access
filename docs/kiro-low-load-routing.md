@@ -25,6 +25,26 @@ upstream-start limiter remains authoritative and atomic; selecting or cancelling
 a route does not invent an upstream request. Alias names share concurrency,
 RPM, cooldowns and last-use state through `routing_identity` across all keys.
 
+## Optional account ceiling
+
+`LLM_ACCESS_KIRO_ACCOUNT_MAX_RPM` sets a process-local ceiling for each
+Kiro routing identity. A positive value uses the lower of that ceiling and
+the route limit. This also puts native classifiers, safeguards and their
+retries in the same rolling 60-second window as inference, pool reviews,
+hosted search and catalog checks. It does not change the Liftgate budget.
+An unset value or zero preserves the native classifier exemption. Invalid
+values block Kiro starts and log a configuration error. The process reads
+this setting when constructing the provider state.
+
+The selector and the final reservation consult the same window. Saturated
+review candidates appear as `local_rpm_limit` with the remaining wait in
+milliseconds. A local rejection has no upstream health penalty. Classifiers,
+hosted searches and model continuations recheck the active account before
+dispatch. A change of identity, proxy or profile stops the continuation.
+Lower limits and changed balances apply immediately from the active route
+snapshot. Completed sends retain their usage if a later step cannot start.
+No extra global queue or per-key rate history is created.
+
 ## Account session capacity
 
 A business request reserves one slot for its key and root conversation on

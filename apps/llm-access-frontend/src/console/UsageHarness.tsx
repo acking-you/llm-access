@@ -34,6 +34,14 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
         {info.tools > 0 && <span><Wrench size={13} aria-hidden />{info.tools} 个工具</span>}
       </header>
       <p>{info.reason}{info.id === "unknown" ? "。保留原审核与路由策略，不套用客户端优化。" : ""}</p>
+      {info.shape && <div className="harness-evidence harness-shape" aria-label="工具参数匹配" data-confirmed={info.shape.confirmed}>
+        <span>{info.shape.confirmed ? "参数匹配" : "仅作候选"} <b>{info.shape.candidate}</b></span>
+        <span title="只统计直接声明的客户端工具，排除 MCP、命名空间和内置服务工具">
+          直接声明的工具命中 <b>{info.shape.matched} / {info.shape.considered}</b>
+        </span>
+        <span title="至少匹配三个参数的工具">强匹配 {info.shape.strong}</span>
+        <span>其他客户端最多命中 {info.shape.next}</span>
+      </div>}
       {info.signature && <div className="harness-fingerprint">
         <Fingerprint size={14} aria-hidden />工具指纹 <code>{info.signature}</code>
         {info.id === "unknown" && <button type="button" className="ghost"

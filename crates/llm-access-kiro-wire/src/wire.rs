@@ -1007,6 +1007,11 @@ impl EventPayload for MeteringEvent {
 pub enum Event {
     AssistantResponse(AssistantResponseEvent),
     ReasoningContent(ReasoningContentEvent),
+    /// A Responses function is advancing. This contains no executable data.
+    /// Only a validated terminal response may produce its ToolUse events.
+    PendingTool {
+        arguments: bool,
+    },
     ToolUse(ToolUseEvent),
     ToolResult(ToolResultEvent),
     Metering(MeteringEvent),
@@ -1014,10 +1019,19 @@ pub enum Event {
     Metadata(MetadataEvent),
     CodeReference(CodeReferenceEvent),
     DocumentCitation(DocumentCitationEvent),
-    RuntimeError { kind: RuntimeErrorKind, error: RuntimeErrorEvent },
+    RuntimeError {
+        kind: RuntimeErrorKind,
+        error: RuntimeErrorEvent,
+    },
     Unknown {},
-    Error { error_code: String, error_message: String },
-    Exception { exception_type: String, message: String },
+    Error {
+        error_code: String,
+        error_message: String,
+    },
+    Exception {
+        exception_type: String,
+        message: String,
+    },
 }
 
 impl Event {

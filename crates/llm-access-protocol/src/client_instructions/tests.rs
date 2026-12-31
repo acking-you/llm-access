@@ -10,6 +10,198 @@ fn base() -> String {
     )
 }
 
+fn declared(name: &str, keys: &str) -> Value {
+    let properties: serde_json::Map<String, Value> = keys
+        .split_whitespace()
+        .map(|key| (key.into(), json!({})))
+        .collect();
+    json!({"name":name, "input_schema":{"type":"object","properties":properties}})
+}
+
+#[test]
+fn parameter_evidence_works_without_product_or_prompt_hints_across_wire_dialects() {
+    for (id, declarations) in [
+        ("pi", [("read", "path offset limit"), ("write", "path content"), ("edit", "path edits")]),
+        ("opencode", [
+            ("read", "filePath offset limit"),
+            ("write", "content filePath"),
+            ("edit", "filePath oldString newString replaceAll"),
+        ]),
+        ("opencode", [
+            ("read", "path offset limit"),
+            ("shell", "command timeout background workdir"),
+            ("edit", "path oldString newString replaceAll extra"),
+        ]),
+        ("dsh", [
+            ("read", "file_path limit offset"),
+            ("write", "content file_path sandbox_permissions justification"),
+            (
+                "edit",
+                "file_path old_string new_string replace_all sandbox_permissions justification",
+            ),
+        ]),
+        ("omp", [("read", "path i"), ("write", "path content i"), ("task", "context tasks i")]),
+        ("claude-code", [
+            ("Read", "file_path offset pages limit"),
+            ("Bash", "command timeout description run_in_background dangerouslyDisableSandbox"),
+            ("Write", "file_path content"),
+        ]),
+        ("codex", [
+            ("write_stdin", "session_id chars yield_time_ms max_output_tokens"),
+            ("update_plan", "plan explanation"),
+            ("view_image", "path"),
+        ]),
+    ] {
+        let mut tools: Vec<_> = declarations
+            .iter()
+            .map(|(name, keys)| declared(name, keys))
+            .collect();
+        tools.extend((0..20).map(|i| declared(&format!("mcp__sample__private_{i}"), "sensitive")));
+        let mut body = json!({"model":"source-model","system":"replace this","tools":tools});
+        let report = normalize(&mut body).harness;
+        assert_eq!(report.id, id, "{report:?}");
+        assert_eq!(report.reason, "tool_shape");
+        assert_eq!(report.base_blocks, 1);
+        assert_eq!(body["tools"], json!(tools));
+        let receipt = json!(report);
+        assert_eq!(receipt["shape"]["matched"], 3);
+        assert_eq!(receipt["shape"]["considered"], 3);
+        assert_eq!(receipt["shape"]["candidate"], id);
+        assert!(!receipt.to_string().contains("private"));
+        assert!(!receipt.to_string().contains("sensitive"));
+        let functions = tools
+            .iter()
+            .rev()
+            .map(|tool| {
+                json!({"type":"function","function":{
+                    "name":tool["name"],"parameters":tool["input_schema"]
+                }})
+            })
+            .collect::<Vec<_>>();
+        let mut chat = json!({"model":"source-model","tools":functions,"messages":[
+            {"role":"system","content":"new version"},
+            {"role":"developer","content":"keep"},
+            {"role":"user","content":"unchanged"}
+        ]});
+        let second = normalize(&mut chat).harness;
+        assert_eq!(report.shape, second.shape);
+        assert_eq!(report.signature, second.signature);
+        assert_eq!(chat["messages"][0]["content"], body["system"]);
+        assert_eq!(chat["messages"][1]["content"], "keep");
+    }
+}
+
+#[test]
+fn parameter_matching_rejects_conflicts_generic_sets_and_description_only_votes() {
+    let pi = [
+        declared("read", "path offset limit"),
+        declared("write", "path content"),
+        declared("edit", "path edits"),
+    ];
+    for (tools, reason) in [
+        (vec![pi[0].clone(), pi[1].clone(), declared("bash", "command timeout")], "no_match"),
+        (vec![declared("Bash", "invoice"), declared("Read", "dataset")], "schema_conflict"),
+        (vec![declared("exec_command", "invoice")], "schema_conflict"),
+        (vec![declared("TaskCreate", "invoice")], "schema_conflict"),
+        (
+            vec![
+                declared("Read", "file_path limit pages offset"),
+                declared("Write", "content file_path"),
+                declared("Edit", "file_path old_string new_string replace_all"),
+                declared("Bash", "invoice"),
+            ],
+            "schema_conflict",
+        ),
+        (vec![declared("mcp__plugin_thirdparty__read", "path")], "no_match"),
+        (vec![declared("mcp__codex_apps__external", "path")], "no_match"),
+        (
+            vec![
+                pi[0].clone(),
+                pi[1].clone(),
+                json!({"name":"edit","parameters":{"properties":{
+                    "path":{},"edits":{"type":"array","items":{"properties":{"invoice":{}}}}
+                }}}),
+            ],
+            "no_match",
+        ),
+        (vec![declared("webfetch", "billing_id")], "schema_conflict"),
+        (
+            vec![
+                json!({"name":"invoice","description":"exec tool declaration: / Code Mode runtime / help:// / PI_SESSION_ID"}),
+            ],
+            "no_match",
+        ),
+        (
+            pi.iter()
+                .cloned()
+                .chain([declared("exec_command", "cmd")])
+                .collect(),
+            "mixed_signatures",
+        ),
+        (
+            pi.iter()
+                .cloned()
+                .chain([declared("shell", "command workdir background timeout")])
+                .collect(),
+            "mixed_signatures",
+        ),
+        (
+            pi.iter()
+                .cloned()
+                .chain((0..5).map(|i| declared(&format!("other_{i}"), "id")))
+                .collect(),
+            "no_match",
+        ),
+    ] {
+        let mut request = json!({"model":"m", "system":base(),"tools":tools});
+        let before = request.clone();
+        let receipt = normalize(&mut request).harness;
+        assert_eq!(receipt.id, "unknown", "{receipt:?}");
+        assert_eq!(receipt.reason, reason, "{receipt:?}");
+        assert_eq!(before, request);
+    }
+    let mut busy: Vec<_> = [
+        ("read", "filePath limit offset"),
+        ("edit", "filePath oldString newString replaceAll"),
+        ("bash", "command timeout workdir"),
+        ("webfetch", "url format timeout"),
+    ]
+    .into_iter()
+    .map(|(name, fields)| declared(name, fields))
+    .collect();
+    busy.extend((0..70).map(|i| declared(&format!("custom{i}"), "id")));
+    let mut request = json!({"tools":busy});
+    let receipt = json!(normalize(&mut request).harness);
+    assert_eq!(receipt["reason"], "tool_shape");
+    assert_eq!(receipt["shape"]["strong"], 4);
+    assert_eq!(receipt["shape"]["considered"], 74);
+}
+
+#[test]
+fn lite_only_recognizes_a_single_leading_developer_catalog() {
+    let prefix = json!({"role":"developer","type":"additional_tools","tools":[{"type":"function","name":"exec_command"}]});
+    let user = json!({"role":"user","content":"hello"});
+    let mut request = json!({"model":"requested","input":[prefix,
+        {"role":"developer","content":"keep"},{"role":"system","content":"base"},user]});
+    let report = normalize(&mut request).harness;
+    assert_eq!(report.id, "codex");
+    assert_eq!(json!(report)["rewrite"]["path"], "/input/2/content");
+    assert_eq!(request["input"][0], prefix);
+    assert_eq!(request["input"][1]["content"], "keep");
+    for mut body in [
+        json!({"input":[user,prefix]}),
+        json!({"input":[prefix,prefix,user]}),
+        json!({"input":[prefix,user],"tools":[{"name":"exec_command"}]}),
+        json!({"input":[{"role":"user","type":"additional_tools","tools":prefix["tools"]}]}),
+    ] {
+        body["model"] = json!("m");
+        body["instructions"] = json!("keep this");
+        let before = body.clone();
+        assert_eq!(normalize(&mut body).harness.reason, "invalid_catalog");
+        assert_eq!(body, before);
+    }
+}
+
 #[test]
 fn liftgate_signatures_cover_all_profiles_without_provider_hints() {
     for (id, tools) in [
@@ -96,6 +288,10 @@ fn ambiguous_and_untrusted_inputs_are_never_optimized() {
         (json!([{"type":"exec_command"}]), "invalid_catalog"),
         (json!([{"type":1,"name":"TaskCreate"}]), "invalid_catalog"),
         (json!([{"name":"exec_command","parameters":{"properties":[]}}]), "invalid_catalog"),
+        (
+            json!([{"name":"exec_command","parameters":{"type":"array","properties":{"cmd":{}}}}]),
+            "invalid_catalog",
+        ),
         (json!([{"name":"Read"},{"name":"Read"}]), "duplicate_name"),
         (json!([{"name":"exec_command"},{}]), "invalid_catalog"),
         (json!(vec![json!({"name":"exec_command"}); 1025]), "catalog_limit"),
@@ -489,6 +685,11 @@ fn reported_clients_are_labels_and_cannot_grant_rewrite_permission() {
         ("Mozilla/5.0 (private (Codex/0.1)) opencode/1", "opencode", "browser"),
         ("python-urllib/3.11", "", "urllib"),
         ("claude-cli/2.1.332 (external, cli)", "claude-code", ""),
+        ("python-httpx/1.0 claude-agent-sdk/2.0", "claude-agent-sdk", "httpx"),
+        ("Grok-Build/1", "grok-build", ""),
+        ("Chatbox/1", "chatbox", ""),
+        ("TraeCode/1", "trae-code", ""),
+        ("ZCode/1", "zcode", ""),
     ] {
         headers.insert("user-agent", HeaderValue::from_static(ua));
         let hint = json!(super::client_hint(&headers));

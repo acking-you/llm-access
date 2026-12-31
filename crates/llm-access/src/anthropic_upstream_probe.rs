@@ -457,7 +457,9 @@ fn admin_probe_billable_tokens(usage: AnthropicUsageSummary) -> u64 {
     )
 }
 
-async fn read_limited_response_body(response: reqwest::Response) -> Result<Bytes, String> {
+pub(crate) async fn read_limited_response_body(
+    response: reqwest::Response,
+) -> Result<Bytes, String> {
     if response
         .content_length()
         .is_some_and(|len| len > MAX_PROBE_RESPONSE_BYTES as u64)

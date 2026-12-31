@@ -30,6 +30,22 @@ pub fn responses_model(body: &Value) -> Option<String> {
 }
 
 pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
+    lower_responses(body, MessagesTarget::Standard)
+}
+
+/// Keep Kiro's in-order context updates. Defer pixel decoding and validation
+/// of tool attachments until after tool/result reconciliation.
+pub fn responses_to_kiro_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
+    lower_responses(body, MessagesTarget::Kiro)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MessagesTarget {
+    Standard,
+    Kiro,
+}
+
+fn lower_responses(body: &Value, target: MessagesTarget) -> anyhow::Result<MessagesRequest> {
     // Both raw Grok Responses and Cursor's Messages bridge use the same Lite
     // lowering. Borrow ordinary requests; clone only when a declaration exists.
     let mut normalized;
@@ -129,7 +145,7 @@ pub fn responses_to_messages(body: &Value) -> anyhow::Result<MessagesRequest> {
     if let Some(context_management) = body.get("context_management") {
         extra.insert("context_management".into(), context_management.clone());
     }
-    let (messages, system_parts) = convert_input(body.get("input"))?;
+    let (messages, system_parts) = convert_input(body.get("input"), target)?;
     if !system_parts.is_empty() {
         let existing = extra
             .get("system")
@@ -236,7 +252,10 @@ fn convert_tool_choice(value: &Value) -> Value {
     }
 }
 
-fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<String>)> {
+fn convert_input(
+    input: Option<&Value>,
+    target: MessagesTarget,
+) -> anyhow::Result<(Vec<Message>, Vec<String>)> {
     let Some(input) = input else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -254,6 +273,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
     };
     let mut messages = Vec::new();
     let mut system_parts = Vec::new();
+    let mut started = false;
     for item in items {
         let kind = item
             .get("type")
@@ -266,19 +286,21 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                     .and_then(Value::as_str)
                     .unwrap_or("user")
                     .to_string();
-                if role == "system" {
+                if role == "system" && !(target == MessagesTarget::Kiro && started) {
                     let text = flatten_text_content(item.get("content"));
                     if !text.is_empty() {
                         system_parts.push(text);
                     }
                     continue;
                 }
+                started |= role == "assistant";
                 messages.push(Message {
                     role,
-                    content: convert_message_content(item.get("content"))?,
+                    content: convert_message_content(item.get("content"), target, false)?,
                 });
             },
             "reasoning" => {
+                started = true;
                 let text = reasoning_text(item);
                 let signature = item
                     .get("encrypted_content")
@@ -301,6 +323,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                 }
             },
             "function_call" => {
+                started = true;
                 let id = item
                     .get("call_id")
                     .or_else(|| item.get("id"))
@@ -335,7 +358,7 @@ fn convert_input(input: Option<&Value>) -> anyhow::Result<(Vec<Message>, Vec<Str
                 let output = item.get("output").cloned().unwrap_or(json!(""));
                 let content = match output {
                     Value::String(text) => json!(text),
-                    Value::Array(_) => convert_message_content(Some(&output))?,
+                    Value::Array(_) => convert_message_content(Some(&output), target, true)?,
                     other => json!(other.to_string()),
                 };
                 messages.push(Message {
@@ -417,7 +440,11 @@ fn reasoning_text(item: &Value) -> String {
         .to_string()
 }
 
-fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
+fn convert_message_content(
+    content: Option<&Value>,
+    target: MessagesTarget,
+    tool_result: bool,
+) -> anyhow::Result<Value> {
     let Some(content) = content else {
         return Ok(json!(""));
     };
@@ -436,13 +463,30 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                     blocks.push(json!({"type":"text","text": text}));
                 }
             },
-            "input_image" | "image" => {
+            "input_image" | "image" | "image_url"
+                if kind != "image_url" || target == MessagesTarget::Kiro =>
+            {
+                if target == MessagesTarget::Kiro
+                    && part.get("image_url").is_some()
+                    && part.get("source").is_some()
+                {
+                    anyhow::bail!("conflicting image sources");
+                }
                 if let Some(url) = part.get("image_url").and_then(|value| {
                     value
                         .as_str()
                         .or_else(|| value.get("url").and_then(Value::as_str))
                 }) {
-                    if let Some(image) = data_uri_image(url)? {
+                    if target == MessagesTarget::Kiro && url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                        // Valid images must remain portable to a Messages fallback.
+                        // Defer a malformed tool image until the compiler knows
+                        // whether its owning result is part of this history.
+                        match llm_access_support::inline_image::messages_image(url) {
+                            Ok(image) => blocks.push(image),
+                            Err(_) if tool_result => blocks.push(json!({"type":"image_url","image_url":url})),
+                            Err(reason) => anyhow::bail!(reason),
+                        }
+                    } else if let Some(image) = data_uri_image(url)? {
                         blocks.push(image);
                     } else {
                         blocks.push(json!({
@@ -452,6 +496,8 @@ fn convert_message_content(content: Option<&Value>) -> anyhow::Result<Value> {
                     }
                 } else if let Some(source) = part.get("source") {
                     blocks.push(json!({"type":"image","source": source}));
+                } else if target == MessagesTarget::Kiro {
+                    anyhow::bail!("image part requires an image URL or source");
                 }
             },
             "compaction" => {

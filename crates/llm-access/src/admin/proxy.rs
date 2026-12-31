@@ -645,6 +645,16 @@ pub(crate) fn kiro_probe_eventstream_error_message(
 ) -> Option<String> {
     for event in events {
         match event {
+            llm_access_kiro::wire::Event::RuntimeError {
+                kind,
+                error,
+            } => {
+                return Some(format!(
+                    "Kiro model probe runtime error {}: {}",
+                    kind.code(),
+                    summarize_upstream_error_body(&error.message)
+                ));
+            },
             llm_access_kiro::wire::Event::Error {
                 error_code,
                 error_message,
@@ -667,6 +677,84 @@ pub(crate) fn kiro_probe_eventstream_error_message(
         }
     }
     None
+}
+
+/// An HTTP success is not a capability check. Verify protocol evidence only:
+/// the assistant's prose is neither a model identifier nor a health signal.
+pub(crate) fn verify_kiro_probe(
+    protocol: llm_access_kiro::canonical::Protocol,
+    bytes: &[u8],
+    requested: &str,
+) -> Result<bool, String> {
+    use llm_access_kiro::{
+        inference::{same_reported_model, Decoder},
+        wire::Event,
+    };
+    let mut decoder = Decoder::new(protocol);
+    let mut events = decoder
+        .push(bytes)
+        .map_err(|_| "invalid Kiro model probe stream")?;
+    events.extend(
+        decoder
+            .finish()
+            .map_err(|_| "incomplete Kiro model probe stream")?,
+    );
+    if let Some(error) = kiro_probe_eventstream_error_message(&events) {
+        return Err(error);
+    }
+    let mut has_output = false;
+    let mut identified = false;
+    let mut confirm = |actual: &str| -> Result<(), String> {
+        let actual = actual.trim();
+        if actual.is_empty() {
+            return Ok(());
+        }
+        if !same_reported_model(requested, actual) {
+            return Err("Kiro model probe returned a different model".into());
+        }
+        identified = true;
+        Ok(())
+    };
+    if let Decoder::Responses(response) = &decoder {
+        for model in response.reported_models().into_iter().flatten() {
+            confirm(model)?;
+        }
+    }
+    for event in &events {
+        match event {
+            Event::AssistantResponse(message) => {
+                has_output |= !message.content.trim().is_empty();
+                if let Some(model) = &message.model_id {
+                    confirm(model)?;
+                }
+            },
+            Event::Metadata(meta)
+                if meta.refusal().is_some()
+                    || meta
+                        .stop_details
+                        .as_ref()
+                        .is_some_and(|d| d.responses_refusal.is_some())
+                    || meta
+                        .stop_reason
+                        .as_deref()
+                        .is_some_and(|reason| !reason.eq_ignore_ascii_case("end_turn")) =>
+            {
+                return Err("Kiro model probe was refused or not completed".into());
+            },
+            Event::PendingTool {
+                ..
+            }
+            | Event::ToolUse(_)
+            | Event::ToolResult(_) => {
+                return Err("Kiro model probe returned an unexpected tool".into());
+            },
+            _ => {},
+        }
+    }
+    if !has_output {
+        return Err("Kiro model probe returned no text".into());
+    }
+    Ok(identified)
 }
 
 

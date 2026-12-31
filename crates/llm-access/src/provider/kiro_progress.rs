@@ -81,6 +81,12 @@ impl ProviderUsageMetadata {
             {
                 ContentKind::Thinking
             },
+            Event::PendingTool {
+                arguments: true,
+            } => ContentKind::ToolInput,
+            Event::PendingTool {
+                arguments: false,
+            } => ContentKind::Tool,
             Event::ToolUse(value) if !value.input.is_empty() => ContentKind::ToolInput,
             Event::ToolUse(value) if !value.name.is_empty() => ContentKind::Tool,
             _ => return,

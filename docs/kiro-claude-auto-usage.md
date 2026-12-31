@@ -149,11 +149,12 @@ identical permission engines or prompts.
 
 ## RPM and accounting
 
-Internal safeguards calls and recognized legacy XML classifier requests do
-not reserve or consume the gateway's Kiro account RPM quota. Ordinary model
-requests still consume it. Authentication, account/key concurrency, upstream
-rate limits and real request-activity counters remain active. Thus observed
-upstream RPM can exceed the main-model quota while enforcement remains correct.
+By default, internal safeguards calls and recognized legacy XML classifiers
+have a separate budget. The optional
+[account ceiling](kiro-low-load-routing.md#optional-account-ceiling) counts
+each physical classifier send, including retries, against the same Kiro
+account window as inference. Authentication, concurrency, upstream rate
+limits and real request-activity counters apply in both modes.
 
 The original JSON response or final SSE `message_delta.usage` includes the main
 model plus every judgment attempt's input, cached input, cache creation and
@@ -210,7 +211,7 @@ control configuration. A fixture pass alone does not establish live stability.
 | `provider/structured_review.rs` | Shared structured policy instructions and strict parsing |
 | `provider/structured_review_kiro.rs` | Optional native first node, admission, accounting, and fallback correlation |
 | `provider/kiro_safeguards/transcript.rs` | IDE-budgeted evidence selection and whole proposed action |
-| `provider/kiro_dispatch.rs` | Direct classifier transport and exemption from local RPM reservations |
+| `provider/kiro_dispatch.rs` | Direct classifier transport and account RPM reservations |
 | `provider/kiro_claude_auto.rs` | Strict legacy XML request detection |
 | `provider/tests/kiro_safeguards_live.rs` | Opt-in installed Claude to live Kiro smoke test |
 

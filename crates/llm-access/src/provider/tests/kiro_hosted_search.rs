@@ -308,6 +308,79 @@ async fn hosted_search_keeps_client_tools_and_bounds_searches() {
 }
 
 #[tokio::test]
+async fn hosted_search_rechecks_the_active_identity_and_budget_before_each_continuation() {
+    struct Routes {
+        change: &'static str,
+        fixture: Arc<Fixture>,
+        route: ProviderKiroRoute,
+    }
+    impl llm_access_core::store::native::ProviderRouteStore for Routes {
+        async fn resolve_kiro_route(
+            &self,
+            _: &AuthenticatedKey,
+        ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+            Ok(Some(self.route.clone()))
+        }
+        async fn resolve_kiro_account_route(
+            &self,
+            _: &str,
+        ) -> anyhow::Result<Option<ProviderKiroRoute>> {
+            let mut current = self.route.clone();
+            if self.change == "before_search" && self.fixture.turns.load(Ordering::SeqCst) > 0 {
+                return Ok(None);
+            }
+            if self.fixture.searches.load(Ordering::SeqCst) > 0 {
+                match self.change {
+                    "disabled" => return Ok(None),
+                    "different" => current.routing_identity = "new-identity".into(),
+                    "credit" => current.cached_remaining_credits = Some(0.0),
+                    "rpm" => current.account_request_rpm_limit = 2,
+                    _ => {},
+                }
+            }
+            Ok(Some(current))
+        }
+        async fn save_kiro_auth_update(&self, _: ProviderKiroAuthUpdate) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    for change in ["before_search", "disabled", "different", "credit", "rpm", "ceiling"] {
+        let fixture = Arc::new(Fixture::default());
+        let (mut state, store, server) = setup(fixture.clone()).await;
+        let mut route = static_kiro_route();
+        route.cache_estimation_enabled = false;
+        route.account_request_rpm_limit = 10;
+        state.route_store = Arc::new(Routes {
+            fixture: fixture.clone(),
+            change,
+            route,
+        });
+        if change == "ceiling" {
+            state.rpm_limiter = Arc::new(gateway::RpmLimiter::with_scope_ceiling("kiro:", 2));
+        }
+        let rpm = state.rpm_limiter.clone();
+        let response = gateway::provider_entry(state, request(false, 2)).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        assert!(!status.is_success(), "{change}");
+        assert!(!String::from_utf8_lossy(&bytes).contains("Kiro documentation confirms"));
+        let searched = usize::from(change != "before_search");
+        assert_eq!(fixture.turns.load(Ordering::SeqCst), 1, "{change}");
+        assert_eq!(fixture.searches.load(Ordering::SeqCst), searched, "{change}");
+        assert_eq!(rpm.snapshot("kiro:kiro-a", 10, Instant::now()).observed, 1 + searched as u64);
+        wait_for_usage_event_count(&store, 1).await;
+        let events = store.usage_events.lock().expect("usage");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].credit_usage.as_deref(), Some("0.25"));
+        server.abort();
+    }
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+}
+
+#[tokio::test]
 async fn hosted_search_mcp_failure_is_recorded_once_without_fabricating_answer() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
     for stream in [false, true] {

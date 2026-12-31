@@ -16,6 +16,47 @@ async fn body(value: Response) -> Value {
 }
 
 #[tokio::test]
+async fn late_context_and_valid_images_remain_portable_to_messages_fallback() {
+    let req = request(json!({"model":"claude-opus-5-6","input":[
+        {"role":"system","content":"base"},
+        {"role":"user","content":[{"type":"input_image","image_url":"DATA:IMAGE/JPG;BASE64,AA=="}]},
+        {"type":"function_call","name":"read","arguments":"{}","call_id":"a"},
+        {"role":"system","content":"later"},
+        {"type":"function_call_output","call_id":"a","output":[
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}
+        ]}
+    ]}));
+    let (request, _) = prepare(req, 8192).await.expect("bridge");
+    let bytes = to_bytes(request.into_body(), 8192).await.expect("body");
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["system"], "base");
+    assert_eq!(
+        body["messages"][0]["content"][0],
+        json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AA=="}})
+    );
+    assert_eq!(body["messages"][2], json!({"role":"system","content":"later"}));
+    assert_eq!(
+        body["messages"][3]["content"][0]["content"][0],
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}})
+    );
+}
+
+#[tokio::test]
+async fn malformed_inline_data_is_deferred_only_for_tool_reconciliation() {
+    let invalid = json!({"type":"input_image","image_url":"data:text/plain;base64,AA=="});
+    let user = request(json!({"model":"example","input":[{"role":"user","content":[invalid]}]}));
+    assert!(prepare(user, 8192).await.is_err());
+    let orphan = request(json!({"model":"example","input":[
+        {"type":"function_call_output","call_id":"unpaired","output":[invalid]},
+        {"role":"user","content":"next"}
+    ]}));
+    let (request, _) = prepare(orphan, 8192).await.expect("defer until pairing");
+    let bytes = to_bytes(request.into_body(), 8192).await.expect("body");
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["messages"][0]["content"][0]["content"][0]["type"], "image_url");
+}
+
+#[tokio::test]
 async fn structured_history_and_client_tools_round_trip_without_losing_usage() {
     let input = request(json!({
         "model":"claude-sonnet-4-6","instructions":"You are helpful.","store":false,

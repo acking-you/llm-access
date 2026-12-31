@@ -136,6 +136,15 @@ fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> u
                 let at = index;
                 index += 1;
                 let role = message.get("role").and_then(Value::as_str);
+                if field == "input"
+                    && at == 0
+                    && role == Some("developer")
+                    && message
+                        .get("type")
+                        .is_some_and(|kind| kind == "additional_tools")
+                {
+                    return true;
+                }
                 if !matches!(role, Some("system" | "developer"))
                     || message.get("type").is_some_and(|kind| kind != "message")
                 {

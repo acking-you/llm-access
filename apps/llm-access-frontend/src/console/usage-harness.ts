@@ -45,6 +45,7 @@ function record(value: unknown): JsonObject {
 
 const reasons = new Map<string, string>([
   ["mixed_signatures", "工具声明同时匹配多个客户端"],
+  ["schema_conflict", "工具名与声明的参数不匹配"],
   ["duplicate_name", "工具名重复，无法可靠判断"],
   ["catalog_limit", "工具目录超出识别预算"],
   ["invalid_catalog", "工具目录缺少有效声明"],
@@ -52,6 +53,8 @@ const reasons = new Map<string, string>([
 ]);
 
 const productLabels: Record<string, string> = {
+  "claude-agent-sdk": "Claude Agent SDK", "trae-code": "Trae Code", zcode: "ZCode",
+  "grok-build": "Grok Build", chatbox: "Chatbox",
   "claude-desktop": "Claude Desktop", cursor: "Cursor", cline: "Cline", "roo-code": "Roo Code",
   "kilo-code": "Kilo Code", copilot: "GitHub Copilot", "gemini-cli": "Gemini CLI",
   "cherry-studio": "Cherry Studio", hermes: "Hermes Agent", openclaw: "OpenClaw",
@@ -75,6 +78,22 @@ function labelFor(labels: Record<string, string>, key: unknown): string {
 }
 function product(id: unknown) {
   return isId(id) && harnesses[id].mark ? harnesses[id].label : labelFor(productLabels, id);
+}
+
+// Evidence is an explanation, never a source of identity. Ignore impossible
+// combinations from older or unrecognized versions of the receipt.
+function shapeEvidence(raw: JsonObject, id: HarnessId) {
+  if (id !== "unknown" && !harnesses[id].mark) return;
+  const { candidate, matched, strong, considered, runner_up: next } = record(raw.shape);
+  if (!isId(candidate) || !harnesses[candidate].mark ||
+      typeof matched !== "number" || typeof strong !== "number" ||
+      typeof considered !== "number" || typeof next !== "number" ||
+      ![matched, strong, considered, next].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      matched < 2 || matched > considered || considered > 1024 || considered > count(raw.tool_count) ||
+      strong > matched || next >= matched) return;
+  const confirmed = raw.reason === "tool_shape" && candidate === id &&
+    matched >= 3 && (2 * matched >= considered || strong >= 4);
+  return { candidate: harnesses[candidate].label, matched, strong, considered, next, confirmed };
 }
 
 function readClient(value: unknown) {
@@ -164,12 +183,13 @@ export function readHarness(diagnostics: JsonObject) {
   const raw = record(diagnostics.harness);
   const id: HarnessId = isId(raw.id) ? raw.id : raw.id != null ? "unknown" : "legacy";
   const { mark, label } = harnesses[id];
+  const shape = shapeEvidence(raw, id);
   const reason = id === "unknown" ? reasons.get(typeof raw.reason === "string" ? raw.reason : "") ?? "客户端签名未识别"
     : id === "no_tools" ? "请求未声明工具，无法判断客户端"
     : id === "internal" ? "网关内部调用，不参与客户端识别"
     : id === "legacy" ? "这条日志没有保存客户端识别结果，未计入未知来源"
     : id === "unavailable" ? "未读取到可检查的请求体"
-    : "已匹配工具签名";
+    : shape?.confirmed ? "已通过工具名称和参数结构识别" : "已匹配工具签名";
   const before = mark ? count(raw.bytes_before) : 0;
   const after = mark ? count(raw.bytes_after) : 0;
   const changed = before > 0 && after > 0;
@@ -178,7 +198,7 @@ export function readHarness(diagnostics: JsonObject) {
   const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
   const retained = mark && !rewrite ? labelFor(keepReasons, raw.retained) : "";
   return {
-    id, label, mark, reason, before, after, saved, changed, client, rewrite, retained,
+    id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
     base: changed ? count(raw.base_blocks) : 0,

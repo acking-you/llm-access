@@ -168,6 +168,48 @@ async fn legacy_xml_preserves_real_rejections_and_records_upstream_usage() {
 }
 
 #[tokio::test]
+async fn native_classifier_cannot_bypass_an_explicit_account_ceiling() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .expect("environment lock");
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = calls.clone();
+    let app = Router::new().fallback(move || {
+        let received = received.clone();
+        async move {
+            received.fetch_add(1, Ordering::SeqCst);
+            StatusCode::BAD_GATEWAY
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    std::env::set_var(
+        "KIRO_UPSTREAM_BASE_URL",
+        format!("http://{}", listener.local_addr().expect("address")),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    let mut state = super::super::ProviderState::new(
+        Arc::new(RecordingControlStore::default()),
+        static_kiro_route_store(),
+    );
+    state.rpm_limiter = Arc::new(super::super::RpmLimiter::with_scope_ceiling("kiro:", 1));
+    state
+        .rpm_limiter
+        .try_reserve("kiro:kiro-a", 10, Instant::now())
+        .expect("main start")
+        .commit();
+    let response =
+        super::super::provider_entry(state, request(classifier_body(false, false), "valid-secret"))
+            .await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
 async fn auto_mode_keeps_authentication_and_key_concurrency_limits() {
     let store = Arc::new(RecordingControlStore::default());
     store

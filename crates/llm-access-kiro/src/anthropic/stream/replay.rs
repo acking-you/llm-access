@@ -51,6 +51,11 @@ impl Replay {
                     ));
                 }
             },
+            // Responses delays tool publication until the terminal inventory
+            // is verified. A later signature still belongs to a new phase.
+            Event::PendingTool {
+                ..
+            } => self.open_reasoning.clear(),
             Event::ToolUse(value) => {
                 self.open_reasoning.clear();
                 if !self
@@ -85,6 +90,24 @@ impl Replay {
 mod tests {
     use super::*;
     use crate::wire::{AssistantResponseEvent, ReasoningContentEvent};
+
+    #[test]
+    fn deferred_tool_closes_unsigned_reasoning_before_a_late_signature() {
+        let mut replay = Replay::default();
+        replay.observe(&Event::ReasoningContent(ReasoningContentEvent {
+            text: Some("unsigned".into()),
+            ..Default::default()
+        }));
+        replay.observe(&Event::PendingTool {
+            arguments: false,
+        });
+        replay.observe(&Event::ReasoningContent(ReasoningContentEvent {
+            signature: Some("late".into()),
+            ..Default::default()
+        }));
+        assert!(replay.messages(&[]).is_empty());
+    }
+
     #[test]
     fn signed_phases_stay_ordered_while_open_phases_are_discarded() {
         let mut replay = Replay::default();

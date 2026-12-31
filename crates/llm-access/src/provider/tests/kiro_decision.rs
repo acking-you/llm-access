@@ -263,7 +263,7 @@ async fn decision_executes_thinking_guard_policy_over_native_and_responses() {
                 if responses {
                     let text = [
                         json!({"type":"response.output_text.delta","delta":text}),
-                        json!({"type":"response.completed","response":{"usage":{"input_tokens":13,"output_tokens":4,"kiro:credits":{"value":0.002,"unit":"credit"}}}}),
+                        json!({"type":"response.completed","response":{"model":"gpt-5.6-sol","usage":{"input_tokens":13,"output_tokens":4,"kiro:credits":{"value":0.002,"unit":"credit"}}}}),
                     ].iter().map(|event|format!("data: {event}\n\n")).collect::<String>();
                     ([(header::CONTENT_TYPE,"text/event-stream")],text).into_response()
                 } else { kiro_safeguards::native(response_events(&text)) }
@@ -308,6 +308,9 @@ async fn decision_executes_thinking_guard_policy_over_native_and_responses() {
             assert_eq!(sends[0]["protocol"], if responses { "kiro_responses" } else { "kiro_generate" });
             assert_eq!(sends[0]["status_code"], 200);
             assert_eq!(sends[0]["model"], MODEL);
+            if responses {
+                assert_eq!(sends[0]["model_receipt"]["reported"], "gpt-5.6-sol");
+            }
         }
         for (path, body) in captures.lock().expect("captures").iter() {
             assert_eq!(
@@ -453,6 +456,8 @@ async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() 
         .lock()
         .expect("environment lock");
     for (status, answer, limit, expected, stop) in [
+        (500, "last_start", 2, 2, "completed"),
+        (500, "already_full", 2, 1, "completed"),
         (401, "", 2, 2, "completed"),
         (402, "", 2, 2, "completed"),
         (408, "", 2, 2, "completed"),
@@ -546,11 +551,26 @@ async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() 
         b.auth_json.clear();
         b.profile_arn = None; // Exercise lazy account hydration.
         let pool = DecisionPool {
+            rpm: if status == 500 {
+                Arc::new(super::super::RpmLimiter::with_scope_ceiling("kiro:", 1))
+            } else {
+                Arc::default()
+            },
             routes: vec![a.clone(), alias, b],
             scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
             ranker: Arc::default(),
             account_attempt_limit: limit,
         };
+        if answer == "already_full" {
+            pool.rpm
+                .try_reserve(
+                    &super::super::kiro_dispatch::kiro_rpm_scope(&a.routing_identity),
+                    20,
+                    Instant::now(),
+                )
+                .expect("main start")
+                .commit();
+        }
         let main_lease = pool
             .scheduler
             .try_acquire(&a.routing_identity, 1, 0, Instant::now())
@@ -581,6 +601,23 @@ async fn decision_pool_respects_terminal_verdicts_account_budget_and_identity() 
         );
         if expected == 2 {
             assert_eq!(usage.attempts[1].account_name, "decision-b");
+        }
+        if status == 500 {
+            assert_eq!(usage.attempts.last().expect("attempt").account_name, "decision-b");
+            if answer == "already_full" {
+                let skipped = serde_json::to_value(&usage.routing.skipped).expect("skipped");
+                assert_eq!(skipped.as_array().expect("list").len(), 2);
+                assert_eq!(skipped[0]["reason"], "local_rpm_limit");
+                assert!(skipped[0]["remaining_ms"].as_u64().is_some_and(|ms| ms > 0));
+            }
+            let mut next = DecisionUsage::default();
+            let result = DecisionClient::new(&a, &store, &meta)
+                .with_pool(&pool)
+                .decide(&KiroThinkingGuardReviewPolicy, "same identity budget", &mut next)
+                .await;
+            assert!(result.is_err());
+            assert!(next.attempts.is_empty());
+            assert_eq!(captures.lock().expect("captures").len(), expected);
         }
         drop(main_lease);
         server.abort();
@@ -628,6 +665,7 @@ async fn decision_pool_cancellation_retains_fallback_usage_and_releases_lease() 
         kiro_routes: vec![a.clone(), b.clone()],
     };
     let pool = DecisionPool {
+        rpm: Arc::default(),
         routes: vec![a.clone(), b],
         scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
         ranker: Arc::default(),
@@ -695,6 +733,7 @@ async fn decision_pool_cooling_exhaustion_sends_nothing_and_keeps_diagnostics() 
     let route = static_kiro_route();
     let store = static_kiro_route_store();
     let pool = DecisionPool {
+        rpm: Arc::default(),
         routes: vec![route.clone()],
         scheduler: llm_access_kiro::scheduler::KiroRequestScheduler::new(),
         ranker: Arc::default(),

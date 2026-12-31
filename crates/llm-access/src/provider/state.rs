@@ -29,6 +29,32 @@ use crate::{
     moderation::ModerationGate,
 };
 
+fn kiro_account_limiter(setting: Option<&std::ffi::OsStr>) -> RpmLimiter {
+    let Some(value) = setting else { return RpmLimiter::default() };
+    match value
+        .to_str()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+    {
+        Some(0) => RpmLimiter::default(),
+        Some(limit) => RpmLimiter::with_scope_ceiling("kiro:", limit),
+        None => {
+            tracing::error!("invalid LLM_ACCESS_KIRO_ACCOUNT_MAX_RPM, Kiro dispatch is blocked");
+            RpmLimiter::with_scope_ceiling("kiro:", 0)
+        },
+    }
+}
+
+#[test]
+fn account_ceiling_is_opt_in_and_invalid_limits_cannot_open_the_window() {
+    let ceiling = |input: Option<&str>| {
+        kiro_account_limiter(input.map(std::ffi::OsStr::new)).scope_ceiling("kiro:example")
+    };
+    assert_eq!(ceiling(None), None);
+    assert_eq!(ceiling(Some("0")), None);
+    assert_eq!(ceiling(Some("10")), Some(10));
+    assert_eq!(ceiling(Some("-1")), Some(0));
+}
+
 impl ProviderState {
     /// Shared idle-GC wheel for runtime components. Pass this same Arc to new
     /// consumers so they share the existing memory structure and driver task.
@@ -142,7 +168,9 @@ impl ProviderState {
                 gc_wheel.clone(),
             )),
             request_limiter: Arc::new(RequestLimiter::default()),
-            rpm_limiter: Arc::new(RpmLimiter::default()),
+            rpm_limiter: Arc::new(kiro_account_limiter(
+                std::env::var_os("LLM_ACCESS_KIRO_ACCOUNT_MAX_RPM").as_deref(),
+            )),
             gc_wheel,
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
             kiro_request_scheduler: KiroRequestScheduler::with_sessions(

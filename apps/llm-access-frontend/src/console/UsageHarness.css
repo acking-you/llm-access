@@ -181,6 +181,11 @@
   border-inline-start: 2px solid var(--border);
   padding-inline-start: 8px;
 }
+.harness-shape {
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+.harness-shape[data-confirmed="true"] { border-inline-start-color: var(--primary); }
 .harness-evidence b, .harness-template-info b {
   font-weight: 550;
   color: var(--foreground);

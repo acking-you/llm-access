@@ -2,6 +2,7 @@
 
 pub mod email;
 pub mod gc;
+pub mod inline_image;
 pub mod provider_auth;
 pub mod provider_http;
 pub mod provider_replay;

@@ -1,5 +1,38 @@
 # Kiro thinking visibility and stream latency
 
+## Responses snapshots and tools
+
+The Responses decoder streams text immediately and retains a byte count
+and digest per message part. Later snapshots can supply only a missing
+suffix. A conflicting prefix or a late insertion before emitted text stops
+delivery. Item IDs, output positions and public call IDs must agree.
+Tool generation advances upstream progress without exposing actionable
+arguments. A successful terminal response releases the batch after every
+argument object passes validation, including nested duplicate-key checks.
+Partial, refused and contradictory batches cannot start client tools.
+
+The decoder bounds a line to 4 MiB, accumulated function arguments to
+8 MiB and output items and text parts to 4,096 each. After a conflict in an
+active stream it reads up to 8 MiB more for a terminal receipt within the
+existing timeouts. A billed failure retains its token and credit observations.
+Duplicate terminal events do not add a second receipt.
+
+An administrative model probe reads at most 1 MiB of response data in
+30 seconds. It requires text and rejects explicit model mismatches, errors,
+refusals and truncated replies. A successful reply without a reported
+model ID is labeled as such. A probe never grants a model entitlement.
+
+In Usage, each Kiro send retains its requested wire model. Optional
+`protocol_attempts[].model_receipt` compares it with explicit Generate
+`modelId` or Responses `response.model` observations. An exact match uses
+only a status. Known aliases and differences include a bounded model ID.
+An automatic selection is a resolution, and contradictory IDs or opaque
+values carry only a warning. Missing and older receipts remain unknown.
+The receipt is diagnostic only. It cannot affect health, pricing, retry
+decisions, the client-visible model or the system template.
+
+## Thinking visibility
+
 The native Kiro adapter defaults to exposing thinking summaries when the
 request enables thinking (`adaptive` or `enabled`) and omits `thinking.display`.
 This is a gateway presentation policy. It does not change the selected model,

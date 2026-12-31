@@ -5,6 +5,15 @@ use anyhow::{ensure, Result};
 
 use crate::{canonical::Protocol, parser::decoder::EventStreamDecoder, responses, wire::Event};
 
+/// Compare only documented aliases. Family matches or fallback preferences
+/// are not evidence that a specific model answered.
+pub fn same_reported_model(expected: &str, reported: &str) -> bool {
+    use llm_access_kiro_wire::model::decimal_claude_alias;
+    expected.eq_ignore_ascii_case(reported)
+        || decimal_claude_alias(expected)
+            .is_some_and(|name| decimal_claude_alias(reported).as_ref() == Some(&name))
+}
+
 /// Decode CreateResponse SSE or GenerateAssistantResponse EventStream straight
 /// into the shared inference events consumed by policy, tools and accounting.
 pub enum Decoder {

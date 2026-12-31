@@ -36,6 +36,11 @@ fn product(word: &str) -> Option<&'static str> {
         | "acp-extension-codex"
         | "@agentclientprotocol/codex-acp" => "codex",
         "claude-cli" | "claude-code" | "claude code" => "claude-code",
+        "claude-agent-sdk" | "claude agent sdk" | "claude_agent_sdk" => "claude-agent-sdk",
+        "grok-build" | "grok build" | "grokbuild" => "grok-build",
+        "traecode" | "trae-code" | "trae code" => "trae-code",
+        "zcode" | "zcode-cli" => "zcode",
+        "chatbox" | "chatbox-ai" => "chatbox",
         "claude-desktop" | "claude desktop" => "claude-desktop",
         "opencode" | "opencode-cli" | "opencode-desktop" => "opencode",
         "dsh" | "deepseek-harness" | "deepseek harness" => "dsh",

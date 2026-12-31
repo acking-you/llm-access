@@ -5,6 +5,7 @@
 mod client;
 mod detect;
 mod prompt;
+mod shape;
 
 use std::collections::BTreeSet;
 
@@ -14,6 +15,7 @@ pub use prompt::{render_template, Rewrite, SystemSlot};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+pub use shape::Evidence;
 
 const MAX_TOOLS: usize = 1024;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
@@ -27,6 +29,10 @@ pub struct HarnessReport {
     pub id: &'static str,
     /// Evidence for the decision. Not a client-supplied label.
     pub reason: &'static str,
+    /// Optional count-only corroboration or a partial match. An inconclusive
+    /// candidate is never authorization to rewrite a prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Evidence>,
     /// Optional, unauthenticated client or SDK evidence for operators only.
     /// Independent of the tool decision, filtering, and rewrite permission.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,6 +66,7 @@ impl Default for HarnessReport {
         Self {
             id: "unavailable",
             reason: "not_inspected",
+            shape: None,
             client: None,
             rewrite: None,
             retained: None,
@@ -108,12 +115,11 @@ impl Analysis {
         if !request.is_object() {
             return result;
         }
-        let tools = match request.get("tools") {
-            None | Some(Value::Null) => &[][..],
-            Some(Value::Array(tools)) => tools.as_slice(),
-            Some(_) => {
+        let tools = match declarations(request) {
+            Ok(tools) => tools,
+            Err(reason) => {
                 result.report.id = "unknown";
-                result.report.reason = "invalid_catalog";
+                result.report.reason = reason;
                 return result;
             },
         };
@@ -131,11 +137,14 @@ impl Analysis {
         }
         result.report.tool_count = catalog.specs.len();
         result.report.signature = Some(catalog.signature());
-        match detect::identify(&catalog.specs) {
+        let assessment = shape::assess(&catalog.specs, detect::identify(&catalog.specs));
+        result.report.shape = assessment.evidence;
+        match assessment.decision {
             Ok(harness) => {
                 result.known = Some(harness);
                 result.report.id = harness.id();
-                result.report.reason = "tool_signature";
+                result.report.reason =
+                    if assessment.confirmed { "tool_shape" } else { "tool_signature" };
                 result.report.retained = Some("no_system");
                 result.model = request.get("model").and_then(Value::as_str)
                     .filter(|m| prompt::safe_model(m)).map(str::to_owned);
@@ -185,6 +194,41 @@ impl Analysis {
         self.report.skill_blocks = usize::from(edit.skills);
         self.report.bytes_before = before;
         self.report.bytes_after = text.len() - outer_whitespace;
+    }
+}
+
+// Responses Lite permits one developer declaration at the very beginning.
+// Only accept exactly that envelope. A user turn, a result, or a change in
+// visibility later in a conversation cannot supply an initial catalog.
+fn declarations(request: &Value) -> Result<&[Value], &'static str> {
+    let tools = match request.get("tools") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(tools)) => tools.as_slice(),
+        _ => return Err("invalid_catalog"),
+    };
+    let Some(input) = request.get("input").and_then(Value::as_array) else {
+        return Ok(tools);
+    };
+    if input.len() > 16_384 {
+        return Err("catalog_limit");
+    }
+    let mut declarations = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item["type"] == "additional_tools");
+    match declarations.next() {
+        None => Ok(tools),
+        Some((0, prefix))
+            if tools.is_empty()
+                && prefix["role"] == "developer"
+                && declarations.next().is_none() =>
+        {
+            prefix["tools"]
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or("invalid_catalog")
+        },
+        _ => Err("invalid_catalog"),
     }
 }
 
@@ -312,7 +356,7 @@ impl<'a> Catalog<'a> {
                 String::new()
             };
             let properties = if let Some(schema) = schema.filter(|s| !s.is_null() && !custom) {
-                if !schema.is_object() {
+                if !schema.is_object() || schema.get("type").is_some_and(|v| v != "object") {
                     return Err("invalid_catalog");
                 }
                 self.charge_value(schema, 0)?;
@@ -337,6 +381,7 @@ impl<'a> Catalog<'a> {
             let client = matches!(kind, "client" | "function" | "custom");
             self.specs.push(Tool {
                 name,
+                direct: client && namespace.is_none(),
                 description: description.filter(|_| client),
                 custom,
                 format,

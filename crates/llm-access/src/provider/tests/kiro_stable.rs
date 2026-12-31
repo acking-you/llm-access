@@ -225,11 +225,11 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
                     }
                     let text = format!("data: {}\n\ndata: {}\n\n",
                         json!({"type":"response.output_text.delta","delta":"stable answer"}),
-                        json!({"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":3,"kiro:credits":{"value":0.1}}}}));
+                        json!({"type":"response.completed","response":{"model":"claude-sonnet-5.5","usage":{"input_tokens":20,"output_tokens":3,"kiro:credits":{"value":0.1}}}}));
                     ([(header::CONTENT_TYPE,"text/event-stream")],text).into_response()
                 } else if path == "/generateAssistantResponse" {
                     let mut bytes = Vec::new();
-                    for (kind,payload) in [("assistantResponseEvent",json!({"content":"stable answer"})),("metadataEvent",json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),("meteringEvent",json!({"usage":0.1}))] {
+                    for (kind,payload) in [("assistantResponseEvent",json!({"content":"stable answer","modelId":"claude-opus-5-5"})),("metadataEvent",json!({"stopReason":"END_TURN","tokenUsage":{"uncachedInputTokens":20,"outputTokens":3}})),("meteringEvent",json!({"usage":0.1}))] {
                         llm_access_kiro::parser::frame::encode_json_frame(&mut bytes,"event",":event-type",kind,&payload);
                     }
                     ([(header::CONTENT_TYPE,"application/vnd.amazon.eventstream")],bytes).into_response()
@@ -355,6 +355,12 @@ async fn stable_protocol_gate_dispatches_native_or_responses_for_both_client_mod
             assert_eq!(sends[0]["protocol"], protocol);
             assert_eq!(sends[0]["endpoint"], path);
             assert_eq!(sends[0]["model"], "claude-opus-5.5");
+            let receipt = if use_responses {
+                json!({"status":"different","reported":"claude-sonnet-5.5"})
+            } else {
+                json!({"status":"alias","reported":"claude-opus-5-5"})
+            };
+            assert_eq!(sends[0]["model_receipt"], receipt);
             assert_eq!(sends[0]["status_code"], 200);
             assert_eq!(sends[0]["outcome"], "headers_received");
             assert_eq!(sends[0]["account_name"], diagnostics["kiro_cache_routing"]["selected_account"]);

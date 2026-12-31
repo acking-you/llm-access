@@ -19,6 +19,7 @@ use crate::provider::{
 };
 
 pub(in crate::provider) struct DecisionPool {
+    pub rpm: Arc<crate::provider::RpmLimiter>,
     /// Already filtered by the key and active routing stage. Never re-resolve
     /// candidates using the auxiliary model name or enter another provider.
     pub routes: Vec<ProviderKiroRoute>,
@@ -83,8 +84,11 @@ pub(super) async fn decide<P: DecisionPolicy>(
         .map(|r| &r.routing_identity)
         .collect::<HashSet<_>>();
     let limit = pool.account_attempt_limit.max(1).min(identities.len());
-    let per_account =
-        if client.target.rpm().is_some() { Duration::from_secs(18) } else { CALL_TIMEOUT };
+    let per_account = if matches!(client.target, super::Target::Pool { .. }) {
+        Duration::from_secs(18)
+    } else {
+        CALL_TIMEOUT
+    };
     let total = per_account.saturating_mul(u32::try_from(limit).unwrap_or(u32::MAX));
     let deadline = tokio::time::Instant::now() + total;
     usage.routing = RoutingUsage {
@@ -98,17 +102,35 @@ pub(super) async fn decide<P: DecisionPolicy>(
     let mut last_error = DecisionError::Upstream;
     for account_number in 1..=limit {
         let start = std::time::Instant::now();
-        for route in &pool.routes {
+        let rpm_loads = client.target.rpm().map(|rpm| {
+            let scopes = pool.routes.iter().map(|route| {
+                (route.routing_identity.as_str(), route.account_request_rpm_limit)
+            });
+            rpm.load_snapshots("kiro:", scopes, start)
+        });
+        for (index, route) in pool.routes.iter().enumerate() {
+            let mut remaining_ms = None;
             let reason = if !route.has_review_credit()
                 || !crate::provider::route_selection::credit_available(route, &pool.scheduler) {
                 "no_credit"
             } else if crate::provider::kiro_capabilities::model_available(route, client.target.model()) == Some(false) {
                 "model_cooldown"
+            } else if let Some(load) = rpm_loads
+                .as_ref()
+                .and_then(|loads| loads.get(index))
+                .filter(|load| load.retry_after_ms > 0)
+            {
+                remaining_ms = Some(load.retry_after_ms);
+                "local_rpm_limit"
             } else {
                 continue;
             };
             if failed.insert(route.account_name.clone()) {
-                usage.routing.skipped.push(SkippedAccount {account_name: route.account_name.clone(), reason, remaining_ms: None});
+                usage.routing.skipped.push(SkippedAccount {
+                    account_name: route.account_name.clone(),
+                    reason,
+                    remaining_ms,
+                });
             }
         }
         // The main request owns this permit. Reacquiring it at concurrency=1

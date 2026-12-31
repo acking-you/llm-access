@@ -42,6 +42,21 @@ function label(row: JsonObject): { text: string; tone: Tone } {
 const string = (value: unknown) => typeof value === "string" ? value : "";
 const integer = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 
+function modelReceipt(row: JsonObject) {
+  if (row.protocol !== "kiro_responses" && row.protocol !== "kiro_generate") return null;
+  const raw = row.model_receipt;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { status, reported } = raw as JsonObject;
+  if (status === "matched") return { text: "上游回报一致", warning: false };
+  if (status === "conflict") return { text: "同次发送的模型回报不一致", warning: true };
+  if (status === "unrecognized") return { text: "上游模型标识无法核对", warning: true };
+  if (typeof reported !== "string" || !/^[a-zA-Z0-9._-]{1,128}$/.test(reported)) return null;
+  if (status === "different") return { text: "模型不同 · 上游回报 " + reported, warning: true };
+  if (status === "alias") return { text: "同一模型别名 · " + reported, warning: false };
+  if (status === "resolved") return { text: "上游回报 " + reported, warning: false };
+  return null;
+}
+
 function reviewFailure(row: JsonObject, detail: JsonObject, count: number) {
   const kiro = ["kiro_generate", "kiro_responses", "kiro_mcp"].includes(string(row.protocol));
   if (!kiro) return "";
@@ -69,6 +84,7 @@ export function protocolTimeline(detail: JsonObject) {
       protocol: protocolName(row.protocol) || "未记录协议",
       account: string(row.account_name),
       model: string(row.model),
+      receipt: modelReceipt(row),
       endpoint: /^\/[a-zA-Z0-9/_-]{1,80}$/.test(path) && !path.includes("//") ? path : "",
       elapsedMs: integer(row.elapsed_ms),
       managed: row.scope === "managed_hop" || row.scope === "managed_review",

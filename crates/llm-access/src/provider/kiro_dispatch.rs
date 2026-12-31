@@ -1306,6 +1306,7 @@ async fn dispatch_kiro_inner(
                 ));
             },
         };
+    super::kiro_media::normalize_network_image_aliases(&mut payload);
     if key_policy.remote_media_resolution_enabled {
         if let Err(err) = resolve_kiro_remote_media_sources(&mut payload).await {
             let message = err.to_string();
@@ -1944,7 +1945,7 @@ async fn dispatch_kiro_inner(
             scheduler: &kiro_request_scheduler,
             ranker: &kiro_latency_ranker,
             simulator: Some(&kiro_cache_simulator),
-            rpm: (!usage_meta.kiro_classifier_request).then_some(&rpm_limiter),
+            rpm: dispatch_rpm(&rpm_limiter, usage_meta.kiro_classifier_request),
         })
         .select(
             CacheRouteInput {
@@ -2816,6 +2817,7 @@ async fn dispatch_kiro_inner(
                     },
                 });
         let decision_pool = super::kiro_decision::pool::DecisionPool {
+            rpm: rpm_limiter.clone(),
             routes: routes
                 .into_iter()
                 .filter(|candidate| !failed_accounts.contains(&candidate.account_name))
@@ -4026,7 +4028,7 @@ pub(super) async fn call_kiro_classifier_once(
         })?;
     let route = &hydrated;
     use super::kiro_decision::Target;
-    let check_pool = |usage_meta: &ProviderUsageMetadata| {
+    let check_pool = |route: &ProviderKiroRoute, usage_meta: &ProviderUsageMetadata| {
         check_dispatch_credit(route, usage_meta)?;
         check_model_cooldown(route, target.model())?;
         if let Target::Pool {
@@ -4047,14 +4049,14 @@ pub(super) async fn call_kiro_classifier_once(
         }
         Ok(())
     };
-    check_pool(usage_meta)?;
+    check_pool(route, usage_meta)?;
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let request_body = compile_single(
         request,
         match target {
-            Target::Auxiliary => features.auxiliary_create_response_enabled,
-            Target::Classifier => false,
+            Target::Auxiliary(_) => features.auxiliary_create_response_enabled,
+            Target::Classifier(_) => false,
             Target::Pool { .. } => features.create_response_enabled,
         },
         route,
@@ -4064,20 +4066,21 @@ pub(super) async fn call_kiro_classifier_once(
     runtime.invocation_id = invocation_id.to_owned();
     runtime.attempt = attempt;
     runtime.max_attempts =
-        if target.rpm().is_some() { 1 } else { super::kiro_decision::MAX_ATTEMPTS };
+        if matches!(target, Target::Pool { .. }) { 1 } else { super::kiro_decision::MAX_ATTEMPTS };
     usage_meta.kiro_model_fallback_header = None;
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false)
         .await
         .map_err(|error| kiro_auth_refresh_failure(&error))?;
-    // Only the internal auxiliary classifier has a separate budget. A
-    // general review model reserves the production account window per send.
-    check_pool(usage_meta)?;
+    // Reserve per physical attempt, after credential preparation. Classifiers
+    // join this window when the operator enables the account-wide ceiling.
+    let current = continuation_account(route, route_store, usage_meta).await?;
+    check_pool(&current, usage_meta)?;
     let reservation = target
         .rpm()
         .map(|limiter| {
             limiter.try_reserve(
                 &kiro_rpm_scope(&route.routing_identity),
-                route.account_request_rpm_limit,
+                current.account_request_rpm_limit,
                 Instant::now(),
             )
         })
@@ -4097,6 +4100,45 @@ pub(super) async fn call_kiro_classifier_once(
                 KiroRouteFailureKind::RetryNext,
             )
         })
+}
+
+// A held concurrency permit protects a slot, not the lifetime of a route.
+// Re-read the active account at the physical continuation boundary. Never
+// silently move already-compiled history to a new identity or proxy.
+async fn continuation_account(
+    route: &ProviderKiroRoute,
+    route_store: &dyn ProviderRouteStore,
+    meta: &ProviderUsageMetadata,
+) -> Result<ProviderKiroRoute, KiroRouteFailure> {
+    let unavailable = || {
+        KiroRouteFailure::synthetic(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Kiro continuation account is unavailable or has changed".into(),
+            KiroRouteFailureKind::RetryNext,
+        )
+    };
+    let mut current = route_store
+        .resolve_kiro_account_route(&route.account_name)
+        .await
+        .map_err(|_| unavailable())?
+        .filter(|candidate| {
+            candidate.account_name == route.account_name
+                && candidate.routing_identity == route.routing_identity
+                && !candidate.auth_json.trim().is_empty()
+                && candidate.proxy == route.proxy
+                && candidate.profile_arn == route.profile_arn
+                && candidate.api_region.eq_ignore_ascii_case(&route.api_region)
+        })
+        .ok_or_else(unavailable)?;
+    // A route alias or intervening policy change can only tighten this turn.
+    current.account_request_rpm_limit = current
+        .account_request_rpm_limit
+        .min(route.account_request_rpm_limit);
+    current.minimum_remaining_credits_before_block = current
+        .minimum_remaining_credits_before_block
+        .max(route.minimum_remaining_credits_before_block);
+    check_dispatch_credit(&current, meta)?;
+    Ok(current)
 }
 
 fn check_dispatch_credit(
@@ -4164,20 +4206,21 @@ async fn call_kiro_generate_for_route_inner(
             };
         check_dispatch_credit(route, usage_meta)?;
         check_model_cooldown(route, model)?;
-        let rpm_reservation = if usage_meta.kiro_classifier_request {
-            None
+        let limit = if attempt > 0
+            || usage_meta.protocol_trace.last_account().as_deref() == Some(&route.account_name)
+        {
+            let current = continuation_account(route, route_store, usage_meta).await?;
+            check_model_cooldown(&current, model)?;
+            current.account_request_rpm_limit
         } else {
-            Some(
-                match rpm_limiter.try_reserve(
-                    &kiro_rpm_scope(&route.routing_identity),
-                    route.account_request_rpm_limit,
-                    Instant::now(),
-                ) {
-                    Ok(reservation) => reservation,
-                    Err(rejection) => return Err(local_kiro_rpm_failure(route, rejection)),
-                },
-            )
+            route.account_request_rpm_limit
         };
+        let rpm_reservation = dispatch_rpm(rpm_limiter, usage_meta.kiro_classifier_request)
+            .map(|limiter| {
+                limiter.try_reserve(&kiro_rpm_scope(&route.routing_identity), limit, Instant::now())
+            })
+            .transpose()
+            .map_err(|rejection| local_kiro_rpm_failure(route, rejection))?;
         let response = match send_kiro_generate_request(
             route,
             &call_ctx,
@@ -4429,9 +4472,10 @@ pub async fn call_kiro_mcp_for_route(
         attempt += 1;
         runtime_headers.attempt = attempt;
         check_dispatch_credit(route, usage_meta)?;
+        let current = continuation_account(route, route_store, usage_meta).await?;
         let rpm_reservation = match rpm_limiter.try_reserve(
             &kiro_rpm_scope(&route.routing_identity),
-            route.account_request_rpm_limit,
+            current.account_request_rpm_limit,
             Instant::now(),
         ) {
             Ok(reservation) => reservation,
@@ -4783,6 +4827,10 @@ pub(super) fn normalize_kiro_limits(routes: &mut [ProviderKiroRoute]) {
 
 pub(super) fn kiro_rpm_scope(routing_identity: &str) -> String {
     format!("kiro:{routing_identity}")
+}
+
+pub(super) fn dispatch_rpm(rpm: &RpmLimiter, classifier: bool) -> Option<&RpmLimiter> {
+    (!classifier || rpm.scope_ceiling("kiro:").is_some()).then_some(rpm)
 }
 
 fn local_kiro_rpm_failure(

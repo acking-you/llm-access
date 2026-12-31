@@ -1,10 +1,16 @@
 //! Decode CreateResponse SSE and normalize provider errors.
 //! Encoding belongs exclusively to the canonical request compiler.
 
+mod arguments;
+mod functions;
+mod snapshots;
+
 use std::collections::BTreeMap;
 
 use anyhow::{bail, Context};
+use functions::Call;
 use serde_json::{json, Map, Value};
+use snapshots::{index, Ledger};
 
 use crate::wire::{
     AssistantResponseEvent, CodeReferenceEvent, ContextUsageEvent, Event, MetadataEvent,
@@ -102,29 +108,37 @@ pub fn normalized_error(status: u16, body: &Value) -> (String, Value) {
     (exception.into(), output)
 }
 
-#[derive(Default)]
-struct Call {
-    id: String,
-    name: String,
-    has_arguments: bool,
-    stopped: bool,
-    incomplete: bool,
-}
-
 // Some peers report the item status only in the final response snapshot.
 // An absent snapshot is common for streamed calls. An explicit failure is
 // authoritative even if function_call_arguments.done arrived first.
 fn unfinished_call(item: &Value) -> bool {
-    item["type"] == "function_call" && item["status"].as_str().is_some_and(|s| s != "completed")
+    item["type"] == "function_call"
+        && item
+            .get("status")
+            .is_some_and(|status| status != "completed")
+}
+
+fn unfinished_message(item: &Value) -> bool {
+    item["type"] == "message"
+        && item
+            .get("status")
+            .is_some_and(|status| status != "completed")
 }
 
 #[derive(Default)]
 pub struct Decoder {
     pending: Vec<u8>,
-    calls: BTreeMap<String, Call>,
-    current_call: Option<String>,
+    ledger: Box<Ledger>,
+    calls: BTreeMap<usize, Call>,
+    call_ids: BTreeMap<String, usize>,
+    argument_bytes: usize,
+    announced_model: Option<String>,
+    terminal_model: Option<String>,
+    conflict: Option<String>,
+    discarded_bytes: usize,
     terminal: bool,
     refusal_seen: bool,
+    message_incomplete: bool,
     refusal_text: String,
 }
 
@@ -136,6 +150,12 @@ fn append_refusal_text(buffer: &mut String, text: &str) {
 }
 
 impl Decoder {
+    /// Identity reported by the upstream, when present. Never infer one from
+    /// a requested model, an item of user content or a fallback target.
+    pub fn reported_models(&self) -> [Option<&str>; 2] {
+        [self.announced_model.as_deref(), self.terminal_model.as_deref()]
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> anyhow::Result<Vec<Event>> {
         let mut output = Vec::new();
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
@@ -164,6 +184,15 @@ impl Decoder {
     }
 
     fn line(&mut self, line: &[u8], output: &mut Vec<Event>) -> anyhow::Result<()> {
+        if self.terminal {
+            return Ok(());
+        }
+        if self.conflict.is_some() || self.refusal_seen {
+            self.discarded_bytes = self.discarded_bytes.saturating_add(line.len());
+            if self.discarded_bytes > 8 * 1024 * 1024 {
+                bail!("CreateResponse did not settle after refusal or stream conflict");
+            }
+        }
         let line = std::str::from_utf8(line).context("invalid CreateResponse SSE UTF-8")?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
             return Ok(());
@@ -176,41 +205,91 @@ impl Decoder {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
-        self.event(&value, output)
+        // After a contradiction do not forward further content. Drain only
+        // to a bounded terminal receipt, so a billed error remains visible.
+        let terminal = matches!(
+            value["type"].as_str(),
+            Some(
+                "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "response.cancelled"
+                    | "error"
+            )
+        );
+        if !terminal && self.conflict.is_none() {
+            self.observe_refusal(&value);
+            // A refusal is authoritative even when the final receipt omits
+            // the output. Keep draining to settle, never publish later tools.
+            if self.refusal_seen {
+                return Ok(());
+            }
+        }
+        if self.conflict.is_none() {
+            let start = output.len();
+            match self.event(&value, output) {
+                Ok(()) => return Ok(()),
+                Err(error) if !terminal && self.ledger.is_empty() => return Err(error),
+                Err(error) => {
+                    output.truncate(start);
+                    self.conflict = Some(error.to_string());
+                },
+            }
+        }
+        if terminal {
+            let response = if value["type"] == "error" { &value } else { &value["response"] };
+            if response["usage"].is_object() {
+                emit_usage(MetadataEvent::default(), &response["usage"], false, output);
+            }
+            output.push(Event::Error {
+                error_code: "InconsistentResponseStream".into(),
+                error_message: self
+                    .conflict
+                    .take()
+                    .context("missing CreateResponse validation failure")?,
+            });
+            self.terminal = true;
+        }
+        Ok(())
     }
 
     fn event(&mut self, value: &Value, output: &mut Vec<Event>) -> anyhow::Result<()> {
-        if self.terminal {
-            return Ok(());
-        }
         match value["type"].as_str().unwrap_or_default() {
-            "response.output_text.delta" => {
-                output.push(Event::AssistantResponse(AssistantResponseEvent {
-                    content: value["delta"].as_str().context("invalid CreateResponse text delta")?.to_owned(),
-                    ..Default::default()
-                }));
+            "response.created" => {
+                if let Some(model) = value["response"]["model"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 1024)
+                {
+                    self.announced_model.get_or_insert_with(|| model.to_owned());
+                }
+            },
+            "response.output_text.delta" | "response.output_text.done" => {
+                self.ledger.text_event(value, output)?;
+            },
+            "response.content_part.done" if value["part"]["type"] == "output_text" => {
+                self.ledger.text_event(value, output)?;
+            },
+            "response.output_item.added" | "response.output_item.done"
+                if value["item"]["type"] == "message" =>
+            {
+                let item = &value["item"];
+                let position = index(value, "output_index")?;
+                if value["type"] == "response.output_item.added" {
+                    self.ledger.slot(
+                        snapshots::Kind::Message,
+                        position,
+                        snapshots::identifier(item, "id")?,
+                    )?;
+                } else {
+                    self.message_incomplete |= unfinished_message(item);
+                    self.ledger.message(item, position, output)?;
+                }
             },
             "response.reasoning_text.delta" | "response.reasoning.delta" => {
                 output.push(Event::ReasoningContent(ReasoningContentEvent {
                     text: value["delta"].as_str().map(str::to_owned),
                     ..Default::default()
                 }));
-            },
-            "response.refusal.delta" => {
-                // The terminal event determines whether this text belongs to a
-                // completed message or a content-filtered turn.
-                self.refusal_seen = true;
-                if let Some(text) = value["delta"].as_str() {
-                    append_refusal_text(&mut self.refusal_text, text);
-                }
-            },
-            "response.refusal.done" => {
-                self.refusal_seen = true;
-                if self.refusal_text.is_empty() {
-                    if let Some(text) = value["refusal"].as_str() {
-                        append_refusal_text(&mut self.refusal_text, text);
-                    }
-                }
             },
             "response.output_item.done" if value["item"]["type"] == "reasoning" => {
                 if let Some(encoded) = value["item"]["encrypted_content"].as_str() {
@@ -234,220 +313,28 @@ impl Decoder {
                     }
                 }
             },
-            "response.output_item.added" if value["item"]["type"] == "function_call" => {
-                let item = &value["item"];
-                let id = item["call_id"]
-                    .as_str()
-                    .or_else(|| item["id"].as_str())
-                    .filter(|s| !s.is_empty())
-                    .context("missing CreateResponse call id")?;
-                let key = item["id"].as_str().filter(|key| !key.is_empty()).unwrap_or(id);
-                let name = item["name"].as_str().filter(|name| !name.is_empty())
-                    .context("missing CreateResponse function name")?;
-                // The decoder retains identifiers and repeats them on every delta.
-                if [id, key, name].iter().any(|value| value.len() > 1024) {
-                    bail!("CreateResponse tool identifier exceeds 1024 bytes");
-                }
-                if self.calls.len() >= 4096 || self.calls.contains_key(key) {
-                    bail!("duplicate or excessive CreateResponse tool calls");
-                }
-                let args = item["arguments"].as_str().unwrap_or_default();
-                let call = Call {
-                    id: id.into(),
-                    name: name.into(),
-                    has_arguments: !args.is_empty(),
-                    ..Call::default()
-                };
-                emit_call(output, &call, args, false);
-                self.current_call = Some(key.into());
-                self.calls.insert(key.into(), call);
+            "response.output_item.added" | "response.output_item.done"
+                if value["item"]["type"] == "function_call" =>
+            {
+                self.function_item(
+                    &value["item"],
+                    index(value, "output_index")?,
+                    value["type"] == "response.output_item.added",
+                    output,
+                )?;
             },
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                let key = value["item_id"]
-                    .as_str()
-                    .or(self.current_call.as_deref())
-                    .context("CreateResponse arguments without function call")?;
-                let call = self
-                    .calls
-                    .get_mut(key)
-                    .context("unknown CreateResponse function call")?;
-                if call.stopped {
-                    return Ok(());
-                }
-                if value["type"] == "response.function_call_arguments.delta" {
-                    let delta = value["delta"]
-                        .as_str()
-                        .context("invalid CreateResponse arguments delta")?;
-                    call.has_arguments |= !delta.is_empty();
-                    emit_call(output, call, delta, false);
-                } else {
-                    if !call.has_arguments {
-                        emit_call(
-                            output,
-                            call,
-                            value["arguments"].as_str().unwrap_or_default(),
-                            false,
-                        );
-                    }
-                    emit_call(output, call, "", true);
-                    call.stopped = true;
-                }
+                self.function_arguments(value, output)?;
             },
-            "response.output_item.done" if value["item"]["type"] == "function_call" => {
-                let item = &value["item"];
-                let key = item["id"]
-                    .as_str()
-                    .or_else(|| item["call_id"].as_str())
-                    .context("missing CreateResponse completed call id")?;
-                let call = self
-                    .calls
-                    .get_mut(key)
-                    .context("unknown CreateResponse completed call")?;
-                // The arguments can close before the item reports its final status.
-                call.incomplete |= unfinished_call(item);
-                if !call.stopped && !call.has_arguments {
-                    emit_call(
-                        output,
-                        call,
-                        item["arguments"].as_str().unwrap_or_default(),
-                        false,
-                    );
-                    call.has_arguments = true;
-                }
-            },
-            "response.completed" | "response.incomplete" => {
-                let response = &value["response"];
-                let incomplete =
-                    value["type"] == "response.incomplete" || response["status"] == "incomplete";
-                let incomplete_reason = response
-                    .pointer("/incomplete_details/reason")
-                    .and_then(Value::as_str);
-                let filtered = incomplete && incomplete_reason == Some("content_filter");
-                let refusal_part = response["output"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|item| item["content"].as_array().into_iter().flatten())
-                    .find(|part| part["type"] == "refusal");
-                if self.refusal_text.is_empty() {
-                    if let Some(text) = refusal_part.and_then(|part| part["refusal"].as_str()) {
-                        append_refusal_text(&mut self.refusal_text, text);
-                    }
-                }
-                let observed_refusal = filtered || self.refusal_seen || refusal_part.is_some();
-                let completed = !incomplete
-                    && !observed_refusal
-                    && matches!(response["status"].as_str(), None | Some("completed"))
-                    && !response["output"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(unfinished_call));
-                if completed {
-                    for call in self
-                        .calls
-                        .values_mut()
-                        .filter(|call| !call.stopped && !call.incomplete)
-                    {
-                        emit_call(output, call, "", true);
-                        call.stopped = true;
-                    }
-                }
-                let reason = if filtered {
-                    "CONTENT_FILTERED"
-                } else if incomplete {
-                    match incomplete_reason {
-                        Some("max_output_tokens") => "MAX_TOKENS",
-                        Some("compaction_required_for_model_handoff") => {
-                            "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF"
-                        },
-                        _ => "INCOMPLETE",
-                    }
-                } else if completed
-                    && !self.calls.is_empty()
-                    && self.calls.values().all(|call| call.stopped && !call.incomplete)
-                {
-                    // Responses completes the response even when it is the client's
-                    // turn to run tools. Keep that handoff in Messages and SSE.
-                    "TOOL_USE"
-                } else {
-                    "END_TURN"
-                };
-                let mut metadata = MetadataEvent {
-                    stop_reason: Some(reason.to_owned()),
-                    ..Default::default()
-                };
-                if observed_refusal {
-                    metadata.stop_details = Some(StopDetails {
-                        responses_refusal: Some(ResponsesRefusal {
-                            terminal_event: value["type"].as_str().unwrap_or_default().into(),
-                            response_id: response["id"].as_str().map(str::to_owned),
-                            incomplete_reason: incomplete_reason.map(str::to_owned),
-                            text: (!self.refusal_text.is_empty()).then(||self.refusal_text.clone()),
-                        }),
-                        refusal: filtered.then(|| RefusalDetails {
-                            category: Some("content_filter".to_owned()),
-                            ..Default::default()
-                        }),
-                    });
-                    if !filtered && !self.refusal_text.is_empty() {
-                        output.push(Event::AssistantResponse(AssistantResponseEvent {
-                            content: std::mem::take(&mut self.refusal_text),
-                            ..Default::default()
-                        }));
-                    }
-                }
-                let usage = &response["usage"];
-                if let (Some(input), Some(output_tokens)) =
-                    (usage["input_tokens"].as_u64(), usage["output_tokens"].as_u64())
-                {
-                    let cached = usage
-                        .pointer("/input_tokens_details/cached_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_default()
-                        .min(input);
-                    metadata.token_usage = Some(TokenUsage {
-                        uncached_input_tokens: input - cached,
-                        cache_read_input_tokens: cached,
-                        output_tokens,
-                        total_tokens: usage["total_tokens"].as_u64(),
-                        ..Default::default()
-                    });
-                }
-                let refusal_metadata = if filtered {
-                    Some(metadata)
-                } else {
-                    output.push(Event::Metadata(metadata));
-                    None
-                };
-                if let Some(percent) = usage["kiro:context_usage_percentage"]
-                    .as_f64()
-                    .filter(|n| n.is_finite())
-                {
-                    output.push(Event::ContextUsage(ContextUsageEvent { context_usage_percentage: percent }));
-                }
-                let credits = &usage["kiro:credits"];
-                if let Some(amount) = credits["value"].as_f64().filter(|n| n.is_finite()) {
-                    output.push(Event::Metering(MeteringEvent {
-                        unit: credits["unit"].as_str().map(str::to_owned),
-                        _unit_plural: credits["unit_plural"].as_str().map(str::to_owned),
-                        usage: Some(amount),
-                    }));
-                }
-                // The native stream stops at a typed refusal. Deliver any
-                // terminal usage observations before that outcome.
-                if let Some(metadata) = refusal_metadata {
-                    output.push(Event::Metadata(metadata));
-                }
-                self.terminal = true;
-            },
-            "error" | "response.failed" => {
+            "response.completed" | "response.incomplete" => self.complete(value, output)?,
+            "error" | "response.failed" | "response.cancelled" => {
                 let error = if value["type"] == "error" {
                     value.get("error").unwrap_or(value)
                 } else {
                     &value["response"]["error"]
                 };
-                let (kind, payload) = normalized_error(0, error);
-                output.push(Event::Exception { exception_type: kind, message: payload.to_string() });
-                self.terminal = true;
+                let response = if value["type"] == "error" { value } else { &value["response"] };
+                self.failure(response, error, output);
             },
             "kiro:code_reference.added" => {
                 let references: Vec<_> = value["annotations"]
@@ -478,15 +365,224 @@ impl Decoder {
         }
         Ok(())
     }
+
+    fn observe_refusal(&mut self, value: &Value) {
+        match value["type"].as_str() {
+            Some("response.refusal.delta") => {
+                self.refusal_seen = true;
+                if let Some(delta) = value["delta"].as_str() {
+                    append_refusal_text(&mut self.refusal_text, delta);
+                }
+            },
+            Some("response.refusal.done") => self.refusal_snapshot(value),
+            Some("response.content_part.added" | "response.content_part.done")
+                if value["part"]["type"] == "refusal" =>
+            {
+                self.refusal_snapshot(&value["part"])
+            },
+            Some("response.output_item.added" | "response.output_item.done") => {
+                self.observe_message_refusal(&value["item"]);
+            },
+            _ => {},
+        }
+    }
+
+    fn observe_message_refusal(&mut self, item: &Value) {
+        for part in item["content"].as_array().into_iter().flatten() {
+            if part["type"] == "refusal" {
+                self.refusal_snapshot(part);
+            }
+        }
+    }
+
+    fn refusal_snapshot(&mut self, part: &Value) {
+        self.refusal_seen = true;
+        // Keep the first refusal on a contradiction. A cumulative snapshot
+        // may only complete an exact prefix, never replace or repeat it.
+        if let Some(tail) = part["refusal"]
+            .as_str()
+            .and_then(|text| text.strip_prefix(self.refusal_text.as_str()))
+        {
+            append_refusal_text(&mut self.refusal_text, tail);
+        }
+    }
+
+    fn complete(&mut self, value: &Value, output: &mut Vec<Event>) -> anyhow::Result<()> {
+        let response = &value["response"];
+        if !response.is_object() {
+            bail!("missing CreateResponse terminal response");
+        }
+        if let Some(model) = response["model"].as_str().filter(|m| !m.is_empty()) {
+            if model.len() > 1024 {
+                bail!("invalid CreateResponse model identifier");
+            }
+            self.terminal_model = Some(model.to_owned());
+        }
+        if response
+            .get("status")
+            .is_some_and(|s| s != "completed" && s != "incomplete")
+            || response.get("error").is_some_and(|e| !e.is_null())
+        {
+            self.failure(response, &response["error"], output);
+            return Ok(());
+        }
+        let incomplete_reason = response
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str);
+        let filtered = incomplete_reason == Some("content_filter");
+        let items = response
+            .get("output")
+            .map(|v| {
+                v.as_array()
+                    .context("invalid CreateResponse output snapshot")
+            })
+            .transpose()?
+            .map_or(&[][..], Vec::as_slice);
+        for item in items {
+            self.observe_message_refusal(item);
+        }
+        let observed_refusal = filtered || self.refusal_seen;
+        let incomplete = value["type"] == "response.incomplete"
+            || response["status"] == "incomplete"
+            || incomplete_reason.is_some()
+            || self.message_incomplete
+            || items.iter().any(unfinished_message);
+        let completed = !incomplete && !observed_refusal && !items.iter().any(unfinished_call);
+        if !observed_refusal {
+            for (position, item) in items.iter().enumerate() {
+                match item["type"].as_str() {
+                    Some("message") if completed || incomplete => {
+                        self.ledger.message(item, Some(position as u64), output)?;
+                    },
+                    Some("function_call") if completed => {
+                        self.function_item(item, Some(position as u64), false, output)?;
+                    },
+                    _ => {},
+                }
+            }
+        }
+        let tools_complete =
+            completed && !self.calls.is_empty() && self.calls.values().all(|call| !call.incomplete);
+        if tools_complete {
+            self.close_functions(&response["output"], output)?;
+        }
+        let reason = if filtered {
+            "CONTENT_FILTERED"
+        } else if incomplete {
+            match incomplete_reason {
+                Some("max_output_tokens") => "MAX_TOKENS",
+                Some("compaction_required_for_model_handoff") => {
+                    "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF"
+                },
+                _ => "INCOMPLETE",
+            }
+        } else if tools_complete {
+            // Responses completes the response even when it is the client's
+            // turn to run tools. Keep that handoff in Messages and SSE.
+            "TOOL_USE"
+        } else {
+            "END_TURN"
+        };
+        let mut metadata = MetadataEvent {
+            stop_reason: Some(reason.to_owned()),
+            ..Default::default()
+        };
+        if observed_refusal {
+            metadata.stop_details = Some(StopDetails {
+                responses_refusal: Some(ResponsesRefusal {
+                    terminal_event: value["type"].as_str().unwrap_or_default().into(),
+                    response_id: response["id"].as_str().map(str::to_owned),
+                    incomplete_reason: incomplete_reason.map(str::to_owned),
+                    text: (!self.refusal_text.is_empty()).then(|| self.refusal_text.clone()),
+                }),
+                refusal: filtered.then(|| RefusalDetails {
+                    category: Some("content_filter".to_owned()),
+                    ..Default::default()
+                }),
+            });
+            if !filtered && !self.refusal_text.is_empty() {
+                output.push(Event::AssistantResponse(AssistantResponseEvent {
+                    content: std::mem::take(&mut self.refusal_text),
+                    ..Default::default()
+                }));
+            }
+        }
+        emit_usage(metadata, &response["usage"], filtered, output);
+        self.terminal = true;
+        Ok(())
+    }
+
+    fn failure(&mut self, response: &Value, error: &Value, output: &mut Vec<Event>) {
+        if let Some(model) = response["model"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 1024)
+        {
+            self.terminal_model = Some(model.to_owned());
+        }
+        if response["usage"].is_object() {
+            emit_usage(MetadataEvent::default(), &response["usage"], false, output);
+        }
+        let (kind, payload) = normalized_error(0, error);
+        output.push(Event::Exception {
+            exception_type: kind,
+            message: payload.to_string(),
+        });
+        self.terminal = true;
+    }
 }
 
-fn emit_call(output: &mut Vec<Event>, call: &Call, args: &str, stop: bool) {
-    output.push(Event::ToolUse(ToolUseEvent {
-        tool_use_id: call.id.clone(),
-        name: call.name.clone(),
-        input: args.to_owned(),
-        stop,
-    }));
+fn emit_usage(mut metadata: MetadataEvent, usage: &Value, filtered: bool, output: &mut Vec<Event>) {
+    if let (Some(input), Some(output_tokens)) =
+        (usage["input_tokens"].as_u64(), usage["output_tokens"].as_u64())
+    {
+        let cached = usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .min(input);
+        metadata.token_usage = Some(TokenUsage {
+            uncached_input_tokens: input - cached,
+            cache_read_input_tokens: cached,
+            output_tokens,
+            total_tokens: usage["total_tokens"].as_u64(),
+            ..Default::default()
+        });
+    }
+    let refusal_metadata = if filtered {
+        Some(metadata)
+    } else {
+        output.push(Event::Metadata(metadata));
+        None
+    };
+    if let Some(percent) = usage["kiro:context_usage_percentage"]
+        .as_f64()
+        .filter(|n| n.is_finite())
+    {
+        output.push(Event::ContextUsage(ContextUsageEvent {
+            context_usage_percentage: percent,
+        }));
+    }
+    let credits = &usage["kiro:credits"];
+    if let Some(amount) = credits["value"]
+        .as_f64()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+    {
+        output.push(Event::Metering(MeteringEvent {
+            // Responses identifies credits by field name. Generate has a
+            // generic metering event and must still supply its own unit.
+            unit: match credits.get("unit") {
+                None => Some("credit".into()),
+                Some(unit) => unit.as_str().map(str::to_owned),
+            },
+            _unit_plural: credits["unit_plural"].as_str().map(str::to_owned),
+            usage: Some(amount),
+        }));
+    }
+    // The native stream stops at a typed refusal. Deliver any
+    // terminal usage observations before that outcome.
+    if let Some(metadata) = refusal_metadata {
+        output.push(Event::Metadata(metadata));
+    }
 }
 
 #[cfg(test)]
@@ -506,6 +602,238 @@ mod tests {
         }
         decoded.extend(decoder.finish().expect("valid fixture"));
         decoded
+    }
+
+    #[test]
+    fn snapshot_tails_are_delivered_once_before_usage_and_tool_handoff() {
+        let message = json!({"type":"message","role":"assistant","id":"m0","content":[
+            {"type":"output_text","text":"检查完毕"},{"type":"output_text","text":"。"}
+        ]});
+        let call = json!({"type":"function_call","id":"t1","call_id":"same","name":"inspect","arguments":r#"{"a":1}"#,"status":"completed"});
+        let terminal = json!({"type":"response.completed","response":{
+            "output":[message,call,{"type":"function_call","id":"t2","call_id":"parallel","name":"read","arguments":"{}"}],
+            "usage":{"input_tokens":8,"output_tokens":2,"kiro:credits":{"value":0.25}}
+        }});
+        let events = decode(&[
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"m0","type":"message","content":[]}}),
+            json!({"type":"response.output_text.delta","item_id":"m0","delta":"检查"}),
+            json!({"type":"response.output_text.done","output_index":0,"text":"检查完"}),
+            json!({"type":"response.output_item.done","item":message}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"id":"t1","call_id":"same","type":"function_call","name":"inspect"}}),
+            json!({"type":"response.function_call_arguments.delta","item_id":"t1","delta":r#"{"a":"#}),
+            json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":r#"{"a":1}"#}),
+            json!({"type":"response.output_item.done","item":call}),
+            terminal.clone(),
+            terminal,
+        ]);
+        let mut text = String::new();
+        let mut arguments = String::new();
+        let mut stopped = vec![];
+        let mut credits = vec![];
+        let mut usage = vec![];
+        for event in events {
+            match event {
+                Event::AssistantResponse(fragment) => text.push_str(&fragment.content),
+                Event::ToolUse(call) if call.stop => stopped.push(call.tool_use_id),
+                Event::ToolUse(call) if call.tool_use_id == "same" => {
+                    arguments.push_str(&call.input)
+                },
+                Event::Metering(amount) => credits.push(amount.credit_usage()),
+                Event::Metadata(meta) => {
+                    assert_eq!(meta.stop_reason.as_deref(), Some("TOOL_USE"));
+                    usage.push(meta.token_usage.map(|u| u.output_tokens));
+                },
+                _ => {},
+            }
+        }
+        assert_eq!(text, "检查完毕。");
+        assert_eq!(arguments, r#"{"a":1}"#);
+        assert_eq!(stopped, ["same", "parallel"]);
+        assert_eq!(credits, [Some(0.25)]);
+        assert_eq!(usage, [Some(2)]);
+    }
+
+    #[test]
+    fn contradictory_snapshots_or_unaddressed_parallel_arguments_never_complete_a_tool() {
+        let start = json!({"type":"response.output_item.added","output_index":1,"item":{
+            "type":"function_call","id":"i","name":"inspect","call_id":"one","arguments":"{}"
+        }});
+        for last in [
+            json!({"type":"response.function_call_arguments.delta","delta":"unassigned"}),
+            json!({"type":"response.function_call_arguments.done","item_id":"i","arguments":"{\"different\":true}"}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"i","delta":"wrong slot"}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i","call_id":"two"}}),
+            json!({"type":"response.output_item.done","item":{"type":"function_call","id":"i","name":"wrong"}}),
+            json!({"type":"response.output_item.added","item":{"type":"function_call","id":"duplicate","call_id":"one","name":"inspect"}}),
+            json!({"type":"response.output_text.done","output_index":1,"text":"wrong kind"}),
+            json!({"type":"response.completed","response":{"output":[{"type":"function_call","id":"k","name":"read","arguments":"{"}]}}),
+        ] {
+            let mut decoder = Decoder::default();
+            let other = json!({"type":"response.output_item.added","output_index":0,"item":{
+                "type":"function_call","id":"k","call_id":"two","name":"read"
+            }});
+            let events = decoder
+                .push(format!("data: {start}\ndata: {other}\n").as_bytes())
+                .expect("prefix");
+            assert!(!events.iter().any(|e| matches!(e, Event::ToolUse(_))));
+            let mut drained = decoder
+                .push(format!("data: {last}\n").as_bytes())
+                .expect("drain");
+            let receipt = json!({"type":"response.completed","response":{"usage":{"kiro:credits":{"value":0.2}}}});
+            drained.extend(
+                decoder
+                    .push(format!("data: {receipt}\n").as_bytes())
+                    .expect("settle"),
+            );
+            assert!(matches!(drained.last(), Some(Event::Error { .. })), "{last}");
+            assert!(!drained.iter().any(|e| matches!(e, Event::ToolUse(_))));
+            if last["type"] != "response.completed" {
+                assert!(drained
+                    .iter()
+                    .any(|e| matches!(e,Event::Metering(c) if c.credit_usage()==Some(0.2))));
+            }
+        }
+        let mut decoder = Decoder::default();
+        let partial = json!({"type":"response.output_text.delta","delta":"already sent"});
+        let end = json!({"type":"response.output_text.done","text":"something else"});
+        let denied = decoder
+            .push(format!("data: {partial}\ndata: {end}\ndata: {partial}\n").as_bytes())
+            .expect("drain");
+        assert!(matches!(denied.as_slice(), [Event::AssistantResponse(_)]));
+        assert!(decoder.finish().is_err());
+    }
+
+    #[test]
+    fn parallel_function_batches_use_output_order_and_require_complete_arguments() {
+        let first = json!({"type":"response.output_item.done","output_index":0,
+            "item":{"type":"function_call","id":"i0","name":"one","arguments":"{}"}});
+        let second = json!({"type":"response.output_item.added","output_index":1,
+            "item":{"type":"function_call","id":"i1","name":"two"}});
+        let delta =
+            json!({"type":"response.function_call_arguments.delta","item_id":"i1","delta":"{}"});
+        let end = json!({"type":"response.completed","response":{}});
+        let incomplete = decode(&[second.clone(), first.clone(), delta.clone(), end.clone()]);
+        assert!(!incomplete.iter().any(|e| matches!(e, Event::ToolUse(_))));
+        assert!(matches!(incomplete.last(), Some(Event::Error { .. })));
+        let valid = decode(&[
+            second,
+            first,
+            delta,
+            json!({"type":"response.function_call_arguments.done","item_id":"i1","arguments":"{}"}),
+            end,
+        ]);
+        let order: Vec<_> = valid
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolUse(tool) if tool.stop => Some(tool.tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["i0", "i1"]);
+    }
+
+    #[test]
+    fn public_only_declaration_accepts_exact_echo_without_overriding_a_real_item_id() {
+        let declaration = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"read","call_id":"a"}});
+        let args =
+            json!({"type":"response.function_call_arguments.done","item_id":"a","arguments":"{}"});
+        let end = json!({"type":"response.completed","response":{"output":[
+            {"type":"function_call","id":"native-a","call_id":"a","arguments":"{}"}
+        ]}});
+        let valid = decode(&[declaration.clone(), args.clone(), end.clone()]);
+        assert_eq!(
+            valid
+                .iter()
+                .filter(|v| matches!(v,Event::ToolUse(t) if t.stop && t.tool_use_id=="a"))
+                .count(),
+            1
+        );
+        let mut explicit = declaration;
+        explicit["item"]["id"] = json!("native-a");
+        let mismatch = decode(&[explicit, args, end]);
+        assert!(matches!(mismatch.last(), Some(Event::Error { .. })));
+        assert!(!mismatch.iter().any(|v| matches!(v, Event::ToolUse(_))));
+    }
+
+    #[test]
+    fn public_call_ids_match_partial_snapshots_and_cannot_cross_parallel_slots() {
+        let a = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"i0","call_id":"a","name":"read"}});
+        let b = json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"b","name":"edit"}});
+        let end = json!({"type":"response.completed","response":{"output":[
+            {"type":"function_call","call_id":"a","arguments":"{}"},
+            {"type":"function_call","id":"i1","call_id":"b","arguments":r#"{"x":42}"#}
+        ]}});
+        let valid = decode(&[
+            a.clone(),
+            b.clone(),
+            json!({"type":"response.function_call_arguments.delta","output_index":1,"call_id":"b","delta":r#"{"x":"#}),
+            json!({"type":"response.function_call_arguments.done","call_id":"a","arguments":"{}"}),
+            end.clone(),
+        ]);
+        assert!(valid
+            .iter()
+            .any(|e| matches!(e,Event::ToolUse(t) if t.tool_use_id=="b"&&t.input==r#"{"x":42}"#)));
+        assert_eq!(
+            valid
+                .iter()
+                .filter(|e| matches!(e,Event::ToolUse(t) if t.stop))
+                .count(),
+            2
+        );
+        let crossed = decode(&[
+            a,
+            b,
+            json!({"type":"response.function_call_arguments.delta","item_id":"i0","call_id":"b","delta":"{}"}),
+            end,
+        ]);
+        assert!(matches!(crossed.last(), Some(Event::Error { .. })));
+        assert!(!crossed.iter().any(|e| matches!(e, Event::ToolUse(_))));
+    }
+
+    #[test]
+    fn terminal_conflict_discards_the_whole_batch_and_settles_once() {
+        for bad in [r#"{"a":1,"a":2}"#, "[]", "{", r#"{"x":123,}"#] {
+            let end = json!({"type":"response.completed","response":{"output":[
+                {"type":"function_call","id":"a","name":"read","arguments":"{}"},
+                {"type":"function_call","id":"b","name":"write","arguments":bad}
+            ],"usage":{"input_tokens":2,"output_tokens":1,"kiro:credits":{"value":0.1}}}});
+            let events = decode(&[end.clone(), end]);
+            assert!(
+                matches!(events.as_slice(),[Event::Metadata(m),Event::Metering(c),Event::Error{..}]
+                if m.stop_reason.is_none()&&c.credit_usage()==Some(0.1))
+            );
+        }
+    }
+
+    #[test]
+    fn never_append_a_missing_prefix_after_later_text_was_sent() {
+        let events = decode(&[
+            json!({"type":"response.output_text.delta","output_index":0,"content_index":1,"delta":"tail"}),
+            json!({"type":"response.completed","response":{"output":[{"type":"message","content":[
+                {"type":"output_text","text":"leading"},{"type":"output_text","text":"tail"}
+            ]}]}}),
+        ]);
+        assert!(
+            matches!(events.as_slice(),[Event::AssistantResponse(text),Event::Error{..}] if text.content=="tail")
+        );
+    }
+
+    #[test]
+    fn failed_terminal_preserves_billed_usage_and_never_promotes_failed_output() {
+        for kind in ["response.failed", "response.completed"] {
+            let end = json!({"type":kind,"response":{"status":"failed",
+                "error":{"code":"rate_limit_exceeded","message":"slow down"},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"do not emit"}]}],
+                "usage":{"input_tokens":14,"input_tokens_details":{"cached_tokens":11},"output_tokens":3,"kiro:credits":{"value":0.03}}
+            }});
+            let events = decode(&[end.clone(), end]);
+            assert!(
+                matches!(events.as_slice(),[Event::Metadata(m),Event::Metering(c),Event::Exception{..}]
+                if m.stop_reason.is_none() && m.token_usage.is_some_and(|u|
+                    u.cache_read_input_tokens==11 && u.uncached_input_tokens==3 && u.output_tokens==3)
+                && c.credit_usage()==Some(0.03))
+            );
+        }
     }
 
     #[test]
@@ -573,6 +901,7 @@ mod tests {
             assert!(events.iter().any(
                 |e| matches!(e, Event::Metadata(m) if m.stop_reason.as_deref() == Some(reason))
             ));
+            assert!(!events.iter().any(|e| matches!(e, Event::ToolUse(_))));
         }
     }
 
@@ -586,6 +915,81 @@ mod tests {
                 format!("data: {}\n", json!({"type":"response.output_item.added","item":item}));
             assert!(decoder.push(data.as_bytes()).is_err());
             assert!(decoder.calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn refusal_in_any_message_snapshot_suppresses_an_earlier_call_and_settles_once() {
+        let part = json!({"type":"refusal","refusal":"Not allowed"});
+        for event in [
+            json!({"type":"response.content_part.added","part":part}),
+            json!({"type":"response.content_part.done","part":part}),
+            json!({"type":"response.output_item.added","item":{"type":"message","content":[part]}}),
+            json!({"type":"response.output_item.done","item":{"type":"message","content":[part]}}),
+        ] {
+            let events = decode(&[
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"x","name":"edit","arguments":"{}"}}),
+                event,
+                json!({"type":"response.output_text.delta","delta":"not sent"}),
+                json!({"type":"response.completed","response":{"usage":{"kiro:credits":{"value":0.01}}}}),
+            ]);
+            assert!(!events.iter().any(|v| matches!(v, Event::ToolUse(_))));
+            let messages: Vec<_> = events
+                .iter()
+                .filter_map(|v| match v {
+                    Event::AssistantResponse(text) => Some(text.content.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages, ["Not allowed"]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|v| matches!(v, Event::Metering(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_snapshot_extends_only_a_verified_prefix() {
+        let events = decode(&[
+            json!({"type":"response.refusal.delta","delta":"拒"}),
+            json!({"type":"response.refusal.done","refusal":"拒绝"}),
+            json!({"type":"response.completed","response":{"output":[{"content":[{"type":"refusal","refusal":"contradiction"}]}]}}),
+        ]);
+        assert!(
+            matches!(&events[..], [Event::AssistantResponse(text),Event::Metadata(_)] if text.content=="拒绝")
+        );
+    }
+
+    #[test]
+    fn cancelled_incomplete_or_invalid_snapshots_cannot_authorize_a_tool() {
+        for terminal in [
+            json!({"type":"response.cancelled","response":{}}),
+            json!({"type":"response.completed","response":{"output":{}}}),
+            json!({"type":"response.completed","response":{"output":[
+                {"type":"function_call","id":"x","name":"edit","arguments":"{}"},
+                {"type":"message","status":"incomplete"}
+            ]}}),
+        ] {
+            let mut terminal = terminal;
+            terminal["response"]["usage"] = json!({"kiro:credits":{"value":0.01}});
+            let events = decode(&[
+                json!({"type":"response.output_item.done","item":{"type":"function_call","id":"x","name":"edit","arguments":"{}"}}),
+                terminal,
+            ]);
+            assert!(!events.iter().any(|v| matches!(v, Event::ToolUse(_))));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|v| matches!(v, Event::Metering(_)))
+                    .count(),
+                1
+            );
+            assert!(events.iter().any(|v|matches!(v,Event::Error{..}|Event::Exception{..})
+                || matches!(v,Event::Metadata(m) if m.stop_reason.as_deref()==Some("INCOMPLETE"))));
         }
     }
 

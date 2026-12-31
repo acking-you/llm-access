@@ -3,6 +3,28 @@ import test from "node:test";
 import { accountTimeline, requestChainRole, usageDiagnostics } from "../src/console/usage-chain.ts";
 import { protocolName, protocolTarget, protocolTimeline } from "../src/console/usage-protocol.ts";
 
+test("per-attempt model evidence preserves the route and never guesses historical or unrelated sends", () => {
+  const row = { model: "claude-opus-5.6", protocol: "kiro_responses" };
+  const report = { status: "different", reported: "claude-sonnet-5.6" };
+  const calls = protocolTimeline({ protocol_attempts: [
+    row,
+    { ...row, model_receipt: report },
+    { ...row, protocol: "kiro_generate", model_receipt: { status: "alias", reported: "claude-opus-5-6" } },
+    { ...row, model_receipt: { status: "conflict" } },
+    { ...row, model_receipt: { ...report, reported: "https://example.invalid/?private" } },
+    { ...row, protocol: "kiro_mcp", model_receipt: report },
+  ] });
+  assert.equal(calls[0].receipt, null);
+  assert.equal(calls[1].model, row.model);
+  assert.match(calls[1].receipt.text, /上游回报 claude-sonnet-5.6/);
+  assert.ok(calls[1].receipt.warning);
+  assert.ok(!calls[2].receipt.warning);
+  assert.match(calls[2].receipt.text, /同一模型别名/);
+  assert.ok(calls[3].receipt.warning);
+  assert.equal(calls[4].receipt, null);
+  assert.equal(calls[5].receipt, null);
+});
+
 test("entry, selections, physical retries and fallback are separate observations", () => {
   const first = usageDiagnostics({ routing_diagnostics_json: JSON.stringify({
     client_protocol: "openai_responses",

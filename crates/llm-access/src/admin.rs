@@ -363,6 +363,7 @@ pub(crate) struct AdminKiroCacheStatsResponse {
 #[derive(Debug, Serialize)]
 pub(crate) struct AdminKiroModelProbeResponse {
     ok: bool,
+    model_confirmed: bool,
     account_name: String,
     model: String,
     api_region: String,

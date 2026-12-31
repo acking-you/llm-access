@@ -5,6 +5,25 @@ import { harnessIds, harnessScope, originalSlot, readHarness, replacedSpan, unkn
 
 const signature = "0123456789abcdef01234567";
 
+test("shape evidence explains real attribution but never promotes a hint or malformed record", () => {
+  const shape = {candidate: "pi", matched: 3, strong: 1, considered: 4, runner_up: 2};
+  const harness = {reason:"tool_shape", id:"pi", tool_count:14, shape};
+  const matched = readHarness({harness});
+  assert.match(matched.reason, /参数结构/);
+  assert.equal(matched.shape.confirmed, true);
+  assert.equal(matched.shape.candidate, "Pi");
+  const mixed = readHarness({harness: {...harness, id:"unknown", reason:"schema_conflict",
+    client:{source:"app_title",id:"claude-agent-sdk"}}});
+  assert.equal(mixed.id, "unknown");
+  assert.equal(mixed.shape.confirmed, false);
+  assert.match(mixed.reason, /不匹配/);
+  assert.equal(mixed.client.name,"Claude Agent SDK");
+  for (const patch of [{candidate:"private"}, {matched:7}, {considered:99}, {strong:8}, {runner_up:3}, {runner_up:-1}]) {
+    assert.equal(readHarness({harness:{...harness, shape:{...shape,...patch}}}).shape,undefined);
+  }
+  assert.equal(readHarness({harness:{...harness,id:"internal"}}).shape,undefined);
+});
+
 test("highlight only the complete replaced UTF-8 prefix", () => {
   const prefix = "工具🚀 task";
   const full = "  " + prefix + "\r\n# AGENTS.md\nkeep";

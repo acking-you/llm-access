@@ -105,6 +105,31 @@ fn kiro_remote_media_accept_header(kind: KiroRemoteMediaKind) -> &'static str {
         },
     }
 }
+/// Normalize only direct user attachments. URLs embedded in tool results,
+/// assistant arguments or unrelated JSON never enter the network resolver.
+pub(super) fn normalize_network_image_aliases(payload: &mut MessagesRequest) {
+    for message in &mut payload.messages {
+        if message.role != "user" {
+            continue;
+        }
+        for block in message.content.as_array_mut().into_iter().flatten() {
+            if !matches!(block["type"].as_str(), Some("image_url" | "input_image" | "image"))
+                || block.get("source").is_some()
+            {
+                continue;
+            }
+            let alias = &block["image_url"];
+            if let Some(url) = alias
+                .as_str()
+                .or_else(|| alias["url"].as_str())
+                .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+            {
+                *block = serde_json::json!({"type":"image","source":{"type":"url","url":url}});
+            }
+        }
+    }
+}
+
 pub async fn resolve_kiro_remote_media_sources(
     payload: &mut MessagesRequest,
 ) -> Result<(), KiroRemoteMediaResolutionError> {

@@ -133,12 +133,34 @@ impl Drop for RpmReservation {
 #[derive(Debug, Clone, Default)]
 pub struct RpmLimiter {
     inner: Arc<RpmLimiterInner>,
+    ceiling: Option<(&'static str, u64)>,
 }
 
 impl RpmLimiter {
+    /// Apply an additional ceiling to each individual scope in a namespace.
+    /// It can only lower a route's own limit and does not create a second log.
+    pub fn with_scope_ceiling(prefix: &'static str, ceiling: u64) -> Self {
+        Self {
+            ceiling: Some((prefix, ceiling)),
+            ..Self::default()
+        }
+    }
+
+    /// Return the applicable per-scope ceiling, if configured.
+    pub fn scope_ceiling(&self, scope: &str) -> Option<u64> {
+        self.ceiling
+            .and_then(|(prefix, ceiling)| scope.starts_with(prefix).then_some(ceiling))
+    }
+
+    fn effective_limit(&self, scope: &str, limit: u64) -> u64 {
+        self.scope_ceiling(scope)
+            .map_or(limit, |max| limit.min(max))
+    }
+
     /// Read the same rolling window used by admission without reserving a
     /// start.
     pub fn snapshot(&self, scope: &str, limit: u64, now: Instant) -> RpmSnapshot {
+        let limit = self.effective_limit(scope, limit);
         let mut scopes = self
             .inner
             .scopes
@@ -183,6 +205,7 @@ impl RpmLimiter {
                 scope.clear();
                 scope.push_str(prefix);
                 scope.push_str(identity);
+                let limit = self.effective_limit(&scope, limit);
                 let Some(starts) = scopes.get_mut(scope.as_str()) else {
                     return RpmLoadSnapshot {
                         retry_after_ms: if limit == 0 { 60_000 } else { 0 },
@@ -212,6 +235,7 @@ impl RpmLimiter {
         limit: u64,
         now: Instant,
     ) -> Result<RpmReservation, RpmLimitRejection> {
+        let limit = self.effective_limit(scope, limit);
         let mut scopes = self
             .inner
             .scopes
@@ -359,6 +383,38 @@ mod tests {
             .lock()
             .expect("valid RPM fixture")
             .is_empty());
+    }
+
+    #[test]
+    fn a_scope_ceiling_is_shared_by_aliases_and_cannot_raise_a_route_limit() {
+        let now = Instant::now();
+        let rpm = RpmLimiter::with_scope_ceiling("kiro:", 2);
+        let first = rpm.try_reserve("kiro:id", 10, now).expect("first start");
+        assert!(rpm.try_reserve("kiro:id", 1, now).is_err());
+        let clone = rpm.clone();
+        let second = clone
+            .try_reserve("kiro:id", 30, now)
+            .expect("second pending");
+        assert_eq!(
+            clone
+                .try_reserve("kiro:id", 40, now)
+                .expect_err("full")
+                .limit,
+            2
+        );
+        let loads = rpm.load_snapshots("kiro:", [("id", 40), ("other", 40)], now);
+        assert_eq!(loads[0].pending, 2);
+        assert!(loads[0].retry_after_ms > 0);
+        assert_eq!(loads[1].retry_after_ms, 0);
+        drop(second);
+        first.commit_at(now);
+        assert_eq!(rpm.snapshot("kiro:id", 20, now).limit, 2);
+        assert_eq!(rpm.snapshot("other:id", 20, now).limit, 20);
+        assert_eq!(
+            rpm.snapshot("kiro:id", 1, now + Duration::from_secs(60))
+                .observed,
+            0
+        );
     }
 
     #[test]

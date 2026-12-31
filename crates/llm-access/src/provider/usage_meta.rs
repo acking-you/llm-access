@@ -411,8 +411,15 @@ pub async fn send_upstream_request(
     if let Some(rpm_reservation) = rpm_reservation {
         rpm_reservation.commit();
     }
+    use super::upstream_protocol::Wire;
+    let track_model = matches!(info.protocol, Wire::KiroGenerate | Wire::KiroResponses);
     let send = meta.begin_send(info);
-    let result = client.execute(request).await;
+    let mut result = client.execute(request).await;
+    if track_model {
+        if let Ok(response) = &mut result {
+            send.track_kiro_model(response);
+        }
+    }
     send.finish(&result);
     result
 }

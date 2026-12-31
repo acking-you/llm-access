@@ -243,6 +243,7 @@ fn normalize_message(
 fn system_role_disposition(
     message: &crate::anthropic::types::Message,
     message_index: usize,
+    prefix_open: bool,
 ) -> Result<SystemRoleDisposition, ConversionError> {
     let Some(text) =
         cleaned_system_message_text(&system_message_from_role_message(message, message_index)?)
@@ -250,7 +251,7 @@ fn system_role_disposition(
         return Ok(SystemRoleDisposition::DropEmpty);
     };
 
-    if is_stable_system_prefix_message(&text) {
+    if prefix_open && is_stable_system_prefix_message(&text) {
         return Ok(SystemRoleDisposition::StableSystemPrefix(SystemMessage {
             text,
         }));
@@ -309,7 +310,7 @@ fn is_dynamic_system_noise(text: &str) -> bool {
 // This stage is intentionally narrow:
 // - Drop trailing turns after the last user message because they can never
 //   affect the request sent upstream.
-// - Keep stable SessionStart `system` role turns in the Anthropic top-level
+// - Keep initial SessionStart `system` role turns in the Anthropic top-level
 //   `system` field, drop known dynamic continuation noise, and preserve unknown
 //   `system` role turns in-order as user context.
 // - Promote OpenAI-style `developer` role turns into the Anthropic top-level
@@ -340,10 +341,12 @@ pub(crate) fn normalize_request_structure(
         Vec::with_capacity(req.messages.len());
     let mut preprocessed_message_index_map = Vec::with_capacity(req.messages.len());
     let mut system_messages = req.system.clone().unwrap_or_default();
+    let mut prefix_open = true;
 
     for (message_index, message) in req.messages.iter().enumerate() {
+        prefix_open &= message.role != "assistant";
         match message.role.as_str() {
-            "system" => match system_role_disposition(message, message_index)? {
+            "system" => match system_role_disposition(message, message_index, prefix_open)? {
                 SystemRoleDisposition::StableSystemPrefix(system_message) => {
                     system_messages.push(system_message);
                     push_normalization_event(

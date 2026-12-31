@@ -62,7 +62,9 @@ pub fn rewrite_duplicate_tool_use_ids(
 
                     let normalized_id =
                         normalize_tool_use_id_for_kiro(&original_id, *seen_count, &used_ids);
-                    let rewrite_index = if normalized_id != original_id {
+                    let rewrite_index = if obj.get("id").and_then(serde_json::Value::as_str)
+                        != Some(normalized_id.as_str())
+                    {
                         obj.insert(
                             "id".to_string(),
                             serde_json::Value::String(normalized_id.clone()),
@@ -100,12 +102,15 @@ pub fn rewrite_duplicate_tool_use_ids(
                         .filter(|value| !value.is_empty())
                         .map(str::to_string)
                     else {
+                        obj.remove("content");
                         continue;
                     };
 
                     match active_by_original.remove(&original_id) {
                         Some(active) => {
-                            if active.normalized_id != original_id {
+                            if obj.get("tool_use_id").and_then(serde_json::Value::as_str)
+                                != Some(active.normalized_id.as_str())
+                            {
                                 obj.insert(
                                     "tool_use_id".to_string(),
                                     serde_json::Value::String(active.normalized_id),
@@ -123,6 +128,10 @@ pub fn rewrite_duplicate_tool_use_ids(
                                      `{original_id}` after its rewritten call already completed"
                                 )));
                             }
+                            // The chronological pairing pass will remove this
+                            // orphan. Do not decode its attachments or let them
+                            // consume the image budget in the meantime.
+                            obj.remove("content");
                         },
                     }
                 }
@@ -145,11 +154,16 @@ fn collect_existing_tool_use_ids(messages: &[crate::anthropic::types::Message]) 
             let Some(obj) = item.as_object() else {
                 continue;
             };
-            if obj.get("type").and_then(serde_json::Value::as_str) != Some("tool_use") {
-                continue;
-            }
+            // Reserve the *entire* client ID space before producing aliases.
+            // Otherwise an unrelated result named like a sanitized ID or a
+            // duplicate suffix can consume the genuine call in the IR.
+            let field = match obj.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_use") => "id",
+                Some("tool_result") => "tool_use_id",
+                _ => continue,
+            };
             if let Some(id) = obj
-                .get("id")
+                .get(field)
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
