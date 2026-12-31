@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, ShieldCheck } from "lucide-react";
 import { liftgateDecision } from "./liftgate";
+import { UsageContextCompaction } from "./UsageContextCompaction";
 import { UsageRecovery } from "./UsageRecovery";
 import { familyLabel, sourceLabel } from "./model-families";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
@@ -11,6 +12,12 @@ import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, formatDuration, text, type JsonObject } from "./model";
 import { continuationUsage, withNativeUsage } from "./usage-recovery";
 import { grokBalance, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+
+function compactLabel(diagnostics: JsonObject) {
+  const value = asObject(diagnostics.kiro_context_compaction);
+  const tokens = (size: unknown) => Number(asObject(size).estimated_input_tokens).toLocaleString("en-US");
+  return `${tokens(value.before)} → ${tokens(value.after)} tokens${value.outcome === "cannot_fit" ? " · 未发送" : ""}`;
+}
 
 function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
   const sol = asObject(diagnostics.sol_pool_fallback);
@@ -163,6 +170,10 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
             {!balance && row.error_message ? <p>{text(row.error_message, "")}</p> : null}
             {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</>}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>{balance?.skipped ? "查看账号跳过记录" : "查看实际 Provider 调用"}</button> : null}
+            {asObject(diagnostics.kiro_context_compaction).sol_short_context ? <details>
+              <summary>Sol 输入预算 · {compactLabel(diagnostics)}</summary>
+              <UsageContextCompaction value={asObject(diagnostics.kiro_context_compaction)} />
+            </details> : null}
             {diagnostics.kiro_session || diagnostics.kiro_cache_routing ? <details>
               <summary>此次会话与缓存路由</summary>
               <KiroSessionUsage diagnostics={diagnostics} />

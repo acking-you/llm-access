@@ -606,3 +606,81 @@ fn responses_translation_retains_session_metadata_for_kiro() {
     assert_eq!(identity.conversation_id, "conv-response");
     assert_eq!(identity.root_conversation_id, "sess_root");
 }
+
+#[tokio::test]
+async fn hot_session_is_key_scoped_and_rotates_without_waiting_when_full() {
+    let scheduler = llm_access_kiro::scheduler::KiroRequestScheduler::with_sessions(1, 60);
+    let affinity = KiroSessionAffinity::from_env();
+    let ranker = crate::kiro_latency::KiroLatencyRanker::default();
+    let routes = vec![
+        kiro_route_for_selection("alpha", "alpha", 90.0, None),
+        kiro_route_for_selection("beta", "beta", 10.0, None),
+    ];
+    let router = CacheRouter {
+        affinity: &affinity,
+        scheduler: &scheduler,
+        ranker: &ranker,
+        simulator: None,
+        rpm: None,
+    };
+    let mut meta = usage_meta_for_retry_test();
+    let failed = HashSet::new();
+    let make = |key_id: &'static str, auxiliary| CacheRouteInput {
+        low_load: true,
+        key_id,
+        root: "root",
+        model: "opus",
+        routes: &routes,
+        failed: &failed,
+        groups: None,
+        conversion: None,
+        auxiliary,
+    };
+    let (first, mut permit) = router
+        .select(make("key", false), &mut meta)
+        .await
+        .expect("first slot");
+    permit.establish_session();
+    drop(permit);
+    let (again, held) = router
+        .select(make("key", false), &mut meta)
+        .await
+        .expect("hit");
+    assert_eq!(again.account_name, first.account_name);
+    assert!(held.session().expect("reused").1);
+    drop(held);
+    let old = KiroSessionAffinity::binding_key("other", "root", "opus");
+    affinity
+        .bind(&old, None, &first.account_name)
+        .await
+        .expect("old affinity");
+    let (other, mut lease) = router
+        .select(make("other", false), &mut meta)
+        .await
+        .expect("different account");
+    assert_ne!(other.account_name, first.account_name);
+    let report: Value =
+        serde_json::from_str(meta.routing_diagnostics_json.as_deref().expect("usage"))
+            .expect("valid");
+    assert_eq!(report["kiro_cache_routing"]["session_pool"]["skipped_full"], 1);
+    assert_eq!(report["kiro_cache_routing"]["fallback_reason"], "session_pool_full");
+    lease.establish_session();
+    drop(lease);
+    let err = tokio::time::timeout(
+        Duration::from_millis(500),
+        router.select(make("third", false), &mut meta),
+    )
+    .await
+    .expect("immediate")
+    .expect_err("both occupied");
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
+    let report: Value =
+        serde_json::from_str(meta.routing_diagnostics_json.as_deref().expect("usage"))
+            .expect("valid");
+    assert_eq!(report["kiro_cache_routing"]["session_pool_full"], 2);
+    let (_, aux) = router
+        .select(make("third", true), &mut meta)
+        .await
+        .expect("auxiliary needs request capacity only");
+    assert!(aux.session().is_none());
+}

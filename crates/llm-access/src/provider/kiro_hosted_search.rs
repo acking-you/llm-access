@@ -36,6 +36,7 @@ const MAX_TURN_BODY: usize = 16 * 1024 * 1024;
 
 pub(super) struct Plan {
     max_uses: usize,
+    pub(super) sol_budget: Option<llm_access_kiro::budget_compaction::Budget>,
 }
 
 pub(super) fn prepare(
@@ -116,6 +117,7 @@ pub(super) fn prepare(
     ]);
     tool.max_uses = None;
     Ok(Some(Plan {
+        sol_budget: None,
         max_uses,
     }))
 }
@@ -531,7 +533,7 @@ async fn coordinate_turns(
             });
         }
 
-        continue_request(&mut ctx, assistant, results, guard.searches >= plan.max_uses)
+        continue_request(&mut ctx, assistant, results, guard.searches >= plan.max_uses, plan.sol_budget)
             .map_err(|error| HostedFailure::bad_gateway(error.to_string()))?;
         let next = call_kiro_generate_for_route_with_usage(
             &ctx.route,
@@ -647,11 +649,30 @@ fn continue_request(
     assistant: Vec<wire::AssistantMessage>,
     results: Vec<ToolResult>,
     exhausted: bool,
+    sol_budget: Option<llm_access_kiro::budget_compaction::Budget>,
 ) -> anyhow::Result<()> {
     let mut plan = ctx.upstream_request_body.plan().clone();
     plan.advance(assistant, results, exhausted);
-    let state =
-        llm_access_kiro::canonical::generate::project(&plan.conversation, plan.system_field, None);
+    let mut state = llm_access_kiro::canonical::generate::project(
+        &plan.conversation,
+        plan.system_field,
+        plan.thinking_prefix.as_deref(),
+    );
+    let mut measured = None;
+    if let Some(budget) = sol_budget {
+        let started = std::time::Instant::now();
+        let report =
+            llm_access_kiro::budget_compaction::compact_plan(&mut plan, &mut state, budget)
+                .map_err(anyhow::Error::msg)?;
+        measured = Some(report.after.estimated_input_tokens);
+        let failed = report.outcome == "cannot_fit";
+        let mut diagnostic = serde_json::to_value(&report)?;
+        diagnostic["model"] = json!(plan.conversation.model);
+        diagnostic["budget_source"] = json!("hosted_search_continuation");
+        diagnostic["duration_ms"] = json!(started.elapsed().as_millis());
+        super::kiro_dispatch::record_budget_compaction(&mut ctx.usage_meta, diagnostic);
+        anyhow::ensure!(!failed, "Kiro Sol context cannot fit after hosted search");
+    }
     let offset = ctx.cache_ctx.system_prompt_token_offset;
     ctx.cache_ctx = build_kiro_cache_context(
         &ctx.route,
@@ -660,10 +681,8 @@ fn continue_request(
         plan.system_field.then_some(plan.conversation.instructions.as_deref()).flatten(),
     )?;
     ctx.cache_ctx.system_prompt_token_offset = offset;
-    ctx.request_input_tokens = ctx
-        .cache_ctx
-        .projection
-        .projected_input_token_count()
+    ctx.request_input_tokens = measured
+        .unwrap_or_else(|| ctx.cache_ctx.projection.projected_input_token_count())
         .min(i32::MAX as u64) as i32;
     ctx.upstream_request_body = plan.compile(ctx.route.profile_arn.as_deref())?;
     // The hosted search already ran. A refusal cannot reissue this request.

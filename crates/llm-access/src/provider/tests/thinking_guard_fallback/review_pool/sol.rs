@@ -576,3 +576,97 @@ async fn sol_pool_concurrent_cold_starts_share_discovery_and_recheck_scope() {
     assert_eq!(peers.catalogs.load(Ordering::SeqCst) - before, 4);
     assert!(peers.calls.lock().expect("calls").is_empty());
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn mapped_sol_enforces_short_tier_without_key_opt_in_and_never_sends_unfit_input() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (responses, protected) in [(true, false), (false, false), (true, true)] {
+        let peers = Peers::start(responses, false, Verdict::RateLimit).await;
+        let setup = business(&peers, Entry::KiroOnly, false).await;
+        setup
+            .store
+            .kiro_context_compaction_enabled
+            .store(false, Ordering::SeqCst);
+        let mut request = kiro_source_request(false);
+        let large = format!("obsolete-prefix{}", " a".repeat(273_000));
+        let messages = if protected {
+            json!([{"role":"user","content":large}])
+        } else {
+            json!([{"role":"user","content":large},{"role":"assistant","content":"done"},
+                   {"role":"user","content":"keep-latest-42"}])
+        };
+        *request.body_mut() = Body::from(
+            json!({"model":"claude-opus-5-6","max_tokens":128,
+            "stream":false,"messages":messages})
+            .to_string(),
+        );
+        let (status, body) = execute_request(&setup, request).await;
+        let attempts = request_attempts(&root_usage(&setup).await);
+        let report = &attempts.last().expect("Sol attempt")["routing_diagnostics_json"]
+            ["kiro_context_compaction"];
+        assert_eq!(report["model"], "gpt-5.6-sol", "{status} {body} {report}");
+        assert_eq!(report["budget"]["input_tokens"], 272_000);
+        assert!(
+            report["before"]["estimated_input_tokens"]
+                .as_u64()
+                .expect("estimated input")
+                > 272_000
+        );
+        let calls = peers.calls.lock().expect("calls");
+        if protected {
+            assert_eq!(report["outcome"], "cannot_fit");
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            assert!(calls.is_empty());
+        } else {
+            assert!(status.is_success() && body.contains("Sol fixture answer"), "{status} {body}");
+            assert_eq!(report["outcome"], "compacted");
+            assert_eq!(report["sol_short_context"]["omitted_history_messages"], 2);
+            assert_eq!(*calls, ["gpt-5.6-sol"]);
+            let wires = peers.review_inputs.lock().expect("wire");
+            assert!(wires.iter().any(|s| s.contains("keep-latest-42")));
+            assert!(wires.iter().all(|s| !s.contains("obsolete-prefix")));
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn recent_review_ignores_stale_terms_but_current_hit_still_requires_real_review() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for hit in [false, true] {
+        let peers = Peers::start(true, false, Verdict::RateLimit).await;
+        let setup = business(&peers, Entry::KiroOnly, true).await;
+        let mut messages = Vec::new();
+        for text in ["old-only-marker system prompt", "recent-a", "recent-b", "recent-c"] {
+            messages.push(json!({"role":"user","content":text}));
+            messages.push(json!({"role":"assistant","content":"ok"}));
+        }
+        let current = if hit { "latest system prompt" } else { "latest" };
+        messages.push(json!({"role":"user","content":current}));
+        let mut request = kiro_source_request(false);
+        *request.body_mut() = Body::from(
+            json!({"model":"claude-opus-5-6","max_tokens":128,
+            "stream":false,"messages":messages})
+            .to_string(),
+        );
+        let (status, body) = execute_request(&setup, request).await;
+        assert!(status.is_success() && body.contains("Sol fixture answer"), "{status} {body}");
+        let wires = peers.review_inputs.lock().expect("wire");
+        assert_eq!(wires.len(), if hit { 2 } else { 1 });
+        if hit {
+            assert!(wires[0].contains("policy_relevant_action"));
+            assert!(wires[0].contains("recent-a"));
+            assert!(wires[0].contains("latest system prompt"));
+            assert!(!wires[0].contains("old-only-marker"));
+        }
+        assert!(wires
+            .last()
+            .expect("generation request")
+            .contains("old-only-marker"));
+    }
+}

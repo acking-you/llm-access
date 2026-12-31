@@ -245,6 +245,7 @@ async fn run<P: StructuredReviewPolicy>(input: ReviewInput<P>) -> KiroReviewOutc
                 low_load: true,
                 rpm: input.pool_policy.as_ref().map(|_| input.deps.rpm_limiter.as_ref()),
                 session_counts: None,
+                session: None,
             },
         )
         .await

@@ -169,6 +169,7 @@
 .ka-credit { font-weight: 580; }
 .ka-load { font-family: var(--mono); font-size: 12px; white-space: nowrap; }
 .ka-load i { font-style: normal; color: var(--muted-foreground); }
+.ka-table small.ka-at-capacity { color: var(--warning); font-weight: 550; }
 .ka-response { color: var(--info); font-weight: 530; }
 .ka-failed { color: var(--danger); font-weight: 550; }
 .ka-notes { display: grid; gap: 5px; }

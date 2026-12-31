@@ -93,12 +93,27 @@ fn shortest_wait(current: Option<Duration>, next: Duration) -> Option<Duration> 
 }
 
 
+/// Sharing a conversation never waives the account's request limits.
+pub(super) struct SessionAdmission<'a> {
+    pub root: &'a str,
+    pub full: parking_lot::Mutex<HashSet<String>>,
+}
+impl SessionAdmission<'_> {
+    pub fn skipped_full(&self) -> usize {
+        self.full.lock().len()
+    }
+    pub fn mark_full(&self, identity: &str) {
+        self.full.lock().insert(identity.to_string());
+    }
+}
+
 /// Cold-account selection is independent of account-pool classification.
 #[derive(Default)]
 pub(super) struct KiroSelectionPolicy<'a> {
     pub low_load: bool,
     pub rpm: Option<&'a super::RpmLimiter>,
     pub session_counts: Option<&'a HashMap<String, usize>>,
+    pub session: Option<&'a SessionAdmission<'a>>,
 }
 
 /// Pick one Kiro candidate and hold its scheduler lease.
@@ -163,7 +178,7 @@ pub async fn select_kiro_route_with_account_permit(
                     saw_upstream_cooldown = true;
                     shortest_upstream_wait =
                         shortest_wait(shortest_upstream_wait, cooldown.remaining);
-                } else if let Ok(permit) = scheduler.try_acquire(
+                } else if let Ok(permit) = scheduler.try_acquire_for_session(
                     &preferred_route.routing_identity,
                     preferred_route
                         .account_request_max_concurrency
@@ -174,6 +189,7 @@ pub async fn select_kiro_route_with_account_permit(
                             llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
                         ),
                     queued_at,
+                    policy.session.map(|s| s.root),
                 ) {
                     return Some((preferred_route.clone(), permit));
                 }
@@ -214,7 +230,7 @@ pub async fn select_kiro_route_with_account_permit(
                         continue;
                     }
                 }
-                match scheduler.try_acquire(
+                match scheduler.try_acquire_for_session(
                     &route.routing_identity,
                     route
                         .account_request_max_concurrency
@@ -223,8 +239,14 @@ pub async fn select_kiro_route_with_account_permit(
                         llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
                     ),
                     queued_at,
+                    policy.session.map(|s| s.root),
                 ) {
                     Ok(permit) => return Some((route.clone(), permit)),
+                    Err(rejection) if rejection.reason == "session_pool_full" => {
+                        if let Some(session) = policy.session {
+                            session.mark_full(&route.routing_identity);
+                        }
+                    },
                     Err(rejection) => {
                         saw_local_limit = true;
                         if let Some(wait) = rejection.wait {
@@ -247,6 +269,13 @@ pub async fn select_kiro_route_with_account_permit(
                 StatusCode::BAD_GATEWAY,
                 "api_error",
                 "all eligible kiro accounts failed for this request",
+            ));
+        }
+        if policy.session.is_some_and(|s| s.skipped_full() > 0) {
+            return Err(kiro_json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "No free Kiro session slot on currently available accounts",
             ));
         }
         if saw_local_limit {

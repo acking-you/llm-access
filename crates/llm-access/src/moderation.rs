@@ -109,9 +109,7 @@ use std::{
 
 use axum::http::HeaderMap;
 use llm_access_core::{
-    moderation::{
-        extract_moderation_text, normalize_moderation_text, ModerationMatch, ModerationMatcher,
-    },
+    moderation::{normalize_moderation_text, recent, ModerationMatch, ModerationMatcher},
     store::{
         AdminModerationStore, AuthenticatedKey, EmptyAdminModerationStore,
         ModerationAllowlistKeyword, ModerationCategory, ModerationKeyword,
@@ -638,7 +636,7 @@ impl ModerationScreening {
     /// The scan precedes any reviewer or fallback attempt. Record provenance
     /// separately so a previous ban is never rendered as a fresh model call.
     pub(crate) fn audit(&self, enabled: bool, gate: &ModerationGate) -> serde_json::Value {
-        let value = match self {
+        let mut value = match self {
             Self::Allow => {
                 serde_json::json!({"state":if enabled{"inactive"}else{"disabled"},"keyword_checked":false})
             },
@@ -654,6 +652,9 @@ impl ModerationScreening {
             } => serde_json::json!({"state":"existing_ban","keyword_checked":false,
                 "review_id":review_id,"review_confirmed":gate.review_confirmed(review_id)}),
         };
+        if matches!(self, Self::Clear(_) | Self::Review(_)) {
+            value["recent_message_limit"] = serde_json::json!(recent::LIMIT);
+        }
         serde_json::json!({"content_screening":value})
     }
 }
@@ -1091,7 +1092,12 @@ pub(crate) fn moderation_body_text(body: &[u8]) -> String {
 /// Returns raw (un-normalized) text; the moderation matcher normalizes it
 /// through its keyword-seeded analyzer inside [`enforce_moderation`].
 pub(crate) fn moderation_text_for_kiro(payload: &MessagesRequest) -> String {
-    extract_moderation_text(&serde_json::json!({ "messages": &payload.messages }))
+    recent::messages(
+        payload
+            .messages
+            .iter()
+            .map(|m| (m.role.as_str(), &m.content)),
+    )
 }
 
 /// Collect untrusted request text from a raw JSON request body (OpenAI
@@ -1100,7 +1106,7 @@ pub(crate) fn moderation_text_for_kiro(payload: &MessagesRequest) -> String {
 #[cfg(test)]
 fn moderation_text_for_json_body(body: &[u8]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    Some(extract_moderation_text(&value))
+    Some(recent::request(&value))
 }
 
 

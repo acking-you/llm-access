@@ -64,7 +64,7 @@ function AccountsTable({ rows, now, select, progress }: {
   rows: AccountView[]; now: number; select: (name: string) => void; progress: Progress | null;
 }) {
   return <table className="ka-table" aria-label="账号明细">
-    <thead><tr><th>账号名 / 登录方式</th><th>Claude 权限</th><th>账号状态</th><th>最近请求</th><th>剩余积分</th><th>并发 · RPM</th><th aria-label="详情" /></tr></thead>
+    <thead><tr><th>账号名 / 登录方式</th><th>Claude 权限</th><th>账号状态</th><th>最近请求</th><th>剩余积分</th><th>并发 · RPM<br />会话位</th><th aria-label="详情" /></tr></thead>
     <tbody>{rows.map(row => <tr key={row.name} onClick={() => select(row.name)}>
       <td><button className="ka-account" title={row.name} onClick={event => { event.stopPropagation(); select(row.name); }}>
         <LoginIcon login={row.login} />
@@ -74,7 +74,13 @@ function AccountsTable({ rows, now, select, progress }: {
       <td><span className="ka-state" data-state={row.state}>{statusLabel(row)}</span><small>{row.enabled ? "Active" : "Disabled"}</small></td>
       <td><Recent row={row} now={now} /></td>
       <td data-label="剩余积分"><span className="ka-credit">{balance(row.remaining)}</span></td>
-      <td data-label="并发 · RPM"><span className="ka-load">{row.in_flight}/{row.concurrency_limit} <i>·</i> {row.rpm.started + row.rpm.pending}/{row.rpm_limit || "∞"}</span></td>
+      <td data-label="并发 · RPM / 会话位">
+        <span className="ka-load">{row.in_flight}/{row.concurrency_limit} <i>·</i> {row.rpm.started + row.rpm.pending}/{row.rpm_limit || "∞"}</span>
+        {row.sessions && <small className={row.sessions.occupied >= row.sessions.limit ? "ka-at-capacity" : undefined}
+          title={`执行中 ${row.sessions.running} 个会话，空闲 ${row.sessions.idle_seconds} 秒后释放。满位时已有会话仍可复用。`}>
+          {row.sessions.occupied >= row.sessions.limit ? "满位" : "会话"} {row.sessions.occupied}/{row.sessions.limit}
+        </small>}
+      </td>
       <td><ChevronRight size={15} aria-hidden="true" /></td>
     </tr>)}</tbody>
   </table>;
@@ -161,7 +167,7 @@ export default function ClaudeAccessPage() {
         </> : <div className="ka-empty">{rows.length ? "没有匹配的账号，请调整筛选条件。" : "账号池中暂无 Kiro 账号。"}</div>}
       </Panel>
       <div className="ka-notes">
-        <p>24h 活跃按最近实际发送或历史计量统计。Active 表示账号已启用，余额、并发与冷却可能影响调度。点击账号可查看最近请求和 Usage。</p>
+        <p>24h 活跃按最近实际发送或历史计量统计。Active 表示账号已启用，会话位按快照显示，满位后新会话会换号。点击账号可查看最近请求和 Usage。</p>
         <p>页面只在打开、每晚核验结束后或手动操作时读取快照。强制刷新只查筛选内的模型目录，沿用账号代理和 RPM 配额，跳过已禁用、积分耗尽、余额未知或状态异常的账号。</p>
         <p>同一目录 {view.ttl} 秒内复用，空目录 {view.emptyTtl} 秒后可手动重查。只有完整、非空的目录才能确认无 Claude。首次缺失表示最早的观测时间，历史批次只保留核验区间。</p>
       </div>

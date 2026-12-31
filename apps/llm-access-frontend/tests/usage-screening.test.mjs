@@ -85,3 +85,12 @@ test("duplicate verdicts across retries collapse, while receipt and parent remai
     assert.equal(originalUsageId({ routing_diagnostics_json: JSON.stringify(links) }), "root");
   }
 });
+
+test("the live screening window is visible without rewriting historical reports", () => {
+  const older = contentChecks({ content_screening: screen, content_review: decision })[0];
+  const current = contentChecks({ content_screening: { ...screen, recent_message_limit: 4 }, content_review: decision })[0];
+  assert.equal(current.label, older.label);
+  assert.equal(current.model, older.model);
+  assert.match(current.note, /最近最多 4 条有效消息/);
+  assert.doesNotMatch(older.note, /最近最多/);
+});

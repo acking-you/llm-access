@@ -145,7 +145,16 @@ impl ProviderState {
             rpm_limiter: Arc::new(RpmLimiter::default()),
             gc_wheel,
             anthropic_channel_cooldowns: Arc::new(AnthropicChannelCooldowns::default()),
-            kiro_request_scheduler: KiroRequestScheduler::new(),
+            kiro_request_scheduler: KiroRequestScheduler::with_sessions(
+                std::env::var("LLM_ACCESS_KIRO_SESSIONS_PER_ACCOUNT")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(KiroRequestScheduler::DEFAULT_SESSION_LIMIT),
+                std::env::var("LLM_ACCESS_KIRO_SESSION_IDLE_SECONDS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(KiroRequestScheduler::DEFAULT_SESSION_IDLE_SECONDS),
+            ),
             kiro_session_affinity: Arc::new(KiroSessionAffinity::from_env()),
             kiro_latency_ranker,
             request_activity,

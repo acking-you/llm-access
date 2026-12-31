@@ -15,6 +15,7 @@ llm-access-kiro-accounts = { path = "../llm-access-kiro-accounts" }
 llm-access-kiro-cache = { path = "../llm-access-kiro-cache" }
 llm-access-kiro-wire = { path = "../llm-access-kiro-wire" }
 base64 = { workspace = true }
+bpe-openai = { workspace = true }
 chrono = { workspace = true }
 crc = { workspace = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

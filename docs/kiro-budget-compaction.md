@@ -1,4 +1,4 @@
-# Per-key native Kiro budget compaction
+# Native Kiro budget compaction
 
 `kiro_context_compaction_enabled` is an opt-in Kiro Key setting, defaulting to
 `false` for new and existing keys. The React console exposes it in Create Key
@@ -11,6 +11,30 @@ including preparation of a policy fallback model. Each account/model attempt
 starts from the original converted conversation and uses its own budget.
 Direct Anthropic upstream pools and search-only MCP calls do not use this path.
 Existing moderation and Thinking Guard behavior is independent of this setting.
+
+## Automatic Sol limit
+
+Every attempt resolved to `gpt-5.6-sol` or `gpt-5-6-sol` has a ceiling of
+272,000 estimated input tokens, including aliases, fallback, summary requests
+and hosted-search continuations. The per-key switch cannot raise this limit.
+A lower model, route or native character budget still applies. An estimate of
+exactly 272,000 fits if the other limits allow it.
+
+The estimate combines embedded o200k_base text tokenization with visual image
+patch estimates. Repeated blocks of at least 1 KiB share a bounded cache of
+8,192 SHA-256 digests and counts. Provider billing can differ from the estimate.
+The gate has no remote tokenizer or summarizer dependency.
+
+An oversized Sol request first drops a prefix of complete historical turns.
+The cut is aligned to 32,000-token increments where possible to keep the
+retained prefix stable across small appends. A smaller sufficient cut protects
+a recent large exchange. The cut cannot cross an open or protected tool call.
+Duplicate or unmatched results abort the cut. If additional reductions are
+needed, the tool stages below operate on the retained history. The canonical
+changes are local to this attempt for both Responses and Generate.
+Usage records the threshold, estimator, removal target and number of omitted
+messages in `sol_short_context`. Original messages are never copied into this
+report.
 
 ## Budgets and transformations
 
@@ -25,7 +49,7 @@ A nonzero `kiro_compact_trigger_tokens` additionally caps the input budget at
 `trigger - 1`. Client summary requests retain their exemption from that
 proactive threshold, but must still fit the model and native character budgets.
 Setting the global trigger to zero does not disable an enabled key's model or
-character budget. Keys with this setting off retain the original 413 behavior.
+character budget. With the switch off, other models retain their previous 413 behavior.
 
 The token estimate covers the final serialized messages, schemas, nested tool
 arguments/results and separately transported system prompt. Claude image
@@ -57,7 +81,7 @@ budgets fit:
    oldest first. Never remove a call completed by the current message. Empty
    message bodies receive an explicit omission notice; message order remains.
 
-System instructions, all user and assistant prose, tool definitions, media,
+Within the retained turns, system instructions, prose, tool definitions, media,
 pending calls and current call arguments are preserved. Built-in user-answer,
 plan and skill tools (`AskUserQuestion`, `request_user_input`, `EnterPlanMode`,
 `ExitPlanMode`, `update_plan`, `skill`, `activate_skill`, case-insensitive) are

@@ -688,7 +688,7 @@ async fn prepare_request(
                 body: &bytes,
                 client_ip: &context.request_metadata.client_ip,
             },
-            || llm_access_core::moderation::extract_moderation_text(&value),
+            || llm_access_core::moderation::recent::request(&value),
         );
         let mut audit = screening.audit(context.route.moderation_enabled, &state.moderation);
         let denial = match screening {

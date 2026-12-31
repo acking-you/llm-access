@@ -258,10 +258,14 @@ pub(super) const SOL_MODEL: &str = "gpt-5.6-sol";
 pub(super) struct SolPool {
     pub summary: Summary,
     scopes: HashSet<String>,
+    excluded: BTreeMap<String, &'static str>,
     policy: Policy,
 }
 
 impl SolPool {
+    pub(super) fn exclusion(&self, account: &str) -> Option<&'static str> {
+        self.excluded.get(account).copied()
+    }
     pub(super) fn permits(&self, route: &ProviderKiroRoute) -> bool {
         self.scopes.contains(&catalog_key(route))
             && funded_route(route)
@@ -322,6 +326,22 @@ pub(super) async fn sol_pool(
         .await;
         (summary, accounts) = evaluate(&routes, &policy, deps);
     }
+    // Keep only a local reason for excluded identities. Never write the
+    // candidate inventory to Usage or authorize a temporarily blocked route.
+    let excluded = accounts
+        .iter()
+        .filter_map(|a| {
+            let reason = match a.membership.state {
+                State::Eligible => a.blocked_by?,
+                State::Unknown => "catalog_unknown",
+                State::HasClaude => "has_claude",
+                State::NoModel => "model_missing",
+                State::Restricted => "model_restricted",
+                State::NoCredit => "no_credit",
+            };
+            Some((a.account_name.clone(), reason))
+        })
+        .collect();
     let scopes = routes.iter().zip(accounts)
         .filter(|(_, account)| {
             account.blocked_by.is_none() && account.membership.state == State::Eligible
@@ -330,6 +350,7 @@ pub(super) async fn sol_pool(
         .collect();
     Ok(SolPool {
         summary,
+        excluded,
         scopes,
         policy,
     })

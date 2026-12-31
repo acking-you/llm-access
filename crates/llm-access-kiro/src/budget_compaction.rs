@@ -1,11 +1,13 @@
-//! Deterministic, opt-in compaction of the final native request. No model
-//! calls.
+//! Deterministic compaction of the final native request. No model calls.
+//! Sol additionally bounds the short-context tier on every attempt.
 //!
-//! User/assistant prose, system instructions, schemas and media are immutable.
+//! Only Sol may omit a prefix of completed turns. System instructions, schemas
+//! and current user prose and media are immutable.
 //! Tool outputs are shortened oldest first; only uniquely matched, completed
 //! historical tool exchanges may subsequently be removed. Current calls stay
 //! paired with their results. Failure to fit is explicit, never silent success.
 
+pub mod sol;
 mod tokens;
 
 use std::collections::{HashMap, HashSet};
@@ -82,6 +84,9 @@ pub struct Report {
     pub after: Size,
     /// Ordered transformations; no content or tool arguments are logged.
     pub stages: Vec<Stage>,
+    /// Sol-specific billing guard. Absent on other models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sol_short_context: Option<sol::Policy>,
     /// This path never requests an LLM summary.
     pub summary_model_calls: u8,
 }
@@ -183,9 +188,53 @@ pub fn compact(
     budget: Budget,
     model: &str,
 ) -> Result<Report, String> {
-    // Images are immutable during compaction. Inspect their headers once, then
-    // reuse their costs while tool output and completed exchanges are reduced.
-    let counter = tokens::Counter::new(state, model)?;
+    compact_inner(state, system_prompt, budget, model, None)
+}
+
+/// Apply semantic edits to just this account's execution. Both compilers,
+/// retries on another protocol and the cache see the same retained history.
+pub fn compact_plan(
+    plan: &mut crate::canonical::EffectiveRequest,
+    state: &mut ConversationState,
+    mut budget: Budget,
+) -> Result<Report, String> {
+    let model = plan.conversation.model.clone();
+    let is_sol = sol::applies(&model);
+    if is_sol {
+        budget.input_tokens = budget.input_tokens.min(sol::SHORT_CONTEXT);
+    }
+    // Borrow instructions from the original Arc. A trim uses copy-on-write.
+    let original = plan.conversation.clone();
+    let system = plan
+        .system_field
+        .then_some(original.instructions.as_deref())
+        .flatten();
+    let mut report = compact_inner(state, system, budget, &model, is_sol.then_some(&mut *plan))?;
+    if !report.edits.is_empty() {
+        plan.apply_budget(std::mem::take(&mut report.edits));
+        if is_sol {
+            *state = crate::canonical::generate::project(
+                &plan.conversation,
+                plan.system_field,
+                plan.thinking_prefix.as_deref(),
+            );
+            report.after = measure(state, system, &model)?;
+            report.outcome = if report.after.fits(budget) { "compacted" } else { "cannot_fit" };
+        }
+    }
+    Ok(report)
+}
+
+fn compact_inner(
+    state: &mut ConversationState,
+    system_prompt: Option<&str>,
+    budget: Budget,
+    model: &str,
+    sol_plan: Option<&mut crate::canonical::EffectiveRequest>,
+) -> Result<Report, String> {
+    // Reuse image costs across all reductions of the same history.
+    // A prefix cut builds a fresh counter for the new indices.
+    let mut counter = tokens::Counter::new(state, model)?;
     let before = counter.measure(state, system_prompt);
     let mut report = Report {
         edits: Vec::new(),
@@ -196,6 +245,7 @@ pub fn compact(
         before,
         after: before,
         stages: Vec::new(),
+        sol_short_context: sol_plan.as_ref().map(|_| sol::Policy::new(budget)),
         summary_model_calls: 0,
     };
     if before.fits(budget) {
@@ -206,6 +256,14 @@ pub fn compact(
     }
     if before.input_content_chars > budget.content_chars {
         report.triggers.push("input_content_chars");
+    }
+
+    if let Some(plan) = sol_plan {
+        sol::trim_history(plan, state, &mut counter, &mut report, system_prompt)?;
+        if report.after.fits(budget) {
+            report.outcome = "compacted";
+            return Ok(report);
+        }
     }
 
     let mut protected = HashSet::new();
@@ -292,7 +350,7 @@ pub fn compact(
                 break;
             }
             let result = result_mut(state, location)?;
-            let previous_tokens = json_tokens(result);
+            let previous_tokens = counter.json_tokens(result);
             let previous_chars = result_chars(result);
             let mut changed = false;
             for block in &mut result.content {
@@ -314,7 +372,7 @@ pub fn compact(
                     .after
                     .estimated_input_tokens
                     .saturating_sub(previous_tokens)
-                    .saturating_add(json_tokens(result));
+                    .saturating_add(counter.json_tokens(result));
                 report.after.input_content_chars = report
                     .after
                     .input_content_chars

@@ -49,6 +49,7 @@ type AccountRow = {
   catalog: Catalog | null;
   in_flight: number;
   concurrency_limit: number;
+  sessions?: { occupied: number; running: number; limit: number; idle_seconds: number };
   rpm: { started: number; pending: number; retry_after_ms: number };
   rpm_limit: number;
   account_cooldown_ms: number;

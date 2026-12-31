@@ -25,11 +25,35 @@ upstream-start limiter remains authoritative and atomic; selecting or cancelling
 a route does not invent an upstream request. Alias names share concurrency,
 RPM, cooldowns and last-use state through `routing_identity` across all keys.
 
+## Account session capacity
+
+A business request reserves one slot for its key and root conversation on
+the account's shared routing identity. Reusing the same slot still consumes
+a concurrency permit and each actual start counts against the account RPM.
+Changing a model or taking a branch within the same root does not allocate a
+second slot. Alias names cannot create extra capacity.
+
+The process defaults are three distinct slots per account
+(`LLM_ACCESS_KIRO_SESSIONS_PER_ACCOUNT`, range 1–1024) and 60 seconds of idle
+retention (`LLM_ACCESS_KIRO_SESSION_IDLE_SECONDS`, range 1–3600). Active
+responses pin their slot through stream completion or cancellation. A
+preflight failure leaves no new idle reservation. A single generated-ID turn
+without tools or history releases its slot when its response ends. Auxiliary
+requests, internal review and catalog checks do not reserve a business slot.
+Their respective rate and concurrency policies still apply.
+
+Full accounts are skipped immediately, including preferred and warm accounts.
+If none can take the conversation, the route returns a local 429 and the
+configured fallback can continue. An expired slot frees capacity while the
+separate, longer-lived affinity record can still recover the same owner.
+
 ## Memory and concurrency
 
-There is no extra per-account history, per-key RPM map, timer, polling task or
-background writer. The scheduler reads its existing concurrency/last-start
-maps; RPM reads the existing exact admission log. Each batch locks once, borrows
+Slot entries retain only a scoped root digest, a counter and the last
+successful release time. Admission prunes expired entries and periodically
+sweeps inactive accounts. Reads exclude expired entries even without traffic.
+There is no additional timer, polling task or background writer. The scheduler
+uses the existing concurrency and RPM maps. Each batch locks once, borrows
 identity strings and reuses one scope-string buffer. Empty expired RPM logs are
 removed and unseen identities do not create persistent state. Cold mode also
 avoids building the old account/session-count map. In-place unstable sorting
@@ -56,7 +80,14 @@ Usage `kiro_cache_routing` and its bounded attempt history include
 `load_scope` and `load_sample`. Samples are taken after route reservation and
 before sending; the concurrency count includes this lease, while the RPM count
 does not yet count this upstream attempt. The console displays those values
-alongside affinity/cache decisions.
+alongside affinity/cache decisions. The `session_pool` field shows occupied,
+running and maximum slots, idle lifetime, reuse and the number of distinct
+full identities skipped. The failed selection reports `session_pool_full`.
+The selected attempt can report `session_release=after_response` for a
+single anonymous turn. When the Sol filter excludes a previous owner,
+`sol_exclusion` identifies the measured reason. No candidate inventory or
+raw root ID is included. The Claude access dashboard reports the current
+`sessions` snapshot independently of these historical samples.
 
 Regression coverage includes simultaneous cold reservations, concurrency/RPM/
 last-use precedence, alias sharing, disabled-mode pool behavior, full-RPM

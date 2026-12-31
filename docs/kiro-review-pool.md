@@ -44,6 +44,21 @@ are approximate guides. Actual Kiro reasoning settings and structured
 review quality can differ. Run the synthetic checks before relying on a
 new order. Changes take effect after saving and reading back the policy.
 
+## Live review window
+
+Keyword screening and the content reviewer use the same four most recent
+nonempty user or tool envelopes. Each Messages envelope can contain several
+blocks. Long tool chains retain the last user instruction and three recent
+results. Trusted roles, opaque attachments and old conversation anchors
+do not fill the window. Up to two generated calls from the last eight
+normalized items supply additional tool evidence. A keyword hit still
+requires a model decision and includes matched context. The review report
+records `recent_message_limit`.
+
+Existing session blocks, independent Thinking Guard checks and verification
+of untrusted tool history on Liftgate handoffs remain in force. The window
+does not edit the inference request or stored history.
+
 ## Decision and failure paths
 
 A valid typed decision ends the review. An unavailable pool, exhausted

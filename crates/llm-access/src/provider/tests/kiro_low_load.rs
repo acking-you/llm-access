@@ -35,6 +35,7 @@ async fn select(
             low_load,
             rpm: Some(rpm),
             session_counts: None,
+            session: None,
         },
     )
     .await
@@ -118,6 +119,7 @@ async fn low_load_skips_full_rpm_before_dispatch_and_does_not_count_selection() 
             low_load: true,
             rpm: Some(&rpm),
             session_counts: None,
+            session: None,
         },
     )
     .await
@@ -172,6 +174,7 @@ async fn low_load_all_rpm_full_returns_retry_after_without_waiting_for_concurren
                 low_load: true,
                 rpm: Some(&rpm),
                 session_counts: None,
+                session: None,
             },
         ),
     )

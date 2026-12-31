@@ -21,7 +21,9 @@ use serde_json::json;
 use super::{
     kiro_error::kiro_json_error,
     kiro_session_affinity::{scoped_hash, KiroSessionAffinity},
-    route_selection::{select_kiro_route_with_account_permit, KiroSelectionPolicy},
+    route_selection::{
+        select_kiro_route_with_account_permit, KiroSelectionPolicy, SessionAdmission,
+    },
     usage_meta::merge_routing_diagnostics_json,
     ProviderUsageMetadata,
 };
@@ -119,6 +121,12 @@ impl CacheRouter<'_> {
         let model_id = input
             .conversion
             .map_or(input.model, |hints| hints.model.as_str());
+        let root_hash = scoped_hash(&[input.key_id, input.root]);
+        let session =
+            (!input.auxiliary && !meta.kiro_classifier_request).then(|| SessionAdmission {
+                root: &root_hash,
+                full: Default::default(),
+            });
         let binding_key = KiroSessionAffinity::binding_key(input.key_id, input.root, model_id);
         // A new session cannot race another first request between lookup and
         // reservation. The lock is released before network generation begins.
@@ -207,6 +215,16 @@ impl CacheRouter<'_> {
             if let Some(route) = preferred {
                 loop {
                     let remaining = preferred_budget.saturating_sub(started.elapsed());
+                    if let Some(slot) = session.as_ref() {
+                        if self
+                            .scheduler
+                            .session_full_for(&route.routing_identity, slot.root)
+                        {
+                            slot.mark_full(&route.routing_identity);
+                            fallback_reason = Some("session_pool_full");
+                            break;
+                        }
+                    }
                     if let Some(key) = super::errors::proxy_cooldown_key_for_route(route) {
                         if self.scheduler.proxy_cooldown_snapshot().contains_key(&key) {
                             fallback_reason = Some("proxy_cooldown");
@@ -245,7 +263,7 @@ impl CacheRouter<'_> {
                             break;
                         }
                     }
-                    match self.scheduler.try_acquire(
+                    match self.scheduler.try_acquire_for_session(
                         &route.routing_identity,
                         route.account_request_max_concurrency.unwrap_or(
                             llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY,
@@ -254,9 +272,17 @@ impl CacheRouter<'_> {
                             llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
                         ),
                         started,
+                        session.as_ref().map(|s| s.root),
                     ) {
                         Ok(permit) => {
                             acquired = Some((route.clone(), permit));
+                            break;
+                        },
+                        Err(throttle) if throttle.reason == "session_pool_full" => {
+                            if let Some(s) = &session {
+                                s.mark_full(&route.routing_identity);
+                            }
+                            fallback_reason = Some("session_pool_full");
                             break;
                         },
                         Err(throttle) => {
@@ -311,7 +337,7 @@ impl CacheRouter<'_> {
                     }) {
                         continue;
                     }
-                    if let Ok(permit) = self.scheduler.try_acquire(
+                    match self.scheduler.try_acquire_for_session(
                         &candidate.routing_identity,
                         candidate.account_request_max_concurrency.unwrap_or(
                             llm_access_core::store::DEFAULT_KIRO_CHANNEL_MAX_CONCURRENCY,
@@ -320,9 +346,18 @@ impl CacheRouter<'_> {
                             llm_access_core::store::DEFAULT_KIRO_CHANNEL_MIN_START_INTERVAL_MS,
                         ),
                         started,
+                        session.as_ref().map(|s| s.root),
                     ) {
-                        acquired = Some(((*candidate).clone(), permit));
-                        break;
+                        Ok(permit) => {
+                            acquired = Some(((*candidate).clone(), permit));
+                            break;
+                        },
+                        Err(err) if err.reason == "session_pool_full" => {
+                            if let Some(s) = &session {
+                                s.mark_full(&candidate.routing_identity);
+                            }
+                        },
+                        Err(_) => {},
                     }
                 }
             }
@@ -341,6 +376,7 @@ impl CacheRouter<'_> {
                             low_load: input.low_load,
                             rpm: self.rpm,
                             session_counts: counts.as_ref(),
+                            session: session.as_ref(),
                         },
                     ),
                 )
@@ -353,12 +389,16 @@ impl CacheRouter<'_> {
                     ))
                 }),
             };
+            let skipped_full = session.as_ref().map_or(0, SessionAdmission::skipped_full);
+            if skipped_full > 0 && fallback_reason.is_none() {
+                fallback_reason = Some("session_pool_full");
+            }
             let (route, permit) = match selected {
                 Ok(selected) => selected,
                 Err(response) => {
                     record(
                         meta,
-                        json!({"decision":"no_available_account", "previous_account":original_account, "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "persistence_error":persistence_error}),
+                        json!({"decision":"no_available_account", "session_pool_full":skipped_full,"root_hash":root_hash,"previous_account":original_account, "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "persistence_error":persistence_error}),
                     );
                     return Err(response);
                 },
@@ -422,7 +462,8 @@ impl CacheRouter<'_> {
                 meta,
                 json!({
                     "policy":"cache_first", "decision":if hit { "affinity_reused" } else if estimated > 0 { "warm_prefix_selected" } else if original_account.is_some() { "account_fallback" } else { "new_binding" },
-                    "root_hash":scoped_hash(&[input.key_id, input.root]), "model":input.model, "cache_model":model_id,
+                    "root_hash":root_hash, "model":input.model,
+                    "session_pool":permit.session().map(|(load,reused)|json!({"occupied":load.occupied,"running":load.running,"limit":load.limit,"idle_seconds":load.idle_seconds,"reused":reused,"skipped_full":skipped_full})), "cache_model":model_id,
                     "affinity_hit":hit, "previous_account":original_account, "selected_account":route.account_name,
                     "fallback_reason":fallback_reason, "wait_ms":started.elapsed().as_millis(), "wait_budget_ms":budget.as_millis(),
                     "preferred_wait_budget_ms":preferred_budget.as_millis(),
@@ -462,6 +503,40 @@ fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
     let mut value = value;
     value["attempts"] = json!(history);
     merge_routing_diagnostics_json(meta, &json!({"kiro_cache_routing":value}).to_string());
+}
+
+/// A Sol candidate snapshot excludes accounts *before* the affinity
+/// router sees them. Explain the previous owner's absence without guessing.
+pub(super) fn annotate_sol_exclusion(
+    meta: &mut ProviderUsageMetadata,
+    pool: &super::review_pool::SolPool,
+) {
+    let Some(mut diagnostics) = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    else {
+        return;
+    };
+    let Some(route) = diagnostics.get_mut("kiro_cache_routing") else { return };
+    if route["fallback_reason"] != "account_ineligible_for_model_or_group" {
+        return;
+    }
+    let Some(reason) = route["previous_account"]
+        .as_str()
+        .and_then(|name| pool.exclusion(name))
+    else {
+        return;
+    };
+    route["sol_exclusion"] = json!(reason);
+    if let Some(last) = route
+        .get_mut("attempts")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|rows| rows.last_mut())
+    {
+        last["sol_exclusion"] = json!(reason);
+    }
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
 }
 
 /// Enrich only the active selection. The next select snapshots this history

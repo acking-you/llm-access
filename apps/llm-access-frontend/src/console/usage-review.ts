@@ -128,7 +128,9 @@ export function contentChecks(root: JsonObject): Check[] {
     // the completed decision. Correlate by the exact signal in this request.
     if (!old || (old.awaitingDecision && !check.awaitingDecision) ||
         (old.reused && !check.reused && !check.awaitingDecision)) {
-      results.set(key, { ...check, scanMs: check.scanMs ?? old?.scanMs });
+      const window = object(source.content_screening).recent_message_limit ?? object(source.content_review).recent_message_limit;
+      const note = typeof window === "number" && window > 0 ? `${check.note} · 最近最多 ${window} 条有效消息` : check.note;
+      results.set(key, { ...check, note, scanMs: check.scanMs ?? old?.scanMs });
     }
   };
   for (const source of [...sources, root]) {

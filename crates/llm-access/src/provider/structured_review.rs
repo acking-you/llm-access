@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use llm_access_core::{
+    moderation::recent,
     provider::{ProtocolFamily, ProviderType},
     store::{
         AdminRuntimeConfig, AuthenticatedKey, ModerationCategory, KEY_STATUS_ACTIVE, PROVIDER_KIRO,
@@ -40,10 +41,11 @@ pub(super) const PUBLIC_REVIEW_ERROR_MESSAGE: &str =
 // large tool results must not evict the user's intent, while recent tool
 // evidence still gets a reserved share of the review prompt.
 const MAX_MESSAGE_TRANSCRIPT_TOKENS: usize = 10_000;
-const MAX_TOOL_TRANSCRIPT_TOKENS: usize = 10_000;
+const MAX_TOOL_TRANSCRIPT_TOKENS: usize = 5_000;
 const MAX_MESSAGE_ENTRY_TOKENS: usize = 2_000;
 const MAX_TOOL_ENTRY_TOKENS: usize = 1_000;
-const RECENT_NON_USER_ENTRY_LIMIT: usize = 40;
+const RECENT_NON_USER_ENTRY_LIMIT: usize = 4;
+const RECENT_GENERATED_CALL_LIMIT: usize = 2;
 const BYTES_PER_APPROX_TOKEN: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -173,12 +175,27 @@ impl ReviewTranscript {
     /// dynamic policy surface used by the `cyber` moderation category.
     pub(super) fn content(client_body: &[u8], normalized_body: &[u8]) -> Self {
         let mut entries = Vec::new();
+        let same_body = std::ptr::eq(client_body, normalized_body);
         if let Ok(value) = serde_json::from_slice::<Value>(client_body) {
-            collect_request_entries(&value, &mut entries);
+            entries.extend(recent::evidence(&value).into_iter().map(|item| {
+                let (kind, text) = match item {
+                    recent::Evidence::User(text) => (ReviewEntryKind::User, text),
+                    recent::Evidence::Tool(text) => (ReviewEntryKind::Tool, text),
+                };
+                ReviewEntry {
+                    kind,
+                    text,
+                }
+            }));
             annotate_client_entries(&mut entries);
+            if same_body {
+                collect_dynamic_tool_entries(&value, &mut entries);
+            }
         }
-        if let Ok(value) = serde_json::from_slice::<Value>(normalized_body) {
-            collect_dynamic_tool_entries(&value, &mut entries);
+        if !same_body {
+            if let Ok(value) = serde_json::from_slice::<Value>(normalized_body) {
+                collect_dynamic_tool_entries(&value, &mut entries);
+            }
         }
         Self {
             entries,
@@ -637,15 +654,10 @@ fn render_entries(entries: &[ReviewEntry], message_entry_token_cap: usize) -> St
         .filter_map(|(index, entry)| entry.kind.is_user().then_some(index))
         .collect::<Vec<_>>();
 
-    if let Some(&first) = user_indices.first() {
-        included[first] = true;
-        message_tokens += rendered[first].1;
-    }
     if let Some(&last) = user_indices.last() {
-        if !included[last] && message_tokens + rendered[last].1 <= MAX_MESSAGE_TRANSCRIPT_TOKENS {
-            included[last] = true;
-            message_tokens += rendered[last].1;
-        }
+        // Thinking Guard's one latest user turn has its own 64 KiB cap.
+        included[last] = true;
+        message_tokens += rendered[last].1;
     }
     // Preserve the last actual instruction even when the most recent
     // several user envelopes contain only harness-generated maintenance.
@@ -658,7 +670,7 @@ fn render_entries(entries: &[ReviewEntry], message_entry_token_cap: usize) -> St
             message_tokens += rendered[index].1;
         }
     }
-    for &index in user_indices.iter().rev() {
+    for &index in user_indices.iter().rev().take(recent::LIMIT) {
         if included[index] || message_tokens + rendered[index].1 > MAX_MESSAGE_TRANSCRIPT_TOKENS {
             continue;
         }
@@ -736,175 +748,55 @@ fn non_empty_entry(kind: ReviewEntryKind, text: &str) -> Option<ReviewEntry> {
     })
 }
 
-fn collect_request_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
-    let Value::Object(map) = value else {
-        return;
-    };
-    for key in ["messages", "input"] {
-        if let Some(items) = map.get(key) {
-            collect_request_items(items, out);
-        }
-    }
-}
-
-fn collect_request_items(value: &Value, out: &mut Vec<ReviewEntry>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                collect_request_item(item, out);
-            }
-        },
-        _ => collect_request_item(value, out),
-    }
-}
-
-fn collect_request_item(value: &Value, out: &mut Vec<ReviewEntry>) {
-    let Value::Object(map) = value else {
-        if let Some(text) = value
-            .as_str()
-            .and_then(|text| non_empty_entry(ReviewEntryKind::User, text))
-        {
-            out.push(text);
-        }
-        return;
-    };
-    let kind = map.get("type").and_then(Value::as_str);
-    if kind.is_some_and(is_tool_output_type) {
-        let mut text = String::new();
-        for field in ["output", "content"] {
-            if let Some(value) = map.get(field) {
-                collect_text_fragments(value, &mut text);
-            }
-        }
-        if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &text) {
-            out.push(entry);
-        }
-        return;
-    }
-    if map.contains_key("role") || kind == Some("message") {
-        let role = map.get("role").and_then(Value::as_str);
-        if matches!(role, Some("system" | "developer" | "assistant")) {
-            return;
-        }
-        if let Some(content) = map.get("content") {
-            collect_message_entries(content, out);
-        }
-        return;
-    }
-    for key in ["messages", "input"] {
-        if let Some(child) = map.get(key) {
-            collect_request_items(child, out);
-        }
-    }
-}
-
-fn collect_message_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
-    match value {
-        Value::String(text) => {
-            if let Some(entry) = non_empty_entry(ReviewEntryKind::User, text) {
-                out.push(entry);
-            }
-        },
-        Value::Array(parts) => {
-            let mut user_text = String::new();
-            for part in parts {
-                let Value::Object(map) = part else {
-                    continue;
-                };
-                let kind = map.get("type").and_then(Value::as_str);
-                if matches!(kind, Some("input_text" | "text")) {
-                    if let Some(text) = map.get("text").and_then(Value::as_str) {
-                        append_text(&mut user_text, text);
-                    }
-                } else if kind.is_some_and(is_tool_output_type) {
-                    let mut tool_text = String::new();
-                    for field in ["output", "content"] {
-                        if let Some(value) = map.get(field) {
-                            collect_text_fragments(value, &mut tool_text);
-                        }
-                    }
-                    if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &tool_text) {
-                        out.push(entry);
-                    }
-                }
-            }
-            if let Some(entry) = non_empty_entry(ReviewEntryKind::User, &user_text) {
-                out.push(entry);
-            }
-        },
-        _ => {},
-    }
-}
-
-fn collect_text_fragments(value: &Value, out: &mut String) {
-    match value {
-        Value::String(text) => append_text(out, text),
-        Value::Array(items) => {
-            for item in items {
-                collect_text_fragments(item, out);
-            }
-        },
-        Value::Object(map) => {
-            let kind = map.get("type").and_then(Value::as_str);
-            if matches!(kind, Some("input_text" | "output_text" | "text")) {
-                if let Some(text) = map.get("text").and_then(Value::as_str) {
-                    append_text(out, text);
-                }
-            } else {
-                for field in ["output", "content", "text"] {
-                    if let Some(value) = map.get(field) {
-                        collect_text_fragments(value, out);
-                    }
-                }
-            }
-        },
-        _ => {},
-    }
-}
-
 fn collect_dynamic_tool_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                collect_dynamic_tool_entries(item, out);
-            }
-        },
-        Value::Object(map) => {
-            if map
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind.ends_with("_call"))
-            {
-                let text = serde_json::to_string(value).unwrap_or_default();
-                if let Some(entry) = non_empty_entry(ReviewEntryKind::GeneratedCall, &text) {
-                    out.push(entry);
+    // Don't serialize an entire historical tool chain. Retain the last two
+    // model-generated calls from the recent wire tail, independently of user
+    // evidence. Any exact keyword hit is also passed via matched_context.
+    let mut calls = Vec::new();
+    for item in ["messages", "input"]
+        .into_iter()
+        .rev()
+        .filter_map(|field| value.get(field))
+        .flat_map(|items| {
+            items
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(items))
+                .iter()
+                .rev()
+        })
+        .take(recent::LIMIT * 2)
+    {
+        if item
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.ends_with("_call"))
+        {
+            calls.push(item);
+        } else if item.get("role").and_then(Value::as_str) == Some("assistant") {
+            for part in item["content"].as_array().into_iter().flatten().rev() {
+                if part.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    calls.push(part);
+                    if calls.len() == RECENT_GENERATED_CALL_LIMIT {
+                        break;
+                    }
                 }
-                return;
             }
-            for key in ["messages", "input"] {
-                if let Some(child) = map.get(key) {
-                    collect_dynamic_tool_entries(child, out);
-                }
-            }
-        },
-        _ => {},
+        }
+        if calls.len() == RECENT_GENERATED_CALL_LIMIT {
+            break;
+        }
     }
-}
-
-fn is_tool_output_type(kind: &str) -> bool {
-    kind.ends_with("_call_output")
-        || matches!(kind, "tool_result" | "tool_output" | "function_call_output")
-}
-
-fn append_text(out: &mut String, text: &str) {
-    let text = text.trim();
-    if text.is_empty() {
-        return;
+    for call in calls.into_iter().rev() {
+        // Generated tool inputs are untrusted. Don't copy cache control,
+        // signatures or arbitrary client metadata into the reviewer prompt.
+        let evidence = json!({"name":call.get("name").and_then(Value::as_str),
+            "arguments":call.get("arguments"),"input":call.get("input")});
+        out.push(ReviewEntry {
+            kind: ReviewEntryKind::GeneratedCall,
+            text: evidence.to_string(),
+        });
     }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(text);
 }
 
 fn review_failure_status(kind: &str) -> StatusCode {
@@ -1036,6 +928,46 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_and_matcher_share_untrusted_fields_and_bound_normalized_calls() {
+        let client = json!({"input":[
+            {"type":"input_text","text":"direct"},
+            {"content":"without role"},
+            {"role":"user","content":[
+                {"type":"tool_result","content":"prior tool"},
+                {"type":"input_text","text":"instruction"},
+                {"type":"image","source":{"data":"no-image-here"}}
+            ]},
+            {"role":"tool","content":"last output"}
+        ]});
+        let normalized = json!({"input":[
+            {"type":"function_call","name":"obsolete"},
+            {"type":"function_call","name":"alpha","arguments":"left"},
+            {"type":"function_call","name":"beta","arguments":"right","metadata":"secret"}
+        ]});
+        let transcript = ReviewTranscript::content(
+            client.to_string().as_bytes(),
+            normalized.to_string().as_bytes(),
+        );
+        for text in ["direct", "without role", "prior tool", "instruction", "last output"] {
+            assert!(recent::request(&client).contains(text));
+            assert!(transcript.render().contains(text));
+        }
+        let rendered = transcript.render();
+        for text in ["secret", "obsolete", "no-image-here"] {
+            assert!(!rendered.contains(text));
+        }
+        assert!(rendered.contains("alpha") && rendered.contains("beta"));
+        assert_eq!(
+            transcript
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == ReviewEntryKind::Tool)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn client_maintenance_is_labelled_without_removing_evidence_or_affecting_guard() {
         let request = json!({"messages":[
             {"role":"user", "content":"This session is being continued from a previous conversation that ran out of context. Summary: check dependency alerts"},
@@ -1068,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn transcript_keeps_first_and_latest_user_anchors_and_recent_tools() {
+    fn transcript_discards_old_anchors_and_keeps_latest_user_and_recent_tools() {
         let mut entries = vec![ReviewEntry {
             kind: ReviewEntryKind::User,
             text: "FIRST".to_string(),
@@ -1089,7 +1021,9 @@ mod tests {
         });
 
         let rendered = render_entries(&entries, MAX_MESSAGE_ENTRY_TOKENS);
-        assert!(rendered.contains("FIRST"));
+        assert!(!rendered.contains("FIRST"));
+        assert!(rendered.contains("middle-19-"));
+        assert!(!rendered.contains("middle-12-"));
         assert!(rendered.contains("LATEST"));
         assert!(rendered.contains("RECENT_TOOL"));
         assert!(rendered.contains("Some older review entries were omitted"));

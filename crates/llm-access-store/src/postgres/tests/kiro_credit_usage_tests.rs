@@ -250,4 +250,68 @@ async fn manual_budget_survives_refresh_replay_and_clear_with_per_account_credit
     assert_eq!(value["disabledReason"], "TEMPORARILY_SUSPENDED");
     assert_eq!(value["provider"], "Google");
     assert!(cache.direct_kiro_route("ordinary-credit").is_some());
+
+    // Changing limits on every account must preserve a suspension and
+    // immediately update the active dispatch cache.
+    let limits = AdminKiroAccountPatch {
+        max_concurrency: Some(5),
+        rpm_limit: Some(10),
+        updated_at_ms: 504,
+        ..Default::default()
+    };
+    for name in ["manual-credit", "ordinary-credit"] {
+        repo.patch_admin_kiro_account(name, limits.clone())
+            .await
+            .expect("update only limits")
+            .expect("existing account");
+        let updated = repo
+            .get_kiro_account_row(name)
+            .await
+            .expect("query")
+            .expect("account");
+        assert_eq!(updated.max_concurrency, Some(5));
+        assert_eq!(updated.rpm_limit, 10);
+        let auth: serde_json::Value = serde_json::from_str(&updated.auth_json).expect("auth");
+        assert_eq!(auth["kiroChannelMaxConcurrency"], 5);
+        if name == "manual-credit" {
+            assert_eq!(updated.status, "disabled");
+            assert_eq!(updated.last_error, row.last_error);
+            let mut expected = value.clone();
+            expected["kiroChannelMaxConcurrency"] = 5.into();
+            assert_eq!(auth, expected);
+            assert!(cache.direct_kiro_route(name).is_none());
+        }
+    }
+    let route = cache
+        .direct_kiro_route("ordinary-credit")
+        .expect("active account");
+    assert_eq!(route.account_request_max_concurrency, Some(5));
+    assert_eq!(route.account_request_rpm_limit, 10);
+    let rate = AdminKiroAccountPatch {
+        rpm_limit: Some(8),
+        updated_at_ms: 506,
+        ..Default::default()
+    };
+    let parallel = AdminKiroAccountPatch {
+        max_concurrency: Some(4),
+        updated_at_ms: 505,
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(
+        repo.patch_admin_kiro_account("ordinary-credit", rate),
+        repo.patch_admin_kiro_account("ordinary-credit", parallel),
+    );
+    a.expect("rate update").expect("account");
+    b.expect("concurrency update").expect("account");
+    let row = repo
+        .get_kiro_account_row("ordinary-credit")
+        .await
+        .expect("read")
+        .expect("account");
+    assert_eq!((row.max_concurrency, row.rpm_limit, row.updated_at_ms), (Some(4), 8, 506));
+    assert!(repo
+        .patch_admin_kiro_account("missing", limits)
+        .await
+        .expect("no resurrection")
+        .is_none());
 }

@@ -5,7 +5,7 @@ use std::io::Cursor;
 use base64::Engine as _;
 use serde::Serialize;
 
-use super::{json_tokens, Size};
+use super::{json_tokens, sol, Size};
 use crate::{
     request_limits::input_content_chars,
     token::count_tokens,
@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub(super) struct Counter {
+    sol: bool,
     images: Option<(u64, Vec<u64>)>,
 }
 
@@ -25,6 +26,7 @@ impl Counter {
         // own vision-token contracts are implemented.
         let Some(limits) = ImageBudget::for_model(model) else {
             return Ok(Self {
+                sol: sol::applies(model),
                 images: None,
             });
         };
@@ -38,12 +40,19 @@ impl Counter {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            sol: sol::applies(model),
             images: Some((current, history)),
         })
     }
 
     pub(super) fn measure(&self, state: &ConversationState, system_prompt: Option<&str>) -> Size {
-        let mut tokens = system_prompt.map_or(0, count_tokens);
+        let mut tokens = system_prompt.map_or(0, |text| {
+            if self.sol {
+                sol::text_tokens(text)
+            } else {
+                count_tokens(text)
+            }
+        });
         tokens = tokens.saturating_add(self.current(&state.current_message.user_input_message));
         for (index, message) in state.history.iter().enumerate() {
             tokens = tokens.saturating_add(self.history(index, message));
@@ -59,12 +68,20 @@ impl Counter {
         }
     }
 
-    fn current(&self, message: &UserInputMessage) -> u64 {
-        let Some((tokens, _)) = &self.images else { return json_tokens(message) };
-        if message.images.is_empty() {
-            return json_tokens(message);
+    pub(super) fn json_tokens(&self, value: &impl Serialize) -> u64 {
+        if self.sol {
+            sol::text_tokens(&serde_json::to_string(value).expect("native wire JSON serialization"))
+        } else {
+            json_tokens(value)
         }
-        json_tokens(&UserView {
+    }
+
+    fn current(&self, message: &UserInputMessage) -> u64 {
+        let Some((tokens, _)) = &self.images else { return self.json_tokens(message) };
+        if message.images.is_empty() {
+            return self.json_tokens(message);
+        }
+        self.json_tokens(&UserView {
             content: &message.content,
             model_id: &message.model_id,
             origin: message.origin.as_deref(),
@@ -77,11 +94,11 @@ impl Counter {
 
     pub(super) fn history(&self, index: usize, message: &Message) -> u64 {
         let (Some((_, counts)), Message::User(history)) = (&self.images, message) else {
-            return json_tokens(message);
+            return self.json_tokens(message);
         };
         let user = &history.user_input_message;
         if user.images.is_empty() {
-            return json_tokens(message);
+            return self.json_tokens(message);
         }
         let context = &user.user_input_message_context;
         let empty_context = context.editor_state.is_none()
@@ -94,7 +111,7 @@ impl Counter {
         struct HistoryView<'a> {
             user_input_message: UserView<'a>,
         }
-        json_tokens(&HistoryView {
+        self.json_tokens(&HistoryView {
             user_input_message: UserView {
                 content: &user.content,
                 model_id: &user.model_id,
@@ -179,7 +196,7 @@ enum ImageBudget {
 impl ImageBudget {
     fn for_model(model: &str) -> Option<Self> {
         match model.to_ascii_lowercase().as_str() {
-            "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some(Self::Gpt56),
+            "gpt-5.6-sol" | "gpt-5-6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" => Some(Self::Gpt56),
             _ => claude_limits(model).map(Self::Claude),
         }
     }

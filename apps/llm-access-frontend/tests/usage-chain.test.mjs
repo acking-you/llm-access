@@ -136,6 +136,11 @@ test("per-account catalog checks stay on their own chain attempt", async () => {
   assert.equal(timeline[0].model, "claude-opus-5.5");
   assert.match(timeline[0].reason, /未发起推理/);
   assert.equal(timeline[1].capability, "目录查询失败");
+  const causes = accountTimeline({ kiro_cache_routing: { attempts: [
+    { fallback_reason: "account_ineligible_for_model_or_group", sol_exclusion: "rpm" },
+    { fallback_reason: "session_pool_full" },
+  ] } });
+  assert.deepEqual(causes.map(row => row.affinity), ["rpm", "session_pool_full"]);
   assert.deepEqual(accountTimeline(usageDiagnostics(second)), []);
   assert.deepEqual(accountTimeline({ chain_synthetic: true }), []);
   const suspension = action => accountTimeline({ kiro_cache_routing: { attempts: [

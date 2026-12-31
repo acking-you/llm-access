@@ -12,7 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod sessions;
+
 use parking_lot::Mutex;
+pub use sessions::SessionLoad;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone)]
@@ -54,6 +57,7 @@ pub struct KiroRequestScheduler {
     last_started_at: Arc<Mutex<HashMap<String, Instant>>>,
     notify: Arc<Notify>,
     selection: Arc<Mutex<()>>,
+    sessions: Arc<Mutex<sessions::Pool>>,
 }
 
 /// RAII guard representing one in-flight request slot for a specific account.
@@ -63,11 +67,23 @@ pub struct KiroRequestLease {
     account_name: String,
     released: bool,
     waited_ms: u64,
+    session: Option<sessions::Reservation>,
 }
 
 impl KiroRequestScheduler {
+    /// Number of distinct recent business conversations admitted per account.
+    pub const DEFAULT_SESSION_LIMIT: usize = 3;
+    /// Idle time starts when the last active response releases its lease.
+    pub const DEFAULT_SESSION_IDLE_SECONDS: u64 = 60;
+
     pub fn new() -> Arc<Self> {
+        Self::with_sessions(Self::DEFAULT_SESSION_LIMIT, Self::DEFAULT_SESSION_IDLE_SECONDS)
+    }
+
+    /// Limits are shared by every key that routes to one upstream identity.
+    pub fn with_sessions(limit: usize, idle_seconds: u64) -> Arc<Self> {
         Arc::new(Self {
+            sessions: Arc::new(Mutex::new(sessions::Pool::new(limit, idle_seconds))),
             states: Arc::new(Mutex::new(HashMap::new())),
             cooldowns: Arc::new(Mutex::new(HashMap::new())),
             proxy_cooldowns: Arc::new(Mutex::new(HashMap::new())),
@@ -114,43 +130,78 @@ impl KiroRequestScheduler {
         min_start_interval_ms: u64,
         queued_at: Instant,
     ) -> Result<KiroRequestLease, AccountLocalThrottle> {
+        self.try_acquire_for_session(
+            account_name,
+            max_concurrency,
+            min_start_interval_ms,
+            queued_at,
+            None,
+        )
+    }
+
+    /// A non-reserving hint for skipping an affinity wait. Final admission
+    /// always rechecks capacity under the scheduler lock.
+    pub fn session_full_for(&self, account: &str, root: &str) -> bool {
+        self.sessions.lock().full_for(account, root, Instant::now())
+    }
+
+    /// Report unexpired reservations without allocating an account entry.
+    pub fn session_load(&self, account: &str) -> SessionLoad {
+        self.sessions.lock().load(account, Instant::now())
+    }
+
+    /// Acquire the conversation and execution permits together. Auxiliary
+    /// calls only reserve execution capacity. A rejected call changes neither.
+    pub fn try_acquire_for_session(
+        self: &Arc<Self>,
+        account_name: &str,
+        max_concurrency: u64,
+        min_start_interval_ms: u64,
+        queued_at: Instant,
+        root: Option<&str>,
+    ) -> Result<KiroRequestLease, AccountLocalThrottle> {
         let max_concurrency = max_concurrency.max(1) as usize;
-        let now = Instant::now();
         let mut states = self.states.lock();
-        let state =
-            states
-                .entry(account_name.to_string())
-                .or_insert_with(|| AccountSchedulerState {
-                    in_flight: 0,
-                    next_start_at: now,
-                });
-
-        if state.in_flight >= max_concurrency {
-            return Err(AccountLocalThrottle {
-                wait: None,
-                reason: "local_concurrency_limit",
-                in_flight: state.in_flight,
-                max_concurrency,
-                min_start_interval_ms,
-            });
-        }
-
-        if now < state.next_start_at {
-            return Err(AccountLocalThrottle {
-                wait: Some(state.next_start_at.saturating_duration_since(now)),
-                reason: "local_start_interval",
-                in_flight: state.in_flight,
-                max_concurrency,
-                min_start_interval_ms,
-            });
-        }
-
-        state.in_flight += 1;
-        state.next_start_at = if min_start_interval_ms == 0 {
-            now
-        } else {
-            now + Duration::from_millis(min_start_interval_ms)
+        // Read time after acquiring the lock. Contending tasks may enter
+        // in a different order from their queue timestamps, even at 0 ms.
+        let now = Instant::now();
+        let (in_flight, next) = states
+            .get(account_name)
+            .map_or((0, now), |s| (s.in_flight, s.next_start_at));
+        let throttle = |reason, wait| AccountLocalThrottle {
+            wait,
+            reason,
+            in_flight,
+            max_concurrency,
+            min_start_interval_ms,
         };
+        let busy = if in_flight >= max_concurrency {
+            Some(throttle("local_concurrency_limit", None))
+        } else if now < next {
+            Some(throttle("local_start_interval", Some(next.saturating_duration_since(now))))
+        } else {
+            None
+        };
+        let session = if let Some(root) = root {
+            let mut sessions = self.sessions.lock();
+            let Some(reservation) = sessions.reserve(account_name, root, now) else {
+                return Err(throttle("session_pool_full", None));
+            };
+            if let Some(rejection) = busy {
+                sessions.release(account_name, &reservation, now);
+                return Err(rejection);
+            }
+            Some(reservation)
+        } else {
+            if let Some(rejection) = busy {
+                return Err(rejection);
+            }
+            None
+        };
+        states.insert(account_name.to_owned(), AccountSchedulerState {
+            in_flight: in_flight + 1,
+            next_start_at: now + Duration::from_millis(min_start_interval_ms),
+        });
         self.last_started_at
             .lock()
             .insert(account_name.to_string(), now);
@@ -159,6 +210,7 @@ impl KiroRequestScheduler {
             scheduler: self.clone(),
             account_name: account_name.to_string(),
             released: false,
+            session,
             waited_ms: queued_at.elapsed().as_millis() as u64,
         })
     }
@@ -282,10 +334,13 @@ impl KiroRequestScheduler {
         self.notify.notify_waiters();
     }
 
-    fn release(&self, account_name: &str) {
+    fn release(&self, account_name: &str, reservation: Option<&sessions::Reservation>) {
         {
-            let now = Instant::now();
             let mut states = self.states.lock();
+            let now = Instant::now();
+            if let Some(slot) = reservation {
+                self.sessions.lock().release(account_name, slot, now);
+            }
             let remove_entry = if let Some(state) = states.get_mut(account_name) {
                 if state.in_flight > 0 {
                     state.in_flight -= 1;
@@ -303,6 +358,19 @@ impl KiroRequestScheduler {
 }
 
 impl KiroRequestLease {
+    /// Only an admitted response should leave an idle reservation behind.
+    pub fn establish_session(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            session.established = true;
+        }
+    }
+
+    /// Capture the load and reuse flag at admission, when a session was
+    /// requested.
+    pub fn session(&self) -> Option<(SessionLoad, bool)> {
+        self.session.as_ref().map(|slot| (slot.load, slot.reused))
+    }
+
     pub fn waited_ms(&self) -> u64 {
         self.waited_ms
     }
@@ -314,7 +382,8 @@ impl Drop for KiroRequestLease {
             return;
         }
         self.released = true;
-        self.scheduler.release(&self.account_name);
+        self.scheduler
+            .release(&self.account_name, self.session.as_ref());
     }
 }
 

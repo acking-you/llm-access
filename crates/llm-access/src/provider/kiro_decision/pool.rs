@@ -166,6 +166,7 @@ pub(super) async fn decide<P: DecisionPolicy>(
                     low_load: true,
                     rpm: client.target.rpm(),
                     session_counts: None,
+                    session: None,
                 },
             );
             match tokio::time::timeout_at(deadline, selection).await {

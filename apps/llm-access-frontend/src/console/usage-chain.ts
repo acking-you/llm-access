@@ -238,7 +238,7 @@ export function accountTimeline(diagnostics: JsonObject) {
         ? `TEMPORARILY_SUSPENDED · ${suspensionActions[value("account_action")] ?? "上游已暂停此账号"}`
         : row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),
       code: typeof row.status_code === "number" ? row.status_code : null,
-      decision: value("decision"), affinity: value("fallback_reason"),
+      decision: value("decision"), affinity: value("sol_exclusion") || value("fallback_reason"),
       sendIds: Array.isArray(row.protocol_attempt_ids) ? row.protocol_attempt_ids.filter(id => typeof id === "number" && Number.isSafeInteger(id) && id > 0) : [],
     };
   });

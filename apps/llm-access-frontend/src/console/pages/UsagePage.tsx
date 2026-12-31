@@ -889,7 +889,7 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const physical = protocolName(diagnostics.upstream_protocol);
   if (physical) badges.push({ label: physical, tone: "info", title: "最后一次实际发送的上游协议" });
   const compaction = asObject(diagnostics.kiro_context_compaction);
-  if (compaction.outcome === "compacted") badges.push({ label: "自动预算压缩", tone: "info", title: `${compactNumber(asObject(compaction.before).estimated_input_tokens)} → ${compactNumber(asObject(compaction.after).estimated_input_tokens)} 估算 tokens；无需摘要模型调用` });
+  if (compaction.outcome === "compacted") badges.push({ label: compaction.sol_short_context ? "Sol 预算压缩" : "自动预算压缩", tone: "info", title: `${compactNumber(asObject(compaction.before).estimated_input_tokens)} → ${compactNumber(asObject(compaction.after).estimated_input_tokens)} 估算 tokens；无需摘要模型调用` });
   if (compaction.outcome === "cannot_fit") badges.push({ label: "预算压缩后仍超限", tone: "danger", title: "受保护内容无法缩减，返回客户端压缩错误" });
   const moderation = moderationFallback(row);
   if (moderation) badges.push({

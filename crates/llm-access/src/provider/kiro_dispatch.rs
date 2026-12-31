@@ -31,8 +31,9 @@ use llm_access_kiro::{
         types::{CountTokensRequest, MessagesRequest, SystemMessage},
         websearch::{self, McpResponse},
     },
+    budget_compaction::{sol as sol_context, Budget},
     cache_sim::AnchorTokenCounts,
-    canonical::{generate, Compiled, Conversation, Edit, EffectiveRequest, Protocol},
+    canonical::{generate, Compiled, Conversation, EffectiveRequest, Protocol},
     mcp::MCP_INVOKE_PATH,
     request_limits::{input_content_chars, MAX_INPUT_CONTENT_CHARS},
     scheduler::KiroRequestScheduler,
@@ -335,7 +336,10 @@ fn kiro_model_group_preferred_account_names_for_model(
         .map(|account_names| account_names.iter().cloned().collect())
 }
 
-fn record_budget_compaction(meta: &mut ProviderUsageMetadata, report: serde_json::Value) {
+pub(super) fn record_budget_compaction(
+    meta: &mut ProviderUsageMetadata,
+    report: serde_json::Value,
+) {
     let mut attempts = meta
         .routing_diagnostics_json
         .as_deref()
@@ -361,14 +365,13 @@ fn record_budget_compaction(meta: &mut ProviderUsageMetadata, report: serde_json
 
 fn compact_native_kiro_request(
     state: &mut llm_access_kiro::wire::ConversationState,
-    system_prompt: Option<&str>,
     payload: &MessagesRequest,
     capabilities: &super::kiro_capabilities::KiroRuntimeCapabilities,
     compact_trigger: u64,
-    model: &str,
-    edits: &mut Vec<Edit>,
-) -> Result<serde_json::Value, String> {
-    use llm_access_kiro::budget_compaction::{compact, Budget};
+    execution: &mut EffectiveRequest,
+) -> Result<(serde_json::Value, Budget), String> {
+    use llm_access_kiro::budget_compaction::compact_plan;
+    let model = execution.conversation.model.clone();
     let started = Instant::now();
     let catalog_limit = capabilities
         .model
@@ -377,7 +380,11 @@ fn compact_native_kiro_request(
         .and_then(|limits| limits.max_input_tokens)
         .filter(|value| *value > 0);
     let window = catalog_limit.unwrap_or_else(|| {
-        llm_access_kiro::anthropic::converter::get_context_window_size(model) as u64
+        if sol_context::applies(&model) {
+            1_000_000
+        } else {
+            llm_access_kiro::anthropic::converter::get_context_window_size(&model) as u64
+        }
     });
     // Native generation does not forward Anthropic max_tokens, so reserve the
     // model's catalog output allowance rather than trusting a smaller client
@@ -396,16 +403,11 @@ fn compact_native_kiro_request(
     if compact_trigger > 0 && !request_is_compaction_summary(payload) {
         input_tokens = input_tokens.min(compact_trigger.saturating_sub(1));
     }
-    let mut report = compact(
-        state,
-        system_prompt,
-        Budget {
-            input_tokens,
-            content_chars: MAX_INPUT_CONTENT_CHARS,
-        },
-        model,
-    )?;
-    *edits = std::mem::take(&mut report.edits);
+    let report = compact_plan(execution, state, Budget {
+        input_tokens,
+        content_chars: MAX_INPUT_CONTENT_CHARS,
+    })?;
+    let budget = report.budget;
     let mut value = serde_json::to_value(report).expect("compaction diagnostics serialize");
     value["model"] = model.into();
     value["context_window_tokens"] = window.into();
@@ -414,7 +416,7 @@ fn compact_native_kiro_request(
     value["budget_source"] =
         if catalog_limit.is_some() { "upstream_catalog" } else { "model_default" }.into();
     value["duration_ms"] = clamp_duration_ms(started.elapsed()).into();
-    Ok(value)
+    Ok((value, budget))
 }
 
 pub(super) async fn prepare_kiro_policy_fallback_request(
@@ -506,18 +508,14 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .system_field
         .then_some(conversion.canonical.instructions.as_deref())
         .flatten();
-    let compacted_input_tokens = if plan.context_compaction_enabled {
-        let mut edits = Vec::new();
-        let report = compact_native_kiro_request(
+    let compacted_input_tokens = if plan.context_compaction_enabled || sol_context::applies(&execution.conversation.model) {
+        let (report, _) = compact_native_kiro_request(
             &mut conversation_state,
-            system_prompt,
             &payload,
             &capabilities,
             route.compact_trigger_tokens,
-            &model,
-            &mut edits,
+            &mut execution,
         )?;
-        execution.apply_budget(edits);
         let failed = report["outcome"] == "cannot_fit";
         let count = report["after"]["estimated_input_tokens"]
             .as_u64()
@@ -1903,7 +1901,7 @@ async fn dispatch_kiro_inner(
             .filter(|group| group.iter().any(|name| !failed_accounts.contains(name)))
             .unwrap_or(&advertised);
         let route_started = Instant::now();
-        let (route, account_permit) = match (CacheRouter {
+        let selected = (CacheRouter {
             affinity: &kiro_session_affinity,
             scheduler: &kiro_request_scheduler,
             ranker: &kiro_latency_ranker,
@@ -1924,8 +1922,11 @@ async fn dispatch_kiro_inner(
             },
             &mut usage_meta,
         )
-        .await
-        {
+        .await;
+        if let Some(pool) = sol_pool {
+            super::kiro_cache_routing::annotate_sol_exclusion(&mut usage_meta, pool);
+        }
+        let (route, mut account_permit) = match selected {
             Ok(value) => value,
             Err(response) => {
                 let response = last_upstream_rate_limit
@@ -2189,18 +2190,20 @@ async fn dispatch_kiro_inner(
             .system_field
             .then_some(conversion.canonical.instructions.as_deref())
             .flatten();
-        let request_input_tokens = if key.kiro_context_compaction_enabled {
-            let mut edits = Vec::new();
+        let sol_guard = sol_context::applies(&execution.conversation.model);
+        let mut sol_budget = None;
+        let request_input_tokens = if key.kiro_context_compaction_enabled || sol_guard {
             let report = match compact_native_kiro_request(
                 &mut conversation_state,
-                system_prompt,
                 &payload,
                 &capabilities,
                 route.compact_trigger_tokens,
-                &effective_model,
-                &mut edits,
+                &mut execution,
             ) {
-                Ok(report) => { execution.apply_budget(edits); report },
+                Ok((report, budget)) => {
+                    sol_budget = sol_guard.then_some(budget);
+                    report
+                },
                 Err(message) => {
                     let status = StatusCode::BAD_REQUEST;
                     record_kiro_pre_dispatch_failure_response(
@@ -2212,7 +2215,11 @@ async fn dispatch_kiro_inner(
                             status,
                             meta: &mut usage_meta,
                         },
-                        "kiro_context_compaction_invalid_image",
+                        if sol_guard && message.contains("Sol context") {
+                            "kiro_context_compaction_invalid_history"
+                        } else {
+                            "kiro_context_compaction_invalid_image"
+                        },
                         &message,
                     )
                     .await;
@@ -2355,7 +2362,7 @@ async fn dispatch_kiro_inner(
         // are always exempt. Trigger comes from PG runtime config
         // (route.compact_trigger_tokens; 0 = off).
         let compact_trigger = route.compact_trigger_tokens;
-        if compact_trigger > 0 && !key.kiro_context_compaction_enabled {
+        if compact_trigger > 0 && !key.kiro_context_compaction_enabled && !sol_guard {
             let recovered = kiro_cache_simulator.recover_token_counts_from_runtime_projection(
                 &cache_ctx.projection,
                 cache_ctx.simulation_config,
@@ -2767,6 +2774,27 @@ async fn dispatch_kiro_inner(
             ranker: kiro_latency_ranker.clone(),
             account_attempt_limit,
         };
+        // Retain idle capacity only after preflight and upstream admission.
+        // Until the stream exits the lease is pinned regardless of its age.
+        // A one-shot request with no client identity, history or tool surface
+        // has no known continuation. It still occupies a slot for its entire
+        // stream. Don't strand an idle slot behind a randomly generated ID.
+        // Exact-history affinity can independently recover a later turn.
+        let one_shot = matches!(
+            resolved_session.session_tracking.source,
+            llm_access_kiro::anthropic::converter::SessionIdSource::GeneratedFallback(_)
+        ) && resolved_session.root_conversation_id
+            == resolved_session.conversation_id
+            && payload.messages.len() == 1
+            && payload.tools.as_ref().is_none_or(Vec::is_empty);
+        if one_shot && account_permit.session().is_some() {
+            super::kiro_cache_routing::annotate_selection(
+                &mut usage_meta,
+                serde_json::json!({"session_release":"after_response"}),
+            );
+        } else {
+            account_permit.establish_session();
+        }
         let response_ctx = KiroResponseContext {
             decision_pool,
             key,
@@ -2806,7 +2834,8 @@ async fn dispatch_kiro_inner(
                 .expect("kiro key permit should be held until response is returned"),
             _account_permit: account_permit,
         };
-        if let Some(plan) = hosted_search {
+        if let Some(mut plan) = hosted_search {
+            plan.sol_budget = sol_budget;
             return KiroDispatchOutcome::Response(
                 super::kiro_hosted_search::respond(prepared_response, response_ctx, plan).await,
             );
@@ -4987,14 +5016,18 @@ mod compaction_gate_tests {
         });
         let req = request(None, vec![("user", json!("hello"))]);
         let mut state = llm_access_kiro::wire::ConversationState::new("test");
-        let report = super::compact_native_kiro_request(
+        let execution = |model: &str| {
+            super::EffectiveRequest::new(
+                std::sync::Arc::new(super::Conversation::single(model, "test", "hello".into())),
+                super::Protocol::select(false),
+            )
+        };
+        let (report, _) = super::compact_native_kiro_request(
             &mut state,
-            None,
             &req,
             &capabilities,
             780_000,
-            "claude-opus-5.5",
-            &mut Vec::new(),
+            &mut execution("claude-opus-5.5"),
         )
         .expect("valid budget");
         assert_eq!(report["context_window_tokens"], 1_000_000);
@@ -5002,14 +5035,12 @@ mod compaction_gate_tests {
         assert_eq!(report["safety_reserve_tokens"], 8192);
         assert_eq!(report["budget"]["input_tokens"], 779_999);
         assert_eq!(report["budget_source"], "upstream_catalog");
-        let report = super::compact_native_kiro_request(
+        let (report, _) = super::compact_native_kiro_request(
             &mut state,
-            None,
             &req,
             &capabilities,
             0,
-            "claude-opus-5.5",
-            &mut Vec::new(),
+            &mut execution("claude-opus-5.5"),
         )
         .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 863_808);
@@ -5021,14 +5052,12 @@ mod compaction_gate_tests {
             .as_mut()
             .expect("limits")
             .max_input_tokens = Some(200_000);
-        let report = super::compact_native_kiro_request(
+        let (report, _) = super::compact_native_kiro_request(
             &mut state,
-            None,
             &req,
             &capabilities,
             780_000,
-            "fallback",
-            &mut Vec::new(),
+            &mut execution("fallback"),
         )
         .expect("valid budget");
         assert_eq!(report["budget"]["input_tokens"], 63_808);

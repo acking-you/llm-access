@@ -530,6 +530,7 @@ pub(super) async fn review_protected_handoff(
             return Err("review_empty_transcript");
         }
         report["review_attempted"] = json!(true);
+        report["recent_message_limit"] = json!(llm_access_core::moderation::recent::LIMIT);
         let result = match reviewer {
             Ok(reviewer) => {
                 super::structured_review::run_with_reviewer(
@@ -713,6 +714,7 @@ fn diagnostics_json(
         "content_review": {
             "matched": true,
             "matched_keyword": candidate.matched_keyword,
+            "recent_message_limit": llm_access_core::moderation::recent::LIMIT,
             "matched_keywords": evidence.keywords,
             "matched_categories": candidate.matched_categories,
             "matched_category_codes": evidence.categories,

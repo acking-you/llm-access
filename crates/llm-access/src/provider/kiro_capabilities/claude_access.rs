@@ -250,6 +250,7 @@ pub(crate) struct Row {
     last_claude_denial: Option<KiroClaudeDenial>,
     in_flight: usize,
     concurrency_limit: u64,
+    sessions: llm_access_kiro::scheduler::SessionLoad,
     rpm: RpmLoadSnapshot,
     rpm_limit: u64,
     account_cooldown_ms: u64,
@@ -312,6 +313,7 @@ pub(crate) fn rows(
                 (live, None) => live,
             };
             Row {
+                sessions: scheduler.session_load(identity(&account)),
                 next_catalog_check_at_ms: rotation.estimate(&account.name),
                 first_claude_absence: evidence.first,
                 last_claude_denial: evidence.denial,

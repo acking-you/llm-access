@@ -1003,6 +1003,53 @@ impl PostgresControlRepository {
         Ok((accounts, total))
     }
 
+    async fn publish_account_patch(
+        &self,
+        record: &KiroAccountRecord,
+    ) -> anyhow::Result<Option<AdminKiroAccount>> {
+        self.apply_local_kiro_account(&record.account_name).await;
+        self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
+            .await;
+        self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
+            .await;
+        Ok(Some(self.admin_kiro_account_from_record(record).await?))
+    }
+
+    // A limit-only change must not replace an intervening suspension, token
+    // refresh or proxy assignment, or recreate a concurrently deleted account.
+    // Keep the legacy auth JSON mirror of concurrency in the same UPDATE.
+    async fn patch_kiro_request_limits(
+        &self,
+        name: &str,
+        patch: &AdminKiroAccountPatch,
+    ) -> anyhow::Result<Option<AdminKiroAccount>> {
+        self.ensure_connection_alive()?;
+        let concurrency = patch.max_concurrency.map(i64::try_from).transpose()?;
+        let rpm = patch.rpm_limit.map(i64::try_from).transpose()?;
+        let row = self
+            .client
+            .query_opt(
+                "UPDATE llm_kiro_accounts
+             SET max_concurrency = COALESCE($2::bigint, max_concurrency),
+                 rpm_limit = COALESCE($3::bigint, rpm_limit),
+                 auth_json = CASE WHEN $2::bigint IS NULL THEN auth_json
+                     ELSE jsonb_set(auth_json, '{kiroChannelMaxConcurrency}', to_jsonb($2::bigint))
+                 END,
+                 updated_at_ms = GREATEST(updated_at_ms, $4::bigint)
+             WHERE account_name = $1
+             RETURNING account_name, auth_method, account_id, profile_arn, user_id, status,
+                       auth_json::text, max_concurrency, rpm_limit, min_start_interval_ms,
+                       proxy_config_id, last_refresh_at_ms, last_error, created_at_ms, \
+                 updated_at_ms",
+                &[&name, &concurrency, &rpm, &patch.updated_at_ms],
+            )
+            .await
+            .context("patch Kiro account request limits")?;
+        let Some(row) = row else { return Ok(None) };
+        self.publish_account_patch(&decode_kiro_account_row(row))
+            .await
+    }
+
     pub(super) async fn get_kiro_account_row(
         &self,
         account_name: &str,
@@ -1565,6 +1612,15 @@ impl AdminKiroAccountStore for PostgresControlRepository {
         name: &str,
         patch: AdminKiroAccountPatch,
     ) -> anyhow::Result<Option<AdminKiroAccount>> {
+        let limits_only = AdminKiroAccountPatch {
+            max_concurrency: patch.max_concurrency,
+            rpm_limit: patch.rpm_limit,
+            updated_at_ms: patch.updated_at_ms,
+            ..Default::default()
+        };
+        if (patch.max_concurrency.is_some() || patch.rpm_limit.is_some()) && patch == limits_only {
+            return self.patch_kiro_request_limits(name, &patch).await;
+        }
         let Some(mut record) = self.get_kiro_account_row(name).await? else {
             return Ok(None);
         };
@@ -1637,12 +1693,7 @@ impl AdminKiroAccountStore for PostgresControlRepository {
             )
             .await?;
         }
-        self.apply_local_kiro_account(&record.account_name).await;
-        self.invalidate_account_cache(core_store::PROVIDER_KIRO, &record.account_name)
-            .await;
-        self.bump_dispatch_generation(core_store::PROVIDER_KIRO)
-            .await;
-        Ok(Some(self.admin_kiro_account_from_record(&record).await?))
+        self.publish_account_patch(&record).await
     }
 
     async fn delete_admin_kiro_account(

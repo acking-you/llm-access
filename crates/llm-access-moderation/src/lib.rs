@@ -79,6 +79,8 @@
 //! so a cheap `O(1)` term-boundary check (a byte look on each side of the hit)
 //! upgrades those substring hits to true phrase hits.
 
+pub mod recent;
+
 use std::{borrow::Cow, collections::HashSet, iter::Peekable, sync::OnceLock};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, FindOverlappingIter, MatchKind};

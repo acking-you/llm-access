@@ -53,6 +53,7 @@ flate2 = "1.1"
 crc = "3.3"
 png = "0.18"
 base64 = "0.22"
+bpe-openai = { version = "0.3.3", default-features = false }
 aho-corasick = "1.1"
 anyhow = "1.0"
 arc-swap = "1.7"

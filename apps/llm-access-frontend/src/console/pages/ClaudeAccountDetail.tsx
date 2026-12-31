@@ -143,6 +143,10 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
         <dl>
           <div><dt>剩余积分 / 保留线</dt><dd>{balance(row.remaining)} / {balance(row.credit_floor)}</dd></div>
           <div><dt>并发占用 / 上限</dt><dd>{row.in_flight} / {row.concurrency_limit}</dd></div>
+          {row.sessions && <>
+            <div><dt>会话占用 / 上限</dt><dd>{row.sessions.occupied} / {row.sessions.limit} · {row.sessions.occupied >= row.sessions.limit ? "新会话换号" : "可接收新会话"}</dd></div>
+            <div><dt>执行中 / 空闲保留</dt><dd>{row.sessions.running} / {row.sessions.occupied - row.sessions.running} · 空闲 {row.sessions.idle_seconds} 秒释放</dd></div>
+          </>}
           <div><dt>RPM / 上限</dt><dd>{row.rpm.started} / {row.rpm_limit || "不限"}{row.rpm.pending > 0 && " · 预留 " + row.rpm.pending}</dd></div>
           <div><dt>剩余等待</dt><dd>{reasons.join(" · ") || "无"}</dd></div>
           <div><dt>余额检查 · {cacheLabels[row.cache_status] ?? "未知"}</dt><dd>{formatTime(row.last_checked_at)}</dd></div>
