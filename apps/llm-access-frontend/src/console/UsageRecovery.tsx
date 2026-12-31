@@ -67,6 +67,10 @@ function Facts({ data }: { data: Recovery }) {
         {Number(t.paste_limit) > 0 && <Metric name="直贴上限">{exact(t.paste_limit)}</Metric>}
         {typeof log.enter_sent === "boolean" && <>
           <Metric name="粘贴字节">{exact(log.pasted_bytes)}</Metric>
+          {typeof log.hook_text_bytes === "number" && <>
+            <Metric name="回执文本">{exact(log.hook_text_bytes)}</Metric>
+            <Metric name="首个差异字节偏移">{exact(log.first_difference_byte)}</Metric>
+          </>}
           <Metric name="准备 / 粘贴">{amount(log.prepare_ms)} ms / {amount(log.paste_ms)} ms</Metric>
           <Metric name="尾部可见 / 已回车">{flag(log.suffix_visible)} / {flag(log.enter_sent)}</Metric>
           <Metric name="回调 / 确认耗时">{flag(log.hook_received)} / {log.ack_ms == null ? "—" : amount(log.ack_ms) + " ms"}</Metric>

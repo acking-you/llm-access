@@ -147,6 +147,22 @@ async fn assert_liftgate_budget(
 async fn liftgate_uses_one_fixed_local_window() {
     let limiter = GlobalRequestLimiter::local(Arc::new(Config::default()));
     assert_liftgate_budget(limiter.clone(), limiter).await;
+    let limiter = GlobalRequestLimiter::local(Arc::new(Config::default()));
+    limiter
+        .admit_liftgate_usage_read()
+        .await
+        .expect("one batch");
+    for _ in 1..16 {
+        limiter.admit_liftgate().await.expect("foreground");
+    }
+    assert!(matches!(limiter.admit_liftgate_usage_read().await, Err(LiftgateDenial::Full { .. })));
+    for _ in 16..20 {
+        limiter
+            .admit_liftgate()
+            .await
+            .expect("reserved foreground capacity");
+    }
+    assert!(matches!(limiter.admit_liftgate().await, Err(LiftgateDenial::Full { .. })));
 }
 
 #[tokio::test]

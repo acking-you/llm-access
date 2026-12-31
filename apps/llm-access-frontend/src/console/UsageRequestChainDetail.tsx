@@ -9,7 +9,7 @@ import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { asObject, formatDuration, text, type JsonObject } from "./model";
-import { continuationUsage } from "./usage-recovery";
+import { continuationUsage, withNativeUsage } from "./usage-recovery";
 import { grokBalance, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
 function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
@@ -138,7 +138,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
     {missing ? <p className="console-muted">首条记录暂不可读取，可能尚未同步或已过保留期；完整请求 Usage ID 已保留。</p> : null}
     <ol className="console-fallback-route-list">
       {attempts.map((row, index) => {
-        const diagnostics = usageDiagnostics(row);
+        const diagnostics = withNativeUsage(usageDiagnostics(row), event.liftgate_usage);
         const handoff = liftgateDecision(diagnostics, row.error_message);
         const balance = grokBalance(diagnostics, row.status_code);
         const fallback = asObject(diagnostics.moderation_fallback);

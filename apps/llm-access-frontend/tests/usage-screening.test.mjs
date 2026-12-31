@@ -50,6 +50,10 @@ test("a late decision replaces only its own unfinished keyword scan", () => {
   assert.equal(proof[0].tone, "success");
   assert.equal(proof[0].scanMs, 0);
   assert.equal(proof[0].reviewMs, 15);
+  for (const [scope, label] of [["request", "仅拦截本次请求"], ["session", "模型拦截 · 会话封禁"], ["node", "仅跳过当前节点"]]) {
+    const scoped = contentChecks({ ...root, content_review: { ...decision, review_action: "block", review_block_scope: scope } });
+    assert.equal(scoped[0].label, label);
+  }
   const other = contentChecks({ ...root, content_review: { ...decision, review_id: "other" } });
   assert.deepEqual(other.map(item => item.tone), ["warning", "success"]);
   assert.equal(other[1].scanMs, undefined);

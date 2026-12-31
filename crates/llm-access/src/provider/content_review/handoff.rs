@@ -177,6 +177,11 @@ impl StructuredReviewPolicy for HandoffContent {
 
     fn decision_diagnostics(&self, decision: &Self::Decision) -> Value {
         let mut report = ContentReviewPolicy.decision_diagnostics(decision);
+        // A rejection here skips this destination. Only the global gate
+        // has authority to persist a session ban.
+        if report["review_action"] == "block" {
+            report["review_block_scope"] = json!("node");
+        }
         report["review_policy"] = json!(POLICY);
         report
     }
@@ -263,6 +268,7 @@ mod tests {
         let blocked =
             parse_structured_decision(&HandoffContent, &response.to_string()).expect("decision");
         assert_eq!(HandoffContent.decision_diagnostics(&blocked)["review_action"], "block");
+        assert_eq!(HandoffContent.decision_diagnostics(&blocked)["review_block_scope"], "node");
         assert!(parse_structured_decision(
             &HandoffContent,
             r#"{"outcome":"allow","rationale":"guard"}"#

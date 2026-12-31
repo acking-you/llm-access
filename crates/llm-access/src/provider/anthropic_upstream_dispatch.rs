@@ -58,8 +58,7 @@ use super::{
     RpmLimitRejection, MAX_PROVIDER_PROXY_BODY_BYTES,
 };
 use crate::moderation::{
-    moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
-    MODERATION_PROVIDER_KIRO,
+    moderation_text_for_kiro, screen_key_moderation, ModerationRequest, MODERATION_PROVIDER_KIRO,
 };
 
 static DIRECT_ANTHROPIC_SCHEDULER: LazyLock<Mutex<SmoothWeightedRoundRobin>> =
@@ -938,7 +937,7 @@ async fn enforce_direct_anthropic_moderation(
             if let Some(diagnostics) = diagnostics {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             }
-            let message = moderation_blocked_message(&review_id);
+            let message = source.message(&review_id);
             DirectAnthropicModerationOutcome::Handled(kiro_json_error(
                 StatusCode::FORBIDDEN,
                 "permission_error",

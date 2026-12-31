@@ -1144,6 +1144,7 @@ impl ModerationFallbackStreamGuard {
     fn usage_event(&self) -> UsageEvent {
         build_fallback_usage_event(ModerationFallbackUsageRecord {
             key: &self.key,
+            protected: self.protected,
             provider_type: self.provider_type,
             endpoint: &self.endpoint,
             original_model: self.original_model.as_deref(),
@@ -1651,6 +1652,16 @@ impl NormalizedFallbackUsage {
         }
     }
 
+    // The Claude Code wire adapters must emit a usage shape even when
+    // a suspended tool shares a receipt that is not yet in the transcript.
+    fn missing_receipt(self, protected: bool) -> bool {
+        self.usage_missing
+            || (protected
+                && self.input_uncached_tokens == 0
+                && self.input_cached_tokens == 0
+                && self.output_tokens == 0)
+    }
+
     fn billable_tokens(self) -> i64 {
         self.input_uncached_tokens
             .saturating_add(self.input_cached_tokens / 10)
@@ -1660,6 +1671,7 @@ impl NormalizedFallbackUsage {
 
 struct ModerationFallbackUsageRecord<'a> {
     key: &'a AuthenticatedKey,
+    protected: bool,
     provider_type: ProviderType,
     endpoint: &'a str,
     original_model: Option<&'a str>,
@@ -1687,6 +1699,7 @@ async fn record_fallback_usage(
     );
     persist_fallback_usage(input.control_store.as_ref(), ModerationFallbackUsageRecord {
         key: &input.key,
+        protected: input.config.provider_type == liftgate::PROVIDER,
         provider_type: input.provider_type,
         endpoint: &input.endpoint,
         original_model: input.original_model.as_deref(),
@@ -1759,7 +1772,7 @@ fn build_fallback_usage_event(record: ModerationFallbackUsageRecord<'_>) -> Usag
         output_tokens: record.usage.output_tokens,
         billable_tokens: record.usage.billable_tokens(),
         credit_usage: None,
-        usage_missing: record.usage.usage_missing,
+        usage_missing: record.usage.missing_receipt(record.protected),
         credit_usage_missing: record.provider_type == ProviderType::Kiro,
         client_ip: record.meta.client_ip.clone(),
         ip_region: record.meta.ip_region.clone(),
@@ -2236,6 +2249,22 @@ mod tests {
         assert_eq!(usage.input_uncached_tokens, 7);
         assert_eq!(usage.output_tokens, 5);
         assert!(!usage.usage_missing);
+        assert!(!usage.missing_receipt(true));
+
+        let buffered = NormalizedFallbackUsage::from_body(
+            ProtocolFamily::Anthropic,
+            br#"{"usage":{"input_tokens":0,"output_tokens":0}}"#,
+        );
+        let mut suspended = FallbackSseObserver::new(ProtocolFamily::Anthropic);
+        suspended.observe_chunk(&Bytes::from_static(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ));
+        suspended.finish();
+        for empty in [buffered, suspended.usage()] {
+            assert!(empty.missing_receipt(true));
+            assert!(!empty.missing_receipt(false));
+            assert_eq!(empty.billable_tokens(), 0);
+        }
     }
 
     #[test]

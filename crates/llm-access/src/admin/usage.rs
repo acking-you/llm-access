@@ -735,12 +735,35 @@ pub(crate) async fn proxy_usage_query_with_activity(
                 .into_response();
         },
     };
-    usage_worker_response(response, activity, &url).await
+    let overlay = if let Some(snapshot) = activity {
+        Some(UsageOverlay::Page(snapshot, state.provider_state.liftgate_limiter()))
+    } else if small_inspection(uri, &response) {
+        Some(UsageOverlay::Inspection(state.provider_state.liftgate_limiter()))
+    } else {
+        None
+    };
+    usage_worker_response(response, overlay, &url).await
+}
+
+enum UsageOverlay<'a> {
+    Page(RequestActivitySnapshot, &'a crate::global_request_limiter::GlobalRequestLimiter),
+    Inspection(&'a crate::global_request_limiter::GlobalRequestLimiter),
+}
+
+// Direct links do not have the list row. Only the worker's bounded
+// projection with a known length is eligible, never a full request body.
+fn small_inspection(uri: &Uri, response: &reqwest::Response) -> bool {
+    response.content_length().is_some_and(|n| n <= 512 * 1024)
+        && uri.path().contains("/usage/")
+        && uri.query().is_some_and(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .any(|(k, v)| k == "view" && v == "inspect")
+        })
 }
 
 async fn usage_worker_response(
     response: reqwest::Response,
-    activity: Option<RequestActivitySnapshot>,
+    overlay: Option<UsageOverlay<'_>>,
     url: &str,
 ) -> Response {
     let status = StatusCode::from_u16(response.status().as_u16())
@@ -750,8 +773,8 @@ async fn usage_worker_response(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let body = match activity.filter(|_| status.is_success()) {
-        Some(activity) => {
+    let body = match overlay.filter(|_| status == StatusCode::OK) {
+        Some(mode) => {
             let bytes = match response.bytes().await {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -759,9 +782,23 @@ async fn usage_worker_response(
                     return internal_error("Failed to read usage worker response").into_response();
                 },
             };
-            overlay_usage_activity_response_body(bytes.as_ref(), activity)
-                .map(Body::from)
-                .unwrap_or_else(|| Body::from(bytes))
+            let projected = match mode {
+                UsageOverlay::Page(activity, limiter) => {
+                    let mut value = overlay_usage_activity_response_body(bytes.as_ref(), activity);
+                    if let Some(rows) = value.as_mut().and_then(|page| page["events"].as_array_mut()) {
+                        crate::provider::liftgate::project_usage(rows, limiter).await;
+                    }
+                    value
+                },
+                UsageOverlay::Inspection(limiter) => {
+                    let mut value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+                    if let Some(row) = value.as_mut() {
+                        crate::provider::liftgate::project_usage(std::slice::from_mut(row), limiter).await;
+                    }
+                    value.filter(|v| v.get("liftgate_usage").is_some())
+                }
+            };
+            projected.and_then(|v| serde_json::to_vec(&v).ok()).map(Body::from).unwrap_or_else(||Body::from(bytes))
         },
         // Detail payloads can contain complete multi-megabyte requests. Let
         // downstream backpressure drive the worker stream instead of retaining
@@ -788,7 +825,7 @@ pub(crate) fn usage_activity_key_id_from_uri(uri: &Uri) -> Option<String> {
 pub(crate) fn overlay_usage_activity_response_body(
     body: &[u8],
     activity: RequestActivitySnapshot,
-) -> Option<Vec<u8>> {
+) -> Option<serde_json::Value> {
     let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let object = value.as_object_mut()?;
     if !object.contains_key("events") || !object.contains_key("total") {
@@ -796,7 +833,7 @@ pub(crate) fn overlay_usage_activity_response_body(
     }
     object.insert("current_rpm".to_string(), serde_json::Value::from(activity.rpm));
     object.insert("current_in_flight".to_string(), serde_json::Value::from(activity.in_flight));
-    serde_json::to_vec(&value).ok()
+    Some(value)
 }
 
 pub(crate) fn proxy_traffic_refresh_window_days(retention_days: u64) -> u64 {
@@ -883,6 +920,14 @@ mod streaming_tests {
 
     #[tokio::test]
     async fn usage_detail_streams_before_completion_and_keeps_query_permit() {
+        let inspect = Uri::from_static("/admin/llm-gateway/usage/fixture?view=inspect");
+        let full = Uri::from_static("/admin/llm-gateway/usage/fixture");
+        let bounded = |size: usize| -> reqwest::Response {
+            axum::http::Response::new(reqwest::Body::from(vec![0_u8; size])).into()
+        };
+        assert!(small_inspection(&inspect, &bounded(512 * 1024)));
+        assert!(!small_inspection(&inspect, &bounded(512 * 1024 + 1)));
+        assert!(!small_inspection(&full, &bounded(16)));
         let (finish, wait) = tokio::sync::oneshot::channel::<()>();
         let stream = stream::once(async { Ok::<_, std::io::Error>("first") }).chain(stream::once(
             async move {
@@ -896,6 +941,7 @@ mod streaming_tests {
             .body(reqwest::Body::wrap_stream(stream))
             .expect("upstream response")
             .into();
+        assert!(!small_inspection(&inspect, &upstream));
         let response = tokio::time::timeout(
             Duration::from_millis(100),
             usage_worker_response(upstream, None, "test usage worker"),

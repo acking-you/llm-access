@@ -718,6 +718,9 @@ async fn prepare_request(
                     Verdict::Block => Some(ManagedGatewayError::permission(
                         moderation_blocked_message(&review_id),
                     )),
+                    Verdict::RequestOnly => Some(ManagedGatewayError::permission(
+                        crate::moderation::moderation_request_denied_message(&review_id),
+                    )),
                     Verdict::Unavailable => {
                         Some(ManagedGatewayError::unavailable("Content review unavailable"))
                     },
@@ -768,7 +771,7 @@ async fn prepare_request(
                     if blocked { "moderation_blocked" } else { "review_unavailable" }.into(),
                 ),
                 error_message: Some(error.message.clone()),
-                session_blocked: blocked,
+                session_blocked: blocked && audit["content_review"]["review_block_scope"] != "request",
                 usage_missing: true,
                 credit_usage_missing: true,
                 ..Default::default()

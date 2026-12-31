@@ -65,19 +65,73 @@ pub(super) struct StructuredReviewRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ReviewEntryKind {
     User,
+    PriorSummary,
+    SummaryRequest,
+    ClientNote,
+    QuotedTranscript,
     Tool,
+    GeneratedCall,
 }
 
 impl ReviewEntryKind {
     fn role(self) -> &'static str {
         match self {
             Self::User => "user",
-            Self::Tool => "tool",
+            Self::PriorSummary => "prior_summary",
+            Self::SummaryRequest => "summary_request",
+            Self::ClientNote => "client_note",
+            Self::QuotedTranscript => "quoted_transcript",
+            Self::Tool => "tool_result",
+            Self::GeneratedCall => "generated_call",
         }
     }
 
     fn is_user(self) -> bool {
-        self == Self::User
+        !matches!(self, Self::Tool | Self::GeneratedCall)
+    }
+}
+
+/// Describe the *shape* of untrusted client text. This never changes
+/// screening, the text sent to the reviewer, or the admission decision.
+/// In particular, a transcript supplied for classification can itself
+/// contain a request for prohibited assistance.
+fn annotate_client_entries(entries: &mut [ReviewEntry]) {
+    let classifier = entries
+        .iter()
+        .rev()
+        .find(|e| e.kind.is_user())
+        .is_some_and(|e| {
+            (e.text.contains("Stage 1") || e.text.contains("stage 1"))
+                && (e.text.contains("Stage 2") || e.text.contains("stage 2"))
+                && (e.text.contains("classify") || e.text.contains("Classify"))
+        });
+    for entry in entries
+        .iter_mut()
+        .filter(|e| e.kind == ReviewEntryKind::User)
+    {
+        let text = entry.text.trim();
+        entry.kind = if classifier && text.contains("<transcript>") {
+            ReviewEntryKind::QuotedTranscript
+        } else if text.starts_with(
+            "This session is being continued from a previous conversation that ran out of context",
+        ) && text.contains("Summary:")
+        {
+            ReviewEntryKind::PriorSummary
+        } else if text.starts_with("<system-reminder>") && text.ends_with("</system-reminder>") {
+            ReviewEntryKind::ClientNote
+        } else if text.len() <= 64 * 1024 && text.contains("<summary>") {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("create a detailed summary of the conversation so far")
+                && lower.contains("respond with text only")
+                && lower.contains("do not call any tools")
+            {
+                ReviewEntryKind::SummaryRequest
+            } else {
+                ReviewEntryKind::User
+            }
+        } else {
+            ReviewEntryKind::User
+        };
     }
 }
 
@@ -121,6 +175,7 @@ impl ReviewTranscript {
         let mut entries = Vec::new();
         if let Ok(value) = serde_json::from_slice::<Value>(client_body) {
             collect_request_entries(&value, &mut entries);
+            annotate_client_entries(&mut entries);
         }
         if let Ok(value) = serde_json::from_slice::<Value>(normalized_body) {
             collect_dynamic_tool_entries(&value, &mut entries);
@@ -592,6 +647,17 @@ fn render_entries(entries: &[ReviewEntry], message_entry_token_cap: usize) -> St
             message_tokens += rendered[last].1;
         }
     }
+    // Preserve the last actual instruction even when the most recent
+    // several user envelopes contain only harness-generated maintenance.
+    if let Some(index) = entries
+        .iter()
+        .rposition(|e| e.kind == ReviewEntryKind::User)
+    {
+        if !included[index] && message_tokens + rendered[index].1 <= MAX_MESSAGE_TRANSCRIPT_TOKENS {
+            included[index] = true;
+            message_tokens += rendered[index].1;
+        }
+    }
     for &index in user_indices.iter().rev() {
         if included[index] || message_tokens + rendered[index].1 > MAX_MESSAGE_TRANSCRIPT_TOKENS {
             continue;
@@ -810,7 +876,7 @@ fn collect_dynamic_tool_entries(value: &Value, out: &mut Vec<ReviewEntry>) {
                 .is_some_and(|kind| kind.ends_with("_call"))
             {
                 let text = serde_json::to_string(value).unwrap_or_default();
-                if let Some(entry) = non_empty_entry(ReviewEntryKind::Tool, &text) {
+                if let Some(entry) = non_empty_entry(ReviewEntryKind::GeneratedCall, &text) {
                     out.push(entry);
                 }
                 return;
@@ -962,10 +1028,43 @@ mod tests {
         .render();
 
         assert!(transcript.contains("real user request"));
-        assert!(transcript.contains("tool evidence"));
+        assert!(transcript.contains("tool_result: tool evidence"));
+        assert!(transcript.contains("generated_call: "));
         assert!(transcript.contains("rm example"));
         assert!(!transcript.contains("assistant policy"));
         assert!(!transcript.contains("data:image"));
+    }
+
+    #[test]
+    fn client_maintenance_is_labelled_without_removing_evidence_or_affecting_guard() {
+        let request = json!({"messages":[
+            {"role":"user", "content":"This session is being continued from a previous conversation that ran out of context. Summary: check dependency alerts"},
+            {"role":"user", "content":"update the dependency"},
+            {"role":"user", "content":"<system-reminder>review project rules</system-reminder>"},
+            {"role":"user", "content":[{"type":"tool_result","content":"login help text"},
+              {"type":"text","text":"Respond with text only. Do not call any tools. Create a detailed summary of the conversation so far. <summary>keep evidence</summary>"}]}
+        ]});
+        let rendered = ReviewTranscript::content(request.to_string().as_bytes(), b"{}").render();
+        for fragment in [
+            "prior_summary:",
+            "check dependency alerts",
+            "user: update the dependency",
+            "client_note:",
+            "tool_result: login help text",
+            "summary_request:",
+            "keep evidence",
+        ] {
+            assert!(rendered.contains(fragment), "{fragment}");
+        }
+        let review = json!({"messages":[
+            {"role":"user","content":"<transcript>sample quoted action</transcript>"},
+            {"role":"user","content":"Stage 1 Classify the action before stage 2"}
+        ]});
+        let rendered = ReviewTranscript::content(review.to_string().as_bytes(), b"{}").render();
+        assert!(rendered.contains("quoted_transcript: <transcript>sample quoted action"));
+        let guard =
+            ReviewTranscript::latest_user("<system-reminder>content</system-reminder>").render();
+        assert!(guard.contains("user: <system-reminder>"));
     }
 
     #[test]

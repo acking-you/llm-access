@@ -36,6 +36,18 @@ test("continuations show only a verified final sample without changing increment
   assert.match(recoveryInfo({ ...visit, transfer: { method: "inline_history", reuse: "expired_tool_results" } }).reuse, /迟到的工具/);
   attempts.push({ id: row.id + "-1", routing_diagnostics_json: {} });
   assert.equal(continuationUsage(row, chain), null);
+  const list = { ...chain, moderation_fallback: { target_provider: "liftgate-claude-code" },
+    liftgate_recovery: { ...receipt, status: "waiting" } };
+  const late = { id: receipt.id, usage_id: receipt.usage_id, native_usage: usage, usage_shared: true };
+  assert.equal(continuationUsage(row, list).kind, "unknown");
+  assert.deepEqual(continuationUsage({ ...row, liftgate_usage: late }, list), result);
+  for (const changed of [{id: "f".repeat(32)}, {usage_id: row.id + "-1"},
+    {usage_shared: "true"}, {native_usage: { ...usage, outputTokens: -1 }}]) {
+    assert.equal(continuationUsage({ ...row, liftgate_usage: { ...late, ...changed } }, list).kind, "unknown");
+  }
+  attempts.at(-1).routing_diagnostics_json = { moderation_fallback: { target_provider: "grok" } };
+  assert.equal(continuationUsage({ ...row, liftgate_usage: late }, list), null);
+  assert.equal(list.liftgate_recovery.transfer.native_usage, undefined);
 });
 
 test("per-visit receipt separates tool source, actual protocol, P2 confirmation and cleanup", () => {

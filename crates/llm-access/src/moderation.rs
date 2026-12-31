@@ -663,6 +663,13 @@ pub fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
 }
 
+pub(crate) fn moderation_request_denied_message(review_id: &str) -> String {
+    format!(
+        "This request was declined by the gateway content policy. No session ban was added. \
+         Moderation review id: {review_id}."
+    )
+}
+
 /// Reject a session that was already banned, independently of whether the
 /// selected route enables new keyword scans.
 pub(crate) fn enforce_existing_moderation_ban(

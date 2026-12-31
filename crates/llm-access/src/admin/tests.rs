@@ -1155,10 +1155,8 @@ fn proxied_usage_list_body_preserves_api_process_activity_counters() {
         in_flight: 2,
     };
 
-    let overlaid =
+    let value =
         overlay_usage_activity_response_body(body, activity).expect("usage list overlay");
-    let value: serde_json::Value =
-        serde_json::from_slice(&overlaid).expect("overlaid response json");
 
     assert_eq!(value["current_rpm"], 7);
     assert_eq!(value["current_in_flight"], 2);

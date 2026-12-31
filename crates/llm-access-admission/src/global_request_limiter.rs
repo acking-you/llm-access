@@ -217,8 +217,18 @@ impl GlobalRequestLimiter {
     /// a slot, borrow the ingress budget or fall back to a local counter when
     /// the configured shared cache is unavailable.
     pub async fn admit_liftgate(&self) -> Result<(), LiftgateDenial> {
+        self.admit_liftgate_below(LIFTGATE_RPM).await
+    }
+
+    /// Read-only usage reconciliation shares the physical start counter.
+    /// Leave the final four slots exclusively for foreground requests.
+    pub async fn admit_liftgate_usage_read(&self) -> Result<(), LiftgateDenial> {
+        self.admit_liftgate_below(LIFTGATE_RPM - 4).await
+    }
+
+    async fn admit_liftgate_below(&self, limit: u64) -> Result<(), LiftgateDenial> {
         let request_id = uuid::Uuid::new_v4().to_string();
-        let reserve = self.reserve(Some(LIFTGATE_SCOPE), LIFTGATE_RPM, &request_id);
+        let reserve = self.reserve(Some(LIFTGATE_SCOPE), limit, &request_id);
         match tokio::time::timeout(DEADLINE, reserve).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(rejection))) => Err(LiftgateDenial::Full {

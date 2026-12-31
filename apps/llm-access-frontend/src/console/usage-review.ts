@@ -98,6 +98,15 @@ function contentCheck(source: JsonObject): Check | null {
   if (decision.review_policy_changed === true) return {
     ...known, label: "命中后策略已变更", note: "旧策略的结论未用于封禁", tone: "warning",
   };
+  if (action === "block" && decision.review_block_scope === "node") return {
+    ...known, label: "仅跳过当前节点", note: "节点内容审核未通过，未新增会话封禁", tone: "warning",
+  };
+  if (action === "block" && decision.review_block_scope === "request") return {
+    ...known, label: "仅拦截本次请求", note: "判定存在疑点或缺少明确的违规操作，未新增会话封禁", tone: "warning",
+  };
+  if (action === "block" && decision.review_block_scope === "session") return {
+    ...known, label: "模型拦截 · 会话封禁", note: "审核模型明确拒绝并认定存在具体违规操作", tone: "danger",
+  };
   return {
     ...known,
     label: "关键词命中 · " + (reused ? "复用" : "模型") + (action === "allow" ? "通过" : "拦截"),

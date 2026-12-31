@@ -112,8 +112,8 @@ use super::{
 use crate::{
     kiro_refresh,
     moderation::{
-        moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation,
-        ModerationRequest, MODERATION_PROVIDER_KIRO,
+        moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
+        MODERATION_PROVIDER_KIRO,
     },
 };
 
@@ -1104,10 +1104,12 @@ async fn dispatch_kiro_inner(
             if let Some(diagnostics) = diagnostics.as_ref() {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             }
-            let message = moderation_blocked_message(&review_id);
+            let message = source.message(&review_id);
             capture_client_request_body_json(&mut usage_meta, &body);
             capture_error_message(&mut usage_meta, &message);
-            usage_meta.mark_session_blocked();
+            if source != super::content_review::ModerationBlockSource::RequestOnly {
+                usage_meta.mark_session_blocked();
+            }
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,

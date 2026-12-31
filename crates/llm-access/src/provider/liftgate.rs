@@ -2,7 +2,9 @@
 //! a URL, auth header or admission result from the request or catalog.
 mod affinity;
 mod catalog;
+mod samples;
 pub(super) use affinity::Continuation;
+pub(crate) use samples::project_usage;
 mod window;
 use std::{
     io::Read,
@@ -68,6 +70,7 @@ pub(super) async fn with_catalog_fixture<F: std::future::Future>(
 
 struct Service {
     affinity: affinity::Bindings,
+    samples: Mutex<samples::Cache>,
     window: window::Window,
     history: history::History,
     ledger: llm_access_handoff::Ledger,
@@ -129,6 +132,7 @@ impl Service {
             .build()?;
         Ok(Self {
             affinity: affinity::Bindings::default(),
+            samples: Mutex::default(),
             window: window::Window::default(),
             history:history::History::default(),
             ledger: llm_access_handoff::Ledger::default(),

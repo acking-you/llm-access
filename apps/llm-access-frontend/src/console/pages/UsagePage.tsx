@@ -7,7 +7,7 @@ import { contentChecks, reviewReceipts, reviewRecords, type ReviewRecord } from 
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
-import { continuationUsage, recoverySummary } from "../usage-recovery";
+import { continuationUsage, recoverySummary, withNativeUsage } from "../usage-recovery";
 import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
@@ -612,10 +612,18 @@ function reviewOutcomeLabel(outcome: string): string {
   }
 }
 
-function reviewActionLabel(action: string): string {
+function reviewActionLabel(review: ReviewPresentation): string {
+  const { action } = review;
   switch (action) {
     case "allow": return "放行上游请求";
-    case "block": return "拦截请求并记录会话封禁";
+    case "block": {
+      switch (review.record.data.review_block_scope) {
+        case "node": return "跳过本次回退节点";
+        case "request": return "拦截本次请求，未封禁会话";
+        case "session": return "拦截请求并记录会话封禁";
+        default: return "拦截请求";
+      }
+    }
     case "route_to_approved_node": return "转至已授权的回退节点";
     case "respond_public_identity": return "返回请求模型的公开身份";
     case "refuse_hidden_prompt": return "拒绝泄露隐藏提示词";
@@ -980,16 +988,22 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 
 function rowBadges(row: JsonObject): UsageBadge[] {
   const badges: UsageBadge[] = [];
+  const diagnostics = parseJsonObject(row.routing_diagnostics_json);
   const chainRole = requestChainRole(row);
-  if (chainRole) badges.push({ label: chainRole, tone: "info", title: asObject(parseJsonObject(row.routing_diagnostics_json).request_chain).record_kind === "request" ?
+  if (chainRole) badges.push({ label: chainRole, tone: "info", title: asObject(diagnostics.request_chain).record_kind === "request" ?
     "HTTP 显示客户端最终结果，展开可查看按顺序排列的尝试和内部回执" : "HTTP 显示本次尝试，展开可查看整条请求的最终结果" });
   const status = numberValue(row.status_code);
   const incomplete = row.stream_completed_cleanly === false || row.downstream_disconnect === true;
   badges.push({ label: `HTTP ${status || "—"}${incomplete && status >= 200 && status < 300 ? " · 流未完成" : ""}`, tone: incomplete ? "warning" : status >= 200 && status < 300 ? "success" : "danger" });
   const errorClass = text(row.error_class, "");
   if (errorClass) badges.push({ label: errorClass, tone: "danger" });
-  if (boolValue(row.session_blocked)) badges.push({ label: "会话永久封禁", tone: "danger" });
-  if (boolValue(row.usage_missing)) badges.push({ label: "Token usage 缺失", tone: "warning" });
+  // New decisions have a dedicated scope badge. Only old records need
+  // the standalone historical flag, which says nothing about current access.
+  if (boolValue(row.session_blocked) && !asObject(diagnostics.content_review).review_block_scope
+      && asObject(diagnostics.content_screening).state !== "existing_ban") {
+    badges.push({ label: "当时已封禁会话", tone: "danger" });
+  }
+  if (boolValue(row.usage_missing) && !continuationUsage(row, diagnostics)) badges.push({ label: "Token usage 缺失", tone: "warning" });
   if (boolValue(row.credit_usage_missing)) badges.push({ label: "Credit 缺失", tone: "warning" });
   const retries = numberValue(row.same_account_retry_count);
   if (retries > 0) {
@@ -1360,7 +1374,7 @@ function ReviewDetail(props: { review: ReviewPresentation; onOpen: (id: string) 
         <span className="done"><i>1</i><b>{review.record.diagnostics.review_sample ? "固定样例" : "关键词召回"}</b><small>{review.keywords.length > 0 ? review.keywords.join("、") : review.record.diagnostics.review_sample ? "独立验证" : "已由策略召回"}</small></span>
         <span className={review.attempted ? "done" : "pending"}><i>2</i><b>模型审核</b><small>{review.model || "等待 Review 模型"}</small></span>
         <span className={review.completed ? "done" : review.failureKind ? "failed" : "pending"}><i>3</i><b>结构化结论</b><small>{review.failureKind || reviewOutcomeLabel(review.outcome)}</small></span>
-        <span className={review.action === "block" || review.action === "refuse_hidden_prompt" || review.action === "return_error" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review.action)}</small></span>
+        <span className={review.action === "block" || review.action === "refuse_hidden_prompt" || review.action === "return_error" ? "failed" : review.action ? "done" : "pending"}><i>4</i><b>执行动作</b><small>{reviewActionLabel(review)}</small></span>
       </div>
 
       <KeyValueGrid items={[
@@ -1376,7 +1390,7 @@ function ReviewDetail(props: { review: ReviewPresentation; onOpen: (id: string) 
         { label: "选中选项", value: reviewOutcomeLabel(review.outcome), tone: decisionTone },
         { label: "风险等级", value: reviewRiskLabel(review.riskLevel), tone: review.riskLevel === "high" || review.riskLevel === "critical" ? "danger" : review.riskLevel ? "success" : "neutral" },
         ...([]),
-        { label: "执行动作", value: reviewActionLabel(review.action), tone: decisionTone },
+        { label: "执行动作", value: reviewActionLabel(review), tone: decisionTone },
         ...(review.httpStatus === undefined ? [] : [
           { label: "审核 HTTP 状态", value: String(review.httpStatus), tone: "warning" as Tone },
           { label: "Retry-After", value: review.retryAfter || "—" },
@@ -1546,7 +1560,9 @@ function UsageDetail(props: {
 }) {
   const payload = useUsagePayload(props.detail);
   const payloadSection = useRef<HTMLDivElement>(null);
-  const detail = payload.loaded ?? props.detail;
+  const detail = useMemo<JsonObject>(() => payload.loaded && props.detail.liftgate_usage
+    ? { ...payload.loaded, liftgate_usage: props.detail.liftgate_usage }
+    : payload.loaded ?? props.detail, [payload.loaded, props.detail]);
   const model = modelPresentation(detail);
   const status = numberValue(detail.status_code);
   const badges = rowBadges(detail);
@@ -1574,7 +1590,7 @@ function UsageDetail(props: {
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
-  const diagnostics = parseJsonObject(detail.routing_diagnostics_json);
+  const diagnostics = withNativeUsage(parseJsonObject(detail.routing_diagnostics_json), detail.liftgate_usage);
   const probe = asObject(diagnostics.local_ping);
   const localPing = probe.synthetic_response === true && probe.upstream_called === false;
   const inputTokens = numberValue(detail.input_uncached_tokens) + numberValue(detail.input_cached_tokens);
@@ -1753,14 +1769,15 @@ function UsageDetail(props: {
           {cursorTokens && <div><span>Cache write</span><strong>{cursorTokens.write === null ? "未报告" : compactNumber(cursorTokens.write)}</strong></div>}
           <div><span>Output</span><strong>{cursorTokens ? cursorTokens.output === null ? "未报告" : compactNumber(cursorTokens.output) : compactNumber(detail.output_tokens)}</strong></div>
           </>}
-          <div><span>Billable</span><strong>{cursorTokens && !cursorTokens.complete ? "计数不完整" : compactNumber(detail.billable_tokens)}</strong></div>
+          <div><span>Billable</span><strong>{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : compactNumber(detail.billable_tokens)}</strong></div>
           {cursorTokens ? <><div><span>计数来源</span><strong>{cursorTokens.source}</strong></div><div><span>估算 Input / Output（不计入真实用量）</span><strong>{cursorTokens.estimatedInput === null ? "—" : compactNumber(cursorTokens.estimatedInput)} / {cursorTokens.estimatedOutput === null ? "—" : compactNumber(cursorTokens.estimatedOutput)}</strong></div></> : null}
           <div><span>Credit</span><strong>{typeof detail.credit_usage === "number" ? detail.credit_usage.toFixed(4) : "—"}</strong></div>
           {detail.provider_type === "opencode" ? <div><span>上游费用（USD）</span><strong>{typeof asObject(diagnostics.provider_usage_body).cost === "number" ? `$${numberValue(asObject(diagnostics.provider_usage_body).cost).toFixed(6)}` : "未报告"}</strong></div> : null}
           <div><span>Output 速度</span><strong>{tps > 0 ? `${tps.toFixed(1)} t/s` : "—"}</strong></div>
         </div>
         <KeyValueGrid items={[
-          { label: "Token usage 缺失", value: boolValue(detail.usage_missing) ? "是" : "否", tone: boolValue(detail.usage_missing) ? "warning" : "success" },
+          continuation ? { label: "Token 回执", value: continuation.label, tone: continuation.kind === "unknown" ? "neutral" : "info" }
+            : { label: "Token usage 缺失", value: boolValue(detail.usage_missing) ? "是" : "否", tone: boolValue(detail.usage_missing) ? "warning" : "success" },
           { label: "Credit 缺失", value: boolValue(detail.credit_usage_missing) ? "是" : "否", tone: boolValue(detail.credit_usage_missing) ? "warning" : "success" },
           { label: "同号重试", value: <>{compactNumber(detail.same_account_retry_count)} · <LatencyValue value={detail.same_account_retry_delay_ms} kind="phase" /></> },
           { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
@@ -1927,7 +1944,7 @@ export function UsagePage() {
     try {
       const next = await gatewayApi.usageDetail(text(row.id, ""), controller.signal);
       if (next.id !== row.id) throw new Error("Usage 记录不匹配");
-      if (!controller.signal.aborted) setDetail(next);
+      if (!controller.signal.aborted) setDetail(!next.liftgate_usage && row.liftgate_usage ? { ...next, liftgate_usage: row.liftgate_usage } : next);
     } catch (detailError) {
       if (!controller.signal.aborted) {
         const message = detailError instanceof Error ? detailError.message : String(detailError);
@@ -2200,7 +2217,7 @@ export function UsagePage() {
                         </div>}
                         <span>{continuation.label}</span>
                       </> : cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
-                      <td data-label="计费 / 积分" className="num"><strong className="tabular">{cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
+                      <td data-label="计费 / 积分" className="num"><strong className="tabular">{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
                     </tr>
                   );
                 })}

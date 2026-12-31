@@ -33,6 +33,7 @@ const reuseReasons = {
   verified_checkpoint: "已核验检查点", no_checkpoint: "无匹配检查点", ambiguous: "分支不唯一",
   foreign_results: "工具来自其他上游", no_text_boundary: "没有已完成的文字回复", large_delta: "新增内容超过直贴阈值",
   expired_tool_results: "原会话已释放，核验迟到的工具结果后恢复",
+  auxiliary_history: "旁路任务只读历史，保留主会话的工具等待",
 };
 const files = {
   none: "无临时文件", staging: "写入中", present: "待回收", reclaimed: "已回收", cleanup_failed: "回收失败",
@@ -124,6 +125,24 @@ export function recoveryInfo(value: unknown) {
     method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
 }
 
+// Attach a late sample only to its original verified pair. Do not mutate the
+// journal snapshot or expose the counters to the cost aggregator.
+export function withNativeUsage(diagnostics: JsonObject, value: unknown): JsonObject {
+  if (!value) return diagnostics;
+  const sample = object(value);
+  const visit = recoveryInfo(diagnostics.liftgate_recovery);
+  if (!visit?.verified || visit.failed || !visit.usage || visit.transfer.native_usage ||
+      visit.id !== sample.id || visit.usage !== sample.usage_id ||
+      typeof sample.usage_shared !== "boolean") return diagnostics;
+  const counts = object(sample.native_usage);
+  const values = [counts.inputTokens, counts.cachedReadTokens, counts.cachedWriteTokens, counts.outputTokens];
+  if (!values.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) ||
+      !values.some(n => n > 0)) return diagnostics;
+  return { ...diagnostics, liftgate_recovery: { ...visit.row, transfer: {
+    ...visit.transfer, native_usage: counts, usage_shared: sample.usage_shared,
+  } } };
+}
+
 // A tool continuation may share an assistant message already accounted by an
 // earlier request. Present its sample separately, never as additional spend.
 export function continuationUsage(row: JsonObject, diagnostics: JsonObject) {
@@ -133,14 +152,18 @@ export function continuationUsage(row: JsonObject, diagnostics: JsonObject) {
   const attempts = object(diagnostics.request_chain).attempts;
   const final = Array.isArray(attempts) && attempts.length ? object(attempts.at(-1)) : null;
   const terminal = final ? object(final.routing_diagnostics_json) : diagnostics;
-  const provider = object(terminal.moderation_fallback).target_provider;
+  const provider = object(terminal.moderation_fallback).target_provider ??
+    object(diagnostics.moderation_fallback).target_provider;
   if (provider && provider !== "liftgate-claude-code") return null;
-  const visit = recoveryInfo(terminal.liftgate_recovery);
+  // The page projection strips repeated attempt diagnostics, leaving the
+  // final receipt on the root. An empty last attempt alone proves nothing.
+  const owner = terminal.liftgate_recovery || provider !== "liftgate-claude-code" ? terminal : diagnostics;
+  const visit = recoveryInfo(withNativeUsage(owner, row.liftgate_usage).liftgate_recovery);
   if (!visit?.verified || visit.failed || !visit.usage || (visit.usage !== row.id && visit.usage !== final?.id)) return null;
   const sample = object(visit.transfer.native_usage);
   const counts = [sample.inputTokens, sample.cachedReadTokens, sample.cachedWriteTokens, sample.outputTokens];
   if (!counts.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) || !counts.some(n => n > 0)) {
-    return { kind: "unknown", label: "未单独计量" } as const;
+    return { kind: "unknown", label: "未收到独立用量回执" } as const;
   }
   return {
     kind: visit.transfer.usage_shared === true ? "shared" : "sample",

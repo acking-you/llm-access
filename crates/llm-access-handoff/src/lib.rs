@@ -297,6 +297,7 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
                 "ambiguous",
                 "foreign_results",
                 "expired_tool_results",
+                "auxiliary_history",
                 "no_text_boundary",
                 "large_delta",
             ]),
@@ -392,6 +393,18 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
                 return None;
             }
             proof["issue"] = log["issue"].clone();
+            if log.get("hook_text_bytes").is_some() || log.get("first_difference_byte").is_some() {
+                let size = &log["hook_text_bytes"];
+                let offset = &log["first_difference_byte"];
+                if log["issue"] != "text_mismatch"
+                    || !small_number(size)
+                    || offset.as_u64()? > size.as_u64()?.min(log["pasted_bytes"].as_u64()?)
+                {
+                    return None;
+                }
+                proof["hook_text_bytes"] = size.clone();
+                proof["first_difference_byte"] = offset.clone();
+            }
             transfer["terminal"] = proof;
         }
         out["transfer"] = transfer;

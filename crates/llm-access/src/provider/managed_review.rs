@@ -41,6 +41,7 @@ struct Response {
 pub(crate) enum Verdict {
     Allow,
     Block,
+    RequestOnly,
     Unavailable,
 }
 
@@ -114,6 +115,10 @@ pub(crate) async fn check(
         hit.scan.current(gate, key_id)?;
         match review["review_action"].as_str() {
             Some("allow") => Ok(Verdict::Allow),
+            Some("block") if review["review_block_scope"] == "request" => {
+                gate.note_blocked_request();
+                Ok(Verdict::RequestOnly)
+            },
             Some("block") => {
                 commit_reviewed_moderation_block(gate, hit, true)
                     .await

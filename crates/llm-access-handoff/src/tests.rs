@@ -281,6 +281,16 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
     assert!(received["transfer"]["native_usage"].get("secret").is_none());
     assert!(received.get("image_history").is_none());
     assert_eq!(received["transfer"]["terminal"]["ack_ms"], 68);
+    let mut mismatch = v.clone();
+    mismatch["transfer"]["terminal"]["issue"] = json!("text_mismatch");
+    mismatch["transfer"]["terminal"]["ack_ms"] = Value::Null;
+    mismatch["transfer"]["terminal"]["hook_text_bytes"] = json!(599);
+    mismatch["transfer"]["terminal"]["first_difference_byte"] = json!(580);
+    let log = parse(&mismatch).expect("numeric diagnostic");
+    assert_eq!(log["transfer"]["terminal"]["first_difference_byte"], 580);
+    assert!(!log.to_string().contains("do-not-log"));
+    mismatch["transfer"]["terminal"]["first_difference_byte"] = json!(600);
+    assert!(parse(&mismatch).is_none());
     assert_eq!(received["session_ref"], v["session_ref"]);
     for key in [
         "method",
