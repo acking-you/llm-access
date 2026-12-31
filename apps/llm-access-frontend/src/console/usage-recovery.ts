@@ -163,6 +163,10 @@ export function continuationUsage(row: JsonObject, diagnostics: JsonObject) {
   const sample = object(visit.transfer.native_usage);
   const counts = [sample.inputTokens, sample.cachedReadTokens, sample.cachedWriteTokens, sample.outputTokens];
   if (!counts.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) || !counts.some(n => n > 0)) {
+    const projection = object(row.liftgate_usage);
+    if (projection.state === "pending" && projection.id === visit.id && projection.usage_id === visit.usage) {
+      return { kind: "unknown", label: "回执待核对，请稍后刷新" } as const;
+    }
     return { kind: "unknown", label: "未收到独立用量回执" } as const;
   }
   return {

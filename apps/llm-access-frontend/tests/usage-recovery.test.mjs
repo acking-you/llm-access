@@ -40,6 +40,10 @@ test("continuations show only a verified final sample without changing increment
     liftgate_recovery: { ...receipt, status: "waiting" } };
   const late = { id: receipt.id, usage_id: receipt.usage_id, native_usage: usage, usage_shared: true };
   assert.equal(continuationUsage(row, list).kind, "unknown");
+  const pending = { id: receipt.id, usage_id: receipt.usage_id, state: "pending" };
+  assert.equal(continuationUsage({ ...row, liftgate_usage: pending }, list).label, "回执待核对，请稍后刷新");
+  assert.equal(continuationUsage({ ...row, liftgate_usage: { ...pending, id: "bad" } }, list).label, "未收到独立用量回执");
+  assert.equal(continuationUsage({ ...row, liftgate_usage: pending }, diagnostics).kind, "shared");
   assert.deepEqual(continuationUsage({ ...row, liftgate_usage: late }, list), result);
   for (const changed of [{id: "f".repeat(32)}, {usage_id: row.id + "-1"},
     {usage_shared: "true"}, {native_usage: { ...usage, outputTokens: -1 }}]) {

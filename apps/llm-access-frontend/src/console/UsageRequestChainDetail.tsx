@@ -145,7 +145,8 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
         const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
-        const counts = continuationUsage(row, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...row, id: eventId }, diagnostics));
+        const usageRow = event.liftgate_usage ? { ...row, liftgate_usage: event.liftgate_usage } : row;
+        const counts = continuationUsage(usageRow, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...usageRow, id: eventId }, diagnostics));
         const providerId = text(trace.cursor_usage_event_id, text(fallback.cursor_usage_event_id, ""));
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";

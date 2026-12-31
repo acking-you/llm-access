@@ -6,6 +6,9 @@ use super::*;
 
 const PAGE: usize = 128;
 const MAX_BODY: usize = 32 * 1024;
+const READ_INTERVAL: Duration = Duration::from_secs(30);
+const READ_BURST: u32 = 4;
+const MAX_ENTRIES: usize = 2048;
 type Key = (String, String);
 
 #[derive(Clone, Copy)]
@@ -19,8 +22,57 @@ struct Sample {
 
 #[derive(Default)]
 pub(super) struct Cache {
-    next_read: Option<Instant>,
-    values: HashMap<Key, (Instant, Sample)>,
+    // Serialize misses only. The second caller checks for the first caller's
+    // response before trying to reserve any foreground capacity.
+    load: tokio::sync::Mutex<()>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    full_at: Option<Instant>,
+    values: HashMap<Key, (Instant, Reading)>,
+}
+
+#[derive(Clone, Copy)]
+enum Reading {
+    Missing,
+    Received(Sample),
+}
+
+impl State {
+    fn lookup(&self, key: &Key, now: Instant) -> Option<Reading> {
+        self.values
+            .get(key)
+            .and_then(|&(until, reading)| (until > now).then_some(reading))
+    }
+
+    // Allow adjacent pages and direct links without a global 30s blackout.
+    // Replenish one read per 30 seconds. Every read also needs a shared slot.
+    fn reserve(&mut self, now: Instant) -> bool {
+        let base = self.full_at.unwrap_or(now).max(now);
+        if base.duration_since(now) > READ_INTERVAL * (READ_BURST - 1) {
+            return false;
+        }
+        self.full_at = Some(base + READ_INTERVAL);
+        true
+    }
+
+    fn remember(&mut self, pending: Vec<Key>, mut samples: HashMap<Key, Sample>, now: Instant) {
+        self.values.retain(|_, (until, _)| *until > now);
+        if self.values.len() + pending.len() > MAX_ENTRIES {
+            self.values.clear();
+        }
+        for key in pending {
+            // Only a successfully decoded batch can establish a cache miss.
+            // A shared native reading can still arrive after the wire reply.
+            let (ttl, reading) = match samples.remove(&key) {
+                Some(sample) => (Duration::from_secs(300), Reading::Received(sample)),
+                None => (READ_INTERVAL, Reading::Missing),
+            };
+            self.values.insert(key, (now + ttl, reading));
+        }
+    }
 }
 
 fn candidate(row: &Value) -> Option<Key> {
@@ -114,6 +166,31 @@ async fn collect(
     decode(&bytes, keys)
 }
 
+async fn refresh(service: &Service, limiter: &GlobalRequestLimiter, keys: &[(usize, Key)]) {
+    let cache = &service.samples;
+    let _guard = cache.load.lock().await;
+    let pending = {
+        let mut state = cache.state.lock();
+        let now = Instant::now();
+        let mut pending = Vec::new();
+        for (_, key) in keys {
+            if state.lookup(key, now).is_none() && !pending.contains(key) {
+                pending.push(key.clone());
+            }
+        }
+        if pending.is_empty() || !state.reserve(now) {
+            return;
+        }
+        pending
+    };
+    if let Some(samples) = collect(service, limiter, &pending).await {
+        cache
+            .state
+            .lock()
+            .remember(pending, samples, Instant::now());
+    }
+}
+
 pub(crate) async fn project_usage(rows: &mut [Value], limiter: &GlobalRequestLimiter) {
     let Some(service) = service() else { return };
     let keys: Vec<_> = rows
@@ -125,49 +202,28 @@ pub(crate) async fn project_usage(rows: &mut [Value], limiter: &GlobalRequestLim
     if keys.is_empty() {
         return;
     }
-    let now = Instant::now();
-    let pending = {
-        let mut cache = service.samples.lock();
-        cache.values.retain(|_, (until, _)| *until > now);
-        let mut pending = Vec::new();
-        if cache.next_read.is_none_or(|until| until <= now) {
-            for (_, key) in &keys {
-                if !cache.values.contains_key(key) && !pending.contains(key) {
-                    pending.push(key.clone());
-                }
-            }
-            if !pending.is_empty() {
-                cache.next_read = Some(now + Duration::from_secs(30));
-            }
-        }
-        pending
+    let needs_read = {
+        let state = service.samples.state.lock();
+        let now = Instant::now();
+        keys.iter().any(|(_, key)| state.lookup(key, now).is_none())
     };
-    if !pending.is_empty() {
-        if let Ok(Some(samples)) =
-            tokio::time::timeout(Duration::from_millis(350), collect(&service, limiter, &pending))
-                .await
-        {
-            let mut cache = service.samples.lock();
-            if cache.values.len() + samples.len() > 2048 {
-                cache.values.clear();
-            }
-            for (key, sample) in samples {
-                cache
-                    .values
-                    .insert(key, (now + Duration::from_secs(300), sample));
-            }
-        }
+    if needs_read {
+        let _ = tokio::time::timeout(Duration::from_millis(350), refresh(&service, limiter, &keys))
+            .await;
     }
-    let cache = service.samples.lock();
+    let cache = service.samples.state.lock();
+    let now = Instant::now();
     for (index, key) in keys {
-        let Some((_, sample)) = cache.values.get(&key) else { continue };
-        if let Some(row) = rows.get_mut(index) {
-            row["liftgate_usage"] = json!({
+        let Some(row) = rows.get_mut(index) else { continue };
+        row["liftgate_usage"] = match cache.lookup(&key, now) {
+            None => json!({"id":key.0, "usage_id":key.1, "state":"pending"}),
+            Some(Reading::Missing) => continue,
+            Some(Reading::Received(sample)) => json!({
                 "id":key.0, "usage_id":key.1, "usage_shared":sample.shared,
                 "native_usage":{"inputTokens":sample.input, "cachedReadTokens":sample.read,
                     "cachedWriteTokens":sample.write, "outputTokens":sample.output}
-            });
-        }
+            }),
+        };
     }
 }
 

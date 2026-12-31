@@ -70,7 +70,7 @@ pub(super) async fn with_catalog_fixture<F: std::future::Future>(
 
 struct Service {
     affinity: affinity::Bindings,
-    samples: Mutex<samples::Cache>,
+    samples: samples::Cache,
     window: window::Window,
     history: history::History,
     ledger: llm_access_handoff::Ledger,
@@ -132,7 +132,7 @@ impl Service {
             .build()?;
         Ok(Self {
             affinity: affinity::Bindings::default(),
-            samples: Mutex::default(),
+            samples: samples::Cache::default(),
             window: window::Window::default(),
             history:history::History::default(),
             ledger: llm_access_handoff::Ledger::default(),
