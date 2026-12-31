@@ -803,6 +803,7 @@ pub(super) async fn stream_kiro_turn(
             tool_name_map,
             structured_output_tool_name,
         )
+        .with_native_tools(&upstream_request_body.plan().conversation.tool_bridge)
         .with_context_usage_min_request_tokens(context_usage_min_request_tokens)
         .with_system_prompt_token_offset(system_prompt_token_offset),
         state: StreamRecordState::Pending,
@@ -1135,6 +1136,7 @@ pub(super) async fn stream_kiro_turn(
                                     fallback.tool_name_map,
                                     fallback.structured_output_tool_name,
                                 )
+                                .with_native_tools(&fallback.upstream_request_body.plan().conversation.tool_bridge)
                                 .with_context_usage_min_request_tokens(
                                     context_usage_min_request_tokens,
                                 )
@@ -1186,6 +1188,7 @@ pub(super) async fn stream_kiro_turn(
                     }
                 }
             }
+            guard.stream_ctx.finish_native_tools();
             capture_kiro_runtime_response_diagnostics(
                 &mut guard.usage_meta,
                 &guard.stream_ctx,
@@ -2277,11 +2280,16 @@ pub(super) async fn non_stream_kiro_turn(
         ctx.tool_name_map.clone(),
         ctx.structured_output_tool_name.clone(),
     )
+    .with_native_tools(&ctx.upstream_request_body.plan().conversation.tool_bridge)
     .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
     .with_system_prompt_token_offset(ctx.cache_ctx.system_prompt_token_offset);
     for event in &events {
         let _ = stream_ctx.process_kiro_event(event);
+        if stream_ctx.upstream_failure().is_some() {
+            break;
+        }
     }
+    stream_ctx.finish_native_tools();
     capture_kiro_runtime_response_diagnostics(&mut usage_meta, &stream_ctx);
     if let Some(failure) = stream_ctx.upstream_failure() {
         let status = StatusCode::BAD_GATEWAY;

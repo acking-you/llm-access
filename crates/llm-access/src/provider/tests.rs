@@ -1,3 +1,4 @@
+mod kiro_native_tools;
 mod kiro_stable;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

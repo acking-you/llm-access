@@ -237,6 +237,7 @@ impl StructuredReviewKind {
 #[derive(Clone)]
 pub struct ProviderState {
     block_unknown_with_system: bool,
+    kiro_native_tools: bool,
     control_store: Arc<dyn ControlStore>,
     route_store: Arc<dyn ProviderRouteStore>,
     geoip: GeoIpResolver,
@@ -262,6 +263,8 @@ pub struct ProviderState {
 /// the provider dispatcher.
 #[derive(Clone)]
 pub struct ProviderDispatchDeps {
+    // Request-local. Also follows delayed fallback after the handler returns.
+    native_tools: Option<Arc<request_usage::NativeTools>>,
     route_store: Arc<dyn ProviderRouteStore>,
     control_store: Arc<dyn ControlStore>,
     // Nested review usage belongs to its own key and must not consume the
@@ -438,6 +441,7 @@ struct KiroResponseContext {
 
 #[derive(Clone)]
 struct KiroPolicyFallbackPlan {
+    tool_bridge: llm_access_kiro::canonical::native_tools::ToolBridge,
     context_compaction_enabled: bool,
     implicit_model_effort: Option<String>,
     source_model: String,

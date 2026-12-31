@@ -296,6 +296,7 @@ pub fn lower_kiro_request(
         history,
         current,
         tools,
+        tool_bridge: Default::default(),
     });
     Ok(CanonicalInput {
         canonical,

@@ -1,0 +1,70 @@
+# Client tools on Kiro routes
+
+The API can use a common set of client function names in Kiro requests.
+The reference is the [stable desktop Agent 1.1.1534 bundled with IDE
+1.7.54](kiro-ide-protocol-2026-09-27.md). Only names and top-level
+parameters correspond to that vocabulary. This feature does not install the
+IDE, grant local access, change the caller's identity, or execute functions.
+
+## Request lifecycle
+
+1. Classify the original, bounded catalog before any transport conversion.
+   A system prompt or product header cannot supply a tool binding. Admission
+   and the neutral role template use the original client and requested model.
+2. After lowering, match each live declaration by family, exact name, field
+   types and required arguments. Resolve the Responses adapter's own name
+   table and the Kiro transport's safe identifiers in order. A namespace
+   supplied in a Messages request is never stripped. Historical placeholders
+   cannot grant tools.
+3. Apply the plan to the Kiro copy before budgeting and compiling Generate or
+   Responses. Rename the declaration, required keys, and historical inputs
+   together. Keep tool IDs, tool outputs, errors, values, units, descriptions,
+   client-specific fields and nested data. Preserve the original request
+   for review, other providers and request logging.
+4. Both decoders feed the same inverse adapter. Accumulate arguments by
+   call ID and hold mapped calls until the complete JSON object validates.
+   Pass through unrelated tools at the front of the queue. Release parallel
+   calls in their original order. Restore the transport and client names
+   before producing Messages or Responses JSON and SSE.
+5. Policy retries recheck the same catalog. Hosted search uses the same
+   bindings when rebuilding history. No alias or in-progress call can be
+   reused by a different client request. Client approval remains mandatory
+   wherever required by the client.
+
+## Supported vocabulary
+
+| Kiro name | Eligible client operations | Common field translations |
+|---|---|---|
+| `read_file` | Read, read | file_path or filePath → path |
+| `fs_write` | Write, write | file_path or filePath → path, content → text |
+| `str_replace` | Edit, edit with a single literal replacement | old_string → oldStr, new_string → newStr, replaceAll → replace_all |
+| `run_command` | Bash, bash, shell, exec_command | cmd → command, workdir → cwd, run_in_background → start_in_background |
+| `file_search` | Glob, glob | pattern → query |
+| `grep_search` | Grep, grep | pattern → query, glob or include → includePattern |
+| `list_directory` | list, ls | path |
+| `web_fetch` | WebFetch, webfetch | url |
+
+The [family rules](../crates/llm-access-kiro-ir/src/native_tools/rules.rs)
+cover Claude Code, Codex, OpenCode, Pi, Oh My Pi and DeepSeek Harness.
+Operations that require different permissions or semantics keep their
+original interfaces. These include MCP plugins, hosted search, multi-edit,
+patches, delegation, and follow-up input to running processes. Ambiguous
+aliases, incompatible schemas or history, and explicit function selection
+also keep the original interface. The gateway never translates a batch to
+several side effects.
+
+## Limits and rollout
+
+The [switch](operations.md#request-admission) is opt-in. Up to 1,024 tool
+declarations and 64 top-level arguments per mapped schema are supported.
+The response adapter limits each stream to 1,024 calls and 64 outstanding
+IDs. Buffered arguments have a 4 MiB limit per call and 8 MiB in total.
+Incomplete JSON, duplicate top-level fields, incompatible arguments,
+undeclared names and repeated IDs cause an explicit failure before that
+mapped call is delivered. The error does not penalize the account.
+
+Use [request receipts](usage-request-records.md#client-harnesses) to
+compare declaration coverage, historical conversions, returned calls and
+errors. Inspect actual sends separately from conversions. If problems
+appear, disable the switch, drain the API and retain the original guards.
+Add an isolated round-trip regression case before extending the table.

@@ -20,6 +20,8 @@ workspaces exchange HTTP messages. No Rust dependency crosses that boundary.
    image, tool and synchronous review rules as Messages. The public reply
    adapter handles JSON and SSE independently of the upstream protocol.
 3. `llm-access-kiro` lowers the reviewed turns to a canonical conversation.
+   The optional [client tool adapter](kiro-client-tools.md) binds declarations
+   and paired historical calls on the Kiro copy before the two compilers.
    Each selected model gets its own effective request with negotiated
    reasoning controls and budget edits. `llm-access-kiro-ir` compiles
    Generate and Responses independently. The frozen request selects the

@@ -26,6 +26,12 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// Exact gateway-created identities only. Never infer a client's logical
+    /// function name by removing an arbitrary MCP prefix.
+    pub fn function_names(&self) -> &FunctionNames {
+        &self.names
+    }
+
     /// Translate JSON or SSE, keeping cancellation tied to the downstream body.
     pub async fn finish(self, response: Response, request_id: String) -> Response {
         if !response.status().is_success() {

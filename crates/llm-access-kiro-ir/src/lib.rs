@@ -12,6 +12,7 @@ use llm_access_kiro_wire::wire::{
 use serde::Serialize;
 
 pub mod generate;
+pub mod native_tools;
 pub mod responses;
 
 const INSTRUCTION_ACK: &str = "I will follow these instructions.";
@@ -165,6 +166,9 @@ pub struct Conversation {
     pub current: Vec<UserPart>,
     /// Validated function schemas with names mapped for this request.
     pub tools: Vec<Tool>,
+    /// Reversible aliases for client functions. Never serialized to the
+    /// provider.
+    pub tool_bridge: native_tools::ToolBridge,
 }
 
 impl fmt::Debug for Conversation {
@@ -343,7 +347,7 @@ impl EffectiveRequest {
     /// tree instead of deserializing and patching an upstream request body.
     pub fn advance(
         &mut self,
-        assistant: Vec<AssistantMessage>,
+        mut assistant: Vec<AssistantMessage>,
         results: Vec<ToolResult>,
         exhausted: bool,
     ) {
@@ -353,6 +357,11 @@ impl EffectiveRequest {
             previous.insert(0, UserPart::Text(prefix));
         }
         request.history.push(Turn::User(previous));
+        for phase in &mut assistant {
+            for call in phase.tool_uses.iter_mut().flatten() {
+                request.tool_bridge.to_upstream(call);
+            }
+        }
         request.history.extend(
             assistant
                 .into_iter()

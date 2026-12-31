@@ -110,6 +110,34 @@ pub struct CanonicalInput {
     pub structured_output_tool_name: Option<String>,
 }
 
+impl CanonicalInput {
+    /// Only adjust the gateway-owned suffix. User-provided documentation,
+    /// quoted examples and project instructions must stay intact.
+    pub fn align_bound_tool_hints(&mut self) {
+        let bridge = &self.canonical.tool_bridge;
+        let Some(edit) = bridge.alias("Edit") else { return };
+        let write = bridge.alias("Write");
+        for tool in &mut std::sync::Arc::make_mut(&mut self.canonical).tools {
+            let spec = &mut tool.tool_specification;
+            let suffix = if spec.name == edit {
+                EDIT_TOOL_DESCRIPTION_SUFFIX
+            } else if write == Some(&spec.name) {
+                WRITE_TOOL_DESCRIPTION_SUFFIX
+            } else {
+                continue;
+            };
+            if let Some(prefix) = spec.description.strip_suffix(suffix) {
+                spec.description.truncate(prefix.len());
+                spec.description.push_str(
+                    &suffix
+                        .replace("Edit", edit)
+                        .replace("`new_string`", "`newStr`"),
+                );
+            }
+        }
+    }
+}
+
 /// Compatibility projection for offline replay and historical cache anchors.
 #[derive(Debug)]
 pub struct ConversionResult {

@@ -183,7 +183,20 @@ An opaque signature groups requests with the same tool names, custom-tool
 flags and top-level parameter names regardless of ordering. The 24 lowercase
 hex characters are a truncated SHA-256 digest. Signatures can coincide across
 different applications and must never be used as credentials or session IDs.
-The new metadata stores no prompt text, tool names, arguments or files.
+The signature stores no prompt text, tool names, arguments or files.
+
+When the [Kiro tool adapter](kiro-client-tools.md) prepares a tool catalog,
+`harness.kiro_tools` reports its version, declaration and mapping counts,
+and a bounded list of static aliases and parameter renames. Each binding
+counts matching history and restored calls separately. Skipped declarations
+are counted by reason. Failures use a fixed code. These counts describe
+translation only. Check `protocol_attempts` for actual upstream sends.
+Absence of the receipt is represented as unknown. No extra payload fetch
+or per-call log entry is required.
+The console summarizes receipts on the current page by client with a link
+to the first failed conversion or a representative request. These local
+counts exclude records without a receipt. The unknown-source aggregation
+below still spans all matching pages.
 
 The authenticated Usage list and filter-options routes accept `harness`.
 Select `harness=unknown` to request `unknown_harnesses` across all matching

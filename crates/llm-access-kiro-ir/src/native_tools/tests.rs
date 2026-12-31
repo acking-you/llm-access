@@ -1,0 +1,374 @@
+use std::sync::Arc;
+
+use llm_access_kiro_wire::wire::{Tool, ToolUseEvent};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::{Assistant, EffectiveRequest, Output, Protocol, UserPart};
+
+fn decl(name: &str, keys: &str) -> Tool {
+    let mut properties = serde_json::Map::new();
+    for key in keys.split_whitespace() {
+        properties.insert(key.into(), json!({"type":"string"}));
+    }
+    serde_json::from_value(json!({"toolSpecification":{
+        "name":name,"description":"Client function",
+        "inputSchema":{"json":{"type":"object","properties":properties,
+            "required":keys.split_whitespace().collect::<Vec<_>>(),"additionalProperties":false}}
+    }}))
+    .expect("fixture")
+}
+fn call(id: &str, name: &str, input: &str, stop: bool) -> ToolUseEvent {
+    ToolUseEvent {
+        tool_use_id: id.to_owned(),
+        name: name.to_owned(),
+        input: input.into(),
+        stop,
+    }
+}
+fn ir(tools: Vec<Tool>) -> Conversation {
+    let mut c = Conversation::single("model", "session", "hello".into());
+    c.tools = tools;
+    c
+}
+
+#[test]
+fn all_six_families_round_trip_without_exposing_arguments_or_granting_tools() {
+    for (family, name, source, target, dest) in [
+        ("codex", "exec_command", "cmd workdir", "run_command", "command cwd"),
+        (
+            "claude-code",
+            "Edit",
+            "file_path old_string new_string",
+            "str_replace",
+            "path oldStr newStr",
+        ),
+        ("claude-code", "Read", "file_path", "read_file", "path"),
+        ("claude-code", "Glob", "pattern", "file_search", "query"),
+        ("claude-code", "WebFetch", "url", "web_fetch", "url"),
+        ("opencode", "edit", "filePath oldString newString", "str_replace", "path oldStr newStr"),
+        ("opencode", "read", "filePath", "read_file", "path"),
+        ("omp", "write", "i path content", "fs_write", "i path text"),
+        ("pi", "write", "path content", "fs_write", "path text"),
+        ("pi", "ls", "path", "list_directory", "path"),
+        (
+            "dsh",
+            "edit",
+            "file_path old_string new_string sandbox_permissions",
+            "str_replace",
+            "path oldStr newStr sandbox_permissions",
+        ),
+        ("dsh", "read", "file_path", "read_file", "path"),
+    ] {
+        let mut c = ir(vec![decl(name, source)]);
+        let args = |keys: &str| {
+            Value::Object(
+                keys.split_whitespace()
+                    .enumerate()
+                    .map(|(i, f)| (f.into(), json!(format!("private-{i}🚲"))))
+                    .collect(),
+            )
+        };
+        let bridge = c.bind_client_tools(family, false);
+        let spec = &c.tools[0].tool_specification;
+        assert_eq!(spec.name, target, "{family}");
+        assert_eq!(
+            spec.input_schema.json["required"],
+            json!(dest.split_whitespace().collect::<Vec<_>>())
+        );
+        assert_eq!(spec.input_schema.json["additionalProperties"], false);
+        let mut adapter = ToolStream::new(&bridge);
+        let line = args(dest).to_string();
+        let index = line.find('🚲').expect("emoji");
+        assert!(adapter
+            .push(&call("one", target, &line[..index], false))
+            .expect("delta")
+            .is_empty());
+        let reply = adapter
+            .push(&call("one", "", &line[index..], true))
+            .expect("stop");
+        assert_eq!(reply[0].name, name);
+        assert_eq!(reply[0].tool_use_id, "one");
+        assert_eq!(serde_json::from_str::<Value>(&reply[0].input).expect("args"), args(source));
+        assert!(adapter.finish().is_ok());
+        let receipt = bridge.receipt().expect("receipt");
+        assert_eq!(receipt["restored"], 1);
+        assert!(!receipt.to_string().contains("private"));
+    }
+}
+
+#[test]
+fn both_compilers_keep_the_same_call_result_and_native_schema_across_retry() {
+    let mut c = ir(vec![decl("Write", "file_path content")]);
+    c.history
+        .push(Turn::User(vec![UserPart::Text("Do it".into())]));
+    c.history.push(Turn::Assistant(Assistant {
+        message_id: None,
+        parts: vec![AssistantPart::Call(
+            ToolUseEntry::new("id-1", "Write")
+                .with_input(json!({"file_path":"path","content":"file_path"})),
+        )],
+    }));
+    c.current = vec![UserPart::Output(Output {
+        id: "id-1".into(),
+        text: "Write file_path".into(),
+        failed: false,
+        media: vec![],
+    })];
+    let original = c.clone();
+    let bridge = c.bind_client_tools("claude-code", false);
+    assert_eq!(bridge.receipt().expect("receipt")["bindings"][0]["history"], 1);
+    assert_eq!(original.tools[0].tool_specification.name, "Write");
+    for protocol in [Protocol::Generate, Protocol::Responses] {
+        let encode = |conversation: Conversation| {
+            let compiled = EffectiveRequest::new(Arc::new(conversation), protocol)
+                .compile(None)
+                .expect("compile");
+            serde_json::from_slice::<Value>(&compiled).expect("json")
+        };
+        let value = encode(c.clone());
+        let mut retry = original.clone();
+        bridge.apply_again(&mut retry).expect("same contract");
+        assert_eq!(value, encode(retry));
+        assert!(value.to_string().contains("Write file_path"));
+        let arguments = if protocol == Protocol::Responses {
+            assert_eq!(value["tools"][0]["name"], "fs_write");
+            let item = value["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .find(|v| v["type"] == "function_call")
+                .expect("call");
+            assert_eq!(item["name"], "fs_write");
+            assert_eq!(item["call_id"], "id-1");
+            serde_json::from_str::<Value>(item["arguments"].as_str().expect("args"))
+                .expect("object")
+        } else {
+            let state = &value["conversationState"];
+            let frame = &state["currentMessage"]["userInputMessage"]["userInputMessageContext"];
+            assert_eq!(frame["tools"][0]["toolSpecification"]["name"], "fs_write");
+            assert_eq!(frame["toolResults"][0]["toolUseId"], "id-1");
+            let item = &state["history"][1]["assistantResponseMessage"]["toolUses"][0];
+            assert_eq!(item["name"], "fs_write");
+            assert_eq!(item["toolUseId"], "id-1");
+            item["input"].clone()
+        };
+        assert_eq!(arguments, json!({"path":"path","text":"file_path"}));
+    }
+}
+
+#[test]
+fn conflicting_or_incompatible_tools_and_history_remain_verbatim() {
+    for (tools, reason) in [
+        (
+            vec![decl("Write", "file_path content"), decl("fs_write", "file_path content")],
+            "collision",
+        ),
+        (vec![decl("Read", "file_path path")], "collision"),
+        (vec![decl("Write", "content")], "schema"),
+        (
+            vec![decl("mcp__private_client__Read", "file_path"), decl("web_search", "query")],
+            "no_equivalent",
+        ),
+    ] {
+        let mut c = ir(tools);
+        let before = json!(c.tools);
+        let bridge = c.bind_client_tools("claude-code", false);
+        assert_eq!(
+            bridge.receipt().expect("receipt")["skipped"][reason],
+            if reason == "no_equivalent" { 2 } else { 1 }
+        );
+        assert_eq!(before, json!(c.tools));
+        assert!(!ToolStream::new(&bridge).active());
+        assert!(!bridge
+            .receipt()
+            .expect("stats")
+            .to_string()
+            .contains("private_client"));
+    }
+    let mut c = ir(vec![decl("Read", "file_path")]);
+    c.history.push(Turn::Assistant(Assistant {
+        message_id: None,
+        parts: vec![AssistantPart::Call(
+            ToolUseEntry::new("old", "Read").with_input(json!({"path":"changed"})),
+        )],
+    }));
+    let receipt = c
+        .bind_client_tools("claude-code", false)
+        .receipt()
+        .expect("receipt");
+    assert_eq!(receipt["skipped"]["history"], 1);
+    assert_eq!(c.tools[0].tool_specification.name, "Read");
+    let mut c = ir(vec![decl("bash", "command"), decl("shell", "command workdir")]);
+    let receipt = c
+        .bind_client_tools("opencode", false)
+        .receipt()
+        .expect("receipt");
+    assert_eq!(receipt["skipped"]["collision"], 2);
+    let mut c = ir(vec![decl("Read", "file_path")]);
+    assert!(c.bind_client_tools("unknown", false).receipt().is_none());
+    assert_eq!(
+        c.bind_client_tools("claude-code", true)
+            .receipt()
+            .expect("receipt")["skipped"]["pinned"],
+        1
+    );
+    assert_eq!(c.tools[0].tool_specification.name, "Read");
+}
+
+#[test]
+fn parallel_calls_cannot_cross_ids_sessions_or_emit_twice() {
+    let mut c = ir(vec![decl("Write", "file_path content"), decl("Read", "file_path")]);
+    let bridge = c.bind_client_tools("claude-code", false);
+    let mut a = ToolStream::new(&bridge);
+    let mut b = ToolStream::new(&bridge);
+    assert!(a
+        .push(&call("1", "fs_write", "{\"path\":", false))
+        .expect("partial")
+        .is_empty());
+    let read = call("2", "read_file", r#"{"path":"r"}"#, true);
+    assert!(a.push(&read).expect("out of order").is_empty());
+    assert_eq!(b.push(&read).expect("isolated")[0].name, "Read");
+    let ready = a
+        .push(&call("1", "fs_write", r#""w","text":"z"}"#, true))
+        .expect("finish");
+    assert_eq!(ready.len(), 2);
+    assert_eq!((&ready[0].name[..], &ready[0].tool_use_id[..]), ("Write", "1"));
+    assert_eq!((&ready[1].name[..], &ready[1].tool_use_id[..]), ("Read", "2"));
+    assert!(a.push(&read).is_err());
+    assert_eq!(bridge.receipt().expect("receipt")["failure"], "invalid_sequence");
+}
+
+#[test]
+fn invalid_truncated_and_oversized_calls_never_emit_client_instructions() {
+    for (name, input) in [
+        ("fs_write", r#"{"path":"a","path":"b","text":"x"}"#),
+        ("fs_write", r#"{"path":"a","file_path":"b","text":"x"}"#),
+        ("fs_write", r#"{"path":"a","text":"x","sudo":true}"#),
+        ("fs_write", r#"{"path":"a","text":false}"#),
+        ("fs_write", r#"{"text":"x"}"#),
+        ("fs_write", "{} []"),
+        ("delete_file", r#"{"path":"a"}"#),
+    ] {
+        let mut c = ir(vec![decl("Write", "file_path content")]);
+        let mut flow = ToolStream::new(&c.bind_client_tools("claude-code", false));
+        assert!(flow.push(&call("id", name, input, true)).is_err());
+        assert_eq!(flow.pending(), 0);
+    }
+    let mut c = ir(vec![decl("Write", "file_path content")]);
+    let bridge = c.bind_client_tools("claude-code", false);
+    let mut flow = ToolStream::new(&bridge);
+    assert!(flow
+        .push(&call("id", "fs_write", "{", false))
+        .expect("first")
+        .is_empty());
+    assert!(flow.finish().is_err());
+    let mut flow = ToolStream::new(&bridge);
+    assert!(flow
+        .push(&call("id", "fs_write", &" ".repeat(4 * 1024 * 1024 + 1), false))
+        .is_err());
+}
+
+#[test]
+fn client_extensions_and_nested_data_are_not_reinterpreted() {
+    let mut tool = decl("exec_command", "cmd");
+    let props = &mut tool.tool_specification.input_schema.json["properties"];
+    props["prefix_rule"] = json!({"type":"array","items":{"type":"string"}});
+    props["policy"] = json!({"type":"object","properties":{"cmd":{"type":"string"}}});
+    let mut c = ir(vec![tool]);
+    let bridge = c.bind_client_tools("codex", false);
+    let input = json!({"command":"echo cmd","policy":{"cmd":"untouched"},"prefix_rule":["echo"]});
+    let mut flow = ToolStream::new(&bridge);
+    let ready = flow
+        .push(&call("1", "run_command", &input.to_string(), true))
+        .expect("restored");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ready[0].input).expect("args"),
+        json!({"cmd":"echo cmd","policy":{"cmd":"untouched"},"prefix_rule":["echo"]})
+    );
+    assert_eq!(
+        c.tools[0].tool_specification.input_schema.json["properties"]["policy"]["properties"]
+            ["cmd"]["type"],
+        "string"
+    );
+}
+
+#[test]
+fn unmapped_tools_still_stream_and_cannot_consume_another_calls_arguments() {
+    let mut c = ir(vec![decl("exec_command", "cmd"), decl("apply_patch", "patch")]);
+    let bridge = c.bind_client_tools("codex", false);
+    let mut stream = ToolStream::new(&bridge);
+    let first = stream
+        .push(&call("edit", "apply_patch", "{\"patch\":\"", false))
+        .expect("first fragment");
+    assert_eq!(first[0].input, "{\"patch\":\"");
+    assert!(!first[0].stop);
+    let cmd = call("run", "run_command", r#"{"command":"test"}"#, true);
+    assert!(stream.push(&cmd).expect("interleave").is_empty());
+    let tail = stream
+        .push(&call("edit", "", "patch\"}", true))
+        .expect("tail");
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].name, "apply_patch");
+    assert_eq!(tail[1].name, "exec_command");
+    assert_eq!(tail[1].input, r#"{"cmd":"test"}"#);
+    assert!(stream.finish().is_ok());
+    let receipt = bridge.receipt().expect("receipt");
+    assert_eq!(receipt["bindings"][0]["restored"], 1);
+    assert!(stream.push(&cmd).is_err());
+}
+
+#[test]
+fn aliases_require_live_declarations_and_never_infer_plugin_namespaces() {
+    let mut c = ir(vec![
+        decl("mcp__responses__Write", "file_path content"),
+        decl("Read", "file_path"),
+        decl("Edit", "file_path old_string new_string"),
+    ]);
+    let plan = c.bind_client_catalog(
+        "claude-code",
+        false,
+        &[("mcp__responses__Write", "mcp__responses__Write"), ("Read", "Read")],
+        None,
+    );
+    assert_eq!(plan.receipt().expect("stats")["mapped"], 1);
+    assert_eq!(c.tools[0].tool_specification.name, "mcp__responses__Write");
+    // Last tool is present in the upstream catalog for an old history turn
+    // only. It must not be promoted to a callable tool.
+    let mut stream = ToolStream::new(&plan);
+    assert_eq!(stream.push(&call("old", "Edit", "{}", true)).err(), Some("undeclared"));
+}
+
+#[test]
+fn references_and_ambiguous_optional_aliases_stay_untouched() {
+    let mut tool = decl("Bash", "command run_in_background");
+    let mut c = ir(vec![tool.clone()]);
+    assert_eq!(
+        c.bind_client_tools("claude-code", false)
+            .receipt()
+            .expect("shape")["skipped"]["schema"],
+        1
+    );
+    let props = &mut tool.tool_specification.input_schema.json["properties"];
+    props["run_in_background"] = json!({"type":"boolean"});
+    props["redirect"] = json!({"$ref":"#/properties/command"});
+    let mut c = ir(vec![tool.clone()]);
+    assert_eq!(
+        c.bind_client_tools("claude-code", false)
+            .receipt()
+            .expect("ref")["skipped"]["schema"],
+        1
+    );
+    tool.tool_specification.input_schema.json["properties"]
+        .as_object_mut()
+        .expect("fixture properties")
+        .remove("redirect");
+    let mut c = ir(vec![tool.clone()]);
+    let bridge = c.bind_client_tools("claude-code", false);
+    assert_eq!(c.tools[0].tool_specification.name, "run_command");
+    let mut altered = ir(vec![tool]);
+    altered.tools[0].tool_specification.input_schema.json["properties"]["command"]["type"] =
+        json!("integer");
+    assert!(bridge.apply_again(&mut altered).is_err());
+    assert_eq!(altered.tools[0].tool_specification.name, "Bash");
+}

@@ -45,6 +45,12 @@ the previous dispatch owner before switching and avoid overlapping starts
 across restarts. Unset or `0` keeps the configured per-route limits. An
 invalid value blocks Kiro dispatch.
 
+Set `LLM_ACCESS_KIRO_NATIVE_TOOLS=1` on the Kiro dispatch owner to use
+[reversible client tool mappings](kiro-client-tools.md). The default is off.
+Unset it and drain the dispatch owner to revert only this feature. Review,
+unknown-client admission, model selection and the account limits use
+independent controls. Older Usage entries remain readable in either mode.
+
 ## Optional Kiro services
 
 Enable `LLM_ACCESS_KIRO_CATALOG_ROTATION=1` on the primary API with

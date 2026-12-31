@@ -27,6 +27,9 @@ export function HarnessSummary({info}: {info: HarnessInfo}) {
       title={info.changed ? `${formatBytes(info.before)} → ${formatBytes(info.after)}` : info.retained || info.reason}>
       {info.changed && <Replace size={12} aria-hidden />}
       <span>{phase(info)}{info.changed && ` ${delta(info)}`}</span>
+      {info.native && <span className="harness-tool-summary" data-error={!!info.native.failure}>
+        {info.native.failure ? "工具还原异常" : `工具 ${info.native.mapped}/${info.native.total} · 还原 ${info.native.restored}`}
+      </span>}
       {source && <span className="harness-source-label">
         {label && other?.mark && <img src={`/harness/${other.mark}.svg`} alt="" width={12} height={12}/>}
         {source}

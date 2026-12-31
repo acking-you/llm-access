@@ -1,9 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
-import { harnessIds, harnessScope, originalSlot, readHarness, replacedSpan, unknownSources } from "../src/console/usage-harness.ts";
+import { harnessIds, harnessScope, originalSlot, pageToolMappings, readHarness, replacedSpan, unknownSources } from "../src/console/usage-harness.ts";
 
 const signature = "0123456789abcdef01234567";
+
+test("tool receipts render reviewed aliases and counts only, without guessing old records", () => {
+  const plan = {version: 1, declared: 5, mapped: 1, restored: 2,
+    bindings: [{source:"Write",target:"fs_write",arguments:[["file_path","path"],["content","text"]],history:4,restored:2}],
+    skipped:{collision:1,no_equivalent:3,secret:1},failure:"argument_name"};
+  const info = (kiro_tools, id = "claude-code") => readHarness({harness:{id,kiro_tools}}).native;
+  assert.deepEqual(info(plan), {total:5,mapped:1,restored:2,
+    bindings:[{source:"Write",target:"fs_write",fields:["file_path → path","content → text"],history:4,restored:2}],
+    skipped:["没有等价工具 × 3","名称冲突 × 1"],failure:"参数名冲突"});
+  assert.equal(info(undefined), undefined);
+  assert.equal(info(plan,"unknown"), undefined);
+  assert.equal(info({...plan,version:2}), undefined);
+  assert.equal(info({...plan,mapped:2}), undefined);
+  assert.equal(info({...plan,bindings:[{...plan.bindings[0],source:"secret"}]}), undefined);
+  assert.equal(info({...plan,bindings:[{...plan.bindings[0],arguments:[["secret","path"]]}]}), undefined);
+  assert.equal(info({...plan,failure:"secret"}).failure, "返回格式异常");
+  assert.equal(info({...plan,mapped:0,bindings:[],skipped:{pinned:5}}).skipped[0], "客户端指定了工具 × 5");
+  const summary = pageToolMappings([
+    {eventId:"legacy", info:readHarness({})},
+    {eventId:"ok",info:readHarness({harness:{id:"claude-code",kiro_tools:{...plan,failure:null}}})},
+    {eventId:"failed",info:readHarness({harness:{id:"claude-code",kiro_tools:{...plan,restored:0}}})},
+  ]);
+  assert.deepEqual(summary,{requests:2,restored:2,failures:1,
+    groups:[{id:"claude-code",requests:2,mapped:2,total:10,restored:2,failures:1,example:"failed"}]});
+});
 
 test("shape evidence explains real attribution but never promotes a hint or malformed record", () => {
   const shape = {candidate: "pi", matched: 3, strong: 1, considered: 4, runner_up: 2};

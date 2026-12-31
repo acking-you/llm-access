@@ -196,6 +196,65 @@ function unknownDecision(raw: JsonObject) {
   return { blocked: false, label: "未改写", detail: "本条日志没有记录客户端拦截判定。" };
 }
 
+// Receipts are aggregate metadata. Do not echo arbitrary names, arguments or
+// failure messages from the journal, including records from newer servers.
+const nativeTargets = new Map([
+  ["read_file", ["Read", "read"]],
+  ["fs_write", ["Write", "write"]],
+  ["str_replace", ["Edit", "edit"]],
+  ["run_command", ["Bash", "bash", "shell", "exec_command"]],
+  ["file_search", ["Glob", "glob"]],
+  ["grep_search", ["Grep", "grep"]],
+  ["list_directory", ["list", "ls"]],
+  ["web_fetch", ["WebFetch", "webfetch"]],
+]);
+const parameterPairs = new Set([
+  "file_path:path", "filePath:path", "content:text", "old_string:oldStr", "new_string:newStr",
+  "oldString:oldStr", "newString:newStr", "oldText:oldStr", "newText:newStr", "replaceAll:replace_all",
+  "cmd:command", "workdir:cwd", "run_in_background:start_in_background", "background:start_in_background",
+  "pattern:query", "glob:includePattern", "include:includePattern",
+]);
+const nativeSkips: Record<string, string> = {
+  no_equivalent: "没有等价工具", collision: "名称冲突", schema: "参数结构不兼容",
+  history: "历史调用不兼容", pinned: "客户端指定了工具", budget: "超出映射上限",
+};
+const nativeErrors: Record<string, string> = {
+  argument_name: "参数名冲突", argument_json: "参数 JSON 不完整或有重复字段",
+  argument_shape: "参数与客户端声明不符", invalid_sequence: "调用顺序或 ID 冲突",
+  undeclared: "模型返回了未声明的工具", incomplete: "工具调用未完整返回", budget: "调用超出处理上限",
+};
+function nativeReceipt(value: unknown) {
+  const raw = record(value);
+  const total = count(raw.declared);
+  const mapped = count(raw.mapped);
+  if (raw.version !== 1 || !total || mapped > total || mapped > nativeTargets.size ||
+      !Array.isArray(raw.bindings) || raw.bindings.length !== mapped) return;
+  const seen = new Set<string>();
+  const bindings = [];
+  for (const item of raw.bindings) {
+    const { source, target, arguments: args, history, restored } = record(item);
+    if (typeof source !== "string" || typeof target !== "string" ||
+        !nativeTargets.get(target)?.includes(source) || seen.has(target) ||
+        !Array.isArray(args) || args.length > 8) return;
+    const fields: string[] = [];
+    for (const pair of args) {
+      if (!Array.isArray(pair) || pair.length !== 2 ||
+          typeof pair[0] !== "string" || typeof pair[1] !== "string" ||
+          !parameterPairs.has(pair[0] + ":" + pair[1])) return;
+      fields.push(pair[0] + " → " + pair[1]);
+    }
+    seen.add(target);
+    bindings.push({ source, target, fields, history: count(history), restored: count(restored) });
+  }
+  const reasons = record(raw.skipped);
+  const skipped = Object.entries(nativeSkips).flatMap(([key, title]) => {
+    const amount = count(reasons[key]);
+    return amount ? [title + " × " + amount] : [];
+  });
+  const failure = raw.failure == null ? "" : labelFor(nativeErrors, raw.failure) || "返回格式异常";
+  return { total, mapped, bindings, skipped, restored: count(raw.restored), failure };
+}
+
 export function readHarness(diagnostics: JsonObject) {
   const raw = record(diagnostics.harness);
   const id: HarnessId = isId(raw.id) ? raw.id : raw.id != null ? "unknown" : "legacy";
@@ -218,6 +277,7 @@ export function readHarness(diagnostics: JsonObject) {
   return {
     id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
     decision: raw.id === "unknown" ? unknownDecision(raw) : undefined,
+    native: mark ? nativeReceipt(raw.kiro_tools) : undefined,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
     base: changed ? count(raw.base_blocks) : 0,
@@ -227,6 +287,36 @@ export function readHarness(diagnostics: JsonObject) {
 }
 
 export type HarnessInfo = ReturnType<typeof readHarness>;
+
+/** A page summary uses already decoded receipts. It never requests payloads. */
+export function pageToolMappings(rows: ReadonlyArray<{ info: HarnessInfo; eventId: string }>) {
+  const groups = new Map<HarnessId, {
+    id: HarnessId; requests: number; mapped: number; total: number; restored: number;
+    failures: number; example: string;
+  }>();
+  let requests = 0;
+  let restored = 0;
+  let failures = 0;
+  for (const {info: {native, id}, eventId} of rows) {
+    if (!native) continue;
+    const group = groups.get(id) ?? {id, requests: 0, mapped: 0, total: 0, restored: 0, failures: 0, example: ""};
+    requests++;
+    group.requests++;
+    group.mapped += native.mapped;
+    group.total += native.total;
+    restored += native.restored;
+    group.restored += native.restored;
+    if (native.failure) {
+      if (!group.failures) group.example = eventId;
+      group.failures++;
+      failures++;
+    } else if (!group.example) {
+      group.example = eventId;
+    }
+    groups.set(id, group);
+  }
+  return { requests, restored, failures, groups: [...groups.values()].sort((a,b) => b.failures - a.failures || b.requests - a.requests) };
+}
 
 // The server aggregates over every matching partition before pagination.
 // Never extrapolate global counts from the visible rows.

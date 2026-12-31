@@ -477,7 +477,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
             .get_or_insert_with(KiroRequestProfile::default)
             .upstream_model_id = plan.model_registry.upstream_model_id(&model);
     }
-    let conversion = lower_kiro_request(
+    let mut conversion = lower_kiro_request(
         normalized,
         route.request_validation_enabled,
         plan.resolved_session.clone(),
@@ -485,6 +485,10 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     )
     .map_err(|err| format!("configured Kiro policy fallback model cannot be converted: {err}"))?;
 
+    plan.tool_bridge
+        .apply_again(Arc::make_mut(&mut conversion.canonical))
+        .map_err(str::to_owned)?;
+    conversion.align_bound_tool_hints();
     let upstream_model_id = &conversion.canonical.model;
     let capabilities =
         resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id, rpm_limiter)
@@ -1745,7 +1749,7 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         }
     }
-    let conversion = match conversion {
+    let mut conversion = match conversion {
         Ok(conversion) => conversion,
         Err(err) => {
             let message = err.to_string();
@@ -1770,6 +1774,9 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         },
     };
+    if let Some(native) = &guard_deps.native_tools {
+        native.bind(&mut conversion, &payload);
+    }
     let upstream_model_id = conversion.canonical.model.clone();
     if sol && upstream_model_id != super::review_pool::SOL_MODEL {
         return KiroDispatchOutcome::Response(kiro_json_error(
@@ -1836,6 +1843,7 @@ async fn dispatch_kiro_inner(
     // The relay still stops fallback after downstream output or hosted tools.
     let policy_fallback = (!sol && routes[0].policy_fallback_enabled)
         .then(|| KiroPolicyFallbackPlan {
+            tool_bridge: conversion.canonical.tool_bridge.clone(),
             context_compaction_enabled: key.kiro_context_compaction_enabled,
             implicit_model_effort: implicit_model_effort.clone(),
             source_model: effective_model.clone(),

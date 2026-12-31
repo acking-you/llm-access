@@ -2004,7 +2004,7 @@ export function UsagePage() {
   const events = useMemo(() => listAt(snapshot, "events"), [snapshot]);
   const attribution = useMemo(() => events.map(row => {
     const diagnostics = parseJsonObject(row.routing_diagnostics_json);
-    return { info: readHarness(diagnostics), diagnostics };
+    return { info: readHarness(diagnostics), diagnostics, eventId: text(row.id, "") };
   }), [events]);
   const cacheTraces = events.map(dispatchTrace).filter((trace): trace is DispatchTracePresentation => trace != null);
   const cacheLayerCounts = cacheTraces.reduce<Record<string, number>>((counts, trace) => {
@@ -2184,7 +2184,7 @@ export function UsagePage() {
       <div className={`console-usage-workspace ${selected ? "with-detail" : ""}`}>
         <Panel title="请求日志" flush className="console-usage-list-panel">
           <UsageHarnessBar snapshot={snapshot} applied={applied} loading={loading || !!error}
-            pageUnknown={attribution.filter(item => item.info.id === "unknown").length}
+            rows={attribution}
             onScope={selectHarness} onExample={id => void openDetail({ id }, true)} />
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
@@ -2201,7 +2201,8 @@ export function UsagePage() {
                   const model = modelPresentation(row);
                   const originalId = originalUsageId(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
-                  const errorSummary = row.error_class === "unknown_harness_with_system" ? "" : bedrockErrorText(row.error_message, text(row.error_class, ""));
+                  const deniedHarness = row.error_class === "unknown_harness_with_system";
+                  const errorSummary = deniedHarness ? "" : bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);
@@ -2223,7 +2224,7 @@ export function UsagePage() {
                       <td data-label="Dispatch 缓存">{cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟" className="num"><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</td>
-                      <td data-label="输入/缓存/输出" className="num">{continuation ? <>
+                      <td data-label="输入/缓存/输出" className="num">{deniedHarness ? <span>未调用模型</span> : continuation ? <>
                         {continuation.kind !== "unknown" && <div className="usage-token-triplet">
                           <span title="回复普通输入"><i>I</i>{compactNumber(continuation.input)}</span>
                           <span title="回复缓存读取"><i>R</i>{compactNumber(continuation.read)}</span>
@@ -2232,7 +2233,10 @@ export function UsagePage() {
                         </div>}
                         <span>{continuation.label}</span>
                       </> : cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
-                      <td data-label="计费 / 积分" className="num"><strong className="tabular">{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong><span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span></td>
+                      <td data-label="计费 / 积分" className="num">{deniedHarness ? <span>未计费</span> : <>
+                        <strong className="tabular">{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong>
+                        <span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span>
+                      </>}</td>
                     </tr>
                   );
                 })}

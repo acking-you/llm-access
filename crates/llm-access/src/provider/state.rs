@@ -156,6 +156,8 @@ impl ProviderState {
         let gc_wheel = llm_access_support::gc::GcWheel::new();
         Self {
             block_unknown_with_system: crate::harness_gate::enabled(),
+            kiro_native_tools: std::env::var_os("LLM_ACCESS_KIRO_NATIVE_TOOLS")
+                .is_some_and(|value| value == "1"),
             control_store,
             route_store,
             geoip,
@@ -285,6 +287,7 @@ impl ProviderState {
 
     pub(super) fn dispatch_deps(&self) -> ProviderDispatchDeps {
         ProviderDispatchDeps {
+            native_tools: None,
             route_store: Arc::clone(&self.route_store),
             control_store: Arc::clone(&self.control_store),
             independent_control_store: Arc::clone(&self.control_store),

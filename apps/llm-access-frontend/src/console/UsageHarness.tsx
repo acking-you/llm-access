@@ -1,7 +1,7 @@
 import { ChevronDown, CircleHelp, Clock3, Fingerprint, ListFilter, Monitor, Plug, Search, Server, Wrench, X } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { formatBytes, formatTime, type JsonObject } from "./model";
-import { harnesses, harnessIds, harnessScope, readHarness, unknownSources, type HarnessInfo, type HarnessScope } from "./usage-harness";
+import { harnesses, harnessIds, harnessScope, pageToolMappings, readHarness, unknownSources, type HarnessInfo, type HarnessScope } from "./usage-harness";
 import { UsageRewrite } from "./UsageRewrite";
 import "./UsageHarness.css";
 
@@ -19,6 +19,38 @@ export function HarnessBadge({ info }: { info: HarnessInfo }) {
       <HarnessMark info={info} />
       <span>{info.label}</span>
     </span>
+  );
+}
+
+function ToolBindings({ info }: { info: HarnessInfo }) {
+  const plan = info.native;
+  if (!plan) return null;
+  return (
+    <section className="harness-tools" aria-label="Kiro 工具映射">
+      <div className="harness-tools-title">
+        <strong>Kiro 工具映射</strong>
+        <span>已映射 <b>{plan.mapped} / {plan.total}</b></span>
+        <span>已还原 <b>{plan.restored}</b> 次调用</span>
+      </div>
+      {plan.failure && <div className="harness-tools-error">未交付异常调用 · {plan.failure}</div>}
+      {plan.bindings.length > 0 && <ul>
+        {plan.bindings.map(binding => <li key={binding.target}>
+          <div className="harness-binding">
+            <code>{binding.source}</code><span aria-hidden>→</span><code>{binding.target}</code>
+            {(binding.history > 0 || binding.restored > 0) && <small>
+              {[binding.history ? `历史 ${binding.history} 次` : "", binding.restored ? `还原 ${binding.restored} 次` : ""].filter(Boolean).join(" · ")}
+            </small>}
+          </div>
+          <div className="harness-binding-args">
+            {binding.fields.length ? binding.fields.map(field => <code key={field}>{field}</code>) : "参数名不变"}
+          </div>
+        </li>)}
+      </ul>}
+      {plan.total > plan.mapped && <div className="harness-tools-retained">
+        保留原样 {plan.total - plan.mapped} 个{plan.skipped.length > 0 && " · " + plan.skipped.join(" · ")}
+      </div>}
+      {plan.mapped > 0 && <div>左侧为客户端声明，右侧为 Kiro 请求名。回包反向还原，执行仍需客户端授权。</div>}
+    </section>
   );
 }
 
@@ -53,6 +85,7 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
           <ListFilter size={14} aria-hidden />筛选同类请求
         </button>}
       </div>}
+      <ToolBindings info={info} />
       <UsageRewrite info={info} detail={detail} />
     </section>
   );
@@ -61,7 +94,7 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
 type Props = {
   snapshot: JsonObject;
   applied: HarnessScope;
-  pageUnknown: number;
+  rows: ReadonlyArray<{ info: HarnessInfo; eventId: string }>;
   loading: boolean;
   onScope: (scope: HarnessScope) => void;
   onExample: (id: string) => void;
@@ -114,9 +147,13 @@ function SourceGroups({ snapshot, onScope, onExample }: Props) {
 }
 
 export function UsageHarnessBar(props: Props) {
-  const { applied, pageUnknown, onScope, loading } = props;
+  const { applied, rows, onScope, loading } = props;
+  const pageUnknown = rows.filter(row => row.info.id === "unknown").length;
+  const tools = useMemo(() => pageToolMappings(rows), [rows]);
+  const [showTools, setShowTools] = useState(false);
   const unknown = applied.harness === "unknown";
   const allUnknown = unknown && !applied.signature;
+  const hasTools = !unknown && !loading && tools.requests > 0;
   return (
     <div className="usage-harness-bar">
       <div className="usage-harness-controls">
@@ -136,8 +173,25 @@ export function UsageHarnessBar(props: Props) {
           onClick={() => onScope(harnessScope("unknown"))} aria-label="取消指纹筛选">
           <Fingerprint size={15} /><code>{applied.signature.slice(0, 12)}</code><X size={14} />
         </button>}
-        {!unknown && <span className="harness-note">按请求声明的工具识别</span>}
+        {hasTools ? <button className="ghost harness-tool-toggle" type="button" aria-expanded={showTools}
+          onClick={() => setShowTools(open => !open)}>
+          <Wrench aria-hidden size={14} />本页工具映射 {tools.requests} 条
+          <span>还原 {tools.restored} 次</span>{tools.failures > 0 && <b>异常 {tools.failures}</b>}
+          <ChevronDown aria-hidden size={14} />
+        </button> : !unknown && <span className="harness-note">按请求声明的工具识别</span>}
       </div>
+      {hasTools && showTools && <section className="harness-tool-groups" aria-label="本页工具映射汇总">
+        {tools.groups.map(group => <div key={group.id}>
+          <strong><img src={`/harness/${harnesses[group.id].mark}.svg`} alt="" width={16} height={16} />
+            {harnesses[group.id].label} · {group.requests} 条</strong>
+          <span>映射声明 {group.mapped} / {group.total}</span>
+          <span>还原调用 {group.restored} 次</span>
+          {group.failures > 0 && <b>还原异常 {group.failures} 条</b>}
+          {group.example && <button type="button" className="ghost" onClick={() => props.onExample(group.example)}>
+            {group.failures > 0 ? "查看异常" : "查看示例"}
+          </button>}
+        </div>)}
+      </section>}
       {allUnknown && !loading && <SourceGroups {...props} />}
     </div>
   );

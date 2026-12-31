@@ -21,14 +21,24 @@ function request(id, index, group) {
   const harness = { id, reason: id === "unknown" ? "no_match" : "tool_signature", tool_count: group?.tool_count ?? 14,
     signature: group?.signature ?? "b9b91bf685e4cdd714bf1c43" };
   if (id === "codex") Object.assign(harness, { base_blocks: 1, identity_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810,
+    kiro_tools: { version: 1, declared: 14, mapped: 1, restored: 2, failure: null,
+      bindings: [{source: "exec_command", target: "run_command", history: 3, restored: 2, arguments: [["cmd", "command"], ["workdir", "cwd"]]}],
+      skipped: { no_equivalent: 13 } },
     reason: "tool_shape", shape: {candidate:"codex",matched:5,strong:2,considered:8,runner_up:1} });
   const blocked = id === "unknown" && index !== 7;
+  if (id === "claude-code") harness.kiro_tools = {
+    version: 1, declared: 14, mapped: 2, restored: 0, failure: "argument_shape",
+    bindings: [
+      {source:"Read",target:"read_file",history:2,arguments:[["file_path","path"]]},
+      {source:"Write",target:"fs_write",history:0,arguments:[["file_path","path"],["content","text"]]},
+    ], skipped:{no_equivalent:12},
+  };
   if (id === "unknown") harness.unknown_policy = blocked
     ? { source: "system", blocked: true }
     : { source: "instructions", blocked: false, availability_probe: true };
   if (["no_tools", "internal", "unavailable"].includes(id)) Object.assign(harness, { tool_count: 0, signature: null });
   const endpoint = index % 2 ? "/v1/messages" : "/v1/responses";
-  const status_code = blocked ? 403 : index === 4 ? 429 : 200;
+  const status_code = blocked ? 403 : index === 4 ? 429 : id === "claude-code" ? 502 : 200;
   return {
     id: "usage-sample-" + String(index + 1).padStart(3, "0"), key_name: index % 2 ? "开发环境" : "应用服务",
     account_name: index === 1 ? "a-long-nonprivate-fixture-account" : "team-" + (index % 5 + 1),
@@ -112,7 +122,7 @@ try {
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       });
       const overflow = await page.evaluate(() => {
-        const selector = ".console-usage-page, .usage-harness-bar, .usage-harness-controls, .harness-sources, .harness-sources li, .usage-harness-detail, .harness-fingerprint, .usage-protocol, .usage-protocol-target";
+        const selector = ".console-usage-page, .usage-harness-bar, .usage-harness-controls, .harness-sources, .harness-sources li, .usage-harness-detail, .harness-fingerprint, .usage-protocol, .usage-protocol-target, .harness-tools, .harness-binding, .harness-binding-args";
         const elements = document.querySelectorAll(innerWidth > 680 ? selector :
           selector + ", .console-usage-table-wrap, .console-usage-table, .console-usage-table tr[data-harness], .console-usage-table td");
         return [...elements].filter(e => e.scrollWidth > e.clientWidth + 2 || e.getBoundingClientRect().right > innerWidth + 2)
@@ -124,6 +134,9 @@ try {
     await page.goto(base.origin + "/console/usage?source=all");
     await table.locator('tr[data-harness="unknown"]').first().waitFor();
     assert.equal(await table.locator('tr[data-harness="unknown"]').count(), 2);
+    const denied = table.locator('tr[data-harness="unknown"]').first();
+    assert.match(await denied.textContent(), /未调用模型.*未计费/);
+    assert.doesNotMatch(await denied.textContent(), /billable|missing/);
     assert.equal(await table.locator(".usage-harness-badge img").count(), 6);
     await page.waitForFunction(() => [...document.querySelectorAll(".usage-harness-badge img")].every(img => img.complete && img.naturalWidth > 0));
     if (width > 680) {
@@ -152,6 +165,17 @@ try {
       assert.ok(layout.clientOffset <= 2 && layout.headerOffset <= 2, JSON.stringify(layout));
     }
     await shot("clients");
+    const toggle = bar.getByRole("button", { name: /本页工具映射 2 条/ });
+    await toggle.click();
+    const grouped = bar.getByLabel("本页工具映射汇总");
+    assert.match(await grouped.textContent(), /Claude Code.*映射声明 2 \/ 14.*还原异常 1 条.*Codex.*还原调用 2 次/);
+    await shot("tool-overview");
+    await grouped.getByRole("button", { name:"查看异常" }).click();
+    await page.locator(".harness-tools-error").waitFor();
+    assert.match(await page.locator(".harness-tools-error").textContent(), /参数与客户端声明不符/);
+    await shot("tool-error", page.locator(".harness-tools"));
+    await page.getByRole("button", { name: "关闭详情" }).click();
+    await toggle.click();
     const badge = table.locator('tr[data-harness="codex"] .usage-harness-badge');
     await badge.click();
     const detail = page.locator(".usage-harness-detail");
@@ -161,6 +185,10 @@ try {
     assert.match(await detail.textContent(), /已清理 1 处独立的客户端身份声明/);
     assert.match(await detail.getByLabel("工具参数匹配").textContent(), /直接声明的工具命中 5 \/ 8.*强匹配 2.*其他客户端最多命中 1/);
     await shot("optimized", detail.locator("xpath=ancestor::aside"));
+    const tools = detail.getByLabel("Kiro 工具映射");
+    assert.match(await tools.textContent(), /已映射 1 \/ 14.*已还原 2 次调用.*exec_command→run_command.*历史 3 次 · 还原 2 次/);
+    assert.match(await tools.textContent(), /cmd → command.*workdir → cwd.*保留原样 13 个/);
+    await shot("tool-map", tools);
     const receipt = page.getByText("模型不同 · 上游回报 claude-sonnet-5.6");
     await receipt.scrollIntoViewIfNeeded({ timeout: 5000 });
     await shot("model-receipt", page.locator(".usage-protocol").filter({ has: receipt }));
@@ -176,6 +204,7 @@ try {
     await overview.getByText("代表请求").first().click();
     await detail.getByText(/不套用客户端优化/).waitFor();
     assert.match(await detail.textContent(), /未调用上游，未封禁会话/);
+    assert.equal(await detail.getByLabel("Kiro 工具映射").count(), 0);
     assert.doesNotMatch(await detail.locator("xpath=ancestor::aside").textContent(), /加载完整报文|Token usage 缺失|Credit 缺失/);
     assert.match(await detail.textContent(), new RegExp(sig));
     await shot("example", detail.locator("xpath=ancestor::aside"));

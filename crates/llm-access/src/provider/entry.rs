@@ -218,6 +218,9 @@ async fn provider_entry_inner(
         request = prepared;
     }
     let mut deps = state.dispatch_deps();
+    if state.kiro_native_tools {
+        deps.native_tools = context.enable_native_tools(reply.as_ref());
+    }
     deps.control_store = std::sync::Arc::new(super::request_usage::RequestUsageStore {
         inner: deps.control_store,
         context: context.clone(),

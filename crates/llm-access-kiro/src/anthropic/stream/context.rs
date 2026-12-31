@@ -322,6 +322,7 @@ impl KiroRuntimeFailure {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KiroRuntimeFailureSource {
+    ClientToolBinding,
     ModeledError,
     EventStreamError,
     EventStreamException,
@@ -330,6 +331,7 @@ pub enum KiroRuntimeFailureSource {
 impl KiroRuntimeFailureSource {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ClientToolBinding => "client_tool_binding",
             Self::ModeledError => "modeled_error",
             Self::EventStreamError => "event_stream_error",
             Self::EventStreamException => "event_stream_exception",
@@ -357,6 +359,7 @@ pub struct StreamContext {
     pub tool_name_map: HashMap<String, String>,
     assistant_content: String,
     tool_use_accumulators: HashMap<String, ToolUseAccumulator>,
+    native_tools: crate::canonical::native_tools::ToolStream,
     completed_tool_uses: Vec<(usize, ToolUseEntry)>,
     next_tool_use_order: usize,
     structured_output_tool_name: Option<String>,
@@ -413,6 +416,7 @@ impl StreamContext {
             tool_name_map,
             assistant_content: String::new(),
             tool_use_accumulators: HashMap::new(),
+            native_tools: Default::default(),
             completed_tool_uses: Vec::new(),
             next_tool_use_order: 0,
             structured_output_tool_name,
@@ -464,6 +468,33 @@ impl StreamContext {
         );
         context.hidden_thinking_enabled = hidden_thinking_enabled;
         context
+    }
+
+    pub fn with_native_tools(
+        mut self,
+        bridge: &crate::canonical::native_tools::ToolBridge,
+    ) -> Self {
+        self.native_tools = crate::canonical::native_tools::ToolStream::new(bridge);
+        self
+    }
+
+    fn native_tool_failure(&mut self, reason: &'static str) {
+        self.upstream_failure = Some(KiroRuntimeFailure {
+            source: KiroRuntimeFailureSource::ClientToolBinding,
+            class: KiroRuntimeFailureClass::Validation,
+            code: "InvalidClientToolArguments".to_owned(),
+            message: format!("Could not restore the client's tool call ({reason})"),
+            retry_after_milliseconds: None,
+        });
+    }
+
+    /// A truncated upstream JSON object must never become an empty tool call.
+    pub fn finish_native_tools(&mut self) {
+        if self.upstream_failure.is_none() && self.refusal_details().is_none() {
+            if let Err(reason) = self.native_tools.finish() {
+                self.native_tool_failure(reason);
+            }
+        }
     }
 
     pub fn with_context_usage_min_request_tokens(mut self, threshold: u64) -> Self {
@@ -557,7 +588,7 @@ impl StreamContext {
     }
 
     pub fn upstream_tool_use_count(&self) -> usize {
-        self.tool_block_indices.len()
+        self.tool_block_indices.len() + self.native_tools.pending()
     }
 
     pub fn upstream_reasoning_event_count(&self) -> usize {
@@ -722,7 +753,7 @@ impl StreamContext {
                 // input fragment is empty, so it must advance the idle timer.
                 // Kiro repeats the name on later input fragments, however, so
                 // count it only when this tool-use id first appears.
-                let first_fragment = !self
+                let first_fragment = !self.native_tools.seen(&tool_use.tool_use_id) && !self
                     .tool_use_accumulators
                     .contains_key(&tool_use.tool_use_id)
                     && !self
@@ -733,7 +764,16 @@ impl StreamContext {
                     if tool_use.input.is_empty() { 0 } else { estimate_tokens(&tool_use.input) };
                 let received = input_tokens.saturating_add(name_tokens);
                 self.received_output_tokens = self.received_output_tokens.saturating_add(received);
-                self.process_tool_use(tool_use)
+                if !self.native_tools.active() {
+                    return self.process_tool_use(tool_use);
+                }
+                match self.native_tools.push(tool_use) {
+                    Ok(calls) => calls.iter().flat_map(|call| self.process_tool_use(call)).collect(),
+                    Err(reason) => {
+                        self.native_tool_failure(reason);
+                        Vec::new()
+                    },
+                }
             },
             Event::ContextUsage(usage) => {
                 let input_tokens = (usage.context_usage_percentage

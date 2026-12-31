@@ -16,6 +16,10 @@ use llm_access_core::{
     store::{AuthenticatedKey, ControlStore},
     usage::UsageEvent,
 };
+use llm_access_kiro::{
+    anthropic::{converter::CanonicalInput, types::MessagesRequest},
+    canonical::native_tools::ToolBridge,
+};
 use serde_json::{json, Value};
 
 tokio::task_local! { pub(super) static CURRENT: Arc<RequestUsage>; }
@@ -117,7 +121,53 @@ impl Receipts {
     }
 }
 
+/// A small request-local link between Kiro lowering and the final journal
+/// write. Do not retain the HTTP request or a second copy of its tool schemas.
+pub(super) struct NativeTools {
+    family: &'static str,
+    functions: Option<std::collections::BTreeMap<String, String>>,
+    latest: parking_lot::Mutex<ToolBridge>,
+}
+
+impl NativeTools {
+    pub(super) fn bind(&self, input: &mut CanonicalInput, payload: &MessagesRequest) {
+        let Some(tools) = payload.tools.as_ref().filter(|tools| !tools.is_empty()) else {
+            return;
+        };
+        // The Kiro compiler emits declarations in client order followed by
+        // optional structured output and history-only placeholders. Neither
+        // kind of synthetic declaration supplies an executable alias.
+        let mut catalog = Vec::with_capacity(tools.len().min(1024));
+        for (tool, decl) in tools.iter().zip(&input.canonical.tools).take(1024) {
+            let wire = &decl.tool_specification.name;
+            let qualified = input.tool_name_map.get(wire).unwrap_or(wire);
+            if qualified != &tool.name {
+                return;
+            }
+            let name = match &self.functions {
+                Some(names) => names
+                    .get(qualified)
+                    .map_or(tool.name.as_str(), String::as_str),
+                None => tool.name.as_str(),
+            };
+            catalog.push((name, tool.name.as_str()));
+        }
+        let pinned = payload._tool_choice.as_ref().is_some_and(|v| {
+            !v.is_null() && v != "auto" && !(v["type"] == "auto" && v.get("name").is_none())
+        });
+        let bridge = Arc::make_mut(&mut input.canonical).bind_client_catalog(
+            self.family,
+            pinned,
+            &catalog,
+            input.structured_output_tool_name.as_deref(),
+        );
+        input.align_bound_tool_hints();
+        *self.latest.lock() = bridge;
+    }
+}
+
 pub(super) struct RequestUsage {
+    native_tools: std::sync::OnceLock<Arc<NativeTools>>,
     receipts: Receipts,
     pub id: String,
     recorded: AtomicBool,
@@ -175,6 +225,7 @@ impl RequestUsage {
     fn start(method: Method, uri: Uri, client: Option<ClientHint>) -> Arc<Self> {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
+            native_tools: std::sync::OnceLock::new(),
             receipts:Receipts::new(id.clone()),
             id,
             recorded: AtomicBool::new(false),
@@ -223,6 +274,35 @@ impl RequestUsage {
             elapsed_ms,
         ));
     }
+    pub(super) fn enable_native_tools(
+        &self,
+        reply: Option<&llm_access_kiro_responses::Reply>,
+    ) -> Option<Arc<NativeTools>> {
+        let family = self.instruction_normalization.get()?.1.harness.id;
+        if !matches!(family, "claude-code" | "codex" | "opencode" | "pi" | "omp" | "dsh") {
+            return None;
+        }
+        Some(
+            self.native_tools
+                .get_or_init(|| {
+                    Arc::new(NativeTools {
+                        family,
+                        functions: reply.map(|reply| {
+                            reply
+                                .function_names()
+                                .iter()
+                                .filter(|(wire, name)| wire.len() <= 128 && name.len() <= 64)
+                                .take(1024)
+                                .map(|(wire, name)| (wire.clone(), name.clone()))
+                                .collect()
+                        }),
+                        latest: Default::default(),
+                    })
+                })
+                .clone(),
+        )
+    }
+
     fn harness_receipt(&self) -> Value {
         let default = HarnessReport::default();
         let report = self
@@ -230,6 +310,13 @@ impl RequestUsage {
             .get()
             .map_or(&default, |(_, normalization, _, _)| &normalization.harness);
         let mut value = json!(report);
+        if let Some(receipt) = self
+            .native_tools
+            .get()
+            .and_then(|tools| tools.latest.lock().receipt())
+        {
+            value["kiro_tools"] = receipt;
+        }
         if let Some(client) = self.client.filter(|_| report.id != "internal") {
             value["client"] = json!(client);
         }
