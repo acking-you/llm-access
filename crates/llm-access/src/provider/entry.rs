@@ -193,7 +193,16 @@ async fn provider_entry_inner(
             .extensions()
             .get::<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>()
             .cloned();
-        let (original, normalization) = audit.unwrap_or_default();
+        let (original, mut normalization) = audit.unwrap_or_default();
+        // Resolve once from the client catalog, before local probes, review,
+        // scheduling or any fallback can change the request or send it.
+        if normalization.harness.block_unknown_with_system(state.block_unknown_with_system) {
+            context.set_rejected_harness(normalization.harness);
+            context.record_unhandled(
+                state.control_store.clone(), Some(&key), StatusCode::FORBIDDEN,
+            ).await;
+            return crate::harness_gate::denial(responses);
+        }
         if key.provider_type == "kiro" && super::instructions::supports(&prepared) {
             probe = super::local_probe::Probe::parse(responses_body.as_ref(), &original, limit);
         }

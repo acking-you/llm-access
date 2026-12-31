@@ -33,7 +33,11 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
       <header><span>客户端</span><HarnessBadge info={info} />
         {info.tools > 0 && <span><Wrench size={13} aria-hidden />{info.tools} 个工具</span>}
       </header>
-      <p>{info.reason}{info.id === "unknown" ? "。保留原审核与路由策略，不套用客户端优化。" : ""}</p>
+      <p>{info.reason}{info.id === "unknown" ? "，不套用客户端优化。" : ""}</p>
+      {info.decision && <p className="harness-decision" data-blocked={info.decision.blocked}>
+        <strong>{info.decision.label}</strong>　{info.decision.detail}
+      </p>}
+      {info.identities > 0 && <p>已清理 {info.identities} 处独立的客户端身份声明。</p>}
       {info.shape && <div className="harness-evidence harness-shape" aria-label="工具参数匹配" data-confirmed={info.shape.confirmed}>
         <span>{info.shape.confirmed ? "参数匹配" : "仅作候选"} <b>{info.shape.candidate}</b></span>
         <span title="只统计直接声明的客户端工具，排除 MCP、命名空间和内置服务工具">
@@ -74,7 +78,7 @@ function SourceGroups({ snapshot, onScope, onExample }: Props) {
     <section className="harness-sources" aria-label="未知来源汇总">
       <header>
         <strong>未知来源</strong><span>{matching.toLocaleString()} 条请求 · 跨页汇总</span>
-        <span>按工具组合归类，保留原审核和路由策略</span>
+        <span>按工具组合归类，点击请求查看系统指令来源及拦截判定</span>
       </header>
       <ul>
         {groups.slice(0, expanded ? groups.length : 4).map(group => (

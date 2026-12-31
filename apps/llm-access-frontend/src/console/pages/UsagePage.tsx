@@ -841,7 +841,10 @@ function streamPresentation(row: JsonObject): StreamPresentation {
   const shapeTone: Tone = streaming === true ? "info" : streaming === false ? "neutral" : "warning";
   let outcome = "状态未知";
   let outcomeTone: Tone = "warning";
-  if (row.downstream_disconnect === true) {
+  if (row.error_class === "unknown_harness_with_system") {
+    outcome = "网关拦截";
+    outcomeTone = "danger";
+  } else if (row.downstream_disconnect === true) {
     outcome = "下游连接中断";
     outcomeTone = "danger";
   } else if (row.stream_completed_cleanly === true) {
@@ -996,6 +999,10 @@ function rowBadges(row: JsonObject): UsageBadge[] {
   const incomplete = row.stream_completed_cleanly === false || row.downstream_disconnect === true;
   badges.push({ label: `HTTP ${status || "—"}${incomplete && status >= 200 && status < 300 ? " · 流未完成" : ""}`, tone: incomplete ? "warning" : status >= 200 && status < 300 ? "success" : "danger" });
   const errorClass = text(row.error_class, "");
+  if (errorClass === "unknown_harness_with_system") {
+    badges.push({ label: "未调用上游", tone: "neutral", title: errorClass });
+    return badges;
+  }
   if (errorClass) badges.push({ label: errorClass, tone: "danger" });
   // New decisions have a dedicated scope badge. Only old records need
   // the standalone historical flag, which says nothing about current access.
@@ -1587,7 +1594,8 @@ function UsageDetail(props: {
       </div>
     );
   }
-  const errorSummary = bedrockErrorText(
+  const deniedHarness = detail.error_class === "unknown_harness_with_system";
+  const errorSummary = deniedHarness ? "" : bedrockErrorText(
     detail.error_message,
     text(detail.error_class, bedrockErrorText(detail.error_body)),
   );
@@ -1638,7 +1646,7 @@ function UsageDetail(props: {
       </div>
       {(!props.loading || diagnostics.harness != null) &&
         <UsageHarnessDetail key={text(detail.id)} diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
-      {props.detail.payload_deferred === true && (
+      {!deniedHarness && props.detail.payload_deferred === true && (
         <div className="usage-payload-status">
           <span role="status">
             {payload.failed ? "原文读取失败，仍可查看请求链" : payload.busy ? "正在读取原文…" :
@@ -1759,7 +1767,9 @@ function UsageDetail(props: {
       <CursorRequestChainBreakdown detail={detail} diagnostics={diagnostics} />
       <RouteResolveBreakdown detail={detail} diagnostics={diagnostics} />
 
-      <DetailSection title="Token、Credit 与特殊状态">
+      {deniedHarness ? <DetailSection title="用量与原文">
+        <span>请求在网关停止，没有模型调用或积分消耗。未保存请求正文。</span>
+      </DetailSection> : <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
           {continuation ? <>
             <div><span>计数来源</span><strong>{continuation.label}</strong></div>
@@ -1792,7 +1802,7 @@ function UsageDetail(props: {
           { label: "错误分类", value: text(detail.error_class) },
           { label: "图片数量", value: compactNumber(detail.response_image_count ?? detail.image_count) },
         ]} />
-      </DetailSection>
+      </DetailSection>}
 
       <DetailSection title="路由诊断">
         <CopyBlock title="Routing diagnostics" value={detail.routing_diagnostics_json} />
@@ -1807,7 +1817,7 @@ function UsageDetail(props: {
         </div>
       </DetailSection>
 
-      <DetailSection title="完整请求与响应">
+      {!deniedHarness && <DetailSection title="完整请求与响应">
         {detail.payload_deferred ? <div className="usage-payload-status">
           <span>{payload.busy ? "正在读取原文…" : payload.failed ? "读取失败" : "消息、请求体和响应体尚未加载"}</span>
           <button type="button" className="ghost" onClick={payload.busy ? payload.release : payload.load}>
@@ -1820,7 +1830,7 @@ function UsageDetail(props: {
           <CopyBlock title="Error body" value={bedrockErrorText(detail.error_body)} />
           <CopyBlock title="Response body" value={detail.response_body} />
         </div>}
-      </DetailSection>
+      </DetailSection>}
 
       <RawEventInspector key={text(detail.id)} detail={detail} />
     </div>
@@ -2191,7 +2201,7 @@ export function UsagePage() {
                   const model = modelPresentation(row);
                   const originalId = originalUsageId(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
-                  const errorSummary = bedrockErrorText(row.error_message, text(row.error_class, ""));
+                  const errorSummary = row.error_class === "unknown_harness_with_system" ? "" : bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);

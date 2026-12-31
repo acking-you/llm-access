@@ -91,7 +91,10 @@ fn normalize_with_origin(request: &mut Value, internal: bool) -> Normalization {
         Some("session.update") => Some("session"),
         _ => None,
     }
-    .filter(|field| request.get(*field).is_some_and(Value::is_object));
+    .filter(|field| request.get(*field).is_some_and(Value::is_object))
+    // An extra frame-shaped field on an HTTP request cannot substitute a
+    // different catalog for its top-level tools or conversation.
+    .filter(|_| ["tools", "messages", "input"].iter().all(|key| request.get(*key).is_none()));
     let mut analysis = if internal {
         harness::Analysis::inspect(&Value::Null)
     } else {
@@ -108,10 +111,155 @@ fn normalize_with_origin(request: &mut Value, internal: bool) -> Normalization {
     } else {
         normalize_request(request, &mut analysis)
     };
+    if !internal && analysis.report.id == "unknown" {
+        let inner = envelope
+            .and_then(|field| request.get(field))
+            .unwrap_or(request);
+        let source = system_source(inner).or_else(|| envelope.and_then(|_| system_source(request)));
+        let probe = source.is_some()
+            && envelope.is_none()
+            && analysis.report.reason == "no_match"
+            && availability_probe(inner);
+        analysis
+            .report
+            .observe_unknown(source, inner.get("model").and_then(Value::as_str), probe);
+    }
     Normalization {
         stripped_client_billing_metadata_lines: removed,
         harness: if internal { HarnessReport::internal() } else { analysis.report },
     }
+}
+
+// No-tools requests already go through normal admission. Some SDKs also
+// attach a dormant tool list to a one-message model check. Never grant an
+// exception based on a library header, message size, or a substring alone.
+fn availability_probe(request: &Value) -> bool {
+    fn plain(v: &Value) -> Option<&str> {
+        if let Some(text) = v.as_str() {
+            return Some(text);
+        }
+        let [part] = v.as_array()?.as_slice() else { return None };
+        if !matches!(part.get("type")?.as_str()?, "text" | "input_text") {
+            return None;
+        }
+        part.get("text")?.as_str()
+    }
+    fn exact(text: &str, options: &[&str]) -> bool {
+        text.len() <= 128
+            && options.iter().any(|expected| {
+                text.trim()
+                    .trim_end_matches(['.', '!', '。', '！'])
+                    .eq_ignore_ascii_case(expected)
+            })
+    }
+    let responses = request.get("input").is_some();
+    let (field, system) =
+        if responses { ("input", "instructions") } else { ("messages", "system") };
+    if request
+        .get(if responses { "messages" } else { "input" })
+        .is_some()
+        || request
+            .get(if responses { "system" } else { "instructions" })
+            .is_some()
+        || request.get("previous_response_id").is_some()
+        || request.get("conversation").is_some()
+        || request.get("prompt").is_some()
+        || request
+            .get("tool_choice")
+            .is_some_and(|v| v != "none" && v["type"] != "none")
+        || request
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_none_or(|tools| tools.len() > 8)
+    {
+        return false;
+    }
+    let Some(instruction) = request.get(system).and_then(plain) else { return false };
+    if !exact(instruction, &[
+        "You are a helpful assistant",
+        "You are an AI assistant",
+        "You are a helpful AI assistant",
+        "You are a helpful chatbot",
+        "Respond only with OK",
+        "Reply only with OK",
+        "Reply with exactly: OK",
+        "Respond with pong",
+        "Reply with pong",
+        "请只回复OK",
+        "只回复OK",
+        "你是一个有帮助的助手",
+    ]) {
+        return false;
+    }
+    let user = match request.get(field) {
+        Some(Value::String(input)) if responses => Some(input.as_str()),
+        Some(Value::Array(items)) => match items.as_slice() {
+            [item]
+                if item["role"] == "user"
+                    && item.get("type").is_none_or(|kind| kind == "message")
+                    && item.get("tool_calls").is_none() =>
+            {
+                plain(&item["content"])
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    user.is_some_and(|text| {
+        exact(text, &[
+            "ping",
+            "hi",
+            "hello",
+            "test",
+            "ok",
+            "say ok",
+            "reply with ok",
+            "reply only with ok",
+            "reply with exactly: ok",
+            "respond with ok",
+            "respond only with ok",
+            "1+1",
+            "你好",
+            "测试",
+            "请回复OK",
+            "请只回复OK",
+            "只回复OK",
+        ])
+    })
+}
+
+// Only explicit system instructions count. Never search user text, tool
+// results, developer-only messages, or nested metadata for prompt markers.
+// This runs after removal of transport-only billing lines and before lowering.
+fn system_source(request: &Value) -> Option<&'static str> {
+    fn present(content: &Value) -> bool {
+        let nonblank = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        let part = |v: &Value| nonblank(v) || v.get("text").is_some_and(nonblank);
+        content
+            .as_array()
+            .map_or_else(|| part(content), |parts| parts.iter().any(part))
+    }
+    for field in ["system", "instructions"] {
+        if request.get(field).is_some_and(present) {
+            return Some(field);
+        }
+    }
+    for (field, source) in [("messages", "messages.system"), ("input", "input.system")] {
+        if request
+            .get(field)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("role").and_then(Value::as_str) == Some("system")
+                        && item.get("type").is_none_or(|kind| kind == "message")
+                        && item.get("content").is_some_and(present)
+                })
+            })
+        {
+            return Some(source);
+        }
+    }
+    None
 }
 
 fn normalize_request(request: &mut Value, analysis: &mut harness::Analysis) -> usize {
@@ -174,11 +322,25 @@ fn clean_content(
     match content {
         Value::String(text) => {
             let removed = clean_text(text);
+            if analysis.remove_banner(text, system, false) {
+                return (removed, true);
+            }
             analysis.rewrite(text, system, None);
             (removed, removed > 0 && text.trim().is_empty())
         },
         Value::Array(parts) => {
             let mut removed = 0;
+            let owner = if system.is_some() && parts.len() > 1 {
+                analysis.template_part(parts.iter().enumerate().filter_map(|(index, part)| {
+                    if part.get("type").is_some_and(|t| t != "text" && t != "input_text") {
+                        return None;
+                    }
+                    Some((index, part.get("text")?.as_str()?))
+                }))
+            } else {
+                0
+            };
+            let mut discarded = false;
             let mut index = 0;
             parts.retain_mut(|part| {
                 let at = index;
@@ -191,11 +353,15 @@ fn clean_content(
                 }
                 let Some(Value::String(text)) = part.get_mut("text") else { return true };
                 let count = clean_text(text);
-                analysis.rewrite(text, system, Some(at));
                 removed += count;
+                if analysis.remove_banner(text, system, at < owner) {
+                    discarded = true;
+                    return false;
+                }
+                analysis.rewrite(text, system, Some(at));
                 count == 0 || !text.trim().is_empty()
             });
-            (removed, removed > 0 && parts.is_empty())
+            (removed, (discarded || removed > 0) && parts.is_empty())
         },
         _ => (0, false),
     }

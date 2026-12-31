@@ -29,6 +29,22 @@
   stable, and a focused health or real gateway request succeeds. A transient
   connection refusal during restart is not the final result.
 
+## Request admission
+
+Set `LLM_ACCESS_BLOCK_UNKNOWN_HARNESS_WITH_SYSTEM=1` on the primary API and
+each managed ingress to enforce the temporary unknown-client policy. Unset
+or `0` keeps observation only. A malformed value enables the restriction.
+The [Usage record](usage-request-records.md#client-harnesses) distinguishes
+admission from client detection. This switch has no effect on existing bans.
+
+Set `LLM_ACCESS_KIRO_ACCOUNT_MAX_RPM=10` on the single Kiro dispatch owner
+to cap each routing identity in a rolling 60-second window. Model requests,
+review calls, classifier calls, retries and follow-up sends reserve from the
+same window. Lower limits still apply. The counter is process-local. Drain
+the previous dispatch owner before switching and avoid overlapping starts
+across restarts. Unset or `0` keeps the configured per-route limits. An
+invalid value blocks Kiro dispatch.
+
 ## Optional Kiro services
 
 Enable `LLM_ACCESS_KIRO_CATALOG_ROTATION=1` on the primary API with

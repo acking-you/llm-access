@@ -545,6 +545,37 @@ mod tests {
     }
 
     #[test]
+    fn ten_starts_across_concurrent_route_limits_share_the_full_minute() {
+        let limiter = RpmLimiter::with_scope_ceiling("kiro:", 10);
+        let now = Instant::now();
+        let threads = (0..32)
+            .map(|i| {
+                let caller = limiter.clone();
+                thread::spawn(move || {
+                    let per_route = [10, 20, 60, 100][i % 4];
+                    caller
+                        .try_reserve("kiro:one", per_route, now)
+                        .map(|s| s.commit_at(now))
+                        .is_ok()
+                })
+            })
+            .collect::<Vec<_>>();
+        let accepted = threads
+            .into_iter()
+            .map(|t| t.join().expect("caller"))
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(accepted, 10);
+        assert!(limiter
+            .try_reserve("kiro:one", 60, now + Duration::from_millis(59_999))
+            .is_err());
+        assert!(limiter.try_reserve("kiro:two", 60, now).is_ok());
+        assert!(limiter
+            .try_reserve("kiro:one", 60, now + RPM_WINDOW)
+            .is_ok());
+    }
+
+    #[test]
     fn concurrent_callers_cannot_overrun_the_limit() {
         let limiter = Arc::new(RpmLimiter::default());
         let now = Instant::now();

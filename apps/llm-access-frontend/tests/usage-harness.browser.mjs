@@ -20,11 +20,15 @@ const known = ["codex", "claude-code", "unknown", "opencode", "omp", "pi", "dsh"
 function request(id, index, group) {
   const harness = { id, reason: id === "unknown" ? "no_match" : "tool_signature", tool_count: group?.tool_count ?? 14,
     signature: group?.signature ?? "b9b91bf685e4cdd714bf1c43" };
-  if (id === "codex") Object.assign(harness, { base_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810,
+  if (id === "codex") Object.assign(harness, { base_blocks: 1, identity_blocks: 1, developer_blocks: 1, skill_blocks: 1, bytes_before: 18957, bytes_after: 2810,
     reason: "tool_shape", shape: {candidate:"codex",matched:5,strong:2,considered:8,runner_up:1} });
+  const blocked = id === "unknown" && index !== 7;
+  if (id === "unknown") harness.unknown_policy = blocked
+    ? { source: "system", blocked: true }
+    : { source: "instructions", blocked: false, availability_probe: true };
   if (["no_tools", "internal", "unavailable"].includes(id)) Object.assign(harness, { tool_count: 0, signature: null });
   const endpoint = index % 2 ? "/v1/messages" : "/v1/responses";
-  const status_code = index === 4 ? 429 : 200;
+  const status_code = blocked ? 403 : index === 4 ? 429 : 200;
   return {
     id: "usage-sample-" + String(index + 1).padStart(3, "0"), key_name: index % 2 ? "开发环境" : "应用服务",
     account_name: index === 1 ? "a-long-nonprivate-fixture-account" : "team-" + (index % 5 + 1),
@@ -37,6 +41,12 @@ function request(id, index, group) {
     quota_failover_count: index === 1 ? 2 : 0,
     status_code, input_uncached_tokens: 652, input_cached_tokens: 119321, output_tokens: 924,
     billable_tokens: 4897, credit_usage: 1.32,
+    ...(blocked ? {
+      usage_missing: true, credit_usage_missing: true, account_name: null,
+      input_uncached_tokens: 0, input_cached_tokens: 0, output_tokens: 0, billable_tokens: 0,
+      credit_usage: 0, latency_ms: 3, first_sse_write_ms: null, stream_completed_cleanly: null,
+      stream_finish_ms: null, final_event_type: null, bytes_streamed: 0, error_class: "unknown_harness_with_system",
+    } : {}),
     routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : {
       harness,
       ...(id === "codex" ? { protocol_attempts: [{
@@ -148,6 +158,7 @@ try {
     await detail.locator('.harness-compare[data-impact="less"]').waitFor();
     assert.match(await detail.locator(".harness-compare-title").textContent(), /−.*85\.2%/);
     assert.match(await detail.textContent(), /Skill/);
+    assert.match(await detail.textContent(), /已清理 1 处独立的客户端身份声明/);
     assert.match(await detail.getByLabel("工具参数匹配").textContent(), /直接声明的工具命中 5 \/ 8.*强匹配 2.*其他客户端最多命中 1/);
     await shot("optimized", detail.locator("xpath=ancestor::aside"));
     const receipt = page.getByText("模型不同 · 上游回报 claude-sonnet-5.6");
@@ -164,6 +175,8 @@ try {
     assert.equal(await overview.locator("li").count(), 6);
     await overview.getByText("代表请求").first().click();
     await detail.getByText(/不套用客户端优化/).waitFor();
+    assert.match(await detail.textContent(), /未调用上游，未封禁会话/);
+    assert.doesNotMatch(await detail.locator("xpath=ancestor::aside").textContent(), /加载完整报文|Token usage 缺失|Credit 缺失/);
     assert.match(await detail.textContent(), new RegExp(sig));
     await shot("example", detail.locator("xpath=ancestor::aside"));
     await detail.getByRole("button", { name: "筛选同类请求" }).click();

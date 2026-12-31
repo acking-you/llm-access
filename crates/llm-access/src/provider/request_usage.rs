@@ -363,6 +363,18 @@ impl RequestUsage {
             ),
             ..Default::default()
         };
+        if let Some(policy) = self
+            .instruction_normalization
+            .get()
+            .and_then(|(_, report, _, _)| report.harness.unknown_policy.as_ref())
+            .filter(|policy| policy.blocked && status == StatusCode::FORBIDDEN)
+        {
+            event.error_class = Some(crate::harness_gate::CODE.into());
+            event.error_message = Some(crate::harness_gate::MESSAGE.into());
+            event.model.clone_from(&policy.model);
+            event.usage_missing = true;
+            event.credit_usage_missing = true;
+        }
         self.receipts.annotate(&mut event);
         if self.admission_error.get().is_some() {
             // The audit already owns a producer lease, so detached audit work

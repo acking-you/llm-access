@@ -33,6 +33,10 @@ pub struct HarnessReport {
     /// candidate is never authorization to rewrite a prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Evidence>,
+    /// Present only for an inspected, unknown catalog. A missing receipt on
+    /// historical requests says nothing about the presence of a system prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unknown_policy: Option<UnknownPolicy>,
     /// Optional, unauthenticated client or SDK evidence for operators only.
     /// Independent of the tool decision, filtering, and rewrite permission.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -51,6 +55,9 @@ pub struct HarnessReport {
     pub signature: Option<String>,
     /// First system slots replaced (zero or one).
     pub base_blocks: usize,
+    /// Standalone client introductions removed outside the template.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub identity_blocks: usize,
     /// Legacy counter for auxiliary slots. Developer instructions stay intact.
     pub developer_blocks: usize,
     /// Changed slots containing skill catalogs (can overlap the other counts).
@@ -61,18 +68,24 @@ pub struct HarnessReport {
     pub bytes_after: usize,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 impl Default for HarnessReport {
     fn default() -> Self {
         Self {
             id: "unavailable",
             reason: "not_inspected",
             shape: None,
+            unknown_policy: None,
             client: None,
             rewrite: None,
             retained: None,
             tool_count: 0,
             signature: None,
             base_blocks: 0,
+            identity_blocks: 0,
             developer_blocks: 0,
             skill_blocks: 0,
             bytes_before: 0,
@@ -81,7 +94,54 @@ impl Default for HarnessReport {
     }
 }
 
+/// A compact, request-local decision. Never persist instruction text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnknownPolicy {
+    /// First nonempty system location on the original protocol, if any.
+    pub source: Option<&'static str>,
+    /// Set by the authenticated gateway only when it actually denies the
+    /// request.
+    pub blocked: bool,
+    /// A constrained availability check can continue to normal evaluation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub availability_probe: bool,
+    /// Keep the original model for the terminal event without duplicating it
+    /// in diagnostics or retaining the rejected body.
+    #[serde(skip)]
+    pub model: Option<String>,
+}
+
 impl HarnessReport {
+    /// Record the presence of system instructions independently of identity.
+    pub fn observe_unknown(
+        &mut self,
+        source: Option<&'static str>,
+        model: Option<&str>,
+        availability_probe: bool,
+    ) {
+        if self.id == "unknown" {
+            self.unknown_policy = Some(UnknownPolicy {
+                source,
+                blocked: false,
+                availability_probe,
+                model: model.filter(|m| prompt::safe_model(m)).map(str::to_owned),
+            });
+        }
+    }
+
+    /// Enforce a policy only for the unknown category. A client hint never
+    /// authorizes an exception and a policy miss does not bypass moderation.
+    pub fn block_unknown_with_system(&mut self, enabled: bool) -> bool {
+        if let Some(policy) = &mut self.unknown_policy {
+            policy.blocked = enabled
+                && self.id == "unknown"
+                && policy.source.is_some()
+                && !policy.availability_probe;
+            return policy.blocked;
+        }
+        false
+    }
+
     /// A trusted service-to-service hop does not identify a client.
     pub fn internal() -> Self {
         Self {
@@ -154,6 +214,69 @@ impl Analysis {
         result
     }
 
+    /// Look ahead through standalone introductions only. If a project block
+    /// comes next, the last introduction must carry the template itself.
+    pub fn template_part<'a>(&self, parts: impl Iterator<Item = (usize, &'a str)>) -> usize {
+        if self.primary_seen || self.model.is_none() {
+            return 0;
+        }
+        let mut remaining = self.remaining;
+        let mut owner = 0;
+        for (at, text) in parts {
+            let Some(left) = remaining.checked_sub(text.len()) else { break };
+            remaining = left;
+            let mut lines = text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("x-anthropic-billing-header:"));
+            let Some(first) = lines.next() else { continue };
+            if !prompt::has_base(first) {
+                break;
+            }
+            owner = at;
+            if !prompt::identity_banner(first) || lines.next().is_some() {
+                break;
+            }
+        }
+        owner
+    }
+
+    /// Remove only a known standalone introduction when a following part
+    /// can own the template. Preserve the original index for Usage previews.
+    pub fn remove_banner(
+        &mut self,
+        text: &mut String,
+        slot: Option<SystemSlot>,
+        following: bool,
+    ) -> bool {
+        if slot.is_none()
+            || self.model.is_none()
+            || text.len() > self.remaining
+            || (!self.primary_seen && !following)
+        {
+            return false;
+        }
+        let trimmed = text.trim_start();
+        let first = trimmed.lines().next().unwrap_or_default();
+        if !prompt::identity_banner(first.trim()) {
+            return false;
+        }
+        let whole = text.trim() == first.trim();
+        if !whole && !self.primary_seen {
+            return false;
+        }
+        let stop = if whole {
+            text.len()
+        } else {
+            text.len() - trimmed.len() + trimmed.find('\n').map_or(trimmed.len(), |n| n + 1)
+        };
+        self.remaining -= text.len();
+        self.report.identity_blocks += 1;
+        self.report.bytes_before += stop;
+        text.drain(..stop);
+        whole
+    }
+
     /// Visit text in wire order. Only a leading system slot is eligible for
     /// the fixed template. Never promote a developer slot, tool result or
     /// later system update into that position.
@@ -173,16 +296,11 @@ impl Analysis {
         if raw.is_empty() {
             return;
         }
-        // A separate identity banner in Messages is transport metadata. It
-        // does not identify the client or consume the substantive slot.
-        if known == DetectedHarness::ClaudeCode && prompt::identity_banner(raw) {
-            return;
-        }
         self.primary_seen = true;
         let before = raw.len();
         let outer_whitespace = text.len() - before;
         self.report.retained = Some(if self.model.is_some() { "preserved" } else { "no_model" });
-        let edit = prompt::apply(text, known, self.model.take(), slot, part);
+        let edit = prompt::apply(text, known, self.model.as_deref(), slot, part);
         if edit.base.is_none() && !edit.skills {
             return;
         }
@@ -192,8 +310,8 @@ impl Analysis {
             self.report.rewrite = edit.base;
         }
         self.report.skill_blocks = usize::from(edit.skills);
-        self.report.bytes_before = before;
-        self.report.bytes_after = text.len() - outer_whitespace;
+        self.report.bytes_before += before;
+        self.report.bytes_after += text.len() - outer_whitespace;
     }
 }
 

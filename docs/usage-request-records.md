@@ -117,6 +117,10 @@ The gateway records the requested model from the original request before
 mapping or fallback. Invalid or missing model names disable base replacement.
 The template names that requested model and gives short instructions about
 tasks, project rules, permissions, available tools and verification.
+Version 2 gives all six profiles the same generic assistant role. The V1
+renderer remains available for historical detail views. `identity_blocks`
+counts exact, standalone client introductions removed from leading system
+content. Project references and client hints remain distinct from the role.
 
 - The eligible slot is top-level `system`, Responses `instructions` or a
   leading system message in `messages` or `input`. An envelope uses the
@@ -160,7 +164,20 @@ request payload is collected or fetched solely for this feature.
 | `legacy` | The stored record predates attribution or has no client metadata |
 
 An unknown client is highlighted in the console and gets no client-specific
-rewrite. The classifier inspects at most 1,024 tools, with a 2 MiB traversal
+rewrite. Its `unknown_policy` records a source (`system`, `instructions`,
+`messages.system` or `input.system`) when present, the `blocked` decision and
+an optional `availability_probe` flag. Old records lack this decision.
+When the [admission switch](operations.md#request-admission) is enabled,
+unknown catalogs with nonempty system instructions receive HTTP 403
+(`unknown_harness_with_system`) before any upstream call. This never creates
+a session ban. The denial receipt omits the body. Developer-only and user
+content do not count as system instructions. Requests without tools keep
+their own category. A single short availability question with an exact
+neutral instruction, no history, no forced tool call and up to eight
+unmatched tools can still enter normal admission. A client header alone
+never grants this exception. Authentication and all other checks still apply.
+
+The classifier inspects at most 1,024 tools, with a 2 MiB traversal
 budget for declarations and a 512 KiB budget for instruction processing.
 An opaque signature groups requests with the same tool names, custom-tool
 flags and top-level parameter names regardless of ordering. The 24 lowercase

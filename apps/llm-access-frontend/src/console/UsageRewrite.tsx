@@ -9,6 +9,8 @@ function delta(info: HarnessInfo) {
 }
 
 function phase(info: HarnessInfo) {
+  if (info.decision) return info.decision.label;
+  if (info.rewrite?.version === 2) return "统一身份";
   if (info.rewrite) return "首块替换";
   if (info.changed) return info.skills && !info.base ? "Skill 精简" : "指令精简";
   if (info.id === "legacy") return "无改写记录";
@@ -21,7 +23,7 @@ export function HarnessSummary({info}: {info: HarnessInfo}) {
   const label = other?.name && other.name !== info.label ? other.name : "";
   const source = label ? `自报 ${label}` : !info.mark ? other?.library : other?.host;
   return (
-    <span className="harness-summary" data-impact={info.changed ? (info.saved ? "less" : "changed") : "none"}
+    <span className="harness-summary" data-impact={info.decision?.blocked ? "blocked" : info.changed ? (info.saved ? "less" : "changed") : "none"}
       title={info.changed ? `${formatBytes(info.before)} → ${formatBytes(info.after)}` : info.retained || info.reason}>
       {info.changed && <Replace size={12} aria-hidden />}
       <span>{phase(info)}{info.changed && ` ${delta(info)}`}</span>
@@ -37,7 +39,7 @@ function TemplatePreview({detail, receipt}: {detail: JsonObject; receipt: NonNul
   const [expanded, setExpanded] = useState(false);
   const before = useMemo(() => expanded ? originalSlot(detail, receipt.path) : undefined,
     [expanded, detail, receipt.path]);
-  const range = useMemo(() => before && receipt.version === 1 ? replacedSpan(before, receipt.before) : undefined,
+  const range = useMemo(() => before && (receipt.version === 1 || receipt.version === 2) ? replacedSpan(before, receipt.before) : undefined,
     [before, receipt.before, receipt.version]);
   const inserted = typeof detail.harness_prompt === "string" && detail.harness_prompt.length <= 1024 ?
     detail.harness_prompt : "";
@@ -95,7 +97,7 @@ export function UsageRewrite({info, detail}: {info: HarnessInfo; detail: JsonObj
         </div>
         {rewrite && <TemplatePreview detail={detail} receipt={rewrite} />}
         {rewrite && <div className="harness-policy"><ShieldCheck size={14} aria-hidden />
-          <span>首个系统块 <ArrowRight size={12} aria-hidden /> 固定模板。首块中无标记的追加文字一并替换，保留已标记的项目指令、后续系统块和 developer 指令。</span>
+          <span>首个系统块 <ArrowRight size={12} aria-hidden /> 固定模板。首块中无标记的追加文字一并替换。保留已标记的项目指令、后续指令和 developer 内容。</span>
         </div>}
       </div> : info.mark && <p className="harness-unchanged">{info.retained || "没有改写记录"}</p>}
     </>

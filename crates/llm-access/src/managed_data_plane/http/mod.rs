@@ -76,12 +76,12 @@ pub fn router_with_protocol(
 ) -> Router {
     let admin = admin.layer(from_fn_with_state(state.clone(), refresh_after_admin_mutation));
     protocol
-        .layer(from_fn_with_state((state, registry), shared_policy_gate))
+        .layer(from_fn_with_state((state, registry, crate::harness_gate::enabled()), shared_policy_gate))
         .merge(admin)
 }
 
 async fn shared_policy_gate(
-    State((state, registry)): State<(AppState, Arc<dyn ProviderRegistry>)>,
+    State((state, registry, block_unknown)): State<(AppState, Arc<dyn ProviderRegistry>, bool)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -386,7 +386,7 @@ async fn shared_policy_gate(
     );
 
     let (mut request, context) =
-        match prepare_request(&state, registry.as_ref(), key, context, request, internal).await {
+        match prepare_request(&state, registry.as_ref(), key, context, request, internal, block_unknown).await {
             Ok(prepared) => prepared,
             Err(error) => return error,
         };
@@ -581,6 +581,7 @@ async fn prepare_request(
     context: ManagedRequestContext,
     request: Request,
     internal: bool,
+    block_unknown: bool,
 ) -> Result<(Request, ManagedRequestContext), Response> {
     let mut context = context;
     let client = if internal { None } else { client_hint(request.headers()) };
@@ -634,6 +635,11 @@ async fn prepare_request(
         .client_instruction_normalization
         .harness
         .client = client;
+    let harness_blocked = context
+        .request_metadata
+        .client_instruction_normalization
+        .harness
+        .block_unknown_with_system(block_unknown);
     // Match the protocol's explicit identity before its key-scoped registry hash.
     let session_id = session_id_from_headers(&headers).or_else(|| {
         (path.starts_with("/v1/responses"))
@@ -646,10 +652,10 @@ async fn prepare_request(
         .request_metadata
         .phase_ms
         .insert("request_json_parse".to_string(), json_parse_ms);
-    if path != "/v1/decisions" {
+    if !harness_blocked && path != "/v1/decisions" {
         context.request_metadata.last_message_content = last_user_message_content(&value);
     }
-    if context.request_metadata.full_request_logging_enabled {
+    if !harness_blocked && context.request_metadata.full_request_logging_enabled {
         let body_json = llm_access_core::usage::UsageBody::from_bytes(bytes.clone());
         context.request_metadata.client_request_body_json = Some(body_json.clone());
         context.request_metadata.full_request_json = Some(body_json);
@@ -671,73 +677,75 @@ async fn prepare_request(
         .unwrap_or_default();
     let moderation_started_at = Instant::now();
     if context.request_metadata.moderation_fallback.is_none() {
-        let screening = screen_key_moderation(
-            context.route.moderation_enabled,
-            &state.moderation,
-            ModerationRequest {
-                provider: if state.admin.scope() == crate::AccountScope::Opencode {
-                    "opencode"
-                } else {
-                    "cursor"
-                },
-                key: &key,
-                session_id: session_id.as_deref(),
-                endpoint: &path,
-                model,
-                headers: &headers,
-                body: &bytes,
-                client_ip: &context.request_metadata.client_ip,
-            },
-            || llm_access_core::moderation::recent::request(&value),
-        );
-        let mut audit = screening.audit(context.route.moderation_enabled, &state.moderation);
-        let denial = match screening {
-            ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
-            ModerationScreening::ExistingBlock {
-                review_id,
-            } => Some(ManagedGatewayError::permission(moderation_blocked_message(&review_id))),
-            ModerationScreening::Review(hit) => {
-                use crate::provider::managed_review::{check, Verdict};
-                let review_id = hit.review_id.clone();
-                let owner = context
-                    .request_metadata
-                    .usage_event_id
-                    .get_or_insert_with(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
-                match check(
-                    &state.review_directory,
-                    &state.moderation,
-                    &key.key_id,
-                    owner,
-                    *hit,
-                    &bytes,
-                    &mut audit,
-                )
-                .await
-                {
-                    Verdict::Allow => None,
-                    Verdict::Block => Some(ManagedGatewayError::permission(
-                        moderation_blocked_message(&review_id),
-                    )),
-                    Verdict::RequestOnly => Some(ManagedGatewayError::permission(
-                        crate::moderation::moderation_request_denied_message(&review_id),
-                    )),
-                    Verdict::Unavailable => {
-                        Some(ManagedGatewayError::unavailable("Content review unavailable"))
+        let (mut audit, denial) = if harness_blocked {
+            (serde_json::json!({}), Some(ManagedGatewayError::permission(crate::harness_gate::MESSAGE)))
+        } else {
+            let screening = screen_key_moderation(
+                context.route.moderation_enabled,
+                &state.moderation,
+                ModerationRequest {
+                    provider: if state.admin.scope() == crate::AccountScope::Opencode {
+                        "opencode"
+                    } else {
+                        "cursor"
                     },
-                }
-            },
+                    key: &key,
+                    session_id: session_id.as_deref(),
+                    endpoint: &path,
+                    model,
+                    headers: &headers,
+                    body: &bytes,
+                    client_ip: &context.request_metadata.client_ip,
+                },
+                || llm_access_core::moderation::recent::request(&value),
+            );
+            let mut audit = screening.audit(context.route.moderation_enabled, &state.moderation);
+            let denial = match screening {
+                ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
+                ModerationScreening::ExistingBlock {
+                    review_id,
+                } => Some(ManagedGatewayError::permission(moderation_blocked_message(&review_id))),
+                ModerationScreening::Review(hit) => {
+                    use crate::provider::managed_review::{check, Verdict};
+                    let review_id = hit.review_id.clone();
+                    let owner = context
+                        .request_metadata
+                        .usage_event_id
+                        .get_or_insert_with(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
+                    match check(
+                        &state.review_directory,
+                        &state.moderation,
+                        &key.key_id,
+                        owner,
+                        *hit,
+                        &bytes,
+                        &mut audit,
+                    )
+                    .await
+                    {
+                        Verdict::Allow => None,
+                        Verdict::Block => Some(ManagedGatewayError::permission(
+                            moderation_blocked_message(&review_id),
+                        )),
+                        Verdict::RequestOnly => Some(ManagedGatewayError::permission(
+                            crate::moderation::moderation_request_denied_message(&review_id),
+                        )),
+                        Verdict::Unavailable => {
+                            Some(ManagedGatewayError::unavailable("Content review unavailable"))
+                        },
+                    }
+                },
+            };
+            context.request_metadata.phase_ms.insert("moderation".into(), elapsed_ms(moderation_started_at));
+            (audit, denial)
         };
-        context
-            .request_metadata
-            .phase_ms
-            .insert("moderation".into(), elapsed_ms(moderation_started_at));
         if let Some(error) = denial {
             let meta = &mut context.request_metadata;
             let id = meta
                 .usage_event_id
                 .take()
                 .unwrap_or_else(|| format!("llm-usage-{}", uuid::Uuid::new_v4()));
-            let blocked = error.status == axum::http::StatusCode::FORBIDDEN;
+            let blocked = !harness_blocked && error.status == axum::http::StatusCode::FORBIDDEN;
             super::journal_bridge::annotate_client(
                 &mut audit,
                 &meta.client_instruction_normalization,
@@ -756,7 +764,10 @@ async fn prepare_request(
                 },
                 key_id: key.key_id.clone(),
                 key_name: key.key_name.clone(),
-                model: Some(model.to_owned()),
+                model: if harness_blocked {
+                    meta.client_instruction_normalization.harness.unknown_policy.as_ref()
+                        .and_then(|p| p.model.clone())
+                } else { Some(model.to_owned()) },
                 request_method: parts.method.to_string(),
                 request_url: meta.request_url.clone(),
                 endpoint: path.clone(),
@@ -768,7 +779,7 @@ async fn prepare_request(
                 routing_diagnostics_json: Some(audit.to_string()),
                 status_code: i64::from(error.status.as_u16()),
                 error_class: Some(
-                    if blocked { "moderation_blocked" } else { "review_unavailable" }.into(),
+                    if harness_blocked { crate::harness_gate::CODE } else if blocked { "moderation_blocked" } else { "review_unavailable" }.into(),
                 ),
                 error_message: Some(error.message.clone()),
                 session_blocked: blocked && audit["content_review"]["review_block_scope"] != "request",
@@ -782,9 +793,12 @@ async fn prepare_request(
                 .enqueue_reserved(vec![event], meta.usage_reservation.take())
                 .await
             {
-                tracing::error!(%failure,usage_id=%id,"failed to persist managed review rejection");
+                tracing::error!(%failure,usage_id=%id,"failed to persist managed ingress rejection");
             }
-            return Err(crate::provider::request_usage::attach(error.into_response(), id).await);
+            let response = if harness_blocked {
+                crate::harness_gate::denial(path.starts_with("/v1/responses"))
+            } else { error.into_response() };
+            return Err(crate::provider::request_usage::attach(response, id).await);
         }
         context.request_metadata.content_review = Some(audit);
     }

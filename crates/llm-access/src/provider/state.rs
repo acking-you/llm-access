@@ -155,6 +155,7 @@ impl ProviderState {
     ) -> Self {
         let gc_wheel = llm_access_support::gc::GcWheel::new();
         Self {
+            block_unknown_with_system: crate::harness_gate::enabled(),
             control_store,
             route_store,
             geoip,

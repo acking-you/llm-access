@@ -236,6 +236,7 @@ impl StructuredReviewKind {
 /// Shared provider request state.
 #[derive(Clone)]
 pub struct ProviderState {
+    block_unknown_with_system: bool,
     control_store: Arc<dyn ControlStore>,
     route_store: Arc<dyn ProviderRouteStore>,
     geoip: GeoIpResolver,

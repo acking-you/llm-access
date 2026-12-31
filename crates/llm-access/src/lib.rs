@@ -15,6 +15,7 @@ pub use llm_access_admission::global_request_limiter;
 use llm_access_geoip as geoip;
 #[cfg(feature = "cursor-providers")]
 pub mod grok_reset_credit;
+mod harness_gate;
 /// Local Kiro endpoints.
 pub mod kiro;
 mod kiro_cache_snapshot;

@@ -19,6 +19,104 @@ fn declared(name: &str, keys: &str) -> Value {
 }
 
 #[test]
+fn unknown_policy_uses_real_system_slots_only_and_never_classifies_internal_calls() {
+    let catalog = json!([declared("fixture_private", "height")]);
+    for (mut request, source) in [
+        (json!({"system":" \n real system"}), Some("system")),
+        (json!({"instructions":[{"type":"input_text","text":"a"}]}), Some("instructions")),
+        (
+            json!({"messages":[{"role":"user","content":"a"},{"role":"system","content":[{"type":"text","text":"b"}]}]}),
+            Some("messages.system"),
+        ),
+        (json!({"input":[{"type":"message","role":"system","content":"a"}]}), Some("input.system")),
+        (
+            json!({"type":"response.create","response":{"tools":[{"name":"exec_command"}]},"system":"outer"}),
+            Some("system"),
+        ),
+        (json!({"system":"x-anthropic-billing-header: cc_version=1; cch=test;"}), None),
+        (json!({"system":[" ",{"type":"text","text":"\n  "}],"instructions":null}), None),
+        (
+            json!({"input":[{"type":"function_call_output","output":"system"}],
+           "messages":[{"role":"user","content":"system: foo"},{"role":"developer","content":"project"}]}),
+            None,
+        ),
+    ] {
+        request["tools"] = catalog.clone();
+        request["model"] = json!("original-model");
+        let mut report = normalize(&mut request).harness;
+        assert_eq!(report.id, "unknown");
+        let policy = report.unknown_policy.as_ref().expect("unknown policy");
+        assert_eq!(policy.source, source);
+        assert_eq!(policy.model.as_deref(), Some("original-model"));
+        assert!(!report.block_unknown_with_system(false));
+        assert_eq!(report.block_unknown_with_system(true), source.is_some());
+        let diagnostic = json!(report).to_string();
+        for secret in ["original-model", "fixture_private", "real system"] {
+            assert!(!diagnostic.contains(secret));
+        }
+        let mut internal = normalize_internal(&mut request).harness;
+        assert_eq!(internal.id, "internal");
+        assert!(!internal.block_unknown_with_system(true));
+    }
+    for tools in [json!([]), json!([{"name":"exec_command"}])] {
+        let mut report = normalize(&mut json!({"system":"real","tools":tools})).harness;
+        assert!(!report.block_unknown_with_system(true));
+        assert!(report.unknown_policy.is_none());
+    }
+    let mut frame =
+        json!({"type":"session.update","session":{"tools":catalog,"instructions":"follow"}});
+    assert!(normalize(&mut frame)
+        .harness
+        .block_unknown_with_system(true));
+}
+
+#[test]
+fn direct_health_checks_are_distinct_from_client_identity_prologues() {
+    for responses in [false, true] {
+        let mut body = if responses {
+            json!({"instructions":"You are a helpful assistant.","input":"Reply with exactly: OK",
+                "tools":[{"type":"function","name":"fixture"}]})
+        } else {
+            json!({"system":[{"type":"text","text":"Respond only with OK."}],
+                "messages":[{"role":"user","content":"Hi!"}],"tools":[{"name":"fixture"}]})
+        };
+        body["model"] = json!("test-model");
+        let original = body.clone();
+        let mut report = normalize(&mut body).harness;
+        assert!(!report.block_unknown_with_system(true));
+        assert!(
+            report
+                .unknown_policy
+                .as_ref()
+                .expect("checked")
+                .availability_probe
+        );
+        assert_eq!(body, original);
+        for (key, value) in [
+            ("tool_choice", json!("required")),
+            ("previous_response_id", json!("prior")),
+            (
+                if responses { "input" } else { "messages" },
+                json!([{"role":"user","content":"ping, do something else"}]),
+            ),
+            (
+                if responses { "instructions" } else { "system" },
+                json!("You are Example Agent. Respond only with OK."),
+            ),
+        ] {
+            let mut changed = original.clone();
+            changed[key] = value;
+            assert!(
+                normalize(&mut changed)
+                    .harness
+                    .block_unknown_with_system(true),
+                "{key}"
+            );
+        }
+    }
+}
+
+#[test]
 fn parameter_evidence_works_without_product_or_prompt_hints_across_wire_dialects() {
     for (id, declarations) in [
         ("pi", [("read", "path offset limit"), ("write", "path content"), ("edit", "path edits")]),
@@ -446,6 +544,19 @@ fn changes_to_built_in_openings_do_not_affect_the_common_template_or_project_tai
         assert_eq!(report.harness.reason, "tool_signature", "{contract}");
         assert!(report.changed(), "{contract}");
         let short=super::preview(&json!({"harness":report.harness}).to_string()).expect("template");
+        assert_eq!(short, llm_access_harness::render_template(2,"original-model").expect("common role"));
+        assert!(short.contains("You are an AI assistant."));
+        let mut split = json!({"model":"original-model","tools":original["tools"],
+            "system":[{"type":"text","text":opening},{"type":"text","text":"Built-in body"},
+                {"type":"text","text":format!("{opening}\nKeep the user's custom rule.")}],
+            "messages":[{"role":"developer","content":opening},{"role":"user","content":opening}]});
+        let report = normalize(&mut split);
+        assert_eq!(report.harness.identity_blocks,2,"{contract}");
+        assert_eq!(split["system"],json!([{"type":"text","text":short},
+            {"type":"text","text":"Keep the user's custom rule."}]),"{contract}");
+        assert_eq!(split["messages"][0]["content"],opening);
+        assert_eq!(split["messages"][1]["content"],opening);
+        assert!(!normalize(&mut split).changed());
         assert_eq!(value["system"], format!("{short}{tail}"),"{contract}");
         assert_eq!(value["messages"],original["messages"]);
         assert_eq!(value["tools"],original["tools"]);
@@ -565,13 +676,13 @@ fn the_original_model_controls_only_the_first_system_slot_and_preview() {
     let mut receipt = json!({"harness":result.harness,"effective_model":"grok-4.7"});
     assert_eq!(receipt["harness"]["rewrite"]["path"], "/system/2/text");
     assert_eq!(receipt["harness"]["rewrite"]["model"], client);
-    let template = super::preview(&receipt.to_string()).expect("v1");
+    let template = super::preview(&receipt.to_string()).expect("v2");
     assert!(template.contains(client));
     assert!(!template.contains("grok"));
-    assert_eq!(request["system"][0]["text"], banner);
-    assert_eq!(request["system"][1]["text"], format!("{template}{project}"));
-    assert_eq!(request["system"][1]["cache_control"], original["system"][2]["cache_control"]);
-    assert_eq!(request["system"][2], original["system"][3]);
+    assert_eq!(receipt["harness"]["identity_blocks"], 1);
+    assert_eq!(request["system"][0]["text"], format!("{template}{project}"));
+    assert_eq!(request["system"][0]["cache_control"], original["system"][2]["cache_control"]);
+    assert_eq!(request["system"][1], original["system"][3]);
     for key in ["messages", "model", "tools"] {
         assert_eq!(request[key], original[key]);
     }
@@ -580,9 +691,41 @@ fn the_original_model_controls_only_the_first_system_slot_and_preview() {
         assert!(!serialized.contains(removed));
     }
     assert!(!normalize(&mut request).changed());
-    receipt["harness"]["rewrite"]["version"] = json!(2);
+    let legacy = llm_access_harness::render_template(1, client).expect("v1");
+    assert!(!legacy.contains("You are an AI assistant."));
+    receipt["harness"]["rewrite"]["version"] = json!(1);
+    receipt["harness"]["rewrite"]["after"] = json!(legacy.len());
+    assert_eq!(super::preview(&receipt.to_string()), Some(legacy));
+    receipt["harness"]["rewrite"]["version"] = json!(3);
     assert!(super::preview(&receipt.to_string()).is_none());
     assert!(super::preview("{}").is_none());
+}
+
+#[test]
+fn standalone_introductions_never_displace_a_protected_project_block() {
+    let project = "# Project rules\nUse OpenCode and OMP in the migration tests.";
+    let mut value = json!({
+        "model":"requested-model","tools":[{"name":"exec_command"}],
+        "system":[{"type":"text","text":"You are OMP."},{"type":"text","text":project},
+            {"type":"text","text":"\r\n  You are OpenCode.\r\nRetain this instruction."}],
+        "messages":[{"role":"developer","content":"You are OpenCode."},
+            {"role":"user","content":"You are OMP."}]
+    });
+    let original = value.clone();
+    let result = normalize(&mut value);
+    assert_eq!(result.harness.identity_blocks, 1);
+    assert_eq!(result.harness.base_blocks, 1);
+    assert_eq!(
+        value["system"][0]["text"],
+        llm_access_harness::render_template(2, "requested-model").expect("valid model")
+    );
+    assert_eq!(value["system"][1]["text"], project);
+    assert_eq!(value["system"][2]["text"], "Retain this instruction.");
+    assert_eq!(value["messages"], original["messages"]);
+    assert!(!normalize(&mut value).changed());
+    let mut missing = original;
+    missing["model"] = json!(null);
+    assert!(!normalize(&mut missing).changed());
 }
 
 #[test]

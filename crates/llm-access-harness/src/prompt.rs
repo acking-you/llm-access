@@ -48,7 +48,7 @@ pub struct Rewrite {
     after: usize,
 }
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 pub(super) fn safe_model(model: &str) -> bool {
     !model.is_empty()
@@ -61,24 +61,48 @@ pub(super) fn safe_model(model: &str) -> bool {
 /// Reconstruct an immutable version of the text actually inserted on ingress.
 /// Unknown versions have no preview. Never substitute the mapped model.
 pub fn render_template(version: u8, model: &str) -> Option<String> {
-    if version != 1 || !safe_model(model) {
+    if !safe_model(model) {
         return None;
     }
+    let role = match version {
+        1 => "",
+        2 => "You are an AI assistant. ",
+        _ => return None,
+    };
     Some(format!(
-        "Requested model: {model}\nFollow the user's task, developer instructions and project \
+        "Requested model: {model}\n{role}Follow the user's task, developer instructions and project \
          rules. Respect permissions and privacy. Use only available tools. Verify results and \
          state limitations."
     ))
 }
 
+// Standalone client introductions can precede the substantive system block.
+// Exact line matches only. A mention in a project rule or user text is not
+// an identity banner and must not be changed.
 pub(super) fn identity_banner(text: &str) -> bool {
-    matches!(
-        text,
-        "You are Claude Code, Anthropic's official CLI for Claude."
-            | "You are Claude Code, Anthropic's official CLI for Claude, running within the \
-               Claude Agent SDK."
-            | "You are a Claude agent, built on Anthropic's Claude Agent SDK."
-    )
+    const BANNERS: &[&str] = &[
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude \
+         Agent SDK.",
+        "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "You are Codex, a coding agent based on GPT-5.",
+        "You are Codex, an agent based on GPT-6.",
+        "You are opencode, an interactive CLI agent specializing in software engineering tasks.",
+        "You are omp's trusted coding assistant.",
+        "You are a coding assistant running inside pi, a coding agent harness.",
+        "You are an AI agent powered by DeepSeek Harness.",
+    ];
+    text.len() <= 200
+        && (BANNERS.iter().any(|s| text.eq_ignore_ascii_case(s))
+            || ["Claude Code", "Codex", "OpenCode", "OMP", "Oh My Pi", "Pi", "DeepSeek Harness"]
+                .iter()
+                .any(|id| {
+                    text.get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("You are "))
+                        && text
+                            .get(8..)
+                            .is_some_and(|s| s.trim_end_matches('.').eq_ignore_ascii_case(id))
+                }))
 }
 
 // A labeled project appendix may share the first text slot. It and the
@@ -164,6 +188,19 @@ fn project_boundary(raw: &str) -> usize {
 
 const CLAUDE_SKILLS: &str = "The following skills are available for use with the Skill tool:";
 
+fn skills_offset(eligible: &str) -> usize {
+    ["<skills_instructions>", "<available_skills>", "<skills>", CLAUDE_SKILLS]
+        .into_iter()
+        .filter_map(|marker| eligible.find(marker))
+        .min()
+        .unwrap_or(eligible.len())
+}
+
+pub(super) fn has_base(first_line: &str) -> bool {
+    let eligible = &first_line[..project_boundary(first_line)];
+    skills_offset(eligible) > 0
+}
+
 pub(super) struct Edit {
     pub base: Option<Rewrite>,
     pub skills: bool,
@@ -175,24 +212,20 @@ pub(super) struct Edit {
 pub(super) fn apply(
     text: &mut String,
     harness: DetectedHarness,
-    model: Option<String>,
+    model: Option<&str>,
     slot: SystemSlot,
     part: Option<usize>,
 ) -> Edit {
     let start = text.len() - text.trim_start().len();
     let raw = text.trim();
     let eligible = &raw[..project_boundary(raw)];
-    let skills_at = ["<skills_instructions>", "<available_skills>", "<skills>", CLAUDE_SKILLS]
-        .into_iter()
-        .filter_map(|marker| eligible.find(marker))
-        .min()
-        .unwrap_or(eligible.len());
+    let skills_at = skills_offset(eligible);
     let primary = eligible[..skills_at].trim_end();
     let replacement = model.and_then(|model| {
         if primary.is_empty() {
             return None;
         }
-        let mut template = render_template(VERSION, &model)?;
+        let mut template = render_template(VERSION, model)?;
         if primary == template {
             return None;
         }
@@ -201,7 +234,7 @@ pub(super) fn apply(
         let rest = raw[primary.len()..].trim_start_matches([' ', '\t']);
         let receipt = Rewrite {
             version: VERSION,
-            model,
+            model: model.to_owned(),
             path: slot.pointer(part),
             before: raw.len() - rest.len(),
             after: template.len(),

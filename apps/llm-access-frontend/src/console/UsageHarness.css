@@ -145,6 +145,11 @@
   border-inline-start: 3px solid var(--destructive);
 }
 .usage-harness-detail p { margin: 0; }
+.harness-decision { line-height: 1.65; }
+.harness-summary[data-impact="blocked"], .harness-decision[data-blocked="true"] strong {
+  color: var(--destructive);
+  font-weight: 600;
+}
 .usage-harness-detail header { gap: 6px 12px; }
 .usage-harness-detail header > span { gap: 5px; }
 .harness-fingerprint code { color: var(--foreground); font-size: 12px; }

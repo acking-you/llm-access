@@ -179,6 +179,23 @@ export function replacedSpan(original: string, bytes: number): [number, number] 
 
 // Attribution belongs to the request owner. Never infer it from prompts,
 // model names, provider type, or the last hop in a fallback chain.
+const locations = new Set(["system", "instructions", "messages.system", "input.system"]);
+function unknownDecision(raw: JsonObject) {
+  const gate = record(raw.unknown_policy);
+  const field = typeof gate.source === "string" && locations.has(gate.source) ? gate.source : "";
+  if (field && gate.blocked === true) {
+    return { blocked: true, label: "已拦截", detail: `检测到 ${field} 系统指令，已在网关拦截本次请求。未调用上游，未封禁会话。` };
+  }
+  if (gate.blocked === false) {
+    if (field && gate.availability_probe === true) {
+      return { blocked: false, label: "可用性探测", detail: "符合短探测格式，继续执行常规审核和路由。" };
+    }
+    if (gate.source === null) return { blocked: false, label: "无系统指令", detail: "未发现系统指令，继续执行常规审核和路由。" };
+    if (field) return { blocked: false, label: "仅观察", detail: `检测到 ${field} 系统指令，本次未启用未知客户端拦截。` };
+  }
+  return { blocked: false, label: "未改写", detail: "本条日志没有记录客户端拦截判定。" };
+}
+
 export function readHarness(diagnostics: JsonObject) {
   const raw = record(diagnostics.harness);
   const id: HarnessId = isId(raw.id) ? raw.id : raw.id != null ? "unknown" : "legacy";
@@ -192,13 +209,15 @@ export function readHarness(diagnostics: JsonObject) {
     : shape?.confirmed ? "已通过工具名称和参数结构识别" : "已匹配工具签名";
   const before = mark ? count(raw.bytes_before) : 0;
   const after = mark ? count(raw.bytes_after) : 0;
-  const changed = before > 0 && after > 0;
+  const identities = mark ? count(raw.identity_blocks) : 0;
+  const changed = before > 0 && (after > 0 || identities > 0);
   const saved = changed ? Math.max(0, before - after) : 0;
   const rewrite = mark && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
   const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
   const retained = mark && !rewrite ? labelFor(keepReasons, raw.retained) : "";
   return {
-    id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape,
+    id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
+    decision: raw.id === "unknown" ? unknownDecision(raw) : undefined,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
     base: changed ? count(raw.base_blocks) : 0,

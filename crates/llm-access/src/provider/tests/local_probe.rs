@@ -26,6 +26,49 @@ fn ping(path: &str, stream: bool, secret: &str) -> Request<Body> {
 }
 
 #[tokio::test]
+async fn unknown_responses_cannot_use_a_spoofed_client_or_ban_the_next_request() {
+    let store = Arc::new(RecordingControlStore::default());
+    let mut state =
+        super::super::ProviderState::new(store.clone(), Arc::new(EmptyProviderRouteStore));
+    state.block_unknown_with_system = true;
+    let path = "/v1/responses";
+    let mut request = ping(path, true, "valid-secret");
+    request
+        .headers_mut()
+        .insert(header::USER_AGENT, "claude-cli/1.2.3".parse().expect("header"));
+    *request.body_mut() = Body::from(json!({
+        "model":"claude-sonnet-5-6", "stream":true, "input":"ping", "instructions":"Keep this private",
+        "tools":[{"type":"function","name":"custom_fixture","parameters":{"type":"object","properties":{}}}]
+    }).to_string());
+    let response = super::super::provider_entry(state.clone(), request).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let id = response.headers()["x-llm-usage-id"].clone();
+    let bytes = to_bytes(response.into_body(), 8192)
+        .await
+        .expect("bounded error");
+    let error: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(error["error"]["code"], "unknown_harness_with_system");
+    assert!(!error.to_string().contains("Keep this private"));
+    let next = super::super::provider_entry(state, ping(path, false, "valid-secret")).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    let _ = to_bytes(next.into_body(), 8192).await.expect("local ping");
+    wait_for_usage_event_count(&store, 2).await;
+    let events = store.usage_events.lock().expect("usage");
+    assert_eq!(events.len(), 2);
+    let denied = events
+        .iter()
+        .find(|event| event.event_id == id.to_str().expect("ascii"))
+        .expect("denied");
+    assert_eq!(denied.error_class.as_deref(), Some(crate::harness_gate::CODE));
+    assert!(!denied.session_blocked);
+    let meta: serde_json::Value =
+        serde_json::from_str(denied.routing_diagnostics_json.as_deref().expect("stored"))
+            .expect("json");
+    assert_eq!(meta["harness"]["unknown_policy"], json!({"source":"instructions","blocked":true}));
+    assert!(store.moderation_records.lock().expect("records").is_empty());
+}
+
+#[tokio::test]
 async fn local_probe_needs_no_route_and_bills_nothing_in_both_protocols() {
     let store = Arc::new(RecordingControlStore::default());
     store

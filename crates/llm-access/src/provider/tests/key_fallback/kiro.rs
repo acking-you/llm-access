@@ -208,7 +208,7 @@ async fn exercise_with_targets(
     stream: bool,
     fixture: TargetFixture,
 ) -> (u16, String, Vec<serde_json::Value>, usize, Vec<llm_access_core::usage::UsageEvent>) {
-    exercise_with_tool(fault, enabled, stream, fixture, None).await
+    exercise_with_tool(fault, enabled, stream, fixture, None, false).await
 }
 
 async fn exercise_with_tool(
@@ -216,7 +216,8 @@ async fn exercise_with_tool(
     enabled: bool,
     stream: bool,
     fixture: TargetFixture,
-    tool: Option<&str>,
+    tool: Option<(&str, bool)>,
+    restrict_unknown: bool,
 ) -> (u16, String, Vec<serde_json::Value>, usize, Vec<llm_access_core::usage::UsageEvent>) {
     let count = Arc::new(AtomicUsize::new(0));
     let calls = count.clone();
@@ -245,6 +246,7 @@ async fn exercise_with_tool(
     std::env::set_var("KIRO_UPSTREAM_BASE_URL", url);
     let managed = fixture.calls.clone();
     let (mut state, store, fallback) = setup(fixture).await;
+    state.block_unknown_with_system = restrict_unknown;
     store.fallback.lock().expect("key config").enabled = enabled;
     let mut route = static_kiro_route();
     route.model_name_map_json = r#"{"claude-opus-5.5":"claude-opus-4-6"}"#.into();
@@ -266,15 +268,19 @@ async fn exercise_with_tool(
         },
         "messages":[{"role":"user","content":"hello"}],
     });
-    if let Some(name) = tool {
+    if let Some((name, probe)) = tool {
         body["tools"] = json!([{"name":name, "description":"Fixture tool",
             "input_schema":{"type":"object","properties":{}}}]);
-        body["system"] = json!(format!(
+        body["system"] = if probe {
+            json!("You are a helpful assistant.")
+        } else {
+            json!(format!(
             "You are Codex, an agent based on GPT-6.\n<skills_instructions>\n- guide: {} (file: \
              r0/guide/SKILL.md)\n</skills_instructions>\nKeep our bilingual \
              index.\n<project-context>Keep stable instructions.</project-context>",
             "Verbose skill description. ".repeat(80)
-        ));
+        ))
+        };
     }
     if matches!(fault, Fault::RefusalAfterToolResult) {
         body["tools"] = json!([{"name":"Read", "input_schema":{"type":"object"}}]);
@@ -352,10 +358,51 @@ async fn exercise_with_tool(
 }
 
 #[tokio::test]
+async fn direct_availability_check_with_an_idle_tool_still_reaches_the_model() {
+    let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
+    let (status, body, calls, primary, events) = exercise_with_tool(
+        Fault::Http(502, "unavailable"),
+        true,
+        false,
+        TargetFixture {
+            first_status: 200,
+            ..Default::default()
+        },
+        Some(("private_fixture_tool", true)),
+        true,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(primary > 0);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(events.len(), 1);
+    let diagnostics: serde_json::Value = serde_json::from_str(
+        events[0]
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("json");
+    assert_eq!(
+        diagnostics["harness"]["unknown_policy"],
+        json!({
+            "source":"system", "blocked":false, "availability_probe":true
+        })
+    );
+    assert!(calls[0]
+        .to_string()
+        .contains("You are a helpful assistant."));
+}
+
+#[tokio::test]
 async fn original_harness_controls_compaction_across_fallback() {
     let _env = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("Kiro env");
-    for (tool, id) in [("exec_command", "codex"), ("private_fixture_tool", "unknown")] {
-        let (status, body, calls, _, events) = exercise_with_tool(
+    for (tool, id, restrict) in [
+        ("exec_command", "codex", true),
+        ("private_fixture_tool", "unknown", false),
+        ("private_fixture_tool", "unknown", true),
+    ] {
+        let (status, body, calls, primary, events) = exercise_with_tool(
             Fault::Http(502, "unavailable"),
             true,
             false,
@@ -364,9 +411,34 @@ async fn original_harness_controls_compaction_across_fallback() {
                 second_status: 200,
                 ..Default::default()
             },
-            Some(tool),
+            Some((tool, false)),
+            restrict,
         )
         .await;
+        if restrict && id == "unknown" {
+            assert_eq!(status, 403, "{body}");
+            assert_eq!(primary, 0);
+            assert!(calls.is_empty());
+            let [event] = events.as_slice() else { panic!("expected one local rejection") };
+            assert_eq!(event.status_code, 403);
+            assert_eq!(event.model.as_deref(), Some("claude-opus-5.5"));
+            assert!(!event.session_blocked);
+            assert!(event.usage_missing && event.credit_usage_missing);
+            assert!(event.full_request_json.is_none() && event.client_request_body_json.is_none());
+            let raw = event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics");
+            let diagnostics: serde_json::Value = serde_json::from_str(raw).expect("diagnostics");
+            assert_eq!(
+                diagnostics["harness"]["unknown_policy"],
+                json!({"source":"system","blocked":true})
+            );
+            assert_eq!(diagnostics["harness"]["client"]["id"], "codex");
+            assert!(!raw.contains(tool) && !raw.contains("Verbose skill"));
+            assert!(body.contains("unknown_harness_with_system"));
+            continue;
+        }
         assert_eq!(status, 200, "{body}");
         assert_eq!(calls.len(), 2);
         assert_eq!(events.len(), 1);

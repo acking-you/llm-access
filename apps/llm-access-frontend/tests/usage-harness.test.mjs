@@ -67,6 +67,18 @@ test("unknown, missing, no-tool and internal evidence stay distinct and never cl
   }
 });
 
+test("unknown harness decisions need explicit evidence and never guess from a 403", () => {
+  const decision = policy => readHarness({ harness: { id:"unknown", unknown_policy: policy }, status_code: 403 }).decision;
+  assert.equal(decision({source:"instructions",blocked:true}).blocked, true);
+  assert.match(decision({source:"system",blocked:true}).detail,/未封禁会话/);
+  assert.equal(decision({source:null,blocked:false}).label,"无系统指令");
+  assert.equal(decision({source:"system",availability_probe:true,blocked:false}).label,"可用性探测");
+  assert.equal(decision({source:"input.system",blocked:false}).label,"仅观察");
+  assert.ok(!decision(undefined).blocked);
+  assert.ok(!decision({source:"private",blocked:true}).detail.includes("private"));
+  assert.equal(readHarness({harness:{id:"codex",unknown_policy:{source:"system",blocked:true}}}).decision,undefined);
+});
+
 test("only anonymous unknown signatures and valid representative request IDs support drilldown", () => {
   assert.deepEqual(harnessScope("unknown", signature), { harness: "unknown", signature });
   assert.equal(harnessScope("codex", signature).signature, "");
