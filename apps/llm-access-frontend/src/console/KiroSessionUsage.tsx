@@ -1,4 +1,4 @@
-import { accountTimeline, catalogDiscovery } from "./usage-chain";
+import { accountTimeline, catalogDiscovery, nativeCatalogDecision } from "./usage-chain";
 import { UsageCatalog } from "./UsageCatalog";
 import { CopyValue, KeyValueGrid } from "./components";
 import { asArray, asObject, compactNumber, formatDuration, isObject, text, type JsonObject } from "./model";
@@ -26,13 +26,26 @@ const reasons: Record<string, string> = {
 export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
   const rows = accountTimeline(diagnostics);
   const checks = catalogDiscovery(diagnostics);
+  const choice = nativeCatalogDecision(diagnostics);
   const cooldown = asObject(diagnostics.kiro_model_cooldown);
   const skipped = asArray(cooldown.accounts);
   const selection = asObject(asObject(diagnostics.kiro_cache_routing).catalog_selection);
   const skippedCount = typeof cooldown.skipped_count === "number" ? cooldown.skipped_count : skipped.length;
-  if (!rows.length && !checks.length && !skipped.length && !selection.candidates) return diagnostics.chain_synthetic
+  if (!choice && !rows.length && !checks.length && !skipped.length && !selection.candidates) return diagnostics.chain_synthetic
     ? <p className="console-muted">补录记录没有保留候选账号和能力检查结果。</p> : null;
   return <>
+    {choice && <section className="usage-catalog" aria-label="Kiro 型号选择">
+      <header>
+        <strong>{choice.substitute ? "Kiro 池内换型号" : choice.selected ? "原型号优先" : "未找到可用原型号"}</strong>
+        <span>原型号可选 <b>{choice.listed} / {choice.candidates}</b></span>
+      </header>
+      <div className="usage-catalog-labels">
+        <b className="mono">{choice.requested}</b>
+        {choice.substitute && <b className="mono">→ {choice.selected}</b>}
+      </div>
+      {choice.reasons && <div>{choice.reasons}</div>}
+      {choice.substitute && <small>{choice.cause}。{choice.accounts} 个候选账号支持所选 Opus，调度时再检查限额。原型号恢复后优先使用。</small>}
+    </section>}
     <UsageCatalog value={selection} title="本次选路目录" />
     {skipped.length > 0 && <details>
       <summary>{text(cooldown.model)} · 目录筛选跳过 {skippedCount} 个账号</summary>
@@ -41,8 +54,8 @@ export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
       <p className="mono">{skipped.join(" · ")}</p>
     </details>}
     {checks.length > 0 && <details>
-      <summary>模型预查 · {text(asObject(diagnostics.kiro_catalog_discovery).model)} · {checks.length} 个账号</summary>
-      <p>仅查询模型目录，未发起推理。</p>
+      <summary>模型预查 · {text(asObject(diagnostics.kiro_catalog_discovery).model)} · {checks.length} 条检查</summary>
+      <p>预查仅确认目录。实际推理见上游发送记录。</p>
       {checks.map((check, i) => <p key={i}>{check.account} · {check.capability}</p>)}
     </details>}
     {rows.length > 0 && <ol className="usage-account-history" aria-label="账号尝试与模型能力">

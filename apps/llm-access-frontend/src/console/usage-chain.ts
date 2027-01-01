@@ -227,6 +227,7 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
 const capabilities: Record<string, string> = {
   sol_pool_ineligible: "目录更新后不符合 Sol 资格",
   route_hydration_failed: "账号加载失败", listed: "目录已列出", not_listed: "目录未列出", discovery_failed: "目录查询失败",
+  restricted: "授权受限", no_credit: "余额不足或待确认",
   busy: "账号繁忙", model_cooldown: "模型冷却中", not_checked: "未检查", not_applicable: "无需检查",
 };
 const suspensionActions: Record<string, string> = {
@@ -304,6 +305,34 @@ export function catalogDiscovery(diagnostics: JsonObject) {
   const checks = Array.isArray(discovery.checks) ? discovery.checks.map(object) : [];
   return checks.map(check => ({
     account: String(check.account || "未知账号"),
-    capability: capabilities[String(check.capability)] ?? "未知",
+    capability: check.capability === "model_cooldown" && typeof discovery.candidates !== "number"
+      ? "旧记录 · 未区分目录缺失与冷却" : capabilities[String(check.capability)] ?? "未知",
   }));
+}
+
+/** A catalog choice precedes scheduling. Only protocol_attempts proves a send. */
+export function nativeCatalogDecision(diagnostics: JsonObject) {
+  const raw = object(diagnostics.kiro_catalog_discovery);
+  const size = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
+  const candidates = size(raw.candidates);
+  if (!candidates || typeof raw.model !== "string") return null;
+  const missing = size(raw.not_listed);
+  const secondary = object(raw.substitute);
+  const pending = size(raw.unconfirmed) + size(raw.busy);
+  const cause = pending ? "已核实的目录中未找到原型号" : "原型号未列出";
+  const target = secondary.reason === (pending ? "no_verified_match" : "not_listed")
+    && typeof secondary.model === "string" && !raw.native_model
+    && !size(raw.listed) && !size(raw.restricted) && !size(raw.cooldown)
+    && missing > 0 && missing + size(raw.no_credit) + pending === candidates
+    && size(secondary.accounts) > 0 && size(secondary.accounts) <= missing ? secondary.model : "";
+  const selected = target || (typeof raw.native_model === "string" ? raw.native_model : "");
+  const messages = [
+    ["未列出", missing], ["授权受限", size(raw.restricted)], ["冷却", size(raw.cooldown)],
+    ["未核实", size(raw.unconfirmed)], ["繁忙", size(raw.busy)], ["余额不足", size(raw.no_credit)],
+  ].filter(([, v]) => v !== 0).map(([name, count]) => `${name} ${count}`);
+  const requested = typeof diagnostics.requested_model === "string" ? diagnostics.requested_model : raw.model;
+  return {
+    candidates, requested, selected, cause, substitute: Boolean(target), accounts: size(secondary.accounts),
+    listed: size(raw.listed), reasons: messages.join(" · "), missing,
+  };
 }

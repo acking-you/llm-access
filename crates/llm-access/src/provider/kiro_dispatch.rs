@@ -58,8 +58,7 @@ use super::{
     },
     kiro_cache_routing::{annotate_selection, CacheRouteInput, CacheRouter},
     kiro_capabilities::{
-        discovery_lease, model_available, resolve_kiro_runtime_capabilities,
-        resolve_kiro_runtime_features,
+        model_available, resolve_kiro_runtime_capabilities, resolve_kiro_runtime_features,
     },
     kiro_error::{
         kiro_conversion_error_response, kiro_json_error, kiro_upstream_error_response,
@@ -996,6 +995,7 @@ async fn dispatch_kiro_inner(
             &format!("Kiro model mapping configuration is invalid: {err}"),
         ));
     }
+    let explicit_key_mapping = payload.model != requested_model;
     // Only normalize the lookup. Usage, review, family routing and responses
     // retain the client's spelling. Explicit model mappings retain priority.
     if !authoritative_model_profile && payload.model == requested_model {
@@ -1011,7 +1011,7 @@ async fn dispatch_kiro_inner(
         key.reasoning_mode,
         key.reasoning_effort,
     );
-    let effective_model = payload.model.clone();
+    let mut effective_model = payload.model.clone();
     let mut request_profile = managed_model.as_ref().and_then(|model| {
         (model.overridden || !model.builtin).then(|| KiroRequestProfile {
             upstream_model_id: None,
@@ -1040,7 +1040,7 @@ async fn dispatch_kiro_inner(
     } else {
         requested_model.as_str()
     };
-    let model_group_preferred_account_names =
+    let mut model_group_preferred_account_names =
         kiro_model_group_preferred_account_names_for_model(&routes, preference_model);
     let route_mcp_web_search = !sol && websearch::should_route_mcp_web_search(&payload);
     let continued_session = automatic
@@ -1667,90 +1667,93 @@ async fn dispatch_kiro_inner(
             .await,
         );
     }
-    // Synced upstream models route by their exact id. Other unknown model
-    // names are accepted only after account-scoped discovery; either way the
-    // selected route below must independently advertise the same model.
+    // Synced models normally route by exact ID. The global catalog can
+    // outlive the last eligible account, so consult the key's own pool for
+    // supported Opus/Fable aliases with opt-in model fallback as well.
     let synced_model = sol || kiro_model_registry.is_upstream_model(&effective_model);
     let native_model = synced_model || map_model(&effective_model).is_none();
+    let decimal = decimal_claude_alias(&effective_model);
+    let base = decimal.as_deref().map_or(effective_model.as_str(), |id| {
+        model_effort_alias(id)
+            .map_or_else(|| id.strip_suffix("-thinking").unwrap_or(id), |(base, _)| base)
+    });
+    let prefer_opus = key_policy.policy_fallback_enabled
+        && key.fallback.review_pool.is_none()
+        && runtime_config.kiro_review_key_id.as_deref().map(str::trim) != Some(key.key_id.as_str())
+        && !sol
+        && !moderation_fallback_hop
+        && !usage_meta.kiro_classifier_request
+        && !authoritative_model_profile
+        && managed_model.as_ref().is_none_or(|m| !m.overridden)
+        && (base.starts_with("claude-opus-") || base.starts_with("claude-fable-"))
+        && decimal.is_some()
+        && decimal_claude_alias(&requested_model)
+            .is_some_and(|id| id == base || id.starts_with(&format!("{base}-")))
+        && !explicit_key_mapping;
+    let discovery = native_model && (!synced_model || prefer_opus);
     let mut unlisted_alias = None;
-    if synced_model {
-        request_profile
-            .get_or_insert_with(KiroRequestProfile::default)
-            .upstream_model_id = pinned_upstream;
-    } else if native_model {
-        // These are catalog lookups only. Keep them separate from selections
-        // so a successful lookup is never mistaken for an inference call.
-        let mut checks = Vec::new();
-        // Resolve a public effort suffix only after preserving it in the
-        // request. Capability checks and cooldowns use the exact base ID.
-        let decimal = decimal_claude_alias(&effective_model);
-        let base = decimal.as_deref().map_or(effective_model.as_str(), |id| {
-            model_effort_alias(id).map_or_else(|| id.strip_suffix("-thinking").unwrap_or(id), |(base, _)| base)
-        });
+    if discovery {
         let alternative = decimal.as_ref().map(|_| base.replace('.', "-"));
-        let mut discovered = None;
-        let mut probes = 0;
-        for candidate in &routes {
-            if probes >= account_attempt_limit { break; }
-            if !super::route_selection::credit_available(candidate, &kiro_request_scheduler) {
-                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"no_credit"}));
-                continue;
-            }
-            let target = alternative.as_deref().filter(|id| model_available(candidate,id)==Some(true)).unwrap_or(base);
-            if model_available(candidate,target)==Some(false) {
-                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"model_cooldown"}));
-                continue;
-            }
-            let Some(_lease) = discovery_lease(&kiro_request_scheduler,candidate) else {
-                checks.push(serde_json::json!({"account":candidate.account_name,"capability":"busy"}));
-                continue;
-            };
-            probes+=1;
-            let result = match hydrate_kiro_route_for_dispatch(
-                candidate.clone(),
-                route_store.as_ref(),
-            )
-            .await
-            {
-                Err(_) => "route_hydration_failed",
-                Ok(route) if !super::route_selection::credit_available(&route, &kiro_request_scheduler) => "no_credit",
-                Ok(route) => match super::kiro_capabilities::resolve_kiro_model_catalog(
-                    &route,
-                    route_store.as_ref(), Some(target), &rpm_limiter,
-                )
-                .await
-                {
-                    Ok(Some(catalog)) => {
-                        discovered = catalog.models.iter().find(|m| m.model_id == target)
-                            .or_else(|| catalog.models.iter().find(|m| m.model_id == base || Some(m.model_id.as_str()) == alternative.as_deref()))
-                            .map(|model| model.model_id.clone());
-                        if discovered.is_some() { "listed" } else { "not_listed" }
-                    },
-                    Ok(None) => "not_checked",
-                    Err(_) => "discovery_failed",
-                },
-            };
-            checks.push(serde_json::json!({"account":candidate.account_name,"capability":result}));
-            if discovered.is_some() {
-                break;
-            }
+        let report = super::kiro_capabilities::discovery::Search {
+            routes: &routes,
+            store: route_store.as_ref(),
+            scheduler: &kiro_request_scheduler,
+            rpm: &rpm_limiter,
+            limit: account_attempt_limit,
+            registry: &kiro_model_registry,
         }
-        merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({"kiro_catalog_discovery":{"model":effective_model,"native_model":discovered,"checks":checks}}).to_string());
-        if let Some(id) = discovered {
+        .run(base, alternative.as_deref(), prefer_opus)
+        .await;
+        merge_routing_diagnostics_json(
+            &mut usage_meta,
+            &serde_json::json!({
+                "kiro_catalog_discovery":report.diagnostics(&effective_model)
+            })
+            .to_string(),
+        );
+        if let Some(choice) = report.substitute {
+            // This is a selection, not a retry. Keep the client-facing model
+            // and session identity, but use the actual ID for IR, accounting,
+            // cache hints, capabilities and all subsequent account checks.
+            effective_model = choice.model;
+            payload.model.clone_from(&effective_model);
+            request_profile
+                .get_or_insert_with(KiroRequestProfile::default)
+                .upstream_model_id = Some(effective_model.clone());
+            model_group_preferred_account_names =
+                kiro_model_group_preferred_account_names_for_model(&routes, &effective_model)
+                    .or(model_group_preferred_account_names);
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &serde_json::json!({
+                    "requested_model":requested_model,"effective_model":effective_model,
+                })
+                .to_string(),
+            );
+        } else if let Some(id) = report.native_model {
             request_profile
                 .get_or_insert_with(KiroRequestProfile::default)
                 .upstream_model_id = Some(id);
+        } else if synced_model {
+            request_profile
+                .get_or_insert_with(KiroRequestProfile::default)
+                .upstream_model_id = pinned_upstream;
         } else if decimal.is_some()
-            && automatic.as_ref().is_some_and(|request| request.next_layer_available)
+            && automatic
+                .as_ref()
+                .is_some_and(|request| request.next_layer_available)
         {
-            // A known public alias may be unavailable to this entire native
-            // pool. Validate the complete IR before allowing the next layer.
-            // This profile is never dispatched or marked as advertised.
+            // Validate the complete IR before allowing the next layer. Never
+            // dispatch the unlisted placeholder to Kiro.
             unlisted_alias = Some(KiroRequestProfile {
                 upstream_model_id: Some(base.to_owned()),
                 ..request_profile.clone().unwrap_or_default()
             });
         }
+    } else if synced_model {
+        request_profile
+            .get_or_insert_with(KiroRequestProfile::default)
+            .upstream_model_id = pinned_upstream;
     }
     normalized.request.clone_from(&payload);
     let conversion = lower_kiro_request(
@@ -1962,7 +1965,9 @@ async fn dispatch_kiro_inner(
     // Restore the current route set on demand if startup warming is disabled
     // or incomplete. A historical match ranks candidates only. The selected
     // route still resolves its real catalog, schema, consent and live limits.
-    super::kiro_capabilities::pool_catalog::restore(&routes, route_store.as_ref()).await;
+    if !discovery {
+        super::kiro_capabilities::pool_catalog::restore(&routes, route_store.as_ref()).await;
+    }
     loop {
         let mut advertised = HashSet::new();
         let mut selection = super::kiro_capabilities::pool_catalog::Selection::default();

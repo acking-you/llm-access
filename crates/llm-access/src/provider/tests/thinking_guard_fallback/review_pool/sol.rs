@@ -400,9 +400,10 @@ async fn sol_pool_is_terminal_preserves_admission_and_links_original_usage() {
                 "{native}"
             );
             assert_eq!(native["error_class"], "kiro_model_not_listed", "{native}");
-            let checks = &diagnostics["kiro_catalog_discovery"]["checks"];
-            assert_eq!(checks[0]["account"], "kiro-a", "{native}");
-            assert_eq!(checks[0]["capability"], "model_cooldown", "{native}");
+            let discovery = &diagnostics["kiro_catalog_discovery"];
+            assert_eq!(discovery["not_listed"], 1, "{native}");
+            assert_eq!(discovery["cooldown"], 0, "{native}");
+            assert_eq!(discovery["checks"], json!([]), "{native}");
         }
         let last = attempts.last().expect("terminal");
         let info = &last["routing_diagnostics_json"];
@@ -707,5 +708,92 @@ async fn recent_review_ignores_stale_terms_but_current_hit_still_requires_real_r
             .last()
             .expect("generation request")
             .contains("old-only-marker"));
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn missing_public_version_stays_in_kiro_before_grok_or_sol_on_both_wires() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (entry, responses, stream, requested) in [
+        (Entry::Legacy, true, false, "claude-fable-5-1"),
+        (Entry::KiroOnly, false, true, "claude-opus-5.6"),
+        (Entry::Legacy, false, false, "claude-fable-5.1"),
+        (Entry::KiroOnly, true, true, "claude-opus-5-6"),
+    ] {
+        let peers = Peers::start(responses, true, Verdict::Allow).await;
+        let mut setup = business(&peers, entry, false).await;
+        let mut route = static_kiro_route();
+        route.policy_fallback_enabled = true;
+        route.account_request_rpm_limit = 10;
+        route.account_request_max_concurrency = Some(5);
+        setup.state.route_store = Arc::new(StaticMultiKiroRouteStore {
+            kiro_routes: vec![route],
+        });
+        let warmed = peers.catalogs.load(Ordering::SeqCst);
+        let mut request = kiro_source_request(stream);
+        let body = json!({
+            "model":requested, "max_tokens":128, "stream":stream,
+            "messages":[
+                {"role":"user","content":"Read the numbered card."},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"call_x","name":"get_number","input":{"card":"blue"}}
+                ]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call_x","content":"17"}
+                ]}
+            ],
+            "tools":[{"name":"get_number","description":"fixture",
+                "input_schema":{"type":"object","properties":{"card":{"type":"string"}}}}]
+        });
+        *request.body_mut() = Body::from(body.to_string());
+        let (status, text) = execute_request(&setup, request).await;
+        assert!(status.is_success() && text.contains(requested), "{requested} {status} {text}");
+        assert_eq!(
+            peers.calls.lock().expect("calls").as_slice(),
+            ["claude-opus-4-8"],
+            "{requested}"
+        );
+        assert_eq!(peers.catalogs.load(Ordering::SeqCst), warmed);
+        let owner = root_usage(&setup).await;
+        let attempts = request_attempts(&owner);
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(owner.model.as_deref(), Some(requested));
+        assert_eq!(owner.mapped_model.as_deref(), Some("claude-opus-4-8"), "{attempts:?}");
+        assert!(owner.billable_tokens > 0);
+        let trace = &attempts[0]["routing_diagnostics_json"];
+        assert_eq!(trace["kiro_catalog_discovery"]["substitute"]["model"], "claude-opus-4-8");
+        assert_eq!(trace["kiro_catalog_discovery"]["checks"], json!([]));
+        let sends = trace["protocol_attempts"].as_array().expect("wire");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            sends[0]["protocol"],
+            if responses { "kiro_responses" } else { "kiro_generate" }
+        );
+        assert_eq!(sends[0]["model"], "claude-opus-4-8");
+        let bodies = peers.review_inputs.lock().expect("wire input");
+        let body: Value = serde_json::from_str(&bodies[0]).expect("JSON");
+        if responses {
+            let input = body["input"].as_array().expect("response items");
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|v| v["type"] == "function_call_output" && v["call_id"] == "call_x")
+                    .count(),
+                1
+            );
+        } else {
+            let results = body
+                .pointer(
+                    "/conversationState/currentMessage/userInputMessage/userInputMessageContext/\
+                     toolResults",
+                )
+                .and_then(Value::as_array)
+                .expect("Generate tool outputs");
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["toolUseId"], "call_x");
+        }
     }
 }

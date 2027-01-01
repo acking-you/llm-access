@@ -6,6 +6,7 @@ const exhausted = "llm-usage-152dad45-4fb8-4f2a-a101-a40cde7425a9";
 const ping = "llm-usage-c489400a-a6ce-4b45-8cc7-8b79143517ef";
 const exact = "llm-usage-32c156d2-59f1-4b1f-aba4-8b79143517ef";
 const usage = "llm-usage-8b002a00-4748-409b-86b9-be7741e3fa21";
+const local = "llm-usage-319ab4d7-febe-4648-a142-a40aca773333";
 const sol = "llm-usage-974cb308-0569-4b51-af9d-2daef8c229fd";
 const source = "llm-usage-f55457bf-d5a7-4856-a035-15f96f15d41d";
 
@@ -44,6 +45,30 @@ export function recoveryFixture() {
         assert.equal(url.searchParams.get("usage_id"), usage);
         return { ...fork, transfer: { ...fork.transfer, first_summary_ms: 4190, first_text_ms: 5030,
           text_source: "display", summary_source: "transcript" }, status: "completed", retired_ms: 1774321111211, unexpected_field: "never-print-this" };
+      }
+      if (url.pathname.endsWith("/usage/" + local)) {
+        const original = "claude-fable-5-1";
+        const actual = "claude-opus-5.5";
+        const decision = {
+          requested_model: original, effective_model: actual,
+          kiro_catalog_discovery: { model: "claude-fable-5.1", native_model: null, candidates: 250, listed: 0, not_listed: 250,
+            checks: [], substitute: { model: actual, accounts: 121, reason: "not_listed" } },
+          kiro_cache_routing: {
+            catalog_selection: { candidates: 250, live: 4, from_valkey: 246, from_postgres: 0, unknown: 0, runtime_ready: 250,
+              refresh_due: 0, listed: 121, not_listed: 129, restricted: 0, cooldown: 0 },
+            attempts: [{ selected_account: "claude-demo", upstream_model: actual, capability: "listed", protocol_attempt_ids: [1],
+              catalog: { source: "valkey", memory_hit: true, age_seconds: 1080, runtime_ready: true, refreshed: false } }],
+          },
+          protocol_attempts: [{ account_name: "claude-demo", model: actual, scope: "inference", protocol: "kiro_responses",
+            attempt: 1, status_code: 200, elapsed_ms: 890, outcome: "completed" }],
+        };
+        return { id: local, provider_type: "kiro", key_name: "研发环境", status_code: 200, model: original, mapped_model: actual,
+          request_method: "POST", request_url: "/v1/messages", account_name: "claude-demo", input_tokens: 2167, output_tokens: 35,
+          routing_diagnostics_json: JSON.stringify({ ...decision, client_protocol: "anthropic_messages", request_chain: {
+            chain_id: "local", request_usage_event_id: local, record_kind: "request", complete: true, attempts: [
+              { id: local, provider_type: "kiro", model: actual, account_name: "claude-demo", mapped_model: actual, status_code: 200,
+                routing_diagnostics_json: decision, input_tokens: 2167, output_tokens: 35 },
+            ] } }) };
       }
       if (url.pathname.endsWith("/usage/" + exhausted)) {
         const model = "grok-4.7";
@@ -175,6 +200,17 @@ export function recoveryFixture() {
 
 export async function verifyRecovery(page, address, fixture, shot, mobile = false) {
   const before = fixture.count;
+  await page.goto(address + "/usage?usage_id=" + local);
+  const choice = page.getByLabel("Kiro 型号选择", { exact: true });
+  await choice.getByText("Kiro 池内换型号", { exact: true }).waitFor();
+  await choice.getByText("claude-fable-5-1", { exact: true }).waitFor();
+  await choice.getByText("→ claude-opus-5.5", { exact: true }).waitFor();
+  await choice.getByText("0 / 250", { exact: true }).waitFor();
+  await choice.getByText(/121 个候选账号支持所选 Opus/).waitFor();
+  assert.equal(await choice.count(), 1);
+  await choice.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  assert.equal(await choice.evaluate(el => [el, ...el.querySelectorAll("b, span, small")].every(item => item.scrollWidth <= item.clientWidth + 2)), true);
+  await shot(mobile ? "mobile-native-opus" : "native-opus");
   await page.goto(address + "/usage?usage_id=" + exhausted);
   const skipped = page.getByLabel("Liftgate 内容审核", { exact: true });
   await skipped.getByText(/5 小时额度.*未向该节点发送请求.*预计恢复/).waitFor();

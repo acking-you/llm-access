@@ -1029,3 +1029,174 @@ fn discovery_and_rotation_share_identity_slots_and_skip_cached_misses() {
     assert_eq!(model_available(&routes[0], "b"), None);
     assert_eq!(model_available(&kiro_route_for_account("other", "other"), "a"), None);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "isolated local Kiro endpoints")]
+async fn missing_opus_and_fable_use_only_authorized_native_directory_entries() {
+    use sha2::{Digest, Sha256};
+
+    use super::super::{
+        kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests, provider_entry,
+        ProviderState,
+    };
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let app = Router::new().fallback(move |req: Request<Body>| {
+        let seen = seen.clone();
+        async move {
+            let path = req.uri().path();
+            let auth = req.headers()[header::AUTHORIZATION]
+                .to_str().expect("auth").to_owned();
+            if path == "/featureConfiguration" {
+                let key = format!("{:x}", Sha256::digest(
+                    "kiro-feature-config-key-salt-3e9b1d7acreate_response_api"
+                ));
+                return Json(json!({"configuration":{key:"create_response"}})).into_response();
+            }
+            if path == "/List-Available-Models" {
+                if auth.ends_with("-unknown") {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let mut models = vec![
+                    json!({"modelId":"claude-opus-4.6"}),
+                    json!({"modelId":"claude-opus-6","consentStatus":"REQUIRED"}),
+                    json!({"modelId":"claude-opus-6.0"}),
+                ];
+                if auth.ends_with("-strong") {
+                    models.push(json!({"modelId":"claude-opus-5.5"}));
+                }
+                if auth.ends_with("-exact") {
+                    models.push(json!({"modelId":"claude-fable-5.1"}));
+                }
+                return Json(json!({"models":models})).into_response();
+            }
+            let bytes = to_bytes(req.into_body(), 1_048_576).await.expect("body");
+            let b: Value = serde_json::from_slice(&bytes).expect("JSON");
+            let wire_model = b["model"].as_str().unwrap_or("-").to_owned();
+            seen.lock().expect("captured").push((auth, wire_model));
+            let events = format!(
+                "data: {}\n\ndata: {}\n\n",
+                json!({"type":"response.output_text.delta","delta":"catalog hit"}),
+                json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":2}}}),
+            );
+            ([(header::CONTENT_TYPE, "text/event-stream")], events).into_response()
+        }
+    });
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", socket.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.expect("server") });
+    let env = [
+        "KIRO_UPSTREAM_BASE_URL",
+        "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+        "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+    ];
+    for var in env {
+        std::env::set_var(var, &base);
+    }
+    let mut results = Vec::new();
+    for (model, stream, enabled, exact, manual, expected) in [
+        ("claude-fable-5-1", false, true, false, false, "claude-opus-5.5"),
+        ("claude-opus-5.6", true, true, false, false, "claude-opus-5.5"),
+        ("claude-fable-5.1", false, true, false, false, "claude-opus-5.5"),
+        ("claude-fable-5.1", true, true, true, false, "claude-fable-5.1"),
+        ("claude-fable-5.1", false, false, false, false, ""),
+        ("claude-opus-5-6", false, true, false, true, "claude-opus-4.6"),
+    ] {
+        clear_kiro_runtime_capability_cache_for_tests();
+        let store = Arc::new(RecordingControlStore::default());
+        let mut routes = vec![
+            kiro_route_for_account("standard", "test-standard"),
+            kiro_route_for_account("strong", "test-strong"),
+        ];
+        if exact {
+            routes.push(kiro_route_for_account("exact", "test-exact"));
+        } else if model == "claude-fable-5.1" && enabled {
+            routes.push(kiro_route_for_account("unknown", "test-unknown"));
+        }
+        for route in &mut routes {
+            route.policy_fallback_enabled = enabled;
+            if manual {
+                route.model_name_map_json = json!({(model):"claude-opus-4-6"}).to_string();
+            }
+        }
+        let state = ProviderState::new(
+            store.clone(),
+            Arc::new(StaticMultiKiroRouteStore {
+                kiro_routes: routes,
+            }),
+        );
+        // Repeat with the now-warm catalog. Neither pass may send a discovery
+        // placeholder.
+        for _ in 0..2 {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key", "valid-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model":model,"max_tokens":64,"stream":stream,
+                "messages":[{"role":"user","content":"fixture question"}]})
+                    .to_string(),
+                ))
+                .expect("request");
+            let before = store.usage_events.lock().expect("events").len();
+            let response = provider_entry(state.clone(), request).await;
+            let status = response.status();
+            let output = to_bytes(response.into_body(), 1_048_576)
+                .await
+                .expect("response");
+            if status.is_success() {
+                wait_for_usage_event_count(&store, before + 1).await;
+            }
+            let events = store.usage_events.lock().expect("usage");
+            let trace: Value = events
+                .last()
+                .and_then(|e| e.routing_diagnostics_json.as_deref())
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            results.push((
+                model,
+                expected,
+                status,
+                String::from_utf8_lossy(&output).to_string(),
+                std::mem::take(&mut *calls.lock().expect("calls")),
+                trace,
+            ));
+        }
+    }
+    for var in env {
+        std::env::remove_var(var);
+    }
+    clear_kiro_runtime_capability_cache_for_tests();
+    server.abort();
+    for (model, expected, status, output, wire, trace) in results {
+        if expected.is_empty() {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{output}");
+            assert!(wire.is_empty());
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{model} {output}");
+        assert!(output.contains(model) && output.contains("catalog hit"), "{output}");
+        assert_eq!(wire.len(), 1, "{model} {wire:?}");
+        assert_eq!(wire[0].1, expected, "{model} {wire:?}");
+        assert_eq!(trace["protocol_attempts"][0]["model"], expected);
+        let local = &trace["kiro_catalog_discovery"]["substitute"];
+        if expected == "claude-opus-5.5" {
+            assert!(wire[0].0.ends_with("-strong"));
+            assert_eq!(local["model"], expected);
+            assert_eq!(local["accounts"], 1);
+            let reason =
+                if model == "claude-fable-5.1" { "no_verified_match" } else { "not_listed" };
+            assert_eq!(local["reason"], reason, "{trace}");
+            assert_eq!(trace["requested_model"], model);
+            assert_eq!(trace["effective_model"], expected);
+        } else {
+            assert!(local.is_null(), "{local}");
+        }
+    }
+}

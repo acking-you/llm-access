@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { catalogSources, kiroSwitchPlan } from "../src/console/usage-chain.ts";
+import { catalogSources, catalogDiscovery, kiroSwitchPlan, nativeCatalogDecision } from "../src/console/usage-chain.ts";
 
 test("目录来源只汇总同一轮的候选，不推算历史空值，不混淆目录命中与推理可用", () => {
   const row = {candidates: 250, live: 9, from_valkey: 125, from_postgres: 114, unknown: 1, runtime_ready: 240, refresh_due: 2};
@@ -192,4 +192,29 @@ test("Grok 402 的本地跳过、内部检查和真实上游请求分别标明",
   assert.doesNotMatch(label({ managed_service_contacted: true, retry_after_seconds: -1 }), /秒/);
   assert.doesNotMatch(label({ retry_after_seconds: 60 }), /内部服务|网关直接|复查/);
   assert.match(label({ state: "exhausted", sent_to_upstream: true }), /上游返回 HTTP 402/);
+});
+
+test("pool substitution distinguishes missing, unverified, restricted and cooldown; legacy misses stay uncertain", () => {
+  const plan = { model: "claude-fable-5.1", candidates: 250, not_listed: 250, listed: 0,
+    substitute: { model: "claude-opus-5.5", accounts: 121, reason: "not_listed" } };
+  const decision = nativeCatalogDecision({ requested_model: "claude-fable-5-1", kiro_catalog_discovery: plan });
+  assert.equal(decision.substitute, true);
+  assert.equal(decision.requested, "claude-fable-5-1");
+  assert.equal(decision.selected, "claude-opus-5.5");
+  assert.equal(decision.reasons, "未列出 250");
+  assert.equal(decision.cause, "原型号未列出");
+  const subset = { ...plan, not_listed: 248, busy: 1, unconfirmed: 1,
+    substitute: { ...plan.substitute, reason: "no_verified_match" } };
+  const verified = nativeCatalogDecision({ kiro_catalog_discovery: subset });
+  assert.equal(verified.substitute, true);
+  assert.equal(verified.cause, "已核实的目录中未找到原型号");
+  assert.equal(verified.reasons, "未列出 248 · 未核实 1 · 繁忙 1");
+  assert.equal(nativeCatalogDecision({ kiro_catalog_discovery: { ...subset, listed: 1 } }).substitute, false);
+  const partial = nativeCatalogDecision({ kiro_catalog_discovery: { ...plan, not_listed: 244, restricted: 1, cooldown: 2, unconfirmed: 3 } });
+  assert.equal(partial.substitute, false);
+  assert.equal(partial.reasons, "未列出 244 · 授权受限 1 · 冷却 2 · 未核实 3");
+  const old = { kiro_catalog_discovery: { checks: [{account:"demo", capability:"model_cooldown"}] } };
+  assert.equal(nativeCatalogDecision(old), null);
+  assert.match(catalogDiscovery(old)[0].capability, /未区分/);
+  assert.equal(catalogDiscovery({ kiro_catalog_discovery: { ...old.kiro_catalog_discovery, candidates: 1 } })[0].capability, "模型冷却中");
 });

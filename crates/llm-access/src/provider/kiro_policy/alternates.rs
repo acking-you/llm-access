@@ -37,8 +37,17 @@ fn release(id: &str) -> Option<Release> {
     })
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a == b || release(a).is_some_and(|key| Some(key) == release(b))
+pub(in crate::provider) fn opus_version(id: &str) -> Option<(u8, u8)> {
+    let key = release(id)?;
+    (key.family == 3).then_some((key.major, key.minor))
+}
+
+pub(in crate::provider) fn same(a: &str, b: &str) -> bool {
+    a == b
+        || release(a).is_some_and(|key| Some(key) == release(b))
+        || (a.starts_with("claude-fable-")
+            && b.starts_with("claude-fable-")
+            && a.replace('.', "-") == b.replace('.', "-"))
 }
 
 pub(in crate::provider) fn limit(model: &str) -> usize {

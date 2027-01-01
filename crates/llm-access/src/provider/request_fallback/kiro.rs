@@ -10,6 +10,31 @@ use super::{
     *,
 };
 
+/// Record the final native inference model only once physical evidence is
+/// available. A catalog choice or a local RPM refusal alone proves no send.
+pub(super) fn observe_model(event: &mut UsageEvent, detail: &Value) {
+    if event.mapped_model.is_some()
+        || detail["sol_pool_fallback"]["terminal"] == true
+        || !(detail["kiro_catalog_discovery"]["substitute"].is_object()
+            || detail["kiro_policy_fallback"]["triggered"] == true)
+    {
+        return;
+    }
+    event.mapped_model = detail["protocol_attempts"]
+        .as_array()
+        .and_then(|attempts| {
+            attempts.iter().rev().find(|entry| {
+                entry["scope"] == "inference"
+                    && matches!(
+                        entry["protocol"].as_str(),
+                        Some("kiro_generate" | "kiro_responses")
+                    )
+            })
+        })
+        .and_then(|entry| entry["model"].as_str())
+        .map(str::to_owned);
+}
+
 /// Route an explicit graph only after the ordinary Kiro validation boundary.
 #[derive(Clone)]
 pub(in crate::provider) struct GraphEntry;

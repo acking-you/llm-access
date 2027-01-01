@@ -394,6 +394,7 @@ impl ChainStore {
                 // Use only the physical sends owned by this layer.
                 let trace = self.protocol_trace.at(*index);
                 trace.append_to(&mut detail);
+                kiro::observe_model(attempt, &detail);
                 sol::observe(attempt, &mut detail);
                 trace.attach_usage(
                     &self.root.request_usage_event_id,

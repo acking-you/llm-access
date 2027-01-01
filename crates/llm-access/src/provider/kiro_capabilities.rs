@@ -28,6 +28,7 @@ use super::{
 use crate::kiro_refresh;
 
 pub(crate) mod claude_access;
+pub(super) mod discovery;
 pub(super) mod pool_catalog;
 pub(super) static CATALOG_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
@@ -443,6 +444,16 @@ impl CatalogState {
                     .then_some(false);
             }
             listed = true;
+        }
+        if listed
+            && model.starts_with("claude-")
+            && self
+                .pool_inventory
+                .as_ref()
+                .is_some_and(|inventory| inventory.restricted(model))
+        {
+            return (now.saturating_duration_since(*at) < self.directory_ttl(MODEL_COOLDOWN))
+                .then_some(false);
         }
         if !listed && self.rejected.contains_key(model) {
             // One upstream rejection contradicted the directory. Recheck

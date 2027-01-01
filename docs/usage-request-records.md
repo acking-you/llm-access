@@ -74,6 +74,28 @@ after headers arrive. Operators can release the loaded body while keeping the
 route visible. Linked attempts use the inspection view and do not trigger
 additional raw downloads.
 
+### Selecting a native Kiro model
+
+For business keys with Kiro model fallback enabled, the gateway looks for
+the requested Opus or Fable version in the key's own eligible pool first.
+If no exact match is found, a current account directory must both omit the
+requested version and allow a specific Opus. The highest eligible numeric
+Opus version wins. An exact match takes priority again on the next request.
+Explicit mappings, model controls, review traffic, consent gates and active
+model cooldowns keep their existing precedence.
+
+`kiro_catalog_discovery` groups local checks into counts and keeps per-account
+details for bounded live checks. An optional `substitute` records the model,
+supporting account count and reason. `not_listed` means every directory with
+credit was checked. `no_verified_match` leaves busy or unverified accounts
+explicitly unresolved. A failed lookup alone never selects an alternate.
+Older records may conflate a directory miss with a cooldown.
+
+Selection consumes no generation attempt. Admission and live checks still
+apply before a send. Keep the client ID in `model` and use inference entries
+in `protocol_attempts` to attribute the actual `mapped_model`. A planned
+substitution alone is insufficient evidence of a send.
+
 ### Same-account switches and quota skips
 
 A native refusal and its model switches belong only to the original Kiro

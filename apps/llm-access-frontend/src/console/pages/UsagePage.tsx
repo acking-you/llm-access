@@ -31,7 +31,7 @@ import { gatewayApi, inventoryProviders, isInventoryProvider, type InventoryProv
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
-import { kiroSwitchPlan, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
+import { kiroSwitchPlan, nativeCatalogDecision, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
 import { UsageModelDecision, UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
@@ -955,6 +955,11 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const floorTokens = numberValue(creditFloor.effective_input_floor_tokens);
   if (floorTokens > 0) badges.push({ label: `积分保底 ${compactNumber(floorTokens)} input${creditFloor.growth_limit_bypassed === true ? " · 高频小请求不限倍率" : creditFloor.growth_limit_applied === true ? " · 倍率封顶" : ""}`, tone: "info", title: `计费估算；${text(creditFloor.reference, "")}` });
 
+  const catalog = nativeCatalogDecision(diagnostics);
+  if (catalog?.substitute) badges.push({
+    label: "Kiro 池内换型号", tone: "info",
+    title: `${catalog.requested} → ${catalog.selected} · ${catalog.cause} · ${catalog.accounts} 个账号支持替代型号`,
+  });
   const fallback = kiroSwitchPlan(diagnostics);
   if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {
     const source = text(fallback.source_model, "?");

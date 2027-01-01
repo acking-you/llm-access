@@ -76,6 +76,14 @@ impl Inventory {
         self.models.iter().any(|(model, _)| model == id)
     }
 
+    // The same native release may occur on different directory pages
+    // under two spellings. Neither spelling can grant the other's consent.
+    pub(super) fn restricted(&self, id: &str) -> bool {
+        self.models.iter().any(|(model, granted)| {
+            !granted && crate::provider::kiro_policy::alternates::same(id, model)
+        })
+    }
+
     pub(super) fn live(
         now: Instant,
         has_claude: bool,
@@ -234,7 +242,7 @@ impl Selection {
                     .is_some_and(|at| now.saturating_duration_since(*at) < MODEL_COOLDOWN)
                 {
                     self.cooldown += 1;
-                } else if grant() == Some(false) {
+                } else if state.pool_inventory.as_ref().is_some_and(|i| i.restricted(model)) {
                     self.restricted += 1;
                 } else {
                     self.not_listed += 1;
