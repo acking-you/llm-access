@@ -83,7 +83,9 @@ key's authorized routes with the private review pool's ready identities.
 Require positive credit above the account floor, a complete catalog
 without Claude, Sol access and consent. Recheck eligibility on the hydrated
 account. The normal scheduler, account concurrency caps, proxy, RPM window
-and cooldowns apply. A recognized decimal Claude alias absent from the
+and cooldowns apply. Fable 5.1 accepts both `claude-fable-5-1` and
+`claude-fable-5.1`. This selects neither an older custom Fable 5 profile nor
+an unlisted native model. A recognized decimal Claude alias absent from the
 native catalog can reach the next configured stage only after the entire
 request passes conversion, validation and admission. The skipped native
 attempt records each capability check without claiming an upstream send.

@@ -543,6 +543,19 @@ mod tests {
     }
 
     #[test]
+    fn fable_minor_uses_only_its_exact_discovered_id() {
+        for native in ["claude-fable-5.1", "claude-fable-5-1"] {
+            let registry =
+                KiroModelRegistry::new(Vec::new(), vec![upstream_model(native)]).expect("registry");
+            for alias in ["claude-fable-5-1", "claude-fable-5.1", "Fable5.1"] {
+                assert_eq!(registry.upstream_model_id(alias).as_deref(), Some(native));
+            }
+            assert!(registry.resolve("claude-fable-5").is_none());
+            assert!(registry.resolve("claude-fable-5-11").is_none());
+        }
+    }
+
+    #[test]
     fn custom_model_inherits_target_capabilities_and_is_listed() {
         let registry = KiroModelRegistry::from_records(vec![AdminKiroModelProfile {
             model_id: "claude-fable-5".to_string(),
@@ -558,6 +571,8 @@ mod tests {
         }])
         .expect("registry");
 
+        assert!(registry.resolve("claude-fable-5-1").is_none());
+        assert!(registry.upstream_model_id("claude-fable-5.1").is_none());
         let fable = registry.resolve("claude-fable-5").expect("fable");
         assert_eq!(fable.target_model_id, "claude-opus-5");
         assert!(fable.authoritative_target);

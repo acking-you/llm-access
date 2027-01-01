@@ -49,6 +49,9 @@ pub fn decimal_claude_alias(model: &str) -> Option<String> {
         "sonnet-5-6" | "sonnet5-6" | "sonnet56" | "sonnet-56" | "5-6-sonnet" | "56-sonnet" => {
             "claude-sonnet-5.6"
         },
+        // This public version can use a configured next layer after discovery.
+        // Do not resolve it through a custom Fable 5 profile or the Opus family.
+        "fable-5-1" | "fable5-1" | "fable51" | "fable-51" | "5-1-fable" => "claude-fable-5.1",
         "opus-5-5" | "opus5-5" | "opus55" | "opus-55" | "5-5-opus" => "claude-opus-5.5",
         "sonnet-5-5" | "sonnet5-5" | "sonnet55" | "sonnet-55" | "5-5-sonnet" => "claude-sonnet-5.5",
         _ => return None,
@@ -169,7 +172,8 @@ pub fn map_model(model: &str) -> Option<String> {
 /// Returns the context window size (in tokens) for the given model.
 /// Newer long-context Kiro models get 1M; everything else defaults to 200K.
 pub fn get_context_window_size(model: &str) -> i32 {
-    if decimal_claude_alias(model).is_some() {
+    // Recognition for fallback does not imply a larger native context.
+    if decimal_claude_alias(model).is_some_and(|id| !id.starts_with("claude-fable-")) {
         return 1_000_000;
     }
     match map_model(model) {
@@ -191,6 +195,28 @@ pub fn get_context_window_size(model: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fable_minor_is_a_lookup_key_only() {
+        for name in [
+            "claude-fable-5-1",
+            "Claude Fable 5.1",
+            "anthropic/claude-fable-5.1[1m]",
+            "fable5.1",
+            "fable51",
+        ] {
+            assert_eq!(decimal_claude_alias(name).as_deref(), Some("claude-fable-5.1"));
+            assert_eq!(map_model(name), None, "{name}");
+            assert_eq!(get_context_window_size(name), 200_000, "{name}");
+        }
+        assert_eq!(
+            decimal_claude_alias("claude-fable-5-1-thinking-high").as_deref(),
+            Some("claude-fable-5.1-high")
+        );
+        for name in ["claude-fable-5", "claude-fable-5-11", "other:fable-5.1", "fable5.1-ultra"] {
+            assert_eq!(decimal_claude_alias(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn zero_minor_uses_the_base_release_and_preserves_effort() {
