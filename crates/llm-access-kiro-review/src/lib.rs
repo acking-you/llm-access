@@ -43,13 +43,13 @@ impl Default for Policy {
     }
 }
 
-/// A reviewer may only be selected from an unexpired, nonempty catalog.
+/// A reviewer requires a complete nonempty catalog and live admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// No positive available balance above the configured floor.
     NoCredit,
-    /// No complete, recent catalog for this account.
+    /// No complete catalog for this account and route scope.
     Unknown,
     /// At least one Claude model was present in the authoritative catalog.
     HasClaude,

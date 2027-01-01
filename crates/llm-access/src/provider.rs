@@ -441,6 +441,8 @@ struct KiroResponseContext {
 
 #[derive(Clone)]
 struct KiroPolicyFallbackPlan {
+    /// Actual alternate IDs, scoped to this account and this turn.
+    tried: Vec<String>,
     tool_bridge: llm_access_kiro::canonical::native_tools::ToolBridge,
     context_compaction_enabled: bool,
     implicit_model_effort: Option<String>,
@@ -454,6 +456,10 @@ struct KiroPolicyFallbackPlan {
 }
 
 struct KiroPolicyFallbackRequest {
+    switch_index: usize,
+    switch_limit: usize,
+    selection: &'static str,
+    configured_skip: Option<&'static str>,
     compacted_input_tokens: Option<i32>,
     client_tool_result_count: usize,
     source_model: String,

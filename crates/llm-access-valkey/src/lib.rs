@@ -1,6 +1,7 @@
 //! Shared Valkey transport and cache operations for the control and usage
 //! planes. The caller owns the schema for each typed payload.
 mod connection;
+mod kiro_catalog;
 use std::time::Duration;
 
 use anyhow::Context;

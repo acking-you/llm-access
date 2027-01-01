@@ -229,7 +229,7 @@ async fn claude_access_catalog_respects_slots_rpm_cache_and_does_not_generate() 
     let state = &setup.state;
     let enabled = std::collections::HashSet::from(["kiro-a".to_string()]);
     let check = || async {
-        serde_json::to_value(claude_access::refresh(state, &enabled, vec!["kiro-a".into()]).await)
+        serde_json::to_value(claude_access::refresh(state, &enabled, vec!["kiro-a".into()], false).await)
             .expect("checks")
     };
     let lease = || {
@@ -254,12 +254,16 @@ async fn claude_access_catalog_respects_slots_rpm_cache_and_does_not_generate() 
     assert_eq!(a[0]["catalog"]["claude"][0]["id"], "claude-opus-4-8");
     assert_eq!(a[0]["catalog"]["model_count"], 3);
     assert_eq!(rpm().observed, 1);
+    let force = || async {
+        serde_json::to_value(
+            claude_access::refresh(state, &enabled, vec!["kiro-a".into()], true).await,
+        )
+        .expect("forced")
+    };
+    assert_eq!(force().await[0]["outcome"], "refreshed");
+    assert_eq!(rpm().observed, 2);
+    assert_eq!(force().await[0]["outcome"], "rpm");
     crate::provider::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-    state
-        .rpm_limiter
-        .try_reserve("kiro:kiro-a", 2, std::time::Instant::now())
-        .expect("second start")
-        .commit();
     assert_eq!(check().await[0]["outcome"], "rpm");
     assert!(peers.calls.lock().expect("calls").is_empty());
 }

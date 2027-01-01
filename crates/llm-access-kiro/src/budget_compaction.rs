@@ -7,6 +7,7 @@
 //! historical tool exchanges may subsequently be removed. Current calls stay
 //! paired with their results. Failure to fit is explicit, never silent success.
 
+mod pdf;
 pub mod sol;
 mod tokens;
 
@@ -34,11 +35,27 @@ pub struct Budget {
 pub struct Size {
     /// Estimated tokens, including tools, nested arguments/results and media.
     pub estimated_input_tokens: u64,
-    /// Visual tokens for Claude image attachments, excluding their transport
+    /// Visual tokens for image attachments, excluding their transport
     /// encoding.
     pub estimated_image_tokens: u64,
+    /// Present only for PDFs whose visible page trees support a media estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfBudget>,
     /// Same Unicode-character lower bound used by the native hard preflight.
     pub input_content_chars: usize,
+}
+
+/// Non-content diagnostics for budget estimation. These are not billed tokens.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct PdfBudget {
+    /// Attachments measured separately from the surrounding text.
+    pub documents: u64,
+    /// Visible page count across the measured attachments.
+    pub pages: u64,
+    /// Decoded bytes, excluding Base64 transport overhead.
+    pub bytes: u64,
+    /// Local reserve included in the overall input estimate.
+    pub estimated_tokens: u64,
 }
 
 impl Size {
@@ -232,7 +249,7 @@ fn compact_inner(
     model: &str,
     sol_plan: Option<&mut crate::canonical::EffectiveRequest>,
 ) -> Result<Report, String> {
-    // Reuse image costs across all reductions of the same history.
+    // Reuse media costs across all reductions of the same history.
     // A prefix cut builds a fresh counter for the new indices.
     let mut counter = tokens::Counter::new(state, model)?;
     let before = counter.measure(state, system_prompt);
@@ -260,6 +277,7 @@ fn compact_inner(
 
     if let Some(plan) = sol_plan {
         sol::trim_history(plan, state, &mut counter, &mut report, system_prompt)?;
+        sol::trim_tool_reasoning(plan, state, &counter, &mut report, system_prompt)?;
         if report.after.fits(budget) {
             report.outcome = "compacted";
             return Ok(report);

@@ -1,6 +1,7 @@
 //! End-to-end terminal segment tests use local catalogs and native Kiro
 //! peers. The private review key and the original inference key are distinct.
 use super::*;
+mod restart;
 
 #[derive(Debug, Clone, Copy)]
 enum Entry {

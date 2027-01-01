@@ -59,6 +59,7 @@ tower-http = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
 uuid = { version = "1.24", features = ["v4", "v7"] }
+zstd = "0.13"
 
 [dev-dependencies]
 llm-access-admission = { path = "../llm-access-admission", features = ["test-support"] }
@@ -66,4 +67,3 @@ llm-access-geoip = { path = "../llm-access-geoip", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-zstd = "0.13"

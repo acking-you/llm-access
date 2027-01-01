@@ -48,7 +48,7 @@ test("reads all pages and refuses partial, duplicate or changing inventories", a
   assert.deepEqual(pages, [0, 200, 400]);
   const list = view.rows.map(row => describeAccount(row, now, "day"));
   assert.deepEqual(counts(list), { available: 12, limited: 3, absent: 105, skipped: 289, unknown: 41 });
-  assert.equal(list.filter(row => row.canCheck).length, 41);
+  assert.equal(list.filter(row => row.canCheck).length, 109);
   assert.equal(list.filter(row => matchesAccount(row, { ...allAccounts, status: "enabled" })).length, 251);
   assert.equal(list.filter(row => row.active24h).length, 125);
   await assert.rejects(load([account(1), account(1)]), /账号列表/);
@@ -65,7 +65,8 @@ test("stale, empty, unknown, disabled and depleted never prove a loss of Claude"
   const view = await load([account(120), empty, unknown, account(256), account(190)]);
   const list = view.rows.map(row => describeAccount(row, now, "day"));
   assert.deepEqual(list.map(r => r.access), ["unknown", "unknown", "skipped", "skipped", "skipped"]);
-  assert.deepEqual(list.map(r => r.canCheck), [true, false, false, false, false]);
+  // A forced check bypasses catalog age, never the reserve or live limits.
+  assert.deepEqual(list.map(r => r.canCheck), [false, true, false, false, false]);
   assert.equal(describeAccount(view.rows[0], now - 1, "day").access, "absent");
   const previous = describeAccount(view.rows[0], now, "latest");
   assert.equal(previous.access, "absent");
@@ -102,7 +103,9 @@ test("login, issue, runtime capacity and activity filter independently from Clau
   assert.equal(describeAccount({ ...first, in_flight: 2 }, now, "day").state, "busy");
   assert.equal(describeAccount({ ...first, rpm: { started: 2, pending: 0, retry_after_ms: 1200 } }, now, "day").state, "rpm");
   assert.equal(reserve.state, "reserve");
-  assert.ok(reserve.canCheck);
+  assert.equal(reserve.canCheck, false, "forced refresh still respects the credit reserve");
+  assert.equal(cooling.canCheck, false);
+  assert.equal(describeAccount(cooling, now + 60_000, "day").canCheck, true);
   assert.ok(matchesAccount(reserve, { ...allAccounts, status: "blocked" }));
   assert.ok(reserve.active24h);
   assert.ok(!describeAccount(reserve, now + 86400000, "day").active24h);

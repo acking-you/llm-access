@@ -327,6 +327,8 @@ pub(crate) async fn list_claude_access(
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccessRefresh {
     accounts: Vec<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 pub(crate) async fn refresh_claude_access(
@@ -361,8 +363,13 @@ pub(crate) async fn refresh_claude_access(
         .filter(|row| !row.disabled && seen.contains(&row.name))
         .map(|row| row.name)
         .collect();
-    let results =
-        provider::claude_access::refresh(&state.provider_state, &enabled, request.accounts).await;
+    let results = provider::claude_access::refresh(
+        &state.provider_state,
+        &enabled,
+        request.accounts,
+        request.force,
+    )
+    .await;
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({

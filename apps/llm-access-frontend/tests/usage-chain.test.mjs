@@ -1,5 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { catalogSources } from "../src/console/usage-chain.ts";
+
+test("目录来源只汇总同一轮的候选，不推算历史空值，不混淆目录命中与推理可用", () => {
+  const row = {candidates: 250, live: 9, from_valkey: 125, from_postgres: 114, unknown: 1, runtime_ready: 240, refresh_due: 2};
+  const view = catalogSources(row);
+  assert.equal(view.known, 248);
+  assert.equal(view.ready, 240);
+  assert.deepEqual(view.segments.map(item => item.count), [9, 125, 114, 1, 1]);
+  for (const patch of [{unknown: -1}, {live: null}, {runtime_ready: 249}, {candidates: 200}]) {
+    assert.equal(catalogSources({...row, ...patch}), undefined);
+  }
+  assert.equal(catalogSources(undefined), undefined);
+});
 import { grokBalance, loadRequestChain, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usagePermalink } from "../src/console/usage-chain.ts";
 const attempt = (n, status, extra = {}) => ({ provider_type: "kiro", id: `usage-${n}`, model: n ? "fallback-model" : "gpt", status_code: status, routing_diagnostics_json: { request_chain: { chain_id: "chain", attempt: n }, ...(n ? { moderation_fallback_chain: { attempt: n, target_count: 3 } } : {}) }, ...extra });
 
@@ -151,4 +164,13 @@ test("per-account catalog checks stay on their own chain attempt", async () => {
   assert.match(suspension("account_snapshot_changed").reason, /未覆盖/);
   const legacy = accountTimeline({ kiro_cache_routing: { attempts: [{ selected_account: "legacy" }] } });
   assert.equal(legacy[0].capability, "未记录能力检查");
+  assert.equal(legacy[0].catalog, "");
+  const traced = accountTimeline({ kiro_cache_routing: { attempts: [
+    { catalog: { source: "valkey", memory_hit: false, refreshed: true, age_seconds: 3601 } },
+    { catalog: { source: "postgres", memory_hit: false, refreshed: false, refresh_due: true } },
+    { catalog: { source: "live", memory_hit: true, refreshed: false, age_seconds: 0 } },
+  ] } });
+  assert.equal(traced[0].catalog, "Valkey 恢复 · 1 小时前 · 本次已更新");
+  assert.equal(traced[1].catalog, "PostgreSQL 恢复 · 待更新");
+  assert.equal(traced[2].catalog, "已核验目录 · 0 秒前 · 内存命中");
 });

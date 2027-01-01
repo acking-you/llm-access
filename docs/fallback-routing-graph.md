@@ -80,7 +80,7 @@ session and current policy. Changed bodies or stale policy cannot reuse it.
 
 Only the concrete `gpt-5.6-sol` model is eligible. Intersect the original
 key's authorized routes with the private review pool's ready identities.
-Require positive credit above the account floor, a recent complete catalog
+Require positive credit above the account floor, a complete catalog
 without Claude, Sol access and consent. Recheck eligibility on the hydrated
 account. The normal scheduler, account concurrency caps, proxy, RPM window
 and cooldowns apply. A recognized decimal Claude alias absent from the
@@ -88,7 +88,8 @@ native catalog can reach the next configured stage only after the entire
 request passes conversion, validation and admission. The skipped native
 attempt records each capability check without claiming an upstream send.
 
-Selection reuses current catalogs. If no candidate is ready, a cold
+Selection reuses [persisted directories](kiro-review-pool.md#directory-lifetime)
+and verifies stale parameters on the selected account. If no candidate is ready, a cold
 gateway can check at most four unknown, funded accounts authorized for
 both keys within a shared three-second window. Concurrent cold starts
 serialize and recheck the cache. Viewing the dashboard does no discovery.
@@ -265,11 +266,16 @@ after protocol conversion. A dropped stream keeps any usage already observed.
   The first output commits the node: later failures terminate that stream and
   never start another account, transport, or graph node. Heartbeats and empty
   lifecycle frames do not commit the node.
-- Native Kiro Responses refusal deltas retain their policy meaning through the
-  native adapter. The adapter suppresses refusal text and preserves accounting
-  attached to the terminal refusal. A refusal before output advances to the
-  configured successor. If a refusal arrives after genuine output, the active
-  stream ends with the refusal and the failed request finalizes the ban evidence.
+- Kiro Generate and Responses keep terminal native refusals separate from
+  synchronous gateway moderation. When key policy allows retries, a Claude
+  refusal before output or tool execution can try two distinct models on
+  the same account. First prefer its configured Claude target. Then consider
+  verified recommendations and the account's remaining eligible Claude models.
+  Implicit targets cannot increase the tier or known rate multiplier.
+  Each send uses the same account RPM budget. Usage stores the reason,
+  source and target, result and actual protocol. The existing graph handles
+  any eligible successor after local attempts. Committed output, tool use and
+  global blocks still prevent replay.
 - Streaming native Kiro with an eligible successor and continuation enabled gets
   20 seconds after admission for native account selection, transport retries, and
   the first output. An upstream headers timeout sends the request to the successor

@@ -343,6 +343,13 @@ impl llm_access_core::store::native::ProviderRouteStore for ForcedProxyRouteStor
         self.inner.kiro_claude_history(names).await
     }
 
+    async fn kiro_pool_catalogs(
+        &self,
+        lookups: &[llm_access_core::store::KiroCatalogLookup],
+    ) -> anyhow::Result<llm_access_core::store::KiroPoolCatalogs> {
+        self.inner.kiro_pool_catalogs(lookups).await
+    }
+
     async fn resolve_kiro_route(
         &self,
         key: &AuthenticatedKey,

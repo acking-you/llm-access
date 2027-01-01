@@ -84,6 +84,8 @@ pub(super) struct DecisionUsage {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct AttemptUsage {
     pub attempt: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<super::kiro_capabilities::pool_catalog::Trace>,
     pub account_name: String,
     pub account_group_id_at_event: Option<String>,
     pub route_strategy_at_event: llm_access_core::provider::RouteStrategy,
@@ -332,6 +334,7 @@ async fn call_attempt<P: DecisionPolicy>(
     let index = usage.attempts.len();
     usage.attempts.push(AttemptUsage {
         attempt: index + 1,
+        catalog: matches!(client.target, Target::Pool { .. }).then(|| super::kiro_capabilities::pool_catalog::Trace::start(client.route, client.target.model())),
         account_name: client.route.account_name.clone(),
         account_group_id_at_event: client.route.account_group_id_at_event.clone(),
         route_strategy_at_event: client.route.route_strategy_at_event,
@@ -584,6 +587,9 @@ async fn call_attempt<P: DecisionPolicy>(
     .unwrap_or(Err(DecisionError::Timeout));
     // A later transport failure must not discard an observed refusal or other
     // terminal decision failure and turn it into account failover.
+    if let Some(trace) = &mut entry.catalog {
+        trace.finish(client.route);
+    }
     let result = failure.map_or(result, Err);
     if result.is_ok() && client.target.model() == MODEL {
         super::kiro_capabilities::confirm_classifier(client.route, started);

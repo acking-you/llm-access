@@ -48,6 +48,127 @@ fn conversation() -> Conversation {
     dialog
 }
 
+fn signed(label: &str, size: usize) -> AssistantPart {
+    AssistantPart::Reasoning(crate::wire::ReasoningContent::ReasoningText {
+        reasoning_text: crate::wire::ReasoningText {
+            text: "summary".into(),
+            signature: format!("{label}{}", "Z3e1L9q8".repeat(size)),
+        },
+    })
+}
+
+#[test]
+fn single_long_tool_chain_can_fit_sol_without_cutting_prose_or_call_results() {
+    let mut c = Conversation::single("gpt-5.6-sol", "root", "keep-current".into());
+    c.instructions = Some("keep-system".into());
+    c.history = vec![
+        Turn::User(vec![UserPart::Text("keep-task".into())]),
+        assistant(vec![
+            signed("keep-protected", 4),
+            AssistantPart::Call(ToolUseEntry::new("plan", "update_plan")),
+        ]),
+        Turn::User(vec![output("plan")]),
+    ];
+    // Synthetic 43 reasoning blocks, 51 calls, with parallel results
+    // delivered in reverse order. No complete user exchange to drop.
+    for i in 0..41 {
+        let id = format!("step-{i}");
+        let mut parts = vec![
+            signed(&format!("history-{i}-seal"), 3200),
+            AssistantPart::Text(format!("keep-answer-{i}")),
+            AssistantPart::Call(
+                ToolUseEntry::new(&id, "read_file")
+                    .with_input(serde_json::json!({"signature":"keep-user-argument"})),
+            ),
+        ];
+        let mut results = vec![output(&id)];
+        if i < 8 {
+            let other = format!("parallel-{i}");
+            parts.push(call(&other));
+            results.insert(0, output(&other));
+        }
+        c.history.push(assistant(parts));
+        c.history.push(Turn::User(results));
+    }
+    c.history
+        .push(assistant(vec![signed("keep-current-seal", 32), call("current")]));
+    c.current.push(output("current"));
+    let original = Arc::new(c);
+    for (protocol, system) in [(Protocol::Generate, false), (Protocol::Responses, true)] {
+        let mut plan = EffectiveRequest::new(original.clone(), protocol);
+        plan.system_field = system;
+        let mut state = project(&original, system, None);
+        let r = compact_plan(&mut plan, &mut state, budget(900_000)).expect("valid");
+        assert_eq!(r.outcome, "compacted");
+        assert!(r.before.estimated_input_tokens > SHORT_CONTEXT);
+        assert!(r.after.estimated_input_tokens <= SHORT_CONTEXT);
+        assert_eq!(r.stages.len(), 1);
+        assert_eq!(r.stages[0].operation, "omit_settled_tool_reasoning");
+        let n = r
+            .sol_short_context
+            .as_ref()
+            .expect("Sol policy")
+            .omitted_tool_reasoning_blocks
+            .expect("count");
+        assert!((1..41).contains(&n));
+        let audit = serde_json::to_string(&r).expect("report");
+        assert!(!audit.contains("keep-") && !audit.contains("Z3e1L9q8"));
+        let projected = project(&plan.conversation, system, None);
+        assert_eq!(
+            serde_json::to_vec(&projected).expect("fixture serialization"),
+            serde_json::to_vec(&state).expect("fixture serialization")
+        );
+        let wire = plan.compile(None).expect("compile");
+        let body = std::str::from_utf8(&wire).expect("fixture serialization");
+        for kept in [
+            "keep-system",
+            "keep-task",
+            "keep-answer-0",
+            "keep-protected",
+            "keep-user-argument",
+            "keep-current-seal",
+            "result-parallel-0",
+            "result-step-0",
+            "result-current",
+            "keep-current",
+            "history-40-seal",
+        ] {
+            assert!(body.contains(kept), "{kept}");
+        }
+        assert!(!body.contains("history-0-seal"));
+        assert_eq!(body.matches("result-step-").count(), 41);
+    }
+    let intact = project(&original, true, None);
+    assert!(serde_json::to_string(&intact)
+        .expect("fixture serialization")
+        .contains("history-0-seal"));
+}
+
+#[test]
+fn tool_reasoning_never_uses_the_current_result_as_a_settled_boundary() {
+    let mut c = Conversation::single("gpt-5.6-sol", "root", "latest".into());
+    c.history = vec![
+        Turn::User(vec![UserPart::Text("task".into())]),
+        assistant(vec![signed("active", 400), call("active")]),
+    ];
+    c.current.push(output("active"));
+    let mut state = project(&c, true, None);
+    let mut plan = EffectiveRequest::new(Arc::new(c), Protocol::Responses);
+    let report = compact_plan(&mut plan, &mut state, budget(500)).expect("valid");
+    assert_eq!(report.outcome, "cannot_fit");
+    assert_eq!(
+        report
+            .sol_short_context
+            .expect("Sol policy")
+            .omitted_tool_reasoning_blocks,
+        None
+    );
+    let request = plan.compile(None).expect("compile");
+    assert!(std::str::from_utf8(&request)
+        .expect("fixture serialization")
+        .contains("activeZ3e1"));
+}
+
 #[test]
 fn a_closed_parallel_prefix_is_omitted_only_on_sol_and_both_protocols_keep_live_tools() {
     let original = Arc::new(conversation());

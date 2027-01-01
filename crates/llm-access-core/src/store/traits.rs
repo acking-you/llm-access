@@ -247,6 +247,22 @@ pub trait ProviderRouteStore: Send + Sync {
         async { Ok(Default::default()) }
     }
 
+    /// Load completed inventories for lazy pool admission. Stores without a
+    /// shared cache can reuse their existing history reader.
+    fn kiro_pool_catalogs(
+        &self,
+        lookups: &[super::KiroCatalogLookup],
+    ) -> impl std::future::Future<Output = anyhow::Result<super::KiroPoolCatalogs>> + Send {
+        async move {
+            let names = lookups
+                .iter()
+                .map(|lookup| lookup.name.clone())
+                .collect::<Vec<_>>();
+            let history = self.kiro_claude_history(&names).await?;
+            Ok(super::pool_catalogs_from_history(lookups, history))
+        }
+    }
+
     /// Resolve Cursor account candidates allowed by an authenticated key.
     fn resolve_cursor_route_candidates(
         &self,

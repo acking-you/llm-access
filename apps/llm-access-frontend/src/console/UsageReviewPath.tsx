@@ -1,6 +1,8 @@
 import { Pill } from "./components";
 import { asArray, asObject, formatDuration, text } from "./model";
 import { UsageProtocolTimeline } from "./UsageProtocolTimeline";
+import { catalogTrace } from "./usage-chain";
+import { UsageCatalog } from "./UsageCatalog";
 import { fallbackReason, poolFailure, type ReviewRecord } from "./usage-review";
 import "./usage-review.css";
 
@@ -36,6 +38,11 @@ export function UsageReviewPath({ record, onOpen }: { record: ReviewRecord; onOp
         <div><small>实际账号</small><strong>{text(pool.account_name, "未发送")}</strong>
           <span>{reason ? poolFailure[reason] ?? reason : "审核 HTTP " + text(pool.status_code)}</span></div>
       </div>
+      <UsageCatalog value={summary} title="审核池目录" />
+      {asArray(diagnostics.review_kiro_attempts).map((attempt, i) => {
+        const trace = catalogTrace(asObject(attempt).catalog);
+        return trace && <p key={i}>审核尝试 {i + 1} · {trace}</p>;
+      })}
       {resolvedElsewhere && <p>原审核链接手 · {actual}</p>}
       {!event && <UsageProtocolTimeline diagnostics={pool} />}
     </>}

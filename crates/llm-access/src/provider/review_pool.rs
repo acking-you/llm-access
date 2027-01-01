@@ -15,7 +15,9 @@ use llm_access_core::store::{
 use serde::Serialize;
 
 use super::{
-    kiro_capabilities::{catalog_key, discovery_lease, refresh_review_catalog, review_membership},
+    kiro_capabilities::{
+        catalog_key, discovery_lease, pool_catalog, refresh_review_catalog, review_membership,
+    },
     kiro_dispatch::normalize_kiro_limits,
     route_selection::hydrate_kiro_route_for_dispatch,
     structured_review::resolve_review_key,
@@ -44,6 +46,13 @@ pub(super) struct Summary {
     pub model_rank: Option<usize>,
     pub selected_candidates: usize,
     pub catalog_ttl_seconds: u64,
+    pub restored: usize,
+    pub live: usize,
+    pub from_valkey: usize,
+    pub from_postgres: usize,
+    pub runtime_ready: usize,
+    pub refresh_due: usize,
+    pub legacy: usize,
 }
 
 #[derive(Serialize)]
@@ -53,6 +62,9 @@ struct Account {
     #[serde(flatten)]
     membership: Membership,
     catalog_age_seconds: Option<u64>,
+    catalog_source: Option<pool_catalog::Origin>,
+    refresh_due: bool,
+    runtime_ready: bool,
     blocked_by: Option<&'static str>,
 }
 
@@ -183,11 +195,18 @@ fn evaluate(
     let now = Instant::now();
     let mut accounts = Vec::with_capacity(routes.len());
     for (route, (in_flight, _)) in routes.iter().zip(loads) {
-        let (membership, age) = if !funded_route(route)
+        let (membership, evidence) = if !funded_route(route)
             || !super::route_selection::credit_available(route, scheduler) {
             (Membership::excluded(State::NoCredit), None)
-        } else if let Some((membership, age)) = review_membership(route, policy) {
-            (membership, Some(age))
+        } else if let Some((membership, evidence)) = review_membership(route, policy) {
+            summary.restored += usize::from(evidence.source != pool_catalog::Origin::Live);
+            summary.live += usize::from(evidence.source == pool_catalog::Origin::Live);
+            summary.from_valkey += usize::from(evidence.source == pool_catalog::Origin::Valkey);
+            summary.from_postgres += usize::from(evidence.source == pool_catalog::Origin::Postgres);
+            summary.legacy += usize::from(evidence.legacy);
+            summary.runtime_ready += usize::from(evidence.runtime_ready);
+            summary.refresh_due += usize::from(evidence.refresh_due);
+            (membership, Some(evidence))
         } else {
             (Membership::excluded(State::Unknown), None)
         };
@@ -243,7 +262,10 @@ fn evaluate(
             account_name: route.account_name.clone(),
             remaining: remaining(route),
             membership,
-            catalog_age_seconds: age,
+            catalog_age_seconds: evidence.map(|e| e.age_seconds),
+            catalog_source: evidence.map(|e| e.source),
+            refresh_due: evidence.is_some_and(|e| e.refresh_due),
+            runtime_ready: evidence.is_some_and(|e| e.runtime_ready),
             blocked_by,
         });
     }
@@ -321,6 +343,7 @@ pub(super) async fn sol_pool(
         .collect();
     let (mut routes, _) = candidates(key, deps).await?;
     routes.retain(|route| allowed.contains(&catalog_key(route)));
+    pool_catalog::restore(&routes, deps.route_store.as_ref()).await;
     let (mut summary, mut accounts) = evaluate(&routes, &policy, deps);
     if summary.ready == 0 && summary.unknown > 0 {
         // One bounded batch even when many callers hit a cold instance
@@ -393,11 +416,12 @@ pub(super) async fn select(
 ) -> Result<Selection, &'static str> {
     policy.validate().map_err(|_| "review_pool_invalid")?;
     let (routes, credit_skipped_count) = candidates(key, deps).await?;
+    pool_catalog::restore(&routes, deps.route_store.as_ref()).await;
     let (mut summary, mut accounts) = evaluate(&routes, policy, deps);
     // On cold start sample a few unknown accounts. Never fan a single
     // review out to the entire inventory. Normal dispatch also warms this
     // cache.
-    if summary.unknown > 0 && summary.model_rank != Some(1) {
+    if summary.unknown > 0 && summary.ready == 0 {
         let _ = tokio::time::timeout(
             Duration::from_secs(3),
             discover_unknown(&routes, &accounts, deps),
@@ -437,6 +461,7 @@ pub(crate) async fn overview(
         .await
         .map_err(|e| e.kind)?;
     let (routes, credit_skipped_count) = candidates(&key, &deps).await?;
+    pool_catalog::restore(&routes, deps.route_store.as_ref()).await;
     let enabled = key.fallback.review_pool.is_some();
     let policy = key.fallback.review_pool.unwrap_or_default();
     policy.validate()?;
@@ -447,7 +472,8 @@ pub(crate) async fn overview(
         let end = (start + PAGE).min(routes.len());
         let cold = routes[start..end]
             .iter()
-            .filter(|r| funded_route(r) && review_membership(r, &policy).is_none())
+            .filter(|r| funded_route(r) && review_membership(r, &policy)
+                .is_none_or(|(_, evidence)| !evidence.runtime_ready))
             .cloned()
             .collect::<Vec<_>>();
         // Bound the entire page including semaphore contention when another

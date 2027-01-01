@@ -3241,6 +3241,128 @@ model:"cursor-test".into(),
     }
 
     #[tokio::test]
+    #[ignore = "requires isolated TEST_POSTGRES_URL and LLM_ACCESS_TEST_VALKEY_URL"]
+    async fn kiro_pool_read_through_cache_restores_and_replaces_only_matching_evidence(
+    ) -> anyhow::Result<()> {
+        use llm_access_core::store::{
+            KiroCatalogLookup, KiroCatalogObservation, KiroCatalogSource, KiroClaudeUpdate,
+        };
+        let database_url = std::env::var("TEST_POSTGRES_URL")?;
+        let _guard = test_db_guard().await;
+        reset_test_db(&database_url).await?;
+        seed_test_kiro_account_page_fixture(&database_url).await?;
+        let cache_config = crate::request_cache::RequestCacheConfig {
+            url: std::env::var("LLM_ACCESS_TEST_VALKEY_URL")?,
+            key_prefix: format!("llma:test:directory:{}", std::process::id()),
+        };
+        let name = "kiro-credit";
+        let digest = "a".repeat(64);
+        let request = KiroCatalogLookup {
+            name: name.into(),
+            identity_digest: digest.clone(),
+            scope_digest: "b".repeat(64),
+        };
+        let lookup = std::slice::from_ref(&request);
+        let row = |at_ms, id: &str| {
+            KiroClaudeUpdate::Catalog(KiroCatalogObservation {
+                at_ms,
+                model_count: 1,
+                listed: vec![id.into()],
+                claude: Default::default(),
+                restricted: Vec::new(),
+                scope_digest: Some(request.scope_digest.clone()),
+                runtime_v1: Some("opaque-runtime".to_owned()),
+                ..Default::default()
+            })
+        };
+        let key = (name.to_owned(), digest.clone());
+        let pg = super::PostgresControlRepository::connect(&database_url, None).await?;
+        pg.update_claude_history(name, &digest, row(1, "a")).await?;
+        let cold =
+            super::PostgresControlRepository::connect(&database_url, Some(cache_config.clone()))
+                .await?;
+        assert_eq!(cold.load_pool_catalogs(lookup).await?[&key].1, KiroCatalogSource::Postgres);
+        let hot =
+            super::PostgresControlRepository::connect(&database_url, Some(cache_config)).await?;
+        let read = hot.load_pool_catalogs(lookup).await?;
+        assert_eq!(read[&key].1, KiroCatalogSource::Valkey);
+        assert_eq!(read[&key].0.listed, ["a"]);
+        // A writer lost Valkey after committing. A syntactically valid
+        // shared snapshot must not hide the replacement after restart.
+        pg.update_claude_history(name, &digest, row(2, "newer"))
+            .await?;
+        let repaired = cold.load_pool_catalogs(lookup).await?;
+        assert_eq!(repaired[&key].1, KiroCatalogSource::Postgres);
+        assert_eq!(repaired[&key].0.listed, ["newer"]);
+        assert_eq!(hot.load_pool_catalogs(lookup).await?[&key].1, KiroCatalogSource::Valkey);
+        hot.update_claude_history(name, &digest, row(3, "recovered"))
+            .await?;
+        hot.update_claude_history(name, &digest, row(2, "stale"))
+            .await?;
+        let update = cold.load_pool_catalogs(lookup).await?;
+        assert_eq!(update[&key].0.listed, ["recovered"]);
+        assert_eq!(update[&key].1, KiroCatalogSource::Valkey);
+        assert_eq!(update[&key].0.runtime_v1.as_deref(), Some("opaque-runtime"));
+        let observed = hot.load_claude_history(&[name.to_owned()]).await?;
+        assert_eq!(
+            observed[&key]
+                .latest
+                .as_ref()
+                .expect("directory")
+                .runtime_v1,
+            None
+        );
+        let rejection = |model: &str, at_ms| KiroClaudeUpdate::ModelRejected {
+            model: model.into(),
+            at_ms,
+            scope_digest: request.scope_digest.clone(),
+        };
+        assert!(
+            !hot.update_claude_history(name, &digest, rejection("other", 6))
+                .await?
+        );
+        assert!(
+            pg.update_claude_history(name, &digest, rejection("recovered", 6))
+                .await?
+        );
+        assert!(
+            !pg.update_claude_history(name, &digest, rejection("recovered", 4))
+                .await?
+        );
+        let rejected = cold.load_pool_catalogs(lookup).await?;
+        assert_eq!(rejected[&key].1, KiroCatalogSource::Postgres);
+        assert_eq!(rejected[&key].0.at_ms, 3);
+        assert_eq!(rejected[&key].0.rejections["recovered"], 6);
+        assert_eq!(rejected[&key].0.revision(), 6);
+        // Late reads must not resurrect the grant or reset its deadline.
+        hot.update_claude_history(name, &digest, row(4, "recovered"))
+            .await?;
+        let overlapping = cold.load_pool_catalogs(lookup).await?;
+        assert_eq!(overlapping[&key].0.rejections["recovered"], 6);
+        assert!(overlapping[&key].0.revision() > 6);
+        hot.update_claude_history(name, &digest, row(180_006, "recovered"))
+            .await?;
+        assert!(hot.load_pool_catalogs(lookup).await?[&key]
+            .0
+            .rejections
+            .is_empty());
+        let another = KiroCatalogLookup {
+            scope_digest: "c".repeat(64),
+            ..request.clone()
+        };
+        assert!(hot.load_pool_catalogs(&[another]).await?.is_empty());
+        let cache = hot.request_cache.as_ref().expect("cache");
+        let wire_key = cache.kiro_catalog_key(name, &digest);
+        cache
+            .set_json(&wire_key, &"invalid cache payload", std::time::Duration::from_secs(60))
+            .await?;
+        let repaired = hot.load_pool_catalogs(lookup).await?;
+        assert_eq!(repaired[&key].1, KiroCatalogSource::Postgres);
+        assert_eq!(hot.load_pool_catalogs(lookup).await?[&key].1, KiroCatalogSource::Valkey);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn kiro_claude_history_is_identity_bound_monotonic_and_claimed_once_per_night(
     ) -> anyhow::Result<()> {
         use llm_access_core::store::{KiroCatalogObservation, KiroClaudeDenial, KiroClaudeUpdate};
@@ -3272,11 +3394,14 @@ model:"cursor-test".into(),
                 at_ms,
                 model_count: 1,
                 listed: vec![id.to_owned()],
+                scope_digest: Some("b".repeat(64)),
+                restricted: vec!["glm".to_owned()],
                 claude: if id.starts_with("claude-") {
                     [(id.to_owned(), true)].into()
                 } else {
                     Default::default()
                 },
+                ..Default::default()
             })
         };
         send(catalog(4000, "glm")).await?;
@@ -3292,6 +3417,9 @@ model:"cursor-test".into(),
         let row = &result[&id];
         assert_eq!(row.first.as_ref().expect("absence").first_at_ms, 3000);
         assert_eq!(row.latest.as_ref().expect("recovered").at_ms, 6000);
+        let snapshot = row.latest.as_ref().expect("recovered");
+        assert_eq!(snapshot.scope_digest, Some("b".repeat(64)));
+        assert_eq!(snapshot.restricted, ["glm"]);
         assert_eq!(row.denial.as_ref().expect("single rejection").at_ms, 5000);
         assert!(!result.contains_key(&(name.to_owned(), "b".repeat(64))));
         Ok(())

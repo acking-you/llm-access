@@ -20,6 +20,15 @@ pub(super) struct Assessment {
     pub decision: Result<Family, &'static str>,
     pub evidence: Option<Evidence>,
     pub confirmed: bool,
+    pub conflicts: Vec<Conflict>,
+}
+
+/// Coarse built-in operation and count only, never a supplied name or schema.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct Conflict {
+    candidate: &'static str,
+    operation: &'static str,
+    missing: usize,
 }
 
 #[derive(Default)]
@@ -27,7 +36,33 @@ struct Score {
     hits: usize,
     strong: usize,
     distinct: bool,
-    incompatible: bool,
+    conflicts: Vec<Conflict>,
+}
+
+impl Score {
+    fn conflict(&mut self, family: Family, name: &str, missing: usize) {
+        let operation = match name {
+            "read" | "Read" => "file_read",
+            "write" | "Write" => "file_write",
+            "edit" | "Edit" => "file_edit",
+            "Bash" | "bash" | "exec_command" | "shell" | "eval" => "execution",
+            "write_stdin" | "job_kill" | "job_output" => "process",
+            "view_image" | "read_image" => "image",
+            "glob" | "Glob" | "grep" => "local_search",
+            "WebSearch" | "websearch" | "WebFetch" | "webfetch" => "network",
+            "AskUserQuestion" | "request_user_input" | "request_user_input_async" | "question" => {
+                "question"
+            },
+            "ToolSearch" | "Skill" => "capabilities",
+            "subagent" | "Agent" => "delegation",
+            _ => "planning",
+        };
+        self.conflicts.push(Conflict {
+            candidate: family.id(),
+            operation,
+            missing,
+        });
+    }
 }
 
 struct Fields {
@@ -155,7 +190,7 @@ fn score(tool: &Tool<'_>, family: Family, tally: &mut Score) {
                         })
                 })
             {
-                tally.incompatible = true;
+                tally.conflict(family, &tool.name, 0);
                 return;
             }
         }
@@ -183,8 +218,13 @@ fn score(tool: &Tool<'_>, family: Family, tally: &mut Score) {
             pattern
         },
     };
-    if !pattern.required.iter().all(|key| props.contains_key(*key)) {
-        tally.incompatible = true;
+    let missing = pattern
+        .required
+        .iter()
+        .filter(|key| !props.contains_key(**key))
+        .count();
+    if missing > 0 {
+        tally.conflict(family, &tool.name, missing);
         return;
     }
     let expected = pattern.required.len() + pattern.optional.len();
@@ -220,9 +260,10 @@ pub(super) fn assess(tools: &[Tool<'_>], names: Result<Family, &'static str>) ->
             }
         }
     }
-    let incompatible = scores
+    let name_conflicts = scores
         .iter()
-        .any(|(id, s)| names == Ok(*id) && s.incompatible);
+        .find(|(id, s)| names == Ok(*id) && !s.conflicts.is_empty())
+        .map(|(_, score)| score.conflicts.clone());
     scores.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.hits));
     let [(candidate, best), (_, next), ..] = &scores;
     let qualified =
@@ -237,12 +278,17 @@ pub(super) fn assess(tools: &[Tool<'_>], names: Result<Family, &'static str>) ->
         considered,
         runner_up: next.hits,
     });
+    let mut conflicts = Vec::new();
     let decision = if names == Err("mixed_signatures")
         || ambiguous
         || (selected && names.is_ok_and(|id| id != *candidate))
     {
         Err("mixed_signatures")
-    } else if incompatible || (selected && best.incompatible) {
+    } else if name_conflicts.is_some() || (selected && !best.conflicts.is_empty()) {
+        conflicts = name_conflicts.unwrap_or_else(|| best.conflicts.clone());
+        conflicts.sort_unstable();
+        conflicts.dedup();
+        conflicts.truncate(4);
         Err("schema_conflict")
     } else if selected && !(*candidate == Dsh && foreign) {
         Ok(*candidate)
@@ -252,6 +298,7 @@ pub(super) fn assess(tools: &[Tool<'_>], names: Result<Family, &'static str>) ->
     Assessment {
         decision,
         evidence,
+        conflicts,
         confirmed: selected && decision == Ok(*candidate),
     }
 }

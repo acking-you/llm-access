@@ -216,7 +216,6 @@ function accountState(account: Account, elapsed: number): State {
 }
 
 export function describeAccount(account: Account, now: number, evidence: Evidence): AccountView {
-  const protectedByCooldown = !!account.catalog && now < account.expiresAt;
   const stale = !!account.catalog && now - (account.checkedAt ?? 0) >= dayMs;
   const elapsed = Math.max(0, now - account.observedAt);
   const state = accountState(account, elapsed);
@@ -230,7 +229,7 @@ export function describeAccount(account: Account, now: number, evidence: Evidenc
   return {
     ...account, state, access, recentAt, stale, login: loginLabel(account.provider, account.auth_method),
     active24h: recentAt > 0 && recentAt > now - 86_400_000,
-    canCheck: !skip && !protectedByCooldown,
+    canCheck: !skip && state === "ready",
   };
 }
 

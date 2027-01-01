@@ -40,10 +40,15 @@ test("shape evidence explains real attribution but never promotes a hint or malf
   assert.equal(matched.shape.confirmed, true);
   assert.equal(matched.shape.candidate, "Pi");
   const mixed = readHarness({harness: {...harness, id:"unknown", reason:"schema_conflict",
+    conflicts:[{candidate:"pi",operation:"file_edit",missing:0},
+      {candidate:"pi",operation:"execution",missing:1},{candidate:"pi",operation:"private",missing:2}],
     client:{source:"app_title",id:"claude-agent-sdk"}}});
   assert.equal(mixed.id, "unknown");
   assert.equal(mixed.shape.confirmed, false);
   assert.match(mixed.reason, /不匹配/);
+  assert.match(mixed.reason, /文件编辑嵌套结构不匹配/);
+  assert.match(mixed.reason, /命令执行缺少 1 个核心参数/);
+  assert.doesNotMatch(mixed.reason, /private/);
   assert.equal(mixed.client.name,"Claude Agent SDK");
   for (const patch of [{candidate:"private"}, {matched:7}, {considered:99}, {strong:8}, {runner_up:3}, {runner_up:-1}]) {
     assert.equal(readHarness({harness:{...harness, shape:{...shape,...patch}}}).shape,undefined);

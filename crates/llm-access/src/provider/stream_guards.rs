@@ -66,6 +66,21 @@ use super::{
 pub(super) const KIRO_DOWNSTREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub(super) const KIRO_DOWNSTREAM_KEEPALIVE_COMMENT: &[u8] = b": keep-alive\n\n";
 
+fn prior_refused_switches(
+    diagnostics: &mut serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    let mut switches = diagnostics
+        .get_mut("kiro_policy_fallback")
+        .and_then(|item| item.get_mut("switches"))
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    if let Some(previous) = switches.last_mut() {
+        previous["result"] = serde_json::json!("refused");
+    }
+    switches
+}
+
 fn record_kiro_policy_fallback_attempt(
     meta: &mut ProviderUsageMetadata,
     fallback: &super::KiroPolicyFallbackRequest,
@@ -75,13 +90,25 @@ fn record_kiro_policy_fallback_attempt(
         |character: char| !character.is_ascii_alphanumeric() && !"._:/-".contains(character),
         "",
     );
-    meta.kiro_model_fallback_header = Some(format!("1;max=1;cause=refusal;from={source_model}"));
+    meta.kiro_model_fallback_header = Some(format!(
+        "{};max={};cause=refusal;from={source_model}",
+        fallback.switch_index, fallback.switch_limit
+    ));
     let mut diagnostics = meta
         .routing_diagnostics_json
         .as_deref()
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
+    let mut switches = prior_refused_switches(&mut diagnostics);
+    switches.push(serde_json::json!({
+        "index":fallback.switch_index,
+        "from":source_model,
+        "to":fallback.upstream_request_body.plan().conversation.model,
+        "selection":fallback.selection,
+        "configured_skip":fallback.configured_skip,
+        "result":"retrying",
+    }));
     diagnostics.insert(
         "kiro_policy_fallback".to_string(),
         serde_json::json!({
@@ -89,6 +116,8 @@ fn record_kiro_policy_fallback_attempt(
             "source_model": fallback.source_model,
             "configured_model": fallback.configured_model,
             "target_model": fallback.model,
+            "switches": switches,
+            "limit":fallback.switch_limit,
             "client_tool_result_count": fallback.client_tool_result_count,
             "trigger_category": refusal.category,
             "upstream_recommended_model": refusal.recommended_model,
@@ -121,6 +150,13 @@ fn finish_kiro_policy_fallback_diagnostics(
     else {
         return;
     };
+    if let Some(last) = fallback
+        .get_mut("switches")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|steps| steps.last_mut())
+    {
+        last["result"] = serde_json::json!(result);
+    }
     fallback.insert("result".to_string(), serde_json::json!(result));
     if let Some(status) = failure_status {
         fallback.insert("failure_status".to_string(), serde_json::json!(status.as_u16()));
@@ -146,11 +182,13 @@ fn record_kiro_policy_fallback_prepare_failure(
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
+    let switches = prior_refused_switches(&mut diagnostics);
     diagnostics.insert(
         "kiro_policy_fallback".to_string(),
         serde_json::json!({
             "triggered": true,
             "source_model": plan.source_model,
+            "switches": switches,
             "configured_model": plan.configured_model,
             "trigger_category": refusal.category,
             "upstream_recommended_model": refusal.recommended_model,
@@ -562,14 +600,20 @@ pub(super) async fn stream_kiro_turn(
             },
         };
 
-        if let Some(plan) = ctx.policy_fallback.take() {
+        if let Some(plan) = ctx.policy_fallback.as_mut().filter(|_| {
+            !response
+                .prefetched
+                .iter()
+                .any(|event| matches!(event, Event::ToolUse(_)))
+        }) {
             for event in &response.prefetched {
                 if let Event::Metadata(metadata) = event {
                     capture_kiro_refusal(&mut ctx.usage_meta, metadata, &ctx.model, false);
                 }
             }
             let fallback = match prepare_kiro_policy_fallback_request(
-                &plan,
+                plan,
+                &refusal,
                 &ctx.route,
                 ctx.route_store.as_ref(),
                 ctx.rpm_limiter.as_ref(),
@@ -592,7 +636,7 @@ pub(super) async fn stream_kiro_turn(
                     };
                     record_kiro_policy_fallback_prepare_failure(
                         &mut ctx.usage_meta,
-                        &plan,
+                        plan,
                         &refusal,
                         &message,
                     );
@@ -958,10 +1002,11 @@ pub(super) async fn stream_kiro_turn(
                         break 'read_attempt;
                     }
                     if let Some(refusal) = guard.stream_ctx.refusal_details().cloned() {
-                        if !initial_events_sent {
-                            if let Some(plan) = policy_fallback.take() {
+                        if !initial_events_sent && !output_committed {
+                            if let Some(plan) = policy_fallback.as_mut() {
                                 let fallback = match prepare_kiro_policy_fallback_request(
-                                    &plan,
+                                    plan,
+                                    &refusal,
                                     &guard.route,
                                     route_store.as_ref(),
                                     rpm_limiter.as_ref(),
@@ -976,7 +1021,7 @@ pub(super) async fn stream_kiro_turn(
     let error_type = if status == StatusCode::PAYLOAD_TOO_LARGE { "invalid_request_error" } else { "api_error" };
                                         record_kiro_policy_fallback_prepare_failure(
                                             &mut guard.usage_meta,
-                                            &plan,
+                                            plan,
                                             &refusal,
                                             &message,
                                         );
@@ -1923,9 +1968,10 @@ pub(super) async fn non_stream_kiro_turn(
             }
         }
         if let Some(refusal) = &refusal {
-            if let Some(plan) = policy_fallback.take() {
+            if let Some(plan) = policy_fallback.as_mut().filter(|_| total_tool_use_events == 0) {
                 let fallback = match prepare_kiro_policy_fallback_request(
-                    &plan,
+                    plan,
+                    refusal,
                     &ctx.route,
                     ctx.route_store.as_ref(),
                     ctx.rpm_limiter.as_ref(),
@@ -1948,7 +1994,7 @@ pub(super) async fn non_stream_kiro_turn(
                         };
                         record_kiro_policy_fallback_prepare_failure(
                             &mut usage_meta,
-                            &plan,
+                            plan,
                             refusal,
                             &message,
                         );

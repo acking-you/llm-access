@@ -1,4 +1,5 @@
 import { accountTimeline, catalogDiscovery } from "./usage-chain";
+import { UsageCatalog } from "./UsageCatalog";
 import { CopyValue, KeyValueGrid } from "./components";
 import { asArray, asObject, compactNumber, formatDuration, isObject, text, type JsonObject } from "./model";
 
@@ -27,12 +28,16 @@ export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
   const checks = catalogDiscovery(diagnostics);
   const cooldown = asObject(diagnostics.kiro_model_cooldown);
   const skipped = asArray(cooldown.accounts);
-  if (!rows.length && !checks.length && !skipped.length) return diagnostics.chain_synthetic
+  const selection = asObject(asObject(diagnostics.kiro_cache_routing).catalog_selection);
+  const skippedCount = typeof cooldown.skipped_count === "number" ? cooldown.skipped_count : skipped.length;
+  if (!rows.length && !checks.length && !skipped.length && !selection.candidates) return diagnostics.chain_synthetic
     ? <p className="console-muted">补录记录没有保留候选账号和能力检查结果。</p> : null;
   return <>
+    <UsageCatalog value={selection} title="本次选路目录" />
     {skipped.length > 0 && <details>
-      <summary>{text(cooldown.model)} · 3 分钟模型冷却 · 跳过 {skipped.length} 个账号</summary>
-      <p>本轮选路未向这些账号发起模型请求。冷却仅适用于当前模型。</p>
+      <summary>{text(cooldown.model)} · 目录筛选跳过 {skippedCount} 个账号</summary>
+      {typeof selection.cooldown === "number" && <p>初次筛选 · 未列出 {text(selection.not_listed)} · 授权受限 {text(selection.restricted)} · 运行时拒绝后冷却 3 分钟 {selection.cooldown}</p>}
+      <p>这些账号未发起该模型的推理请求。{skippedCount > skipped.length && `仅列出前 ${skipped.length} 个。`}</p>
       <p className="mono">{skipped.join(" · ")}</p>
     </details>}
     {checks.length > 0 && <details>
@@ -51,6 +56,7 @@ export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
           {row.code && <span>HTTP {row.code}</span>}
         </div>
         {row.model && <code>{row.model}</code>}
+        {row.catalog && <small>模型目录 · {row.catalog}</small>}
         {row.affinity && <small>选路依据 · {reasons[row.affinity] ?? row.affinity}</small>}
         {(move || row.reason) && <small className="warn">{move ? "换号 · " : ""}{row.reason || (next?.affinity && reasons[next.affinity]) || "原因未记录"}</small>}
       </li>;

@@ -96,6 +96,25 @@ function shapeEvidence(raw: JsonObject, id: HarnessId) {
   return { candidate: harnesses[candidate].label, matched, strong, considered, next, confirmed };
 }
 
+const conflictOperations = new Map<string, string>([
+  ["file_read", "文件读取"], ["file_write", "文件写入"], ["file_edit", "文件编辑"],
+  ["execution", "命令执行"], ["process", "进程交互"], ["image", "图片读取"],
+  ["local_search", "文件检索"], ["network", "网络检索"], ["question", "用户问答"],
+  ["capabilities", "技能及工具检索"], ["delegation", "任务委派"], ["planning", "任务规划"],
+]);
+
+function schemaConflict(raw: JsonObject) {
+  if (raw.id !== "unknown" || raw.reason !== "schema_conflict" || !Array.isArray(raw.conflicts)) return "";
+  const parts = raw.conflicts.slice(0, 4).flatMap(item => {
+    const { candidate, operation, missing } = record(item);
+    const label = typeof operation === "string" && conflictOperations.get(operation);
+    if (!label || !isId(candidate) || !harnesses[candidate].mark ||
+        typeof missing !== "number" || !Number.isSafeInteger(missing) || missing < 0 || missing > 16) return [];
+    return [`${harnesses[candidate].label} · ${label}${missing ? `缺少 ${missing} 个核心参数` : "嵌套结构不匹配"}`];
+  });
+  return parts.length ? `（按候选模板检查，${parts.join("、")}）` : "";
+}
+
 function readClient(value: unknown) {
   const hint = record(value);
   const source = labelFor(attributionLabels, hint.source);
@@ -261,7 +280,7 @@ export function readHarness(diagnostics: JsonObject) {
   const id: HarnessId = isId(raw.id) ? raw.id : raw.id != null ? "unknown" : "legacy";
   const { mark, label } = harnesses[id];
   const shape = shapeEvidence(raw, id);
-  const reason = id === "unknown" ? reasons.get(typeof raw.reason === "string" ? raw.reason : "") ?? "客户端签名未识别"
+  const reason = id === "unknown" ? (reasons.get(typeof raw.reason === "string" ? raw.reason : "") ?? "客户端签名未识别") + schemaConflict(raw)
     : id === "no_tools" ? "请求未声明工具，无法判断客户端"
     : id === "internal" ? "网关内部调用，不参与客户端识别"
     : id === "legacy" ? "这条日志没有保存客户端识别结果，未计入未知来源"

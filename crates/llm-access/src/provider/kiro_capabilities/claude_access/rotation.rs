@@ -26,6 +26,17 @@ const MAX_ACCOUNTS: usize = 4096;
 const MAX_IN_FLIGHT: usize = 2;
 const WIRE_GAP: Duration = Duration::from_millis(200);
 
+// Only use idle slots. Never turn a missed slot into a burst of catch-up
+// requests or block a user request waiting for background work.
+fn low_traffic(active: u32, rpm: u32) -> bool {
+    active == 0 && rpm <= 4
+}
+
+pub(super) fn quiet(provider: &ProviderState) -> bool {
+    let load = provider.request_activity.snapshot(None);
+    low_traffic(load.in_flight, load.rpm)
+}
+
 /// Space physical discoveries even during manual checks, simultaneous
 /// business requests, pagination and transport retries.
 pub(in crate::provider) async fn pace() {
@@ -92,26 +103,48 @@ fn slots(mut names: Vec<String>, midnight: i64) -> Vec<(String, i64)> {
         .collect()
 }
 
-async fn inventory(store: &dyn AdminKiroAccountStore) -> anyhow::Result<Vec<String>> {
+async fn inventory(
+    store: &dyn AdminKiroAccountStore,
+    provider: &ProviderState,
+) -> anyhow::Result<Vec<String>> {
+    use super::super::pool_catalog::{restore_missing, Lookup};
+    let started = Instant::now();
     let accounts = store.list_admin_kiro_accounts().await?;
     anyhow::ensure!(accounts.len() <= MAX_ACCOUNTS, "catalog rotation inventory exceeds limit");
     let mut seen = HashSet::new();
-    Ok(accounts
-        .into_iter()
+    let lookups: Vec<_> = accounts
+        .iter()
         .filter_map(|account| {
             let credits = account.balance.as_ref().map(|b| b.remaining);
             if skip(account.disabled, credits, Some(&account.cache.status)).is_some()
-                || !seen.insert(identity(&account).to_owned())
+                || !llm_access_core::store::kiro_review::funded(credits, account.minimum_remaining_credits_before_block)
+                || !seen.insert(identity(account))
             {
                 return None;
             }
-            Some(account.name)
+            Some(Lookup { name: &account.name, identity: identity(account), key: super::account_key(account) })
         })
-        .collect())
+        .collect();
+    let names: Vec<_> = lookups
+        .iter()
+        .map(|lookup| lookup.name.to_owned())
+        .collect();
+    let restored = restore_missing(lookups, provider.route_store().as_ref()).await;
+    tracing::info!(
+        restored,
+        eligible = names.len(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "Kiro inventory warmup"
+    );
+    Ok(names)
 }
 
-async fn load(store: &dyn AdminKiroAccountStore, midnight: i64) -> Vec<(String, i64)> {
-    let result = tokio::time::timeout(Duration::from_secs(12), inventory(store)).await;
+async fn load(
+    store: &dyn AdminKiroAccountStore,
+    provider: &ProviderState,
+    midnight: i64,
+) -> Vec<(String, i64)> {
+    let result = tokio::time::timeout(Duration::from_secs(12), inventory(store, provider)).await;
     let (names, stale) = match result {
         Ok(Ok(names)) => (names, false),
         _ => {
@@ -148,10 +181,10 @@ pub(crate) async fn run(provider: ProviderState, store: Arc<dyn AdminKiroAccount
         if now_millis() < midnight {
             // An estimate for the private UI. Never hydrate or query an
             // upstream here. Reconcile the inventory once at midnight.
-            load(store.as_ref(), midnight).await;
+            load(store.as_ref(), &provider, midnight).await;
             wait_until(midnight).await;
         }
-        let entries = load(store.as_ref(), midnight).await;
+        let entries = load(store.as_ref(), &provider, midnight).await;
         let gap = WINDOW.checked_div(entries.len() as i64).unwrap_or(WINDOW);
         {
             let mut state = STATUS.lock();
@@ -168,6 +201,7 @@ pub(crate) async fn run(provider: ProviderState, store: Arc<dyn AdminKiroAccount
             if now >= slot + gap
                 || now >= midnight + WINDOW
                 || workers.len() >= MAX_IN_FLIGHT
+                || !quiet(&provider)
                 || last.is_some_and(|at| now - at < gap / 2)
             {
                 STATUS.lock().skipped += 1;
@@ -177,7 +211,7 @@ pub(crate) async fn run(provider: ProviderState, store: Arc<dyn AdminKiroAccount
             let provider = provider.clone();
             workers.spawn(async move {
                 let result =
-                    tokio::time::timeout(TIMEOUT, refresh_one(&provider, &name, Some(midnight)))
+                    tokio::time::timeout(TIMEOUT, refresh_one(&provider, &name, Some(midnight), None))
                         .await;
                 let mut status = STATUS.lock();
                 match result {
@@ -201,6 +235,13 @@ pub(crate) async fn run(provider: ProviderState, store: Arc<dyn AdminKiroAccount
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nightly_refresh_yields_to_traffic() {
+        assert!(low_traffic(0, 4));
+        assert!(!low_traffic(1, 1));
+        assert!(!low_traffic(0, 5));
+    }
 
     #[test]
     fn nightly_window_is_in_beijing_and_misses_are_never_replayed_during_the_day() {

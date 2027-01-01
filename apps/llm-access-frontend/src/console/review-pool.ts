@@ -7,6 +7,9 @@ export type PoolAccount = {
   state: string;
   models: string[];
   catalog_age_seconds: number | null;
+  catalog_source?: "live" | "valkey" | "postgres" | null;
+  refresh_due?: boolean;
+  runtime_ready?: boolean;
   blocked_by: string | null;
 };
 export type PoolView = {
@@ -26,6 +29,12 @@ export type PoolView = {
     ready: number;
     busy: number;
     catalog_ttl_seconds: number;
+    restored?: number;
+    from_valkey?: number;
+    from_postgres?: number;
+    refresh_due?: number;
+    runtime_ready?: number;
+    legacy?: number;
     by_model: Record<string, number>;
     selected_candidates: number;
     selected_model: string | null;

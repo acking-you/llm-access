@@ -69,13 +69,14 @@ export function boardFixture() {
       reads.push(Number(url.searchParams.get("offset")));
       return { ...accessPage(rows, reads.at(-1)), generated_at: clock };
     }
-    const names = JSON.parse(body).accounts;
+    const { accounts: names, force } = JSON.parse(body);
+    assert.equal(force, true);
     assert.ok(names.length > 0 && names.length <= 12);
     checks.push(...names);
     const results = names.map(name => {
       const row = rows.find(r => r.name === name);
       assert.equal(row.skip_reason, null);
-      assert.ok(!row.catalog || row.catalog.age_ms >= 180000);
+      assert.ok(row.remaining > row.credit_floor);
       row.catalog = { age_ms: 0, model_count: 5, claude: [] };
       return { name, catalog: row.catalog, outcome: "refreshed" };
     });
@@ -132,16 +133,16 @@ export async function verifyBoard(page, address, fixture, shot) {
   await page.getByRole("button", { name: "最近核验", exact: true }).click();
   assert.equal(await page.locator(".ka-matrix .ka-stale").count(), 1);
   await page.getByRole("button", { name: "24h 内", exact: true }).click();
-  await page.getByLabel("搜索账号", { exact: true }).fill("sample-12");
+  await page.getByLabel("搜索账号", { exact: true }).fill("sample-09");
   await page.getByRole("button", { name: "强制刷新 (10)" }).click();
   await page.getByText("核验结束 10 / 10").waitFor();
   assert.equal(fixture.checks.length, 10);
-  assert.ok(fixture.checks.every(name => name.startsWith("sample-12")));
+  assert.ok(fixture.checks.every(name => name.startsWith("sample-09")));
   await page.getByRole("button", { name: "重置", exact: true }).click();
-  await page.getByRole("button", { name: "强制刷新 (31)" }).click();
-  await page.getByText("核验结束 31 / 31").waitFor();
-  assert.equal(new Set(fixture.checks).size, 41);
-  assert.equal(fixture.checks.length, 41);
+  await page.getByRole("button", { name: "强制刷新 (109)" }).click();
+  await page.getByText("核验结束 109 / 109").waitFor();
+  assert.equal(new Set(fixture.checks).size, 109);
+  assert.equal(fixture.checks.length, 119);
 }
 
 export async function verifyNarrowBoard(page, address, shot) {

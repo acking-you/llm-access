@@ -18,7 +18,7 @@ pub struct KiroClaudeAbsence {
 }
 
 /// Latest complete nonempty directory, including model IDs and Claude consent.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KiroCatalogObservation {
     /// Unix milliseconds when the final page arrived.
     pub at_ms: i64,
@@ -27,8 +27,100 @@ pub struct KiroCatalogObservation {
     /// Exact model IDs used for key-scoped listing after an API restart.
     #[serde(default)]
     pub listed: Vec<String>,
+    /// Identity, API region, profile and endpoint, hashed without persisting
+    /// the profile. Older observations are candidates only until the selected
+    /// route is verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_digest: Option<String>,
+    /// IDs with any ungranted consent, including non-Claude models.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restricted: Vec<String>,
     /// Model IDs and corresponding consent status.
     pub claude: std::collections::BTreeMap<String, bool>,
+    /// Bounded, versioned provider metadata, never credentials or request data.
+    /// Historical projections omit this field and establish candidacy only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_v1: Option<String>,
+    /// Actual invalid-model replies kept separate from a listing or consent.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rejections: std::collections::BTreeMap<String, i64>,
+    /// Monotone version of the entire row, including runtime rejections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_ms: Option<i64>,
+}
+
+impl KiroCatalogObservation {
+    /// Cache compare-and-set version, not the age of a catalog.
+    pub fn revision(&self) -> i64 {
+        self.revision_ms.unwrap_or(self.at_ms).max(self.at_ms)
+    }
+}
+
+/// Per-identity lookup. The scope also covers region, profile and endpoint.
+#[derive(Clone, Debug)]
+pub struct KiroCatalogLookup {
+    /// Currently authorized account name.
+    pub name: String,
+    /// Digest of the current routing identity.
+    pub identity_digest: String,
+    /// Digest of the current catalog scope.
+    pub scope_digest: String,
+}
+
+impl KiroCatalogLookup {
+    /// Old snapshots lack a scope and require confirmation before use.
+    pub fn accepts(&self, row: &KiroCatalogObservation) -> bool {
+        row.at_ms > 0
+            && (1..=1024).contains(&row.model_count)
+            && row.model_count == row.listed.len()
+            && row
+                .listed
+                .iter()
+                .all(|id| !id.trim().is_empty() && id.len() <= 512)
+            && row
+                .scope_digest
+                .as_ref()
+                .is_none_or(|scope| *scope == self.scope_digest)
+            && row.rejections.len() <= 1024
+            && row
+                .rejections
+                .iter()
+                .all(|(id, at)| !id.is_empty() && id.len() <= 512 && *at > 0)
+    }
+}
+
+/// Restore source for pool membership; independent of model inference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KiroCatalogSource {
+    /// Fully paginated live observation in this process.
+    Live,
+    /// Shared request-cache projection.
+    Valkey,
+    /// Authoritative persisted observation.
+    Postgres,
+}
+
+/// Lookup result by account name and identity digest.
+pub type KiroPoolCatalogs =
+    std::collections::BTreeMap<(String, String), (KiroCatalogObservation, KiroCatalogSource)>;
+
+/// Extract only complete observations for the requested identities.
+pub fn pool_catalogs_from_history(
+    lookups: &[KiroCatalogLookup],
+    mut history: KiroClaudeHistories,
+) -> KiroPoolCatalogs {
+    lookups
+        .iter()
+        .filter_map(|lookup| {
+            let key = (lookup.name.clone(), lookup.identity_digest.clone());
+            let catalog = history
+                .remove(&key)?
+                .latest
+                .filter(|catalog| lookup.accepts(catalog))?;
+            Some((key, (catalog, KiroCatalogSource::Postgres)))
+        })
+        .collect()
 }
 
 /// An observed model rejection does not imply loss of the entire family.
@@ -59,6 +151,15 @@ pub enum KiroClaudeUpdate {
     Catalog(KiroCatalogObservation),
     /// Remember a single rejected model independently.
     Denial(KiroClaudeDenial),
+    /// Preserve the per-model runtime cooldown across a process restart.
+    ModelRejected {
+        /// Catalog scope including endpoint and current profile.
+        scope_digest: String,
+        /// Actual upstream model, not a caller alias.
+        model: String,
+        /// Time of the invalid-model reply.
+        at_ms: i64,
+    },
 }
 
 /// Private lookup by account name and digest of the routing identity.

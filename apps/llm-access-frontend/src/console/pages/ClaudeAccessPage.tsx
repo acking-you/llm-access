@@ -131,7 +131,7 @@ export default function ClaudeAccessPage() {
           {view.rotation.refreshed + view.rotation.failed + view.rotation.skipped > 0 &&
             <span>本轮成功 {view.rotation.refreshed} · 跳过 {view.rotation.skipped} · 失败 {view.rotation.failed}</span>}
         </> : <strong>夜间自动核验未开启</strong>}
-        <span>日常请求同步记录权限变化</span>
+        <span>仅空闲时后台核验 · 请求时按需补齐</span>
       </div>
       <Totals rows={rows} filters={filters} change={change} />
       <div className="ka-distribution">
@@ -169,7 +169,7 @@ export default function ClaudeAccessPage() {
       <div className="ka-notes">
         <p>24h 活跃按最近实际发送或历史计量统计。Active 表示账号已启用，会话位按快照显示，满位后新会话会换号。点击账号可查看最近请求和 Usage。</p>
         <p>页面只在打开、每晚核验结束后或手动操作时读取快照。强制刷新只查筛选内的模型目录，沿用账号代理和 RPM 配额，跳过已禁用、积分耗尽、余额未知或状态异常的账号。</p>
-        <p>同一目录 {view.ttl} 秒内复用，空目录 {view.emptyTtl} 秒后可手动重查。只有完整、非空的目录才能确认无 Claude。首次缺失表示最早的观测时间，历史批次只保留核验区间。</p>
+        <p>强制刷新会重新查询目录，保留积分底线、账号限流与模型冷却。日常调度保留最近一次完整目录，只有完整、非空的目录才能确认无 Claude。首次缺失表示最早的观测时间，历史批次只保留核验区间。</p>
       </div>
       {current && <AccountDetail key={current.name} row={current} busy={!!busy} now={now} history={view.historyAvailable}
         close={() => select(null)} check={() => { select(null); void check([current]); }} />}

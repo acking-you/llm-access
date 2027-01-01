@@ -68,13 +68,17 @@ pub(super) async fn observe(
         store,
         KiroClaudeUpdate::Catalog(KiroCatalogObservation {
             at_ms: crate::provider::util::now_millis(),
+            runtime_v1: super::pool_catalog::pack(catalog),
             model_count: listing.count,
             claude: listing.consent,
+            scope_digest: Some(identity_digest(&super::catalog_key(route))),
+            restricted: catalog.models.iter().filter(|m| !consent_granted(m)).map(|m| m.model_id.clone()).collect(),
             listed: catalog
                 .models
                 .iter()
                 .map(|model| model.model_id.clone())
                 .collect(),
+            ..Default::default()
         }),
     )
     .await;
@@ -85,12 +89,21 @@ pub(in crate::provider) async fn observe_rejection(
     store: &dyn ProviderRouteStore,
     model: &str,
 ) {
+    let at_ms = crate::provider::util::now_millis();
+    if model != crate::provider::kiro_decision::MODEL {
+        record(route, store, KiroClaudeUpdate::ModelRejected {
+            scope_digest: identity_digest(&super::catalog_key(route)),
+            model: model.to_owned(),
+            at_ms,
+        })
+        .await;
+    }
     if is_claude(model) {
         record(
             route,
             store,
             KiroClaudeUpdate::Denial(KiroClaudeDenial {
-                at_ms: crate::provider::util::now_millis(),
+                at_ms,
                 model: model.to_owned(),
             }),
         )
@@ -102,7 +115,7 @@ pub(in crate::provider) async fn observe_rejection(
 #[derive(Default)]
 pub(super) struct Listing {
     count: usize,
-    consent: BTreeMap<String, bool>,
+    pub(super) consent: BTreeMap<String, bool>,
 }
 
 impl Listing {
@@ -193,13 +206,17 @@ fn identity(account: &AdminKiroAccount) -> &str {
         .unwrap_or(&account.name)
 }
 
-fn account_catalog(account: &AdminKiroAccount) -> Option<Catalog> {
+fn account_key(account: &AdminKiroAccount) -> String {
     let region = account
         .api_region
         .as_deref()
         .or(account.region.as_deref())
         .unwrap_or("us-east-1");
-    let key = catalog_key_for(identity(account), region, account.profile_arn.as_deref());
+    catalog_key_for(identity(account), region, account.profile_arn.as_deref())
+}
+
+fn account_catalog(account: &AdminKiroAccount) -> Option<Catalog> {
+    let key = account_key(account);
     // Reading a page does not allocate cache entries or hydrate credentials.
     let entry = MODEL_CATALOG_CACHE.lock().ok()?.get(&key)?.clone();
     let state = entry.state.lock().ok()?;
@@ -304,7 +321,11 @@ pub(crate) fn rows(
                 "error" => "error",
                 _ => "unknown",
             };
-            let evidence = observations.remove(&(account.name.clone(), identity_digest(identity(&account)))).unwrap_or_default();
+            let mut evidence = observations.remove(&(account.name.clone(), identity_digest(identity(&account)))).unwrap_or_default();
+            if evidence.latest.as_ref().and_then(|row| row.scope_digest.as_ref())
+                .is_some_and(|scope| *scope != identity_digest(&account_key(&account))) {
+                evidence.latest = None;
+            }
             let live = account_catalog(&account);
             let catalog = match (live,evidence.latest) {
                 (Some(live), _) if live.model_count > 0 => Some(live),
@@ -422,11 +443,13 @@ pub(crate) async fn refresh(
     provider: &ProviderState,
     enabled: &HashSet<String>,
     names: Vec<String>,
+    force: bool,
 ) -> Vec<Check> {
+    let force_after = force.then(Instant::now);
     let results: Vec<_> = stream::iter(names)
         .map(|name| async move {
             let result = if enabled.contains(&name) {
-                tokio::time::timeout(TIMEOUT, refresh_one(provider, &name, None))
+                tokio::time::timeout(TIMEOUT, refresh_one(provider, &name, None, force_after))
                     .await
                     .unwrap_or(Err(Outcome::Timeout))
             } else {
@@ -463,6 +486,7 @@ async fn refresh_one(
     provider: &ProviderState,
     name: &str,
     night: Option<i64>,
+    force_after: Option<Instant>,
 ) -> Result<(Outcome, Catalog), Outcome> {
     if control_plane_isolated() {
         return Err(Outcome::Unavailable);
@@ -477,18 +501,25 @@ async fn refresh_one(
         .flatten()
         .filter(|r| r.account_name == name)
         .ok_or(Outcome::Unavailable)?;
-    check_route(provider, &route, night).await
+    check_route(provider, &route, night, force_after).await
 }
 
 async fn check_route(
     provider: &ProviderState,
     route: &ProviderKiroRoute,
     night: Option<i64>,
+    force_after: Option<Instant>,
 ) -> Result<(Outcome, Catalog), Outcome> {
     let remaining = route
         .cached_remaining_credits
         .or_else(|| route.cached_balance.as_ref().map(|b| b.remaining));
-    if skip(false, remaining, route.cached_status.as_deref()).is_some() {
+    if skip(false, remaining, route.cached_status.as_deref()).is_some()
+        || !route.has_review_credit()
+        || !crate::provider::route_selection::credit_available(
+            route,
+            &provider.kiro_request_scheduler,
+        )
+    {
         return Err(Outcome::Skipped);
     }
     let entry = catalog_entry(route);
@@ -497,7 +528,9 @@ async fn check_route(
         let state = entry.state.lock().map_err(|_| Outcome::Failed)?;
         if let Some((at, _)) = &state.snapshot {
             let ttl = if state.listing.count == 0 { EMPTY_CATALOG_TTL } else { MODEL_COOLDOWN };
-            if at.elapsed() < ttl {
+            // A manual refresh ignores an old snapshot, but reuses a lookup
+            // that finished while this request waited on the same identity.
+            if at.elapsed() < ttl && force_after.is_none_or(|start| *at >= start) {
                 return Ok((
                     Outcome::Cached,
                     describe(&state, Instant::now()).ok_or(Outcome::Failed)?,
@@ -506,6 +539,9 @@ async fn check_route(
         }
     }
     let scheduler = &provider.kiro_request_scheduler;
+    if night.is_some() && !rotation::quiet(provider) {
+        return Err(Outcome::Busy);
+    }
     if scheduler
         .cooldown_for_account(&route.routing_identity)
         .is_some()

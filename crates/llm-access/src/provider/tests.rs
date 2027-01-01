@@ -6094,7 +6094,7 @@ async fn kiro_policy_fallback_preserves_requested_effort_after_refusal() {
                     .model_fallback_headers
                     .lock()
                     .expect("fallback headers"),
-                ["0;max=1", "1;max=1;cause=refusal;from=claude-opus-4.8"]
+                ["0;max=2", "1;max=2;cause=refusal;from=claude-opus-4.8"]
             );
         } else {
             assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
@@ -6518,7 +6518,7 @@ async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_brandi
 }
 
 #[tokio::test]
-async fn kiro_policy_fallback_refusal_records_both_turns_without_banning() {
+async fn kiro_policy_fallback_refusal_records_bounded_switches_without_banning() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -6570,7 +6570,7 @@ async fn kiro_policy_fallback_refusal_records_both_turns_without_banning() {
             .iter()
             .filter(|request| request.path == "/generateAssistantResponse")
             .count(),
-        2
+        3
     );
     let records = store.moderation_records.lock().expect("moderation records");
     assert!(records.is_empty());
@@ -6585,6 +6585,81 @@ async fn kiro_policy_fallback_refusal_records_both_turns_without_banning() {
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
         .expect("routing diagnostics");
     assert_eq!(diagnostics["kiro_policy_fallback"]["result"], "refused");
+    let steps = diagnostics["kiro_policy_fallback"]["switches"]
+        .as_array()
+        .expect("switches");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["to"], "claude-opus-4.6");
+    assert_eq!(steps[1]["to"], "claude-opus-4.8");
+    assert!(steps.iter().all(|step| step["result"] == "refused"));
+}
+
+#[tokio::test]
+async fn kiro_policy_fallback_uses_same_account_before_other_providers_for_same_missing_and_refused_models(
+) {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for stream in [false, true] {
+        for (configured, expected) in [
+            ("claude-opus-4-8", vec!["claude-opus-4.8", "claude-opus-4.6"]),
+            ("claude-opus-5.5", vec!["claude-opus-4.8", "claude-opus-4.6"]),
+            ("claude-opus-4-7", vec!["claude-opus-4.8", "claude-opus-4.7", "claude-opus-4.6"]),
+        ] {
+            super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+            let captured = Arc::new(CapturedKiroUpstream::default());
+            let base = spawn_fake_kiro_refusal_then_model_success_upstream(captured.clone()).await;
+            std::env::set_var("KIRO_UPSTREAM_BASE_URL", &base);
+            std::env::set_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL", &base);
+            let store = Arc::new(RecordingControlStore::default());
+            let state = super::ProviderState::new(
+                store.clone(),
+                policy_fallback_kiro_route_store_for_model(configured),
+            );
+            let response=super::provider_entry(state,Request::builder().method("POST").uri("/api/kiro-gateway/v1/messages")
+                .header("x-api-key","valid-secret").header(header::CONTENT_TYPE,"application/json")
+                .body(Body::from(json!({"model":"claude-opus-4-8","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"stream":stream}).to_string())).expect("request")
+            ).await;
+            let body = to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("body");
+            std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+            std::env::remove_var("KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL");
+            wait_for_usage_event_count(&store, 1).await;
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains("fallback ok"), "{body}");
+            let requests = captured.requests.lock().expect("requests");
+            let actual: Vec<_> = requests
+                .iter()
+                .filter(|req| req.path == "/generateAssistantResponse")
+                .map(|req| {
+                    assert_eq!(req.authorization.as_deref(), Some("Bearer kiro-upstream-token"));
+                    req.body
+                        .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+                        .and_then(serde_json::Value::as_str)
+                        .expect("model")
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            let events = store.usage_events.lock().expect("one event");
+            assert_eq!(events.len(), 1);
+            let trace: serde_json::Value = serde_json::from_str(
+                events[0]
+                    .routing_diagnostics_json
+                    .as_deref()
+                    .expect("trace"),
+            )
+            .expect("json");
+            let steps = trace["kiro_policy_fallback"]["switches"]
+                .as_array()
+                .expect("steps");
+            assert_eq!(steps.len() + 1, expected.len());
+            assert_eq!(steps.last().expect("last")["result"], "succeeded");
+            assert_eq!(steps.last().expect("last")["selection"], "recommended");
+            assert_eq!(trace["protocol_attempts"].as_array().expect("sends").len(), expected.len());
+        }
+    }
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 }
 
 #[tokio::test]

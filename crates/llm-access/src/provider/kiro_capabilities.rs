@@ -28,6 +28,7 @@ use super::{
 use crate::kiro_refresh;
 
 pub(crate) mod claude_access;
+pub(super) mod pool_catalog;
 pub(super) static CATALOG_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 const KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL_ENV: &str = "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL";
@@ -252,6 +253,9 @@ impl KiroRuntimeCapabilities {
 
 #[derive(Clone)]
 struct CachedCapabilities {
+    // A force refresh changes this even when the model ID stays the same.
+    // A prior schema or a failed lookup cannot mask the new observation.
+    directory_at: Option<Instant>,
     success: Option<TimedCapabilitySuccess>,
     failure: Option<TimedCapabilityFailure>,
 }
@@ -385,6 +389,9 @@ struct CatalogState {
     // Snapshot before removing a runtime-rejected model. Losing just one
     // Claude model does not make this a non-Claude account.
     listing: claude_access::Listing,
+    // Persistent membership is independent of the short-lived schema cache.
+    pool_inventory: Option<pool_catalog::Inventory>,
+    pool_lookup_at: Option<Instant>,
     // Runtime rejections override even a recently advertised model.
     rejected: HashMap<String, Instant>,
     // This internal model is absent from public directories. Only explicit
@@ -398,30 +405,11 @@ impl CatalogState {
         self.rejected
             .retain(|_, at| now.saturating_duration_since(*at) < MODEL_COOLDOWN);
         self.listing = claude_access::Listing::from_catalog(catalog);
-        self.snapshot = Some((now, catalog.clone()));
-    }
-
-    fn review_membership(
-        &self,
-        now: Instant,
-        policy: &llm_access_core::store::kiro_review::Policy,
-    ) -> Option<(llm_access_core::store::kiro_review::Membership, u64)> {
-        use llm_access_core::store::kiro_review::Model;
-        let (at, catalog) = self.snapshot.as_ref()?;
-        let age = now.saturating_duration_since(*at);
-        if age >= self.directory_ttl(MODEL_COOLDOWN) {
-            return None;
+        if !catalog.models.is_empty() {
+            self.pool_inventory =
+                Some(pool_catalog::Inventory::live(now, self.listing.has_claude(), catalog));
         }
-        let models = catalog
-            .models
-            .iter()
-            .map(|m| Model {
-                id: &m.model_id,
-                usable: self.availability(&m.model_id, now) == Some(true)
-                    && consent_granted(m),
-            })
-            .collect::<Vec<_>>();
-        Some((policy.classify(self.listing.has_claude(), &models), age.as_secs()))
+        self.snapshot = Some((now, catalog.clone()));
     }
 
     fn directory_ttl(&self, otherwise: Duration) -> Duration {
@@ -447,7 +435,15 @@ impl CatalogState {
             return Some(false);
         }
         let (at, catalog) = self.snapshot.as_ref()?;
-        let listed = catalog.models.iter().any(|item| item.model_id == model);
+        let mut listed = false;
+        for item in catalog.models.iter().filter(|item| item.model_id == model) {
+            // Repeated pages cannot override a stricter consent requirement.
+            if !consent_granted(item) {
+                return (now.saturating_duration_since(*at) < self.directory_ttl(MODEL_COOLDOWN))
+                    .then_some(false);
+            }
+            listed = true;
+        }
         if !listed && self.rejected.contains_key(model) {
             // One upstream rejection contradicted the directory. Recheck
             // only on real traffic once its three minutes have elapsed.
@@ -474,8 +470,21 @@ impl CatalogState {
             self.classifier_rejection = Some((now, backoff));
             return backoff;
         }
-        self.rejected
-            .retain(|_, at| now.duration_since(*at) < MODEL_COOLDOWN);
+        // The filtered snapshot no longer includes a rejected ID. Preserve
+        // that one-shot recheck marker across unrelated rejections, until
+        // publish() replaces the snapshot. Only original listings qualify.
+        self.rejected.retain(|id, at| {
+            now.saturating_duration_since(*at) < MODEL_COOLDOWN
+                || (id != model
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|(sample, _)| *sample <= *at)
+                    && self
+                        .pool_inventory
+                        .as_ref()
+                        .is_some_and(|i| i.advertised(id)))
+        });
         self.rejected.entry(model.to_owned()).or_insert(now);
         // At expiry the rejected model must be rediscovered, even if its
         // positive directory would otherwise still be fresh.
@@ -502,7 +511,7 @@ pub(super) fn catalog_key(route: &ProviderKiroRoute) -> String {
     catalog_key_for(&route.routing_identity, &route.api_region, route.profile_arn.as_deref())
 }
 
-fn consent_granted(model: &AvailableModel) -> bool {
+pub(super) fn consent_granted(model: &AvailableModel) -> bool {
     model.consent_status.as_deref().is_none_or(|status| {
         matches!(
             status.to_ascii_uppercase().as_str(),
@@ -522,10 +531,14 @@ fn catalog_key_for(identity: &str, region: &str, profile: Option<&str>) -> Strin
 }
 
 fn catalog_entry(route: &ProviderKiroRoute) -> Arc<CatalogEntry> {
+    entry_by_key(catalog_key(route))
+}
+
+fn entry_by_key(key: String) -> Arc<CatalogEntry> {
     MODEL_CATALOG_CACHE
         .lock()
         .expect("model catalog cache")
-        .entry(catalog_key(route))
+        .entry(key)
         .or_default()
         .clone()
 }
@@ -533,7 +546,7 @@ fn catalog_entry(route: &ProviderKiroRoute) -> Arc<CatalogEntry> {
 pub(super) fn review_membership(
     route: &ProviderKiroRoute,
     policy: &llm_access_core::store::kiro_review::Policy,
-) -> Option<(llm_access_core::store::kiro_review::Membership, u64)> {
+) -> Option<(llm_access_core::store::kiro_review::Membership, pool_catalog::Evidence)> {
     let entry = MODEL_CATALOG_CACHE
         .lock()
         .ok()?
@@ -551,6 +564,19 @@ pub(super) fn model_available(route: &ProviderKiroRoute, model: &str) -> Option<
         .clone();
     let state = entry.state.lock().ok()?;
     state.availability(model, Instant::now())
+}
+
+/// A model switch may only use the current account's actual directory. A
+/// persisted pool projection lacks consent/schema details for this purpose.
+pub(super) fn live_models(route: &ProviderKiroRoute) -> Option<Vec<AvailableModel>> {
+    let entry = MODEL_CATALOG_CACHE
+        .lock()
+        .ok()?
+        .get(&catalog_key(route))?
+        .clone();
+    let state = entry.state.lock().ok()?;
+    let (_, catalog) = state.snapshot.as_ref()?;
+    Some(catalog.models.clone())
 }
 
 pub(super) fn confirm_classifier(route: &ProviderKiroRoute, started: Instant) {
@@ -717,7 +743,17 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
     if model_available(route, model_id) == Some(false) {
         return Ok(unavailable());
     }
-    if let Some(value) = cached_capabilities(&cache_key) {
+    let entry = catalog_entry(route);
+    let directory_at = || {
+        entry
+            .state
+            .lock()
+            .expect("catalog state")
+            .snapshot
+            .as_ref()
+            .map(|(at, _)| *at)
+    };
+    if let Some(value) = cached_capabilities(&cache_key, directory_at()) {
         // An expired negative snapshot must not resurrect an older positive.
         if value.is_err()
             || model_available(route, model_id) == Some(true)
@@ -735,20 +771,26 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
         // Quota exhaustion is neither a capability result nor a health signal.
         return Err("Kiro catalog rate limit".to_string());
     }
+    let observed = directory_at();
     let result = match result {
         Ok(catalog) => {
             if model_available(route,model_id)==Some(false) {
                 CAPABILITY_CACHE.lock().expect("capability cache").remove(&cache_key);
                 return Ok(unavailable());
             }
+            // Bind this schema to the same snapshot used by the consent
+            // check. A concurrent explicit refresh may have replaced it.
+            let selected = catalog.as_ref().and_then(|_| {
+                let state = entry.state.lock().expect("catalog state");
+                let (_, latest) = state.snapshot.as_ref()?;
+                latest.models.iter().find(|model| model.model_id == model_id).cloned()
+            });
             let mut capabilities = resolve_kiro_runtime_features(route, route_store).await;
             if capabilities.suspension.is_some() {
                 return Ok(capabilities);
             }
             capabilities.catalog_available = catalog.is_some();
-            capabilities.model = catalog.and_then(|catalog| {
-                catalog.models.into_iter().find(|model| model.model_id == model_id)
-            });
+            capabilities.model = selected;
             if let Some(schema) = capabilities
                 .model
                 .as_ref()
@@ -783,7 +825,10 @@ pub(super) async fn resolve_kiro_runtime_capabilities(
             ))
         },
     };
-    cache_capability_result(cache_key, result)
+    if directory_at() != observed {
+        return result;
+    }
+    cache_capability_result(cache_key, observed, result)
 }
 
 /// Resolves request-wide Runtime flags without requiring model capability
@@ -891,12 +936,13 @@ async fn observed_models(
             let Some(observation) = history.remove(&key).and_then(|h| h.latest) else { continue };
             // Projected historical imports describe Claude, not every
             // non-Claude model. Never treat them as full public catalogs.
-            if observation.listed.len() != observation.model_count {
+            if observation.listed.len() != observation.model_count
+                || observation.scope_digest.as_ref().is_some_and(|scope| *scope != claude_access::identity_digest(&catalog_key(route))) {
                 continue;
             }
             let mut models = Vec::new();
             for model_id in observation.listed {
-                if observation.claude.get(&model_id) == Some(&false) {
+                if observation.claude.get(&model_id) == Some(&false) || observation.restricted.contains(&model_id) {
                     continue;
                 }
                 models.push(AvailableModel {
@@ -1053,9 +1099,14 @@ impl AvailableModel {
     }
 }
 
-fn cached_capabilities(cache_key: &str) -> Option<Result<KiroRuntimeCapabilities, String>> {
+fn cached_capabilities(
+    cache_key: &str,
+    directory_at: Option<Instant>,
+) -> Option<Result<KiroRuntimeCapabilities, String>> {
     let cache = CAPABILITY_CACHE.lock().ok()?;
-    let entry = cache.get(cache_key)?;
+    let entry = cache
+        .get(cache_key)
+        .filter(|entry| entry.directory_at == directory_at)?;
     if let Some(success) = entry
         .success
         .as_ref()
@@ -1084,15 +1135,23 @@ fn cached_capabilities(cache_key: &str) -> Option<Result<KiroRuntimeCapabilities
 
 fn cache_capability_result(
     cache_key: String,
+    directory_at: Option<Instant>,
     result: Result<KiroRuntimeCapabilities, String>,
 ) -> Result<KiroRuntimeCapabilities, String> {
     let Ok(mut cache) = CAPABILITY_CACHE.lock() else {
         return result;
     };
     let now = Instant::now();
+    if cache
+        .get(&cache_key)
+        .is_some_and(|entry| entry.directory_at != directory_at)
+    {
+        cache.remove(&cache_key);
+    }
     match result {
         Ok(value) => {
             cache.insert(cache_key, CachedCapabilities {
+                directory_at,
                 success: Some(TimedCapabilitySuccess {
                     value: value.clone(),
                     resolved_at: now,
@@ -1105,6 +1164,7 @@ fn cache_capability_result(
             let entry = cache
                 .entry(cache_key)
                 .or_insert_with(|| CachedCapabilities {
+                    directory_at,
                     success: None,
                     failure: None,
                 });
@@ -1696,6 +1756,7 @@ mod tests {
         CAPABILITY_CACHE.lock().expect("capability cache").insert(
             key.clone(),
             CachedCapabilities {
+                directory_at: None,
                 success: Some(TimedCapabilitySuccess {
                     value: capabilities.clone(),
                     resolved_at: Instant::now() - CAPABILITY_CACHE_TTL - Duration::from_secs(1),
@@ -1706,11 +1767,13 @@ mod tests {
 
         let resolved = cache_capability_result(
             key.clone(),
+            None,
             Err("failed to resolve AWS Bedrock model capabilities: temporary failure".to_string()),
         )
         .expect("stale success should remain usable");
         assert_eq!(resolved.system_prompt_field_enabled, capabilities.system_prompt_field_enabled);
-        assert!(cached_capabilities(&key).is_some_and(|result| result.is_ok()));
+        assert!(cached_capabilities(&key, None).is_some_and(|result| result.is_ok()));
+        assert!(cached_capabilities(&key, Some(Instant::now())).is_none());
         CAPABILITY_CACHE
             .lock()
             .expect("capability cache")
@@ -1722,11 +1785,11 @@ mod tests {
         let key = "cold-failure-test".to_string();
         let message = "failed to resolve AWS Bedrock model capabilities: throttled".to_string();
 
-        let result = cache_capability_result(key.clone(), Err(message.clone()));
+        let result = cache_capability_result(key.clone(), None, Err(message.clone()));
 
         assert_eq!(result.expect_err("cold failure"), message);
         assert_eq!(
-            cached_capabilities(&key)
+            cached_capabilities(&key, None)
                 .expect("cached failure")
                 .expect_err("failure"),
             message
@@ -1743,7 +1806,7 @@ mod stable_catalog_tests {
     use super::*;
 
     #[test]
-    fn review_pool_requires_a_complete_unexpired_catalog_without_claude() {
+    fn review_pool_uses_last_complete_catalog_and_live_restrictions_regardless_of_age() {
         use llm_access_core::store::kiro_review::{Policy, State};
         let now = Instant::now();
         let policy = Policy::default();
@@ -1773,9 +1836,10 @@ mod stable_catalog_tests {
                 .models,
             ["glm-5"]
         );
-        assert!(state
-            .review_membership(now + super::MODEL_COOLDOWN, &policy)
-            .is_none());
+        let later = now + Duration::from_secs(7 * 86400);
+        let (member, evidence) = state.review_membership(later, &policy).expect("stale");
+        assert_eq!(member.models, ["glm-5"]);
+        assert!(evidence.refresh_due);
         state.reject("glm-5", now);
         assert!(state
             .review_membership(now, &policy)
@@ -1783,6 +1847,32 @@ mod stable_catalog_tests {
             .0
             .models
             .is_empty());
+        assert_eq!(
+            state
+                .review_membership(now + MODEL_COOLDOWN, &policy)
+                .expect("cooldown elapsed")
+                .0
+                .models,
+            ["glm-5"]
+        );
+        state.publish(later, &ListAvailableModelsResponse::default());
+        assert_eq!(
+            state
+                .review_membership(later, &policy)
+                .expect("transient empty")
+                .0
+                .models,
+            ["glm-5"]
+        );
+        state.publish(later, &model(serde_json::json!([{"modelId":"claude-haiku-4.5"}])));
+        assert_eq!(
+            state
+                .review_membership(later, &policy)
+                .expect("new listing")
+                .0
+                .state,
+            State::HasClaude
+        );
     }
 
     #[test]
@@ -1805,6 +1895,14 @@ mod stable_catalog_tests {
         assert_eq!(state.availability("glm-5", later + Duration::from_secs(179)), Some(false));
         assert_eq!(state.availability("glm-5", later + super::MODEL_COOLDOWN), None);
         assert_eq!(state.availability("other", later + super::MODEL_COOLDOWN), Some(true));
+        // A second model is rejected after the first expires, before
+        // traffic for the first model has triggered rediscovery.
+        let second = later + super::MODEL_COOLDOWN;
+        state.reject("other", second);
+        assert_eq!(state.availability("glm-5", second), None);
+        assert_eq!(state.availability("other", second), Some(false));
+        assert_eq!(state.availability("other", second + super::MODEL_COOLDOWN), None);
+        assert_eq!(state.availability("claude-opus-4-8", second), Some(false));
         assert_eq!(
             state.availability("other", now + super::claude_access::rotation::INVENTORY_TTL),
             None

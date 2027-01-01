@@ -3,6 +3,129 @@ use serde_json::Value;
 use super::*;
 
 #[tokio::test]
+async fn responses_refusal_rotates_only_eligible_same_account_models_before_commit() {
+    use sha2::{Digest, Sha256};
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let captured = bodies.clone();
+    let app = Router::new()
+        .route("/featureConfiguration", get(|| async {
+            let key = format!("{:x}", Sha256::digest("kiro-feature-config-key-salt-3e9b1d7acreate_response_api"));
+            Json(json!({"configuration":{key:"create_response"}}))
+        }))
+        .route("/List-Available-Models", get(|| async {
+            Json(json!({"models":[
+                {"modelId":"claude-opus-4.8","rateMultiplier":2.0},
+                {"modelId":"claude-opus-4.7","rateMultiplier":5.0},
+                {"modelId":"claude-opus-4.6","rateMultiplier":2.0},
+                {"modelId":"claude-sonnet-5.5","consentStatus":"REQUIRED"},
+                {"modelId":"claude-sonnet-4.6","rateMultiplier":1.0},
+                {"modelId":"other-model"}
+            ]}))
+        }))
+        .route("/v1/responses",post(move |req: Request<Body>| {
+            let captured=captured.clone();
+            async move {
+                assert_eq!(req.headers()[header::AUTHORIZATION],"Bearer kiro-upstream-token");
+                let body: Value = serde_json::from_slice(&to_bytes(req.into_body(),1024*1024).await.expect("body")).expect("json");
+                let model=body["model"].as_str().expect("model");
+                captured.lock().expect("captured").push(model.to_owned());
+                let (piece,terminal)=if model=="claude-sonnet-4.6"{
+                    (json!({"type":"response.output_text.delta","delta":"accepted by alternate"}),
+                     json!({"type":"response.completed","response":{"usage":{"input_tokens":32,"output_tokens":4}}}))
+                }else{
+                    (json!({"type":"response.refusal.done","refusal":"synthetic refusal"}),
+                     json!({"type":"response.incomplete","response":{"id":"filtered","incomplete_details":{"reason":"content_filter"}}}))
+                };
+                ([(header::CONTENT_TYPE,"text/event-stream")], format!("data: {piece}\n\ndata: {terminal}\n\n"))
+            }
+        }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", socket.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.expect("serve") });
+    let env = [
+        "KIRO_UPSTREAM_BASE_URL",
+        "KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL",
+        "KIRO_CONTROL_PLANE_UPSTREAM_BASE_URL",
+    ];
+    for name in env {
+        std::env::set_var(name, &base);
+    }
+    let mut traces = Vec::new();
+    for stream in [false, true] {
+        super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+        let store = Arc::new(RecordingControlStore::default());
+        let state =
+            super::super::ProviderState::new(store.clone(), policy_fallback_kiro_route_store());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/api/kiro-gateway/v1/messages")
+            .header("x-api-key", "valid-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({"model":"claude-opus-4-8","max_tokens":64,"stream":stream,
+                "messages":[{"role":"user","content":"A synthetic alternate trial"}]})
+                .to_string(),
+            ))
+            .expect("request");
+        let response = super::super::provider_entry(state, request).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("read");
+        wait_for_usage_event_count(&store, 1).await;
+        let events = store.usage_events.lock().expect("events");
+        let diagnostics: Value = serde_json::from_str(
+            events[0]
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("trace"),
+        )
+        .expect("json");
+        traces.push((
+            status,
+            String::from_utf8_lossy(&bytes).into_owned(),
+            events.len(),
+            diagnostics,
+            std::mem::take(&mut *bodies.lock().expect("calls")),
+        ));
+    }
+    for name in env {
+        std::env::remove_var(name);
+    }
+    server.abort();
+    super::super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+    for (status, text, rows, trace, wire) in traces {
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(wire, ["claude-opus-4.8", "claude-opus-4.6", "claude-sonnet-4.6"], "{text}");
+        assert!(
+            text.contains("accepted by alternate") && !text.contains("synthetic refusal"),
+            "{text}"
+        );
+        assert_eq!(rows, 1);
+        let cache = &trace["kiro_cache_routing"];
+        assert_eq!(cache["catalog_selection"]["candidates"], 1);
+        assert_eq!(cache["catalog_selection"]["unknown"], 1);
+        assert_eq!(cache["attempts"][0]["catalog"]["refreshed"], true);
+        assert_eq!(cache["attempts"][0]["catalog"]["memory_hit"], false);
+        let steps = &trace["kiro_policy_fallback"]["switches"];
+        assert_eq!(steps[0]["selection"], "configured");
+        assert_eq!(steps[0]["result"], "refused");
+        assert_eq!(steps[1]["result"], "succeeded");
+        let sends = trace["protocol_attempts"].as_array().expect("sends");
+        assert_eq!(sends.len(), wire.len());
+        for (row, model) in sends.iter().zip(wire) {
+            assert_eq!(row["protocol"], "kiro_responses");
+            assert_eq!(row["model"], model);
+        }
+    }
+}
+
+#[tokio::test]
 async fn stable_protocol_checks_bundled_models_against_each_account_catalog() {
     use sha2::{Digest, Sha256};
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK

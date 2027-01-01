@@ -38,6 +38,60 @@ fn conversation() -> Arc<Conversation> {
 }
 
 #[test]
+fn parallel_outputs_precede_all_media_and_user_text_in_current_and_historical_turns() {
+    for history in [false, true] {
+        let mut request = conversation().as_ref().clone();
+        let Some(Turn::Assistant(assistant)) = request.history.last_mut() else {
+            panic!("assistant fixture")
+        };
+        assistant
+            .parts
+            .push(AssistantPart::Call(ToolUseEntry::new("bash2", "bash")));
+        request.current.push(UserPart::Text("interleaved".into()));
+        request.current.push(UserPart::Output(Output {
+            id: "bash2".into(),
+            text: "command failed".into(),
+            failed: true,
+            media: vec![Media::Image(KiroImage::from_base64("png", "two"))],
+        }));
+        request.current.push(UserPart::Text("after".into()));
+        if history {
+            request
+                .history
+                .push(Turn::User(std::mem::take(&mut request.current)));
+            request.history.push(Turn::Assistant(Assistant {
+                message_id: None,
+                parts: vec![AssistantPart::Text("done".into())],
+            }));
+            request.current.push(UserPart::Text("continue".into()));
+        }
+        let mut plan = EffectiveRequest::new(request.into(), Protocol::Responses);
+        plan.thinking_prefix = Some("prefix".into());
+        let response = compile(plan);
+        let items = response["input"].as_array().expect("items");
+        assert_eq!(items[3]["call_id"], "read1");
+        assert_eq!(
+            items[4],
+            json!({"type":"function_call_output","call_id":"bash2","output":"command failed"})
+        );
+        let content = items[5]["content"].as_array().expect("user content");
+        let offset = usize::from(!history);
+        assert_eq!(content.len(), offset + 5);
+        if !history {
+            assert_eq!(content[0]["text"], "prefix");
+        }
+        assert_eq!(content[offset]["type"], "input_image");
+        assert_eq!(content[offset + 1]["type"], "input_file");
+        assert_eq!(content[offset + 2]["text"], "interleaved");
+        assert_eq!(content[offset + 3]["image_url"], "data:image/png;base64,two");
+        assert_eq!(content[offset + 4]["text"], "after");
+        if history {
+            assert_eq!(items[6]["content"], "done");
+        }
+    }
+}
+
+#[test]
 fn independent_wires_preserve_semantics_without_cross_transport_padding() {
     let snapshot = conversation();
     let generate = compile(EffectiveRequest::new(snapshot.clone(), Protocol::Generate));

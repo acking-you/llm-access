@@ -392,6 +392,7 @@ async fn decision_accounting_preserves_existing_same_model_and_other_accounts() 
     event.routing_diagnostics_json = Some(json!({"request_accounting":accounting}).to_string());
     let call = AttemptUsage {
         attempt: 1,
+        catalog: None,
         account_name: route.account_name.clone(),
         account_group_id_at_event: route.account_group_id_at_event.clone(),
         route_strategy_at_event: route.route_strategy_at_event,

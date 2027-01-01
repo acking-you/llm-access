@@ -1,5 +1,6 @@
 //! Sol short-context cost guard. Work on one projected attempt, never on the
 //! client's history. Cut only at verified, complete conversation boundaries.
+mod reasoning;
 
 use std::{
     collections::HashSet,
@@ -9,6 +10,7 @@ use std::{
 
 use lru::LruCache;
 use parking_lot::Mutex;
+pub(super) use reasoning::trim_tool_reasoning;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -41,6 +43,10 @@ pub struct Policy {
     pub estimator: &'static str,
     /// Number of old canonical messages dropped as a closed prefix.
     pub omitted_history_messages: usize,
+    /// Signed or redacted blocks omitted only from settled historical tool
+    /// turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub omitted_tool_reasoning_blocks: Option<usize>,
     /// Minimum removal aligned to a 32K prefix (best effort).
     pub removal_target_tokens: u64,
 }
@@ -52,6 +58,7 @@ impl Policy {
             trigger: budget.input_tokens,
             estimator: "o200k_base+vision",
             omitted_history_messages: 0,
+            omitted_tool_reasoning_blocks: None,
             removal_target_tokens: 0,
         }
     }

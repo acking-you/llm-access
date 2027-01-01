@@ -110,7 +110,7 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
     footer={<div className="ka-detail-actions">
       <a href={"/console/kiro/accounts?" + new URLSearchParams({ q: row.name })}>打开账号池<ArrowUpRight size={14} /></a>
       <button disabled={busy || !row.canCheck} onClick={check}><ScanSearch size={15} />
-        {row.canCheck ? "强制刷新此账号" : row.skip_reason ? "已跳过" : "目录冷却中"}</button>
+        {row.canCheck ? "强制刷新此账号" : row.state === "reserve" ? "低于积分保留线" : row.skip_reason ? "已跳过" : "暂不可核验"}</button>
     </div>}>
     <div className="ka-detail">
       <div className="ka-detail-title">

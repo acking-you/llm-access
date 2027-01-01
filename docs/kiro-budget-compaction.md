@@ -20,17 +20,32 @@ and hosted-search continuations. The per-key switch cannot raise this limit.
 A lower model, route or native character budget still applies. An estimate of
 exactly 272,000 fits if the other limits allow it.
 
-The estimate combines embedded o200k_base text tokenization with visual image
-patch estimates. Repeated blocks of at least 1 KiB share a bounded cache of
+The estimate combines embedded o200k_base text tokenization with image
+patch estimates and separate PDF reservations. Repeated blocks of at least 1 KiB share a bounded cache of
 8,192 SHA-256 digests and counts. Provider billing can differ from the estimate.
 The gate has no remote tokenizer or summarizer dependency.
+
+An ordinary PDF with a visible page tree and matching leaf count reserves
+the larger of 4,096 tokens per page or one token per two decoded bytes.
+This conservative local estimate excludes the Base64 transport text and
+retains the attachment and metadata on the wire. No streams are inflated.
+Opaque or inconsistent page trees, encrypted files and encoded inputs over
+8 MiB retain the wire estimate. Usage reports the measured PDF count, pages,
+bytes and token reserve separately before and after any compaction.
 
 An oversized Sol request first drops a prefix of complete historical turns.
 The cut is aligned to 32,000-token increments where possible to keep the
 retained prefix stable across small appends. A smaller sufficient cut protects
 a recent large exchange. The cut cannot cross an open or protected tool call.
-Duplicate or unmatched results abort the cut. If additional reductions are
-needed, the tool stages below operate on the retained history. The canonical
+Duplicate or unmatched results abort the cut. If tokens still exceed the
+budget, Sol omits whole signed or redacted reasoning blocks on older tool
+turns, oldest first. All calls in the phase must have results in the next
+historical user turn. Protected tools, unfinished phases, and the phase
+answered by the current message are ineligible. This step keeps prose,
+tool arguments, results and media, and remeasures the actual projection.
+Usage records the block count and token delta without the signatures.
+If additional reductions are needed, the tool stages below operate on
+the retained history. The canonical
 changes are local to this attempt for both Responses and Generate.
 Usage records the threshold, estimator, removal target and number of omitted
 messages in `sol_short_context`. Original messages are never copied into this

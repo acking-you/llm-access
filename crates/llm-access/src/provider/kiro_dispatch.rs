@@ -425,13 +425,18 @@ fn compact_native_kiro_request(
 }
 
 pub(super) async fn prepare_kiro_policy_fallback_request(
-    plan: &KiroPolicyFallbackPlan,
+    plan: &mut KiroPolicyFallbackPlan,
+    refusal: &llm_access_kiro::wire::RefusalDetails,
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     rpm_limiter: &RpmLimiter,
     cache_simulator: &llm_access_kiro::cache_sim::KiroCacheSimulator,
     usage_meta: &mut ProviderUsageMetadata,
 ) -> Result<Option<KiroPolicyFallbackRequest>, String> {
+    let switch_limit = super::kiro_policy::alternates::limit(&plan.source_upstream_model);
+    if plan.tried.len() >= switch_limit {
+        return Ok(None);
+    }
     let mut payload = plan.payload.clone();
     payload.model.clone_from(&plan.configured_model);
     if let Some(model) = plan.model_registry.resolve(&plan.configured_model) {
@@ -451,19 +456,29 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         apply_kiro_model_mapping(&route.model_name_map_json, &mut payload)
             .map_err(|err| format!("Kiro model mapping configuration is invalid: {err}"))?;
     }
-    let model = payload.model.clone();
-    if model == plan.source_model {
+    let configured = plan
+        .model_registry
+        .upstream_model_id(&payload.model)
+        .unwrap_or_else(|| payload.model.clone());
+    let Some(choice) = super::kiro_policy::alternates::choose(plan, route, &configured, refusal)?
+    else {
+        super::kiro_cache_routing::annotate_selection(
+            usage_meta,
+            serde_json::json!({
+                "refusal_switch_skipped":"no_distinct_eligible_model"
+            }),
+        );
         return Ok(None);
+    };
+    if choice.reason != "configured" {
+        payload.model.clone_from(&choice.native);
     }
+    let model = payload.model.clone();
 
     // The source payload already contains the authenticated key effort.
     let normalized = llm_access_kiro::anthropic::image_preprocessing::normalize_kiro_request_async(
         &payload,
-        &plan
-            .model_registry
-            .upstream_model_id(&model)
-            .or_else(|| map_model(&model))
-            .unwrap_or_else(|| model.clone()),
+        &choice.native,
     )
     .await
     .map_err(|err| format!("configured Kiro policy fallback request is invalid: {err}"))?;
@@ -472,10 +487,13 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
     if let Some(profile) = request_profile.as_mut() {
         profile.upstream_model_id = None;
     }
-    if plan.model_registry.is_upstream_model(&model) {
+    if choice.reason != "configured"
+        || choice.native != configured
+        || plan.model_registry.is_upstream_model(&model)
+    {
         request_profile
             .get_or_insert_with(KiroRequestProfile::default)
-            .upstream_model_id = plan.model_registry.upstream_model_id(&model);
+            .upstream_model_id = Some(choice.native.clone());
     }
     let mut conversion = lower_kiro_request(
         normalized,
@@ -490,10 +508,19 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .map_err(str::to_owned)?;
     conversion.align_bound_tool_hints();
     let upstream_model_id = &conversion.canonical.model;
+    if upstream_model_id == &plan.source_upstream_model || plan.tried.contains(upstream_model_id) {
+        return Ok(None);
+    }
     let capabilities =
         resolve_kiro_runtime_capabilities(route, route_store, upstream_model_id, rpm_limiter)
             .await?;
-    if capabilities.catalog_available && capabilities.model.is_none() {
+    if capabilities.suspension.is_some()
+        || (capabilities.catalog_available
+            && capabilities
+                .model
+                .as_ref()
+                .is_none_or(|m| !super::kiro_capabilities::consent_granted(m)))
+    {
         return Err(format!(
             "configured Kiro policy fallback model `{upstream_model_id}` unavailable on this \
              account"
@@ -556,7 +583,7 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .cloned();
     cache_ctx.system_prompt_token_offset = plan
         .model_registry
-        .resolve(&plan.configured_model)
+        .resolve(if choice.reason == "configured" {&plan.configured_model} else {&model})
         .map(|model| model.system_prompt_token_offset_policy())
         .unwrap_or_default();
 
@@ -581,11 +608,21 @@ pub(super) async fn prepare_kiro_policy_fallback_request(
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.is_enabled() && !thinking.exposes_anthropic_thinking());
+    let previous = plan
+        .tried
+        .last()
+        .unwrap_or(&plan.source_upstream_model)
+        .clone();
+    plan.tried.push(upstream_model_id.clone());
     Ok(Some(KiroPolicyFallbackRequest {
+        switch_index:plan.tried.len(),
+        switch_limit,
+        selection:choice.reason,
+        configured_skip:choice.skipped,
         compacted_input_tokens,
         client_tool_result_count,
         source_model: plan.source_model.clone(),
-        source_upstream_model: plan.source_upstream_model.clone(),
+        source_upstream_model: previous,
         configured_model: plan.configured_model.clone(),
         model,
         upstream_request_body: request_body,
@@ -1843,6 +1880,7 @@ async fn dispatch_kiro_inner(
     // The relay still stops fallback after downstream output or hosted tools.
     let policy_fallback = (!sol && routes[0].policy_fallback_enabled)
         .then(|| KiroPolicyFallbackPlan {
+            tried: Vec::new(),
             tool_bridge: conversion.canonical.tool_bridge.clone(),
             context_compaction_enabled: key.kiro_context_compaction_enabled,
             implicit_model_effort: implicit_model_effort.clone(),
@@ -1855,7 +1893,9 @@ async fn dispatch_kiro_inner(
             request_profile: request_profile.clone(),
             model_registry: kiro_model_registry.clone(),
         });
-    usage_meta.kiro_model_fallback_header = policy_fallback.as_ref().map(|_| "0;max=1".into());
+    usage_meta.kiro_model_fallback_header = policy_fallback.as_ref().map(|plan| {
+        format!("0;max={}", super::kiro_policy::alternates::limit(&plan.source_upstream_model))
+    });
     let thinking_enabled = payload
         .thinking
         .as_ref()
@@ -1909,16 +1949,26 @@ async fn dispatch_kiro_inner(
     // separately so an unknown model cannot trigger an unbounded walk of the
     // account pool.
     let mut catalog_misses = 0;
-    let mut cooling = Vec::new();
+    let mut skipped_count = 0usize;
+    let mut skipped_sample = Vec::new();
+    let mut captured_catalog = false;
+    // Restore the current route set on demand if startup warming is disabled
+    // or incomplete. A historical match ranks candidates only. The selected
+    // route still resolves its real catalog, schema, consent and live limits.
+    super::kiro_capabilities::pool_catalog::restore(&routes, route_store.as_ref()).await;
     loop {
         let mut advertised = HashSet::new();
+        let mut selection = super::kiro_capabilities::pool_catalog::Selection::default();
         for candidate in &routes {
             if failed_accounts.contains(&candidate.account_name) {
                 continue;
             }
-            match model_available(candidate, &upstream_model_id) {
+            match selection.classify(candidate, &upstream_model_id) {
                 Some(false) => {
-                    cooling.push(candidate.account_name.clone());
+                    skipped_count += 1;
+                    if skipped_sample.len() < 12 {
+                        skipped_sample.push(candidate.account_name.clone());
+                    }
                     failed_accounts.insert(candidate.account_name.clone());
                 },
                 Some(true) => {
@@ -1927,9 +1977,19 @@ async fn dispatch_kiro_inner(
                 None => {},
             }
         }
-        if !cooling.is_empty() {
+        if !captured_catalog {
+            merge_routing_diagnostics_json(
+                &mut usage_meta,
+                &serde_json::json!({
+                    "kiro_cache_routing": {"catalog_selection":selection}
+                })
+                .to_string(),
+            );
+            captured_catalog = true;
+        }
+        if skipped_count > 0 {
             merge_routing_diagnostics_json(&mut usage_meta,&serde_json::json!({
-                "kiro_model_cooldown":{"model":upstream_model_id,"accounts":cooling,"ttl_seconds":180,
+                "kiro_model_cooldown":{"model":upstream_model_id,"accounts":skipped_sample,"skipped_count":skipped_count,
                     "advertised":advertised.len(),"candidates":routes.len()}
             }).to_string());
             if !has_remaining_kiro_candidate(&routes, &failed_accounts, "") {
@@ -2058,20 +2118,23 @@ async fn dispatch_kiro_inner(
             );
             continue;
         }
+        let mut catalog_trace =
+            super::kiro_capabilities::pool_catalog::Trace::start(&route, &upstream_model_id);
         let capabilities = {
-            match resolve_kiro_runtime_capabilities(
+            let result = resolve_kiro_runtime_capabilities(
                 &route,
                 route_store.as_ref(),
                 &upstream_model_id,
                 &rpm_limiter,
             )
-            .await
-            {
+            .await;
+            catalog_trace.finish(&route);
+            match result {
                 Ok(capabilities) => capabilities,
                 Err(message) => {
                     annotate_selection(
                         &mut usage_meta,
-                        serde_json::json!({"upstream_model":upstream_model_id,"capability":"discovery_failed","exit_reason":"discovery_failed"}),
+                        serde_json::json!({"upstream_model":upstream_model_id,"capability":"discovery_failed","exit_reason":"discovery_failed","catalog":catalog_trace}),
                     );
                     capability_failures.push(serde_json::json!({
                         "account_name": &route.account_name,
@@ -2163,6 +2226,7 @@ async fn dispatch_kiro_inner(
             &mut usage_meta,
             serde_json::json!({
              "upstream_model":upstream_model_id,
+             "catalog":catalog_trace,
              "capability":if excluded {"sol_pool_ineligible"} else if unavailable {"not_listed"} else if capabilities.catalog_available {"listed"} else {"not_checked"}
             }),
         );
@@ -2170,7 +2234,7 @@ async fn dispatch_kiro_inner(
             annotate_selection(
                 &mut usage_meta,
                 if excluded { serde_json::json!({"exit_reason":"sol_pool_ineligible"}) }
-                else {serde_json::json!({"exit_reason":"model_not_listed","model_cooldown_seconds":180})},
+                else {serde_json::json!({"exit_reason":"model_not_listed"})},
             );
             exclude_kiro_routing_identity(
                 &routes,
@@ -4050,7 +4114,7 @@ pub(super) async fn call_kiro_classifier_once(
             {
                 return Err(KiroRouteFailure::synthetic(
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "review pool membership expired or changed".into(),
+                    "review pool membership changed".into(),
                     KiroRouteFailureKind::RetryNext,
                 ));
             }
@@ -4058,6 +4122,35 @@ pub(super) async fn call_kiro_classifier_once(
         Ok(())
     };
     check_pool(route, usage_meta)?;
+    if let Target::Pool {
+        model,
+        rpm,
+        ..
+    } = target
+    {
+        // Older rows prove only catalog IDs, not profile or non-Claude consent.
+        // Confirm just this account while holding its normal lease, before
+        // sending review content. No scan on a cold start.
+        if super::kiro_capabilities::pool_catalog::needs_confirmation(route, model) {
+            let confirmed = super::kiro_capabilities::resolve_kiro_model_catalog(
+                route,
+                route_store,
+                Some(model),
+                rpm,
+            )
+            .await;
+            if !matches!(confirmed, Ok(Some(_)))
+                || super::kiro_capabilities::pool_catalog::needs_confirmation(route, model)
+            {
+                return Err(KiroRouteFailure::synthetic(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "review pool catalog could not be confirmed".into(),
+                    KiroRouteFailureKind::RetryNext,
+                ));
+            }
+            check_pool(route, usage_meta)?;
+        }
+    }
     let features = resolve_kiro_runtime_features(route, route_store).await;
     super::kiro_suspension::check_features(&features)?;
     let request_body = compile_single(

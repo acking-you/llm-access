@@ -256,6 +256,11 @@ fn parameter_matching_rejects_conflicts_generic_sets_and_description_only_votes(
         let receipt = normalize(&mut request).harness;
         assert_eq!(receipt.id, "unknown", "{receipt:?}");
         assert_eq!(receipt.reason, reason, "{receipt:?}");
+        assert_eq!(!receipt.conflicts.is_empty(), reason == "schema_conflict");
+        let safe = serde_json::to_string(&receipt.conflicts).expect("diagnostics");
+        for raw in ["invoice", "billing_id", "dataset", "Bash", "exec_command", "file_path"] {
+            assert!(!safe.contains(raw), "{safe}");
+        }
         assert_eq!(before, request);
     }
     let mut busy: Vec<_> = [

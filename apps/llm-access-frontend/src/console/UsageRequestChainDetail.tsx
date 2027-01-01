@@ -9,7 +9,8 @@ import { protocolName, protocolTarget } from "./usage-protocol";
 import { gatewayApi } from "./gateway-api";
 import { CopyValue, KeyValueGrid, Pill } from "./components";
 import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
-import { asObject, formatDuration, text, type JsonObject } from "./model";
+import { UsageCatalog } from "./UsageCatalog";
+import { asArray, asObject, formatDuration, text, type JsonObject } from "./model";
 import { continuationUsage, withNativeUsage } from "./usage-recovery";
 import { grokBalance, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
@@ -42,6 +43,8 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
     <p>{[counts, typeof diagnostics.sol_authorized_accounts === "number" && "本 Key 可选 " + diagnostics.sol_authorized_accounts,
       asObject(diagnostics.content_review).reused_for_attempt === true && "沿用本次审核结果",
       sol.skipped && (skipped[text(sol.skipped)] || "账号池不可用")].filter(Boolean).join(" · ")}</p>
+    {typeof pool.restored === "number" && <p>候选 {text(pool.candidates)} · 保有 Claude {text(pool.has_claude)} · 繁忙或冷却 {text(pool.busy)} · 受限 {text(pool.restricted)} · 无此模型 {text(pool.no_model)}</p>}
+    <UsageCatalog value={pool} title="Sol 池目录" />
     {validation.rejected_before_generation === true && <p>
       <Pill tone={next?.status_code === 200 ? "info" : "warning"}>输入校验拒绝 · HTTP 400</Pill>{" "}
       {next ? "已换号 · HTTP " + text(next.status_code) : "未发起第二次请求"}
@@ -49,6 +52,37 @@ function SolDecision({ diagnostics }: { diagnostics: JsonObject }) {
         ? `被拒请求的预估输入（${validation.input_estimate.toLocaleString("zh-CN")} Token）未计入用量`
         : "被拒请求的预估输入未计入用量"}
     </p>}
+  </section>;
+}
+
+const switchReasons: Record<string, string> = {
+  configured: "Key 指定", recommended: "上游建议", catalog_recommendation: "目录建议",
+  same_family: "同系列可用模型", same_account_claude: "同账号 Claude",
+};
+const skipReasons: Record<string, string> = {
+  already_tried: "已尝试", not_listed: "目录未列出", consent_required: "待授权", cooldown: "冷却中",
+  disabled_or_remapped: "已禁用或重定向", prefer_claude: "优先同账号 Claude",
+};
+const switchResults: Record<string, string> = {
+  succeeded: "成功", refused: "再次拒答", failed: "失败", retrying: "尝试中",
+};
+
+function ModelSwitches({ diagnostics }: { diagnostics: JsonObject }) {
+  const plan = asObject(diagnostics.kiro_policy_fallback);
+  const switches = asArray(plan.switches).map(asObject);
+  if (!switches.length && plan.failure_stage !== "prepare") return null;
+  return <section className="usage-liftgate-review" aria-label="同账号模型切换">
+    <strong>上游拒答 · 同账号换模型</strong>
+    {switches.map((step, index) => {
+      const reason = skipReasons[text(step.configured_skip)];
+      const result = text(step.result);
+      return <p key={index}>
+        <Pill tone={result === "succeeded" ? "success" : "warning"}>{switchResults[result] ?? "状态未知"}</Pill>{" "}
+        <code>{text(step.from)} → {text(step.to)}</code>{" · "}{switchReasons[text(step.selection)] || "账号内回退"}
+        {reason && <> · 指定模型{reason}</>}
+      </p>;
+    })}
+    {plan.failure_stage === "prepare" && <p>下一次切换准备失败 · HTTP {text(plan.failure_status)} · 未发送推理请求</p>}
   </section>;
 }
 
@@ -60,6 +94,7 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   const graph = asObject(diagnostics.fallback_graph);
   const mapping = handoff?.mapping;
   return <>
+    <ModelSwitches diagnostics={diagnostics} />
     {balance && <section className="usage-liftgate-review" aria-label="Grok 账号余额">
       <div className="lg-rc-head"><Pill tone="warning">{balance.label}</Pill><span>{balance.detail}</span></div>
     </section>}
@@ -154,6 +189,9 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const role = handoff?.priority ? "工具回传 · 优先 Liftgate" : asObject(diagnostics.sol_pool_fallback).terminal === true ? "末级回退" : target ? `回退目标 · ${target}` : protocolTarget(diagnostics) || requestChainRole(row);
         const usageRow = event.liftgate_usage ? { ...row, liftgate_usage: event.liftgate_usage } : row;
         const counts = continuationUsage(usageRow, diagnostics) || (target === "liftgate-claude-code" && continuationUsage({ ...usageRow, id: eventId }, diagnostics));
+        const reportedInput = [row.input_uncached_tokens, row.input_cached_tokens]
+          .filter((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0);
+        const input = reportedInput.length ? reportedInput.reduce((sum, n) => sum + n, 0) : "—";
         const providerId = text(trace.cursor_usage_event_id, text(fallback.cursor_usage_event_id, ""));
         const code = Number(row.status_code ?? 0);
         const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
@@ -168,7 +206,7 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
             <AccountTimeline diagnostics={diagnostics} />
             {!balance?.skipped && !handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
             {!balance && row.error_message ? <p>{text(row.error_message, "")}</p> : null}
-            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{Number(row.input_uncached_tokens ?? 0) + Number(row.input_cached_tokens ?? 0)} · 输出：{text(row.output_tokens)}</>}</span>}
+            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{input} · 输出：{text(row.output_tokens)}</>}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>{balance?.skipped ? "查看账号跳过记录" : "查看实际 Provider 调用"}</button> : null}
             {asObject(diagnostics.kiro_context_compaction).sol_short_context ? <details>
               <summary>Sol 输入预算 · {compactLabel(diagnostics)}</summary>

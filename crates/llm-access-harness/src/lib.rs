@@ -15,7 +15,7 @@ pub use prompt::{render_template, Rewrite, SystemSlot};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-pub use shape::Evidence;
+pub use shape::{Conflict, Evidence};
 
 const MAX_TOOLS: usize = 1024;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
@@ -33,6 +33,9 @@ pub struct HarnessReport {
     /// candidate is never authorization to rewrite a prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shape: Option<Evidence>,
+    /// Bounded, fixed-vocabulary diagnostics for incompatible tool schemas.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
     /// Present only for an inspected, unknown catalog. A missing receipt on
     /// historical requests says nothing about the presence of a system prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +81,7 @@ impl Default for HarnessReport {
             id: "unavailable",
             reason: "not_inspected",
             shape: None,
+            conflicts: Vec::new(),
             unknown_policy: None,
             client: None,
             rewrite: None,
@@ -199,6 +203,7 @@ impl Analysis {
         result.report.signature = Some(catalog.signature());
         let assessment = shape::assess(&catalog.specs, detect::identify(&catalog.specs));
         result.report.shape = assessment.evidence;
+        result.report.conflicts = assessment.conflicts;
         match assessment.decision {
             Ok(harness) => {
                 result.known = Some(harness);

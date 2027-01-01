@@ -1,6 +1,8 @@
 //! Model refusals are turn outcomes. Persistent bans belong to the moderation
 //! gate.
 
+pub(super) mod alternates;
+
 use std::{collections::HashSet, sync::Arc};
 
 use llm_access_kiro::wire::MetadataEvent;

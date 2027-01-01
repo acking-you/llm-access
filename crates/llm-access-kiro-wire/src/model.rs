@@ -43,6 +43,8 @@ pub fn decimal_claude_alias(model: &str) -> Option<String> {
     let base = base.strip_suffix("-thinking").unwrap_or(base);
     let base = base.strip_suffix("[1m]").unwrap_or(base);
     let id = match base {
+        "opus-5-0" | "opus5-0" | "opus50" | "opus-50" | "5-0-opus" => "claude-opus-5",
+        "sonnet-5-0" | "sonnet5-0" | "sonnet50" | "sonnet-50" | "5-0-sonnet" => "claude-sonnet-5",
         "opus-5-6" | "opus5-6" | "opus56" | "opus-56" | "5-6-opus" | "56-opus" => "claude-opus-5.6",
         "sonnet-5-6" | "sonnet5-6" | "sonnet56" | "sonnet-56" | "5-6-sonnet" | "56-sonnet" => {
             "claude-sonnet-5.6"
@@ -86,7 +88,12 @@ impl Generation5ModelSpec {
 /// intermediate `-thinking-` segment.
 pub fn generation_5_model_spec(model: &str) -> Option<Generation5ModelSpec> {
     let normalized = model.trim().to_ascii_lowercase().replace('.', "-");
-    generation_5_model_spec_from_normalized(&normalized)
+    generation_5_model_spec_from_normalized(&normalized).or_else(|| {
+        // Explicit .0 denotes the base release. Decimal releases with a
+        // nonzero minor must still resolve through the account catalog.
+        let id = decimal_claude_alias(model)?;
+        generation_5_model_spec_from_normalized(&id)
+    })
 }
 
 fn generation_5_model_spec_from_normalized(normalized: &str) -> Option<Generation5ModelSpec> {
@@ -127,7 +134,7 @@ fn generation_5_model_spec_from_normalized(normalized: &str) -> Option<Generatio
 /// canonical Kiro model identifier. Returns `None` for unrecognized models.
 pub fn map_model(model: &str) -> Option<String> {
     let normalized = model.trim().to_ascii_lowercase().replace('.', "-");
-    if let Some(spec) = generation_5_model_spec_from_normalized(&normalized) {
+    if let Some(spec) = generation_5_model_spec(model) {
         return Some(spec.canonical_kiro_model_id().to_string());
     }
     if normalized.starts_with("claude-sonnet-5")
@@ -184,6 +191,26 @@ pub fn get_context_window_size(model: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_minor_uses_the_base_release_and_preserves_effort() {
+        for family in ["opus", "sonnet"] {
+            let base = format!("claude-{family}-5");
+            for alias in [
+                format!("{base}.0"),
+                format!("anthropic/{base}-0"),
+                format!("{family}5.0"),
+                format!("Claude {family} 5.0[1m]"),
+            ] {
+                let name = format!("{alias}-thinking-high");
+                assert_eq!(map_model(&name), Some(base.clone()));
+                assert_eq!(generation_5_model_spec(&name).expect("5.0").effort(), Some("high"));
+                assert_eq!(get_context_window_size(&alias), 1_000_000);
+            }
+            assert_eq!(map_model(&format!("{base}.01")), None);
+            assert_eq!(map_model(&format!("{base}.5")), None);
+        }
+    }
 
     #[test]
     fn get_context_window_size_matches_latest_kiro_model_rules() {

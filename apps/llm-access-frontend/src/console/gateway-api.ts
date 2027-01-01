@@ -117,7 +117,7 @@ export const gatewayApi = {
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
     "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
   checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(
-    "/admin/kiro-gateway/claude-access/refresh", { ...json("POST", { accounts }), signal }, { timeoutMs: 40_000 }),
+    "/admin/kiro-gateway/claude-access/refresh", { ...json("POST", { accounts, force: true }), signal }, { timeoutMs: 40_000 }),
   config: (signal?: AbortSignal) => request<JsonObject>("/admin/llm-gateway/config", { signal }),
   reviewPool: (signal: AbortSignal, offset?: number) => request<PoolView>(
     "/admin/llm-gateway/review-pool" + (offset === undefined ? "" : "/refresh?offset=" + offset),

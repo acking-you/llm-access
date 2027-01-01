@@ -24,7 +24,6 @@ use super::{
     route_selection::{
         select_kiro_route_with_account_permit, KiroSelectionPolicy, SessionAdmission,
     },
-    usage_meta::merge_routing_diagnostics_json,
     ProviderUsageMetadata,
 };
 use crate::kiro_latency::KiroLatencyRanker;
@@ -482,17 +481,18 @@ impl CacheRouter<'_> {
     }
 }
 
-fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
-    let mut history = meta
+fn record(meta: &mut ProviderUsageMetadata, mut value: serde_json::Value) {
+    let mut diagnostics = meta
         .routing_diagnostics_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| {
-            value
-                .pointer("/kiro_cache_routing/attempts")
-                .and_then(|value| value.as_array())
-                .cloned()
-        })
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let previous = &mut diagnostics["kiro_cache_routing"];
+    let mut history = previous
+        .get_mut("attempts")
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
     history.push(value.clone());
     // Leave room for the separate catalog and generation budgets plus
@@ -500,9 +500,14 @@ fn record(meta: &mut ProviderUsageMetadata, value: serde_json::Value) {
     if history.len() > 32 {
         history.remove(0);
     }
-    let mut value = value;
-    value["attempts"] = json!(history);
-    merge_routing_diagnostics_json(meta, &json!({"kiro_cache_routing":value}).to_string());
+    // Keep selection totals once per leg, under the pre-existing packed
+    // field. Older workers and rollback readers understand its reference.
+    if let Some(selection) = previous.get_mut("catalog_selection") {
+        value["catalog_selection"] = selection.take();
+    }
+    value["attempts"] = serde_json::Value::Array(history);
+    *previous = value;
+    meta.routing_diagnostics_json = Some(diagnostics.to_string());
 }
 
 /// A Sol candidate snapshot excludes accounts *before* the affinity

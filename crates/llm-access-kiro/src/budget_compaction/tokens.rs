@@ -1,23 +1,25 @@
-//! Budget-only borrowed views keep image transport bytes out of text counting.
+//! Borrowed views keep measured media transport bytes out of text counting.
 
 use std::io::Cursor;
 
 use base64::Engine as _;
 use serde::Serialize;
 
-use super::{json_tokens, sol, Size};
+use super::{
+    json_tokens,
+    pdf::{DocumentView, Documents},
+    sol, Size,
+};
 use crate::{
     request_limits::input_content_chars,
     token::count_tokens,
-    wire::{
-        ConversationState, KiroDocument, KiroImage, Message, UserInputMessage,
-        UserInputMessageContext,
-    },
+    wire::{ConversationState, KiroImage, Message, UserInputMessage, UserInputMessageContext},
 };
 
 pub(super) struct Counter {
     sol: bool,
     images: Option<(u64, Vec<u64>)>,
+    documents: Documents,
 }
 
 impl Counter {
@@ -28,6 +30,7 @@ impl Counter {
             return Ok(Self {
                 sol: sol::applies(model),
                 images: None,
+                documents: Documents::default(),
             });
         };
         let current = image_tokens(&state.current_message.user_input_message.images, limits)?;
@@ -42,6 +45,7 @@ impl Counter {
         Ok(Self {
             sol: sol::applies(model),
             images: Some((current, history)),
+            documents: Documents::measure(state),
         })
     }
 
@@ -59,6 +63,7 @@ impl Counter {
         }
         Size {
             estimated_input_tokens: tokens,
+            pdf: self.documents.total(),
             estimated_image_tokens: self.images.as_ref().map_or(0, |(current, history)| {
                 history
                     .iter()
@@ -78,7 +83,8 @@ impl Counter {
 
     fn current(&self, message: &UserInputMessage) -> u64 {
         let Some((tokens, _)) = &self.images else { return self.json_tokens(message) };
-        if message.images.is_empty() {
+        let pdf = self.documents.row(None);
+        if message.images.is_empty() && pdf.is_none() {
             return self.json_tokens(message);
         }
         self.json_tokens(&UserView {
@@ -86,10 +92,11 @@ impl Counter {
             model_id: &message.model_id,
             origin: message.origin.as_deref(),
             user_input_message_context: Some(&message.user_input_message_context),
-            documents: &message.documents,
+            documents: DocumentView::views(&message.documents, pdf),
             images: image_views(&message.images),
         })
         .saturating_add(*tokens)
+        .saturating_add(pdf.map_or(0, |row| row.tokens))
     }
 
     pub(super) fn history(&self, index: usize, message: &Message) -> u64 {
@@ -97,7 +104,8 @@ impl Counter {
             return self.json_tokens(message);
         };
         let user = &history.user_input_message;
-        if user.images.is_empty() {
+        let pdf = self.documents.row(Some(index));
+        if user.images.is_empty() && pdf.is_none() {
             return self.json_tokens(message);
         }
         let context = &user.user_input_message_context;
@@ -117,11 +125,12 @@ impl Counter {
                 model_id: &user.model_id,
                 origin: user.origin.as_deref(),
                 user_input_message_context: (!empty_context).then_some(context),
-                documents: &user.documents,
+                documents: DocumentView::views(&user.documents, pdf),
                 images: image_views(&user.images),
             },
         })
         .saturating_add(counts[index])
+        .saturating_add(pdf.map_or(0, |row| row.tokens))
     }
 }
 
@@ -136,19 +145,20 @@ struct UserView<'a> {
     origin: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_input_message_context: Option<&'a UserInputMessageContext>,
-    #[serde(skip_serializing_if = "<[KiroDocument]>::is_empty")]
-    documents: &'a [KiroDocument],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    documents: Vec<DocumentView<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<ImageView<'a>>,
 }
 
 #[derive(Serialize)]
 struct ImageView<'a> {
     format: &'a str,
-    source: ImageSourceView,
+    source: MediaSourceView,
 }
 #[derive(Serialize)]
-struct ImageSourceView {
-    bytes: &'static str,
+pub(super) struct MediaSourceView {
+    pub(super) bytes: &'static str,
 }
 
 fn image_views(images: &[KiroImage]) -> Vec<ImageView<'_>> {
@@ -156,7 +166,7 @@ fn image_views(images: &[KiroImage]) -> Vec<ImageView<'_>> {
         .iter()
         .map(|image| ImageView {
             format: &image.format,
-            source: ImageSourceView {
+            source: MediaSourceView {
                 bytes: "",
             },
         })
@@ -276,7 +286,7 @@ mod tests {
     use super::*;
     use crate::{
         budget_compaction::{compact, Budget},
-        wire::{HistoryUserMessage, ToolResult},
+        wire::{HistoryUserMessage, KiroDocument, ToolResult},
     };
 
     fn png(width: u32, height: u32, padding: usize) -> KiroImage {
@@ -288,6 +298,104 @@ mod tests {
         // Legal trailing transport bytes change encoding size, not visual input.
         bytes.resize(bytes.len() + padding, 0);
         KiroImage::from_base64("png", base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    fn pdf(pages: u32, total: usize) -> KiroDocument {
+        let mut bytes = format!("%PDF-1.7\n<</Type /Pages/Count {pages}>>\n").into_bytes();
+        for _ in 0..pages {
+            bytes.extend_from_slice(b"<</Type/Page>>\n");
+        }
+        let mut word = 1_u32;
+        while bytes.len() < total - 6 {
+            word = word.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.push((word >> 24) as u8);
+        }
+        bytes.extend_from_slice(b"\n%%EOF");
+        KiroDocument::from_base64(
+            "attachment",
+            "pdf",
+            base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+    }
+
+    #[test]
+    fn sol_budget_keeps_current_pdf_and_does_not_tokenize_its_transport_encoding() {
+        let mut state = ConversationState::new("pdf");
+        let current = &mut state.current_message.user_input_message;
+        current.content = "Read the attachment.".into();
+        current.documents.push(pdf(4, 337_202));
+        assert!(sol::text_tokens(&current.documents[0].source.bytes) > sol::SHORT_CONTEXT);
+        let before = serde_json::to_vec(&state).expect("original");
+        let mut budget = Budget {
+            input_tokens: sol::SHORT_CONTEXT,
+            content_chars: 1_000_000,
+        };
+        let report = compact(&mut state, None, budget, "gpt-5.6-sol").expect("measure");
+        let media = report.before.pdf.expect("counted");
+        assert_eq!((media.documents, media.bytes, media.pages), (1, 337_202, 4));
+        assert_eq!(media.estimated_tokens, 168_601);
+        assert_eq!(report.outcome, "within_budget");
+        assert!(report.after.estimated_input_tokens < 169_000);
+        budget.input_tokens = media.estimated_tokens - 1;
+        let rejected = compact(&mut state, None, budget, "gpt-5.6-sol").expect("budget");
+        assert_eq!(rejected.outcome, "cannot_fit");
+        assert_eq!(before, serde_json::to_vec(&state).expect("unchanged"));
+    }
+
+    #[test]
+    fn budget_combines_valid_pdfs_images_and_unmeasured_documents_in_both_directions() {
+        let mut state = ConversationState::new("pdf-mixed");
+        let mut history = HistoryUserMessage::new("before", "claude-opus-5.5");
+        history.user_input_message.documents.push(pdf(2, 3500));
+        state.history.push(Message::User(history));
+        let current = &mut state.current_message.user_input_message;
+        current
+            .documents
+            .push(KiroDocument::from_base64("plain", "txt", "ZmlsZQ=="));
+        current.documents.push(pdf(3, 3900));
+        current.images.push(png(280, 280, 10));
+        let model = "claude-opus-5.5";
+        let report = Counter::new(&state, model)
+            .expect("media")
+            .measure(&state, None);
+        assert_eq!(report.estimated_image_tokens, 100);
+        let media = report.pdf.expect("measured");
+        assert_eq!((media.documents, media.pages, media.estimated_tokens), (2, 5, 20480));
+        let current = &mut state.current_message.user_input_message;
+        current.documents[1].source.bytes.clear();
+        current.images[0].source.bytes.clear();
+        let Message::User(first) = &mut state.history[0] else { panic!("history") };
+        first.user_input_message.documents[0].source.bytes.clear();
+        assert_eq!(
+            report.estimated_input_tokens,
+            json_tokens(current) + json_tokens(&state.history[0]) + 20480 + 100
+        );
+    }
+
+    #[test]
+    fn uncertain_pdf_trees_still_count_the_full_attachment() {
+        for tree in [
+            "",
+            "/Type /Pages /Count 2 /Type/Page",
+            "/Type/Pages/Count 1/Type/Page/ObjStm",
+            "/Type /Pages /Count 1/Type/Page/Encrypt",
+            "/Type/Pages/Count 99999999999999999999999/Type/Page",
+        ] {
+            let mut state = ConversationState::new("opaque");
+            let current = &mut state.current_message.user_input_message;
+            let bytes = format!("%PDF-1.7\n{tree}\n%%EOF");
+            current.documents.push(KiroDocument::from_base64(
+                "doc",
+                "pdf",
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            ));
+            let expected = json_tokens(current);
+            let measured = Counter::new(&state, "claude-opus-5.5")
+                .expect("counter")
+                .measure(&state, None);
+            assert_eq!(measured.estimated_input_tokens, expected);
+            assert!(measured.pdf.is_none());
+        }
     }
 
     #[test]

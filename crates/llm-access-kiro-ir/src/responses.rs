@@ -138,7 +138,9 @@ fn user<'a>(input: &mut Vec<Item<'a>>, turn: &'a [UserPart], prefix: Option<&'a 
             },
             UserPart::Media(item) => content.push(attachment(item)),
             UserPart::Output(result) => {
-                flush(input, &mut content);
+                // A user item between parallel outputs closes the tool turn
+                // for Kiro. Queue all text and attachments (including media
+                // returned by a tool) until every output in this turn is sent.
                 input.push(Item::Output {
                     r#type: "function_call_output",
                     call_id: &result.id,

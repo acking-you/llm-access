@@ -8,6 +8,14 @@ import "./review-pool.css";
 
 type Activity = "read" | "scan" | "save" | "sample" | null;
 const snapshot = (view: PoolView) => JSON.stringify([view.enabled, view.policy.models, view.reviewer_id]);
+const sourceLabels = { live: "已核验", valkey: "Valkey 恢复", postgres: "PostgreSQL 恢复" };
+
+function catalogAge(seconds: number) {
+  if (seconds < 60) return seconds + " 秒前";
+  if (seconds < 3600) return Math.floor(seconds / 60) + " 分钟前";
+  if (seconds < 86400) return Math.floor(seconds / 3600) + " 小时前";
+  return Math.floor(seconds / 86400) + " 天前";
+}
 
 function Membership({ view }: { view: PoolView }) {
   const s = view.summary;
@@ -43,11 +51,14 @@ function Membership({ view }: { view: PoolView }) {
           <td data-label="剩余积分">{row.remaining === null ? "—" : formatCredit(row.remaining)}</td>
           <td data-label="首选模型"><code>{row.models[0] ?? "—"}</code></td>
           <td data-label="候选数">{row.models.length > 0 ? <details><summary>{row.models.length} 个</summary><small>{row.models.join(" · ")}</small></details> : "—"}</td>
-          <td data-label="目录更新">{row.catalog_age_seconds === null ? "—" : row.catalog_age_seconds + " 秒前"}</td>
+          <td data-label="目录更新">{row.catalog_age_seconds == null ? "—" : catalogAge(row.catalog_age_seconds)}
+            {row.catalog_source && <small>{sourceLabels[row.catalog_source]}{row.refresh_due ? " · 待更新" : row.runtime_ready === false ? " · 选中后核验" : row.runtime_ready && " · 可复用"}</small>}</td>
         </tr>)}</tbody>
       </table>
     </div> : <p className="rp-empty">当前条件下没有账号。可核验目录或切换筛选条件。</p>}
-    <div className="rp-foot"><span>显示 {Math.min(limit, filtered.length)} / {filtered.length} · 目录有效期 {s.catalog_ttl_seconds} 秒</span>
+    <div className="rp-foot"><span>显示 {Math.min(limit, filtered.length)} / {filtered.length}
+      {s.restored != null && <> · Valkey 恢复 {s.from_valkey ?? 0} · PostgreSQL 恢复 {s.from_postgres ?? 0}
+        {s.runtime_ready != null && <> · 可复用 {s.runtime_ready} 份</>} · 待更新 {s.refresh_due ?? 0} 份，保留原有候选资格</>}</span>
       {limit < filtered.length && <button className="ghost" onClick={() => setLimit(limit + 24)}>加载更多</button>}</div>
   </Panel>;
 }
@@ -176,7 +187,7 @@ export default function ReviewPoolPage() {
         { label: "可用账号", value: s.ready, hint: "已入池 " + s.eligible + " · 繁忙 " + s.busy, tone: s.ready ? "success" : "warning" },
         { label: "当前首选模型", value: s.selected_model ?? "待核验", hint: s.selected_candidates + " 个账号可用" },
         { label: "保有 Claude", value: s.has_claude, hint: "继续用于原有业务" },
-        { label: "待核验", value: s.unknown, hint: "未获取或已过期" },
+        { label: "待核验", value: s.unknown, hint: "尚无完整目录" },
       ]} />
       <div className="rp-flow">
         <div className="rp-head"><label><input type="checkbox" checked={enabled} disabled={!!busy} onChange={e => setEnabled(e.target.checked)} />优先使用审核池</label>

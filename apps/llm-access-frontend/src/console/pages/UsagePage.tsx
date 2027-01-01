@@ -959,7 +959,9 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {
     const source = text(fallback.source_model, "?");
     const target = text(fallback.target_model, "?");
-    badges.push({ label: `Fallback ${source} → ${target}`, tone: "warning", title: text(fallback.result) });
+    const switches = Array.isArray(fallback.switches) ? fallback.switches.map(asObject) : [];
+    const chain = switches.length ? [text(switches[0].from), ...switches.map(step => text(step.to))].join(" → ") : "";
+    badges.push({ label: chain ? `同号换模型 ×${switches.length}` : `Fallback ${source} → ${target}`, tone: "warning", title: chain || text(fallback.result) });
   }
   const timeouts = kiroTimeoutPresentation(row);
   if (timeouts.length > 0) {

@@ -209,6 +209,7 @@ export function requestChainOutcome(rows: JsonObject[]): { label: string; descri
 }
 
 const capabilities: Record<string, string> = {
+  sol_pool_ineligible: "目录更新后不符合 Sol 资格",
   route_hydration_failed: "账号加载失败", listed: "目录已列出", not_listed: "目录未列出", discovery_failed: "目录查询失败",
   busy: "账号繁忙", model_cooldown: "模型冷却中", not_checked: "未检查", not_applicable: "无需检查",
 };
@@ -218,6 +219,7 @@ const suspensionActions: Record<string, string> = {
   account_disable_failed: "自动禁用未确认，请检查账号状态",
 };
 const exits: Record<string, string> = {
+  sol_pool_ineligible: "最新目录不再满足无 Claude 且支持 Sol 的条件",
   route_hydration_failed: "账号加载失败", discovery_failed: "能力查询失败",
   model_not_listed: "目录缺少该模型，未发起推理", rate_limited: "上游限流",
   quota_exhausted: "额度耗尽", kiro_no_funded_account: "没有余额高于保留线的可用账号",
@@ -225,6 +227,39 @@ const exits: Record<string, string> = {
   cooldown: "账号进入冷却", retry_next: "上游请求失败", next_layer: "转交下一层", fatal: "不可重试的错误",
   sol_validation_rejected: "Sol 在生成前拒绝输入，本次尝试未计入用量",
 };
+
+export function catalogSources(input: unknown) {
+  const row = object(input);
+  const valid = (v: unknown): v is number =>
+    typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  const { candidates, live, from_valkey: shared, from_postgres: durable, unknown, runtime_ready: ready } = row;
+  if (!valid(candidates) || !candidates || !valid(live) || !valid(shared) ||
+      !valid(durable) || !valid(unknown) || !valid(ready)) return;
+  const known = live + shared + durable;
+  if (known + unknown > candidates || ready > known) return;
+  const segments = [
+    { code: "live", name: "本进程核验", count: live },
+    { code: "valkey", name: "Valkey 恢复", count: shared },
+    { code: "pg", name: "PostgreSQL 恢复", count: durable },
+    { code: "unknown", name: "无目录", count: unknown },
+    { code: "skip", name: "未参与", count: candidates - known - unknown },
+  ];
+  return { candidates, known, ready, segments, due: valid(row.refresh_due) && row.refresh_due <= known ? row.refresh_due : 0 };
+}
+
+export function catalogTrace(input: unknown) {
+  const row = object(input);
+  if (typeof row.refreshed !== "boolean" || typeof row.memory_hit !== "boolean") return "";
+  const origin = row.source === "valkey" ? "Valkey 恢复" : row.source === "postgres" ? "PostgreSQL 恢复"
+    : row.source === "live" ? "已核验目录" : "无既有目录";
+  const age = typeof row.age_seconds === "number" && row.age_seconds >= 0 ? row.age_seconds : null;
+  const time = age === null ? "" : age < 60 ? age + " 秒前" : age < 3600 ? Math.floor(age / 60) + " 分钟前"
+    : age < 86400 ? Math.floor(age / 3600) + " 小时前" : Math.floor(age / 86400) + " 天前";
+  return [origin, time, row.refresh_due === true && "待更新",
+    row.legacy === true && "旧版目录", row.runtime_ready === false && row.refresh_due !== true && "仅作候选",
+    row.runtime_ready === true && row.source !== "live" && "已恢复模型参数",
+    row.memory_hit && "内存命中", row.refreshed && "本次已更新"].filter(Boolean).join(" · ");
+}
 
 export function accountTimeline(diagnostics: JsonObject) {
   const history = object(diagnostics.kiro_cache_routing).attempts;
@@ -235,6 +270,8 @@ export function accountTimeline(diagnostics: JsonObject) {
       account: value("selected_account"), model: value("upstream_model") || value("cache_model") || value("model"),
       capability: capabilities[value("capability")] ?? "未记录能力检查",
       listed: row.capability === "listed",
+      catalog: [catalogTrace(row.catalog), row.refusal_switch_skipped === "no_distinct_eligible_model" &&
+        "同账号没有其他可用模型"].filter(Boolean).join(" · "),
       reason: row.exit_reason === "account_suspended"
         ? `TEMPORARILY_SUSPENDED · ${suspensionActions[value("account_action")] ?? "上游已暂停此账号"}`
         : row.runtime_rejection === "INVALID_MODEL_ID" ? "上游拒绝该模型，冷却 3 分钟" : exits[value("exit_reason")] ?? value("exit_reason"),

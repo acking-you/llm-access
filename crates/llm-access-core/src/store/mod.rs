@@ -96,11 +96,12 @@ pub use keys::{
     AdminKiroKeyCandidateCreditSummary, AdminPageRequest, NewAdminKey,
 };
 pub use kiro_account::{
-    classify_admin_kiro_account_issue, kiro_error_is_auth_401, AdminAccountsSummary,
-    AdminKiroAccount, AdminKiroAccountIssue, AdminKiroAccountPageQuery, AdminKiroAccountPatch,
-    AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView, AdminKiroStatusCacheUpdate,
-    KiroCatalogObservation, KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories,
-    KiroClaudeHistory, KiroClaudeUpdate, KiroStatusRefreshTarget, NewAdminKiroAccount,
+    classify_admin_kiro_account_issue, kiro_error_is_auth_401, pool_catalogs_from_history,
+    AdminAccountsSummary, AdminKiroAccount, AdminKiroAccountIssue, AdminKiroAccountPageQuery,
+    AdminKiroAccountPatch, AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView,
+    AdminKiroStatusCacheUpdate, KiroCatalogLookup, KiroCatalogObservation, KiroCatalogSource,
+    KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories, KiroClaudeHistory, KiroClaudeUpdate,
+    KiroPoolCatalogs, KiroStatusRefreshTarget, NewAdminKiroAccount,
     ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
     ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
 };
