@@ -742,6 +742,11 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     .await?;
     let (app, kiro_cache_simulator, session_persistence, provider_state) =
         router_with_global_limiter(service_runtime.clone(), global_limiter);
+    provider::claude_access::handover::restore(
+        &provider_state,
+        service_runtime.admin_kiro_account_store().as_ref(),
+    )
+    .await?;
     let mut status_workers = tokio::task::JoinSet::new();
     #[cfg(unix)]
     if let Err(error) = provider::managed_review::start(

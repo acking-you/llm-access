@@ -3,6 +3,7 @@
 //! establish the absence of the Claude family.
 
 mod credits;
+pub(crate) mod handover;
 pub(crate) mod rotation;
 use std::{
     collections::{BTreeMap, HashSet},

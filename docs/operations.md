@@ -141,3 +141,36 @@ The original body must fit 8 KiB. Instructions, prior turns, response IDs,
 attachments, tool definitions and structured output options follow ordinary
 routing. Authentication, active session bans and request limits still apply.
 A required moderation review takes the normal policy path.
+
+## Transfer the Kiro rolling window during a same-host API upgrade
+
+The API accepts an optional private service credential named
+`llm-access-kiro-rpm` in `CREDENTIALS_DIRECTORY`. With no credential,
+startup is unchanged. Keep one API writer per Kiro pool. This transfer
+does not coordinate concurrent gateways.
+
+Stop new admissions for the handover and drain existing requests,
+reservations and generation streams. If the preceding 60 seconds are
+empty, no transfer is needed. Otherwise, snapshot the private account
+inventory and its RPM projection. Include every account. Deduplicate
+aliases by the same upstream identity the scheduler uses and take the
+maximum start count per identity. Abort on inconsistent inventories,
+incomplete coverage or any activity while taking the snapshot.
+
+Use a private, one-use file on the host's memory filesystem. Its JSON
+object has `version` 1, `captured_at_ms` in Unix milliseconds, and a
+`starts` array of pairs. Each pair contains the lower-case SHA-256
+hex digest of the routing identity and its positive outstanding count.
+Never include credentials or raw account identifiers. Restrict the
+file to its owner and remove the temporary service credential source
+and override after confirming startup. Do not reuse it for a later cut.
+
+Fresh counts are restored to the existing shared Kiro limiter before
+serving traffic. Each count occupies a full 60 seconds from restoration
+because the source reports counts without individual start times. This
+can temporarily overstate occupancy. No Usage event, upstream call,
+session or credit is created. Snapshots at least 60 seconds old are
+ignored. An invalid handover fails startup, including an unknown identity
+or a count above the configured ceiling. The limits are 128 KiB, 1,024
+distinct identities and 4,096 total starts. If a rollback cannot consume
+the counts, preserve the remaining window before reopening admissions.
