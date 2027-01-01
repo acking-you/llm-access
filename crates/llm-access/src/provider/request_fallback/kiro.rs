@@ -257,6 +257,24 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::allows_failure;
+
+    #[test]
+    fn protocol_validation_does_not_rotate_accounts() {
+        use super::super::stream_account_retryable;
+
+        for message in [
+            "AWS Bedrock Runtime stream failed (InconsistentResponseStream): invalid group",
+            "AWS Bedrock Runtime stream failed (InvalidClientToolArguments): invalid field",
+            "Could not restore the client's tool call (argument_name)",
+        ] {
+            assert!(!stream_account_retryable(502, message));
+            assert!(allows_failure(502, message));
+        }
+        assert!(stream_account_retryable(502, "connection reset"));
+        assert!(stream_account_retryable(429, "throttled"));
+        assert!(!stream_account_retryable(502, "content policy refusal"));
+    }
+
     #[test]
     fn infrastructure_permission_and_content_failures_are_distinct() {
         for status in [400, 401, 402, 404, 408, 413, 422, 429, 500, 502, 503, 504, 529] {

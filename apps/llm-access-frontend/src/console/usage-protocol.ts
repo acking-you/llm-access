@@ -92,7 +92,9 @@ function terminalReceipt(row: JsonObject) {
   const error = string(value.error);
   const detail = [
     event === "error" ? event : "response." + event,
-    states.has(status) && status !== event ? "状态 " + status : "",
+    status === "requires_action" && result === "tools" && event === "completed"
+      ? "工具交接 (requires_action)"
+      : states.has(status) && status !== event ? "状态 " + status : "",
     states.has(item) && item !== "completed" ? "工具状态 " + item : "",
     error === "empty" ? "空错误对象" : "",
     warning && result === "upstream_error" && ["absent", "null"].includes(error) ? "未提供错误详情" : "",

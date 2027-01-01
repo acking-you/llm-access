@@ -59,6 +59,8 @@ fn all_six_families_round_trip_without_exposing_arguments_or_granting_tools() {
             "path oldStr newStr sandbox_permissions",
         ),
         ("dsh", "read", "file_path", "read_file", "path"),
+        ("dsh", "glob", "pattern path", "file_search", "query path"),
+        ("dsh", "grep", "pattern path include", "grep_search", "query path includePattern"),
     ] {
         let mut c = ir(vec![decl(name, source)]);
         let args = |keys: &str| {
@@ -72,6 +74,7 @@ fn all_six_families_round_trip_without_exposing_arguments_or_granting_tools() {
         let bridge = c.bind_client_tools(family, false);
         let spec = &c.tools[0].tool_specification;
         assert_eq!(spec.name, target, "{family}");
+        assert!(rules::same_name(target));
         assert_eq!(
             spec.input_schema.json["required"],
             json!(dest.split_whitespace().collect::<Vec<_>>())
@@ -95,6 +98,106 @@ fn all_six_families_round_trip_without_exposing_arguments_or_granting_tools() {
         assert_eq!(receipt["restored"], 1);
         assert!(!receipt.to_string().contains("private"));
     }
+}
+
+#[test]
+fn dsh_search_keeps_optional_paths_and_never_relabels_an_interpreter() {
+    let mut c = ir(vec![
+        decl("glob", "pattern path"),
+        decl("grep", "pattern include path"),
+        decl("pwsh", "command description"),
+        decl("web_fetch", "url"),
+    ]);
+    for tool in &mut c.tools[..2] {
+        tool.tool_specification.input_schema.json["required"] = json!(["pattern"]);
+    }
+    let original = json!(c.tools[2..]);
+    let bridge = c.bind_client_tools("dsh", false);
+    let report = bridge.receipt().expect("receipt");
+    assert_eq!(report["mapped"], 2);
+    assert_eq!(report["skipped"], json!({"no_equivalent":1,"same_name":1}));
+    assert_eq!(json!(c.tools[2..]), original);
+    for tool in &c.tools[..2] {
+        assert_eq!(tool.tool_specification.input_schema.json["required"], json!(["query"]));
+    }
+    let mut adapter = ToolStream::new(&bridge);
+    let calls = adapter
+        .push(&call("id", "grep_search", r#"{"query":"entry"}"#, true))
+        .expect("result");
+    assert_eq!(calls[0].name, "grep");
+    assert_eq!(calls[0].input, r#"{"pattern":"entry"}"#);
+    let unchanged = adapter
+        .push(&call("id-web", "web_fetch", r#"{"url":"sample"}"#, true))
+        .expect("verbatim");
+    assert_eq!(unchanged[0].name, "web_fetch");
+    assert_eq!(bridge.receipt().expect("receipt")["restored"], 1);
+    assert_eq!(
+        adapter
+            .push(&call("id-shell", "run_command", "{}", true))
+            .err(),
+        Some("undeclared")
+    );
+}
+
+#[test]
+fn response_groups_withhold_unmodified_calls_and_do_not_commit_partial_counters() {
+    let tools = || {
+        ir(vec![
+            decl("Read", "file_path"),
+            decl("Write", "file_path content"),
+            decl("approval", "question"),
+        ])
+    };
+    for reject in [false, true] {
+        let bridge = tools().bind_client_tools("claude-code", false);
+        let mut stream = ToolStream::new(&bridge);
+        stream.group_response_calls(3);
+        for (id, name, text) in [
+            ("one", "approval", r#"{"question":"continue"}"#),
+            ("two", "read_file", r#"{"path":"b"}"#),
+        ] {
+            assert!(stream
+                .push(&call(id, name, text, false))
+                .expect("pending")
+                .is_empty());
+            assert!(stream
+                .push(&call(id, name, "", true))
+                .expect("held")
+                .is_empty());
+        }
+        assert_eq!(bridge.receipt().expect("receipt")["restored"], 0);
+        let args = if reject {
+            r#"{"path":"c","text":"x","content":"y"}"#
+        } else {
+            r#"{"path":"c","text":"x"}"#
+        };
+        let result = stream.push(&call("three", "fs_write", args, true));
+        let report = bridge.receipt().expect("receipt");
+        if reject {
+            assert_eq!(result.err(), Some("argument_name"));
+            assert_eq!(report["restored"], 0);
+            assert_eq!(report["bindings"][0]["restored"], 0);
+        } else {
+            let names = result
+                .expect("group")
+                .into_iter()
+                .map(|e| e.name)
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["approval", "Read", "Write"]);
+            assert_eq!(report["restored"], 2);
+        }
+        assert_eq!(stream.pending(), 0);
+    }
+    let mut stream = ToolStream::new(&tools().bind_client_tools("claude-code", false));
+    stream.group_response_calls(65);
+    for index in 0..64 {
+        assert!(stream
+            .push(&call(&format!("call-{index}"), "approval", "{}", true))
+            .expect("within budget")
+            .is_empty());
+    }
+    assert_eq!(stream.push(&call("another", "approval", "{}", true)).err(), Some("budget"));
+    assert_eq!(stream.pending(), 0);
 }
 
 #[test]

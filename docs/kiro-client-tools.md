@@ -1,8 +1,10 @@
 # Client tools on Kiro routes
 
 The API can use a common set of client function names in Kiro requests.
-The reference is the [stable desktop Agent 1.1.1534 bundled with IDE
-1.7.54](kiro-ide-protocol-2026-09-27.md). Only names and top-level
+The eight names and their relevant fields were checked against the packaged
+[desktop Agent 1.1.1534 in IDE 1.7.54](kiro-ide-protocol-2026-09-27.md)
+and Agent 1.1.1565 in [IDE 1.7.76](https://kiro.dev/changelog/ide/1-7-76/).
+This comparison used the signed desktop builds. Only names and top-level
 parameters correspond to that vocabulary. This feature does not install the
 IDE, grant local access, change the caller's identity, or execute functions.
 
@@ -31,6 +33,21 @@ IDE, grant local access, change the caller's identity, or execute functions.
    reused by a different client request. Client approval remains mandatory
    wherever required by the client.
 
+On Responses, a final `response.completed` with status `requires_action`
+can hand off one group of functions. Each call needs a public ID, a
+completed item and unambiguous JSON arguments. An error, refusal, incomplete
+item or disagreement between snapshots prevents handoff of the entire
+group. The internal structured-output function returns JSON to the caller
+without asking the client to run a tool.
+
+When mappings are active, the adapter validates the entire Responses
+group before emitting a client call, including unchanged functions in
+that group. A conflict in the last alias withholds the preceding calls
+and commits no restoration counters. On a local binding error the gateway
+still records token and credit receipts already decoded in the same batch.
+It never waits for another network read to obtain them. Generate retains
+its incremental delivery contract across separate frames.
+
 ## Supported vocabulary
 
 | Kiro name | Eligible client operations | Common field translations |
@@ -52,6 +69,12 @@ patches, delegation, and follow-up input to running processes. Ambiguous
 aliases, incompatible schemas or history, and explicit function selection
 also keep the original interface. The gateway never translates a batch to
 several side effects.
+
+DeepSeek Harness can use the same glob and grep aliases, with optional
+paths and include filters. Its PowerShell function keeps its own name
+and interpreter contract. A name already in the Kiro vocabulary, such as
+`web_fetch`, stays untouched. Usage counts these literal matches under
+`skipped.same_name` without claiming any translation or execution.
 
 Directory listings retain the client's optional current-directory default.
 The adapter never inserts a path. Other operations need explicit required

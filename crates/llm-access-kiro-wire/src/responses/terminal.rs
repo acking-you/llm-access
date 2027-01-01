@@ -222,6 +222,138 @@ mod tests {
     }
 
     #[test]
+    fn requires_action_hands_off_a_parallel_group_once_in_output_order() {
+        let mut items = vec![json!({"type":"reasoning","id":"r0"})];
+        let mut input = Vec::new();
+        for n in 1..=8 {
+            items.push(json!({"type":"function_call","id":format!("item-{n}"),
+                "call_id":format!("call-{n}"),"name":"read_file","status":"completed",
+                "arguments":json!({"path":format!("private-{n}")}).to_string()}));
+        }
+        for (n, item) in items.iter().enumerate().skip(1).rev() {
+            input.extend([
+                json!({"type":"response.output_item.added","output_index":n,
+                    "item":{"type":"function_call","id":item["id"],"call_id":item["call_id"],
+                        "name":item["name"],"status":"in_progress"}}),
+                json!({"type":"response.function_call_arguments.delta","item_id":item["id"],"delta":"{"}),
+                json!({"type":"response.function_call_arguments.done","item_id":item["id"],"arguments":item["arguments"]}),
+                json!({"type":"response.output_item.done","output_index":n,"item":item}),
+            ]);
+        }
+        let mut decoder = Decoder::default();
+        for value in input {
+            let pending = decoder
+                .push(format!("data: {value}\n\n").as_bytes())
+                .expect("part");
+            assert!(pending
+                .iter()
+                .all(|e| matches!(e, Event::PendingTool { .. })));
+        }
+        let end = json!({"type":"response.completed","response":{"status":"requires_action",
+            "error":null,"output":items,"usage":{"input_tokens":123,"output_tokens":321,
+                "kiro:credits":{"value":0.17}}}});
+        let mut events = decoder
+            .push(format!("data: {end}\n\ndata: {end}\n\n").as_bytes())
+            .expect("end");
+        events.extend(decoder.finish().expect("clean finish"));
+        let receipt = json!(decoder.terminal_receipt());
+        assert_eq!(
+            receipt,
+            json!({"event":"completed","result":"tools","status":"requires_action",
+            "calls":8,"item_status":"completed","error":"null"})
+        );
+        let ids = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolUse(t) if t.stop => Some(t.tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, (1..=8).map(|i| format!("call-{i}")).collect::<Vec<_>>());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::ToolUse(_)))
+                .count(),
+            16
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Metering(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::Metadata(m)
+            if m.stop_reason.as_deref() == Some("TOOL_USE") && m.token_usage.as_ref()
+                .is_some_and(|u| u.output_tokens == 321)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn requires_action_must_not_publish_a_partial_or_unconfirmed_group() {
+        let a = json!({"type":"function_call","id":"a","call_id":"ca","status":"completed",
+            "name":"example","arguments":"{}"});
+        let b = json!({"type":"function_call","id":"b","call_id":"cb","status":"completed",
+            "name":"example","arguments":"{"});
+        let mut no_id = a.clone();
+        no_id.as_object_mut().expect("item").remove("call_id");
+        for output in [
+            json!([]),
+            json!([a, a]),
+            json!([a, b]),
+            json!([no_id]),
+            json!([{"type":"message","content":[{"type":"output_text","text":"invalid"}]}]),
+        ] {
+            let end = json!({"type":"response.completed","response":{"status":"requires_action",
+                "output":output,"usage":{"kiro:credits":{"value":0.03}}}});
+            let mut decoder = Decoder::default();
+            let events = decoder
+                .push(format!("data: {end}\n\n").as_bytes())
+                .expect("end");
+            assert_eq!(json!(decoder.terminal_receipt())["result"], "conflict");
+            assert!(events.iter().any(|e| matches!(e, Event::Metering(_))));
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::ToolUse(_) | Event::AssistantResponse(_))));
+        }
+        for (kind, error, item, result) in [
+            ("response.incomplete", Value::Null, json!("completed"), "conflict"),
+            ("response.failed", Value::Null, json!("completed"), "upstream_error"),
+            ("response.completed", json!({"code":"failure"}), json!("completed"), "upstream_error"),
+            ("response.completed", json!({}), json!("completed"), "conflict"),
+            ("response.completed", Value::Null, json!("incomplete"), "conflict"),
+            ("response.completed", Value::Null, json!("failed"), "conflict"),
+            ("response.completed", Value::Null, Value::Null, "conflict"),
+        ] {
+            let (record, events) = receipt(kind, json!("requires_action"), error, item);
+            assert_eq!(record["result"], result);
+            assert!(!events.iter().any(|e| matches!(e, Event::ToolUse(_))));
+        }
+    }
+
+    #[test]
+    fn requires_action_cannot_override_a_refusal_or_truncation() {
+        for (reason, result) in [("content_filter", "refused"), ("max_output_tokens", "incomplete")]
+        {
+            let end = json!({"type":"response.completed","response":{"status":"requires_action",
+                "incomplete_details":{"reason":reason},"output":[{"type":"function_call",
+                    "status":"completed","name":"read_file","call_id":"a","arguments":"{}"}]}});
+            let mut decoder = Decoder::default();
+            let events = decoder
+                .push(format!("data: {end}\n\n").as_bytes())
+                .expect("end");
+            assert_eq!(json!(decoder.terminal_receipt())["result"], result);
+            assert!(!events.iter().any(|e| matches!(e, Event::ToolUse(_))));
+        }
+    }
+
+    #[test]
     fn ordinary_text_does_not_need_a_second_receipt() {
         let mut decoder = Decoder::default();
         decoder.push(b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n").expect("fixture");

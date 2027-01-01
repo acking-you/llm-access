@@ -50,6 +50,9 @@ pub struct ToolStream {
     bridge: ToolBridge,
     seen: HashSet<String>,
     pending: VecDeque<ToolUseEvent>,
+    // The Responses decoder emits a complete group in a single batch.
+    // Hold its earlier calls until the last one can be restored too.
+    deferred_stops: usize,
     // An unmodified function at the front of the queue retains streaming
     // delivery. Keep just its identity until the last fragment.
     passthrough: Option<(String, String)>,
@@ -79,6 +82,12 @@ impl ToolStream {
         self.pending.len()
     }
 
+    /// Begin a decoder-confirmed group. Generate deltas use the ordinary
+    /// streaming path, since a Generate frame is not a terminal snapshot.
+    pub fn group_response_calls(&mut self, count: usize) {
+        self.deferred_stops = count.saturating_sub(1);
+    }
+
     /// Whether an emitted ID is already being assembled or has finished.
     pub fn seen(&self, id: &str) -> bool {
         self.seen.contains(id)
@@ -89,6 +98,7 @@ impl ToolStream {
             let _ = plan.rejected.set(reason);
         }
         self.failed = true;
+        self.deferred_stops = 0;
         self.passthrough = None;
         self.pending.clear();
         self.bytes = 0;
@@ -96,7 +106,7 @@ impl ToolStream {
 
     /// Reject truncated calls rather than forwarding empty arguments.
     pub fn finish(&mut self) -> Result<(), &'static str> {
-        if self.pending.is_empty() && self.passthrough.is_none() {
+        if self.pending.is_empty() && self.passthrough.is_none() && self.deferred_stops == 0 {
             return Ok(());
         }
         self.reject("incomplete");
@@ -156,7 +166,8 @@ impl ToolStream {
             if !self.seen.insert(id.to_owned()) {
                 return Err("invalid_sequence");
             }
-            if self.pending.is_empty()
+            if self.deferred_stops == 0
+                && self.pending.is_empty()
                 && self.passthrough.is_none()
                 && !plan
                     .bindings
@@ -183,6 +194,10 @@ impl ToolStream {
         self.bytes += event.input.len();
         call.stop = event.stop;
         if self.passthrough.is_some() || !event.stop {
+            return Ok(Vec::new());
+        }
+        if self.deferred_stops > 0 {
+            self.deferred_stops -= 1;
             return Ok(Vec::new());
         }
         self.release()

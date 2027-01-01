@@ -27,6 +27,19 @@ test("separate the response headers from tool handoff and failure on each Kiro s
   assert.match(calls[6].terminal.detail, /in_progress/);
 });
 
+test("requires_action is a handoff only after the decoder validated client calls", () => {
+  const terminal = { event: "completed", status: "requires_action", item_status: "completed", calls: 8 };
+  const [ok, invalid] = protocolTimeline({ protocol_attempts: ["tools", "conflict"].map(result => ({
+    protocol: "kiro_responses", status_code: 200, response_terminal: { ...terminal, result },
+  })) });
+  assert.equal(ok.terminal.warning, false);
+  assert.match(ok.terminal.text, /8 个工具调用/);
+  assert.match(ok.terminal.detail, /工具交接 \(requires_action\)/);
+  assert.equal(invalid.terminal.warning, true);
+  assert.match(invalid.terminal.text, /未放行 8 个工具调用/);
+  assert.doesNotMatch(invalid.terminal.detail, /工具交接/);
+});
+
 test("per-attempt model evidence preserves the route and never guesses historical or unrelated sends", () => {
   const row = { model: "claude-opus-5.6", protocol: "kiro_responses" };
   const report = { status: "different", reported: "claude-sonnet-5.6" };

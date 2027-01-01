@@ -434,7 +434,10 @@ impl Decoder {
             self.failure(response, &response["error"], output);
             return Ok(());
         }
-        if (!status.is_null() && status != "completed" && status != "incomplete")
+        // Kiro also closes a successful tool response with requires_action.
+        // This is a handoff to the client, never a generic text completion.
+        let handoff = value["type"] == "response.completed" && status == "requires_action";
+        if (!status.is_null() && status != "completed" && status != "incomplete" && !handoff)
             || (error == "empty" && !placeholder)
         {
             bail!("CreateResponse terminal status does not confirm completion");
@@ -476,6 +479,13 @@ impl Decoder {
         }
         let tools_complete =
             completed && !self.calls.is_empty() && self.calls.values().all(|call| !call.incomplete);
+        if handoff
+            && !observed_refusal
+            && !incomplete
+            && (!tools_complete || !self.calls.values().all(functions::Call::confirmed_action))
+        {
+            bail!("CreateResponse requires_action lacks a complete group of client calls");
+        }
         if tools_complete {
             self.close_functions(&response["output"], output)?;
         }

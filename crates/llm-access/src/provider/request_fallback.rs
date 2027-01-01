@@ -763,8 +763,14 @@ impl PendingFallback {
 }
 
 fn stream_account_retryable(status: u16, message: &str) -> bool {
-    // A provider refusal or client error must never be replayed on another
-    // account.
+    // Local stream/argument validation is not evidence of an account fault.
+    // Preserve normal next-layer fallback before the first public output.
+    if message.starts_with("AWS Bedrock Runtime stream failed (InconsistentResponseStream):")
+        || message.starts_with("AWS Bedrock Runtime stream failed (InvalidClientToolArguments):")
+        || message.starts_with("Could not restore the client's tool call (")
+    {
+        return false;
+    }
     matches!(status, 401 | 408 | 429 | 500..=599) && kiro::allows_failure(status, message)
 }
 

@@ -213,7 +213,8 @@ impl Conversation {
                     continue;
                 };
                 let Some(rule) = rules::lookup(family, name, props) else {
-                    *plan.skipped.entry("no_equivalent").or_default() += 1;
+                    let reason = if rules::same_name(name) { "same_name" } else { "no_equivalent" };
+                    *plan.skipped.entry(reason).or_default() += 1;
                     continue;
                 };
                 *conflicts.entry(rule.target).or_insert(0usize) += 1;

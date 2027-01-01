@@ -65,7 +65,7 @@ function request(id, index, group) {
       }, {
         protocol: "kiro_responses", account_name: "team-1", model: "claude-opus-5.6", status_code: 200,
         model_receipt: {status:"different", reported:"claude-sonnet-5.6"},
-        response_terminal: { event: "completed", status: "completed", error: "null", result: "tools", calls: 2 },
+        response_terminal: { event: "completed", status: "requires_action", item_status: "completed", error: "null", result: "tools", calls: 2 },
       }] } : {}),
     }),
   };
@@ -199,6 +199,7 @@ try {
     await receipt.scrollIntoViewIfNeeded({ timeout: 5000 });
     const sends = page.locator(".usage-protocol").filter({ has: receipt });
     assert.match(await sends.textContent(), /上游返回错误.*未放行 1 个工具调用.*response.failed.*HTTP 200.*工具参数通过协议校验.*2 个工具调用.*response.completed/s);
+    assert.match(await sends.textContent(), /工具交接 \(requires_action\)/);
     await shot("model-receipt", page.locator(".usage-protocol").filter({ has: receipt }));
     assert.ok(await receipt.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
     await page.getByRole("button", { name: "关闭详情" }).click();

@@ -21,6 +21,8 @@ test("tool receipts render reviewed aliases and counts only, without guessing ol
   assert.equal(info({...plan,bindings:[{...plan.bindings[0],arguments:[["secret","path"]]}]}), undefined);
   assert.equal(info({...plan,failure:"secret"}).failure, "返回格式异常");
   assert.equal(info({...plan,mapped:0,bindings:[],skipped:{pinned:5}}).skipped[0], "客户端指定了工具 × 5");
+  assert.deepEqual(info({...plan,skipped:{same_name:1,no_equivalent:3}}, "dsh").skipped,
+    ["工具已同名，沿用原声明 × 1", "没有等价工具 × 3"]);
   const summary = pageToolMappings([
     {eventId:"legacy", info:readHarness({})},
     {eventId:"ok",info:readHarness({harness:{id:"claude-code",kiro_tools:{...plan,failure:null}}})},

@@ -1,4 +1,4 @@
-//! Kiro IDE 1.7.54 (Agent 1.1.1534) names. An entry is an alias for
+//! Kiro IDE 1.7.54 and 1.7.76 names. An entry is an alias for
 //! a declared client function, never a grant to run a local or hosted tool.
 //! Keep the harness-specific contract for optional parameters and units.
 
@@ -22,6 +22,22 @@ const EDIT: Fields = &[("file_path", "path"), ("old_string", "oldStr"), ("new_st
 const COMMAND: Fields = &[("command", "command")];
 const QUERY: Fields = &[("pattern", "query")];
 const URL: Fields = &[("url", "url")];
+
+/// A literal match is useful in Usage, but grants no capabilities and
+/// implies nothing about the semantics of a caller's own function.
+pub(super) fn same_name(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "fs_write"
+            | "str_replace"
+            | "run_command"
+            | "file_search"
+            | "grep_search"
+            | "list_directory"
+            | "web_fetch"
+    )
+}
 
 pub(super) fn lookup(family: &str, name: &str, properties: &Map<String, Value>) -> Option<Rule> {
     let rule = |source, target, core: Fields, optional: Fields| Rule {
@@ -69,8 +85,8 @@ pub(super) fn lookup(family: &str, name: &str, properties: &Map<String, Value>) 
         ("opencode", "list") => rule("list", "list_directory", PATH, &[]),
         ("opencode" | "pi" | "omp", "read") => rule("read", "read_file", PATH, &[]),
         ("opencode" | "pi" | "omp", "write") => rule("write", "fs_write", WRITE, &[]),
-        ("opencode" | "pi" | "omp", "glob") => rule("glob", "file_search", QUERY, &[]),
-        ("opencode" | "pi" | "omp", "grep") => {
+        ("opencode" | "pi" | "omp" | "dsh", "glob") => rule("glob", "file_search", QUERY, &[]),
+        ("opencode" | "pi" | "omp" | "dsh", "grep") => {
             rule("grep", "grep_search", QUERY, &[("include", "includePattern")])
         },
         ("opencode" | "pi" | "omp", "ls") => rule("ls", "list_directory", PATH, &[]),

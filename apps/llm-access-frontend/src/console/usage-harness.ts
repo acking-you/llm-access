@@ -215,6 +215,7 @@ const parameterPairs = new Set([
   "pattern:query", "glob:includePattern", "include:includePattern",
 ]);
 const nativeSkips: Record<string, string> = {
+  same_name: "工具已同名，沿用原声明",
   no_equivalent: "没有等价工具", collision: "名称冲突", schema: "参数结构不兼容",
   history: "历史调用不兼容", pinned: "客户端指定了工具", budget: "超出映射上限",
 };

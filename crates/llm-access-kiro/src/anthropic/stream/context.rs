@@ -478,6 +478,37 @@ impl StreamContext {
         self
     }
 
+    /// Responses delivers every tool of a validated turn in the same batch.
+    /// A local schema conflict in its last call must withhold the first too.
+    pub fn begin_kiro_batch(&mut self, protocol: crate::canonical::Protocol, events: &[Event]) {
+        if protocol == crate::canonical::Protocol::Responses && self.native_tools.active() {
+            let count = events
+                .iter()
+                .filter(|e| matches!(e,Event::ToolUse(t) if t.stop))
+                .count();
+            self.native_tools.group_response_calls(count);
+        }
+    }
+
+    /// A client contract failure can precede usage in the same decoded batch.
+    /// Settle only receipts already in memory. Never poll for more data,
+    /// replay an output event or change the failure into a success.
+    pub fn settle_client_tool_failure(&mut self, tail: &[Event]) {
+        if self
+            .upstream_failure()
+            .is_some_and(|f| f.source == KiroRuntimeFailureSource::ClientToolBinding)
+        {
+            for receipt in tail {
+                if matches!(
+                    receipt,
+                    Event::Metadata(_) | Event::Metering(_) | Event::ContextUsage(_)
+                ) {
+                    let _ = self.process_kiro_event(receipt);
+                }
+            }
+        }
+    }
+
     fn native_tool_failure(&mut self, reason: &'static str) {
         self.upstream_failure = Some(KiroRuntimeFailure {
             source: KiroRuntimeFailureSource::ClientToolBinding,

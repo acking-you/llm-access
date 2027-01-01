@@ -924,7 +924,9 @@ pub(super) async fn stream_kiro_turn(
                         continue 'read_attempt;
                     }
                 };
-                for event in chunk {
+                guard.stream_ctx.begin_kiro_batch(retry_request_body.plan().protocol, &chunk);
+                let mut batch = chunk.into_iter();
+                while let Some(event) = batch.next() {
                     if !first_kiro_frame_marked {
                         guard.usage_meta.mark_first_kiro_frame();
                         first_kiro_frame_marked = true;
@@ -952,6 +954,7 @@ pub(super) async fn stream_kiro_turn(
                     }
                     let translated = guard.stream_ctx.process_kiro_event(&event);
                     if guard.stream_ctx.upstream_failure().is_some() {
+                        guard.stream_ctx.settle_client_tool_failure(batch.as_slice());
                         break 'read_attempt;
                     }
                     if let Some(refusal) = guard.stream_ctx.refusal_details().cloned() {
@@ -2283,9 +2286,12 @@ pub(super) async fn non_stream_kiro_turn(
     .with_native_tools(&ctx.upstream_request_body.plan().conversation.tool_bridge)
     .with_context_usage_min_request_tokens(ctx.route.context_usage_min_request_tokens)
     .with_system_prompt_token_offset(ctx.cache_ctx.system_prompt_token_offset);
-    for event in &events {
+    stream_ctx.begin_kiro_batch(ctx.upstream_request_body.plan().protocol, &events);
+    let mut batch = events.iter();
+    while let Some(event) = batch.next() {
         let _ = stream_ctx.process_kiro_event(event);
         if stream_ctx.upstream_failure().is_some() {
+            stream_ctx.settle_client_tool_failure(batch.as_slice());
             break;
         }
     }

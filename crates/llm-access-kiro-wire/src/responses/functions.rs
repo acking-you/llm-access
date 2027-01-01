@@ -17,10 +17,18 @@ pub(super) struct Call {
     name: String,
     input: String,
     closed: bool,
+    public_id: bool,
+    confirmed: bool,
     pub(super) incomplete: bool,
 }
 
 impl Call {
+    // Either the streamed item or its final snapshot may supply these
+    // fields. Finishing an argument string alone cannot authorize a handoff.
+    pub(super) fn confirmed_action(&self) -> bool {
+        self.public_id && self.confirmed
+    }
+
     fn arguments(
         &mut self,
         value: &str,
@@ -91,6 +99,8 @@ impl Decoder {
                     name: name.to_owned(),
                     input: String::new(),
                     closed: false,
+                    public_id: false,
+                    confirmed: false,
                     incomplete: false,
                 });
                 out.push(Event::PendingTool {
@@ -99,8 +109,10 @@ impl Decoder {
                 call
             },
         };
+        call.public_id |= call_id.is_some();
         if !added {
             call.incomplete |= unfinished_call(item);
+            call.confirmed |= item["status"] == "completed";
         }
         if let Some(args) = item.get("arguments") {
             let value = args

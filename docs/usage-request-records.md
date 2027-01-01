@@ -209,6 +209,10 @@ stream after HTTP headers. It records the final event, response status,
 error shape, tool count, optional function status and decoder decision.
 Routine text-only completions omit it. A successful HTTP status can precede
 a stream failure. Only validated tool groups proceed to the client adapter.
+For `response.completed` with status `requires_action`, a result of `tools`
+means the complete group passed protocol validation. A result of `conflict`
+means the decoder withheld the calls. Local stream and client-schema
+validation failures do not trigger an account retry.
 Use the separate `harness.kiro_tools` counters to check name restoration.
 Neither receipt confirms that the client ran a tool. The extra evidence
 contains no function arguments, raw error values or response identifiers.

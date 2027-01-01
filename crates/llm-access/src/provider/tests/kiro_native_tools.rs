@@ -31,32 +31,35 @@ impl Drop for LocalPeer {
     }
 }
 
-fn reply(responses: bool, invalid: bool) -> Response {
-    let args = if invalid {
+fn reply(responses: bool, invalid: bool, structured: bool) -> Response {
+    let name = if structured { "sf_emit_structured_output" } else { "fs_write" };
+    let args = if structured {
+        json!({"ok":true})
+    } else if invalid {
         json!({"path":"x","file_path":"other","text":"private-value"})
     } else {
         json!({"path":"file_path-example","text":"content \n🚲"})
     }
     .to_string();
     if responses {
-        let item = json!({"type":"function_call","id":"fc_1","call_id":"toolu_1","name":"fs_write","arguments":args,"status":null});
+        let item = json!({"type":"function_call","id":"fc_1","call_id":"toolu_1","name":name,"arguments":args,"status":"completed"});
         let frames = [
-            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","call_id":"toolu_1","type":"function_call","name":"fs_write"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","call_id":"toolu_1","type":"function_call","name":name}}),
             json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":&args[..3]}),
             json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":args}),
             json!({"type":"response.output_item.done","item":item}),
-            json!({"type":"response.completed","response":{"status":"completed","error":{},"output":[item],"usage":{"input_tokens":20,"output_tokens":15,"kiro:credits":{"value":0.1}}}}),
+            json!({"type":"response.completed","response":{"status":"requires_action","error":null,"output":[item],"usage":{"input_tokens":20,"output_tokens":15,"kiro:credits":{"value":0.1}}}}),
         ].map(|v|format!("data: {v}\n\n")).concat();
         ([(header::CONTENT_TYPE, "text/event-stream")], frames).into_response()
     } else {
         let frames = kiro_eventstream_body(vec![
             kiro_event_frame(
                 "toolUseEvent",
-                &json!({"toolUseId":"toolu_1","name":"fs_write","input":&args[..3],"stop":false}),
+                &json!({"toolUseId":"toolu_1","name":name,"input":&args[..3],"stop":false}),
             ),
             kiro_event_frame(
                 "toolUseEvent",
-                &json!({"toolUseId":"toolu_1","name":"fs_write","input":&args[3..],"stop":true}),
+                &json!({"toolUseId":"toolu_1","name":name,"input":&args[3..],"stop":true}),
             ),
             kiro_event_frame(
                 "metadataEvent",
@@ -66,6 +69,29 @@ fn reply(responses: bool, invalid: bool) -> Response {
         ]);
         ([(header::CONTENT_TYPE, "application/vnd.amazon.eventstream")], frames).into_response()
     }
+}
+
+fn parallel_search(invalid: bool) -> Response {
+    let output = (0..8)
+        .map(|i| {
+            let (name, args) = match i % 3 {
+                1 if invalid && i == 7 => {
+                    ("file_search", json!({"query":"first","pattern":"conflict"}))
+                },
+                0 => ("read_file", json!({"path":format!("file-{i}")})),
+                1 => ("file_search", json!({"query":format!("pattern-{i}"),"path":"src"})),
+                _ => {
+                    ("grep_search", json!({"query":format!("pattern-{i}"),"includePattern":"*.rs"}))
+                },
+            };
+            json!({"type":"function_call","status":"completed","id":format!("fc_{i}"),
+            "call_id":format!("toolu_search_{i}"),"name":name,"arguments":args.to_string()})
+        })
+        .collect::<Vec<_>>();
+    let end = json!({"type":"response.completed","response":{"status":"requires_action",
+        "error":null,"output":output,"usage":{"input_tokens":120,"output_tokens":275,"kiro:credits":{"value":0.25}}}});
+    ([(header::CONTENT_TYPE, "text/event-stream")], format!("data: {end}\n\ndata: {end}\n\n"))
+        .into_response()
 }
 
 async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
@@ -100,8 +126,14 @@ async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
             )
             .expect("wire");
             let invalid = body.to_string().contains("reject-test");
+            let structured = body.to_string().contains("sf_emit_structured_output");
+            let search = responses && body["tools"].as_array().is_some_and(|tools|
+                tools.iter().any(|tool| tool["name"] == "grep_search"));
             captured.lock().expect("captured").push(body);
-            reply(responses, invalid)
+            if search {
+                return parallel_search(invalid);
+            }
+            reply(responses, invalid, structured)
         }
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -133,7 +165,15 @@ fn tool(name: &str, keys: &[&str], responses: bool) -> Value {
     }
 }
 
-async fn call(stream: bool, client: bool, invalid: bool) -> (StatusCode, String, Value) {
+async fn send(path: &str, body: Value) -> (StatusCode, String, Value) {
+    let (status, body, diag, _) = send_metered(path, body).await;
+    (status, body, diag)
+}
+
+async fn send_metered(
+    path: &str,
+    body: Value,
+) -> (StatusCode, String, Value, llm_access_core::usage::UsageEvent) {
     let store = Arc::new(RecordingControlStore::default());
     let mut state = gateway::ProviderState::new(store.clone(), static_kiro_route_store());
     state.kiro_native_tools = true;
@@ -148,24 +188,6 @@ async fn call(stream: bool, client: bool, invalid: bool) -> (StatusCode, String,
         ])
         .expect("registry"),
     ));
-    let prompt = if invalid { "reject-test" } else { "Produce a test file" };
-    let tools = [
-        tool("TaskCreate", &["subject", "description"], client),
-        tool("Write", &["file_path", "content"], client),
-        tool("Edit", &["file_path", "old_string", "new_string"], client),
-    ];
-    let sys = "You are Claude Code, Anthropic's official CLI for Claude.";
-    let (path, body) = if client {
-        (
-            "/v1/responses",
-            json!({"model":"claude-opus-5.5","instructions":sys,"tools":tools,"input":prompt,"store":false,"stream":stream,"max_output_tokens":256}),
-        )
-    } else {
-        (
-            "/api/kiro-gateway/v1/messages",
-            json!({"model":"claude-opus-5.5","system":sys,"max_tokens":256,"tools":tools,"messages":[{"role":"user","content":prompt}],"stream":stream}),
-        )
-    };
     let response = gateway::provider_entry(
         state,
         Request::post(path)
@@ -180,7 +202,7 @@ async fn call(stream: bool, client: bool, invalid: bool) -> (StatusCode, String,
         .await
         .expect("body");
     wait_for_usage_event_count(&store, 1).await;
-    let usage = store.usage_events.lock().expect("events");
+    let mut usage = store.usage_events.lock().expect("events");
     assert_eq!(usage.len(), 1);
     let diag = serde_json::from_str(
         usage[0]
@@ -189,7 +211,199 @@ async fn call(stream: bool, client: bool, invalid: bool) -> (StatusCode, String,
             .expect("diagnostics"),
     )
     .expect("json");
-    (status, String::from_utf8(bytes.to_vec()).expect("utf8"), diag)
+    (status, String::from_utf8(bytes.to_vec()).expect("utf8"), diag, usage.pop().expect("event"))
+}
+
+async fn call(stream: bool, client: bool, invalid: bool) -> (StatusCode, String, Value) {
+    let prompt = if invalid { "reject-test" } else { "Produce a test file" };
+    let tools = [
+        tool("TaskCreate", &["subject", "description"], client),
+        tool("Write", &["file_path", "content"], client),
+        tool("Edit", &["file_path", "old_string", "new_string"], client),
+    ];
+    let sys = "You are Claude Code, Anthropic's official CLI for Claude.";
+    if client {
+        send(
+            "/v1/responses",
+            json!({"model":"claude-opus-5.5","instructions":sys,"tools":tools,"input":prompt,"store":false,"stream":stream,"max_output_tokens":256}),
+        ).await
+    } else {
+        send(
+            "/api/kiro-gateway/v1/messages",
+            json!({"model":"claude-opus-5.5","system":sys,"max_tokens":256,"tools":tools,"messages":[{"role":"user","content":prompt}],"stream":stream}),
+        ).await
+    }
+}
+
+#[tokio::test]
+async fn kiro_native_tools_restore_eight_dsh_search_calls_to_each_client_once() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _peer = peer(true, captured.clone()).await;
+    for client in [false, true] {
+        let mut tools = vec![
+            tool("read", &["file_path"], client),
+            tool("glob", &["pattern", "path"], client),
+            tool("grep", &["pattern", "include", "path"], client),
+            tool("pwsh", &["command", "description"], client),
+            tool("web_fetch", &["url"], client),
+            tool("plugin_manager", &["action"], client),
+        ];
+        for decl in &mut tools[1..3] {
+            decl[if client { "parameters" } else { "input_schema" }]["required"] =
+                json!(["pattern"]);
+        }
+        for stream in [false, true] {
+            let (path, request) = if client {
+                (
+                    "/v1/responses",
+                    json!({"model":"claude-opus-5.5","instructions":"Client role",
+                    "input":"Inspect the sample","tools":tools,"stream":stream,"store":false,"max_output_tokens":1024}),
+                )
+            } else {
+                (
+                    "/api/kiro-gateway/v1/messages",
+                    json!({"model":"claude-opus-5.5","system":"Client role",
+                    "messages":[{"role":"user","content":"Inspect the sample"}],"tools":tools,"stream":stream,"max_tokens":1024}),
+                )
+            };
+            let (status, body, diagnostics) = send(path, request).await;
+            let wire = std::mem::take(&mut *captured.lock().expect("calls"));
+            assert_eq!(wire.len(), 1, "{status} {body}");
+            let harness = &diagnostics["harness"];
+            assert_eq!(harness["id"], "dsh", "{harness}");
+            assert_eq!(harness["kiro_tools"]["mapped"], 3);
+            assert_eq!(harness["kiro_tools"]["skipped"]["same_name"], 1);
+            assert_eq!(harness["kiro_tools"]["restored"], 8, "{harness} {body}");
+            assert_eq!(diagnostics["protocol_attempts"][0]["response_terminal"]["calls"], 8);
+            assert_eq!(status, StatusCode::OK);
+            for name in
+                ["read_file", "file_search", "grep_search", "includePattern", "requires_action"]
+            {
+                assert!(!body.contains(name), "{body}");
+            }
+            for field in ["file_path", "pattern", "include", "*.rs"] {
+                assert!(body.contains(field), "{body}");
+            }
+            let calls: Vec<_> = if stream {
+                body.lines()
+                    .filter_map(|line| {
+                        let event =
+                            serde_json::from_str::<Value>(line.strip_prefix("data:")?.trim())
+                                .ok()?;
+                        match event["type"].as_str()? {
+                            "content_block_start"
+                                if event["content_block"]["type"] == "tool_use" =>
+                            {
+                                Some(event["content_block"].clone())
+                            },
+                            "response.output_item.done"
+                                if event["item"]["type"] == "function_call" =>
+                            {
+                                Some(event["item"].clone())
+                            },
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            } else {
+                let response: Value = serde_json::from_str(&body).expect("client response");
+                response[if client { "output" } else { "content" }]
+                    .as_array()
+                    .expect("items")
+                    .iter()
+                    .filter(|c| c["type"] == "function_call" || c["type"] == "tool_use")
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(calls.len(), 8, "{body}");
+            for (i, call) in calls.iter().enumerate() {
+                assert_eq!(
+                    call[if client { "call_id" } else { "id" }],
+                    format!("toolu_search_{i}")
+                );
+                assert_eq!(call["name"], ["read", "glob", "grep"][i % 3]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn kiro_native_tools_bad_last_alias_withholds_the_group_but_preserves_metering() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _peer = peer(true, captured.clone()).await;
+    for stream in [true, false] {
+        let tools = [
+            tool("read", &["file_path"], false),
+            tool("glob", &["pattern", "path"], false),
+            tool("grep", &["pattern", "include"], false),
+            tool("plugin_manager", &["action"], false),
+        ];
+        let request = json!({"model":"claude-opus-5.5","max_tokens":1024,"stream":stream,
+            "messages":[{"role":"user","content":"reject-test"}],"tools":tools});
+        let (status, body, diagnostics, usage) =
+            send_metered("/api/kiro-gateway/v1/messages", request).await;
+        assert_eq!(std::mem::take(&mut *captured.lock().expect("calls")).len(), 1);
+        let plan = &diagnostics["harness"]["kiro_tools"];
+        assert_eq!(plan["failure"], "argument_name", "{plan}");
+        assert!(
+            !body.contains("toolu_search_") && !body.contains("pattern-"),
+            "partial handoff, restored={} billed={} credits={:?}",
+            plan["restored"],
+            usage.output_tokens,
+            usage.credit_usage
+        );
+        assert_eq!(plan["restored"], 0);
+        assert!(status.is_server_error() || body.contains("error"), "{body}");
+        assert_eq!(usage.output_tokens, 275);
+        assert_eq!(usage.credit_usage.as_deref(), Some("0.25"));
+        assert!(!usage.credit_usage_missing);
+    }
+}
+
+#[tokio::test]
+async fn kiro_structured_action_returns_json_without_exposing_a_client_call() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _peer = peer(true, captured.clone()).await;
+    let schema = json!({"type":"object","properties":{"ok":{"type":"boolean"}},
+        "required":["ok"],"additionalProperties":false});
+    for stream in [true, false] {
+        for (path, request) in [
+            (
+                "/api/kiro-gateway/v1/messages",
+                json!({"model":"claude-opus-5.5","max_tokens":128,
+                "messages":[{"role":"user","content":"Return the test status"}],"stream":stream,
+                "output_config":{"format":{"type":"json_schema","schema":schema}}}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"claude-opus-5.5","max_output_tokens":128,
+                "input":"Return the test status","store":false,"stream":stream,
+                "text":{"format":{"type":"json_schema","name":"result","schema":schema}}}),
+            ),
+        ] {
+            let (status, body, diagnostics) = send(path, request).await;
+            let wire = std::mem::take(&mut *captured.lock().expect("calls"));
+            assert_eq!(wire.len(), 1, "{status} {body}");
+            assert_eq!(wire[0]["tools"][0]["name"], "sf_emit_structured_output", "{wire:?}");
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains(r#"{\"ok\":true}"#), "{body}");
+            for private in [
+                "sf_emit_structured_output",
+                "toolu_1",
+                "requires_action",
+                "tool_use",
+                "function_call",
+            ] {
+                assert!(!body.contains(private), "{body}");
+            }
+            let end = &diagnostics["protocol_attempts"][0]["response_terminal"];
+            assert_eq!(end["result"], "tools");
+            assert_eq!(end["status"], "requires_action");
+        }
+    }
 }
 
 #[tokio::test]
@@ -212,8 +426,9 @@ async fn kiro_native_tools_round_trip_in_both_protocols_without_changing_identit
                         // The decoder accepted the wire group. The client
                         // schema can still reject a colliding argument below.
                         assert_eq!(end["result"], "tools");
-                        assert_eq!(end["error"], "empty");
-                        assert_eq!(end["item_status"], "null");
+                        assert_eq!(end["status"], "requires_action");
+                        assert_eq!(end["error"], "null");
+                        assert_eq!(end["item_status"], "completed");
                         assert_eq!(end["calls"], 1);
                     } else {
                         assert!(end.is_null());
