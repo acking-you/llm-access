@@ -37,15 +37,24 @@ impl InFlight {
 
 impl ModelObserver {
     pub(in crate::provider) fn observe(&mut self, decoder: &Decoder, events: &[Event]) {
-        if self.closed {
-            return;
-        }
         match decoder {
             Decoder::Responses(stream) => {
                 for model in stream.reported_models().into_iter().flatten() {
                     self.record(model);
                 }
+                // A conflicting model ID closes model matching, but we still
+                // need the terminal evidence on this exact send, not a retry.
+                if let Some(receipt) = stream.terminal_receipt() {
+                    let mut layers = self.trace.layers.lock();
+                    if let Some(send) = layers.get_mut(&self.trace.index).and_then(|layer| {
+                        self.attempt.checked_sub(layer.omitted + 1)
+                            .and_then(|slot| layer.sends.get_mut(slot))
+                    }) {
+                        send.response_terminal.get_or_insert_with(|| Box::new(receipt));
+                    }
+                }
             },
+            Decoder::Generate(_) if self.closed => {},
             Decoder::Generate(_) => {
                 for event in events {
                     if let Event::AssistantResponse(message) = event {
@@ -143,8 +152,12 @@ mod tests {
     use crate::provider::upstream_protocol::{SendInfo, Wire, MAX_SENDS_PER_LAYER};
 
     fn sender(trace: &Trace) -> ModelObserver {
+        observer(trace, Wire::KiroGenerate)
+    }
+
+    fn observer(trace: &Trace, protocol: Wire) -> ModelObserver {
         let send = trace.start(SendInfo {
-            protocol: Wire::KiroGenerate,
+            protocol,
             account: "fixture",
             model: Some("claude-opus-5.6"),
             scope: "inference",
@@ -174,6 +187,32 @@ mod tests {
         assert_eq!(json!(trace)[1]["model_receipt"]["status"], "matched");
         latest.record("gpt-5.6-sol");
         assert_eq!(json!(trace)[1]["model_receipt"], json!({"status":"conflict"}));
+    }
+
+    #[test]
+    fn terminal_receipt_is_attached_to_the_stream_that_returned_it() {
+        use llm_access_kiro::canonical::Protocol;
+        let trace = Trace::default();
+        let mut previous = observer(&trace, Wire::KiroResponses);
+        previous.record("claude-opus-5.6");
+        previous.record("gpt-5.6-sol");
+        let _retry = observer(&trace, Wire::KiroResponses);
+        let mut stream = Decoder::new(Protocol::Responses);
+        let end = json!({"type":"response.failed","response":{
+            "status":"failed","error":{"message":"private-detail"},
+            "output":[{"type":"function_call","name":"private-name","status":"incomplete"}]
+        }});
+        let batch = stream
+            .push(format!("data: {end}\n\n").as_bytes())
+            .expect("fixture");
+        previous.observe(&stream, &batch);
+        let sends = json!(trace);
+        assert_eq!(sends[0]["model_receipt"]["status"], "conflict");
+        assert_eq!(sends[0]["response_terminal"]["event"], "failed");
+        assert_eq!(sends[0]["response_terminal"]["calls"], 1);
+        assert_eq!(sends[0]["response_terminal"]["item_status"], "incomplete");
+        assert!(sends[1].get("response_terminal").is_none());
+        assert!(!sends.to_string().contains("private"));
     }
 
     #[test]

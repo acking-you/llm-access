@@ -204,6 +204,15 @@ to the first failed conversion or a representative request. These local
 counts exclude records without a receipt. The unknown-source aggregation
 below still spans all matching pages.
 
+On Kiro Responses, `protocol_attempts[].response_terminal` describes the
+stream after HTTP headers. It records the final event, response status,
+error shape, tool count, optional function status and decoder decision.
+Routine text-only completions omit it. A successful HTTP status can precede
+a stream failure. Only validated tool groups proceed to the client adapter.
+Use the separate `harness.kiro_tools` counters to check name restoration.
+Neither receipt confirms that the client ran a tool. The extra evidence
+contains no function arguments, raw error values or response identifiers.
+
 The authenticated Usage list and filter-options routes accept `harness`.
 Select `harness=unknown` to request `unknown_harnesses` across all matching
 pages and selected storage tiers. Each group gives its total count, most

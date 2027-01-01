@@ -100,6 +100,8 @@ struct Attempt {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_receipt: Option<model::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_terminal: Option<Box<llm_access_kiro::responses::TerminalReceipt>>,
     started_at_ms: i64,
     elapsed_ms: Option<u64>,
     status_code: Option<u16>,
@@ -230,6 +232,7 @@ impl Trace {
             account_name: info.account.to_owned(),
             model: info.model.map(str::to_owned),
             model_receipt: None,
+            response_terminal: None,
             scope: info.scope,
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed_ms: None,

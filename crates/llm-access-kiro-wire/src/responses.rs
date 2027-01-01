@@ -4,6 +4,7 @@
 mod arguments;
 mod functions;
 mod snapshots;
+mod terminal;
 
 use std::collections::BTreeMap;
 
@@ -11,6 +12,7 @@ use anyhow::{bail, Context};
 use functions::Call;
 use serde_json::{json, Map, Value};
 use snapshots::{index, Ledger};
+pub use terminal::TerminalReceipt;
 
 use crate::wire::{
     AssistantResponseEvent, CodeReferenceEvent, ContextUsageEvent, Event, MetadataEvent,
@@ -115,14 +117,14 @@ fn unfinished_call(item: &Value) -> bool {
     item["type"] == "function_call"
         && item
             .get("status")
-            .is_some_and(|status| status != "completed")
+            .is_some_and(|status| !status.is_null() && status != "completed")
 }
 
 fn unfinished_message(item: &Value) -> bool {
     item["type"] == "message"
         && item
             .get("status")
-            .is_some_and(|status| status != "completed")
+            .is_some_and(|status| !status.is_null() && status != "completed")
 }
 
 #[derive(Default)]
@@ -134,6 +136,7 @@ pub struct Decoder {
     argument_bytes: usize,
     announced_model: Option<String>,
     terminal_model: Option<String>,
+    receipt: Option<Box<TerminalReceipt>>,
     conflict: Option<String>,
     discarded_bytes: usize,
     terminal: bool,
@@ -237,6 +240,7 @@ impl Decoder {
             }
         }
         if terminal {
+            self.settle(&value, "conflict");
             let response = if value["type"] == "error" { &value } else { &value["response"] };
             if response["usage"].is_object() {
                 emit_usage(MetadataEvent::default(), &response["usage"], false, output);
@@ -334,6 +338,7 @@ impl Decoder {
                     &value["response"]["error"]
                 };
                 let response = if value["type"] == "error" { value } else { &value["response"] };
+                self.settle(value, "upstream_error");
                 self.failure(response, error, output);
             },
             "kiro:code_reference.added" => {
@@ -418,13 +423,21 @@ impl Decoder {
             }
             self.terminal_model = Some(model.to_owned());
         }
-        if response
-            .get("status")
-            .is_some_and(|s| s != "completed" && s != "incomplete")
-            || response.get("error").is_some_and(|e| !e.is_null())
+        let status = &response["status"];
+        let error = terminal::error_shape(response.get("error"));
+        let placeholder =
+            error == "empty" && status == "completed" && value["type"] == "response.completed";
+        if matches!(status.as_str(), Some("failed" | "cancelled" | "canceled"))
+            || !matches!(error, "absent" | "null" | "empty")
         {
+            self.settle(value, "upstream_error");
             self.failure(response, &response["error"], output);
             return Ok(());
+        }
+        if (!status.is_null() && status != "completed" && status != "incomplete")
+            || (error == "empty" && !placeholder)
+        {
+            bail!("CreateResponse terminal status does not confirm completion");
         }
         let incomplete_reason = response
             .pointer("/incomplete_details/reason")
@@ -508,6 +521,20 @@ impl Decoder {
             }
         }
         emit_usage(metadata, &response["usage"], filtered, output);
+        self.settle(
+            value,
+            if observed_refusal {
+                "refused"
+            } else if incomplete {
+                "incomplete"
+            } else if tools_complete {
+                "tools"
+            } else if !self.calls.is_empty() || items.iter().any(unfinished_call) {
+                "withheld"
+            } else {
+                "text"
+            },
+        );
         self.terminal = true;
         Ok(())
     }

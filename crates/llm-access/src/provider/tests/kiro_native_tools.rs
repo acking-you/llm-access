@@ -39,13 +39,13 @@ fn reply(responses: bool, invalid: bool) -> Response {
     }
     .to_string();
     if responses {
-        let item = json!({"type":"function_call","id":"fc_1","call_id":"toolu_1","name":"fs_write","arguments":args,"status":"completed"});
+        let item = json!({"type":"function_call","id":"fc_1","call_id":"toolu_1","name":"fs_write","arguments":args,"status":null});
         let frames = [
             json!({"type":"response.output_item.added","output_index":0,"item":{"id":"fc_1","call_id":"toolu_1","type":"function_call","name":"fs_write"}}),
             json!({"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":&args[..3]}),
             json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":args}),
             json!({"type":"response.output_item.done","item":item}),
-            json!({"type":"response.completed","response":{"output":[item],"usage":{"input_tokens":20,"output_tokens":15,"kiro:credits":{"value":0.1}}}}),
+            json!({"type":"response.completed","response":{"status":"completed","error":{},"output":[item],"usage":{"input_tokens":20,"output_tokens":15,"kiro:credits":{"value":0.1}}}}),
         ].map(|v|format!("data: {v}\n\n")).concat();
         ([(header::CONTENT_TYPE, "text/event-stream")], frames).into_response()
     } else {
@@ -205,6 +205,19 @@ async fn kiro_native_tools_round_trip_in_both_protocols_without_changing_identit
                     let harness = &diagnostics["harness"];
                     assert_eq!(harness["id"], "claude-code", "{status} {harness} {body}");
                     let receipt = &harness["kiro_tools"];
+                    let sends = diagnostics["protocol_attempts"].as_array().expect("attempts");
+                    assert_eq!(sends.len(), 1);
+                    let end = &sends[0]["response_terminal"];
+                    if responses {
+                        // The decoder accepted the wire group. The client
+                        // schema can still reject a colliding argument below.
+                        assert_eq!(end["result"], "tools");
+                        assert_eq!(end["error"], "empty");
+                        assert_eq!(end["item_status"], "null");
+                        assert_eq!(end["calls"], 1);
+                    } else {
+                        assert!(end.is_null());
+                    }
                     assert_eq!(receipt["mapped"], 2, "{status} {harness} {body}");
                     assert_eq!(receipt["skipped"]["no_equivalent"], 1);
                     assert!(!receipt.to_string().contains("private-value"));

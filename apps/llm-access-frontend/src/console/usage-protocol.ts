@@ -57,6 +57,49 @@ function modelReceipt(row: JsonObject) {
   return null;
 }
 
+const terminalResults = new Map([
+  ["tools", "工具参数通过协议校验"],
+  ["text", "正文流结束"],
+  ["upstream_error", "上游返回错误"],
+  ["incomplete", "响应未完成"],
+  ["refused", "上游拒绝"],
+  ["withheld", "工具调用未完成"],
+  ["conflict", "流事件不一致"],
+]);
+const events = new Set(["completed", "incomplete", "failed", "cancelled", "error"]);
+const states = new Set([
+  "absent", "null", "empty", "other", "invalid", "mixed", "completed", "incomplete", "in_progress",
+  "failed", "cancelled", "canceled", "queued", "requires_action", "tool_use", "tool_calls",
+  "function_call", "pending", "success", "error", "stopped", "done", "refused", "interrupted",
+]);
+
+function terminalReceipt(row: JsonObject) {
+  const raw = row.response_terminal;
+  if (row.protocol !== "kiro_responses" || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const value = raw as JsonObject;
+  const event = string(value.event);
+  const result = string(value.result);
+  const title = terminalResults.get(result);
+  const count = integer(value.calls);
+  if (!title || !events.has(event) || count === null) return null;
+  const warning = result !== "text" && result !== "tools";
+  const text = [
+    event === "cancelled" ? "上游已取消" : title,
+    count > 0 ? (warning ? `未放行 ${count} 个工具调用` : `${count} 个工具调用`) : "",
+  ].filter(Boolean).join(" · ");
+  const status = string(value.status);
+  const item = string(value.item_status);
+  const error = string(value.error);
+  const detail = [
+    event === "error" ? event : "response." + event,
+    states.has(status) && status !== event ? "状态 " + status : "",
+    states.has(item) && item !== "completed" ? "工具状态 " + item : "",
+    error === "empty" ? "空错误对象" : "",
+    warning && result === "upstream_error" && ["absent", "null"].includes(error) ? "未提供错误详情" : "",
+  ].filter(Boolean).join(" · ");
+  return { text, detail, warning };
+}
+
 function reviewFailure(row: JsonObject, detail: JsonObject, count: number) {
   const kiro = ["kiro_generate", "kiro_responses", "kiro_mcp"].includes(string(row.protocol));
   if (!kiro) return "";
@@ -85,6 +128,7 @@ export function protocolTimeline(detail: JsonObject) {
       account: string(row.account_name),
       model: string(row.model),
       receipt: modelReceipt(row),
+      terminal: terminalReceipt(row),
       endpoint: /^\/[a-zA-Z0-9/_-]{1,80}$/.test(path) && !path.includes("//") ? path : "",
       elapsedMs: integer(row.elapsed_ms),
       managed: row.scope === "managed_hop" || row.scope === "managed_review",

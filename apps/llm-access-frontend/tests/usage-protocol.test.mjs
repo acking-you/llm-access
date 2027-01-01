@@ -3,6 +3,30 @@ import test from "node:test";
 import { accountTimeline, requestChainRole, usageDiagnostics } from "../src/console/usage-chain.ts";
 import { protocolName, protocolTarget, protocolTimeline } from "../src/console/usage-protocol.ts";
 
+test("separate the response headers from tool handoff and failure on each Kiro stream", () => {
+  const send = { protocol: "kiro_responses", status_code: 200 };
+  const terminal = { event: "completed", result: "tools", status: "completed", calls: 2, item_status: "completed" };
+  const failed = { event: "failed", result: "upstream_error", calls: 1, status: "failed", error: "null" };
+  const calls = protocolTimeline({ protocol_attempts: [
+    send, { ...send, response_terminal: failed }, { ...send, response_terminal: terminal },
+    { ...send, response_terminal: { ...terminal, item_status: "private-name", status: "private-message" } },
+    { ...send, protocol: "kiro_generate", response_terminal: failed },
+    { ...send, response_terminal: { ...failed, event: "raw-private-event" } },
+    { ...send, response_terminal: { ...failed, event: "completed", result: "conflict", status: "in_progress" } },
+  ] });
+  assert.equal(calls[0].terminal, null);
+  assert.equal(calls[1].status.text, "HTTP 200");
+  assert.match(calls[1].terminal.text, /未放行 1 个/);
+  assert.match(calls[1].terminal.detail, /response.failed.*未提供错误详情/);
+  assert.ok(calls[1].terminal.warning);
+  assert.match(calls[2].terminal.text, /通过协议校验.*2 个/);
+  assert.equal(calls[2].terminal.warning, false);
+  assert.doesNotMatch(JSON.stringify(calls), /private/);
+  assert.equal(calls[4].terminal, null);
+  assert.equal(calls[5].terminal, null);
+  assert.match(calls[6].terminal.detail, /in_progress/);
+});
+
 test("per-attempt model evidence preserves the route and never guesses historical or unrelated sends", () => {
   const row = { model: "claude-opus-5.6", protocol: "kiro_responses" };
   const report = { status: "different", reported: "claude-sonnet-5.6" };

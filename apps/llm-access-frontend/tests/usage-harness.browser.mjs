@@ -60,8 +60,12 @@ function request(id, index, group) {
     routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : {
       harness,
       ...(id === "codex" ? { protocol_attempts: [{
+        protocol: "kiro_responses", account_name: "team-2", model: "claude-opus-5.6", status_code: 200,
+        response_terminal: { event: "failed", status: "failed", error: "null", result: "upstream_error", calls: 1 },
+      }, {
         protocol: "kiro_responses", account_name: "team-1", model: "claude-opus-5.6", status_code: 200,
         model_receipt: {status:"different", reported:"claude-sonnet-5.6"},
+        response_terminal: { event: "completed", status: "completed", error: "null", result: "tools", calls: 2 },
       }] } : {}),
     }),
   };
@@ -193,6 +197,8 @@ try {
     await shot("tool-map", tools);
     const receipt = page.getByText("模型不同 · 上游回报 claude-sonnet-5.6");
     await receipt.scrollIntoViewIfNeeded({ timeout: 5000 });
+    const sends = page.locator(".usage-protocol").filter({ has: receipt });
+    assert.match(await sends.textContent(), /上游返回错误.*未放行 1 个工具调用.*response.failed.*HTTP 200.*工具参数通过协议校验.*2 个工具调用.*response.completed/s);
     await shot("model-receipt", page.locator(".usage-protocol").filter({ has: receipt }));
     assert.ok(await receipt.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
     await page.getByRole("button", { name: "关闭详情" }).click();

@@ -31,6 +31,10 @@ export function UsageProtocolTimeline({ diagnostics, showMissing = false }: { di
           {call.receipt && <span className={call.receipt.warning ? "usage-protocol-reason" : "console-muted"}>
             {call.receipt.text}
           </span>}
+          {call.terminal && <>
+            <span className={call.terminal.warning ? "usage-protocol-reason" : ""}>{call.terminal.text}</span>
+            <code>{call.terminal.detail}</code>
+          </>}
           {call.reason && <span className="usage-protocol-reason">{call.reason}</span>}
         </div>
         <div className="usage-protocol-result">
