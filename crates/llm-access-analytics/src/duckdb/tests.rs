@@ -4032,17 +4032,78 @@ async fn missing_credit_archive_returns_other_files_and_marks_affected_hours() {
     repo.append_usage_event(&e).await.expect("write second");
     wait_for_tiered_usage_event(&repo, &e.event_id).await;
     let saved = root.join("test-saved");
+    let closed = || {
+        serde_json::to_value(
+            repo.kiro_credit_day(now + 86_400_000, 1)
+                .expect("closed report"),
+        )
+        .expect("day")
+    };
+    let hits = || match repo.inner.as_ref() {
+        super::DuckDbUsageRepositoryInner::Tiered {
+            state, ..
+        } => state.lock().expect("tiered state").credit_days.hits,
+        _ => unreachable!(),
+    };
+    assert_eq!(closed()["totals"]["credits"], 7.);
+    assert_eq!(closed()["totals"]["credits"], 7.);
+    assert_eq!(hits(), 1);
     std::fs::rename(&file, &saved).expect("simulate gap");
+    let gap = closed();
+    assert_eq!(gap["totals"]["credits"], 4.);
+    assert_eq!(gap["archive"]["unavailable_segments"], 1);
+    assert_eq!(hits(), 1);
     let view = || serde_json::to_value(repo.kiro_credit_day(now, 0).expect("report")).expect("day");
     let partial = view();
     assert_eq!(partial["totals"]["credits"], 4.);
     assert_eq!(partial["archive"]["unavailable_segments"], 1);
     assert_eq!(partial["archive"]["incomplete_hours"][hour], true);
     assert_eq!(partial["archive"]["incomplete_hours"][hour + 1], false);
-    std::fs::rename(saved, file).expect("restore");
+    std::fs::rename(&saved, &file).expect("restore");
     let repaired = view();
     assert_eq!(repaired["totals"]["credits"], 7.);
     assert_eq!(repaired["archive"]["unavailable_segments"], 0);
+    assert_eq!(view()["totals"]["credits"], 7.);
+    assert_eq!(hits(), 1, "never cache the current day");
+    assert_eq!(closed()["totals"]["credits"], 7.);
+    assert_eq!(hits(), 1, "a missing file evicted the earlier snapshot");
+    assert_eq!(closed()["totals"]["credits"], 7.);
+    assert_eq!(hits(), 2);
+    // Same path and catalog bounds, different file generation.
+    std::fs::rename(&file, saved).expect("move original");
+    {
+        let conn = duckdb::Connection::open(&file).expect("replacement archive");
+        crate::initialize_duckdb_target(&conn).expect("initialize generation");
+        let mut writer = super::DuckDbUsageWriter::new(conn).expect("writer");
+        let mut replacement = test_usage_event();
+        replacement.credit_usage = Some("7".into());
+        writer
+            .insert_usage_events(&[super::UsageEventRow::from_usage_event(&replacement)])
+            .expect("write");
+    }
+    assert_eq!(closed()["totals"]["credits"], 11.);
+    assert_eq!(hits(), 2);
+    drop(repo);
+    let repo = super::DuckDbUsageRepository::open_tiered(super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: archive,
+        rollover_bytes: u64::MAX,
+        details_dir: None,
+    })
+    .expect("reopen without automatic rollover");
+    let report = |t| {
+        serde_json::to_value(repo.kiro_credit_day(t, 1).expect("reopened report")).expect("day")
+    };
+    let later = now + 86_400_000;
+    assert_eq!(report(later)["totals"]["credits"], 11.);
+    assert_eq!(report(later + 1)["as_of_ms"], later + 1);
+    e.event_id = "late-charge".into();
+    e.credit_usage = Some("2".into());
+    repo.append_usage_event(&e)
+        .await
+        .expect("late active charge");
+    assert_eq!(report(later)["totals"]["credits"], 13.);
+    assert_eq!(report(later)["totals"]["requests"], 3);
     drop(repo);
     std::fs::remove_dir_all(root).expect("test cleanup");
 }

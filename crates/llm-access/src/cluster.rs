@@ -332,8 +332,15 @@ pub fn parse_node_class(raw: &str) -> anyhow::Result<NodeClass> {
 
 /// Load the optional node identity from environment variables.
 pub fn load_node_identity_from_env() -> anyhow::Result<Option<NodeIdentity>> {
-    let node_id = std::env::var(NODE_ID_ENV).ok().map(trimmed_non_empty);
-    let node_class = std::env::var(NODE_CLASS_ENV).ok().map(trimmed_non_empty);
+    parse_node_identity(|key| std::env::var(key).ok())
+}
+
+fn parse_node_identity(
+    read: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Option<NodeIdentity>> {
+    let node_id = read(NODE_ID_ENV).map(trimmed_non_empty);
+    let node_class = read(NODE_CLASS_ENV).map(trimmed_non_empty);
+    let optional_env = |key: &str| read(key).and_then(trimmed_non_empty);
     match (node_id, node_class) {
         (None, None) => Ok(None),
         (Some(None) | None, Some(_)) | (Some(_), Some(None) | None) => Err(anyhow!(
@@ -398,10 +405,6 @@ fn resolve_runtime_snapshot(
     }
 }
 
-fn optional_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().and_then(trimmed_non_empty)
-}
-
 fn trimmed_non_empty(raw: String) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -416,9 +419,15 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    // Serve configuration reads the same variables concurrently. Keep partial
+    // identity fixtures out of the process environment.
+    fn from_vars(vars: &[(&str, &str)]) -> anyhow::Result<Option<super::NodeIdentity>> {
+        super::parse_node_identity(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
 
     #[test]
     fn node_class_parsing_rejects_unknown_values() {
@@ -429,34 +438,26 @@ mod tests {
 
     #[test]
     fn load_node_identity_returns_none_when_cluster_env_is_absent() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        clear_cluster_env();
-        assert_eq!(super::load_node_identity_from_env().expect("load"), None);
+        assert_eq!(from_vars(&[]).expect("load"), None);
     }
 
     #[test]
     fn load_node_identity_requires_complete_cluster_env() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        clear_cluster_env();
-        std::env::set_var(super::NODE_ID_ENV, "node-a");
-        assert!(super::load_node_identity_from_env().is_err());
-        clear_cluster_env();
-        std::env::set_var(super::NODE_CLASS_ENV, "edge");
-        assert!(super::load_node_identity_from_env().is_err());
-        clear_cluster_env();
+        assert!(from_vars(&[(super::NODE_ID_ENV, "node-a")]).is_err());
+        assert!(from_vars(&[(super::NODE_CLASS_ENV, "edge")]).is_err());
+        assert!(from_vars(&[(super::NODE_CLASS_ENV, "edge"), (super::NODE_ID_ENV, " ")]).is_err());
     }
 
     #[test]
     fn load_node_identity_parses_optional_metadata() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        clear_cluster_env();
-        std::env::set_var(super::NODE_ID_ENV, " node-a ");
-        std::env::set_var(super::NODE_CLASS_ENV, " core ");
-        std::env::set_var(super::NODE_DISPLAY_NAME_ENV, " api-a ");
-        std::env::set_var(super::NODE_REGION_ENV, " hk ");
-        std::env::set_var(super::NODE_API_BASE_URL_ENV, " https://a.example.com ");
-        std::env::set_var(super::NODE_WORKER_BASE_URL_ENV, " http://127.0.0.1:19081 ");
-        let identity = super::load_node_identity_from_env()
+        let identity = from_vars(&[
+            (super::NODE_ID_ENV, " node-a "),
+            (super::NODE_CLASS_ENV, " core "),
+            (super::NODE_DISPLAY_NAME_ENV, " api-a "),
+            (super::NODE_REGION_ENV, " hk "),
+            (super::NODE_API_BASE_URL_ENV, " https://a.example.com "),
+            (super::NODE_WORKER_BASE_URL_ENV, " http://127.0.0.1:19081 "),
+        ])
             .expect("load")
             .expect("identity");
         assert_eq!(identity.node_id, "node-a");
@@ -465,7 +466,6 @@ mod tests {
         assert_eq!(identity.region.as_deref(), Some("hk"));
         assert_eq!(identity.api_base_url.as_deref(), Some("https://a.example.com"));
         assert_eq!(identity.worker_base_url.as_deref(), Some("http://127.0.0.1:19081"));
-        clear_cluster_env();
     }
 
     #[test]
@@ -505,18 +505,5 @@ mod tests {
         );
         assert_eq!(snapshot.runtime_role, super::NodeRuntimeRole::EdgeSecondary);
         assert_eq!(snapshot.usage_query_mode, super::UsageQueryMode::ProxiedPrimary);
-    }
-
-    fn clear_cluster_env() {
-        for key in [
-            super::NODE_ID_ENV,
-            super::NODE_CLASS_ENV,
-            super::NODE_DISPLAY_NAME_ENV,
-            super::NODE_REGION_ENV,
-            super::NODE_API_BASE_URL_ENV,
-            super::NODE_WORKER_BASE_URL_ENV,
-        ] {
-            std::env::remove_var(key);
-        }
     }
 }

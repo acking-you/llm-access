@@ -17,6 +17,9 @@ use super::{
 };
 use crate::usage_catalog::credits::{CreditRollup, CreditSegment};
 
+mod closed;
+pub(super) use closed::ClosedDays;
+
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const OFFSET: i64 = 8 * HOUR;
@@ -25,7 +28,7 @@ const MAX_KEYS: usize = 10_000;
 
 /// Daily accounting, grouped by the key actually charged. Charges are never
 /// inferred from balances or multiplied again for nested retries.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct KiroCreditDay {
     as_of_ms: i64,
     start_ms: i64,
@@ -36,7 +39,7 @@ pub struct KiroCreditDay {
     archive: Coverage,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct Coverage {
     recovered_segments: usize,
     unavailable_segments: usize,
@@ -46,7 +49,7 @@ struct Coverage {
     unallocated: Totals,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct KeySpend {
     key_id: String,
     key_name: String,
@@ -55,7 +58,7 @@ struct KeySpend {
     totals: Totals,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct Totals {
     requests: usize,
     reviews: usize,
@@ -339,8 +342,24 @@ impl DuckDbUsageRepository {
                     limit: 1,
                     offset: 0,
                 };
+                let segments = archived_segments_for_query(catalog_backend, &query)?;
+                // Always account for late arrivals first. If any are in
+                // the active file, deduplication needs the full ID set.
+                let version = if days_ago != 0 && acc.seen.is_empty() {
+                    closed::generation(&segments)
+                } else {
+                    None
+                };
+                {
+                    let mut guard = state.lock().ok().context("tiered usage store lock poisoned")?;
+                    if guard.active_path == path {
+                        if let Some(day) = guard.credit_days.get(&acc.day, version) {
+                            return Ok(day);
+                        }
+                    }
+                }
                 let mut missing = Vec::new();
-                for segment in archived_segments_for_query(catalog_backend, &query)? {
+                for segment in &segments {
                     match Self::open_read_only_conn(&segment.archive_path) {
                         Ok(conn) => acc.read(&conn)?,
                         // Keep transient I/O, permission and decoding errors
@@ -353,7 +372,7 @@ impl DuckDbUsageRepository {
                                 *gap |= segment.start_ms.is_none_or(|t| t < lo + HOUR)
                                     && segment.end_ms.is_none_or(|t| t >= lo);
                             }
-                            missing.push(segment.archive_path);
+                            missing.push(segment.archive_path.clone());
                         },
                         Err(err) => return Err(err),
                     }
@@ -373,15 +392,29 @@ impl DuckDbUsageRepository {
                     };
                     acc.recover(backup)?;
                 }
+                if let Some(version) = version.filter(|v| Some(*v) == closed::generation(&segments)) {
+                    acc.day.sort_keys();
+                    let mut guard = state.lock().ok().context("tiered usage store lock poisoned")?;
+                    if guard.active_path == path {
+                        guard.credit_days.put(&acc.day, version);
+                    }
+                    return Ok(acc.day);
+                }
             },
         }
-        acc.day.keys.sort_by(|a, b| {
+        acc.day.sort_keys();
+        Ok(acc.day)
+    }
+}
+
+impl KiroCreditDay {
+    fn sort_keys(&mut self) {
+        self.keys.sort_by(|a, b| {
             b.totals
                 .credits
                 .total_cmp(&a.totals.credits)
                 .then_with(|| a.key_id.cmp(&b.key_id))
         });
-        Ok(acc.day)
     }
 }
 

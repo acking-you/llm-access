@@ -375,6 +375,14 @@ receipts in batches, and never opens request detail objects. The scan fails
 explicitly above 250,000 unique records or 10,000 keys in one day. It makes
 no persistent changes to the analytics schema or the original receipts.
 
+The worker can reuse one aggregate per completed day in the six-day
+lookback. It rereads the active file and checks the ordered catalog and
+immutable file identities on every query. Late data in the active file,
+missing files, a WAL or a change to the archived generation requires a
+fresh scan. Today's results and reports with incomplete archive coverage
+are never cached. Each entry holds at most 512 key rows with 256 KiB of
+combined key names and IDs. No event IDs or request payloads are cached.
+
 An absent immutable file does not discard the other segments in the day.
 For a missing file entirely inside that day the worker checks the existing
 Postgres event locators, key totals and endpoint counts in one read-only

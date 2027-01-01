@@ -170,6 +170,7 @@ impl DuckDbUsageRepository {
                 config,
                 state: Box::new(Mutex::new(TieredDuckDbUsageState {
                     active_path,
+                    credit_days: Default::default(),
                     next_sequence,
                     active_has_rows,
                     active_writer: None,

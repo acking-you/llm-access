@@ -623,6 +623,7 @@ pub struct TieredDuckDbUsageConfig {
 #[derive(Debug)]
 struct TieredDuckDbUsageState {
     active_path: PathBuf,
+    credit_days: credits::ClosedDays,
     next_sequence: u64,
     active_has_rows: bool,
     active_writer: Option<PersistentUsageWriter>,
