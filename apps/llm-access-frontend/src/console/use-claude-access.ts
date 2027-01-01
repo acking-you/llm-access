@@ -5,6 +5,7 @@ import { gatewayApi } from "./gateway-api";
 export type Progress = { total: number; done: number; stopped: boolean; outcomes: Map<string, Check["outcome"]> };
 
 export function useClaudeAccess() {
+  const [snapshot, setSnapshot] = useState(0);
   const [view, setView] = useState<Inventory | null>(null);
   const [busy, setBusy] = useState<"read" | "check" | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -21,6 +22,7 @@ export function useClaudeAccess() {
       const data = await loadInventory(gatewayApi.claudeAccess, controller.signal);
       if (controller.signal.aborted) return;
       setView(data);
+      setSnapshot(value => value + 1);
       setClock(Date.now());
       setError("");
     } catch {
@@ -99,7 +101,7 @@ export function useClaudeAccess() {
 
   const now = view ? view.serverTime + Math.max(0, clock - view.receivedAt) : clock;
   return {
-    view, busy, progress, error, now, read, check,
+    view, snapshot, busy, progress, error, now, read, check,
     stop: () => active.current?.abort(), dismiss: () => setProgress(null),
   };
 }

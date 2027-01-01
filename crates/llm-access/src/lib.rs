@@ -16,6 +16,7 @@ use llm_access_geoip as geoip;
 #[cfg(feature = "cursor-providers")]
 pub mod grok_reset_credit;
 mod harness_gate;
+mod keyed_locks;
 /// Local Kiro endpoints.
 pub mod kiro;
 mod kiro_cache_snapshot;
@@ -409,6 +410,7 @@ fn router_with_global_limiter(
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
         .route("/admin/kiro-gateway/claude-access", get(admin::list_claude_access))
+        .route("/admin/kiro-gateway/security-brief", get(admin::kiro_security_brief))
         .route("/admin/kiro-gateway/credit-overview", get(admin::kiro_credit_overview))
         .route("/admin/kiro-gateway/chat/keys", get(admin::chat_keys))
         .route("/admin/kiro-gateway/chat/models",
@@ -1392,6 +1394,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn kiro_security_brief_is_private_and_never_reports_missing_storage_as_an_empty_day() {
+        let router = test_router();
+        for (host, query, expected) in [
+            ("public.example", "", StatusCode::FORBIDDEN),
+            ("localhost", "?day=2999-01-01", StatusCode::BAD_REQUEST),
+            ("localhost", "?day=2026-02-30", StatusCode::BAD_REQUEST),
+            ("localhost", "?through_id=-1", StatusCode::BAD_REQUEST),
+            ("localhost", "?kind=not_an_event", StatusCode::BAD_REQUEST),
+            ("localhost", "", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/admin/kiro-gateway/security-brief{query}"))
+                        .header(header::HOST, host)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("brief");
+            assert_eq!(response.status(), expected, "{host} {query}");
         }
     }
 

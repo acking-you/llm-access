@@ -186,6 +186,7 @@ pub struct ModerationGate {
     state: RwLock<ModerationGateState>,
     /// Serialize durable reviewed decisions with snapshot replacement.
     mutation_lock: tokio::sync::Mutex<()>,
+    content_reviews: crate::keyed_locks::KeyedLocks,
     recording_enabled: bool,
     blocked_requests_total: AtomicU64,
     persist_failures_total: Arc<AtomicU64>,
@@ -201,6 +202,7 @@ impl ModerationGate {
             store,
             state: RwLock::new(ModerationGateState::default()),
             mutation_lock: tokio::sync::Mutex::new(()),
+            content_reviews: Default::default(),
             recording_enabled: true,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
@@ -215,6 +217,7 @@ impl ModerationGate {
             store: Arc::new(EmptyAdminModerationStore),
             state: RwLock::new(ModerationGateState::default()),
             mutation_lock: tokio::sync::Mutex::new(()),
+            content_reviews: Default::default(),
             recording_enabled: false,
             blocked_requests_total: AtomicU64::new(0),
             persist_failures_total: Arc::new(AtomicU64::new(0)),
@@ -582,6 +585,15 @@ pub(crate) struct ModerationReviewCandidate {
     pub matched_categories: Vec<String>,
     pub matched_context: String,
     record: NewModerationBannedSession,
+    // Held through durable publication. Cancellation, failure and allow all
+    // drop the permit without publishing an approval for a different request.
+    content_lease: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl ModerationReviewCandidate {
+    pub(crate) fn content_scoped(&self) -> bool {
+        self.record.session_id.is_empty()
+    }
 }
 
 /// The capability is scoped to this admitted request. Only the matcher can
@@ -633,6 +645,19 @@ pub(crate) enum ModerationScreening {
 }
 
 impl ModerationScreening {
+    pub(crate) fn kiro_audit(
+        &self,
+        enabled: bool,
+        gate: &ModerationGate,
+        session_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut report = self.audit(enabled, gate);
+        if session_id.is_none() && matches!(self, Self::ExistingBlock { .. } | Self::Review(_)) {
+            report["content_screening"]["identity_scope"] = serde_json::json!("content");
+        }
+        report
+    }
+
     /// The scan precedes any reviewer or fallback attempt. Record provenance
     /// separately so a previous ban is never rendered as a fresh model call.
     pub(crate) fn audit(&self, enabled: bool, gate: &ModerationGate) -> serde_json::Value {
@@ -662,6 +687,14 @@ impl ModerationScreening {
 /// Build the common client-facing message for a moderation rejection.
 pub fn moderation_blocked_message(review_id: &str) -> String {
     format!("{MODERATION_BLOCKED_MESSAGE} Moderation review id: {review_id}.")
+}
+
+pub(crate) fn moderation_content_blocked_message(review_id: &str) -> String {
+    format!(
+        "This request was blocked by the gateway content policy. The decision applies to \
+         identical requests on this API key. No session was banned. Moderation review id: \
+         {review_id}."
+    )
 }
 
 pub(crate) fn moderation_request_denied_message(review_id: &str) -> String {
@@ -778,6 +811,16 @@ fn screen_moderation_scoped(
         },
         None => derived_moderation_session_key(request.provider, &request.key.key_id, request.body),
     };
+    screen_for_key(gate, request, extract_text, required_category, session_key)
+}
+
+fn screen_for_key(
+    gate: &ModerationGate,
+    request: ModerationRequest<'_>,
+    extract_text: impl FnOnce() -> String,
+    required_category: Option<&str>,
+    session_key: String,
+) -> ModerationScreening {
     match gate.precheck(Some(&session_key)) {
         ModerationPrecheck::Blocked {
             review_id,
@@ -859,6 +902,7 @@ fn screen_moderation_scoped(
                 matched_categories: record.matched_categories.clone(),
                 matched_context: record.matched_context.clone(),
                 record,
+                content_lease: None,
             }))
         },
         ModerationPrecheck::Skip => ModerationScreening::Allow,
@@ -921,6 +965,10 @@ pub(crate) fn screen_key_moderation(
     request: ModerationRequest<'_>,
     extract_text: impl FnOnce() -> String,
 ) -> ModerationScreening {
+    if moderation_enabled {
+        // The scan already enforces existing bans before extracting text.
+        return screen_moderation_scoped(gate, request, extract_text, None);
+    }
     if let ModerationDecision::Block {
         review_id,
     } = enforce_existing_moderation_ban(
@@ -934,10 +982,41 @@ pub(crate) fn screen_key_moderation(
             review_id,
         };
     }
-    if !moderation_enabled {
-        return ModerationScreening::Allow;
+    ModerationScreening::Allow
+}
+
+/// Serialize identical sessionless Kiro requests before allocating a second
+/// evidence copy. After waiting, always read the live policy and durable-ban
+/// snapshot. Clear scans release immediately, before any model dispatch.
+pub(crate) async fn screen_kiro_moderation(
+    enabled: bool,
+    gate: &ModerationGate,
+    request: ModerationRequest<'_>,
+    original: Option<&[u8]>,
+    extract_text: impl FnOnce() -> String,
+) -> ModerationScreening {
+    if request.session_id.is_some() || !gate.is_active() {
+        return screen_key_moderation(enabled, gate, request, extract_text);
     }
-    screen_moderation_scoped(gate, request, extract_text, None)
+    let body = original.unwrap_or(request.body);
+    if !enabled {
+        return screen_key_moderation(
+            false,
+            gate,
+            ModerationRequest {
+                body,
+                ..request
+            },
+            extract_text,
+        );
+    }
+    let key = derived_moderation_session_key(request.provider, &request.key.key_id, body);
+    let lease = gate.content_reviews.lock(&key).await;
+    let mut result = screen_for_key(gate, request, extract_text, None, key);
+    if let ModerationScreening::Review(candidate) = &mut result {
+        candidate.content_lease = Some(lease);
+    }
+    result
 }
 
 
@@ -1033,6 +1112,13 @@ pub(crate) fn moderation_hit_key_parts(
 /// Derive a stable content-scoped ban key for requests without any session id
 /// so identical retries are deduplicated in memory and by the store conflict.
 pub(crate) fn derived_moderation_session_key(provider: &str, key_id: &str, body: &[u8]) -> String {
+    // Kiro previously always used a routing ID. Give its new anonymous
+    // identities a distinct namespace: even an opaque client session named
+    // "content:<digest>" must never select a content ban. Leave existing
+    // managed-provider keys untouched.
+    if provider == MODERATION_PROVIDER_KIRO {
+        return format!("content:v1:{provider}:{key_id}:{:x}", Sha256::digest(body));
+    }
     let mut hasher = Sha256::new();
     hasher.update(body);
     let digest = hasher.finalize();
@@ -1417,7 +1503,12 @@ mod tests {
         let c = derived_moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", b"other body");
         assert_eq!(a, b);
         assert_ne!(a, c);
-        assert!(a.starts_with("kiro:key-1:content:"));
+        assert!(a.starts_with("content:v1:kiro:key-1:"));
+        assert_ne!(
+            a,
+            derived_moderation_session_key(MODERATION_PROVIDER_KIRO, "key-2", b"hello world")
+        );
+        assert_ne!(a, moderation_session_key(MODERATION_PROVIDER_KIRO, "key-1", &a));
     }
 
     #[test]
@@ -1600,6 +1691,136 @@ mod tests {
         assert!(store.records()[0].review_confirmed);
         drop(listener);
         std::fs::remove_dir_all(&dir).expect("remove private review directory");
+    }
+
+    #[tokio::test]
+    async fn content_bans_follow_the_original_bytes_across_rewrites_and_restart() {
+        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+            keywords: vec![moderation_keyword(1, "blocked phrase")],
+            ..Default::default()
+        }));
+        let gate = ModerationGate::new(store.clone());
+        gate.reload().await.expect("snapshot");
+        let key = sample_key();
+        let headers = HeaderMap::new();
+        let admit = async |gate: &ModerationGate, original: &[u8], enabled: bool| {
+            screen_kiro_moderation(
+                enabled,
+                gate,
+                ModerationRequest {
+                    provider: MODERATION_PROVIDER_KIRO,
+                    key: &key,
+                    session_id: None,
+                    endpoint: "/v1/responses",
+                    model: "fixture",
+                    headers: &headers,
+                    body: b"normalized body",
+                    client_ip: "",
+                },
+                Some(original),
+                || "blocked phrase".to_owned(),
+            )
+            .await
+        };
+        let ModerationScreening::Review(candidate) = admit(&gate, b"original", true).await else {
+            panic!("first check")
+        };
+        let id = commit_reviewed_moderation_block(&gate, *candidate, true)
+            .await
+            .expect("persist")
+            .expect("current");
+        let records = store.records();
+        assert_eq!(records.len(), 1);
+        store
+            .snapshot
+            .lock()
+            .expect("snapshot")
+            .banned_sessions
+            .push(ModerationBannedSessionRef {
+                session_key: records[0].session_key.clone(),
+                hit_key: id.clone(),
+                review_confirmed: true,
+            });
+        let after = ModerationGate::new(store.clone());
+        after.reload().await.expect("restart");
+        for enabled in [false, true] {
+            assert!(matches!(admit(&after, b"original", enabled).await,
+                ModerationScreening::ExistingBlock { review_id } if review_id == id));
+        }
+        assert!(matches!(admit(&after, b"changed", true).await, ModerationScreening::Review(_)));
+        assert_eq!(store.records().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn anonymous_review_waiters_rescan_after_cancel_failure_or_policy_change() {
+        let store = Arc::new(MemoryModerationStore::with_snapshot(ModerationRuntimeSnapshot {
+            keywords: vec![moderation_keyword(1, "blocked phrase")],
+            ..Default::default()
+        }));
+        let gate = ModerationGate::new(store.clone());
+        gate.reload().await.expect("policy");
+        let key = sample_key();
+        let mut other = sample_key();
+        other.key_id = "other-key".into();
+        let headers = HeaderMap::new();
+        let scan = async |key: &AuthenticatedKey, body: &str| {
+            screen_kiro_moderation(
+                true,
+                &gate,
+                ModerationRequest {
+                    provider: MODERATION_PROVIDER_KIRO,
+                    key,
+                    session_id: None,
+                    endpoint: "/v1/messages",
+                    model: "fixture",
+                    headers: &headers,
+                    body: body.as_bytes(),
+                    client_ip: "",
+                },
+                None,
+                || body.to_string(),
+            )
+            .await
+        };
+        let text = "blocked phrase";
+        let initial = scan(&key, text).await;
+        assert!(matches!(initial, ModerationScreening::Review(_)));
+        let waiter = scan(&key, text);
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _ = &mut waiter => panic!("duplicate started a second review"),
+            () = tokio::task::yield_now() => {},
+        }
+        assert!(matches!(scan(&other, text).await, ModerationScreening::Review(_)));
+        assert!(matches!(scan(&key, "ordinary text").await, ModerationScreening::Clear(_)));
+        assert!(matches!(
+            scan(&key, "different blocked phrase").await,
+            ModerationScreening::Review(_)
+        ));
+        drop(initial);
+        let ModerationScreening::Review(candidate) = waiter.await else {
+            panic!("retry after cancellation")
+        };
+        store.fail_write.store(true, Ordering::Relaxed);
+        assert!(commit_reviewed_moderation_block(&gate, *candidate, true)
+            .await
+            .is_err());
+        let next = scan(&key, text).await;
+        assert!(matches!(next, ModerationScreening::Review(_)));
+        let pending = scan(&key, text);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("retry raced pending decision"),
+            () = tokio::task::yield_now() => {},
+        }
+        store.snapshot.lock().expect("snapshot").keywords =
+            vec![moderation_keyword(2, "other term")];
+        gate.reload().await.expect("policy changed");
+        drop(next);
+        assert!(matches!(pending.await, ModerationScreening::Clear(_)));
+        assert!(store.records().is_empty());
     }
 
     #[tokio::test]

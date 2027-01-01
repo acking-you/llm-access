@@ -27,6 +27,7 @@ pub use llm_access_kiro_review as kiro_review;
 mod kiro_account;
 mod kiro_model_profile;
 mod kiro_model_routing;
+mod kiro_security;
 mod managed_account;
 mod moderation;
 mod proxy;
@@ -99,9 +100,9 @@ pub use kiro_account::{
     classify_admin_kiro_account_issue, kiro_error_is_auth_401, pool_catalogs_from_history,
     AdminAccountsSummary, AdminKiroAccount, AdminKiroAccountIssue, AdminKiroAccountPageQuery,
     AdminKiroAccountPatch, AdminKiroAccountsPage, AdminKiroBalanceView, AdminKiroCacheView,
-    AdminKiroStatusCacheUpdate, KiroCatalogLookup, KiroCatalogObservation, KiroCatalogSource,
-    KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories, KiroClaudeHistory, KiroClaudeUpdate,
-    KiroPoolCatalogs, KiroStatusRefreshTarget, NewAdminKiroAccount,
+    AdminKiroStatusCacheUpdate, KiroCatalogLookup, KiroCatalogObservation, KiroCatalogOrigin,
+    KiroCatalogSource, KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories, KiroClaudeHistory,
+    KiroClaudeUpdate, KiroPoolCatalogs, KiroStatusRefreshTarget, NewAdminKiroAccount,
     ADMIN_KIRO_ACCOUNT_ISSUE_ABNORMAL, ADMIN_KIRO_ACCOUNT_ISSUE_AUTH_401,
     ADMIN_KIRO_ACCOUNT_ISSUE_DISABLED, ADMIN_KIRO_ACCOUNT_ISSUE_ERROR,
 };
@@ -114,6 +115,9 @@ pub use kiro_model_routing::{
     kiro_model_channel_preference, kiro_model_group_preference,
     normalize_kiro_model_channel_preferences, normalize_kiro_model_group_preferences,
     KiroModelChannelPreferences, KiroModelGroupPreferences,
+};
+pub use kiro_security::{
+    KiroSecurityBrief, KiroSecurityCount, KiroSecurityEvent, KiroSecurityFilter, KiroSecurityKind,
 };
 pub use managed_account::{
     default_grok_auto_reset_threshold_percent, AccountScope, ManagedAccount,

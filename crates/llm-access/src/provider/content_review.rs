@@ -243,12 +243,23 @@ impl ModerationBlockSource {
         matches!(self, Self::Reviewed)
     }
 
-    pub(super) fn message(self, review_id: &str) -> String {
-        if self == Self::RequestOnly {
+    pub(super) fn capture_rejection(
+        self,
+        review_id: &str,
+        session_id: Option<&str>,
+        meta: &mut super::ProviderUsageMetadata,
+    ) -> String {
+        let message = if self == Self::RequestOnly {
             crate::moderation::moderation_request_denied_message(review_id)
+        } else if session_id.is_none() {
+            meta.capture_error_class("moderation_content_blocked");
+            crate::moderation::moderation_content_blocked_message(review_id)
         } else {
+            meta.mark_session_blocked();
             crate::moderation::moderation_blocked_message(review_id)
-        }
+        };
+        super::usage_meta::capture_error_message(meta, &message);
+        message
     }
 }
 
@@ -710,6 +721,10 @@ fn diagnostics_json(
     decision: &ContentDecision,
     latency_ms: u64,
 ) -> Value {
+    let scope = match decision.block_scope() {
+        Some("session") if candidate.content_scoped() => Some("content"),
+        scope => scope,
+    };
     json!({
         "content_review": {
             "matched": true,
@@ -722,7 +737,7 @@ fn diagnostics_json(
             "matched_contexts": evidence.contexts,
             "review_id": candidate.review_id,
             "review_model": decision.route.model,
-            "review_block_scope": decision.block_scope(),
+            "review_block_scope": scope,
             "review_usage_event_id": decision.route.usage_event_id,
             "review_pool": decision.route.pool,
             "review_attempted": true,

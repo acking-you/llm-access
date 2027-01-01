@@ -58,6 +58,7 @@ mod kiro_account;
 mod kiro_claude_history;
 mod kiro_credit_usage;
 mod kiro_model;
+mod kiro_security;
 mod model_catalog;
 mod moderation;
 mod oauth;
@@ -833,6 +834,7 @@ mod tests {
     mod key_image_pruning_tests;
     mod key_low_load_tests;
     mod kiro_credit_usage_tests;
+    mod kiro_security_tests;
     mod model_catalog_tests;
     mod opencode_control_tests;
     mod protocol_alignment_tests;

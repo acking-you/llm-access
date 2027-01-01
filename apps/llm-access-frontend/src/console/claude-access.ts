@@ -38,7 +38,7 @@ type AccountRow = {
   provider: string | null;
   auth_method: string;
   enabled: boolean;
-  issue_kind: "auth_401" | "disabled" | "error" | "suspended" | null;
+  issue_kind: "reauth" | "auth_401" | "disabled" | "error" | "suspended" | null;
   issue_at_ms: number | null;
   cache_status: string;
   last_checked_at: number | null;
@@ -91,7 +91,7 @@ export const stateLabels = {
   unknown_balance: "余额未知", unhealthy: "状态异常",
 };
 export const issueLabels = {
-  suspended: "上游暂停", auth_401: "认证失败", disabled: "已禁用", error: "账号异常",
+  suspended: "上游暂停", reauth: "需重新登录", auth_401: "401 待核实", disabled: "已禁用", error: "账号异常",
 };
 export type State = keyof typeof stateLabels;
 export type Account = AccountRow & { observedAt: number; checkedAt: number | null; expiresAt: number };
@@ -238,7 +238,7 @@ export function failedRequest(request: LastRequest | null) {
     || (request.status_code ?? 0) >= 400 || (request.layer_status ?? 0) >= 400);
 }
 
-export type Activity = "everAbsent" | "recovered" | "denied" | "all" | "enabled" | "last24h" | "inFlight" | "failed" | "unseen" | "blocked" | "auth_401" | "suspended" | State;
+export type Activity = "everAbsent" | "recovered" | "denied" | "all" | "enabled" | "last24h" | "inFlight" | "failed" | "unseen" | "blocked" | "reauth" | "auth_401" | "suspended" | State;
 export type Filters = { login: string; access: Access | "all"; status: Activity; search: string };
 export const allAccounts: Filters = { login: "", access: "all", status: "all", search: "" };
 
@@ -260,6 +260,7 @@ export function matchesAccount(row: AccountView, filters: Filters) {
     case "failed": return failedRequest(row.last_request);
     case "unseen": return !row.recentAt;
     case "blocked": return row.enabled && row.state !== "ready";
+    case "reauth":
     case "auth_401":
     case "suspended": return row.issue_kind === filters.status;
     default: return row.state === filters.status;

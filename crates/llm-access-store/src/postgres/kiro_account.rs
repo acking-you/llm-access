@@ -1452,6 +1452,13 @@ impl PostgresControlRepository {
     }
 }
 impl AdminKiroAccountStore for PostgresControlRepository {
+    async fn kiro_security_brief(
+        &self,
+        filter: core_store::KiroSecurityFilter,
+    ) -> anyhow::Result<core_store::KiroSecurityBrief> {
+        self.read_kiro_security_brief(filter).await
+    }
+
     async fn list_admin_kiro_accounts(&self) -> anyhow::Result<Vec<AdminKiroAccount>> {
         let rows = self.list_kiro_admin_account_rows().await?;
         let context = self.load_kiro_admin_account_view_context().await?;

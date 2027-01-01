@@ -11,10 +11,15 @@ function SizeRecovery({ value }: { value: unknown }) {
     : detail.action === "no_history_images" ? "没有可移除的历史图片"
     : "无法进一步缩减请求";
   const count = detail.removed_images;
+  const current = detail.current_images;
+  const history = detail.history_images;
   return <p className="console-muted" aria-label="上游请求体积">
     上游拒绝了过大的请求。{detail.action === "retry" && typeof count === "number"
       && typeof detail.before_bytes === "number" && typeof detail.after_bytes === "number"
-      ? <>移除 {count} 张历史图片，保留当前轮附件，准备在原账号重试。编译后 {formatBytes(detail.before_bytes)} → {formatBytes(detail.after_bytes)}。</>
+      ? <>移除 {count} 张历史图片，保留当前轮附件，按原账号准备一次重试。编译后 {formatBytes(detail.before_bytes)} → {formatBytes(detail.after_bytes)}。
+        {typeof current === "number" && typeof history === "number" && history >= count &&
+          <>历史图片剩余 {history - count} 张，当前轮 {current} 张全部保留。</>}
+      </>
       : reason + "，未发起裁剪重试。"}
   </p>;
 }

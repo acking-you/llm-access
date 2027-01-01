@@ -16,8 +16,8 @@ use llm_access_core::{
     rpm_limiter::RpmLoadSnapshot,
     store::{
         kiro_review::is_claude, AdminKiroAccount, AdminLatestAccountUsage, KiroCatalogObservation,
-        KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories, KiroClaudeUpdate,
-        ProviderKiroRoute, ProviderRouteStore,
+        KiroCatalogOrigin, KiroClaudeAbsence, KiroClaudeDenial, KiroClaudeHistories,
+        KiroClaudeUpdate, ProviderKiroRoute, ProviderRouteStore,
     },
 };
 use serde::Serialize;
@@ -60,6 +60,7 @@ pub(super) async fn observe(
     route: &ProviderKiroRoute,
     store: &dyn ProviderRouteStore,
     catalog: &ListAvailableModelsResponse,
+    origin: KiroCatalogOrigin,
 ) {
     if catalog.models.is_empty() {
         return;
@@ -70,6 +71,7 @@ pub(super) async fn observe(
         store,
         KiroClaudeUpdate::Catalog(KiroCatalogObservation {
             at_ms: crate::provider::util::now_millis(),
+            observed_via: Some(origin),
             runtime_v1: super::pool_catalog::pack(catalog),
             model_count: listing.count,
             claude: listing.consent,
@@ -346,6 +348,7 @@ pub(crate) fn rows(
             let issue_kind =
                 match (account.disabled_reason.as_deref(), account.issue_kind.as_deref()) {
                     (Some("TEMPORARILY_SUSPENDED"), _) if account.disabled => Some("suspended"),
+                    (Some("invalid_refresh_token"), _) if account.disabled => Some("reauth"),
                     (_, Some("auth_401")) => Some("auth_401"),
                     (_, Some("disabled")) => Some("disabled"),
                     (_, Some(_)) => Some("error"),
@@ -605,7 +608,9 @@ async fn check_route(
             return Err(Outcome::Skipped);
         }
     }
-    let catalog = fetch_model_catalog(route, provider.route_store.as_ref(), &budget)
+    let origin =
+        if night.is_some() { KiroCatalogOrigin::Nightly } else { KiroCatalogOrigin::Manual };
+    let catalog = fetch_model_catalog(route, provider.route_store.as_ref(), &budget, origin)
         .await
         .map_err(catalog_failure)?;
     let now = Instant::now();

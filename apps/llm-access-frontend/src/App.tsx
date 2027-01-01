@@ -879,7 +879,7 @@ function ItemRow({
       <div className="who">
         <div className="k mono">{item.hit_key}</div>
         <div className="sub">
-          {item.matched_keyword || "—"} · {item.session_id || "derived session"}
+          {item.matched_keyword || "—"} · {item.session_id || "相同请求"}
         </div>
       </div>
       <DecisionBadge key={phase} item={item} />
@@ -1156,7 +1156,7 @@ function InspectorSheet({
               <dt>Hit</dt>
               <dd className="mono">{item.hit_key}</dd>
               <dt>Session</dt>
-              <dd className="mono">{item.session_id || "derived"}</dd>
+              <dd className="mono">{item.session_id || "无会话标识 · 仅同一 Key 的相同请求"}</dd>
               {item.rollback_note && (
                 <>
                   <dt>Rollback</dt>
@@ -2095,7 +2095,7 @@ function SessionBrowser(props: BrowserProps) {
           <div className="who">
             <div className="k mono">{s.matched_keyword || s.hit_key}</div>
             <div className="sub">
-              {s.session_id || "derived"} · {fullDate(s.banned_at_ms)}
+              {s.session_id || "相同请求"} · {fullDate(s.banned_at_ms)}
             </div>
           </div>
           <div className="sess-badges">
@@ -2154,7 +2154,7 @@ function GroupBrowser(props: BrowserProps) {
       renderRow={(g) => (
         <>
           <div className="who">
-            <div className="k mono">{g.matched_keyword || g.session_id || "derived"}</div>
+            <div className="k mono">{g.matched_keyword || g.session_id || "相同请求"}</div>
             <div className="sub">
               {g.member_count > 1 ? `${g.member_count} sessions` : "1 session"} ·{" "}
               {fullDate(g.latest_banned_at_ms)}
@@ -2433,7 +2433,7 @@ function GroupDetail({
                     className={`member ${selected?.id === m.id ? "sel" : ""}`}
                     onClick={() => setSelectedId(m.id)}
                   >
-                    <span className="mono ellip">{m.session_id || m.hit_key}</span>
+                    <span className="mono ellip">{m.session_id || "相同请求 · " + m.hit_key.slice(0, 12)}</span>
                     <span className="member-meta">
                       <StatusPill status={m.status} />
                       {fullDate(m.banned_at_ms)}
@@ -2614,7 +2614,7 @@ function SessionDetail({
         <dt>Key</dt>
         <dd className="mono">{session.key_name || "—"}</dd>
         <dt>Session</dt>
-        <dd className="mono">{session.session_id || "derived"}</dd>
+        <dd className="mono">{session.session_id || "无会话标识 · 仅同一 Key 的相同请求"}</dd>
         <dt>Banned</dt>
         <dd>{fullDate(session.banned_at_ms)}</dd>
         {session.reviewed_at_ms && (

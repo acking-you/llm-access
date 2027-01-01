@@ -79,7 +79,8 @@ impl Peers {
                     return Json(json!({"configuration":{feature:if responses {"create_response"} else {"disabled"}}})).into_response();
                 }
                 let headers = request.headers().clone();
-                let bytes=to_bytes(request.into_body(), 1024*1024).await.expect("body");
+                let cap = if matches!(verdict, Verdict::SizeOnce) { 10 * 1024 * 1024 } else { 1024 * 1024 };
+                let bytes=to_bytes(request.into_body(), cap).await.expect("body");
                 let body: Value=serde_json::from_slice(&bytes).expect("json");
                 let model=body.pointer("/conversationState/currentMessage/userInputMessage/modelId").unwrap_or(&body["model"]).as_str().expect("model");
                 calls.lock().expect("calls").push(model.to_owned());

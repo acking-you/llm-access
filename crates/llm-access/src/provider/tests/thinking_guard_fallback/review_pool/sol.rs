@@ -2,6 +2,7 @@
 //! peers. The private review key and the original inference key are distinct.
 use super::*;
 mod restart;
+mod size;
 
 #[derive(Debug, Clone, Copy)]
 enum Entry {

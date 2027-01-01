@@ -105,6 +105,17 @@ later recovery. The dashboard omits identity digests and private route data.
 The [runtime switches](operations.md#optional-kiro-services) are process
 configuration, independent of browser lifetime.
 
+Migration 0133 records changes on accepted writes to the catalog history,
+account and balance tables. Triggers run in the writer's transaction.
+The private `GET /admin/kiro-gateway/security-brief` reads only the ledger
+and migration time. The optional `day=YYYY-MM-DD` selects a Beijing calendar
+day. The response includes distinct accounts and total changes per category
+for seven days ending on that date, and newest-first events for the selected
+day. A null category is the total across categories. Pass `kind` to filter
+events and keep the original `through_id` when paging with `offset` and
+`limit` (maximum 100). The endpoint returns no credentials, free-form
+errors, requests or internal digests. Opening it causes no upstream calls.
+
 `GET /admin/llm-gateway/review-keys` returns the selected Kiro reviewer.
 Use `provider=kiro` or `provider=opencode` to list eligible choices with
 `q`, `id` and `offset`. Pages contain only IDs, names and the optional

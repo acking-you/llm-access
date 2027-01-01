@@ -49,6 +49,11 @@ const peer = createServer(async (req, res) => {
   if (path.startsWith("/admin/kiro-gateway/claude-access")) {
     result = board.respond(new URL(req.url, "http://localhost"), body);
   }
+  if (path === "/admin/kiro-gateway/security-brief") {
+    const start = Date.parse(new URL(req.url, "http://localhost").searchParams.get("day") + "T00:00:00+08:00");
+    result = { tracking_since_ms: start, day_start_ms: start, through_id: 0, counts: [],
+      total: 0, offset: 0, limit: 12, events: [] };
+  }
   if (path.endsWith("/llm-gateway/usage")) {
     const name = new URL(req.url, "http://localhost").searchParams.get("account_name");
     if (name) result = board.usage(name);

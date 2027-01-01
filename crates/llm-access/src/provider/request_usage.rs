@@ -571,6 +571,16 @@ pub(super) fn current_id() -> Option<String> {
     CURRENT.try_with(|c| c.id.clone()).ok()
 }
 
+/// Preserve exact retry identity even when two inputs become identical after
+/// instruction rewriting, image pruning or Responses conversion. This is a
+/// shared Bytes handle, never forwarded to a reviewer or copied into a log.
+pub(super) fn original_for_moderation() -> Option<Bytes> {
+    CURRENT
+        .try_with(|context| context.instruction_normalization.get()?.0.clone())
+        .ok()
+        .flatten()
+}
+
 /// A request-scoped recorder now owns every terminal path, including drop.
 pub(super) fn claim_recording() {
     let _ = CURRENT.try_with(|context| context.recorded.store(true, Ordering::Release));

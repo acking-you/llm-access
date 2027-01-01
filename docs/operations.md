@@ -72,6 +72,18 @@ when needed. A rejected model has a separate three-minute cooldown. Manual
 verification is bounded and can update the directory sooner. Only finished
 nonempty catalogs count toward the first observed absence.
 
+The API runs PostgreSQL migration 0133 during startup. The additive migration
+uses a two-second lock timeout. Leave the old binary and the event ledger in
+place if a cutover needs to roll back. Validate `tracking_since_ms` on the
+private security brief after startup. Pre-existing authentication issues
+seed the baseline and do not add incidents on installation day. Old catalog
+snapshots remain available for the first comparison. Each change belongs to
+an account and is removed with that account. There is no new polling job.
+Only a rejected refresh credential marks a new re-login requirement. A 401
+without this evidence and a provider suspension have distinct labels.
+An operator can confirm a recovery through a later successful refresh or
+authenticated balance check. Manual enablement alone does not confirm it.
+
 Kiro dispatch treats the configured credit reserve as a hard floor, including
 when the last account runs out. A `ready` balance lookup can still report zero.
 Reviews and Sol require a known balance above the floor. Ordinary traffic can

@@ -68,29 +68,43 @@ fn exact_rejection(bytes: &[u8]) -> bool {
         )
 }
 
-fn history_bytes(c: &Conversation) -> usize {
-    fn image_bytes(m: &Media) -> usize {
-        match m {
-            Media::Image(i) => i.source.bytes.len(),
-            Media::Document(_) => 0,
-        }
-    }
-    c.history
-        .iter()
-        .filter_map(|turn| match turn {
-            Turn::User(parts) => Some(parts),
-            Turn::Assistant(_) => None,
-        })
-        .flatten()
-        .map(|part| match part {
-            UserPart::Media(m) => image_bytes(m),
-            UserPart::Output(o) => o.media.iter().map(image_bytes).sum(),
-            UserPart::Text(_) => 0,
-        })
-        .sum()
+#[derive(Default)]
+struct Images {
+    count: usize,
+    encoded_bytes: usize,
 }
 
-/// One bisection of the historical image payload, oldest first. Keep the
+fn images<'a>(parts: impl IntoIterator<Item = &'a UserPart>) -> Images {
+    let mut totals = Images::default();
+    for part in parts {
+        let attachments: &[Media] = match part {
+            UserPart::Media(m) => std::slice::from_ref(m),
+            UserPart::Output(o) => &o.media,
+            UserPart::Text(_) => continue,
+        };
+        for media in attachments {
+            if let Media::Image(img) = media {
+                totals.count += 1;
+                totals.encoded_bytes += img.source.bytes.len();
+            }
+        }
+    }
+    totals
+}
+
+fn historical_images(c: &Conversation) -> Images {
+    images(
+        c.history
+            .iter()
+            .filter_map(|turn| match turn {
+                Turn::User(parts) => Some(parts),
+                Turn::Assistant(_) => None,
+            })
+            .flatten(),
+    )
+}
+
+/// Trim the image payload from history only, oldest first. Keep the
 /// user's latest turn (including all parallel results) completely intact.
 fn reduce(c: &mut Conversation, mut remaining: usize) -> usize {
     let mut removed = 0;
@@ -174,11 +188,22 @@ fn prepare(
     detail: &mut serde_json::Value,
 ) -> Result<Retry, &'static str> {
     let mut plan = original.plan().clone();
-    let bytes = history_bytes(&plan.conversation);
-    if bytes == 0 {
+    let history = historical_images(&plan.conversation);
+    let current = images(&plan.conversation.current);
+    detail["history_images"] = json!(history.count);
+    detail["current_images"] = json!(current.count);
+    detail["history_image_encoded_bytes"] = json!(history.encoded_bytes);
+    detail["current_image_encoded_bytes"] = json!(current.encoded_bytes);
+    if history.encoded_bytes == 0 {
         return Err("no_history_images");
     }
-    let removed = reduce(Arc::make_mut(&mut plan.conversation), bytes.div_ceil(2));
+    // We only get one retry. Halving just the old images barely changes the
+    // payload when the latest parallel tool results dominate it. Aim for
+    // half the combined image bytes without touching any current results.
+    let target = (history.encoded_bytes + current.encoded_bytes)
+        .div_ceil(2)
+        .min(history.encoded_bytes);
+    let removed = reduce(Arc::make_mut(&mut plan.conversation), target);
     let state =
         generate::project(&plan.conversation, plan.system_field, plan.thinking_prefix.as_deref());
     let system = plan
@@ -269,7 +294,8 @@ mod tests {
             current: vec![result("pending-1"), result("pending-2")],
             ..Default::default()
         };
-        assert_eq!(history_bytes(&c), 22);
+        assert_eq!(historical_images(&c).encoded_bytes, 22);
+        assert_eq!(images(&c.current).encoded_bytes, 8);
         assert_eq!(reduce(&mut c, 11), 2);
         let Turn::User(history) = &c.history[0] else { panic!() };
         assert!(matches!(&history[0], UserPart::Text(t) if t==OMITTED));
@@ -277,7 +303,7 @@ mod tests {
         assert_eq!(o.id, "old");
         assert!(o.failed && o.text.starts_with("tool response") && o.text.ends_with(OMITTED));
         assert!(matches!(o.media.as_slice(), [Media::Document(_)]));
-        assert_eq!(history_bytes(&c), 10);
+        assert_eq!(historical_images(&c).encoded_bytes, 10);
         for (i, v) in c.current.iter().enumerate() {
             let UserPart::Output(o) = v else { panic!() };
             assert_eq!(o.id, format!("pending-{}", i + 1));

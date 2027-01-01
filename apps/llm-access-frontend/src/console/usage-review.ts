@@ -67,6 +67,11 @@ function contentCheck(source: JsonObject): Check | null {
   const decision = object(source.content_review);
   const review = value(scan.review_id) || value(decision.review_id);
   const base = { model: "", review, reused: false, scanMs: ms(scan.keyword_scan_ms) };
+  if (scan.state === "existing_ban" && scan.identity_scope === "content") return {
+    ...base, label: "相同请求 · 沿用拦截", tone: "danger",
+    note: scan.review_confirmed === true ? "同一 Key 的相同报文已由模型确认，本次未重审，未封禁会话"
+      : "相同报文已有拦截记录，缺少模型确认标记，本次未重审",
+  };
   if (scan.state === "existing_ban") return {
     ...base, label: "沿用已有封禁", tone: "danger",
     note: scan.review_confirmed === true ? "此前已由模型确认，本次未重审" : "历史记录缺少模型确认标记，本次未重审",
@@ -103,6 +108,10 @@ function contentCheck(source: JsonObject): Check | null {
   };
   if (action === "block" && decision.review_block_scope === "request") return {
     ...known, label: "仅拦截本次请求", note: "判定存在疑点或缺少明确的违规操作，未新增会话封禁", tone: "warning",
+  };
+  if (action === "block" && decision.review_block_scope === "content") return {
+    ...known, label: "模型拦截 · 相同请求", tone: "danger",
+    note: "无稳定会话标识，拦截仅适用于同一 Key 的相同报文。内容变化后重新筛查",
   };
   if (action === "block" && decision.review_block_scope === "session") return {
     ...known, label: "模型拦截 · 会话封禁", note: "审核模型明确拒绝并认定存在具体违规操作", tone: "danger",

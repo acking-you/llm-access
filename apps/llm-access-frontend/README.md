@@ -91,6 +91,16 @@ Usage. The dashboard covers disabled accounts and accounts outside the review
 pool. Active means enabled. Readiness also considers the credit floor,
 concurrency, pacing, RPM and cooldowns. Individual keys may impose more limits.
 
+**每日安全简报** shows new credential failures, authentication recoveries
+and changes in Claude access for a Beijing date. The top action row always
+filters the current inventory. The date selector controls the daily counts,
+seven-day chart and event rows. Choose a category to see the previous and
+current states, detection times and source. Select an account to inspect
+its current snapshot. First observations without Claude, consent restrictions,
+401 warnings and provider suspensions appear separately. The starting time
+marks the first partial day. Days before collection have no statistics.
+The view never reauthenticates an account or runs a scheduled check itself.
+
 The default view shows the latest confirmed directory for each eligible
 account. Switch to the last 24 hours to exclude older observations.
 A complete, nonempty directory with no Claude entry establishes absence.

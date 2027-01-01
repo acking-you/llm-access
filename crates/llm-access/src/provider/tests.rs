@@ -8157,6 +8157,20 @@ async fn kiro_preferred_anthropic_mode_falls_back_on_unsupported_kiro_model() {
     assert_eq!(*anthropic_request_count, 1);
 }
 
+#[test]
+fn only_stable_session_evidence_scopes_kiro_bans_to_a_conversation() {
+    use super::kiro_model::{kiro_moderation_session_id, resolve_kiro_request_session};
+    let mut headers = HeaderMap::new();
+    let generated = resolve_kiro_request_session(&headers, None);
+    assert_eq!(kiro_moderation_session_id(&generated), None);
+    headers.insert("x-kiro-root-conversation-id", header::HeaderValue::from_static("parent"));
+    let root = resolve_kiro_request_session(&headers, None);
+    assert_eq!(kiro_moderation_session_id(&root), Some("parent"));
+    headers.insert("x-kiro-conversation-id", header::HeaderValue::from_static("task"));
+    let explicit = resolve_kiro_request_session(&headers, None);
+    assert_eq!(kiro_moderation_session_id(&explicit), Some("task"));
+}
+
 async fn native_content_reviewer() -> Arc<AtomicUsize> {
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
     let captured = Arc::new(AtomicUsize::new(0));
@@ -8193,11 +8207,16 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
+    for mode in ["kiro_before_anthropic", "preferred_before_kiro"] {
+        check_anonymous_kiro_retries(mode).await;
+    }
+}
+
+async fn check_anonymous_kiro_retries(mode: &str) {
     let review_captured = native_content_reviewer().await;
 
     let anthropic_captured = Arc::new(CapturedAnthropicUpstream::default());
     let anthropic_base_url = spawn_fake_anthropic_upstream(anthropic_captured.clone()).await;
-    let mode = "kiro_before_anthropic";
     let route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
         kiro_route: static_kiro_route(),
         anthropic_pool_mode: mode.to_string(),
@@ -8222,7 +8241,7 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
     let gate = crate::moderation::ModerationGate::new(store.clone());
     gate.reload().await.expect("load moderation gate");
     let mut state = super::ProviderState::new_with_config_store(
-        store,
+        store.clone(),
         route_store,
         Arc::new(StaticAdminConfigStore {
             config: AdminRuntimeConfig {
@@ -8236,12 +8255,14 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
         key: test_review_admin_key().await,
     }));
 
-    let response = super::provider_entry(
+    let send = |request_id: &'static str| {
+        super::provider_entry(
         state.clone(),
         Request::builder()
             .method("POST")
             .uri("/api/kiro-gateway/v1/messages")
             .header("x-api-key", "valid-secret")
+            .header("x-request-id", request_id)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{
@@ -8253,18 +8274,63 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
             ))
             .expect("request"),
     )
-    .await;
+    };
+    let (first, second, third) = tokio::join!(send("one"), send("two"), send("three"));
+    let last = send("four").await;
     std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
     std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
     assert_eq!(review_captured.load(Ordering::SeqCst), 1);
     super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
 
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let review_id = {
+        let records = store.moderation_records.lock().expect("records");
+        assert_eq!(records.len(), 1, "{mode}");
+        assert!(records[0].session_id.is_empty());
+        assert!(records[0].review_confirmed);
+        records[0].hit_key.clone()
+    };
+    for response in [first, second, third, last] {
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{mode}");
+        let body = to_bytes(response.into_body(), 8192)
+            .await
+            .expect("rejection");
+        let message = std::str::from_utf8(&body).expect("json");
+        assert!(message.contains("No session was banned"), "{message}");
+        assert!(message.contains(&review_id));
+    }
+    wait_for_usage_event_count(&store, 5).await;
+    let events = store.usage_events.lock().expect("usage events");
+    let mut reviewed = 0;
+    let mut repeated = 0;
+    for event in events.iter().filter(|e| e.status_code == 403) {
+        assert!(!event.session_blocked);
+        assert_eq!(event.error_class.as_deref(), Some("moderation_content_blocked"));
+        let trace: serde_json::Value = serde_json::from_str(
+            event
+                .routing_diagnostics_json
+                .as_deref()
+                .expect("diagnostics"),
+        )
+        .expect("json");
+        let scan = &trace["content_screening"];
+        assert_eq!(scan["review_id"], review_id);
+        assert_eq!(scan["identity_scope"], "content");
+        if scan["state"] == "existing_ban" {
+            assert_eq!(scan["review_confirmed"], true);
+            assert!(trace.get("content_review").is_none());
+            repeated += 1;
+        } else {
+            assert_eq!(trace["content_review"]["review_block_scope"], "content");
+            reviewed += 1;
+        }
+    }
+    assert_eq!((reviewed, repeated), (1, 3), "{mode}");
     let anthropic_request_count = anthropic_captured
         .request_count
         .lock()
         .expect("anthropic requests");
     assert_eq!(*anthropic_request_count, 0);
+    // Only the first request starts a real upstream review.
     assert_eq!(state.request_activity.snapshot(None).rpm, 1);
     assert_eq!(state.request_activity.snapshot(None).in_flight, 0);
 }

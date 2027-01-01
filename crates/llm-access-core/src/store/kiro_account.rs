@@ -17,11 +17,26 @@ pub struct KiroClaudeAbsence {
     pub source: String,
 }
 
+/// Which operation actually read all pages of the directory.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KiroCatalogOrigin {
+    /// On-demand discovery during a request.
+    Request,
+    /// Once-per-night staggered inventory pass.
+    Nightly,
+    /// Explicit operator refresh or model sync.
+    Manual,
+}
+
 /// Latest complete nonempty directory, including model IDs and Claude consent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KiroCatalogObservation {
     /// Unix milliseconds when the final page arrived.
     pub at_ms: i64,
+    /// Historical records from before collection have no known origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_via: Option<KiroCatalogOrigin>,
     /// Number of models across all pages.
     pub model_count: usize,
     /// Exact model IDs used for key-scoped listing after an API restart.

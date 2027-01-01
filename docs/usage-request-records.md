@@ -123,9 +123,12 @@ differ from this value.
 
 When Kiro Responses returns an explicit pre-generation validation error for
 an oversized request, `kiro_size_recovery` records the decision. Only keys
-with image pruning enabled may retry. One additional pass removes the
-oldest images accounting for at least half the historical image bytes,
-including images inside completed tool results. This pass leaves the
+with image pruning enabled may retry. The projected wire request counts
+images in `history_images` and `current_images`. Their encoded sizes are
+`history_image_encoded_bytes` and `current_image_encoded_bytes`, including
+images inside tool results. One additional pass removes the oldest history
+images until half the combined encoded bytes have been removed or only
+current images remain. This pass leaves the
 current user turn, result IDs, error flags, text and documents intact.
 It runs on the provider copy and regenerates the token estimate and cache
 projection. The same account, RPM, retry budget and deadline still apply.
@@ -135,6 +138,21 @@ is allowed or the smaller plan gets the same rejection, the size failure
 is reported as HTTP 413. An ordinary 400, a named parameter error, a
 usage receipt or a failure inside an accepted stream cannot authorize this
 recovery.
+
+### Kiro content decisions without a session
+
+When a Kiro request lacks a stable session, the gateway uses the provider,
+key ID and a digest of the original request bytes to identify an exact retry.
+The random routing ID remains available for routing. On a keyword match,
+`content_screening.identity_scope=content` identifies this case. A confirmed
+block uses `content_review.review_block_scope=content` and a terminal 403 has
+error class `moderation_content_blocked`. It leaves `session_blocked` false.
+Repeated blocked requests each have their own Usage ID and reference the same
+review ID via `content_screening.state=existing_ban`. The gateway serializes
+review of identical anonymous matches within its process and checks durable
+decisions again after waiting. Earlier approvals, failed reviews and one-off
+request denials never grant approval to another request. Explicit client
+sessions and verified conversation anchors retain their session scope.
 
 ## Client harnesses
 

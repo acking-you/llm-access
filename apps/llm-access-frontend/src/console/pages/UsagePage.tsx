@@ -620,6 +620,7 @@ function reviewActionLabel(review: ReviewPresentation): string {
       switch (review.record.data.review_block_scope) {
         case "node": return "跳过本次回退节点";
         case "request": return "拦截本次请求，未封禁会话";
+        case "content": return "拦截同一 Key 的相同报文，未封禁会话";
         case "session": return "拦截请求并记录会话封禁";
         default: return "拦截请求";
       }

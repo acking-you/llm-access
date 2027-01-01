@@ -457,6 +457,16 @@ pub fn kiro_affinity_session_id(resolved_session: &ResolvedConversationId) -> Op
     let session_id = resolved_session.root_conversation_id.as_str();
     (!session_id.is_empty()).then_some(session_id)
 }
+
+/// A per-request routing ID cannot identify a repeat moderation hit. Preserve
+/// a real root when the client supplied only that, and exact history anchors.
+pub(super) fn kiro_moderation_session_id(session: &ResolvedConversationId) -> Option<&str> {
+    if matches!(session.session_tracking.source, SessionIdSource::GeneratedFallback(_)) {
+        return kiro_affinity_session_id(session).filter(|root| *root != session.conversation_id);
+    }
+    Some(&session.conversation_id)
+}
+
 pub(super) fn cache_policy_for_route(route: &ProviderKiroRoute) -> anyhow::Result<KiroCachePolicy> {
     let policy = if route.cache_policy_json.trim().is_empty() {
         default_kiro_cache_policy()

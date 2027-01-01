@@ -15,12 +15,12 @@ use serde_json::{json, Value};
 use super::{
     kiro_protocol::normalized_kiro_messages_path,
     limiter::{kiro_key_limit_response, try_acquire_key_permit},
-    usage_meta::{capture_error_message, merge_routing_diagnostics_json},
+    usage_meta::merge_routing_diagnostics_json,
     ProviderDispatchDeps, ProviderUsageMetadata,
 };
 use crate::moderation::{
-    moderation_blocked_message, moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
-    ModerationScreening, MODERATION_PROVIDER_KIRO,
+    moderation_text_for_kiro, screen_key_moderation, ModerationRequest, ModerationScreening,
+    MODERATION_PROVIDER_KIRO,
 };
 
 const MAX_BYTES: usize = 8192;
@@ -157,13 +157,14 @@ impl Probe {
             headers,
             self.payload.metadata.as_ref(),
         );
+        let session_id = super::kiro_model::kiro_moderation_session_id(&session);
         let screening = screen_key_moderation(
             true,
             &deps.moderation_gate,
             ModerationRequest {
                 provider: MODERATION_PROVIDER_KIRO,
                 key,
-                session_id: Some(&session.conversation_id),
+                session_id,
                 endpoint,
                 model: &self.payload.model,
                 headers,
@@ -174,13 +175,13 @@ impl Probe {
         );
         super::usage_meta::merge_routing_diagnostics_json(
             &mut meta,
-            &screening.audit(true, &deps.moderation_gate).to_string(),
+            &screening.kiro_audit(true, &deps.moderation_gate, session_id).to_string(),
         );
         let denied = match screening {
             ModerationScreening::Allow | ModerationScreening::Clear(_) => None,
             ModerationScreening::ExistingBlock {
                 review_id,
-            } => Some(moderation_blocked_message(&review_id)),
+            } => Some(review_id),
             ModerationScreening::Review(_) => return None,
         };
         let _permit = match try_acquire_key_permit(
@@ -195,9 +196,9 @@ impl Probe {
         let stream = self.payload.stream;
         let model = self.payload.model;
         meta.last_message_content = Some(self.prompt.into());
-        let response = if let Some(reason) = denied {
-            meta.mark_session_blocked();
-            capture_error_message(&mut meta, &reason);
+        let response = if let Some(review_id) = denied {
+            let reason = super::content_review::ModerationBlockSource::ExistingBan
+                .capture_rejection(&review_id, session_id, &mut meta);
             super::kiro_error::kiro_json_error(StatusCode::FORBIDDEN, "permission_error", &reason)
         } else {
             super::kiro_claude_auto::local_text_response(

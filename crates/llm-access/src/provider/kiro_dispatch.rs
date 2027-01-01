@@ -112,7 +112,7 @@ use super::{
 use crate::{
     kiro_refresh,
     moderation::{
-        moderation_text_for_kiro, screen_key_moderation, ModerationRequest,
+        moderation_text_for_kiro, screen_kiro_moderation, ModerationRequest,
         MODERATION_PROVIDER_KIRO,
     },
 };
@@ -1091,30 +1091,31 @@ async fn dispatch_kiro_inner(
         metadata.kiro_conversation_id = Some(resolved_session.conversation_id.clone());
         metadata.kiro_root_conversation_id = Some(resolved_session.root_conversation_id.clone());
     }
-    let moderation_session_id = resolved_session.conversation_id.clone();
+    let moderation_session_id = super::kiro_model::kiro_moderation_session_id(&resolved_session);
     let affinity_session_id = kiro_affinity_session_id(&resolved_session).map(str::to_string);
     // Route-selected flow:
     //   authenticated key -> Kiro route -> per-key moderation switch
     //                                \-> global keyword/session gate
     // The switch stays on the route; the global gate keeps only keyword/session
     // snapshot state.
-    let moderation_screening = screen_key_moderation(
+    let moderation_screening = screen_kiro_moderation(
         key_policy.moderation_enabled,
         &moderation_gate,
         ModerationRequest {
             provider: MODERATION_PROVIDER_KIRO,
             key: &key,
-            session_id: Some(&moderation_session_id),
+            session_id: moderation_session_id,
             endpoint: public_path,
             model: &effective_model,
             headers: &request_headers,
             body: &body,
             client_ip: &usage_meta.client_ip,
         },
+        super::request_usage::original_for_moderation().as_deref(),
         || moderation_text_for_kiro(&payload),
-    );
+    ).await;
     if !moderation_fallback_hop {
-        let audit = moderation_screening.audit(key_policy.moderation_enabled, &moderation_gate);
+        let audit = moderation_screening.kiro_audit(key_policy.moderation_enabled, &moderation_gate, moderation_session_id);
         merge_routing_diagnostics_json(&mut usage_meta, &audit.to_string());
     }
     let liftgate = automatic
@@ -1165,12 +1166,8 @@ async fn dispatch_kiro_inner(
             if let Some(diagnostics) = diagnostics.as_ref() {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             }
-            let message = source.message(&review_id);
+            let message = source.capture_rejection(&review_id, moderation_session_id, &mut usage_meta);
             capture_client_request_body_json(&mut usage_meta, &body);
-            capture_error_message(&mut usage_meta, &message);
-            if source != super::content_review::ModerationBlockSource::RequestOnly {
-                usage_meta.mark_session_blocked();
-            }
             record_kiro_preflight_failure(KiroPreflightFailureRecord {
                 control_store: control_store.as_ref(),
                 key: &key,

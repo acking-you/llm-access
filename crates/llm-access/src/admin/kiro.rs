@@ -264,6 +264,60 @@ pub(crate) async fn delete_admin_kiro_account_group(
 }
 
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SecurityBriefQuery {
+    day: Option<chrono::NaiveDate>,
+    kind: Option<core_store::KiroSecurityKind>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    through_id: Option<i64>,
+}
+
+/// One calendar day in the same time zone as the nightly inventory job.
+/// Never fetch a directory or refresh a token to render this page.
+pub(crate) async fn kiro_security_brief(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    Query(query): Query<SecurityBriefQuery>,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    const ZONE: i64 = 8 * 3_600_000;
+    const DAY: i64 = 86_400_000;
+    let today = (now_ms() + ZONE).div_euclid(DAY) * DAY - ZONE;
+    let day_start_ms = query.day.map_or(today, |day| {
+        day.and_time(chrono::NaiveTime::MIN)
+            .and_utc()
+            .timestamp_millis()
+            - ZONE
+    });
+    if !(6 * DAY..=today).contains(&day_start_ms)
+        || query.through_id.is_some_and(|id| id < 0)
+        || query.offset.unwrap_or_default() > 1_000_000
+    {
+        return bad_request("Invalid Kiro security day or page").into_response();
+    }
+    let filter = core_store::KiroSecurityFilter {
+        day_start_ms,
+        kind: query.kind,
+        through_id: query.through_id,
+        page: core_store::AdminPageRequest {
+            limit: query.limit.unwrap_or(25).clamp(1, 100),
+            offset: query.offset.unwrap_or_default(),
+        },
+    };
+    let result = state
+        .admin_kiro_account_store
+        .kiro_security_brief(filter)
+        .await;
+    match result {
+        Ok(page) => ([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response(),
+        Err(_) => internal_error("Kiro security history is unavailable").into_response(),
+    }
+}
+
 /// Project balances and scoped permissions without polling any upstream.
 pub(crate) async fn kiro_credit_overview(
     State(state): State<HttpState>,

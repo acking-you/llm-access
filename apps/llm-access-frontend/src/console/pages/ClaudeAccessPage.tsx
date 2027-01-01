@@ -9,6 +9,7 @@ import {
 import { type Progress, useClaudeAccess } from "../use-claude-access";
 import { AccountDetail, ago, balance, LoginIcon, requestLabel, statusLabel } from "./ClaudeAccountDetail";
 import { Distribution, groupLogins, Logins, Totals } from "./ClaudeDistribution";
+import { KiroSecurityBrief } from "./KiroSecurityBrief";
 import "./claude-access.css";
 
 const pageSize = 24;
@@ -16,7 +17,7 @@ const statusOptions: Record<Activity, string> = {
   all: "全部状态", enabled: "Active · 已启用", last24h: "24h 活跃", inFlight: "并发占用中",
   failed: "最近请求异常", unseen: "无请求记录", blocked: "已启用但未就绪",
   everAbsent: "曾发现无 Claude", recovered: "已恢复 Claude", denied: "单模型被拒绝",
-  auth_401: "认证失败", suspended: "上游暂停", ...stateLabels,
+  reauth: "需重新登录", auth_401: "401 待核实", suspended: "上游暂停", ...stateLabels,
 };
 
 function ScanResult({ progress, running, dismiss }: { progress: Progress; running: boolean; dismiss: () => void }) {
@@ -87,7 +88,7 @@ function AccountsTable({ rows, now, select, progress }: {
 }
 
 export default function ClaudeAccessPage() {
-  const { view, error, busy, read, check, stop, dismiss, progress, now } = useClaudeAccess();
+  const { view, snapshot, error, busy, read, check, stop, dismiss, progress, now } = useClaudeAccess();
   const [evidence, setEvidence] = useState<Evidence>("latest");
   const [filters, setFilters] = useState<Filters>(allAccounts);
   const [order, setOrder] = useState<Order>("access");
@@ -135,6 +136,10 @@ export default function ClaudeAccessPage() {
         <span>仅空闲时后台核验 · 请求时按需补齐</span>
       </div>
       <Totals rows={rows} filters={filters} change={change} />
+      <KiroSecurityBrief key={snapshot} rows={rows} now={now} inspect={select} showIssues={status => {
+        change({ ...allAccounts, status });
+        document.querySelector(".ka-accounts")?.scrollIntoView({ block: "start" });
+      }} />
       <div className="ka-distribution">
         <Distribution rows={rows} filters={filters} change={change} matching={matching} select={select}
           now={now} evidence={evidence} setEvidence={mode => { setEvidence(mode); setOffset(0); }} />

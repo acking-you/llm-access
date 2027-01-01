@@ -60,6 +60,11 @@ test("keyword misses and confirmed or unmarked prior bans keep distinct provenan
   assert.match(scan({ state: "clear", keyword_checked: true, matched: false }).note, /无需调用/);
   assert.match(scan({ state: "existing_ban", review_confirmed: true }).note, /此前已由模型确认/);
   assert.match(scan({ state: "existing_ban", review_confirmed: false }).note, /缺少/);
+  const duplicate = scan({ state: "existing_ban", identity_scope: "content", review_confirmed: true, review_id: "same" });
+  assert.equal(duplicate.label, "相同请求 · 沿用拦截");
+  assert.match(duplicate.note, /未重审，未封禁会话/);
+  assert.equal(duplicate.review, "same");
+  assert.equal(duplicate.model, "");
   assert.equal(scan({ state: "clear" }), undefined);
 });
 
@@ -73,7 +78,7 @@ test("a late decision replaces only its own unfinished keyword scan", () => {
   assert.equal(proof[0].tone, "success");
   assert.equal(proof[0].scanMs, 0);
   assert.equal(proof[0].reviewMs, 15);
-  for (const [scope, label] of [["request", "仅拦截本次请求"], ["session", "模型拦截 · 会话封禁"], ["node", "仅跳过当前节点"]]) {
+  for (const [scope, label] of [["request", "仅拦截本次请求"], ["session", "模型拦截 · 会话封禁"], ["content", "模型拦截 · 相同请求"], ["node", "仅跳过当前节点"]]) {
     const scoped = contentChecks({ ...root, content_review: { ...decision, review_action: "block", review_block_scope: scope } });
     assert.equal(scoped[0].label, label);
   }

@@ -3,6 +3,7 @@ import { queryString } from "./model";
 import { fetchAndReadWithLifecycle, fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS } from "../request-lifecycle";
 
 import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
+import type { SecurityBrief, SecurityQuery } from "./kiro-security";
 import type { AccessPage, CheckPage } from "./claude-access";
 import type { CreditDay, CreditOverview } from "./kiro-credits";
 import type { ChatInput, ChatKey, ChatModels, ChatUpdate } from "./chat-stream";
@@ -135,6 +136,8 @@ export const gatewayApi = {
       await readChat(response, receive);
     });
   },
+  kiroSecurityBrief: (query: SecurityQuery, signal: AbortSignal) => request<SecurityBrief>(
+    "/admin/kiro-gateway/security-brief" + queryString({ ...query, limit: 12 }), { signal }),
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
     "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
   checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{bail, Context};
-use llm_access_core::store::{ProviderKiroRoute, ProviderRouteStore};
+use llm_access_core::store::{KiroCatalogOrigin, ProviderKiroRoute, ProviderRouteStore};
 use llm_access_kiro::{
     anthropic::{
         converter::{has_thinking_tags, legacy_thinking_prefix, EffortSchemaPath},
@@ -688,7 +688,7 @@ async fn resolve_catalog(
     }
     let catalog = tokio::time::timeout(
         Duration::from_secs(30),
-        fetch_model_catalog(route, route_store, &claude_access::CatalogBudget::new(route, rpm)),
+        fetch_model_catalog(route, route_store, &claude_access::CatalogBudget::new(route, rpm), KiroCatalogOrigin::Request),
     )
     .await??;
     let mut state = entry.state.lock().expect("catalog state");
@@ -722,6 +722,7 @@ pub(crate) async fn fetch_kiro_model_catalog_for_sync(
         route,
         route_store,
         &claude_access::CatalogBudget::new(route, &provider.rpm_limiter),
+        KiroCatalogOrigin::Manual,
     )
     .await?;
     entry
@@ -1240,6 +1241,7 @@ async fn fetch_model_catalog(
     route: &ProviderKiroRoute,
     route_store: &dyn ProviderRouteStore,
     budget: &claude_access::CatalogBudget<'_>,
+    origin: KiroCatalogOrigin,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     let context = kiro_refresh::ensure_context_for_route(route, route_store, false).await?;
     let endpoint = control_plane_base_url(context.auth.effective_api_region());
@@ -1284,7 +1286,7 @@ async fn fetch_model_catalog(
         if next_token.is_none() {
             // Only a finished pagination sequence is evidence. Observe the raw
             // listing before runtime model rejection can remove entries.
-            claude_access::observe(route, route_store, &catalog).await;
+            claude_access::observe(route, route_store, &catalog, origin).await;
             return Ok(catalog);
         }
     }

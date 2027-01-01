@@ -1105,6 +1105,14 @@ pub trait AdminProxyStore: Send + Sync {
 /// Admin Kiro account management queries used by the current frontend.
 #[llm_access_erased::erased(ErasedAdminKiroAccountStore)]
 pub trait AdminKiroAccountStore: Send + Sync {
+    /// Read persisted security changes without consulting an upstream.
+    fn kiro_security_brief(
+        &self,
+        _filter: super::KiroSecurityFilter,
+    ) -> impl std::future::Future<Output = anyhow::Result<super::KiroSecurityBrief>> + Send {
+        async { anyhow::bail!("Kiro security history is unavailable") }
+    }
+
     /// List all persisted Kiro accounts with cached status information.
     fn list_admin_kiro_accounts(
         &self,

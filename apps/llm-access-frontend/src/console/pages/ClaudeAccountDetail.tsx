@@ -153,6 +153,8 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
           <div><dt>最近检查成功</dt><dd>{formatTime(row.last_success_at)}</dd></div>
           {row.issue_kind && <div><dt>已记录问题</dt><dd>{issueLabels[row.issue_kind]} {formatTime(row.issue_at_ms)}</dd></div>}
         </dl>
+        {row.issue_kind === "reauth" && <p>上游已拒绝刷新凭据。请用原登录方式重新授权，在账号管理中更新凭据，再核实认证状态。</p>}
+        {row.issue_kind === "auth_401" && <p>上游返回 401，暂未确认刷新凭据失效。请先检查该账号的登录状态。</p>}
         <p>调度快照 · {formatTime(row.observedAt)}。就绪表示已通过当前余额与负载检查，具体请求还受 Key 和模型策略限制。</p>
       </section>
     </div>

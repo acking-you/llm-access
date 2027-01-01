@@ -58,7 +58,7 @@ use super::{
     RpmLimitRejection, MAX_PROVIDER_PROXY_BODY_BYTES,
 };
 use crate::moderation::{
-    moderation_text_for_kiro, screen_key_moderation, ModerationRequest, MODERATION_PROVIDER_KIRO,
+    moderation_text_for_kiro, screen_kiro_moderation, ModerationRequest, MODERATION_PROVIDER_KIRO,
 };
 
 static DIRECT_ANTHROPIC_SCHEDULER: LazyLock<Mutex<SmoothWeightedRoundRobin>> =
@@ -461,7 +461,9 @@ async fn dispatch_anthropic_upstream_routes(
     } = prepared;
     let resolved_session =
         resolve_kiro_request_session(&replay.headers, preflight.request.metadata.as_ref());
-    let moderation_session_id = kiro_affinity_session_id(&resolved_session);
+    // Preserve the direct pool's root-level bans, excluding generated roots.
+    let moderation_session_id = super::kiro_model::kiro_moderation_session_id(&resolved_session)
+        .and_then(|_| kiro_affinity_session_id(&resolved_session));
     usage_meta = match enforce_direct_anthropic_moderation(
         DirectAnthropicModerationInput {
             route: &routes[0],
@@ -830,7 +832,7 @@ async fn enforce_direct_anthropic_moderation(
     mut usage_meta: ProviderUsageMetadata,
 ) -> DirectAnthropicModerationOutcome {
     let client_ip = extract_client_ip_from_headers(input.request_headers);
-    let screening = screen_key_moderation(
+    let screening = screen_kiro_moderation(
         input.route.moderation_enabled,
         &deps.moderation_gate,
         ModerationRequest {
@@ -843,9 +845,14 @@ async fn enforce_direct_anthropic_moderation(
             body: input.body,
             client_ip: &client_ip,
         },
+        super::request_usage::original_for_moderation().as_deref(),
         || moderation_text_for_kiro(input.payload),
+    ).await;
+    let audit = screening.kiro_audit(
+        input.route.moderation_enabled,
+        &deps.moderation_gate,
+        input.session_id,
     );
-    let audit = screening.audit(input.route.moderation_enabled, &deps.moderation_gate);
     merge_routing_diagnostics_json(&mut usage_meta, &audit.to_string());
     match apply_content_reviews(
         [screening],
@@ -937,7 +944,17 @@ async fn enforce_direct_anthropic_moderation(
             if let Some(diagnostics) = diagnostics {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             }
-            let message = source.message(&review_id);
+            let message = source.capture_rejection(&review_id, input.session_id, &mut usage_meta);
+            if let Err(error) = record_kiro_selection_failure(KiroSelectionFailureRecord {
+                control_store: deps.control_store.as_ref(),
+                key: input.key,
+                endpoint: input.endpoint,
+                model: Some(input.model),
+                status: StatusCode::FORBIDDEN,
+                meta: &usage_meta,
+            }).await {
+                tracing::warn!(%error, "failed to record direct Anthropic moderation block");
+            }
             DirectAnthropicModerationOutcome::Handled(kiro_json_error(
                 StatusCode::FORBIDDEN,
                 "permission_error",

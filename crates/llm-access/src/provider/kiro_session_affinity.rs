@@ -7,7 +7,7 @@ mod store;
 use std::{
     collections::HashMap,
     num::NonZeroUsize,
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -57,7 +57,7 @@ struct Record {
 #[derive(Debug)]
 pub(crate) struct KiroSessionAffinity {
     records: Mutex<LruCache<String, Record>>,
-    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    locks: crate::keyed_locks::KeyedLocks,
     backend: OnceLock<store::Store>,
     ttl: Duration,
 }
@@ -82,7 +82,7 @@ impl KiroSessionAffinity {
             records: Mutex::new(LruCache::new(
                 NonZeroUsize::new(capacity.max(1)).expect("positive affinity capacity"),
             )),
-            locks: Mutex::new(HashMap::new()),
+            locks: crate::keyed_locks::KeyedLocks::default(),
             backend: OnceLock::new(),
             ttl,
         }
@@ -107,18 +107,7 @@ impl KiroSessionAffinity {
     }
 
     pub(super) async fn lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = {
-            let mut locks = self.locks.lock().expect("affinity locks");
-            if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
-                lock
-            } else {
-                locks.retain(|_, lock| lock.strong_count() > 0);
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
-                locks.insert(key.to_string(), Arc::downgrade(&lock));
-                lock
-            }
-        };
-        lock.lock_owned().await
+        self.locks.lock(key).await
     }
 
     fn local_get(&self, key: &str) -> Option<String> {
@@ -327,6 +316,8 @@ impl KiroSessionAffinity {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[tokio::test]
