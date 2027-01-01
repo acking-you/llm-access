@@ -245,7 +245,7 @@ impl GrokProvider {
             }
         }
         let first = client
-            .post_bytes_with_headers(&credential.access_token, body, extra_headers)
+            .post_admitted(&credential.access_token, body, extra_headers, selection.lease.as_ref())
             .await;
         let error = match first {
             Ok(response) => {
@@ -276,7 +276,7 @@ impl GrokProvider {
             monitor.same_account_retry(&ctx.req_id, "oauth_401_refresh");
         }
         let response = client
-            .post_bytes_with_headers(&refreshed.access_token, body, extra_headers)
+            .post_admitted(&refreshed.access_token, body, extra_headers, selection.lease.as_ref())
             .await?;
         if let Some(monitor) = ctx.monitor.as_ref() {
             monitor.upstream_headers_received(&ctx.req_id);

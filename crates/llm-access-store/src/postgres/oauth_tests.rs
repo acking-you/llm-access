@@ -99,6 +99,57 @@ fn account_for_login(name: String, credential: &OAuthCredential) -> NewManagedAc
 }
 
 #[tokio::test]
+async fn grok_policy_updates_are_scoped_atomic_and_do_not_change_credentials() {
+    let _guard = super::super::tests::test_db_guard().await;
+    let Some(repo) = repository().await else { return };
+    for provider in [OAuthProvider::Cursor, OAuthProvider::Grok] {
+        let (name, id, original) = seed(&repo, provider).await;
+        let (a, b) = tokio::join!(
+            repo.update_grok_policy(&name, 1, Some(7), None, 1),
+            repo.update_grok_policy(&name, 1, Some(10), None, 1),
+        );
+        let grok = provider == OAuthProvider::Grok;
+        assert_eq!(
+            usize::from(a.expect("first")) + usize::from(b.expect("second")),
+            usize::from(grok)
+        );
+        let after = repo
+            .get_managed_account(&name)
+            .await
+            .expect("query")
+            .expect("exists");
+        assert_eq!(after.status, "active");
+        if grok {
+            assert!(matches!(after.request_rpm_limit, 7 | 10));
+            assert!(after.updated_at_ms > 1);
+            assert!(!repo
+                .update_grok_policy(&name, 1, Some(9), None, 3)
+                .await
+                .expect("stale"));
+            assert!(repo
+                .update_grok_policy(&name, after.updated_at_ms, None, Some("disabled"), 3)
+                .await
+                .expect("disable"));
+            let disabled = repo
+                .get_managed_account(&name)
+                .await
+                .expect("query")
+                .expect("exists");
+            assert_eq!(disabled.status, "disabled");
+            assert_eq!(disabled.request_rpm_limit, after.request_rpm_limit);
+        } else {
+            assert_eq!(after.request_rpm_limit, 17);
+        }
+        let auth = repo.oauth_credential(&id).await.expect("credential");
+        assert_eq!(
+            serde_json::from_str::<Value>(&auth.auth_json).expect("new"),
+            serde_json::from_str::<Value>(&original).expect("old")
+        );
+        clean(&repo, &name, &[id]).await;
+    }
+}
+
+#[tokio::test]
 async fn unbound_oauth_account_creation_keeps_id_and_serializes_competing_bindings() {
     let _guard = super::super::tests::test_db_guard().await;
     let Some(repo) = repository().await else {

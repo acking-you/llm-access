@@ -23,7 +23,25 @@ use crate::{
     },
 };
 
-struct Pool;
+struct Meter {
+    calls: AtomicUsize,
+    limit: usize,
+}
+
+impl ManagedRequestLease for Meter {
+    fn begin_upstream(&self) -> Result<(), ManagedAccountPoolError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) >= self.limit {
+            return Err(ManagedAccountPoolError {
+                status: 429,
+                message: "local RPM exhausted".into(),
+                retry_after_secs: Some(60),
+            });
+        }
+        Ok(())
+    }
+}
+
+struct Pool(Option<Arc<Meter>>);
 
 
 impl llm_access_managed_protocol::provider::NativeManagedAccountPool for Pool {
@@ -54,18 +72,33 @@ impl llm_access_managed_protocol::provider::NativeManagedAccountPool for Pool {
         &self,
         _: &str,
     ) -> Result<Arc<dyn ManagedRequestLease>, ManagedAccountPoolError> {
-        Ok(Arc::new(()))
+        match &self.0 {
+            Some(meter) => Ok(meter.clone()),
+            None => Ok(Arc::new(())),
+        }
     }
     async fn refresh(
         &self,
-        _: &str,
-        _: &str,
+        name: &str,
+        token: &str,
     ) -> Result<Option<ManagedCredential>, ManagedAccountPoolError> {
-        panic!("unexpected credential refresh")
+        assert!(self.0.is_some(), "unexpected credential refresh");
+        assert_eq!(token, "fixture-token");
+        let mut credential = self
+            .candidates(ManagedAccountProvider::Grok)
+            .into_iter()
+            .find(|c| c.account_name == name)
+            .unwrap();
+        credential.access_token = "rotated-fixture".into();
+        Ok(Some(credential))
     }
 }
 
 fn context() -> RequestContext {
+    context_with_pool(Pool(None))
+}
+
+fn context_with_pool(pool: Pool) -> RequestContext {
     RequestContext {
         req_id: "gateway-request".into(),
         client_request_id: Some("client-request".into()),
@@ -85,7 +118,7 @@ fn context() -> RequestContext {
                     moderation_enabled: false,
                 },
                 Default::default(),
-                Arc::new(Pool),
+                Arc::new(pool),
                 Arc::new(()),
             )
             .with_model("grok-4.7", None),
@@ -400,6 +433,55 @@ async fn grok_balance_is_shared_by_responses_and_messages_before_account_admissi
         assert_eq!(calls.load(Ordering::SeqCst), (i + 1).min(2));
     }
     task.abort();
+}
+
+#[tokio::test]
+async fn rejected_oauth_replay_requires_a_second_admission_before_the_wire() {
+    use llm_access_managed_protocol::provider::NativeManagedAccountPool;
+    for limit in [1, 2] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |headers: HeaderMap| {
+                let call = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if call == 0 {
+                        assert_eq!(headers["authorization"], "Bearer fixture-token");
+                        (StatusCode::UNAUTHORIZED, Json(json!({"error":{"message":"expired"}})))
+                    } else {
+                        assert_eq!(headers["authorization"], "Bearer rotated-fixture");
+                        (StatusCode::OK, Json(json!({"id":"ok"})))
+                    }
+                }
+            }),
+        );
+        let (provider, task) = serve(app).await;
+        let meter = Arc::new(Meter {
+            calls: AtomicUsize::new(0),
+            limit,
+        });
+        let pool = Pool(Some(meter.clone()));
+        let candidate = pool.candidates(ManagedAccountProvider::Grok).remove(0);
+        let ctx = context_with_pool(pool);
+        let selected = ctx
+            .managed_context
+            .as_ref()
+            .unwrap()
+            .select_initial(candidate)
+            .unwrap();
+        let result = provider
+            .post_selected(selected, b"{}", &[], &ctx, false)
+            .await;
+        if limit == 1 {
+            assert_eq!(result.err().unwrap().status, StatusCode::TOO_MANY_REQUESTS);
+        } else {
+            assert!(result.is_ok());
+        }
+        assert_eq!(meter.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), limit);
+        task.abort();
+    }
 }
 
 #[tokio::test]

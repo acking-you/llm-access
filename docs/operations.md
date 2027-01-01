@@ -29,6 +29,24 @@
   stable, and a focused health or real gateway request succeeds. A transient
   connection refusal during restart is not the final result.
 
+## Grok Build account operations
+
+Use the [private console](../apps/llm-access-frontend/README.md#grok-build-accounts).
+Forward the Cursor gateway on remote loopback 19090 to local 19183 and the
+OAuth manager on 19194. The console proxy exposes the Grok administration
+namespace and the browser grant. These paths require the gateway admin
+credential when configured. Never expose either listener publicly.
+
+For a read-only smoke test, compare account names and limits in
+`GET /admin/cursor-gateway/grok/accounts` and
+`GET /admin/cursor-gateway/grok/activity`. The latter reports the last 60
+seconds of upstream model attempts on this process, including retries.
+In-flight work, reservations awaiting dispatch, and scheduled metadata
+reads are separate. A process restart clears this live window. Multiple
+independent gateway processes do not share a rolling window.
+Pausing or reducing a cap leaves existing upstream work intact. A pending
+attempt rechecks the live policy before sending.
+
 ## Request admission
 
 Set `LLM_ACCESS_BLOCK_UNKNOWN_HARNESS_WITH_SYSTEM=1` on the primary API and

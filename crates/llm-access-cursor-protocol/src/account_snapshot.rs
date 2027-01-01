@@ -542,16 +542,18 @@ fn grok_credit_usage_percent(config: &Value) -> anyhow::Result<Option<f64>> {
         },
         _ => {},
     }
-    let has_period = current_period_object(config).is_some()
-        || value_string(config, "billingPeriodStart").is_some()
-        || value_string(config, "billingPeriodEnd").is_some();
-    Ok(has_period.then_some(0.0))
-}
-
-fn current_period_object(config: &Value) -> Option<&Value> {
-    config
-        .get("currentPeriod")
-        .filter(|value| value.is_object())
+    // Some responses include only a period end. A valid reset timestamp
+    // is sufficient evidence of a window, but an empty object is not.
+    let period = &config["currentPeriod"];
+    let end = value_string(period, "end")
+        .or_else(|| value_string(config, "billingPeriodEnd"))
+        .and_then(|raw| raw.parse::<jiff::Timestamp>().ok());
+    let start =
+        value_string(period, "start").or_else(|| value_string(config, "billingPeriodStart"));
+    let valid = end.is_some_and(|end| {
+        start.is_none_or(|s| s.parse::<jiff::Timestamp>().is_ok_and(|t| t < end))
+    });
+    Ok(valid.then_some(0.0))
 }
 
 fn grok_build_product_usage_percent(config: &Value) -> Option<f64> {
@@ -686,6 +688,24 @@ mod tests {
         assert_eq!(usage.period_end.as_deref(), Some("2026-09-20T17:33:23Z"));
         let empty = parse_grok_usage(&json!({"config":{}})).unwrap();
         assert_eq!(empty.credit_usage_percent, None);
+        for period in [
+            json!({}),
+            json!({"type":"USAGE_PERIOD_TYPE_WEEKLY"}),
+            json!({"start":"bad","end":"2026-09-20T17:33:23Z"}),
+            json!({"start":"2026-09-20T17:33:23Z","end":"2026-09-19T17:33:23Z"}),
+        ] {
+            assert_eq!(
+                parse_grok_usage(&json!({"config":{"currentPeriod":period}}))
+                    .unwrap()
+                    .credit_usage_percent,
+                None
+            );
+        }
+        let legacy = parse_grok_usage(&json!({"config":{
+            "billingPeriodStart":"2026-09-01T00:00:00Z","billingPeriodEnd":"2026-10-01T00:00:00Z"
+        }}))
+        .unwrap();
+        assert_eq!(legacy.credit_usage_percent, Some(0.0));
         for percent in [json!(0), json!(100), json!(120), json!("37.5")] {
             let parsed =
                 parse_grok_usage(&json!({"config":{"creditUsagePercent":percent}})).unwrap();
@@ -856,6 +876,4 @@ mod tests {
         assert!(result.snapshot.usage.is_none());
         assert!(result.snapshot.warnings[0].contains("no config object"));
     }
-
-
 }

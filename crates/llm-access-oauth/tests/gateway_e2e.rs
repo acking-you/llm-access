@@ -221,6 +221,7 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
             .await
             .expect("gateway server");
     });
+    assert_grok_console_bind(&repo, &base).await;
     let (app, launch) = application(
         ServerConfig::new(
             "127.0.0.1:19194".parse().expect("bind"),
@@ -433,4 +434,67 @@ async fn standalone_manager_lists_replaces_and_logs_out_via_the_real_gateway_api
         .await
         .expect("delete test account");
     task.abort();
+}
+
+async fn assert_grok_console_bind(repo: &PostgresControlRepository, origin: &str) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("fixture client");
+    let prefix = format!("{origin}/admin/cursor-gateway");
+    for legacy in [true, false] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = format!("grok-console-{id}");
+        let mut auth = json!({"access_token":"fake-login","refresh_token":"fake-refresh","email":"test@example.test"});
+        if !legacy {
+            auth["issuer"] = json!("https://auth.x.ai");
+            auth["client_id"] = json!("b1a00492-073a-47ea-816f-4c329264a828");
+        }
+        let login = client
+            .post(format!("{prefix}/oauth/sessions"))
+            .json(&json!({"id":id,"provider":"grok","auth_json":auth}))
+            .send()
+            .await
+            .expect("unbound login");
+        assert!(login.status().is_success());
+        let url = format!("{prefix}/grok/logins/{id}/bind");
+        let settings = json!({"name":name,"request_rpm_limit":11,"request_max_concurrency":3});
+        let forged = client
+            .post(&url)
+            .json(&json!({"name":name,"request_rpm_limit":11,
+            "auth_json":auth}))
+            .send()
+            .await
+            .expect("injected credential");
+        assert_eq!(forged.status().as_u16(), 422);
+        let response = client
+            .post(&url)
+            .json(&settings)
+            .send()
+            .await
+            .expect("bind");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.json::<Value>().await.expect("receipt"),
+            json!({"name":name,"oauth_id":id})
+        );
+        let replay = client
+            .post(&url)
+            .json(&settings)
+            .send()
+            .await
+            .expect("duplicate");
+        assert_eq!(replay.status().as_u16(), 409);
+        let account = repo
+            .get_managed_account(&name)
+            .await
+            .expect("query")
+            .expect("bound");
+        assert_eq!(account.request_rpm_limit, 11);
+        assert_eq!(account.request_max_concurrency, Some(3));
+        assert_eq!(account.email.as_deref(), Some("test@example.test"));
+        let stored = repo.oauth_credential(&id).await.expect("stored");
+        assert_eq!(serde_json::from_str::<Value>(&stored.auth_json).expect("json"), auth);
+        repo.delete_managed_account(&name).await.expect("cleanup");
+    }
 }

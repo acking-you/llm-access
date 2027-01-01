@@ -36,8 +36,16 @@ pub(crate) async fn refresh_account_with_credential(
     name: &str,
 ) -> anyhow::Result<(ManagedAccount, llm_access_core::store::ManagedAccountCredential)> {
     let mut credential = credential_refresher.credential_for_snapshot(name).await?;
+    let fetched = fetch_snapshot_with_auth_retry(credential_refresher, &mut credential).await;
     let refreshed =
-        match fetch_snapshot_with_auth_retry(credential_refresher, &mut credential).await {
+        match fetched.and_then(|refreshed| {
+            // The protocol also supports partial identity-only responses for OAuth.
+            // Never overwrite a good billing window with one of those responses.
+            if credential.upstream_provider == llm_access_core::store::ManagedAccountProvider::Grok {
+                validate_grok_billing(refreshed.snapshot.usage.as_ref())?;
+            }
+            Ok(refreshed)
+        }) {
             Ok(refreshed) => refreshed,
             Err(error) => {
                 store
@@ -66,6 +74,17 @@ pub(crate) async fn refresh_account_with_credential(
         .await?
         .ok_or_else(|| anyhow::anyhow!("Cursor account changed during snapshot refresh"))?;
     Ok((account, credential))
+}
+
+fn validate_grok_billing(
+    usage: Option<&llm_access_core::store::ManagedAccountUsage>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        usage
+            .is_some_and(|u| u.credit_usage_percent.is_some() || u.prepaid_balance_cents.is_some()),
+        "Grok billing data unavailable"
+    );
+    Ok(())
 }
 
 async fn fetch_snapshot_with_auth_retry(
@@ -211,6 +230,19 @@ mod tests {
 
     use super::{refresh_active_accounts, ManagedSnapshotRefreshReport};
     use crate::managed_credential_refresh::ManagedCredentialRefresher;
+
+    #[test]
+    fn identity_only_refresh_cannot_erase_the_last_allowance() {
+        use llm_access_core::store::ManagedAccountUsage;
+        assert!(super::validate_grok_billing(None).is_err());
+        let mut usage = ManagedAccountUsage::default();
+        assert!(super::validate_grok_billing(Some(&usage)).is_err());
+        usage.credit_usage_percent = Some(0.0);
+        assert!(super::validate_grok_billing(Some(&usage)).is_ok());
+        usage.credit_usage_percent = None;
+        usage.prepaid_balance_cents = Some(0);
+        assert!(super::validate_grok_billing(Some(&usage)).is_ok());
+    }
 
     #[tokio::test]
     async fn empty_refresh_pass_has_stable_zero_summary() {

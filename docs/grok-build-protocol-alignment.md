@@ -5,6 +5,23 @@ The reference checkout is `xai-org/grok-build` at
 the managed Grok Build inference path, including the gateway's Messages
 translation and native Responses forwarding.
 
+## Account data and version scope
+
+The [public billing code](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/extensions/billing.rs)
+and the [published release notes](https://grok.com/product/build/changelog)
+have different baselines. The public source is 1.0.45. The release notes
+already describe 2.0.31. Keep the verified Build wire adapter and client
+version together until a newer contract can be tested.
+
+The [usage guide](https://docs.grok.com/build/agents-window/help/models-and-usage/usage-limits)
+describes the shared allowance and prepaid balance. The console shows
+upstream usage percent, reported period type and actual end time. It
+distinguishes legacy monthly amounts from weekly limits and keeps prepaid
+credit separate. A percentage alone cannot establish a cash entitlement.
+A verified period with an omitted protobuf percentage can represent zero.
+A malformed or empty response must not erase the last usable observation.
+Manual metadata sync never requests a paid reset.
+
 ## Contract and implementation
 
 | Area | Upstream contract | Gateway behavior |

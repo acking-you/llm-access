@@ -136,11 +136,16 @@ impl fmt::Debug for ManagedCredential {
 
 /// Opaque permit retained for the lifetime of a managed request/account.
 ///
-/// The concrete llm-access service stores its shared concurrency permit here;
-/// the protocol layer only needs drop-based lifetime semantics.
-pub trait ManagedRequestLease: Send + Sync {}
+/// Clones share one concurrency slot. Transports with deferred RPM accounting
+/// charge each inference attempt at the send boundary, including a 401 replay.
+pub trait ManagedRequestLease: Send + Sync {
+    /// Commit the reserved start, or reserve another start on a retry.
+    fn begin_upstream(&self) -> Result<(), ManagedAccountPoolError> {
+        Ok(())
+    }
+}
 
-impl<T> ManagedRequestLease for T where T: Send + Sync {}
+impl ManagedRequestLease for () {}
 
 /// Provider-neutral inbound metadata retained for shared usage accounting.
 ///

@@ -10,6 +10,7 @@ import {
   DatabaseZap,
   BadgeDollarSign,
   Gauge,
+  Orbit,
   Grid2X2,
   KeyRound,
   Menu,
@@ -41,6 +42,7 @@ const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => 
 const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
 const KiroRuntimePage = lazy(() => import("./pages/KiroRuntimePage").then(module => ({ default: module.KiroRuntimePage })));
 const ReviewPoolPage = lazy(() => import("./pages/ReviewPoolPage"));
+const GrokBuildPage = lazy(() => import("./pages/GrokBuildPage"));
 const CreditsPage = lazy(() => import("./pages/CreditsPage"));
 const ChatPage = lazy(() => import("./pages/ChatPage"));
 const ClaudeAccessPage = lazy(() => import("./pages/ClaudeAccessPage"));
@@ -82,6 +84,7 @@ type RouteId =
   | "kiro-accounts"
   | "claude-access"
   | "kiro-credits"
+  | "grok-build"
   | "kiro-chat"
   | "kiro-status"
   | "kiro-keys"
@@ -103,7 +106,7 @@ interface RouteDefinition {
   label: string;
   description: string;
   icon: LucideIcon;
-  group: "概览" | "可观测性" | "Kiro" | "审核与路由" | "系统";
+  group: "概览" | "可观测性" | "Kiro" | "Grok" | "审核与路由" | "系统";
 }
 
 const ROUTES: RouteDefinition[] = [
@@ -123,6 +126,7 @@ const ROUTES: RouteDefinition[] = [
   { id: "kiro-groups", path: "/console/kiro/groups", label: "账号组", description: "Kiro 路由候选集合", icon: Boxes, group: "Kiro" },
   { id: "kiro-models", path: "/console/kiro/models", label: "模型目录", description: "内置覆盖与自定义模型", icon: Sparkles, group: "Kiro" },
   { id: "kiro-upstreams", path: "/console/kiro/upstreams", label: "Anthropic 通道", description: "直连通道、权重、模型和使用量", icon: Network, group: "Kiro" },
+  { id: "grok-build", path: "/console/grok/accounts", label: "Grok Build", description: "多账号登录、实时 RPM 和周期额度", icon: Orbit, group: "Grok" },
   { id: "fallback", path: "/console/policy/fallback", label: "Fallback 链", description: "按密钥编排模型路由和重试策略", icon: Network, group: "审核与路由" },
   { id: "model-mappings", path: "/console/policy/model-mappings", label: "系列映射", description: "统一管理 Claude 和 GPT 系列的目标模型", icon: ArrowLeftRight, group: "审核与路由" },
   { id: "review-pool", path: "/console/policy/review-pool", label: "审核池", description: "无 Claude 权限账号、模型优先级与审核验证", icon: ShieldHalf, group: "审核与路由" },
@@ -133,11 +137,13 @@ const ROUTES: RouteDefinition[] = [
   { id: "proxies", path: "/console/system/proxies", label: "代理与绑定", description: "代理槽位、Provider 绑定与检查", icon: Network, group: "系统" },
 ];
 
-const GROUPS: RouteDefinition["group"][] = ["概览", "审核与路由", "Kiro", "可观测性", "系统"];
+const GROUPS: RouteDefinition["group"][] = ["概览", "审核与路由", "Kiro", "Grok", "可观测性", "系统"];
 
 function routeFromPath(pathname: string): RouteId {
   const normalized = pathname === "/" ? "/console" : pathname.replace(/\/+$/, "");
   if (normalized === "/console/usage/kiro" || normalized === "/console/usage/cursor" || normalized === "/console/usage/opencode") return "usage";
+  // Existing OAuth manager deep links use the legacy combined account path.
+  if (normalized === "/console/cursor/accounts" && new URLSearchParams(location.search).has("account")) return "grok-build";
   return ROUTES.find((route) => route.path === normalized)?.id ?? "dashboard";
 }
 
@@ -233,7 +239,7 @@ export function ConsoleApp() {
     };
   }, [sidebarOpen]);
 
-  const dailyDashboard = route === "claude-access" || route === "kiro-credits" || route === "kiro-chat";
+  const dailyDashboard = route === "grok-build" || route === "claude-access" || route === "kiro-credits" || route === "kiro-chat";
   useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
@@ -503,6 +509,7 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "fallback": return <FallbackPage />;
     case "model-mappings": return <ModelMappingsPage />;
     case "review-pool": return <ReviewPoolPage />;
+    case "grok-build": return <GrokBuildPage />;
     case "kiro-credits": return <CreditsPage />;
     case "kiro-chat": return <ChatPage />;
     case "claude-access": return <ClaudeAccessPage />;

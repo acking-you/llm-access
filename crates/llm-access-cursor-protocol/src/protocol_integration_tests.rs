@@ -268,6 +268,7 @@ mod routing_entitlements {
 
     use crate::provider::*;
     struct Lease(Arc<AtomicUsize>);
+    impl ManagedRequestLease for Lease {}
     impl Drop for Lease {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);

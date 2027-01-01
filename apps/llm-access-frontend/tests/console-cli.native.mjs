@@ -32,6 +32,7 @@ test("local console separates embedded routes, private peers and failed upstream
     env: {
       PATH: "",
       LLM_ACCESS_ADMIN_TARGET: await listen(t, admin),
+      LLM_ACCESS_CURSOR_TARGET: await listen(t, peer("cursor")),
       AI_REVIEW_TARGET: await listen(t, peer("review")),
       LLM_ACCESS_MONITOR_TARGET: await listen(t, peer("monitor")),
       LLM_ACCESS_TARGET: await listen(t, peer("gateway")),
@@ -83,12 +84,28 @@ test("local console separates embedded routes, private peers and failed upstream
   }
   const usage = "/admin/llm-gateway/usage?source=all&harness=unknown&harness_signature=0123456789abcdef01234567";
   await (await fetch(base + usage, { headers })).text();
+  const cursor = "/admin/cursor-gateway";
+  const grok = [
+    ["/grok/accounts", "GET"], ["/grok/activity", "GET"],
+    ["/grok/accounts/grok-a", "PATCH"], ["/grok/accounts/grok-a/sync", "POST"],
+    ["/grok/logins/fixture/bind", "POST"], ["/oauth/browser-session", "POST"],
+  ];
+  for (const [path, method] of grok) {
+    assert.equal((await fetch(base + cursor + path, { method, headers })).status, 422);
+  }
+  for (const path of ["/oauth/browser-session", "/oauth/sessions", "/oauth/bindings/grok-a", "/accounts"]) {
+    assert.equal((await fetch(base + cursor + path, { headers })).status, 404);
+  }
+  for (const path of ["/oauth/browser-session/consume", "/oauth/sessions", "/accounts"]) {
+    assert.equal((await fetch(base + cursor + path, { headers, method: "POST" })).status, 405);
+  }
   assert.deepEqual(calls, [
     ["admin", "PATCH", "/admin/kiro-gateway/keys/key-1?q=a%20b", "{}", "fixture", undefined],
     ["review", "GET", "/api/ai-review/loop", "", undefined, undefined],
     ["monitor", "GET", "/admin/host-monitor/snapshot", "", "fixture", undefined],
     ["gateway", "GET", "/healthz", "", undefined, undefined],
     ["admin", "GET", usage, "", "fixture", undefined],
+    ...grok.map(([path, method]) => ["cursor", method, cursor + path, "", "fixture", undefined]),
   ]);
   admin.close();
   admin.closeAllConnections();

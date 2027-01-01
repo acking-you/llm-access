@@ -1,9 +1,12 @@
 //! Cursor-specific candidate ordering over shared llm-access account policy.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use llm_access_core::{
-    rpm_limiter::{RpmLimitRejection, RpmLimiter},
+    rpm_limiter::{RpmLimitRejection, RpmLimiter, RpmReservation},
     store::{AuthenticatedKey, ManagedAccountProvider, ManagedAccountRoute},
 };
 use llm_access_managed_protocol::{
@@ -13,8 +16,46 @@ use llm_access_managed_protocol::{
 
 use crate::{
     managed_data_plane::{dispatch_snapshot::ManagedDispatchCache, error::duration_secs_ceil},
-    provider::{LimitRejection, RequestLimiter},
+    provider::{LimitPermit, LimitRejection, RequestLimiter},
 };
+
+pub(super) const ACCOUNT_SCOPE: &str = "account:cursor:";
+
+impl ManagedRequestLease for LimitPermit {}
+
+/// The first slot remains pending during OAuth preparation. Dropping this
+/// lease before sending cancels that slot. A credential replay shares the
+/// concurrency permit but must earn a second RPM slot.
+struct GrokLease<F> {
+    _permit: LimitPermit,
+    limiter: Arc<RpmLimiter>,
+    scope: String,
+    limit: u64,
+    first: Mutex<Option<RpmReservation>>,
+    current_limit: F,
+}
+
+impl<F: Fn() -> Option<u64> + Send + Sync> ManagedRequestLease for GrokLease<F> {
+    fn begin_upstream(&self) -> Result<(), ManagedAccountPoolError> {
+        let first = self.first.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // An operator may have paused the account or lowered its cap while
+        // a credential refresh was in flight. Do not send on a retired route.
+        let current = (self.current_limit)().ok_or_else(|| ManagedAccountPoolError {
+            status: 503,
+            message: "Grok account route changed before dispatch".into(),
+            retry_after_secs: None,
+        })?;
+        let start = match first.filter(|_| current == self.limit) {
+            Some(start) => start,
+            None => self
+                .limiter
+                .try_reserve(&self.scope, current, Instant::now())
+                .map_err(rpm_rejection)?,
+        };
+        start.commit();
+        Ok(())
+    }
+}
 
 /// Request-local candidate pool backed by shared key/group/account records.
 pub struct SharedManagedAccountPool {
@@ -102,10 +143,11 @@ impl llm_access_managed_protocol::provider::NativeManagedAccountPool for SharedM
                 retry_after_secs: None,
             })?;
 
+        let scope = format!("{ACCOUNT_SCOPE}{}", route.account_name);
         let reservation = self
             .rpm_limiter
             .try_reserve(
-                &format!("account:cursor:{}", route.account_name),
+                &scope,
                 route.account_request_rpm_limit,
                 Instant::now(),
             )
@@ -113,11 +155,31 @@ impl llm_access_managed_protocol::provider::NativeManagedAccountPool for SharedM
         let permit = self
             .request_limiter
             .try_acquire(
-                format!("account:cursor:{}", route.account_name),
+                scope.clone(),
                 route.account_request_max_concurrency,
                 route.account_request_min_start_interval_ms,
             )
             .map_err(limit_rejection)?;
+        if route.upstream_provider == ManagedAccountProvider::Grok {
+            let cache = Arc::clone(&self.dispatch);
+            let key = self.key_id.clone();
+            let name = route.account_name.clone();
+            return Ok(Arc::new(GrokLease {
+                current_limit: move || {
+                    let routes = cache.routes_for_key(&key)?;
+                    let current = routes.iter().find(|r| {
+                        r.account_name == name
+                            && r.upstream_provider == ManagedAccountProvider::Grok
+                    })?;
+                    Some(current.account_request_rpm_limit)
+                },
+                _permit: permit,
+                limiter: Arc::clone(&self.rpm_limiter),
+                scope,
+                limit: route.account_request_rpm_limit,
+                first: Mutex::new(Some(reservation)),
+            }));
+        }
         reservation.commit();
         Ok(Arc::new(permit))
     }
@@ -204,7 +266,57 @@ fn limit_rejection(rejection: LimitRejection) -> ManagedAccountPoolError {
 mod tests {
     use llm_access_core::{provider::RouteStrategy, store::ManagedAccountRoute};
 
-    use super::credential_from_route;
+    use super::{
+        credential_from_route, Arc, GrokLease, Instant, ManagedRequestLease, Mutex, RequestLimiter,
+        RpmLimiter, ACCOUNT_SCOPE,
+    };
+
+    #[test]
+    fn grok_preparation_can_cancel_but_oauth_replay_spends_an_extra_start() {
+        let limiter = Arc::new(RpmLimiter::default());
+        let requests = Arc::new(RequestLimiter::default());
+        let scope = format!("{ACCOUNT_SCOPE}grok-a");
+        let policy = std::sync::Mutex::new(Some(2_u64));
+        let acquire = || GrokLease {
+            current_limit: || *policy.lock().expect("test policy"),
+            _permit: requests
+                .try_acquire(scope.clone(), Some(1), None)
+                .expect("one concurrency slot"),
+            limiter: limiter.clone(),
+            scope: scope.clone(),
+            limit: 2,
+            first: Mutex::new(Some(
+                limiter
+                    .try_reserve(&scope, 2, Instant::now())
+                    .expect("RPM slot"),
+            )),
+        };
+        let load = || limiter.load_snapshots(ACCOUNT_SCOPE, [("grok-a", 2)], Instant::now())[0];
+        let cancelled = acquire();
+        assert_eq!(load().pending, 1);
+        drop(cancelled);
+        assert_eq!(load().pending, 0);
+        let suspended = acquire();
+        *policy.lock().expect("test policy") = None;
+        assert_eq!(suspended.begin_upstream().expect_err("paused").status, 503);
+        drop(suspended);
+        assert_eq!(load().pending, 0);
+        *policy.lock().expect("test policy") = Some(2);
+        let sent = acquire();
+        sent.begin_upstream().expect("initial send");
+        assert_eq!(load().started, 1);
+        *policy.lock().expect("test policy") = Some(1);
+        assert_eq!(sent.begin_upstream().expect_err("new cap").status, 429);
+        assert_eq!(load().started, 1);
+        *policy.lock().expect("test policy") = Some(2);
+        sent.begin_upstream().expect("rotated credential replay");
+        assert_eq!(load().started, 2);
+        assert_eq!(sent.begin_upstream().expect_err("limited").status, 429);
+        drop(sent);
+        assert_eq!(load().started, 2);
+        assert_eq!(load().pending, 0);
+        assert!(requests.try_acquire(scope, Some(1), None).is_ok());
+    }
 
     #[test]
     fn route_credentials_accept_the_managed_camel_case_shape() {

@@ -24,6 +24,24 @@ impl Drop for LimitPermit {
     }
 }
 impl RequestLimiter {
+    /// Sample one page without admitting requests or creating idle scopes.
+    #[cfg(feature = "cursor-providers")]
+    pub(crate) fn account_loads<'a>(
+        &self,
+        prefix: &str,
+        names: impl Iterator<Item = &'a str>,
+    ) -> Vec<u64> {
+        let scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scope = String::from(prefix);
+        names
+            .map(|name| {
+                scope.truncate(prefix.len());
+                scope.push_str(name);
+                scopes.get(&scope).map_or(0, |s| s.in_flight)
+            })
+            .collect()
+    }
+
     /// Try to acquire one request slot for a stable key or account scope.
     pub fn try_acquire(
         self: &Arc<Self>,

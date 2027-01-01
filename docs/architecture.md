@@ -75,11 +75,20 @@ system proxies and redirects. Admin tokens only travel on admin routes.
 
 The [local CLI](../apps/llm-access-frontend/README.md) embeds the console at
 build time and serves it on loopback. A fixed path map isolates Kiro admin,
-AI review, health and telemetry traffic. The web process has no provider
+Grok Build admin, AI review, health and telemetry traffic. The web process has no provider
 credentials or storage client of its own. Kiro stays independently deployable.
 The synchronous request gate stays in the gateway. Administrative decisions and
 AI jobs use the separate review service. The fallback workspace projects the
 same graph used by the key editor and links to persisted request attempts.
+
+The [Grok Build dashboard](../apps/llm-access-frontend/README.md#grok-build-accounts)
+uses a private projection of the Cursor gateway. Login metadata, policy
+and last good billing data come from storage. Activity samples read the
+in-process dispatch snapshot, rolling limiter and maintenance timers.
+They never query the provider or enumerate credential payloads. The OAuth
+manager owns sign-in. A one-use browser grant crosses the console boundary.
+Binding a login verifies provider, ownership and credential version before
+creating a managed account in a transaction.
 
 The [React app](../apps/llm-access-frontend/README.md) owns operational
 screens and saves. The public Yew site links to this console. Keep write

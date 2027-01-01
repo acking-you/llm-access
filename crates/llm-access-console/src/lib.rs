@@ -1,4 +1,4 @@
-//! Loopback-only console for private Kiro control planes.
+//! Loopback-only console for the private Kiro and Grok Build control planes.
 use std::{env, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use anyhow::{ensure, Context};
@@ -20,7 +20,7 @@ const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Parser)]
 #[command(
     bin_name = "llm-access console",
-    about = "Serve the embedded Kiro console on IPv4 loopback"
+    about = "Serve the embedded llm-access console on IPv4 loopback"
 )]
 struct Options {
     /// Local HTTP port. Use 0 to select an available port.
@@ -32,6 +32,7 @@ struct Console {
     host: String,
     gateway: Url,
     admin: Url,
+    cursor: Url,
     review: Url,
     monitor: Url,
     client: Client,
@@ -72,6 +73,7 @@ async fn serve(options: Options) -> anyhow::Result<()> {
     let gateway = origin("LLM_ACCESS_TARGET", "http://127.0.0.1:19182")?;
     let console = Console {
         admin: origin("LLM_ACCESS_ADMIN_TARGET", gateway.as_str())?,
+        cursor: origin("LLM_ACCESS_CURSOR_TARGET", "http://127.0.0.1:19183")?,
         gateway,
         review: origin("AI_REVIEW_TARGET", "http://127.0.0.1:19190")?,
         monitor: origin("LLM_ACCESS_MONITOR_TARGET", "http://127.0.0.1:19092")?,
@@ -131,6 +133,8 @@ async fn dispatch(console: &Console, request: Request) -> Result<Response, Statu
         "/healthz" | "/version" => &console.gateway,
         _ if path.starts_with("/api/ai-review/") => &console.review,
         _ if path.starts_with("/admin/host-monitor/") => &console.monitor,
+        _ if path.starts_with("/admin/cursor-gateway/grok/") => &console.cursor,
+        "/admin/cursor-gateway/oauth/browser-session" if parts.method == Method::POST => &console.cursor,
         _ if ["/admin/kiro-gateway/", "/admin/llm-gateway/", "/admin/llm-access/"]
             .iter()
             .any(|prefix| path.starts_with(prefix)) =>

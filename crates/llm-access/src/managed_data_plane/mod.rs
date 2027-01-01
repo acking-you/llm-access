@@ -3,6 +3,9 @@ pub mod account_pool;
 pub mod config;
 pub mod dispatch_snapshot;
 pub mod error;
+/// Private Grok Build account and admission views.
+#[cfg(feature = "cursor-providers")]
+pub mod grok;
 pub mod http;
 pub mod journal_bridge;
 pub mod service;

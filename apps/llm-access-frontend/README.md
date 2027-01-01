@@ -1,9 +1,33 @@
-# Kiro operator console
+# Kiro and Grok Build operator console
 
 Run `llm-access console` and open the printed address, normally
 <http://127.0.0.1:19191/console>. Pass `--port 0` for an available port.
 The single Rust executable contains the HTML, scripts, styles, fonts and icons.
 It runs from any working directory without Node, pnpm, Vite or a web directory.
+
+## Grok Build accounts
+
+Open `/console/grok/accounts` with the Cursor gateway and OAuth manager
+reachable over private loopback. **新增登录** opens the existing OAuth
+manager for Grok. Complete the browser or device flow there. Return to the
+console, choose the matching pending login under **待绑定登录** and select
+**加入账号池**. Assign a unique routing name, an RPM cap and optionally a
+concurrency cap. Repeat for each identity. Check the routed key count before
+sending traffic. Binding does not copy another account's key assignments.
+The console never needs a pasted access token or refresh token.
+
+- Edit a cap or pause routing on the account card. Writes are confirmed
+  against both stored settings and the live gateway. If another operator
+  changed the account, reopen the editor against the new version.
+- **刷新列表** reads the gateway. **同步额度** fetches upstream metadata for
+  one active account. It cannot spend a reset. Automatic resets retain their
+  own policy. The period end and next scheduled checks are separate times.
+- While this page is visible it samples in-memory activity every five
+  seconds. A failed sample clears the live counters. The last successful
+  allowance remains dated even when a later sync fails.
+- With `CONSOLE_ORIGIN` pointing to a loopback build and Playwright available,
+  run `node tests/grok-build.browser.mjs` here to exercise synthetic logins,
+  policy edits, metering and error handling without a provider account.
 
 ## Credits and chat
 
@@ -56,6 +80,7 @@ HTTP(S) origins at launch, without URL credentials, path prefixes or queries.
 |---|---:|---|
 | Gateway health and version | 19182 | `LLM_ACCESS_TARGET` |
 | Kiro, usage and policy administration | gateway port | `LLM_ACCESS_ADMIN_TARGET` |
+| Grok Build accounts and browser grant | 19183 | `LLM_ACCESS_CURSOR_TARGET` |
 | Review and moderation | 19190 | `AI_REVIEW_TARGET` |
 | Host telemetry | 19092 | `LLM_ACCESS_MONITOR_TARGET` |
 
@@ -75,6 +100,7 @@ existing isolated manager on port 19194. Keep all of these listeners private.
 | Claude and GPT family mappings, destination defaults and local preview | `/console/policy/model-mappings` |
 | Shared reviewer, Thinking Guard and policy rejection targets | `/console/system/runtime` |
 | Key switches, accounts, routing groups and models | `/console/kiro/keys`, `/console/kiro/accounts`, `/console/kiro/groups`, `/console/kiro/models` |
+| Grok Build logins, request caps, live RPM and period usage | `/console/grok/accounts` |
 | Request and attempt history | `/console/usage` |
 
 Review and inference have distinct chains. Applying a graph updates the draft.

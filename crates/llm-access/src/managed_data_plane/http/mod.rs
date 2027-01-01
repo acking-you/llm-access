@@ -543,7 +543,15 @@ async fn refresh_after_admin_mutation(
     request: Request,
     next: Next,
 ) -> Response {
-    let should_refresh = request.method() != Method::GET && request.method() != Method::HEAD;
+    // These grants live only in the OAuth manager's memory. Opening a
+    // sign-in window must not invalidate dispatch or hit the database.
+    let should_refresh = request.method() != Method::GET
+        && request.method() != Method::HEAD
+        && !matches!(
+            request.uri().path(),
+            "/admin/cursor-gateway/oauth/browser-session"
+                | "/admin/cursor-gateway/oauth/browser-session/consume"
+        );
     let response = next.run(request).await;
     if let Some(changed) = response
         .extensions()

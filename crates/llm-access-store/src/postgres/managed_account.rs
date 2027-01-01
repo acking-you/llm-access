@@ -38,6 +38,42 @@ struct ManagedAccountRecord {
 }
 
 impl PostgresControlRepository {
+    /// Narrow compare-and-set for the Grok Build dashboard. A renamed,
+    /// reauthenticated or concurrently edited row must be inspected again.
+    pub async fn update_grok_policy(
+        &self,
+        name: &str,
+        expected_ms: i64,
+        rpm: Option<u64>,
+        status: Option<&str>,
+        now_ms: i64,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            self.managed_account_scope
+                .allows(ManagedAccountProvider::Grok),
+            "Grok is outside this scope"
+        );
+        anyhow::ensure!(rpm.is_some() || status.is_some(), "empty Grok policy");
+        anyhow::ensure!(
+            rpm != Some(0) && matches!(status, None | Some("active" | "disabled")),
+            "invalid Grok policy"
+        );
+        let rpm = rpm.map(i64::try_from).transpose()?;
+        let status = status.map(str::to_owned);
+        let changed = self
+            .client
+            .query_opt(
+                "UPDATE llm_managed_accounts SET request_rpm_limit = COALESCE($3, \
+                 request_rpm_limit),
+                    status = COALESCE($4, status), updated_at_ms = GREATEST($5, updated_at_ms + 1)
+              WHERE account_id = $1 AND upstream_provider = 'grok' AND updated_at_ms = $2
+              RETURNING account_id",
+                &[&name, &expected_ms, &rpm, &status, &now_ms],
+            )
+            .await?;
+        Ok(changed.is_some())
+    }
+
     async fn list_managed_account_records(&self) -> anyhow::Result<Vec<ManagedAccountRecord>> {
         self.ensure_connection_alive()?;
         let rows = self

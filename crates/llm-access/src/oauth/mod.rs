@@ -59,6 +59,10 @@ pub fn router(repository: Arc<PostgresControlRepository>) -> Router {
                 .route("/sessions/{id}/refresh", post(refresh))
                 .route("/sessions/{id}/cursor-account", post(create_managed_account)),
         )
+        .route(
+            "/admin/cursor-gateway/grok/logins/{id}/bind",
+            post(bind_grok).layer(DefaultBodyLimit::max(4096)),
+        )
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(AdminState {
             repository,
@@ -239,15 +243,100 @@ async fn login(
     Ok(Json(json!({"session": session})).into_response())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GrokBinding {
+    name: String,
+    label: Option<String>,
+    request_rpm_limit: u64,
+    request_max_concurrency: Option<u64>,
+}
+
+impl GrokBinding {
+    fn settings(self, credential: &OAuthCredential) -> Result<Value, ApiError> {
+        if credential.session.provider != OAuthProvider::Grok {
+            return Err(ApiError(StatusCode::NOT_FOUND, "Grok login not found"));
+        }
+        let metadata = &credential.session.metadata;
+        Ok(json!({
+            "name":self.name, "label":self.label,
+            "request_rpm_limit":self.request_rpm_limit,
+            "request_max_concurrency":self.request_max_concurrency,
+            "email":metadata["email"].as_str(),
+            "user_id":metadata["subject"].as_str(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod grok_binding_tests {
+    use super::*;
+
+    #[test]
+    fn binding_never_accepts_provider_credentials_or_identity_from_the_browser() {
+        let settings = || json!({"name":"grok-new","request_rpm_limit":20});
+        for field in ["auth_json", "email", "user_id", "upstream_provider", "proxy_config_id"] {
+            let mut invalid = settings();
+            invalid[field] = json!("injected");
+            assert!(serde_json::from_value::<GrokBinding>(invalid).is_err());
+        }
+        let body = || serde_json::from_value::<GrokBinding>(settings()).expect("allowed settings");
+        let mut credential = OAuthCredential {
+            session: serde_json::from_value(json!({
+                "id":"login","provider":"cursor","status":"active",
+                "metadata":{"email":"actual@example.test","subject":"fixture-user"},
+                "created_at_ms":1,"updated_at_ms":1
+            }))
+            .expect("session"),
+            auth_json: "private-material".into(),
+            proxy: None,
+        };
+        assert!(body().settings(&credential).is_err());
+        credential.session.provider = OAuthProvider::Grok;
+        let result = body().settings(&credential).ok().expect("grok");
+        assert_eq!(result["email"], "actual@example.test");
+        assert_eq!(result["request_rpm_limit"], 20);
+        assert!(!result.to_string().contains("private-material"));
+    }
+}
+
+enum AccountSettings {
+    Grok(GrokBinding),
+    Managed(Value),
+}
+
+async fn bind_grok(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(binding): Json<GrokBinding>,
+) -> Result<Response, ApiError> {
+    authorize(&headers)?;
+    create_from_login(&state, &id, AccountSettings::Grok(binding)).await
+}
+
 async fn create_managed_account(
     State(state): State<AdminState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(mut body): Json<Value>,
+    Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     authorize(&headers)?;
-    let _guard = oauth_lock(&id).await?;
-    let credential = state.credential(&id).await?;
+    create_from_login(&state, &id, AccountSettings::Managed(body)).await
+}
+
+async fn create_from_login(
+    state: &AdminState,
+    id: &str,
+    settings: AccountSettings,
+) -> Result<Response, ApiError> {
+    let _guard = oauth_lock(id).await?;
+    let credential = state.credential(id).await?;
+    let restricted = matches!(settings, AccountSettings::Grok(_));
+    let mut body = match settings {
+        AccountSettings::Grok(grok) => grok.settings(&credential)?,
+        AccountSettings::Managed(body) => body,
+    };
     if credential.session.status != "active"
         || credential.session.binding.is_some()
     {
@@ -270,10 +359,17 @@ async fn create_managed_account(
     );
     let request: crate::admin::CreateManagedAccountRequest = serde_json::from_value(body)
         .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid account settings"))?;
-    let account = match crate::admin::normalize_new_managed_account(request) {
+    let mut account = match crate::admin::normalize_new_managed_account(request) {
         Ok(account) => account,
         Err(error) => return Ok(error.into_response()),
     };
+    if credential.session.provider == OAuthProvider::Grok {
+        // Validation above rejects noncanonical issuers and clients. It also
+        // fills defaults missing from old logins. Bind the exact observed
+        // credential for the registry's compare-and-set; the Grok transport
+        // already applies the same defaults when refreshing such a login.
+        account.auth_json.clone_from(&credential.auth_json);
+    }
     let account = state
         .repository
         .create_managed_account_from_oauth(&credential, account)
@@ -284,7 +380,16 @@ async fn create_managed_account(
                 "Account already exists or OAuth changed; reload before retrying",
             )
         })?;
-    let mut response = Json(json!({"account": account, "oauth_id": id})).into_response();
+    let mut response = Json(if restricted {
+        json!({"name":account.name,"oauth_id":id})
+    } else {
+        json!({"account": account, "oauth_id": id})
+    })
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
     response
         .extensions_mut()
         .insert(OAuthAccountChanged(account.name));

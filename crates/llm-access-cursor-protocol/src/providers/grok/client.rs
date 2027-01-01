@@ -117,6 +117,8 @@ impl GrokClient {
         proxy: Option<&ProviderProxyConfig>,
     ) -> anyhow::Result<Self> {
         let builder = reqwest::Client::builder()
+            // Only explicitly admitted attempts may replay a model request.
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
@@ -154,7 +156,20 @@ impl GrokClient {
         body: &[u8],
         extra_headers: &[(String, String)],
     ) -> Result<GrokResponse, GrokError> {
-        let response = self.attempt(access_token, body, extra_headers).await?;
+        self.post_admitted(access_token, body, extra_headers, &())
+            .await
+    }
+
+    pub(super) async fn post_admitted(
+        &self,
+        access_token: &str,
+        body: &[u8],
+        extra_headers: &[(String, String)],
+        lease: &dyn crate::provider::ManagedRequestLease,
+    ) -> Result<GrokResponse, GrokError> {
+        let response = self
+            .attempt(access_token, body, extra_headers, lease)
+            .await?;
         Ok(GrokResponse {
             response,
         })
@@ -179,11 +194,15 @@ impl GrokClient {
         access: &str,
         body: &[u8],
         extra_headers: &[(String, String)],
+        lease: &dyn crate::provider::ManagedRequestLease,
     ) -> Result<reqwest::Response, GrokError> {
-        let send = self
+        let request = self
             .request_builder(access, extra_headers)
             .body(body.to_vec())
-            .send();
+            .build()
+            .map_err(|_| GrokError::unavailable("Invalid Grok request headers"))?;
+        lease.begin_upstream().map_err(super::pool_error)?;
+        let send = self.client.execute(request);
         let response = if let Some(timeout) = self.headers_timeout {
             tokio::time::timeout(timeout, send)
                 .await

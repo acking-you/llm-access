@@ -40,6 +40,8 @@ struct DispatchSnapshot {
     by_hash: HashMap<String, Arc<DispatchEntry>>,
     by_key_id: HashMap<String, Arc<DispatchEntry>>,
     models: Arc<[(String, String)]>,
+    #[cfg(feature = "cursor-providers")]
+    grok_limits: Arc<[super::grok::AccountLimit]>,
     account_models: HashMap<String, Arc<[String]>>,
     account_quotas:
         HashMap<String, HashMap<String, llm_access_core::store::ManagedAccountModelQuota>>,
@@ -137,12 +139,21 @@ impl ManagedDispatchSource {
             snapshot.by_key_id.insert(key.key_id.clone(), entry);
         }
         let mut models = std::collections::BTreeSet::new();
-        for account in self
-            .accounts
-            .list_managed_accounts()
-            .await?
-            .into_iter()
-            .filter(|account| {
+        let inventory = self.accounts.list_managed_accounts().await?;
+        #[cfg(feature = "cursor-providers")]
+        if self
+            .allowed_upstreams
+            .contains(&ManagedAccountProvider::Grok)
+        {
+            snapshot.grok_limits = super::grok::limits(
+                &inventory,
+                snapshot
+                    .by_key_id
+                    .values()
+                    .map(|entry| entry.routes.as_ref()),
+            );
+        }
+        for account in inventory.into_iter().filter(|account| {
                 account.status == "active"
                     && self.allowed_upstreams.contains(&account.upstream_provider)
             })
@@ -349,6 +360,20 @@ impl ManagedDispatchCache {
             .cloned()
     }
 
+    #[cfg(feature = "cursor-providers")]
+    pub(super) fn grok_allowance(
+        &self,
+        account: &str,
+    ) -> Option<llm_access_core::store::ManagedAccountModelQuota> {
+        self.snapshot.load().account_allowance.get(account).cloned()
+    }
+
+    #[cfg(feature = "cursor-providers")]
+    pub(super) fn grok_limits(&self) -> (u64, Arc<[super::grok::AccountLimit]>) {
+        let generation = self.generation.load(Ordering::Acquire);
+        (generation, Arc::clone(&self.snapshot.load().grok_limits))
+    }
+
     /// Return a credential-free diagnostic summary.
     pub fn stats(&self) -> ManagedDispatchSnapshotStats {
         let snapshot = self.snapshot.load();
@@ -535,6 +560,8 @@ mod tests {
             by_hash: HashMap::from([(sha256_hex(secret.as_bytes()), Arc::clone(&entry))]),
             by_key_id: HashMap::from([("key-1".into(), entry)]),
             models: Arc::from([]),
+            #[cfg(feature = "cursor-providers")]
+            grok_limits: Arc::from([]),
             account_models: HashMap::new(),
             account_quotas: HashMap::new(),
             account_allowance: HashMap::new(),

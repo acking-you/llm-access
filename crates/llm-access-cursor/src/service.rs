@@ -1,8 +1,11 @@
 //! Cursor/Grok service bootstrap.
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use anyhow::Context;
-use llm_access::managed_data_plane::dispatch_snapshot::ManagedDispatchCache;
+use llm_access::managed_data_plane::{
+    dispatch_snapshot::ManagedDispatchCache,
+    grok::{self, RefreshSchedule},
+};
 use llm_access_core::store::ManagedAccountStore;
 use llm_access_cursor_protocol::registry::Registry;
 
@@ -21,16 +24,23 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         .grok_reset_service()
         .context("Cursor reset service is not configured")?;
     let accounts = repository.clone() as Arc<dyn ManagedAccountStore>;
-    tokio::spawn(run_grok_auto_reset_loop(accounts.clone(), resets.clone()));
+    let schedule = RefreshSchedule::new(interval);
+    tokio::spawn(run_grok_auto_reset_loop(
+        accounts.clone(),
+        resets.clone(),
+        schedule.clone(),
+        state.dispatch.clone(),
+    ));
     tokio::spawn(run_account_snapshot_refresh_loop(
         resets,
         accounts,
         state.credential_refresher.clone(),
         state.dispatch.clone(),
-        interval,
+        schedule.clone(),
         llm_access::AccountScope::Cursor.allowed_upstreams(),
     ));
     let admin = llm_access::cursor_admin_router(state.admin.clone())
+        .merge(grok::router(&state, repository.clone(), schedule))
         .merge(llm_access::oauth::router(repository));
     let usage = state.usage.clone();
     let router =
@@ -50,7 +60,10 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
 async fn run_grok_auto_reset_loop(
     accounts: Arc<dyn ManagedAccountStore>,
     resets: Arc<llm_access::grok_reset_credit::GrokResetService>,
+    schedule: RefreshSchedule,
+    dispatch: Arc<ManagedDispatchCache>,
 ) {
+    let _running = schedule.policy_lifetime();
     // The general catalog/snapshot loop runs every 30 minutes. Low-allowance
     // reset policies need a separate cadence without polling other providers.
     loop {
@@ -66,10 +79,11 @@ async fn run_grok_auto_reset_loop(
             Ok(accounts) => accounts,
             Err(error) => {
                 tracing::warn!(%error, "failed to load Grok automatic reset policies");
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                schedule.wait_policy().await;
                 continue;
             },
         };
+        let mut publish = false;
         for account in accounts.into_iter().filter(|account| {
             account.upstream_provider == llm_access_core::store::ManagedAccountProvider::Grok
                 && account.status == "active"
@@ -81,11 +95,17 @@ async fn run_grok_auto_reset_loop(
             {
                 return;
             }
-            if let Err(error) = resets.refresh(&account.name, true).await {
-                tracing::warn!(account_name = %account.name, %error, "Grok automatic reset check failed");
+            match resets.refresh(&account.name, true).await {
+                Ok(updated) => publish |= grok::window_changed(&dispatch, &updated),
+                Err(error) => tracing::warn!(account_name = %account.name, %error, "Grok automatic reset check failed"),
             }
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        if publish {
+            if let Err(error) = dispatch.refresh_now().await {
+                tracing::warn!(%error, "Grok window changed but dispatch reload failed");
+            }
+        }
+        schedule.wait_policy().await;
     }
 }
 
@@ -94,11 +114,11 @@ async fn run_account_snapshot_refresh_loop(
     accounts: Arc<dyn ManagedAccountStore>,
     credential_refresher: Arc<llm_access::managed_credential_refresh::ManagedCredentialRefresher>,
     dispatch: Arc<ManagedDispatchCache>,
-    interval: Duration,
+    schedule: RefreshSchedule,
     allowed_upstreams: &'static [llm_access_core::store::ManagedAccountProvider],
 ) {
     loop {
-        tokio::time::sleep(interval).await;
+        schedule.wait_inventory().await;
         let report = match llm_access::managed_snapshot_refresh::refresh_active_accounts_for(
             accounts.as_ref(),
             credential_refresher.as_ref(),
