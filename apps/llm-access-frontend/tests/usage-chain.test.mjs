@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { catalogSources } from "../src/console/usage-chain.ts";
+import { catalogSources, kiroSwitchPlan } from "../src/console/usage-chain.ts";
 
 test("目录来源只汇总同一轮的候选，不推算历史空值，不混淆目录命中与推理可用", () => {
   const row = {candidates: 250, live: 9, from_valkey: 125, from_postgres: 114, unknown: 1, runtime_ready: 240, refresh_due: 2};
@@ -173,4 +173,23 @@ test("per-account catalog checks stay on their own chain attempt", async () => {
   assert.equal(traced[0].catalog, "Valkey 恢复 · 1 小时前 · 本次已更新");
   assert.equal(traced[1].catalog, "PostgreSQL 恢复 · 待更新");
   assert.equal(traced[2].catalog, "已核验目录 · 0 秒前 · 内存命中");
+});
+
+test("同账号切换只显示在 Kiro 原节点，兼容旧版把同一记录复制给外部节点", () => {
+  const plan = { switches: [{ from: "a", to: "b", sent_upstream: false }] };
+  const primary = { kiro_policy_fallback: plan };
+  assert.equal(kiroSwitchPlan(primary), plan);
+  for (const hop of [{ grok_balance: { state: "snapshot" } }, { kiro_key_route: { mode: "model_chain" } },
+    { moderation_fallback: { target_provider: "cursor" } }, { special_request_type: "kiro_key_fallback" }]) {
+    assert.deepEqual(kiroSwitchPlan({ ...primary, ...hop }), {});
+  }
+});
+
+test("Grok 402 的本地跳过、内部检查和真实上游请求分别标明", () => {
+  const label = fields => grokBalance({ grok_balance: { state: "snapshot", sent_to_upstream: false, ...fields } }, 402)?.detail;
+  assert.match(label({ managed_service_contacted: false, route_recheck_ms: 11230 }), /网关直接跳过.*12 秒后可复查余额/);
+  assert.match(label({ managed_service_contacted: true, retry_after_seconds: 60 }), /内部服务检查后跳过.*未请求 Grok 模型.*60 秒后可复查余额/);
+  assert.doesNotMatch(label({ managed_service_contacted: true, retry_after_seconds: -1 }), /秒/);
+  assert.doesNotMatch(label({ retry_after_seconds: 60 }), /内部服务|网关直接|复查/);
+  assert.match(label({ state: "exhausted", sent_to_upstream: true }), /上游返回 HTTP 402/);
 });

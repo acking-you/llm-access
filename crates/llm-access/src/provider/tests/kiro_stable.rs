@@ -116,6 +116,11 @@ async fn responses_refusal_rotates_only_eligible_same_account_models_before_comm
         assert_eq!(steps[0]["selection"], "configured");
         assert_eq!(steps[0]["result"], "refused");
         assert_eq!(steps[1]["result"], "succeeded");
+        for (index, step) in steps.as_array().expect("switches").iter().enumerate() {
+            assert_eq!(step["sent_upstream"], true);
+            assert_eq!(step["first_protocol_attempt"], index + 2);
+            assert!(step.get("local_rpm").is_none());
+        }
         let sends = trace["protocol_attempts"].as_array().expect("sends");
         assert_eq!(sends.len(), wire.len());
         for (row, model) in sends.iter().zip(wire) {

@@ -531,6 +531,13 @@ async fn kiro_upstream_refusal_preserves_failed_fallback_without_banning() {
             attempts[0]["routing_diagnostics_json"]["kiro_refusals"][0]["upstream_refused"],
             true
         );
+        for attempt in &attempts[1..] {
+            let fields = &attempt["routing_diagnostics_json"];
+            assert!(fields.get("kiro_refusals").is_none());
+            assert!(fields.get("kiro_policy_fallback").is_none());
+            assert!(fields.get("kiro_context_compaction").is_none());
+            assert!(fields.get("kiro_primary_failure").is_some());
+        }
     }
 }
 

@@ -74,6 +74,20 @@ after headers arrive. Operators can release the loaded body while keeping the
 route visible. Linked attempts use the inspection view and do not trigger
 additional raw downloads.
 
+### Same-account switches and quota skips
+
+A native refusal and its model switches belong only to the original Kiro
+attempt. An attempted switch records `sent_upstream` and, when sent, the
+one-based `first_protocol_attempt` for that route. A shared RPM rejection
+includes the observed count, limit and delay. Selecting an alternate without
+sending it does not increase the physical retry count.
+
+For Grok, a 402 with `sent_to_upstream: false` skips generation. The
+`managed_service_contacted` flag distinguishes a direct gateway skip from
+an internal quota check. A recheck delay does not predict a quota reset.
+Historical records can lack this evidence. HTTP status alone never proves
+whether content was sent or which account was charged.
+
 ## Client harnesses
 
 The console starts with the hot store. Select all sources to include the
@@ -187,7 +201,11 @@ With both switches enabled, an unknown Kiro request can also enter normal
 review when every declared function passes the [reversible mapping
 check](kiro-client-tools.md#unknown-clients). In this case
 `unknown_policy.kiro_mapping` is `complete`, `blocked` is false, and the
-identity remains `unknown`. A failed check records a fixed reason. Admission
+identity remains `unknown`. A failed check records a fixed reason. If a
+declaration cannot be mapped, `unknown_policy.kiro_blocker` records its
+one-based position and an allowlisted operation category. The receipt
+excludes private tool names, plugin namespaces, schemas and arguments.
+Checks on the entire request do not identify a particular tool. Admission
 does not count as a binding, an upstream send or a returned tool call.
 Managed ingress and other providers cannot claim this exception.
 

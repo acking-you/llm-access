@@ -50,6 +50,28 @@ fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'stat
     result.ok_or(reason)
 }
 
+// Stable, non-identifying categories only. Caller-supplied names, plugin
+// namespaces, descriptions and arguments must not enter a rejection receipt.
+fn operation(name: &str) -> &'static str {
+    match name {
+        "Read" | "read" | "read_file" | "view_image" => "read",
+        "Write" | "write" | "fs_write" | "write_file" => "write",
+        "Edit" | "edit" | "str_replace" | "MultiEdit" | "apply_patch" | "NotebookEdit" => "edit",
+        "Bash" | "bash" | "run_command" | "exec_command" | "PowerShell" | "write_stdin" => "shell",
+        "Glob" | "glob" | "Grep" | "grep" | "grep_search" | "file_search" | "LS" | "ls"
+        | "list" | "list_directory" => "file_search",
+        "WebSearch" | "websearch" | "web_search" => "web_search",
+        "WebFetch" | "webfetch" | "web_fetch" => "web_fetch",
+        "Agent" | "Task" | "SendMessage" | "TaskOutput" | "TaskStop" => "agent",
+        "ToolSearch" | "Skill" | "ListMcpResourcesTool" | "ReadMcpResourceTool" => "discovery",
+        "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode" => "interaction",
+        "TodoWrite" | "TodoRead" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => "tasks",
+        "StructuredOutput" | "structured_output" => "structured",
+        _ if name.starts_with("mcp__") => "mcp",
+        _ => "other",
+    }
+}
+
 impl VerifiedCatalog {
     /// Check the same borrowed Messages object that is forwarded after
     /// ingress. Only the authenticated adapter may supply a Responses map.
@@ -57,6 +79,18 @@ impl VerifiedCatalog {
         request: &Value,
         declared: usize,
         names: Option<&BTreeMap<String, String>>,
+    ) -> Result<Self, &'static str> {
+        Self::verify_with_blocker(request, declared, names, |_, _| {})
+    }
+
+    /// Report the first failed declaration without retaining even a borrowed
+    /// schema. Positions are one-based in the original declaration order.
+    /// Request-level failures (pinned selection, history) have no position.
+    pub fn verify_with_blocker(
+        request: &Value,
+        declared: usize,
+        names: Option<&BTreeMap<String, String>>,
+        mut on_blocker: impl FnMut(usize, &'static str),
     ) -> Result<Self, &'static str> {
         let tools = request["tools"].as_array().ok_or("declarations")?;
         if declared == 0 || declared > 1024 || tools.len() != declared {
@@ -70,18 +104,20 @@ impl VerifiedCatalog {
             return Err("pinned");
         }
         let mut verified = Vec::<Binding>::new();
-        for tool in tools {
+        for (index, tool) in tools.iter().enumerate() {
             let wire = tool["name"].as_str().ok_or("declarations")?;
             let name = match names {
                 Some(names) => names.get(wire).ok_or("declarations")?.as_str(),
                 None => wire,
             };
-            let binding = unique_rule(name, wire, &tool["input_schema"])?;
+            let binding = unique_rule(name, wire, &tool["input_schema"])
+                .inspect_err(|_| on_blocker(index + 1, operation(name)))?;
             if verified.iter().any(|other| {
                 other.target == binding.target
                     || other.source.eq_ignore_ascii_case(binding.source)
                     || other.wire.eq_ignore_ascii_case(&binding.wire)
             }) {
+                on_blocker(index + 1, operation(name));
                 return Err("collision");
             }
             verified.push(binding);

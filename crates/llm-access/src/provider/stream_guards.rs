@@ -125,10 +125,61 @@ fn record_kiro_policy_fallback_attempt(
         }),
     );
     meta.routing_diagnostics_json = Some(serde_json::Value::Object(diagnostics).to_string());
-    meta.record_same_account_retry(
-        SameAccountRetryReason::PolicyModelFallback,
-        std::time::Duration::ZERO,
-    );
+}
+
+// A selected alternate is not necessarily a send. The shared limiter can
+// reject the start after the original model already returned a refusal.
+async fn call_policy_alternate(
+    route: &ProviderKiroRoute,
+    store: &dyn llm_access_core::store::ProviderRouteStore,
+    limiter: &super::RpmLimiter,
+    url: String,
+    body: &llm_access_kiro::canonical::Compiled,
+    meta: &mut ProviderUsageMetadata,
+) -> Result<reqwest::Response, KiroRouteFailure> {
+    let before = meta.protocol_trace.started_count();
+    let result =
+        call_kiro_generate_for_route_with_usage(route, store, limiter, url, body, meta).await;
+    let sent = meta.protocol_trace.started_count() > before;
+    if sent {
+        meta.record_same_account_retry(SameAccountRetryReason::PolicyModelFallback, Duration::ZERO);
+    }
+    let local_rpm = match &result {
+        Err(failure) => match failure.kind {
+            KiroRouteFailureKind::LocalRpmLimited(rejection) => {
+                meta.capture_error_class("account_rpm_limit_exceeded");
+                Some(rejection)
+            },
+            _ => None,
+        },
+        Ok(_) => None,
+    };
+    if let Some(mut diagnostics) = meta
+        .routing_diagnostics_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+    {
+        if let Some(last) = diagnostics
+            .pointer_mut("/kiro_policy_fallback/switches")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|steps| steps.last_mut())
+            .filter(|step| step.is_object())
+        {
+            last["sent_upstream"] = serde_json::json!(sent);
+            if sent {
+                last["first_protocol_attempt"] = serde_json::json!(before.saturating_add(1));
+            }
+            if let Some(rpm) = local_rpm {
+                last["local_rpm"] = serde_json::json!({
+                    "limit":rpm.limit,
+                    "observed":rpm.observed,
+                    "retry_after_ms":rpm.retry_after.as_millis().min(u128::from(u64::MAX)) as u64,
+                });
+            }
+            meta.routing_diagnostics_json = Some(diagnostics.to_string());
+        }
+    }
+    result
 }
 
 fn finish_kiro_policy_fallback_diagnostics(
@@ -662,7 +713,7 @@ pub(super) async fn stream_kiro_turn(
                         &fallback.upstream_request_body,
                     );
                 }
-                let fallback_response = match call_kiro_generate_for_route_with_usage(
+                let fallback_response = match call_policy_alternate(
                     &ctx.route,
                     ctx.route_store.as_ref(),
                     ctx.rpm_limiter.as_ref(),
@@ -1058,7 +1109,7 @@ pub(super) async fn stream_kiro_turn(
                                         &fallback.upstream_request_body,
                                     );
                                 }
-                                let fallback_response = match call_kiro_generate_for_route_with_usage(
+                                let fallback_response = match call_policy_alternate(
                                     &guard.route,
                                     route_store.as_ref(),
                                     rpm_limiter.as_ref(),
@@ -2079,7 +2130,7 @@ pub(super) async fn non_stream_kiro_turn(
                     invalid_signature_retried = false;
                     total_content_chars = 0;
                     total_tool_use_events = 0;
-                    response = match call_kiro_generate_for_route_with_usage(
+                    response = match call_policy_alternate(
                         &ctx.route,
                         ctx.route_store.as_ref(),
                         ctx.rpm_limiter.as_ref(),

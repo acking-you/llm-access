@@ -10,6 +10,15 @@ export function usageDiagnostics(row: JsonObject): JsonObject {
   catch { return {}; }
 }
 
+/** Older records copied native model switches to each external hop. The
+ * original Kiro leg owns them even when the next hop keeps provider_type. */
+export function kiroSwitchPlan(diagnostics: JsonObject): JsonObject {
+  if (diagnostics.grok_balance || diagnostics.special_request_type === "kiro_key_fallback"
+    || object(diagnostics.kiro_key_route).mode === "model_chain"
+    || object(diagnostics.moderation_fallback).target_provider) return {};
+  return object(diagnostics.kiro_policy_fallback);
+}
+
 /** A managed-hop status can be local. Never infer this from HTTP 402 alone. */
 export function grokBalance(diagnostics: JsonObject, status: unknown) {
   if (status !== 402) return null;
@@ -26,8 +35,15 @@ export function grokBalance(diagnostics: JsonObject, status: unknown) {
   const wait = typeof delay === "number" && Number.isSafeInteger(delay) && delay > 0 && delay <= 86400 &&
     (state === "cached" || state === "exhausted") ? ` · 当时距下次可尝试还有 ${delay} 秒` : "";
   const direct = skipped && report.managed_service_contacted === false;
-  const detail = direct ? "网关已跳过整个账号池，未转交请求内容" : skipped ? "本地跳过，未请求 Grok" : "上游返回 HTTP 402";
-  return { skipped, label, detail: detail + wait };
+  const internal = skipped && report.managed_service_contacted === true;
+  const detail = direct ? "网关直接跳过，未转交请求内容"
+    : internal ? "内部服务检查后跳过，未请求 Grok 模型"
+    : skipped ? "未请求 Grok 模型" : "上游返回 HTTP 402";
+  const ms = report.route_recheck_ms;
+  const recheck = direct && typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0 && ms <= 86_400_000
+    ? Math.ceil(ms / 1000) : internal && typeof delay === "number" && Number.isSafeInteger(delay) && delay > 0 && delay <= 86400 ? delay : 0;
+  const snapshot = state === "snapshot" && recheck ? ` · 当时约 ${recheck} 秒后可复查余额` : "";
+  return { skipped, label, detail: detail + (snapshot || wait) };
 }
 
 export function usagePermalink(origin: string, id: string): string {

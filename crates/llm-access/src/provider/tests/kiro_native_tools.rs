@@ -559,7 +559,14 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
         assert_eq!(status, StatusCode::FORBIDDEN, "{diag}");
         assert!(!event.session_blocked);
         assert_eq!(diag["harness"]["unknown_policy"]["blocked"], true);
-        assert_eq!(diag["harness"]["unknown_policy"]["kiro_mapping"], reason, "{diag}");
+        let gate = &diag["harness"]["unknown_policy"];
+        assert_eq!(gate["kiro_mapping"], reason, "{diag}");
+        let blocker = match reason {
+            "no_equivalent" => json!({"position":2,"category":"other"}),
+            "schema" => json!({"position":1,"category":"write"}),
+            _ => serde_json::Value::Null,
+        };
+        assert_eq!(gate["kiro_blocker"], blocker);
         assert!(diag["harness"]["kiro_tools"].is_null());
         assert!(!diag.to_string().contains("private instruction"));
         assert!(!diag.to_string().contains("customPrivateFunction"));

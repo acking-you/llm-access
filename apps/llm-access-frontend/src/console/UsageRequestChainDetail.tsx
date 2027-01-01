@@ -12,7 +12,7 @@ import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { UsageCatalog } from "./UsageCatalog";
 import { asArray, asObject, formatDuration, text, type JsonObject } from "./model";
 import { continuationUsage, withNativeUsage } from "./usage-recovery";
-import { grokBalance, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+import { grokBalance, kiroSwitchPlan, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
 function compactLabel(diagnostics: JsonObject) {
   const value = asObject(diagnostics.kiro_context_compaction);
@@ -68,19 +68,34 @@ const switchResults: Record<string, string> = {
 };
 
 function ModelSwitches({ diagnostics }: { diagnostics: JsonObject }) {
-  const plan = asObject(diagnostics.kiro_policy_fallback);
+  const plan = kiroSwitchPlan(diagnostics);
   const switches = asArray(plan.switches).map(asObject);
   if (!switches.length && plan.failure_stage !== "prepare") return null;
-  return <section className="usage-liftgate-review" aria-label="同账号模型切换">
+  return <section className="usage-liftgate-review lg-rc" aria-label="同账号模型切换">
     <strong>上游拒答 · 同账号换模型</strong>
     {switches.map((step, index) => {
       const reason = skipReasons[text(step.configured_skip)];
       const result = text(step.result);
-      return <p key={index}>
-        <Pill tone={result === "succeeded" ? "success" : "warning"}>{switchResults[result] ?? "状态未知"}</Pill>{" "}
-        <code>{text(step.from)} → {text(step.to)}</code>{" · "}{switchReasons[text(step.selection)] || "账号内回退"}
-        {reason && <> · 指定模型{reason}</>}
-      </p>;
+      const rpm = asObject(step.local_rpm);
+      const status = index === switches.length - 1 && result === "failed" && plan.failure_stage !== "prepare" ? plan.failure_status : null;
+      const skipped = step.sent_upstream === false;
+      const first = step.first_protocol_attempt;
+      return <div key={index}>
+        <div className="lg-rc-hop">
+          <Pill tone={skipped ? "neutral" : result === "succeeded" ? "success" : "warning"}>
+            {skipped ? "未发送" : switchResults[result] ?? "状态未知"}
+          </Pill>
+          <code>{text(step.from)}</code><code>→ {text(step.to)}</code>
+        </div>
+        <div className="lg-rc-note">
+          {switchReasons[text(step.selection)] || "账号内回退"}
+          {reason && <> · 指定模型{reason}</>}
+          {step.sent_upstream === true && typeof first === "number" && <> · 上游请求 #{first}</>}
+          {typeof rpm.observed === "number" && typeof rpm.limit === "number" &&
+            <> · {skipped ? "本地 RPM 已满" : "后续重试触及本地 RPM 上限"} {rpm.observed}/{rpm.limit}</>}
+          {typeof status === "number" && <> · HTTP {status}</>}
+        </div>
+      </div>;
     })}
     {plan.failure_stage === "prepare" && <p>下一次切换准备失败 · HTTP {text(plan.failure_status)} · 未发送推理请求</p>}
   </section>;
@@ -95,7 +110,7 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   const mapping = handoff?.mapping;
   return <>
     <ModelSwitches diagnostics={diagnostics} />
-    {balance && <section className="usage-liftgate-review" aria-label="Grok 账号余额">
+    {balance && <section className="usage-liftgate-review lg-rc" aria-label="Grok 账号余额">
       <div className="lg-rc-head"><Pill tone="warning">{balance.label}</Pill><span>{balance.detail}</span></div>
     </section>}
     {handoff && <section className="usage-liftgate-review lg-rc" aria-label="Liftgate 内容审核">
@@ -194,13 +209,13 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const input = reportedInput.length ? reportedInput.reduce((sum, n) => sum + n, 0) : "—";
         const providerId = text(trace.cursor_usage_event_id, text(fallback.cursor_usage_event_id, ""));
         const code = Number(row.status_code ?? 0);
-        const stepClass = code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
+        const stepClass = balance?.skipped && !row.downstream_disconnect ? "skipped" : code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
         return <li key={text(row.id)} className={`console-fallback-route-step ${stepClass}`}>
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
             <header>
               <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
-              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{handoff?.limited || balance?.skipped ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
+              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{balance?.skipped ? "已跳过 · HTTP " : handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
             <UsageModelDecision diagnostics={diagnostics} row={row} onOpenEvent={onOpenEvent} />
             <AccountTimeline diagnostics={diagnostics} />

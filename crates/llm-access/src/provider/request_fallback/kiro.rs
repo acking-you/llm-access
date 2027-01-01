@@ -207,13 +207,15 @@ pub(super) async fn dispatch(
     // The collector retains the native account history on the source attempt.
     // Never attribute its selections to the next provider.
     if let Some(fields) = automatic.diagnostics.as_object_mut() {
-        fields.remove("protocol_attempts");
-        fields.remove("upstream_protocol");
-        fields.remove("protocol_attempts_omitted");
-        fields.remove("kiro_cache_routing");
-        fields.remove("kiro_catalog_discovery");
-        fields.remove("kiro_model_cooldown");
-        fields.remove("aws_bedrock_capability_failures");
+        fields.retain(|field, _| match field.as_str() {
+            // These describe the whole request or link to its owner.
+            "kiro_primary_failure" | "kiro_key_route" | "kiro_session" | "kiro_thinking_guard" => true,
+            "protocol_attempts" | "upstream_protocol" | "protocol_attempts_omitted"
+            | "aws_bedrock_capability_failures" | "pool_retry" => false,
+            // Native refusals, model switches, compaction and account
+            // observations belong only to the leg that produced them.
+            _ => !field.starts_with("kiro_"),
+        });
     }
     merge_routing_diagnostics_json(&mut meta, &automatic.diagnostics.to_string());
     merge_routing_diagnostics_json(&mut meta, &json!({

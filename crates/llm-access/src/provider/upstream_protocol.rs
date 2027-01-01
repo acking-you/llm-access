@@ -164,6 +164,15 @@ impl Trace {
         }
     }
 
+    /// Number of physical send starts for this route, including entries
+    /// already evicted from the bounded receipt.
+    pub(super) fn started_count(&self) -> usize {
+        self.layers
+            .lock()
+            .get(&self.index)
+            .map_or(0, |layer| layer.omitted.saturating_add(layer.sends.len()))
+    }
+
     /// A timeout before response headers may still have sent a request.
     pub(super) fn last_account(&self) -> Option<String> {
         self.layers

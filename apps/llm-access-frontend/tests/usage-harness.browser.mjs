@@ -34,7 +34,7 @@ function request(id, index, group) {
     ], skipped:{no_equivalent:12},
   };
   if (id === "unknown") harness.unknown_policy = blocked
-    ? { source: "system", blocked: true, kiro_mapping: "collision" }
+    ? { source: "system", blocked: true, kiro_mapping: "collision", kiro_blocker: {position:2, category:"shell"} }
     : { source: "instructions", blocked: false, kiro_mapping: "complete" };
   if (id === "unknown" && !blocked) Object.assign(harness, {
     tool_count: 1, signature: "84e82dfcac108493298ffa17",
@@ -225,7 +225,7 @@ try {
     assert.equal(await overview.locator("li").count(), 6);
     await overview.getByText("代表请求").first().click();
     await detail.getByText(/不套用客户端优化/).waitFor();
-    assert.match(await detail.textContent(), /名称冲突.*未调用上游，未封禁会话/);
+    assert.match(await detail.textContent(), /第 2 个工具（命令执行）.*名称冲突.*未调用上游，未封禁会话/);
     assert.equal(await detail.getByLabel("Kiro 工具映射").count(), 0);
     assert.doesNotMatch(await detail.locator("xpath=ancestor::aside").textContent(), /加载完整报文|Token usage 缺失|Credit 缺失/);
     assert.match(await detail.textContent(), new RegExp(sig));

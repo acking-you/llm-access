@@ -207,12 +207,23 @@ function admittedByTools(raw: JsonObject) {
     !!digest(raw.signature) && tools > 0 && tools <= nativeTargets.size;
 }
 
+const blockerCategories = {
+  read: "读取", write: "写入", edit: "编辑", shell: "命令执行", file_search: "文件检索",
+  web_search: "网络搜索", web_fetch: "网页读取", agent: "代理任务", discovery: "工具发现",
+  interaction: "交互确认", tasks: "任务管理", structured: "结构化输出", mcp: "MCP 扩展", other: "其他工具",
+};
+
 function unknownDecision(raw: JsonObject) {
   const gate = record(raw.unknown_policy);
   const field = typeof gate.source === "string" && locations.has(gate.source) ? gate.source : "";
   if (field && gate.blocked === true) {
     const why = labelFor(mappingFailures, gate.kiro_mapping);
-    const message = why ? `工具映射未通过（${why}）。` : "";
+    const blocker = record(gate.kiro_blocker);
+    const position = count(blocker.position);
+    const category = labelFor(blockerCategories, blocker.category);
+    const location = category && position > 0 && position <= Math.min(1024, count(raw.tool_count))
+      ? `第 ${position} 个工具（${category}）` : "工具";
+    const message = why ? `${location}映射未通过（${why}）。` : "";
     return { blocked: true, label: "已拦截", detail: `检测到 ${field} 系统指令。${message}未调用上游，未封禁会话。` };
   }
   if (gate.blocked === false) {

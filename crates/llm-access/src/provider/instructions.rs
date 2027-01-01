@@ -25,7 +25,9 @@ impl ToolCheck<'_> {
             return;
         }
         let result = if h.direct_functions && h.signature.is_some() {
-            VerifiedCatalog::verify(value, h.tool_count, self.names)
+            VerifiedCatalog::verify_with_blocker(value, h.tool_count, self.names, |position, category| {
+                policy.note_blocker(position, category);
+            })
         } else {
             Err("declarations")
         };

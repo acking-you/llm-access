@@ -188,6 +188,12 @@ test("full admission stays unknown and is distinct from a real binding receipt",
   }
   const blocked=reason=>read({unknown_policy:{source:"instructions",blocked:true,kiro_mapping:reason}}).decision;
   assert.match(blocked("collision").detail,/名称冲突/);
+  const location = (position, category) => read({unknown_policy: {
+    source:"system",blocked:true,kiro_mapping:"no_equivalent",kiro_blocker:{position,category},
+  }}).decision.detail;
+  assert.match(location(1, "web_search"), /第 1 个工具（网络搜索）.*没有等价工具/);
+  assert.doesNotMatch(location(2, "other"), /第 2 个/);
+  assert.doesNotMatch(location(1, "private-client"), /private-client|第 1 个/);
   assert.doesNotMatch(blocked("private-tool").detail,/private/);
   assert.equal(read({kiro_tools:{...plan,bindings:[{source:"private",target:"private",arguments:[]}]}}).native,undefined);
 });

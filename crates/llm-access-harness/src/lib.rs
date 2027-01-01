@@ -117,10 +117,32 @@ pub struct UnknownPolicy {
     /// Fixed admission outcome, independent of the actual Kiro wire receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiro_mapping: Option<&'static str>,
+    /// The first rejected declaration, with no user-defined fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiro_blocker: Option<ToolBlocker>,
     /// Keep the original model for the terminal event without duplicating it
     /// in diagnostics or retaining the rejected body.
     #[serde(skip)]
     pub model: Option<String>,
+}
+
+/// Location of an incompatible tool, never a tool name or argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolBlocker {
+    /// One-based position in the direct declaration list.
+    pub position: usize,
+    /// Fixed public operation category.
+    pub category: &'static str,
+}
+
+impl UnknownPolicy {
+    /// Record a rejected Kiro declaration without retaining request text.
+    pub fn note_blocker(&mut self, position: usize, category: &'static str) {
+        self.kiro_blocker = Some(ToolBlocker {
+            position,
+            category,
+        });
+    }
 }
 
 impl HarnessReport {
@@ -137,6 +159,7 @@ impl HarnessReport {
                 blocked: false,
                 availability_probe,
                 kiro_mapping: None,
+                kiro_blocker: None,
                 model: model.filter(|m| prompt::safe_model(m)).map(str::to_owned),
             });
         }

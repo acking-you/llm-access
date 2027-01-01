@@ -85,7 +85,7 @@ export function recoveryFixture() {
         const model = "gpt-5.6-sol";
         const original = "claude-opus-5-6";
         const info = {
-          sol_pool_fallback: { model, terminal: true, previous_status: 429, pool: {
+          sol_pool_fallback: { model, terminal: true, previous_status: 402, pool: {
             ready: 43, eligible: 50, busy: 7, restored: 63, from_valkey: 54, from_postgres: 9, live: 36, candidates: 100,
             unknown: 1, runtime_ready: 86, refresh_due: 7, has_claude: 40, restricted: 2, no_model: 7,
           } },
@@ -106,7 +106,7 @@ export function recoveryFixture() {
           mapped_model: model, request_url: "/v1/messages", request_method: "POST",
           routing_diagnostics_json: JSON.stringify({ ...info, client_protocol: "anthropic_messages", request_chain: {
             chain_id: "sol-route", request_usage_event_id: sol, record_kind: "request", complete: true, attempts: [
-              { id: sol, model: original, provider_type: "kiro", status_code: 502, account_name: "claude-demo", mapped_model: "claude-haiku-5.5",
+              { id: sol, model: original, provider_type: "kiro", status_code: 429, account_name: "claude-demo", mapped_model: "claude-sonnet-5.6",
                 routing_diagnostics_json: {
                   kiro_cache_routing: {
                     catalog_selection: { candidates: 16, live: 10, from_valkey: 4, from_postgres: 1, unknown: 1,
@@ -116,18 +116,20 @@ export function recoveryFixture() {
                         memory_hit: false, refreshed: true } }],
                   },
                   kiro_model_cooldown: { accounts: ["example-01","example-02","example-03","example-04","example-05"], skipped_count: 5, model: original },
-                  kiro_policy_fallback: { switches: [
-                    { from: original, to: "claude-sonnet-5.6", selection: "configured", result:"refused" },
-                    { from: "claude-sonnet-5.6", to: "claude-haiku-5.5", selection: "same_account_claude", configured_skip:"already_tried", result:"failed" },
+                  kiro_policy_fallback: { failure_status: 429, switches: [
+                    { from: original, to: "claude-sonnet-5.6", selection: "configured", result:"refused", sent_upstream:true, first_protocol_attempt:2 },
+                    { from: "claude-sonnet-5.6", to: "claude-haiku-5.5", selection: "same_account_claude", configured_skip:"already_tried", result:"failed", sent_upstream:false, local_rpm:{limit:10, observed:10, retry_after_ms:3700} },
                   ] },
-                  protocol_attempts: [original,"claude-sonnet-5.6","claude-haiku-5.5"].map((model, i) => ({
+                  protocol_attempts: [original,"claude-sonnet-5.6"].map((model, i) => ({
                     protocol: "kiro_responses", attempt: i + 1, model, account_name: "claude-demo", scope: "inference",
-                    status_code: i < 2 ? 200 : 502, outcome: i < 2 ? "refused" : "failed", elapsed_ms: 180 + i * 64,
+                    status_code: 200, outcome: "refused", elapsed_ms: 180 + i * 64,
                   })) } },
-              { id: sol + "-1", model: original, provider_type: "cursor", status_code: 429, mapped_model: "grok-4.7",
+              { id: sol + "-1", model: original, provider_type: "kiro", status_code: 402, mapped_model: "grok-4.7",
                 routing_diagnostics_json: { moderation_fallback: { target_provider: "cursor", target_model: "grok-4.7", attempted: true },
+                  kiro_policy_fallback: { switches: [{from:original,to:"claude-sonnet-5.6",result:"failed"}] },
+                  grok_balance: { state:"snapshot", managed_service_contacted:true, sent_to_upstream:false, retry_after_seconds:60 },
                   protocol_attempts: [{ protocol: "anthropic_messages", attempt: 1, model: "grok-4.7", scope: "managed_hop",
-                    status_code: 429, outcome: "failed", elapsed_ms: 92 }] } },
+                    status_code: 402, outcome: "failed", elapsed_ms: 92 }] } },
               { id: sol + "-2", model: original, provider_type: "kiro", status_code: 200, mapped_model: model, account_name: "sol-demo",
                 routing_diagnostics_json: info, output_tokens: 28 },
             ],
@@ -206,7 +208,7 @@ export async function verifyRecovery(page, address, fixture, shot, mobile = fals
   await original.click();
   await page.waitForURL(url => url.searchParams.get("usage_id") === sol);
   const terminal = page.getByLabel("Sol 末级回退", { exact: true });
-  await terminal.getByText(/gpt-5.6-sol · 前序 HTTP 429/).waitFor();
+  await terminal.getByText(/gpt-5.6-sol · 前序 HTTP 402/).waitFor();
   await terminal.getByText("池内可用 43 / 50 · 本 Key 可选 41").waitFor();
   const inventory = terminal.getByLabel("模型目录来源");
   await inventory.getByText(/Valkey 恢复/).waitFor();
@@ -215,7 +217,19 @@ export async function verifyRecovery(page, address, fixture, shot, mobile = fals
   await initial.getByText("15 / 16", {exact:true}).waitFor();
   assert.equal(await initial.evaluate(el => el.scrollWidth <= el.clientWidth + 2), true);
   assert.equal(await inventory.evaluate(el => el.scrollWidth <= el.clientWidth + 2), true);
-  await page.getByLabel("同账号模型切换").getByText(/指定模型已尝试/).first().waitFor();
+  const change = page.getByLabel("同账号模型切换");
+  await change.getByText(/指定模型已尝试.*本地 RPM 已满 10\/10.*HTTP 429/).waitFor();
+  assert.equal(await change.count(), 1);
+  await change.getByText("未发送", { exact:true }).waitFor();
+  await change.getByText(/上游请求 #2/).waitFor();
+  const balance = page.getByLabel("Grok 账号余额");
+  await balance.getByText(/内部服务检查后跳过.*60 秒后可复查余额/).waitFor();
+  for (const spot of [change, balance]) {
+    assert.equal(await spot.evaluate(el => [el, ...el.querySelectorAll(".lg-rc-head, .lg-rc-hop, .lg-rc-note")]
+      .every(item => item.scrollWidth <= item.clientWidth + 2)), true);
+  }
+  await balance.evaluate(el => el.scrollIntoView({block:"center",behavior:"instant"}));
+  await shot(mobile ? "mobile-grok-balance" : "grok-balance");
   await page.getByText(/Valkey 恢复.*已恢复模型参数.*内存命中/).first().waitFor();
   await page.getByText(/Sol 输入预算 ·/).first().click();
   await page.getByText(/未将 Base64 作为正文/).first().waitFor();

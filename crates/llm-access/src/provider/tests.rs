@@ -6515,6 +6515,22 @@ async fn kiro_policy_fallback_preserves_local_rpm_limit_and_bedrock_error_brandi
         .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok())
         .expect("routing diagnostics");
     assert_eq!(diagnostics["kiro_policy_fallback"]["failure_status"], 429);
+    let step = &diagnostics["kiro_policy_fallback"]["switches"][0];
+    assert_eq!(step["sent_upstream"], false);
+    assert_eq!(step["local_rpm"]["limit"], 2);
+    assert_eq!(step["local_rpm"]["observed"], 2);
+    assert!(step["local_rpm"]["retry_after_ms"]
+        .as_u64()
+        .is_some_and(|ms| ms > 0));
+    assert_eq!(events[0].error_class.as_deref(), Some("account_rpm_limit_exceeded"));
+    assert_eq!(events[0].retry.same_account_retry_count, 0);
+    assert_eq!(
+        diagnostics["protocol_attempts"]
+            .as_array()
+            .expect("sends")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

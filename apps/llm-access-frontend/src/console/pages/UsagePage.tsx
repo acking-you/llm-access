@@ -31,7 +31,7 @@ import { gatewayApi, inventoryProviders, isInventoryProvider, type InventoryProv
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
-import { originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
+import { kiroSwitchPlan, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
 import { UsageModelDecision, UsageRequestChainDetail } from "../UsageRequestChainDetail";
 import { UsageFallbackDetail } from "../UsageFallbackDetail";
@@ -955,13 +955,15 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
   const floorTokens = numberValue(creditFloor.effective_input_floor_tokens);
   if (floorTokens > 0) badges.push({ label: `积分保底 ${compactNumber(floorTokens)} input${creditFloor.growth_limit_bypassed === true ? " · 高频小请求不限倍率" : creditFloor.growth_limit_applied === true ? " · 倍率封顶" : ""}`, tone: "info", title: `计费估算；${text(creditFloor.reference, "")}` });
 
-  const fallback = asObject(diagnostics.kiro_policy_fallback);
+  const fallback = kiroSwitchPlan(diagnostics);
   if (boolValue(fallback.triggered) || text(fallback.result, "") !== "") {
     const source = text(fallback.source_model, "?");
     const target = text(fallback.target_model, "?");
     const switches = Array.isArray(fallback.switches) ? fallback.switches.map(asObject) : [];
     const chain = switches.length ? [text(switches[0].from), ...switches.map(step => text(step.to))].join(" → ") : "";
-    badges.push({ label: chain ? `同号换模型 ×${switches.length}` : `Fallback ${source} → ${target}`, tone: "warning", title: chain || text(fallback.result) });
+    const skipped = switches.filter(step => step.sent_upstream === false).length;
+    const label = skipped ? `已换 ${switches.length - skipped} · 未发 ${skipped}` : `同号换模型 ×${switches.length}`;
+    badges.push({ label: chain ? label : `Fallback ${source} → ${target}`, tone: "warning", title: chain || text(fallback.result) });
   }
   const timeouts = kiroTimeoutPresentation(row);
   if (timeouts.length > 0) {
