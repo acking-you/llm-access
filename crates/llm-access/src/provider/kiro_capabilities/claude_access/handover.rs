@@ -31,6 +31,40 @@ struct Handover {
     starts: Vec<(String, u64)>,
 }
 
+// On Linux the group bits on an ACL-protected file show the ACL mask.
+// systemd grants exactly the service uid read access to a root-owned
+// credential. Accept only that concrete Linux POSIX ACL v2 layout.
+#[cfg(any(target_os = "linux", test))]
+fn service_acl_matches(data: &[u8], uid: u32) -> bool {
+    if uid == 0 || uid == u32::MAX {
+        return false;
+    }
+    let mut expected = Vec::from(2u32.to_le_bytes());
+    for (tag, access, subject) in [
+        (1u16, 4u16, u32::MAX), // owner
+        (2, 4, uid),            // service
+        (4, 0, u32::MAX),       // owning group
+        (16, 4, u32::MAX),      // mask
+        (32, 0, u32::MAX),      // other
+    ] {
+        expected.extend_from_slice(&tag.to_le_bytes());
+        expected.extend_from_slice(&access.to_le_bytes());
+        expected.extend_from_slice(&subject.to_le_bytes());
+    }
+    data == expected
+}
+
+#[cfg(target_os = "linux")]
+fn private_systemd_credential(file: &std::fs::File, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if (meta.uid(), meta.gid(), meta.mode() & 0o7777) != (0, 0, 0o440) {
+        return false;
+    }
+    let mut acl = [0u8; 44];
+    matches!(rustix::fs::fgetxattr(file, "system.posix_acl_access", &mut acl), Ok(44))
+        && service_acl_matches(&acl, rustix::process::geteuid().as_raw())
+}
+
 fn read(path: &Path, now: i64) -> anyhow::Result<Option<Handover>> {
     let meta = match path.symlink_metadata() {
         Ok(value) => value,
@@ -38,15 +72,28 @@ fn read(path: &Path, now: i64) -> anyhow::Result<Option<Handover>> {
         Err(e) => return Err(e.into()),
     };
     ensure!(meta.is_file() && meta.len() <= MAX_BYTES, "invalid Kiro RPM handover file");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        use rustix::fs::OFlags;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file() && meta.len() <= MAX_BYTES, "invalid Kiro RPM handover file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        ensure!(meta.permissions().mode() & 0o077 == 0, "Kiro RPM handover must be private");
+        let private = meta.permissions().mode() & 0o077 == 0;
+        #[cfg(target_os = "linux")]
+        let private = private || private_systemd_credential(&file, &meta);
+        ensure!(private, "Kiro RPM handover must be private");
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= MAX_BYTES, "Kiro RPM handover exceeds limit");
     let data: Handover = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("malformed Kiro RPM handover"))?;
@@ -179,6 +226,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn acl_only_permits_root_and_the_service_user() {
+        let acl = [
+            2, 0, 0, 0, 1, 0, 4, 0, 255, 255, 255, 255, 2, 0, 4, 0, 233, 3, 0, 0, 4, 0, 0, 0, 255,
+            255, 255, 255, 16, 0, 4, 0, 255, 255, 255, 255, 32, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        assert!(service_acl_matches(&acl, 1001));
+        assert!(!service_acl_matches(&acl, 1002));
+        assert!(!service_acl_matches(&acl[..36], 1001));
+        for index in [22, 38] {
+            let mut shared = acl;
+            shared[index] = 4;
+            assert!(!service_acl_matches(&shared, 1001));
+        }
+        let mut extra = acl.to_vec();
+        extra.extend_from_slice(&acl[12..20]);
+        assert!(!service_acl_matches(&extra, 1001));
+    }
+
     #[cfg(unix)]
     #[test]
     fn private_handover_has_a_strict_size_and_freshness_bound() -> anyhow::Result<()> {
@@ -195,8 +261,10 @@ mod tests {
         assert!(read(&path, 0).is_err());
         symlink(&path, root.path().join("alias"))?;
         assert!(read(&root.path().join("alias"), 1).is_err());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
-        assert!(read(&path, 1).is_err());
+        for mode in [0o644, 0o640, 0o440] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            assert!(read(&path, 1).is_err());
+        }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         value["unexpected"] = true.into();
         std::fs::write(&path, value.to_string())?;

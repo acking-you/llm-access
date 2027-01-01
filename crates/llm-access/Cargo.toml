@@ -61,6 +61,9 @@ url = "2.5"
 uuid = { version = "1.24", features = ["v4", "v7"] }
 zstd = "0.13"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
 [dev-dependencies]
 llm-access-admission = { path = "../llm-access-admission", features = ["test-support"] }
 llm-access-geoip = { path = "../llm-access-geoip", features = ["test-support"] }

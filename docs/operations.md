@@ -164,6 +164,9 @@ hex digest of the routing identity and its positive outstanding count.
 Never include credentials or raw account identifiers. Restrict the
 file to its owner and remove the temporary service credential source
 and override after confirming startup. Do not reuse it for a later cut.
+On Linux the mounted service copy may also be root-owned with mode
+`0440` when a POSIX ACL grants read access to the service UID only,
+with no group or other access. Plain group-readable files are rejected.
 
 Fresh counts are restored to the existing shared Kiro limiter before
 serving traffic. Each count occupies a full 60 seconds from restoration
