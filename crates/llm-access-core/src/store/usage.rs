@@ -735,6 +735,8 @@ pub struct UnknownHarnessGroup {
 /// Paginated usage-event query used by admin and public compatibility views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageEventQuery {
+    /// Inspect content denials and their final routing outcomes across pages.
+    pub review_routes: bool,
     /// Client classification, independent of the selected provider and model.
     pub harness: Option<UsageHarnessFilter>,
     /// Optional key filter.
@@ -784,9 +786,32 @@ pub struct UsageEventTotals {
     pub credit_missing_events: u64,
 }
 
+/// One count per business request, including non-403 fallback outcomes.
+/// A dispatch is a gateway HTTP attempt, not a model invoice. Historical
+/// decisions without a transport marker never imply a successful dispatch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReviewRoutes {
+    /// Previous decisions reused without another reviewer request.
+    pub reused: usize,
+    /// Confirmed outbound dispatches, counted once across retries.
+    pub dispatched: usize,
+    /// Subset of dispatches addressed to Grok Build.
+    pub grok_build: usize,
+    /// Completed 2xx replies after dispatch.
+    pub succeeded: usize,
+    /// Denials stopped before a downstream dispatch.
+    pub stopped: usize,
+    /// Stops explicitly attributed to a local limit or exhaustion.
+    pub limited: usize,
+    /// Legacy summaries without enough evidence to assign a disposition.
+    pub unverified: usize,
+}
+
 /// Usage-event page returned by the analytics store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageEventPage {
+    /// Filter-wide disposition counts, only on an explicit review query.
+    pub review_routes: Option<UsageReviewRoutes>,
     /// Bounded cross-page breakdown, only for the unknown harness overview.
     pub unknown_harnesses: Vec<UnknownHarnessGroup>,
     /// Total matching rows.

@@ -259,14 +259,63 @@ fn usage_event_filter_where_sql(columns: &HashSet<String>, table_alias: &str) ->
     )
 }
 #[cfg(feature = "duckdb-runtime")]
-pub fn list_usage_event_summaries_sql(conn: &duckdb::Connection) -> anyhow::Result<String> {
+fn usage_source_sql(columns: &HashSet<String>, review_routes: bool) -> String {
+    let predicates = usage_event_filter_where_sql(columns, "e");
+    if !review_routes {
+        return format!("usage_events e {predicates}");
+    }
+    // Only the explicit drill-down reads diagnostic JSON. Extract the
+    // allowlisted fields in one pass, after applying normal page filters.
+    // Old records may contain just the session bit or a review receipt.
+    let column = |name, missing| usage_event_filter_column_sql(columns, "e", name, missing);
+    let diag = column("routing_diagnostics_json", "CAST(NULL AS VARCHAR)");
+    let blocked = column("session_blocked", "false");
+    let error = column("error_class", "CAST(NULL AS VARCHAR)");
+    let clean = column("stream_completed_cleanly", "true");
+    let disconnected = column("downstream_disconnect", "false");
+    let status = column("status_code", "CAST(NULL AS INTEGER)");
+    format!(
+        r#"(SELECT e.*,
+        coalesce(e.review_fields[2] = 'existing_review' OR
+          (e.review_fields[9] = 'existing_ban' AND e.review_fields[10] = 'true'),false) AS review_reused,
+        coalesce(e.review_fields[3] = 'true',false) AS review_sent,
+        coalesce(e.review_fields[4] = 'grok_build' OR e.review_fields[8]='true',false) AS review_grok,
+        coalesce(e.review_fields[2] IS NOT NULL OR e.review_fields[5]='false',false) AS review_known,
+        coalesce({error} IN ('key_concurrency','grok_balance_skipped') OR {status}=429,false) AS review_limit,
+        ({status} BETWEEN 200 AND 299 AND coalesce({clean},true)
+          AND NOT coalesce({disconnected},false) AND coalesce({error},'')='') AS review_success
+      FROM (
+        SELECT e.*, CASE WHEN strlen({diag}) <= 262144 AND
+             (contains({diag},'"review_fallback"') OR contains({diag},'"content_review"')
+              OR contains({diag},'"existing_ban"'))
+           THEN json_extract_string(try_cast({diag} AS JSON),[
+             '$.review_fallback.trigger', '$.review_fallback.source',
+             '$.review_dispatch.started', '$.review_dispatch.receiver',
+             '$.review_fallback.allowed', '$.content_review.review_action',
+             '$.special_request_type', '$.review_dispatch.grok_build',
+             '$.content_screening.state', '$.content_screening.review_confirmed'])
+           END AS review_fields
+        FROM usage_events e {predicates}
+      ) e
+      WHERE e.review_fields[1]='content_review'
+         OR ({status}=403 AND (coalesce({blocked},false)
+            OR {error}='moderation_content_blocked'
+            OR (e.review_fields[6]='block' AND coalesce(e.review_fields[7],'') <> 'content_review')))
+    ) e"#
+    )
+}
+
+#[cfg(feature = "duckdb-runtime")]
+pub fn list_usage_event_summaries_sql(
+    conn: &duckdb::Connection,
+    review_routes: bool,
+) -> anyhow::Result<String> {
     let columns = duckdb_table_columns(conn, "usage_events")?;
     let select = usage_event_summary_select_exprs(&columns).join(",\n        ");
-    let where_sql = usage_event_filter_where_sql(&columns, "e");
+    let relation = usage_source_sql(&columns, review_routes);
     Ok(format!(
         "SELECT {select}
-    FROM usage_events e
-    {where_sql}
+    FROM {relation}
     LIMIT ?12 OFFSET ?13"
     ))
 }
@@ -274,12 +323,13 @@ pub fn list_usage_event_summaries_sql(conn: &duckdb::Connection) -> anyhow::Resu
 pub fn usage_event_totals_sql(
     conn: &duckdb::Connection,
     breakdown: bool,
+    review_routes: bool,
 ) -> anyhow::Result<String> {
     let columns = duckdb_table_columns(conn, "usage_events")?;
-    let where_sql = usage_event_filter_where_sql(&columns, "e");
+    let relation = usage_source_sql(&columns, review_routes);
     // Reuse the totals scan. Old archives without these columns never
     // contribute to an unknown-client query. Do not read their payloads.
-    let (extra, group, source) = if breakdown {
+    let (mut extra, group, source) = if breakdown {
         let signature = usage_event_filter_column_sql(
             &columns,
             "e",
@@ -306,7 +356,7 @@ pub fn usage_event_totals_sql(
                     THEN json_extract_string(try_cast({summary} AS JSON), \
              '$.harness.unknown_policy.kiro_mapping')
                     END, 'unrecorded') END AS harness_denial
-              FROM usage_events e {where_sql}) e"
+              FROM {relation}) e"
         );
         (
             format!(
@@ -322,8 +372,19 @@ pub fn usage_event_totals_sql(
             source,
         )
     } else {
-        (String::new(), "", format!("usage_events e {where_sql}"))
+        (String::new(), "", relation)
     };
+    if review_routes {
+        extra.push_str(
+            ", count(*) FILTER (WHERE review_reused),
+            count(*) FILTER (WHERE review_sent),
+            count(*) FILTER (WHERE review_sent AND review_grok),
+            count(*) FILTER (WHERE review_sent AND review_success),
+            count(*) FILTER (WHERE NOT review_sent AND review_known),
+            count(*) FILTER (WHERE NOT review_sent AND review_known AND review_limit),
+            count(*) FILTER (WHERE NOT review_sent AND NOT review_known)",
+        );
+    }
     // Older segments predate the credit columns; count every row in them as
     // credit-missing instead of failing the query.
     let credit_total_expr = if columns.contains("credit_usage") {

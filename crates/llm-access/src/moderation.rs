@@ -431,6 +431,14 @@ impl ModerationGate {
             if record.keyword_set_hash != state.keyword_set_hash {
                 return Ok(false);
             }
+            if record.review_confirmed
+                && state
+                    .banned
+                    .get(&record.session_key)
+                    .is_some_and(|id| !state.confirmed_reviews.contains(id))
+            {
+                anyhow::bail!("a hard session block superseded the in-flight review");
+            }
         }
         // Do not route a reviewed session to fallback before its durable state
         // exists. Persistence errors remain fail-closed and may be retried.
@@ -1954,11 +1962,16 @@ mod tests {
                 .is_err());
             assert!(gate.state.read().expect("gate state").banned.is_empty());
             store.fail_write.store(false, Ordering::Relaxed);
+            let in_flight = candidate();
             let id = commit_reviewed_moderation_block(&gate, candidate(), confirmed)
                 .await
                 .expect("persist review")
                 .expect("review remains current");
             assert_eq!(gate.review_confirmed(&id), confirmed);
+            if !confirmed {
+                assert!(commit_reviewed_moderation_block(&gate, in_flight, true).await.is_err());
+                assert!(!gate.review_confirmed(&id));
+            }
             let records = store.records();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].review_confirmed, confirmed);

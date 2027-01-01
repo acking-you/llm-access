@@ -197,8 +197,8 @@ pub use usage::{
     UsageChartPoint, UsageEventInspection, UsageEventPage, UsageEventQuery, UsageEventSource,
     UsageEventStatusKind, UsageEventTotals, UsageFilterOptions, UsageHarnessFilter,
     UsageMetricsDimensionView, UsageMetricsQuery, UsageMetricsReasonView, UsageMetricsSnapshot,
-    UsageMetricsStatusCodeView, UsageMetricsSummary, UsageRollupApplyReport, UsageRollupBatch,
-    UsageRollupDigestMismatch,
+    UsageMetricsStatusCodeView, UsageMetricsSummary, UsageReviewRoutes, UsageRollupApplyReport,
+    UsageRollupBatch, UsageRollupDigestMismatch,
 };
 
 /// Default public Kiro model used after a model-level upstream policy refusal.

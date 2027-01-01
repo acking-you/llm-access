@@ -384,6 +384,7 @@ fn proxy_traffic_bucket_count(start_ms: i64, end_ms: i64, bucket_ms: i64) -> usi
 #[cfg(feature = "duckdb-runtime")]
 fn proxy_traffic_query_as_segment_filter(query: &ProxyTrafficQuery) -> UsageEventQuery {
     UsageEventQuery {
+        review_routes: false,
         harness: None,
         key_id: None,
         provider_type: query.provider_type.clone(),

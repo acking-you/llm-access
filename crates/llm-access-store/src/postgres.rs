@@ -2624,7 +2624,7 @@ model:"cursor-test".into(),
             ..retired_keyword_hit
         };
         assert!(repo
-            .record_moderation_banned_session(reviewed_keyword_hit)
+            .record_moderation_banned_session(reviewed_keyword_hit.clone())
             .await
             .expect("record reviewed hit for keyword retirement"));
         let reviewed_before_delete = repo
@@ -2651,6 +2651,15 @@ model:"cursor-test".into(),
         .await
         .expect("mark keyword hit reviewed and banned")
         .expect("reviewed keyword hit");
+        let late_review = NewModerationBannedSession {
+            hit_key: "concurrent-model-denial".to_string(),
+            review_confirmed: true,
+            ..reviewed_keyword_hit
+        };
+        assert!(!repo
+            .record_moderation_banned_session(late_review)
+            .await
+            .expect("a model reply cannot supersede a manual ban on the same session"));
         let upstream_policy_hit = NewModerationBannedSession {
             hit_key: "hit-upstream-policy".to_string(),
             session_key: "codex:key-1:sess-upstream-policy".to_string(),
@@ -2669,6 +2678,16 @@ model:"cursor-test".into(),
             .record_moderation_banned_session(upstream_policy_hit)
             .await
             .expect("record upstream policy hit"));
+        let snapshot = repo
+            .load_moderation_runtime_snapshot()
+            .await
+            .expect("reload independent hard blocks");
+        for hard_id in ["hit-reviewed-keyword", "hit-upstream-policy"] {
+            assert!(snapshot
+                .banned_sessions
+                .iter()
+                .any(|ban| { ban.hit_key == hard_id && !ban.review_confirmed }));
+        }
         assert_eq!(
             repo.delete_moderation_keyword(free_id)
                 .await

@@ -328,6 +328,7 @@ impl DuckDbUsageRepository {
                 // Do not filter the catalog by provider or key. A receipt-only
                 // segment has no matching top-level key or provider rollup.
                 let query = UsageEventQuery {
+                    review_routes: false,
                     harness: None,
                     key_id: None,
                     provider_type: None,

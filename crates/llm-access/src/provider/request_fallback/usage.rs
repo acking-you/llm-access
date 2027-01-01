@@ -613,6 +613,26 @@ impl ChainStore {
         {
             diagnostics["sol_pool_fallback"] = sol.clone();
         }
+        // A rejected request may finish on a locally skipped node. Retain
+        // the last real send and count all dispatches once on the root.
+        if diagnostics["review_fallback"]["trigger"] == "content_review" {
+            let mut last = None;
+            let mut sends = 0usize;
+            let mut grok = false;
+            for attempt in &attempt_details {
+                let dispatch = &attempt["routing_diagnostics_json"]["review_dispatch"];
+                if dispatch["started"] == true {
+                    last = Some(dispatch);
+                    sends += 1;
+                    grok |= dispatch["receiver"] == "grok_build";
+                }
+            }
+            if let Some(last) = last {
+                diagnostics["review_dispatch"] = last.clone();
+                diagnostics["review_dispatch"]["count"] = json!(sends);
+                diagnostics["review_dispatch"]["grok_build"] = json!(grok);
+            }
+        }
         // Last selected and last sent can differ when the final node fails
         // preflight. The list badge must agree with the detailed send log.
         if let Some(last) = attempt_details

@@ -117,7 +117,9 @@ function Editor({ item, data, onBack }: { item: JsonObject; data: JsonObject; on
     {notice && <p role="status">{notice}</p>}
     <div className="route-context">
       <span>入口审核 · {item.moderation_enabled ? "已开启" : "未开启"}</span>
-      <span>审核拒绝后转发 · {item.moderation_enabled && item.moderation_fallback_enabled ? "已开启" : "未生效"}</span>
+      <span>审核拒绝后转发 · {item.moderation_fallback_enabled
+        ? item.moderation_enabled ? "已开启" : "已开启 · 仅已有判定" : "已关闭"}</span>
+      <a href={"/console/usage?review_routes=true&provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">审核分流记录 ↗</a>
       <a href="/console/policy/review-pool">审核池</a>
       <a href="/console/system/runtime">全局审核配置</a>
       <a href={"/console/usage?provider=kiro&key=" + encodeURIComponent(text(item.id))} target="_blank" rel="noreferrer">此密钥的请求追踪 ↗</a>
@@ -127,6 +129,16 @@ function Editor({ item, data, onBack }: { item: JsonObject; data: JsonObject; on
         protectedRoute={!!policy.enabled && !!item.moderation_enabled}
         onChange={value => { setDraft(value); setNotice(""); setError(""); }} />
       <div className="route-tools">
+        <section className="ops-card">
+          <h2>内容审核拒绝后</h2>
+          {!item.moderation_enabled && <p>入口审核关闭，仍会检查已有的封禁。</p>}
+          <p>{!item.moderation_fallback_enabled ? "此 Key 不转发被拒绝的请求。"
+            : draft.graph ? "按请求模型匹配，只交给明确允许接收的节点。"
+            : listAt(draft, "targets").some(t => t.provider_type === "cursor" && /^(?:grok:)?grok(?:[-.][^:/]+)?$/i.test(text(t.model)))
+              ? "本次拒绝或沿用已确认判定时，跳过 Kiro 与 Liftgate Claude，只尝试已有的 Grok Build。"
+              : "当前顺序链没有 Grok Build，拒绝后就地停止。"}</p>
+          <p className="console-muted">人工封禁、全局阻断和审核故障均不会转发。Key 与接收节点的限额继续生效。</p>
+        </section>
         <ProtectedRoute policy={policy} inventory={inventory} />
         <Preview value={draft} inventory={inventory} protectedRoute={!!policy.enabled && !!item.moderation_enabled} />
         {!draft.graph && <section className="ops-card">

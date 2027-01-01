@@ -246,6 +246,9 @@ async fn dispatch_kiro_review_fallback(input: KiroReviewFallbackInput<'_>) -> Re
         Ok(permit) => permit,
         Err(rejection) => {
             let response = kiro_key_limit_response(&rejection);
+            if let Some(diagnostics) = review_diagnostics {
+                merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+            }
             capture_client_request_body_json(&mut usage_meta, body);
             capture_error_message(&mut usage_meta, "Kiro key request limit reached");
             usage_meta.capture_error_class("key_concurrency");
@@ -1137,13 +1140,16 @@ async fn dispatch_kiro_inner(
             source,
         } => {
             let mut diagnostics = diagnostics;
-            if !sol && source.allows_fallback() && !moderation_fallback_hop
-                && (diagnostics.is_some() || key.fallback.graph.is_none()) {
-                if let Some(fallback_config) = ModerationFallbackConfig::for_review(
-                    &runtime_config, &key, &requested_model,
-                    super::moderation_fallback::ReviewTrigger::Content,
-                    diagnostics.get_or_insert_with(|| serde_json::json!({})),
-                ) {
+            let config = if sol {
+                Err("sol_pool")
+            } else if moderation_fallback_hop {
+                Err("nested_hop")
+            } else {
+                Ok(&runtime_config)
+            };
+            if let Some(fallback_config) = ModerationFallbackConfig::for_block(
+                config, &key, &requested_model, source, &mut diagnostics,
+            ) {
                 return KiroDispatchOutcome::Response(
                     dispatch_kiro_review_fallback(KiroReviewFallbackInput {
                         key: &key,
@@ -1161,7 +1167,6 @@ async fn dispatch_kiro_inner(
                     })
                     .await,
                 );
-                }
             }
             if let Some(diagnostics) = diagnostics.as_ref() {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());

@@ -21,3 +21,85 @@
   .urp-stages { grid-template-columns: 1fr; }
   .urp-stages > div { padding: 9px 12px; }
 }
+
+.review-route-stats, .review-route-detail {
+  container-type: inline-size;
+  min-width: 0;
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.review-route-stats header, .review-route-detail header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+}
+.review-route-stats h3, .review-route-detail h3 { font-size: 14px; margin: 0; }
+.review-route-stats header strong { margin-left: auto; color: var(--primary); }
+.review-route-stats header span, .review-route-stats p, .review-route-detail p,
+.review-route-flow span, .review-route-flow small, .review-route-detail dt, .review-route-id > span {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.review-route-meter {
+  display: flex;
+  width: 100%;
+  height: 6px;
+  border-radius: 4px;
+  background: var(--muted);
+  overflow: hidden;
+  gap: 2px;
+}
+.review-route-meter i { flex-basis: 0; min-width: 2px; }
+.review-route-parts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px 24px; }
+.review-route-parts > div { display: flex; align-items: center; gap: 6px; }
+.review-route-parts b { font-size: 16px; margin-inline-start: auto; }
+.review-route-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+}
+.review-route-flow > svg { color: var(--muted-foreground); }
+.review-route-flow > div {
+  display: grid;
+  align-content: start;
+  align-self: stretch;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 7px;
+  background: var(--accent);
+  overflow-wrap: anywhere;
+}
+.review-route-detail dl, .review-route-id {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 12px;
+  margin: 0;
+}
+.review-route-detail dd { margin: 0; overflow-wrap: anywhere; }
+.review-route-id code { overflow-wrap: anywhere; }
+@container (max-width: 650px) {
+  .review-route-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
+  .review-route-stats header strong { margin-left: 0; }
+}
+@container (max-width: 430px) {
+  .review-route-flow { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  .review-route-flow > svg { transform: rotate(90deg); margin: auto; }
+  .review-route-flow > div { grid-template-columns: 72px minmax(0, 1fr); }
+  .review-route-flow small { grid-column: 2; }
+  .review-route-id { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 285px) {
+  .review-route-parts { grid-template-columns: minmax(0, 1fr); }
+}

@@ -195,4 +195,73 @@ export const fallbackReason: Record<string,string> = {
   no_opted_in_node: "没有匹配且已授权的目标节点",
   node_opt_in: "按目标节点授权执行",
   legacy_content_chain: "沿用旧版内容回退链",
+  legacy_grok: "顺序链只允许当前 Key 已配置的 Grok Build",
+  unconfirmed_ban: "人工封禁或历史记录缺少模型确认",
+  request_only: "仅拒绝本次请求，未授权转发",
+  nested_hop: "内部回退请求不再转发",
+  sol_pool: "Sol 末级不再转发",
+  config_unavailable: "路由配置读取失败",
 };
+
+// Match the Usage query's request-level evidence. Transport approval, HTTP
+// dispatch and successful completion are three separate observations.
+export function denialRoute(row: JsonObject, diagnostics: JsonObject) {
+  const plan = object(diagnostics.review_fallback);
+  const check = object(diagnostics.content_screening);
+  const verdict = object(diagnostics.content_review);
+  const status = Number(row.status_code);
+  const error = value(row.error_class);
+  const legacy = status === 403 && (row.session_blocked === true ||
+    error === "moderation_content_blocked" ||
+    (verdict.review_action === "block" && diagnostics.special_request_type !== "content_review"));
+  if (plan.trigger !== "content_review" && !legacy) return null;
+
+  const dispatch = object(diagnostics.review_dispatch);
+  const sent = dispatch.started === true;
+  const known = sent || !!plan.source || plan.allowed === false;
+  const reused = plan.source === "existing_review" ||
+    (check.state === "existing_ban" && check.review_confirmed === true);
+  const source = reused ? "沿用已确认判定" : plan.source === "unconfirmed_ban" ? "已有封禁"
+    : plan.source === "request_only" ? "仅本次请求" : verdict.review_action === "block" || plan.source === "review"
+      ? "本次复审拒绝" : "历史拦截";
+  const scoped = check.identity_scope === "content" || verdict.review_block_scope === "content"
+    ? "相同 Key 与报文" : verdict.review_block_scope === "request" || plan.source === "request_only"
+      ? "本次请求" : row.session_blocked === true || verdict.review_block_scope === "session" ||
+        check.state === "existing_ban" ? "当前会话" : "";
+  const success = sent && status >= 200 && status < 300 && !error &&
+    row.stream_completed_cleanly !== false && row.downstream_disconnect !== true;
+  const receiver = sent ? dispatch.receiver === "grok_build" ? "Grok Build" : dispatch.receiver === "custom"
+    ? "自定义服务" : value(dispatch.receiver) || "接收节点" : "";
+  const limited = !sent && known && (error === "key_concurrency" || error === "grok_balance_skipped" || status === 429);
+  const reason = error === "grok_balance_skipped" ? "Grok 额度耗尽，已在网关跳过"
+    : limited ? "Key 达到请求速率或并发上限"
+    : plan.allowed === true && !sent && known ? "已选出接收节点，发送前终止"
+    : fallbackReason[value(plan.reason)] || "历史记录缺少转发策略";
+  const label = !known ? "转发状态未知" : !sent ? limited ? "限额跳过" : "拒绝后未转发"
+    : receiver + (success ? " · 转发完成" : " · 转发未完成");
+  const tone: Tone = !known ? "neutral" : success ? "success" : sent ? "danger" : "warning";
+  const names = (v: unknown) => Array.isArray(v) ? v.map(value).filter(Boolean).join("、") : "";
+  return {
+    source, scoped, reason, sent, known, success, receiver, label, tone, reused, limited,
+    reviewId: value(check.review_id) || value(verdict.review_id) || value(object(diagnostics.moderation_fallback).review_id),
+    model: value(dispatch.model), node: value(dispatch.node_id),
+    count: sent ? Math.max(1, Number(dispatch.count) || 1) : 0,
+    eligible: names(plan.eligible_nodes), excluded: names(plan.excluded_nodes),
+    protectedNodes: names(plan.requires_approval),
+  };
+}
+
+export function denialMetrics(snapshot: JsonObject) {
+  const tally = object(snapshot.review_routes);
+  if (typeof tally.dispatched !== "number") return null;
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
+  const total = count(snapshot.total);
+  const dispatched = count(tally.dispatched);
+  const succeeded = count(tally.succeeded);
+  const stopped = count(tally.stopped);
+  const unverified = count(tally.unverified);
+  if (dispatched + stopped + unverified !== total || succeeded > dispatched) return null;
+  return { total, dispatched, succeeded, stopped, unverified,
+    failed: dispatched - succeeded, grok: count(tally.grok_build),
+    limited: count(tally.limited), reused: count(tally.reused) };
+}

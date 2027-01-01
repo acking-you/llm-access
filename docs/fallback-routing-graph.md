@@ -19,16 +19,32 @@ review and retry settings. Two independent node policy flags default to false.
 
 | Field | Required decision |
 |---|---|
-| `allow_moderation_fallback` | Fresh content block and the source key's `moderation_fallback_enabled` |
+| `allow_moderation_fallback` | Fresh or previously confirmed content denial and the source key's `moderation_fallback_enabled` |
 | `allow_thinking_guard_fallback` | Fresh Thinking Guard intervention on a guard-enabled request |
 
 The gateway resolves active nodes against the original request model, removes
 the native pool and unapproved destinations, then applies the remaining graph
 order, weights, deadlines and retries. With no approved destination it keeps
-the local block or preset response. Failed reviews and prior bans cannot
-enter a reviewed graph. These switches do not enable either review or affect
-ordinary error routing. Legacy lists keep their original content fallback
-behavior. Convert a list to a graph for individual permissions.
+the local block or preset response. For an existing decision the gateway
+checks the stored model confirmation and evaluates the key's current route.
+It preserves the original review ID and skips another model review. A ban
+kept after separate adjudication overrides an earlier classifier receipt,
+including across restarts and concurrent reviews. Manual bans, upstream
+policy bans, unconfirmed historical bans, request-only denials, global hard stops,
+review errors and nested review hops cannot open this path. These switches
+leave review activation and ordinary error routing unchanged. Turning off
+new entry scans does not clear earlier session blocks. An existing verified
+decision still follows the current key's receiving policy.
+
+For an ordered list, a content denial can reach only Grok Build models
+already selected for this key. The shared service supplies credentials and
+an endpoint. It cannot add destinations. The internal request pins the Grok
+transport even when another provider offers the same model name.
+Kiro, Liftgate Claude and the terminal Sol pool cannot receive this handoff.
+Key limits and the destination's own quota still apply. If all eligible
+receivers fail, their final error ends the request. Convert the list to
+a graph to set individual receiving permissions. The per-key review link
+opens the [Usage breakdown](usage-request-records.md#content-denial-routing).
 
 The [review pool](kiro-review-pool.md) chooses a classifier. These node
 settings govern the separate decision to forward an original request.

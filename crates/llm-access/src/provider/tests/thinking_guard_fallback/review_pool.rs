@@ -494,7 +494,7 @@ async fn completed_reviews_gate_eligible_nodes_and_preserve_usage_links() {
         );
         assert_eq!(calls[0], if claude { "permission-classifier" } else { "gpt-5.6-sol" });
         if approved {
-            assert_eq!(calls[1], "grok-4.7");
+            assert_eq!(calls[1], if content {"grok:grok-4.7"} else {"grok-4.7"});
         }
         let events = setup.store.usage_events.lock().expect("events");
         assert_eq!(events.len(), 2);
@@ -522,6 +522,43 @@ async fn completed_reviews_gate_eligible_nodes_and_preserve_usage_links() {
         if approved {
             assert_eq!(diag["review_fallback"]["eligible_nodes"], json!(["right"]));
             assert_eq!(diag["review_fallback"]["excluded_nodes"], json!(["wrong"]));
+        }
+        if content && approved {
+            assert_eq!(diag["review_fallback"]["source"], "review");
+            assert_eq!(diag["review_dispatch"]["receiver"], "grok_build");
+            assert_eq!(diag["review_dispatch"]["node_id"], "right");
+            drop(events);
+            drop(calls);
+            // Same session, no second review. Re-evaluate the receiving
+            // nodes against the live policy rather than the saved decision.
+            let again = invoke(&setup).await;
+            assert_eq!(again.status(), StatusCode::OK);
+            let _ = to_bytes(again.into_body(), 1024 * 1024).await.expect("repeat body");
+            wait_for_usage_event_count(&setup.store, 3).await;
+            let repeat = setup
+                .store
+                .usage_events
+                .lock()
+                .expect("events")
+                .iter()
+                .filter_map(|e| {
+                    serde_json::from_str::<Value>(e.routing_diagnostics_json.as_deref()?).ok()
+                })
+                .find(|d| d["review_fallback"]["source"] == "existing_review")
+                .expect("existing decision");
+            assert_eq!(repeat["review_dispatch"]["model"], "grok-4.7");
+            assert_eq!(repeat["review_dispatch"]["started"], true);
+            assert_eq!(
+                repeat["moderation_fallback"]["review_id"],
+                diag["moderation_fallback"]["review_id"]
+            );
+            assert_eq!(
+                *peers.calls.lock().expect("calls"),
+                ["gpt-5.6-sol", "grok:grok-4.7", "grok:grok-4.7"]
+            );
+            setup.store.moderation_fallback_enabled.store(false, Ordering::SeqCst);
+            assert_eq!(invoke(&setup).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(peers.calls.lock().expect("calls").len(), 3);
         }
     }
 }

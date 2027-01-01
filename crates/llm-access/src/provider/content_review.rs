@@ -233,14 +233,17 @@ pub(super) enum ContentGate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ModerationBlockSource {
+    /// Manual bans and older records without a confirmed model decision.
     ExistingBan,
+    /// A previously committed, model-confirmed denial for this scope.
+    ConfirmedBan,
     Reviewed,
     RequestOnly,
 }
 
 impl ModerationBlockSource {
     pub(super) fn allows_fallback(self) -> bool {
-        matches!(self, Self::Reviewed)
+        matches!(self, Self::Reviewed | Self::ConfirmedBan)
     }
 
     pub(super) fn capture_rejection(
@@ -293,7 +296,7 @@ pub(super) async fn apply_content_reviews(
             } => {
                 return ContentGate::Block {
                     source: if gate.review_confirmed(&review_id) {
-                        ModerationBlockSource::Reviewed
+                        ModerationBlockSource::ConfirmedBan
                     } else {
                         ModerationBlockSource::ExistingBan
                     },

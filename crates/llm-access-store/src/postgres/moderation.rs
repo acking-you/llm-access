@@ -137,13 +137,18 @@ impl AdminModerationStore for PostgresControlRepository {
         self.ensure_connection_alive()?;
         let keywords = self.list_moderation_keywords().await?;
         let allowlist_keywords = self.list_moderation_allowlist_keywords().await?;
+        // A separate adjudication (including an admin keeping a ban) overrides
+        // the original classifier receipt. A single hard block wins across hits
+        // for the same session, regardless of which hit was recorded first.
         let banned_rows = self
             .client
             .query(
-                "SELECT DISTINCT ON (session_key) session_key, hit_key, review_confirmed
+                "SELECT DISTINCT ON (session_key) session_key, hit_key,
+                        (review_confirmed AND reviewed_at_ms IS NULL
+                         AND keyword_set_hash NOT LIKE 'upstream-policy:%') AS eligible_review
                  FROM llm_moderation_banned_sessions
                  WHERE status = 'banned'
-                 ORDER BY session_key, review_confirmed DESC, banned_at_ms ASC, id ASC",
+                 ORDER BY session_key, eligible_review ASC, banned_at_ms ASC, id ASC",
                 &[],
             )
             .await
@@ -649,10 +654,17 @@ impl AdminModerationStore for PostgresControlRepository {
                     updated_at_ms,
                     review_confirmed
                  )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                         $13, $14, $15, $16, $17, $18::jsonb, 'banned', $19, $19, $20)
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+                        $13, $14, $15, $16, $17, $18::jsonb, 'banned', $19, $19, $20
+                 WHERE NOT $20 OR NOT EXISTS (
+                     SELECT 1 FROM llm_moderation_banned_sessions
+                     WHERE session_key = $2 AND status = 'banned' AND hit_key <> $1
+                       AND (reviewed_at_ms IS NOT NULL OR NOT review_confirmed
+                            OR keyword_set_hash LIKE 'upstream-policy:%')
+                 )
                  ON CONFLICT (hit_key) DO UPDATE SET review_confirmed = TRUE
                  WHERE llm_moderation_banned_sessions.status = 'banned'
+                   AND llm_moderation_banned_sessions.reviewed_at_ms IS NULL
                    AND EXCLUDED.review_confirmed
                    AND NOT llm_moderation_banned_sessions.review_confirmed",
                 &[

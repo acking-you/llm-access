@@ -1,9 +1,10 @@
 import { useConsoleLoad } from "../use-console-load";
+import { ReviewRouteDetail, ReviewRouteSummary } from "../UsageReviewRoutes";
 import { UsageReviewPath } from "../UsageReviewPath";
 import { HarnessBadge, UsageHarnessBar, UsageHarnessDetail } from "../UsageHarness";
 import { HarnessSummary } from "../UsageRewrite";
 import { harnessScope, readHarness, type HarnessScope } from "../usage-harness";
-import { contentChecks, reviewReceipts, reviewRecords, type ReviewRecord } from "../usage-review";
+import { contentChecks, denialRoute, reviewReceipts, reviewRecords, type ReviewRecord } from "../usage-review";
 import { UsageProtocolTimeline } from "../UsageProtocolTimeline";
 import { protocolName } from "../usage-protocol";
 import { liftgateDecision } from "../liftgate";
@@ -12,7 +13,7 @@ import { UsageDecisions } from "../UsageDecisions";
 import { decisionRuns } from "../usage-decisions";
 import { AccountTimeline, KiroSessionUsage } from "../KiroSessionUsage";
 import { UsageContextCompaction } from "../UsageContextCompaction";
-import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, X } from "lucide-react";
+import { Activity, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, Filter, LoaderCircle, RotateCcw, ShieldAlert, X } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CopyValue,
@@ -54,6 +55,7 @@ import {
 } from "../model";
 
 interface UsageFilters extends HarnessScope {
+  reviewRoutes: boolean;
   provider: "" | InventoryProvider;
   keyId: string;
   model: string;
@@ -176,6 +178,7 @@ const PAGE_SIZE = 10;
 const PAYLOAD_PREVIEW_CHARACTERS = 16_000;
 
 const DEFAULT_FILTERS: UsageFilters = {
+  reviewRoutes: false,
   harness: "",
   signature: "",
   provider: "",
@@ -193,6 +196,7 @@ const DEFAULT_FILTERS: UsageFilters = {
 function usageFilterCount(filters: UsageFilters): number {
   return [
     filters.provider,
+    filters.reviewRoutes,
     filters.harness,
     filters.signature,
     filters.start || filters.end,
@@ -1013,6 +1017,8 @@ function rowBadges(row: JsonObject): UsageBadge[] {
     badges.push({ label: "未调用上游", tone: "neutral", title: errorClass });
     return badges;
   }
+  const route = denialRoute(row, diagnostics);
+  if (route) badges.push({ label: route.label, tone: route.tone, title: route.source + " · " + route.reason });
   if (errorClass) badges.push({ label: errorClass, tone: "danger" });
   // New decisions have a dedicated scope badge. Only old records need
   // the standalone historical flag, which says nothing about current access.
@@ -1654,6 +1660,7 @@ function UsageDetail(props: {
         <span>定位链接</span><CopyValue value={usagePermalink(window.location.origin, text(detail.id, ""))} label="Usage 定位链接" />
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
+      <ReviewRouteDetail event={detail} diagnostics={diagnostics} />
       {(!props.loading || diagnostics.harness != null) &&
         <UsageHarnessDetail diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
       {!deniedHarness && props.detail.payload_deferred === true && (
@@ -1808,7 +1815,7 @@ function UsageDetail(props: {
           { label: "重试原因", value: Array.isArray(detail.same_account_retry_reasons) ? detail.same_account_retry_reasons.map((item) => text(item)).join("；") || "—" : "—" },
           { label: "上游 Header 超时", value: latestHeaderTimeout ? `${compactNumber(headerTimeouts.length)} 次 · deadline ${formatDuration(latestHeaderTimeout.timeoutMs)}` : "否", tone: latestHeaderTimeout ? "warning" : "success" },
           { label: "Quota failover", value: compactNumber(detail.quota_failover_count) },
-          { label: "Session blocked", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "success" },
+          { label: "本次因会话封禁返回 403", value: boolValue(detail.session_blocked) ? "是" : "否", tone: boolValue(detail.session_blocked) ? "danger" : "neutral" },
           { label: "错误分类", value: text(detail.error_class) },
           { label: "图片数量", value: compactNumber(detail.response_image_count ?? detail.image_count) },
         ]} />
@@ -1887,6 +1894,7 @@ function initialUsageFilters(): UsageFilters {
   return {
     ...DEFAULT_FILTERS,
     ...harnessScope(params.get("harness"), params.get("harness_signature")),
+    reviewRoutes: params.get("review_routes") === "true",
     provider: isInventoryProvider(provider) ? provider : "",
     keyId: params.get("key") ?? "",
     model: params.get("model") ?? "",
@@ -1924,6 +1932,7 @@ export function UsagePage() {
     provider: applied.provider,
     harness: applied.harness,
     harness_signature: applied.signature,
+    review_routes: applied.reviewRoutes,
     limit: PAGE_SIZE,
     offset,
     key_id: applied.keyId,
@@ -1943,6 +1952,7 @@ export function UsagePage() {
     const params = new URLSearchParams();
     if (applied.provider) params.set("provider", applied.provider);
     if (applied.harness) params.set("harness", applied.harness);
+    if (applied.reviewRoutes) params.set("review_routes", "true");
     if (applied.signature) params.set("harness_signature", applied.signature);
     if (applied.keyId) params.set("key", applied.keyId);
     if (applied.model) params.set("model", applied.model);
@@ -2081,7 +2091,7 @@ export function UsagePage() {
     setDetail(null);
     setDetailLoading(false);
   };
-  const selectHarness = (scope: HarnessScope) => {
+  const selectScope = (scope: HarnessScope | Pick<UsageFilters, "reviewRoutes">) => {
     closeDetail();
     setError(null);
     setOffset(0);
@@ -2124,7 +2134,14 @@ export function UsagePage() {
             <Pill tone="info">保留 {compactNumber(snapshot.retention_days)} 天</Pill>
           </div>
         }
-        actions={<RefreshButton loading={loading} onClick={() => void load()} />}
+        actions={<>
+          <button type="button" aria-pressed={applied.reviewRoutes} className={applied.reviewRoutes ? "primary" : "ghost"}
+            title="仅看内容审核拒绝及其后续转发，保留其他已应用的筛选条件"
+            disabled={loading} onClick={() => selectScope({ reviewRoutes: !applied.reviewRoutes })}>
+            <ShieldAlert size={15} aria-hidden />审核分流
+          </button>
+          <RefreshButton loading={loading} onClick={() => void load()} />
+        </>}
       />
 
       <section className="console-usage-lookup" aria-label="按 Usage ID 定位">
@@ -2136,6 +2153,7 @@ export function UsagePage() {
         <p className="console-muted">直接定位对应详情，跨 Provider 和在线 / 归档记录，不受下方筛选条件限制。详情中的定位链接可复制分享。</p>
       </section>
 
+      {applied.reviewRoutes && !error && <ReviewRouteSummary snapshot={snapshot} loading={loading} />}
       <StatStrip loading={loading} items={[
         { label: "匹配请求", value: compactNumber(total), hint: `本页 ${events.length} 条`, tone: "info" },
         { label: "Input uncached", value: compactNumber(pathValue(snapshot, "totals.input_uncached_tokens")), hint: "未缓存输入" },
@@ -2216,7 +2234,7 @@ export function UsagePage() {
         <Panel title="请求日志" flush className="console-usage-list-panel">
           <UsageHarnessBar snapshot={snapshot} applied={applied} loading={loading || !!error}
             rows={attribution}
-            onScope={selectHarness} onExample={id => void openDetail({ id }, true)} />
+            onScope={selectScope} onExample={id => void openDetail({ id }, true)} />
           <div className="console-usage-legend">
             <span>请求形态</span><Pill tone="info">流式请求</Pill><Pill tone="neutral">非流式请求</Pill>
             <span>结束方式</span><Pill tone="success">正常结束</Pill><Pill tone="danger">下游连接中断</Pill><Pill tone="danger">上游 / 传输中断</Pill><Pill tone="warning">结束未标记</Pill>
@@ -2281,7 +2299,7 @@ export function UsagePage() {
         {selected && detail ? (
           <aside ref={detailPanel} className="console-usage-inspector" aria-label="Usage 请求详情">
             <UsageDetail key={text(detail.id)} detail={detail} loading={detailLoading}
-              onOpenEvent={(id) => void openDetail({ id }, true)} onClose={closeDetail} onHarness={selectHarness} />
+              onOpenEvent={(id) => void openDetail({ id }, true)} onClose={closeDetail} onHarness={selectScope} />
           </aside>
         ) : null}
       </div>

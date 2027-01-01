@@ -883,28 +883,24 @@ async fn enforce_direct_anthropic_moderation(
             source,
         } => {
             let mut diagnostics = diagnostics;
-            if source.allows_fallback() && !is_moderation_fallback_hop(input.request_headers)
-                && (diagnostics.is_some() || input.key.fallback.graph.is_none())
-                && input.key.moderation_fallback_enabled {
-
-                let runtime_config = match deps.admin_config_store.get_admin_runtime_config().await
-                {
-                    Ok(config) => config,
-                    Err(error) => {
-                        let message =
-                            format!("moderation fallback runtime config unavailable: {error}");
-                        return DirectAnthropicModerationOutcome::Handled(kiro_json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "api_error",
-                            &message,
-                        ));
-                    },
-                };
-                if let Some(fallback_config) = ModerationFallbackConfig::for_review(
-                    &runtime_config, input.key, input.model,
-                    super::moderation_fallback::ReviewTrigger::Content,
-                    diagnostics.get_or_insert_with(|| serde_json::json!({})),
-                ) {
+            let config = if is_moderation_fallback_hop(input.request_headers) {
+                Err("nested_hop")
+            } else if !source.allows_fallback() || !input.key.moderation_fallback_enabled {
+                Err("key_disabled")
+            } else {
+                deps.admin_config_store.get_admin_runtime_config().await.map_err(|error| {
+                    tracing::warn!(%error, "moderation fallback configuration unavailable");
+                    "config_unavailable"
+                })
+            };
+            let fallback_config = ModerationFallbackConfig::for_block(
+                config.as_ref().map_err(|reason| *reason),
+                input.key,
+                input.model,
+                source,
+                &mut diagnostics,
+            );
+            if let Some(fallback_config) = fallback_config {
                 let permit = match try_acquire_key_permit(
                     &deps.request_limiter,
                     input.key,
@@ -913,6 +909,21 @@ async fn enforce_direct_anthropic_moderation(
                 ) {
                     Ok(permit) => permit,
                     Err(rejection) => {
+                        if let Some(diagnostics) = &diagnostics {
+                            merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
+                        }
+                        usage_meta.capture_error_class("key_concurrency");
+                        capture_error_message(&mut usage_meta, "Kiro key request limit reached");
+                        if let Err(error) = record_kiro_selection_failure(KiroSelectionFailureRecord {
+                            control_store: deps.control_store.as_ref(),
+                            key: input.key,
+                            endpoint: input.endpoint,
+                            model: Some(input.model),
+                            status: StatusCode::TOO_MANY_REQUESTS,
+                            meta: &usage_meta,
+                        }).await {
+                            tracing::warn!(%error, "failed to record a rate-limited review handoff");
+                        }
                         return DirectAnthropicModerationOutcome::Handled(kiro_key_limit_response(
                             &rejection,
                         ));
@@ -939,27 +950,30 @@ async fn enforce_direct_anthropic_moderation(
                 })
                 .await;
                 return DirectAnthropicModerationOutcome::Handled(response);
-                }
             }
             if let Some(diagnostics) = diagnostics {
                 merge_routing_diagnostics_json(&mut usage_meta, &diagnostics.to_string());
             }
-            let message = source.capture_rejection(&review_id, input.session_id, &mut usage_meta);
+            let (status, kind, message) = if matches!(config, Err("config_unavailable")) {
+                let message = "Moderation fallback configuration unavailable".to_owned();
+                usage_meta.capture_error_class("moderation_fallback_config_unavailable");
+                capture_error_message(&mut usage_meta, &message);
+                (StatusCode::INTERNAL_SERVER_ERROR, "api_error", message)
+            } else {
+                let message = source.capture_rejection(&review_id, input.session_id, &mut usage_meta);
+                (StatusCode::FORBIDDEN, "permission_error", message)
+            };
             if let Err(error) = record_kiro_selection_failure(KiroSelectionFailureRecord {
                 control_store: deps.control_store.as_ref(),
                 key: input.key,
                 endpoint: input.endpoint,
                 model: Some(input.model),
-                status: StatusCode::FORBIDDEN,
+                status,
                 meta: &usage_meta,
             }).await {
                 tracing::warn!(%error, "failed to record direct Anthropic moderation block");
             }
-            DirectAnthropicModerationOutcome::Handled(kiro_json_error(
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                &message,
-            ))
+            DirectAnthropicModerationOutcome::Handled(kiro_json_error(status, kind, &message))
         },
         ContentGate::ReviewFailed {
             review_id,

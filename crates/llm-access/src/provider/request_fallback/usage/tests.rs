@@ -109,6 +109,41 @@ fn kiro_context_fixture() -> (Arc<Store>, Arc<RequestUsage>, Arc<ChainStore>) {
 }
 
 #[tokio::test]
+async fn rejected_route_keeps_last_send_when_final_attempt_is_a_local_limit() {
+    let (store, _, collector) = kiro_context_fixture();
+    {
+        let mut attempts = collector.events.lock();
+        for (index, event) in attempts.iter_mut() {
+            let mut detail = json!({"review_fallback":{"trigger":"content_review","source":"existing_review","allowed":true}});
+            if *index == 0 {
+                detail["review_dispatch"] =
+                    json!({"started":true,"receiver":"grok_build","model":"grok-4.7"});
+            } else {
+                event.status_code = 402;
+                event.error_class = Some("grok_balance_skipped".into());
+            }
+            event.routing_diagnostics_json = Some(detail.to_string());
+        }
+    }
+    collector.outcome.lock().status = 402;
+    drop(collector);
+    let event = recorded(&store).await;
+    let data: Value = serde_json::from_str(
+        event
+            .routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("json");
+    assert_eq!(data["review_dispatch"]["count"], 1);
+    assert_eq!(data["review_dispatch"]["receiver"], "grok_build");
+    assert_eq!(data["review_dispatch"]["grok_build"], true);
+    assert_eq!(data["request_chain"]["attempt_count"], 2);
+    assert!(data["request_chain"]["attempts"][1]["routing_diagnostics_json"]["review_dispatch"]
+        .is_null());
+}
+
+#[tokio::test]
 async fn final_preflight_does_not_erase_or_duplicate_the_last_actual_protocol() {
     use crate::provider::upstream_protocol::{SendInfo, Wire};
 

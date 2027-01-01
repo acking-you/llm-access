@@ -417,7 +417,7 @@ export function KeyEditor(props: KeyEditorProps) {
             <ToggleField
               checked={draft.moderationFallbackEnabled}
               label="审核拒绝后按顺序回退"
-              description="AI 审核明确拒绝后，按全局 Fallback 配置依次尝试服务与模型；关闭审核时不生效。"
+              description="适用于复审明确拒绝和已确认的历史封禁。顺序链只转给已有的 Grok Build，路由图按节点授权。关闭入口审核仍会检查已有的封禁。"
               onChange={(moderationFallbackEnabled) => update({ moderationFallbackEnabled })}
             />
         </div>

@@ -8215,6 +8215,8 @@ async fn kiro_preferred_anthropic_mode_keeps_moderation_before_fallback() {
 async fn check_anonymous_kiro_retries(mode: &str) {
     let review_captured = native_content_reviewer().await;
 
+    let grok = Arc::new(CapturedAnthropicUpstream::default());
+    let managed = spawn_fake_anthropic_rate_limited_upstream(grok.clone()).await;
     let anthropic_captured = Arc::new(CapturedAnthropicUpstream::default());
     let anthropic_base_url = spawn_fake_anthropic_upstream(anthropic_captured.clone()).await;
     let route_store = Arc::new(StaticKiroWithAnthropicRouteStore {
@@ -8246,6 +8248,8 @@ async fn check_anonymous_kiro_retries(mode: &str) {
         Arc::new(StaticAdminConfigStore {
             config: AdminRuntimeConfig {
                 kiro_review_key_id: Some("review-key".to_string()),
+                moderation_fallback_base_url:managed,
+                moderation_fallback_api_key:"test-only-managed".into(),
                 ..AdminRuntimeConfig::default()
             },
         }),
@@ -8277,11 +8281,6 @@ async fn check_anonymous_kiro_retries(mode: &str) {
     };
     let (first, second, third) = tokio::join!(send("one"), send("two"), send("three"));
     let last = send("four").await;
-    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
-    std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
-    assert_eq!(review_captured.load(Ordering::SeqCst), 1);
-    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
-
     let review_id = {
         let records = store.moderation_records.lock().expect("records");
         assert_eq!(records.len(), 1, "{mode}");
@@ -8299,6 +8298,7 @@ async fn check_anonymous_kiro_retries(mode: &str) {
         assert!(message.contains(&review_id));
     }
     wait_for_usage_event_count(&store, 5).await;
+    {
     let events = store.usage_events.lock().expect("usage events");
     let mut reviewed = 0;
     let mut repeated = 0;
@@ -8315,7 +8315,10 @@ async fn check_anonymous_kiro_retries(mode: &str) {
         let scan = &trace["content_screening"];
         assert_eq!(scan["review_id"], review_id);
         assert_eq!(scan["identity_scope"], "content");
+        assert_eq!(trace["review_fallback"]["reason"],"key_disabled");
+        assert!(trace.get("review_dispatch").is_none());
         if scan["state"] == "existing_ban" {
+            assert_eq!(trace["review_fallback"]["source"],"existing_review");
             assert_eq!(scan["review_confirmed"], true);
             assert!(trace.get("content_review").is_none());
             repeated += 1;
@@ -8333,10 +8336,44 @@ async fn check_anonymous_kiro_retries(mode: &str) {
     // Only the first request starts a real upstream review.
     assert_eq!(state.request_activity.snapshot(None).rpm, 1);
     assert_eq!(state.request_activity.snapshot(None).in_flight, 0);
+    }
+    // Enabling the key after the decision allows just the existing Grok
+    // route. A managed 429 must not reopen native, direct or Sol inference.
+    store
+        .moderation_fallback_enabled
+        .store(true, Ordering::SeqCst);
+    store.fallback.lock().expect("route").sol_pool_fallback = true;
+    let rejected = send("five").await;
+    std::env::remove_var("KIRO_UPSTREAM_BASE_URL");
+    std::env::remove_var("KIRO_FEATURE_CONFIG_UPSTREAM_BASE_URL");
+    assert_eq!(review_captured.load(Ordering::SeqCst), 1);
+    super::kiro_capabilities::clear_kiro_runtime_capability_cache_for_tests();
+
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS, "{mode}");
+    let _ = to_bytes(rejected.into_body(), 8192).await.expect("error");
+    wait_for_usage_event_count(&store, 6).await;
+    assert_eq!(*anthropic_captured.request_count.lock().expect("direct"), 0);
+    assert_eq!(*grok.request_count.lock().expect("Grok"), 1);
+    let events = store.usage_events.lock().expect("events");
+    let last = events
+        .iter()
+        .find(|event| event.status_code == 429)
+        .expect("one denied fallback");
+    let data: serde_json::Value = serde_json::from_str(
+        last.routing_diagnostics_json
+            .as_deref()
+            .expect("diagnostics"),
+    )
+    .expect("JSON");
+    assert_eq!(data["review_fallback"]["source"], "existing_review");
+    assert_eq!(data["review_dispatch"]["receiver"], "grok_build");
+    assert_eq!(data["moderation_fallback"]["review_id"], review_id);
+    assert!(data.get("sol_pool_fallback").is_none());
+    assert_eq!(store.moderation_records.lock().expect("records").len(), 1);
 }
 
 #[tokio::test]
-async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
+async fn kiro_reviewed_block_uses_only_grok_build_when_key_enables_it() {
     let _guard = crate::KIRO_UPSTREAM_ENV_LOCK
         .lock()
         .expect("kiro upstream env lock");
@@ -8449,7 +8486,7 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
     );
     drop(fallback_headers);
     let fallback_bodies = fallback_captured.bodies.lock().expect("fallback bodies");
-    assert_eq!(fallback_bodies[0]["model"], "grok-4.7");
+    assert_eq!(fallback_bodies[0]["model"], "grok:grok-4.7");
     assert_eq!(fallback_bodies[0]["tools"][0]["name"], "web_search");
     drop(fallback_bodies);
 
@@ -8460,7 +8497,9 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
         .find(|event| event.account_name.as_deref() == Some("moderation-fallback/cursor"))
         .expect("fallback usage event");
     assert_eq!(fallback_usage.model.as_deref(), Some("claude-fable-5"));
-    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok-4.7"));
+    // The fixture echoes the provider-qualified wire model. Record its actual
+    // receipt.
+    assert_eq!(fallback_usage.mapped_model.as_deref(), Some("grok:grok-4.7"));
     assert_eq!(fallback_usage.input_uncached_tokens, 3);
     assert_eq!(fallback_usage.output_tokens, 2);
     assert!(!fallback_usage.usage_missing);
@@ -8475,6 +8514,11 @@ async fn kiro_reviewed_block_uses_global_cursor_fallback_when_key_enables_it() {
     )
     .expect("JSON");
     assert_eq!(diagnostics["request_chain"]["attempt_count"], 1);
+    assert_eq!(diagnostics["review_fallback"]["source"], "review");
+    assert_eq!(diagnostics["review_fallback"]["reason"], "legacy_grok");
+    assert_eq!(diagnostics["review_dispatch"]["receiver"], "grok_build");
+    assert_eq!(diagnostics["review_dispatch"]["model"], "grok-4.7");
+    assert_eq!(diagnostics["review_dispatch"]["started"], true);
 }
 
 #[tokio::test]

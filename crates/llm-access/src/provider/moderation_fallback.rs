@@ -6,6 +6,7 @@ mod custom_service;
 mod graph;
 mod grok_quota;
 mod protected;
+mod review_route;
 use std::{io, sync::Arc, time::Duration};
 
 use async_stream::stream;
@@ -76,6 +77,7 @@ pub(super) struct ModerationFallbackInput {
 
 #[derive(Clone)]
 pub(super) struct ModerationFallbackConfig {
+    content_denied: bool,
     pub(super) stopped: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) progress: Option<Arc<parking_lot::Mutex<usize>>>,
     graph: Option<Vec<graph::ResolvedTarget>>,
@@ -137,11 +139,14 @@ impl ModerationFallbackConfig {
             return None;
         }
         if key.fallback.graph.is_none() {
-            report["reason"] =
-                json!(if content { "legacy_content_chain" } else { "graph_not_configured" });
-            report["allowed"] = json!(content);
+            let plan = if content {
+                Self::legacy_content_plan(config, key, &mut report)
+            } else {
+                report["reason"] = json!("graph_not_configured");
+                None
+            };
             diagnostics["review_fallback"] = report;
-            return content.then(|| Self::from(config));
+            return plan;
         }
         let mut resolved = Self::for_key(config, key, model);
         let mut eligible = Vec::new();
@@ -150,6 +155,8 @@ impl ModerationFallbackConfig {
             nodes.retain(|target| {
                 let Some(node) = &target.node else { return false };
                 let permitted = target.target.provider_type != "kiro"
+                    && target.target.provider_type != liftgate::PROVIDER
+                    && !liftgate::reserved_url(&target.target.base_url)
                     && match trigger {
                         ReviewTrigger::Content => node.policy.allow_moderation_fallback,
                         ReviewTrigger::ThinkingGuard => node.policy.allow_thinking_guard_fallback,
@@ -168,6 +175,7 @@ impl ModerationFallbackConfig {
         report["reason"] = json!(if allowed { "node_opt_in" } else { "no_opted_in_node" });
         report["allowed"] = json!(allowed);
         diagnostics["review_fallback"] = report;
+        resolved.content_denied = content;
         allowed.then_some(resolved)
     }
 
@@ -178,6 +186,7 @@ impl ModerationFallbackConfig {
     ) -> Self {
         if key.fallback.graph.is_some() {
             return Self {
+                content_denied: false,
                 stopped: None,
                 progress: None,
                 graph: Some(graph::resolve(config, key, model)),
@@ -227,6 +236,7 @@ impl ModerationFallbackConfig {
         // Stored configs are validated before dispatch.
         let Some(first) = targets.next() else { return Self::from(config) };
         Self {
+            content_denied: false,
             stopped: None,
             progress: None,
             graph: None,
@@ -243,6 +253,7 @@ impl ModerationFallbackConfig {
 impl From<&AdminRuntimeConfig> for ModerationFallbackConfig {
     fn from(config: &AdminRuntimeConfig) -> Self {
         Self {
+            content_denied: false,
             stopped: None,
             progress: None,
             graph: None,
@@ -407,9 +418,10 @@ async fn dispatch_fallback_attempt(
     }
 
     let target_model = input.config.model.trim().to_string();
+    let wire_model = review_route::wire_model(&input, &target_model);
     let mut upstream_body = match rewrite_request_model(
         &input.body,
-        &target_model,
+        &wire_model,
         (input.provider_type == ProviderType::Kiro).then_some(input.key.reasoning_mode),
     ) {
         Ok(body) => body,
@@ -655,6 +667,7 @@ async fn dispatch_fallback_attempt(
         .into_iter()
         .flatten()
         .min();
+    review_route::record_send(&mut input, &target_model);
     let account = fallback_account_label(&input.usage_meta);
     let info = super::upstream_protocol::SendInfo {
         protocol: super::upstream_protocol::Wire::fallback(
@@ -2304,6 +2317,7 @@ mod tests {
             client_body: Bytes::from_static(br#"{"model":"claude-sonnet-4-6"}"#),
             body: Bytes::from_static(br#"{"model":"grok-4.7"}"#),
             config: ModerationFallbackConfig {
+                content_denied: false,
                 stopped: None,
                 progress: None,
                 graph: None,

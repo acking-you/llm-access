@@ -224,6 +224,7 @@ impl Chain {
             }}).to_string());
         }
         input.config = ModerationFallbackConfig {
+            content_denied: input.config.content_denied,
             stopped: input.config.stopped.clone(),
             progress: input.config.progress.clone(),
             graph: None,

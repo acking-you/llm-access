@@ -154,6 +154,31 @@ decisions again after waiting. Earlier approvals, failed reviews and one-off
 request denials never grant approval to another request. Explicit client
 sessions and verified conversation anchors retain their session scope.
 
+## Content denial routing
+
+Use **审核分流** in Usage or open the link from one key's fallback editor.
+The optional `review_routes=true` query on the Usage list applies the active
+filters across all matching pages and selected stores. Each business request
+counts once. HTTP success, rejection by a receiving node, local stops and
+incomplete streams remain distinct. A keyword match alone, a classifier
+receipt, Thinking Guard and unrelated 403s do not qualify.
+
+The response includes `review_routes` only for this view. Its counters partition
+the total into `dispatched`, `stopped` and `unverified`. The `succeeded` count
+requires a clean 2xx outcome after dispatch. The completion rate divides that
+count by dispatched requests. The `grok_build` subset includes any confirmed
+dispatch to Grok Build. The `limited` subset covers local quota and concurrency
+stops. The `reused` count measures prior confirmed decisions reused without
+a new classifier call, across outcomes.
+
+The inline `review_fallback` decision identifies the source, node policy,
+eligible nodes and exclusions. The `review_dispatch` marker records an HTTP
+attempt to a receiving service. Only a provider receipt establishes actual
+model usage. An older approval to route with no send marker is unverified.
+The filtered scan reads bounded inline diagnostics (up to 256 KiB) and
+structured flags. It does not open raw payload files. Normal list queries
+skip the additional JSON extraction.
+
 ## Client harnesses
 
 The console starts with the hot store. Select all sources to include the

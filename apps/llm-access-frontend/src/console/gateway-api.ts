@@ -85,6 +85,7 @@ function json(method: string, body?: JsonValue): RequestInit {
 }
 
 export interface UsageQuery {
+  review_routes?: boolean;
   harness?: string;
   harness_signature?: string;
   provider?: "kiro" | "cursor" | "opencode" | "";
@@ -198,6 +199,7 @@ export const gatewayApi = {
       `/admin/llm-gateway/usage${queryString({
         limit: query.limit ?? 50,
         offset: query.offset ?? 0,
+        review_routes: query.review_routes,
         harness: query.harness,
         harness_signature: query.harness_signature,
         key_id: query.key_id,

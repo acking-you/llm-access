@@ -84,13 +84,13 @@ export function NodePolicyFields({
             onChange={event => onChange({ allow_moderation_fallback: event.target.checked })} />
           允许不合规内容回退
         </label>
-        <small>需同时打开 Key 的内容审核和审核拒绝后转发。</small>
+        <small>仅接收本次复审拒绝或沿用已确认判定的请求。需打开 Key 的拒绝后转发。入口审核决定是否进行新的复审。</small>
         <label className="fb-toggle">
           <input type="checkbox" checked={node.policy.allow_thinking_guard_fallback}
             onChange={event => onChange({ allow_thinking_guard_fallback: event.target.checked })} />
           允许 Thinking Guard 回退
         </label>
-        <small>仅接收已判定的 Guard 拦截。审核失败或已封禁会话不会转发。</small>
+        <small>仅用于 Thinking Guard 的明确判定。内容审核拒绝由上方开关控制。</small>
       </fieldset>}
       <Field label="思考等级">
         <select

@@ -42,6 +42,8 @@ const HOUR_MS: i64 = 60 * 60 * 1000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ListUsageEventsRequest {
     #[serde(default)]
+    review_routes: bool,
+    #[serde(default)]
     harness: Option<String>,
     #[serde(default)]
     harness_signature: Option<String>,
@@ -139,6 +141,8 @@ pub(crate) struct AdminUsageEventsResponse {
     pub(crate) totals: AdminUsageTotalsView,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) unknown_harnesses: Vec<llm_access_core::store::UnknownHarnessGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review_routes: Option<llm_access_core::store::UsageReviewRoutes>,
     pub(crate) events: Vec<AdminUsageEventView>,
     pub(crate) generated_at: i64,
 }
@@ -557,6 +561,7 @@ async fn get_usage_event(
 fn response_from_page(page: UsageEventPage, retention_days: u64) -> AdminUsageEventsResponse {
     AdminUsageEventsResponse {
         unknown_harnesses: page.unknown_harnesses,
+        review_routes: page.review_routes,
         total: page.total,
         offset: page.offset,
         limit: page.limit,
@@ -647,6 +652,7 @@ fn normalize_usage_query(
         None => None,
     };
     Ok(UsageEventQuery {
+        review_routes: request.review_routes,
         harness: llm_access_core::store::UsageHarnessFilter::parse(
             request.harness.as_deref(),
             request.harness_signature,
@@ -1293,9 +1299,34 @@ mod tests {
     }
 
     #[test]
+    fn review_route_filter_is_opt_in_and_keeps_other_usage_filters() {
+        let query = normalize_usage_query(
+            ListUsageEventsRequest {
+                review_routes: true,
+                status_code: Some(200),
+                key_id: Some("test-key".into()),
+                source: Some("all".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("review filter");
+        assert!(query.review_routes);
+        assert_eq!(query.status_code, Some(200));
+        assert_eq!(query.key_id.as_deref(), Some("test-key"));
+        assert_eq!(query.source, UsageEventSource::All);
+        assert!(
+            !normalize_usage_query(ListUsageEventsRequest::default(), None)
+                .expect("default")
+                .review_routes
+        );
+    }
+
+    #[test]
     fn usage_events_response_declares_retention_days() {
         let response = response_from_page(
             UsageEventPage {
+                review_routes: None,
                 unknown_harnesses: Vec::new(),
                 total: 0,
                 offset: 0,
