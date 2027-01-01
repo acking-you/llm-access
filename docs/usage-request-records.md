@@ -78,6 +78,9 @@ additional raw downloads.
 
 For business keys with Kiro model fallback enabled, the gateway looks for
 the requested Opus or Fable version in the key's own eligible pool first.
+A 5.x name with a single nonzero minor digit (for example Fable 5.2)
+is a directory lookup. Its spelling alone grants neither upstream access
+nor a larger context window. The unversioned Fable 5 profile stays separate.
 If no exact match is found, a current account directory must both omit the
 requested version and allow a specific Opus. The highest eligible numeric
 Opus version wins. An exact match takes priority again on the next request.

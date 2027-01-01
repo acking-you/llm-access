@@ -505,6 +505,8 @@ async fn sol_pool_rejects_unknown_aliases_and_invalid_ir_before_rotating() {
     for (model, metadata, enabled) in [
         ("claude-opus-5-66", json!({}), true),
         ("claude-fable-5-11", json!({}), true),
+        ("claude-fable-5-2", json!({}), false),
+        ("claude-fable-5-2", json!({"agent_task_type":"bad-type"}), true),
         ("claude-fable-5-1", json!({}), false),
         ("claude-fable-5.1", json!({"agent_task_type":"bad-type"}), true),
         ("claude-opus-5.6", json!({"agent_task_type":"bad-type"}), true),
@@ -719,6 +721,8 @@ async fn missing_public_version_stays_in_kiro_before_grok_or_sol_on_both_wires()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (entry, responses, stream, requested) in [
         (Entry::Legacy, true, false, "claude-fable-5-1"),
+        (Entry::Legacy, false, true, "claude-fable-5-2"),
+        (Entry::KiroOnly, true, false, "claude-fable-5.2"),
         (Entry::KiroOnly, false, true, "claude-opus-5.6"),
         (Entry::Legacy, false, false, "claude-fable-5.1"),
         (Entry::KiroOnly, true, true, "claude-opus-5-6"),

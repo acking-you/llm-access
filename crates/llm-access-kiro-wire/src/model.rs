@@ -12,6 +12,23 @@ pub fn model_effort_alias(model: &str) -> Option<(&str, &'static str)> {
     Some((base.strip_suffix("-thinking").unwrap_or(base), effort))
 }
 
+// A single minor digit is part of the supported client grammar. Longer
+// fragments can be dates or typos. Do not turn those into billable aliases.
+fn minor_digit(base: &str, family: &str) -> Option<char> {
+    let version = if let Some(version) = base.strip_prefix(family) {
+        version.strip_prefix('-').unwrap_or(version)
+    } else {
+        base.strip_suffix(family)?.strip_suffix('-')?
+    };
+    let minor = version
+        .strip_prefix("5-")
+        .or_else(|| version.strip_prefix('5'))?;
+    match minor.as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(char::from(*digit)),
+        _ => None,
+    }
+}
+
 /// Canonicalize public decimal aliases without granting Kiro availability.
 /// Only per-account discovery may supply the actual native provider ID.
 pub fn decimal_claude_alias(model: &str) -> Option<String> {
@@ -42,17 +59,17 @@ pub fn decimal_claude_alias(model: &str) -> Option<String> {
     };
     let base = base.strip_suffix("-thinking").unwrap_or(base);
     let base = base.strip_suffix("[1m]").unwrap_or(base);
+    for family in ["fable", "opus"] {
+        if let Some(minor) = minor_digit(base, family) {
+            return Some(format!("claude-{family}-5.{minor}{suffix}"));
+        }
+    }
     let id = match base {
         "opus-5-0" | "opus5-0" | "opus50" | "opus-50" | "5-0-opus" => "claude-opus-5",
         "sonnet-5-0" | "sonnet5-0" | "sonnet50" | "sonnet-50" | "5-0-sonnet" => "claude-sonnet-5",
-        "opus-5-6" | "opus5-6" | "opus56" | "opus-56" | "5-6-opus" | "56-opus" => "claude-opus-5.6",
         "sonnet-5-6" | "sonnet5-6" | "sonnet56" | "sonnet-56" | "5-6-sonnet" | "56-sonnet" => {
             "claude-sonnet-5.6"
         },
-        // This public version can use a configured next layer after discovery.
-        // Do not resolve it through a custom Fable 5 profile or the Opus family.
-        "fable-5-1" | "fable5-1" | "fable51" | "fable-51" | "5-1-fable" => "claude-fable-5.1",
-        "opus-5-5" | "opus5-5" | "opus55" | "opus-55" | "5-5-opus" => "claude-opus-5.5",
         "sonnet-5-5" | "sonnet5-5" | "sonnet55" | "sonnet-55" | "5-5-sonnet" => "claude-sonnet-5.5",
         _ => return None,
     };
@@ -173,7 +190,12 @@ pub fn map_model(model: &str) -> Option<String> {
 /// Newer long-context Kiro models get 1M; everything else defaults to 200K.
 pub fn get_context_window_size(model: &str) -> i32 {
     // Recognition for fallback does not imply a larger native context.
-    if decimal_claude_alias(model).is_some_and(|id| !id.starts_with("claude-fable-")) {
+    if decimal_claude_alias(model).is_some_and(|id| {
+        let base = model_effort_alias(&id)
+            .map_or_else(|| id.strip_suffix("-thinking").unwrap_or(&id), |(name, _)| name);
+        matches!(base, "claude-opus-5" | "claude-opus-5.5" | "claude-opus-5.6")
+            || base.starts_with("claude-sonnet-")
+    }) {
         return 1_000_000;
     }
     match map_model(model) {
@@ -215,6 +237,38 @@ mod tests {
         );
         for name in ["claude-fable-5", "claude-fable-5-11", "other:fable-5.1", "fable5.1-ultra"] {
             assert_eq!(decimal_claude_alias(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn new_minor_is_a_directory_lookup_without_implied_capability_or_context() {
+        for (family, minor) in [("fable", 2), ("fable", 3), ("opus", 7)] {
+            let expected = format!("claude-{family}-5.{minor}");
+            for spelling in [
+                format!("claude-{family}-5-{minor}"),
+                format!("anthropic/{family}5.{minor}"),
+                format!("{family}5{minor}"),
+                format!("5.{minor}-{family}"),
+            ] {
+                let input = format!("{spelling}[1m]-thinking-high");
+                assert_eq!(decimal_claude_alias(&input), Some(format!("{expected}-high")));
+                assert_eq!(map_model(&input), None);
+                assert_eq!(generation_5_model_spec(&input), None);
+                assert_eq!(get_context_window_size(&input), 200_000);
+            }
+        }
+        for invalid in [
+            "claude-fable-5-02",
+            "fable-5-2-ultra",
+            "claude-opus-5-66",
+            "claude-fable-5-2-20270101",
+            "other:fable-5-2",
+            "claude-fable-5",
+            "claude-fable-5-0",
+            "opus-6-1",
+            "model-fable-5.2",
+        ] {
+            assert!(decimal_claude_alias(invalid).is_none(), "{invalid}");
         }
     }
 

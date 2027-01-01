@@ -1070,6 +1070,7 @@ async fn missing_opus_and_fable_use_only_authorized_native_directory_entries() {
                 }
                 if auth.ends_with("-exact") {
                     models.push(json!({"modelId":"claude-fable-5.1"}));
+                    models.push(json!({"modelId":"claude-fable-5-2"}));
                 }
                 return Json(json!({"models":models})).into_response();
             }
@@ -1101,6 +1102,9 @@ async fn missing_opus_and_fable_use_only_authorized_native_directory_entries() {
     let mut results = Vec::new();
     for (model, stream, enabled, exact, manual, expected) in [
         ("claude-fable-5-1", false, true, false, false, "claude-opus-5.5"),
+        ("claude-fable-5-2", true, true, false, false, "claude-opus-5.5"),
+        ("claude-fable-5.2", false, true, true, false, "claude-fable-5-2"),
+        ("claude-fable-5-2", false, false, false, false, ""),
         ("claude-opus-5.6", true, true, false, false, "claude-opus-5.5"),
         ("claude-fable-5.1", false, true, false, false, "claude-opus-5.5"),
         ("claude-fable-5.1", true, true, true, false, "claude-fable-5.1"),
