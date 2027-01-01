@@ -2,7 +2,7 @@ import { ArrowUpRight, CalendarDays, ChevronLeft, ChevronRight, CircleHelp, Coin
 import { useEffect, useMemo, useState } from "react";
 import { ErrorNotice, LoadingBlock, PageHeader } from "../components";
 import { gatewayApi } from "../gateway-api";
-import { balance, beijing, credits, metered, portion, usageByKey, type CreditDay, type CreditOverview } from "../kiro-credits";
+import { balance, beijing, credits, hourCredits, metered, portion, usageByKey, type CreditDay, type CreditOverview } from "../kiro-credits";
 import "./credits.css";
 
 const groups = [
@@ -85,18 +85,20 @@ function Hourly({ day }: { day: CreditDay }) {
   const latest = Math.min(23, Math.floor((day.as_of_ms - day.start_ms) / 3600_000));
   const peak = day.hourly.findIndex(row => row.credits === max);
   const current = highlight ?? (max ? peak : latest);
-  const selected = day.hourly[current];
+  const incomplete = day.archive?.incomplete_hours.some(Boolean);
   function hour(index: number) { return String(index).padStart(2, "0") + ":00"; }
   return <div className="kc-hourly" role="group" aria-label="分时消耗">
     <div className="kc-hour-label">
       <span className="kc-key"><i />业务 <i />审核</span>
-      <span>{highlight === null && max > 0 ? "峰值 " : ""}{hour(current)} · {selected ? metered(selected) : "—"} 积分</span>
+      <span>{!incomplete && highlight === null && max > 0 ? "峰值 " : ""}{hour(current)} · {hourCredits(day,current)}</span>
     </div>
     <div className="kc-bars" onMouseLeave={() => setHighlight(null)}>
       {day.hourly.map((row, i) => {
-        const label = hour(i) + " · 业务 " + credits(row.credits - row.review_credits, true) + " · 审核 " + credits(row.review_credits, true);
+        const gap = day.archive?.incomplete_hours[i];
+        const label = gap ? hour(i) + " · 明细不全 · " + hourCredits(day,i)
+          : hour(i) + " · 业务 " + credits(row.credits - row.review_credits, true) + " · 审核 " + credits(row.review_credits, true);
         const height = row.credits > 0 ? Math.max(3, portion(row.credits, max)) : 0;
-        return <button type="button" className={current === i ? "kc-active" : ""} disabled={i > latest} key={i} title={label} aria-label={label}
+        return <button type="button" className={current === i ? "kc-active" : ""} data-gap={gap || undefined} disabled={i > latest} key={i} title={label} aria-label={label}
           onMouseEnter={() => setHighlight(i)} onFocus={() => setHighlight(i)} onBlur={() => setHighlight(null)} onClick={() => setHighlight(i)}>
           <span style={{ height: height + "%" }}><i style={{ height: portion(row.review_credits, row.credits) + "%" }} /></span>
           {(i % 4 === 0 || i === 23) && <small>{String(i).padStart(2,"0")}</small>}
@@ -131,21 +133,23 @@ function KeyTable({ day }: { day: CreditDay }) {
         return <tr key={row.key_id}>
           <td title={row.key_id}><strong>{row.key_name || row.key_id || "未归属"}</strong><small>最近 {beijing(row.last_at_ms)}</small></td>
           <td data-label="总积分" className="kc-spent">
-            <strong title={row.metered ? credits(row.credits,true) : "暂无计量"}>{metered(row,false,true)}</strong>
-            <span><i><b style={{width:share + "%"}} /></i>{day.totals.credits && row.metered ? credits(share) + "%" : "—"}</span>
+            <strong title={row.metered || row.credits > 0 ? credits(row.credits,true) : "暂无计量"}>{metered(row,false,true)}</strong>
+            <span><i><b style={{width:share + "%"}} /></i>{day.totals.credits && (row.metered || row.credits > 0) ? credits(share) + "%" : "—"}</span>
           </td>
           <td data-label="业务请求">{credits(row.requests)}</td>
           <td data-label="审核次数">{credits(row.reviews)}</td>
           <td data-label="审核积分">{metered(row,true,true)}</td>
           <td data-label="计量不全" className={row.missing ? "kc-caution" : ""}>{row.missing}</td>
           <td><div className="kc-row-actions">
-            {row.key_id && row.requests > 0 && <a href={usageByKey(row.key_id, day)} title="查看这一天的业务请求，审核回执归在原请求下">追踪<ArrowUpRight size={13} /></a>}
+            {row.key_id && row.requests > 0 && (row.catalog_records || day.archive?.unavailable_segments
+              ? <span className="kc-caution">明细不全</span>
+              : <a href={usageByKey(row.key_id, day)} title="查看这一天的业务请求，审核回执归在原请求下">追踪<ArrowUpRight size={13} /></a>)}
             {row.key_id && <a aria-label={"用 " + (row.key_name || row.key_id) + " 对话"} href={"/console/kiro/chat?key=" + encodeURIComponent(row.key_id)}><MessagesSquare size={15}/>对话</a>}
           </div></td>
         </tr>;
       })}</tbody>
     </table>
-    {!list.length && <p className="kc-empty">{search ? "没有匹配的 Key" : "这一天还没有 Kiro 用量记录"}</p>}
+    {!list.length && <p className="kc-empty">{search ? "没有匹配的 Key" : day.archive?.unavailable_segments ? "当天明细不全，暂无可核实的消耗" : "这一天还没有已入库的 Kiro 用量记录"}</p>}
     {limit < list.length && <button className="ghost" onClick={() => setLimit(limit+20)}>再显示 20 条</button>}
     <p className="kc-foot">按实际扣费 Key 统计，审核积分已包含在总积分中。业务请求按整条 Usage 计一次，包含失败请求。独立审核回执按审核 Key 归属，不重复累计重试明细。</p>
   </div>;
@@ -208,7 +212,7 @@ export default function CreditsPage() {
     <section className="kc-panel kc-day" aria-label="每日消耗">
       <div className="kc-topline">
         <div><h2><CalendarDays size={16}/>{offset === 0 ? "今日消耗" : offset === 1 ? "昨日消耗" : "当日消耗"}</h2>
-          {day && <span>{beijing(day.start_ms, true)}{offset === 0 ? " · 截至 " + beijing(day.as_of_ms) : " · 全天"}</span>}</div>
+          {day && <span>{beijing(day.start_ms, true)}{offset === 0 ? " · 读取于 " + beijing(day.as_of_ms) : " · 全天"}</span>}</div>
         <div className="kc-calendar">
           <button className="ghost" disabled={loading || offset === 6} onClick={() => select(offset+1)} aria-label="前一天"><ChevronLeft size={16}/></button>
           <button disabled={loading || !offset} className="ghost" onClick={() => select(0)}>今天</button>
@@ -220,14 +224,20 @@ export default function CreditsPage() {
       {day && <>
         <div className="kc-series">
           <div className="kc-primary">
-            <span>已计量积分{day.totals.missing > 0 && <small className="kc-caution"> · 已知下限</small>}</span>
-            <strong title={metered(day.totals,false,true)}>{metered(day.totals)}</strong>
+            <span>已计量积分{(day.totals.missing > 0 || day.archive?.unavailable_segments || day.archive?.recovered_segments) ? <small className="kc-caution"> · 已知下限</small> : null}</span>
+            <strong title={metered(day.totals,false,true)}>{!day.totals.metered && !day.totals.credits && day.archive?.unavailable_segments ? "—" : metered(day.totals)}</strong>
             <p>{credits(day.totals.requests)} 次业务请求 · {day.totals.reviews} 次审核</p>
             <p>其中审核消耗 {metered(day.totals,true,true)} 积分</p>
           </div>
           <Hourly day={day} key={day.start_ms}/>
         </div>
-        {day.totals.missing > 0 && <p className="kc-explain">{day.totals.missing} 条记录的积分回执缺失或不完整，可能包含本地结束的请求。这里只累加已知数值。</p>}
+        {!!day.archive?.recovered_segments && <p className="kc-explain" role="status">
+          {day.archive.recovered_segments} 个归档缺少明细。已按 Key 补入 {day.archive.unallocated.catalog_records} 条记录的汇总，共 {credits(day.archive.unallocated.credits)} 积分。
+          斜线时段仅列可核实的明细，汇总部分不分摊到小时。
+        </p>}
+        {!!day.archive?.unavailable_segments && <p className="kc-explain" role="status">{day.archive.unavailable_segments} 个归档无法核实，未计入总额。斜线时段的明细不完整。</p>}
+        {day.totals.missing > 0 && <p className="kc-explain">{day.archive?.recovered_segments ? "至少 " : ""}{day.totals.missing} 条记录的积分回执缺失或不完整，可能包含本地结束的请求。这里只累加已知数值。</p>}
+        {offset === 0 && <p className="kc-foot">消耗随 Usage 分批入库。在途请求和最近几分钟的用量可能稍后出现。</p>}
         <KeyTable day={day} key={day.start_ms}/>
       </>}
     </section>

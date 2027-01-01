@@ -1,7 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chatSize, preferredKey, readChat } from "../src/console/chat-stream.ts";
-import { balance, beijing, credits, metered, usageByKey } from "../src/console/kiro-credits.ts";
+import { balance, beijing, credits, hourCredits, metered, usageByKey } from "../src/console/kiro-credits.ts";
+
+test("archive totals do not invent a per-receipt count or an hourly charge", () => {
+  const k = {catalog_records:12,credits:78.25,metered:0,metered_reviews:0,review_credits:0,requests:10,reviews:2};
+  assert.equal(metered(k),"78.25");
+  assert.equal(metered(k,true),"—");
+  const d = {archive:{incomplete_hours:[true,true,false]}, hourly:[{}, {...k,metered:1}, {...k,metered:1}]};
+  assert.equal(hourCredits(d,0),"缺明细");
+  assert.equal(hourCredits(d,1),"≥ 78.25 积分");
+  assert.equal(hourCredits(d,2),"78.25 积分");
+});
 
 test("credit labels never present an unobserved balance as zero", () => {
   assert.equal(balance({ identities: 1, provider_missing: 1, provider_remaining: 0 }), "—");

@@ -30,6 +30,7 @@ export type CreditOverview = {
 };
 
 export type Spend = {
+  catalog_records?: number;
   requests: number;
   reviews: number;
   missing: number;
@@ -41,6 +42,12 @@ export type Spend = {
 
 export type KeySpend = Spend & { key_id: string; key_name: string; last_at_ms: number };
 export type CreditDay = {
+  archive?: {
+    recovered_segments: number;
+    unavailable_segments: number;
+    incomplete_hours: boolean[];
+    unallocated: Spend;
+  };
   as_of_ms: number;
   start_ms: number;
   end_ms: number;
@@ -60,8 +67,17 @@ export function credits(value: number, full = false) {
 export function metered(totals: Spend, review = false, full = false) {
   const known = review ? totals.metered_reviews : totals.metered;
   const count = review ? totals.reviews : totals.reviews + totals.requests;
-  if (!known && count > 0) return "—";
-  return credits(review ? totals.review_credits : totals.credits, full);
+  const value = review ? totals.review_credits : totals.credits;
+  if (!known && count > 0 && !(totals.catalog_records && value > 0)) return "—";
+  return credits(value, full);
+}
+
+export function hourCredits(day: CreditDay, index: number) {
+  const hour = day.hourly[index];
+  if (!hour) return "—";
+  const partial = day.archive?.incomplete_hours[index];
+  if (partial && !hour.metered) return "缺明细";
+  return (partial ? "≥ " : "") + metered(hour) + " 积分";
 }
 
 export function balance(group: CreditGroup) {

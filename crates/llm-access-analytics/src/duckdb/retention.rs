@@ -25,7 +25,7 @@ use super::{
     DuckDbUsageConnectionConfig, DuckDbUsageRepository, PersistentUsageWriter,
     RetentionSegmentCandidate, SharedDuckDbUsageConnectionConfig, SingleDuckDbUsageState,
     TieredDuckDbUsageConfig, TieredDuckDbUsageState, TieredUsageCatalogBackend,
-    UsageAnalyticsPruneReport, USAGE_ANALYTICS_RETENTION_DAY_MS,
+    UsageAnalyticsPruneReport, TIERED_SEGMENT_SEALER_LOCK, USAGE_ANALYTICS_RETENTION_DAY_MS,
 };
 
 #[cfg(feature = "duckdb-runtime")]
@@ -167,6 +167,21 @@ fn prune_orphan_archived_duckdb_files(
         if referenced.contains(&path) {
             continue;
         }
+        // A sealer renames its upload before committing the catalog. The
+        // snapshot above may therefore predate either or both operations.
+        // Defer while sealing, then recheck under the same lock. A failed
+        // upload with a pending file still belongs to restart recovery.
+        let Ok(_sealer) = TIERED_SEGMENT_SEALER_LOCK.try_lock() else {
+            continue;
+        };
+        let Some(id) = file_name.strip_suffix(".duckdb") else {
+            continue;
+        };
+        if tiered_pending_dir(config).join(file_name).try_exists()?
+            || catalog_backend.archive_path_for_segment(id)?.as_deref() == Some(path.as_path())
+        {
+            continue;
+        }
         deleted = deleted.saturating_add(remove_duckdb_segment_files(&path)?);
         if let Some(parent) = path.parent() {
             let _ = prune_empty_directories_up_to(&config.archive_dir, parent);
@@ -179,6 +194,40 @@ fn catalog_archived_duckdb_paths(
     catalog_backend: &TieredUsageCatalogBackend,
 ) -> anyhow::Result<HashSet<PathBuf>> {
     catalog_backend.archived_paths()
+}
+
+#[cfg(test)]
+#[test]
+fn orphan_cleanup_never_deletes_a_segment_in_publication_or_recovery() -> anyhow::Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "archive-publishing-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let config = TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: root.join("archive"),
+        rollover_bytes: 1,
+        details_dir: None,
+    };
+    fs::create_dir_all(&config.archive_dir)?;
+    let backend = TieredUsageCatalogBackend::Test(Arc::new(super::TestTieredUsageCatalog::open(
+        root.join("catalog"),
+    )?));
+    let name = "usage-1700000000000-000000000001.duckdb";
+    let path = config.archive_dir.join(name);
+    fs::write(&path, "synthetic")?;
+    {
+        let _sealer = TIERED_SEGMENT_SEALER_LOCK.lock().expect("sealer");
+        assert_eq!(prune_orphan_archived_duckdb_files(&config, &backend)?, 0);
+        assert!(path.exists());
+        fs::create_dir_all(tiered_pending_dir(&config))?;
+        fs::write(tiered_pending_dir(&config).join(name), "pending")?;
+    }
+    assert_eq!(prune_orphan_archived_duckdb_files(&config, &backend)?, 0);
+    assert!(path.exists());
+    fs::remove_dir_all(root)?;
+    Ok(())
 }
 #[cfg(feature = "duckdb-runtime")]
 pub fn prune_expired_detail_day_buckets(

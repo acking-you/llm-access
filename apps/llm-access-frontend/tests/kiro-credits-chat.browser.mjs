@@ -38,7 +38,17 @@ function day(offset) {
   const data=[12,7,2,1,4,6,8,11,18,26,39,50,22,26,39,62,76,45,32,43,0,0,0,0];
   const scale=data.reduce((a,b)=>a+b);
   const hourly=data.map(n=>({metered:1,metered_reviews:1,credits:n*totals.credits/scale,review_credits:n*totals.review_credits/scale}));
-  return {as_of_ms:now,start_ms,end_ms:start_ms+86400000,totals,keys:spend,hourly};
+  const report={as_of_ms:now,start_ms,end_ms:start_ms+86400000,totals,keys:spend,hourly};
+  if (offset===1) {
+    const unallocated={catalog_records:12,credits:50,requests:12,reviews:0};
+    for(const row of [report.totals,spend[0]]) {
+      row.credits+=unallocated.credits;
+      row.requests+=unallocated.requests;
+      row.catalog_records=unallocated.catalog_records;
+    }
+    report.archive={recovered_segments:1,unavailable_segments:0,incomplete_hours:hourly.map((_,i)=>i<5),unallocated};
+  }
+  return report;
 }
 const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_BIN||undefined});
 if (process.env.SHOTS) await mkdir(process.env.SHOTS,{recursive:true});
@@ -115,8 +125,14 @@ try {
     await page.locator(".kc-details summary").click();
     await page.getByRole("button",{name:"前一天"}).click();
     await page.getByText("2026-12-30 · 全天").waitFor();
+    await page.getByText(/按 Key 补入 12 条记录/).waitFor();
+    assert.equal(await page.locator(".kc-bars button[data-gap]").count(),5);
+    await page.locator(".kc-bars button[data-gap]").first().focus();
+    await page.getByText(/00:00 · ≥/).waitFor();
+    assert.equal(await page.locator(".kc-keys tbody tr").first().getByRole("link",{name:"追踪"}).count(),0);
+    await shot("recovered");
     await page.getByRole("button",{name:"今天"}).click();
-    await page.getByText(/2026-12-31 · 截至/).waitFor();
+    await page.getByText(/2026-12-31 · 读取于/).waitFor();
     assert.equal(reportCalls,1);
     assert.equal(ledgerCalls,3);
     await page.getByRole("searchbox",{name:"查找 Key"}).fill("research");

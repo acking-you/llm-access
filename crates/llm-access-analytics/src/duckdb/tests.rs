@@ -4000,6 +4000,55 @@ async fn duckdb_tiered_append_serializes_retention_via_write_gate() {
 }
 
 #[tokio::test]
+async fn missing_credit_archive_returns_other_files_and_marks_affected_hours() {
+    let root = std::env::temp_dir().join(format!(
+        "kiro-credit-missing-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    let archive = root.join("archive");
+    let repo = super::DuckDbUsageRepository::open_tiered(super::TieredDuckDbUsageConfig {
+        active_dir: root.join("active"),
+        archive_dir: archive.clone(),
+        rollover_bytes: 1,
+        details_dir: None,
+    })
+    .expect("open test store");
+    let mut e = test_usage_event();
+    let now = e.created_at_ms + 7_200_000;
+    e.credit_usage = Some("3".into());
+    repo.append_usage_event(&e).await.expect("write first");
+    wait_for_tiered_usage_event(&repo, &e.event_id).await;
+    let mut paths = Vec::new();
+    super::segment::collect_files_recursive(&archive, &mut paths).expect("files");
+    let file = paths
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|s| s == "duckdb"))
+        .expect("archive");
+    let hour = ((e.created_at_ms + 28_800_000).rem_euclid(86_400_000) / 3_600_000) as usize;
+    e.event_id = "second".into();
+    e.created_at_ms += 3_600_000;
+    e.credit_usage = Some("4".into());
+    repo.append_usage_event(&e).await.expect("write second");
+    wait_for_tiered_usage_event(&repo, &e.event_id).await;
+    let saved = root.join("test-saved");
+    std::fs::rename(&file, &saved).expect("simulate gap");
+    let view = || serde_json::to_value(repo.kiro_credit_day(now, 0).expect("report")).expect("day");
+    let partial = view();
+    assert_eq!(partial["totals"]["credits"], 4.);
+    assert_eq!(partial["archive"]["unavailable_segments"], 1);
+    assert_eq!(partial["archive"]["incomplete_hours"][hour], true);
+    assert_eq!(partial["archive"]["incomplete_hours"][hour + 1], false);
+    std::fs::rename(saved, file).expect("restore");
+    let repaired = view();
+    assert_eq!(repaired["totals"]["credits"], 7.);
+    assert_eq!(repaired["archive"]["unavailable_segments"], 0);
+    drop(repo);
+    std::fs::remove_dir_all(root).expect("test cleanup");
+}
+
+#[cfg(feature = "duckdb-runtime")]
+#[tokio::test]
 async fn kiro_credit_day_observes_beijing_day_and_counts_each_receipt_once() {
     let root = std::env::temp_dir().join(format!(
         "kiro-credit-{}-{}",

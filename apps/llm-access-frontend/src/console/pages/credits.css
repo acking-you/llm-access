@@ -58,6 +58,7 @@
 .kc-bars { display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: clamp(1px, .34vw, 6px); padding-bottom: 21px; }
 .kc-bars button { position: relative; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; height: 72px; width: 100%; border: 0; border-radius: 4px; padding: 0; background: var(--surface-sunk); box-shadow: none; }
 .kc-bars button.kc-active { outline: 1px solid var(--primary); outline-offset: 1px; }
+.kc-bars button[data-gap]::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; background: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--warning) 46%, transparent) 4px 6px); }
 .kc-bars button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .kc-bars button > span { display: block; background: var(--kc-blue); border-radius: 4px 4px 2px 2px; overflow: hidden; width: 100%; }
 .kc-bars i { display: block; background: var(--kc-teal); width: 100%; }

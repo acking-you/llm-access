@@ -374,3 +374,20 @@ The worker limits reporting to one scan at a time, reads facts and compressed
 receipts in batches, and never opens request detail objects. The scan fails
 explicitly above 250,000 unique records or 10,000 keys in one day. It makes
 no persistent changes to the analytics schema or the original receipts.
+
+An absent immutable file does not discard the other segments in the day.
+For a missing file entirely inside that day the worker checks the existing
+Postgres event locators, key totals and endpoint counts in one read-only
+snapshot. It accepts an aggregate only when all events are accounted for,
+the IDs are disjoint from the detail already counted, and every Kiro key
+has either business or review rows alone. Extra receipt locators, mixed
+roles and partial-day segments are not guessed. A file that is present but
+cannot be read still returns an error.
+
+The response reports recovered and unavailable segments under `archive`.
+Recovered amounts count once in each key and in daily totals. They cannot
+establish individual receipt availability or the time of a charge. Add
+`archive.unallocated` to the sum of the 24 hourly buckets to reconcile the
+daily totals. `archive.incomplete_hours` marks affected ranges. The console
+flags these days as lower bounds and shows no invented detail or charge
+times. A later read uses the original file again if it becomes available.

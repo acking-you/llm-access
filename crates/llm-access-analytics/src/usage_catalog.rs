@@ -1,5 +1,7 @@
 //! Postgres-backed archived usage catalog metadata for tiered analytics.
 
+pub(crate) mod credits;
+
 use std::{collections::HashSet, path::PathBuf};
 
 use anyhow::{anyhow, Context};
