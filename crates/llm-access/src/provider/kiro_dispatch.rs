@@ -1786,7 +1786,17 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         }
     }
-    let mut conversion = match conversion {
+    let conversion = conversion.and_then(|mut input| {
+        if let Some(native) = &guard_deps.native_tools {
+            native.bind(&mut input, &payload).map_err(|reason| {
+                ConversionError::InvalidRequest(format!(
+                    "Kiro tool mapping changed during normalization ({reason})"
+                ))
+            })?;
+        }
+        Ok(input)
+    });
+    let conversion = match conversion {
         Ok(conversion) => conversion,
         Err(err) => {
             let message = err.to_string();
@@ -1811,9 +1821,6 @@ async fn dispatch_kiro_inner(
             return KiroDispatchOutcome::Response(response);
         },
     };
-    if let Some(native) = &guard_deps.native_tools {
-        native.bind(&mut conversion, &payload);
-    }
     let upstream_model_id = conversion.canonical.model.clone();
     if sol && upstream_model_id != super::review_pool::SOL_MODEL {
         return KiroDispatchOutcome::Response(kiro_json_error(

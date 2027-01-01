@@ -199,13 +199,27 @@ export function replacedSpan(original: string, bytes: number): [number, number] 
 // Attribution belongs to the request owner. Never infer it from prompts,
 // model names, provider type, or the last hop in a fallback chain.
 const locations = new Set(["system", "instructions", "messages.system", "input.system"]);
+function admittedByTools(raw: JsonObject) {
+  const gate = record(raw.unknown_policy);
+  const tools = count(raw.tool_count);
+  return raw.id === "unknown" && gate.kiro_mapping === "complete" && gate.blocked === false &&
+    typeof gate.source === "string" && locations.has(gate.source) && gate.availability_probe !== true &&
+    !!digest(raw.signature) && tools > 0 && tools <= nativeTargets.size;
+}
+
 function unknownDecision(raw: JsonObject) {
   const gate = record(raw.unknown_policy);
   const field = typeof gate.source === "string" && locations.has(gate.source) ? gate.source : "";
   if (field && gate.blocked === true) {
-    return { blocked: true, label: "已拦截", detail: `检测到 ${field} 系统指令，已在网关拦截本次请求。未调用上游，未封禁会话。` };
+    const why = labelFor(mappingFailures, gate.kiro_mapping);
+    const message = why ? `工具映射未通过（${why}）。` : "";
+    return { blocked: true, label: "已拦截", detail: `检测到 ${field} 系统指令。${message}未调用上游，未封禁会话。` };
   }
   if (gate.blocked === false) {
+    if (admittedByTools(raw)) {
+      const n = count(raw.tool_count);
+      return { blocked: false, label: "工具映射放行", detail: `${n} / ${n} 个工具均可与 Kiro 双向转换，继续执行常规审核和路由。` };
+    }
     if (field && gate.availability_probe === true) {
       return { blocked: false, label: "可用性探测", detail: "符合短探测格式，继续执行常规审核和路由。" };
     }
@@ -238,6 +252,9 @@ const nativeSkips: Record<string, string> = {
   no_equivalent: "没有等价工具", collision: "名称冲突", schema: "参数结构不兼容",
   history: "历史调用不兼容", pinned: "客户端指定了工具", budget: "超出映射上限",
 };
+const mappingFailures = {
+  ...nativeSkips, declarations: "缺少可核验的直接工具声明", ambiguous: "存在多种参数映射",
+};
 const nativeErrors: Record<string, string> = {
   argument_name: "参数名冲突", argument_json: "参数 JSON 不完整或有重复字段",
   argument_shape: "参数与客户端声明不符", invalid_sequence: "调用顺序或 ID 冲突",
@@ -254,8 +271,8 @@ function nativeReceipt(value: unknown) {
   for (const item of raw.bindings) {
     const { source, target, arguments: args, history, restored } = record(item);
     if (typeof source !== "string" || typeof target !== "string" ||
-        !nativeTargets.get(target)?.includes(source) || seen.has(target) ||
-        !Array.isArray(args) || args.length > 8) return;
+        !nativeTargets.has(target) || seen.has(target) || !Array.isArray(args) || args.length > 8 ||
+        (source === target ? args.length !== 0 : !nativeTargets.get(target)?.includes(source))) return;
     const fields: string[] = [];
     for (const pair of args) {
       if (!Array.isArray(pair) || pair.length !== 2 ||
@@ -294,10 +311,14 @@ export function readHarness(diagnostics: JsonObject) {
   const rewrite = mark && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
   const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
   const retained = mark && !rewrite ? labelFor(keepReasons, raw.retained) : "";
+  const compatible = admittedByTools(raw);
+  const receiptPlan = mark || compatible ? nativeReceipt(raw.kiro_tools) : undefined;
+  const native = compatible && (receiptPlan?.mapped !== raw.tool_count || receiptPlan?.total !== raw.tool_count)
+    ? undefined : receiptPlan;
   return {
     id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
     decision: raw.id === "unknown" ? unknownDecision(raw) : undefined,
-    native: mark ? nativeReceipt(raw.kiro_tools) : undefined,
+    native, compatible,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
     base: changed ? count(raw.base_blocks) : 0,

@@ -213,6 +213,14 @@
 }
 .usage-harness-detail p { margin: 0; }
 .harness-decision { line-height: 1.65; }
+.harness-decision[data-compatible="true"] strong {
+  background: var(--success-soft);
+  color: var(--success);
+  border-radius: 4px;
+  padding: 2px 5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .harness-summary[data-impact="blocked"], .harness-decision[data-blocked="true"] strong {
   color: var(--destructive);
   font-weight: 600;

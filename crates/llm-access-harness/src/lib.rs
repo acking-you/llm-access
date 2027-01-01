@@ -56,6 +56,10 @@ pub struct HarnessReport {
     /// clients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    /// Original declarations are all direct client functions. Kept in process
+    /// so a protocol adapter cannot downgrade hosted or namespaced tools.
+    #[serde(skip)]
+    pub direct_functions: bool,
     /// First system slots replaced (zero or one).
     pub base_blocks: usize,
     /// Standalone client introductions removed outside the template.
@@ -87,6 +91,7 @@ impl Default for HarnessReport {
             rewrite: None,
             retained: None,
             tool_count: 0,
+            direct_functions: false,
             signature: None,
             base_blocks: 0,
             identity_blocks: 0,
@@ -109,6 +114,9 @@ pub struct UnknownPolicy {
     /// A constrained availability check can continue to normal evaluation.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub availability_probe: bool,
+    /// Fixed admission outcome, independent of the actual Kiro wire receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiro_mapping: Option<&'static str>,
     /// Keep the original model for the terminal event without duplicating it
     /// in diagnostics or retaining the rejected body.
     #[serde(skip)]
@@ -128,6 +136,7 @@ impl HarnessReport {
                 source,
                 blocked: false,
                 availability_probe,
+                kiro_mapping: None,
                 model: model.filter(|m| prompt::safe_model(m)).map(str::to_owned),
             });
         }
@@ -201,6 +210,16 @@ impl Analysis {
         }
         result.report.tool_count = catalog.specs.len();
         result.report.signature = Some(catalog.signature());
+        result.report.direct_functions = catalog.specs.iter().all(|tool| tool.direct)
+            && tools.iter().all(|tool| {
+                tool.get("type").is_none_or(|t| {
+                    t == "function"
+                        || t == "client"
+                        || (t == "custom"
+                            && tool["input_schema"].is_object()
+                            && tool.get("format").is_none())
+                })
+            });
         let assessment = shape::assess(&catalog.specs, detect::identify(&catalog.specs));
         result.report.shape = assessment.evidence;
         result.report.conflicts = assessment.conflicts;

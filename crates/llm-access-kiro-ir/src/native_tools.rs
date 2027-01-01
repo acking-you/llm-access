@@ -5,6 +5,8 @@
 //! this module. Unknown names never become Kiro capabilities.
 
 mod binding;
+mod verified;
+pub use verified::VerifiedCatalog;
 mod rules;
 mod stream;
 #[cfg(test)]
@@ -84,9 +86,8 @@ impl ToolBridge {
             if matches.next().is_some()
                 || !binding.same_contract(schema)
                 || conversation.tools.iter().any(|t| {
-                    t.tool_specification
-                        .name
-                        .eq_ignore_ascii_case(binding.target)
+                    t.tool_specification.name != binding.wire
+                        && t.tool_specification.name.eq_ignore_ascii_case(binding.target)
                 })
                 || compatible_history(conversation, binding).is_none()
             {
@@ -142,13 +143,7 @@ fn compatible_history(conversation: &Conversation, binding: &Binding) -> Option<
         let Turn::Assistant(phase) = turn else { continue };
         for part in &phase.parts {
             let AssistantPart::Call(call) = part else { continue };
-            if call.name.eq_ignore_ascii_case(binding.target) {
-                return None;
-            }
-            if call.name == binding.wire || call.name == binding.qualified {
-                if !binding.accepts(call.input.as_object()?) {
-                    return None;
-                }
+            if binding.check_call(&call.name, &call.input).ok()? {
                 count += 1;
             }
         }

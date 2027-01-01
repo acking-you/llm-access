@@ -174,7 +174,7 @@ rewrite. Its `unknown_policy` records a source (`system`, `instructions`,
 `messages.system` or `input.system`) when present, the `blocked` decision and
 an optional `availability_probe` flag. Old records lack this decision.
 When the [admission switch](operations.md#request-admission) is enabled,
-unknown catalogs with nonempty system instructions receive HTTP 403
+unknown catalogs with nonempty system instructions normally receive HTTP 403
 (`unknown_harness_with_system`) before any upstream call. This never creates
 a session ban. The denial receipt omits the body. Developer-only and user
 content do not count as system instructions. Requests without tools keep
@@ -182,6 +182,14 @@ their own category. A single short availability question with an exact
 neutral instruction, no history, no forced tool call and up to eight
 unmatched tools can still enter normal admission. A client header alone
 never grants this exception. Authentication and all other checks still apply.
+
+With both switches enabled, an unknown Kiro request can also enter normal
+review when every declared function passes the [reversible mapping
+check](kiro-client-tools.md#unknown-clients). In this case
+`unknown_policy.kiro_mapping` is `complete`, `blocked` is false, and the
+identity remains `unknown`. A failed check records a fixed reason. Admission
+does not count as a binding, an upstream send or a returned tool call.
+Managed ingress and other providers cannot claim this exception.
 
 The classifier inspects at most 1,024 tools, with a 2 MiB traversal
 budget for declarations and a 512 KiB budget for instruction processing.

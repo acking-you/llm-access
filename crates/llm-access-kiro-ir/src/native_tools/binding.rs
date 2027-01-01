@@ -183,10 +183,29 @@ impl Binding {
         }
     }
 
+    pub fn check_call(&self, name: &str, input: &Value) -> Result<bool, &'static str> {
+        if name == self.wire || name == self.qualified {
+            if !input.as_object().is_some_and(|obj| self.accepts(obj)) {
+                return Err("history");
+            }
+            return Ok(true);
+        }
+        if name.eq_ignore_ascii_case(self.target) {
+            return Err("history");
+        }
+        Ok(false)
+    }
+
+    pub fn rebind(&self, schema: &Value) -> Result<Self, &'static str> {
+        let bound = Self::new(self.rule, schema, &self.wire, &self.qualified)?;
+        if bound.fields != self.fields || bound.arguments != self.arguments {
+            return Err("schema");
+        }
+        Ok(bound)
+    }
+
     pub fn same_contract(&self, schema: &Value) -> bool {
-        Self::new(self.rule, schema, &self.wire, &self.qualified).is_ok_and(|current| {
-            self.fields == current.fields && self.arguments == current.arguments
-        })
+        self.rebind(schema).is_ok()
     }
 
     pub fn schema(&self, schema: &mut Value) {

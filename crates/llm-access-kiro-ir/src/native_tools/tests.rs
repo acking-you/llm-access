@@ -516,3 +516,105 @@ fn references_and_ambiguous_optional_aliases_stay_untouched() {
     assert!(bridge.apply_again(&mut altered).is_err());
     assert_eq!(altered.tools[0].tool_specification.name, "Bash");
 }
+
+fn direct(tools: &[Tool]) -> Value {
+    let declarations = tools
+        .iter()
+        .map(|t| {
+            let spec = &t.tool_specification;
+            json!({"name":spec.name,"input_schema":spec.input_schema.json})
+        })
+        .collect::<Vec<_>>();
+    json!({"tools":declarations,"messages":[{"role":"user","content":"hello"}]})
+}
+
+#[test]
+fn complete_bindings_are_independent_of_harness_score_and_require_unambiguous_targets() {
+    let tools = [
+        decl("read", "filePath"),
+        decl("Write", "file_path content"),
+        decl("edit", "path oldText newText"),
+        decl("exec_command", "cmd workdir"),
+        decl("glob", "pattern"),
+        decl("Grep", "pattern glob"),
+        decl("ls", "path"),
+        decl("web_fetch", "url"),
+    ];
+    for count in 1..=tools.len() {
+        let mut input = ir(tools[..count].to_vec());
+        let verified =
+            VerifiedCatalog::verify(&direct(&input.tools), count, None).expect("complete");
+        let bridge = verified
+            .bind(&mut input, &Default::default(), None)
+            .expect("bound");
+        let report = bridge.receipt().expect("receipt");
+        assert_eq!(report["mapped"], count);
+        assert_eq!(report["declared"], count);
+        let mut retry = ir(tools[..count].to_vec());
+        bridge.apply_again(&mut retry).expect("same request");
+        assert_eq!(json!(input.tools), json!(retry.tools));
+    }
+    for (tools, reason) in [
+        (
+            vec![decl("Read", "file_path"), decl("mcp__client__exec_command", "cmd")],
+            "no_equivalent",
+        ),
+        (vec![decl("Read", "file_path"), decl("read_file", "path")], "collision"),
+        (vec![decl("read", "filePath path")], "collision"),
+        (vec![decl("exec_command", "cmd"), decl("Bash", "command")], "collision"),
+        (vec![decl("run_command", "cmd")], "schema"),
+        (vec![decl("edit", "path oldText newText oldString newString")], "ambiguous"),
+        (vec![decl("Write", "file_path")], "schema"),
+    ] {
+        assert_eq!(VerifiedCatalog::verify(&direct(&tools), tools.len(), None).err(), Some(reason));
+    }
+    let native = vec![decl("fs_write", "path text")];
+    let mut request = direct(&native);
+    request["messages"] = json!([{"role":"assistant","content":[{"type":"tool_use","name":"fs_write","input":{"path":"x","text":"y"}}]}]);
+    let v = VerifiedCatalog::verify(&request, 1, None).expect("compatible native");
+    let mut stream = ToolStream::new(
+        &v.bind(&mut ir(native), &Default::default(), None)
+            .expect("native"),
+    );
+    let out = stream
+        .push(&call("id", "fs_write", r#"{"path":"z","text":"same"}"#, true))
+        .expect("identity");
+    assert_eq!(out[0].name, "fs_write");
+    assert_eq!(stream.push(&call("bad", "fs_write", "{}", true)).err(), Some("argument_shape"));
+}
+
+#[test]
+fn ingress_and_compiler_must_agree_on_the_whole_catalog() {
+    let write = decl("Write", "file_path content");
+    let mut request = direct(std::slice::from_ref(&write));
+    let verify = |req: &Value| VerifiedCatalog::verify(req, 1, None);
+    let approved = verify(&request).expect("single");
+    for tools in [
+        vec![],
+        vec![decl("Read", "file_path")],
+        vec![decl("Write", "file_path content extra")],
+        vec![write.clone(), decl("fs_write", "path text")],
+    ] {
+        let mut input = ir(tools);
+        let old = json!(input.tools);
+        assert!(approved
+            .bind(&mut input, &Default::default(), None)
+            .is_err());
+        assert_eq!(json!(input.tools), old);
+    }
+    assert_eq!(VerifiedCatalog::verify(&request, 2, None).err(), Some("declarations"));
+    assert_eq!(
+        VerifiedCatalog::verify(&request, 1, Some(&BTreeMap::new())).err(),
+        Some("declarations")
+    );
+    request["tool_choice"] = json!({"type":"tool","name":"Write"});
+    assert_eq!(verify(&request).err(), Some("pinned"));
+    request["tool_choice"] = json!({"type":"auto"});
+    request["messages"] = json!([{"role":"assistant","content":[{"type":"tool_use","name":"Write","input":{"path":"a","content":"missing original operand"}}]}]);
+    assert_eq!(verify(&request).err(), Some("history"));
+    request["messages"][0]["content"][0]["name"] = json!("fs_write");
+    assert_eq!(verify(&request).err(), Some("history"));
+    request["messages"] = json!([]);
+    request["tools"][0]["input_schema"]["properties"]["content"]["type"] = json!("number");
+    assert_eq!(verify(&request).err(), Some("schema"));
+}

@@ -139,6 +139,7 @@ async fn provider_entry_inner(
     let responses = llm_access_core::routes::is_responses_path(request.uri().path());
     let mut reply = None;
     let mut probe = None;
+    let mut verified = None;
     if responses || super::instructions::supports(&request) {
         let config = match state.admin_config_store.get_admin_runtime_config().await {
             Ok(config) => config,
@@ -180,6 +181,11 @@ async fn provider_entry_inner(
                 },
             }
         }
+        let mut check = (key.provider_type == "kiro" && state.kiro_native_tools
+            && state.block_unknown_with_system).then(|| super::instructions::ToolCheck {
+                names: reply.as_ref().map(|reply| reply.function_names()),
+                verified: None,
+            });
         let (prepared, audit) = super::instructions::prepare(
             request,
             limit,
@@ -187,8 +193,10 @@ async fn provider_entry_inner(
                 super::resolve_max_request_body_bytes(config.max_request_body_bytes)
                     .min(super::MAX_PROVIDER_PROXY_BODY_BYTES)
             }),
+            check.as_mut(),
         )
         .await;
+        verified = check.and_then(|result| result.verified);
         let image_pruning = prepared
             .extensions()
             .get::<llm_access_kiro::anthropic::image_pruning::ImagePruningReport>()
@@ -196,7 +204,9 @@ async fn provider_entry_inner(
         let (original, mut normalization) = audit.unwrap_or_default();
         // Resolve once from the client catalog, before local probes, review,
         // scheduling or any fallback can change the request or send it.
-        if normalization.harness.block_unknown_with_system(state.block_unknown_with_system) {
+        if normalization.harness.block_unknown_with_system(
+            state.block_unknown_with_system && verified.is_none()
+        ) {
             context.set_rejected_harness(normalization.harness);
             context.record_unhandled(
                 state.control_store.clone(), Some(&key), StatusCode::FORBIDDEN,
@@ -219,7 +229,7 @@ async fn provider_entry_inner(
     }
     let mut deps = state.dispatch_deps();
     if state.kiro_native_tools {
-        deps.native_tools = context.enable_native_tools(reply.as_ref());
+        deps.native_tools = context.enable_native_tools(reply.as_ref(), verified);
     }
     deps.control_store = std::sync::Arc::new(super::request_usage::RequestUsageStore {
         inner: deps.control_store,

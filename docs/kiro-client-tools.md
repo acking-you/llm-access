@@ -48,6 +48,26 @@ still records token and credit receipts already decoded in the same batch.
 It never waits for another network read to obtain them. Generate retains
 its incremental delivery contract across separate frames.
 
+## Unknown clients
+
+When the unknown-client restriction and native mappings are both enabled,
+the Kiro gateway checks the complete nonempty client catalog before rejecting
+a request with system instructions. Even a single declared function qualifies
+if it has one unambiguous, reversible mapping. A compatible Kiro name can
+qualify with the same schema checks. This does not establish client identity
+or authorize any harness-specific prompt rewrite. Unrecognized clients stay
+in the unknown-source list.
+
+The check runs on the existing parsed request. It verifies direct client
+declarations on the original protocol, the adapter's own names, top-level
+types, required operands, unique targets and existing calls. Explicit
+selection, hosted tools, opaque custom interfaces, namespaces, missing
+equivalents and contract conflicts cannot establish a complete mapping.
+The compiler verifies the contract again after normalization before changing
+any declaration. A changed contract stops the run. No new execution
+permission, tool or fallback route is added. As before, availability probes
+and requests without a system slot are evaluated independently.
+
 ## Supported vocabulary
 
 | Kiro name | Eligible client operations | Common field translations |
@@ -72,7 +92,7 @@ several side effects.
 
 DeepSeek Harness can use the same glob and grep aliases, with optional
 paths and include filters. Its PowerShell function keeps its own name
-and interpreter contract. A name already in the Kiro vocabulary, such as
+and interpreter contract. For an identified client, a name already in the Kiro vocabulary, such as
 `web_fetch`, stays untouched. Usage counts these literal matches under
 `skipped.same_name` without claiming any translation or execution.
 

@@ -168,3 +168,26 @@ test("only the recorded client system block can be opened without a second paylo
   assert.equal(originalSlot({ full_request_json: '{"system":"' + "x".repeat(2 * 1024 * 1024) + '"}' }, "/system"), undefined);
   assert.match(originalSlot({ full_request_json: JSON.stringify({ instructions: "x".repeat(13000) }) }, "/instructions"), /12,000/);
 });
+
+test("full admission stays unknown and is distinct from a real binding receipt", () => {
+  const h = {id:"unknown", tool_count:1, signature, reason:"no_match",
+    unknown_policy:{source:"system", blocked:false, kiro_mapping:"complete"}};
+  const read = (patch={}) => readHarness({harness:{...h,...patch}});
+  assert.equal(read().id, "unknown");
+  assert.equal(read().decision.label, "工具映射放行");
+  assert.equal(read().native, undefined);
+  assert.equal(read().rewrite, undefined);
+  const plan = {version:1,declared:1,mapped:1,restored:1,bindings:[
+    {source:"read_file",target:"read_file",arguments:[],restored:1}]};
+  const verified = read({kiro_tools:plan});
+  assert.equal(verified.native.restored,1);
+  assert.equal(pageToolMappings([{info:verified,eventId:"id"}]).groups[0].id,"unknown");
+  for (const patch of [{tool_count:2},{tool_count:0},{signature:"unsafe"},{unknown_policy:{...h.unknown_policy,blocked:true}},
+    {unknown_policy:{...h.unknown_policy,availability_probe:true}},{unknown_policy:{blocked:false,kiro_mapping:"complete"}}]) {
+    assert.equal(read({kiro_tools:plan,...patch}).native,undefined);
+  }
+  const blocked=reason=>read({unknown_policy:{source:"instructions",blocked:true,kiro_mapping:reason}}).decision;
+  assert.match(blocked("collision").detail,/名称冲突/);
+  assert.doesNotMatch(blocked("private-tool").detail,/private/);
+  assert.equal(read({kiro_tools:{...plan,bindings:[{source:"private",target:"private",arguments:[]}]}}).native,undefined);
+});

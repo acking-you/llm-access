@@ -36,6 +36,9 @@ each managed ingress to enforce the temporary unknown-client policy. Unset
 or `0` keeps observation only. A malformed value enables the restriction.
 The [Usage record](usage-request-records.md#client-harnesses) distinguishes
 admission from client detection. This switch has no effect on existing bans.
+With native tools enabled, Kiro can accept a fully reversible catalog
+regardless of its size within the [normal bounds](kiro-client-tools.md).
+The request still needs to pass all other admission and review checks.
 
 Set `LLM_ACCESS_KIRO_ACCOUNT_MAX_RPM=10` on the single Kiro dispatch owner
 to cap each routing identity in a rolling 60-second window. Model requests,

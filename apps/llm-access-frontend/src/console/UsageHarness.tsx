@@ -1,4 +1,4 @@
-import { ChevronDown, CircleHelp, Clock3, Fingerprint, ListFilter, Monitor, Plug, Search, Server, Wrench, X } from "lucide-react";
+import { ArrowLeftRight, ChevronDown, CircleHelp, Clock3, Fingerprint, ListFilter, Monitor, Plug, Search, Server, Wrench, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { formatBytes, formatTime, type JsonObject } from "./model";
 import { harnesses, harnessIds, harnessScope, pageToolMappings, readHarness, unknownSources, type HarnessInfo, type HarnessScope } from "./usage-harness";
@@ -7,13 +7,13 @@ import "./UsageHarness.css";
 
 function HarnessMark({ info }: { info: HarnessInfo }) {
   if (info.mark) return <img alt="" width={16} height={16} src={`/harness/${info.mark}.svg`} />;
-  const Icon = info.id === "unknown" ? CircleHelp : info.id === "internal" ? Server
+  const Icon = info.compatible ? ArrowLeftRight : info.id === "unknown" ? CircleHelp : info.id === "internal" ? Server
     : info.id === "no_tools" ? Plug : Clock3;
   return <Icon aria-hidden size={15} />;
 }
 
 export function HarnessBadge({ info }: { info: HarnessInfo }) {
-  const suffix = info.saved ? ` · 已精简 ${formatBytes(info.saved)}` : "";
+  const suffix = info.compatible ? " · 工具映射放行" : info.saved ? ` · 已精简 ${formatBytes(info.saved)}` : "";
   return (
     <span className="usage-harness-badge" data-harness={info.id} title={`${info.reason}${suffix}`}>
       <HarnessMark info={info} />
@@ -65,8 +65,8 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
       <header><span>客户端</span><HarnessBadge info={info} />
         {info.tools > 0 && <span><Wrench size={13} aria-hidden />{info.tools} 个工具</span>}
       </header>
-      <p>{info.reason}{info.id === "unknown" ? "，不套用客户端优化。" : ""}</p>
-      {info.decision && <p className="harness-decision" data-blocked={info.decision.blocked}>
+      <p>{info.reason}{info.id === "unknown" ? "，不套用客户端优化模板。" : ""}</p>
+      {info.decision && <p className="harness-decision" data-blocked={info.decision.blocked} data-compatible={info.compatible}>
         <strong>{info.decision.label}</strong>　{info.decision.detail}
       </p>}
       {info.identities > 0 && <p>已清理 {info.identities} 处独立的客户端身份声明。</p>}
@@ -182,7 +182,9 @@ export function UsageHarnessBar(props: Props) {
       </div>
       {hasTools && showTools && <section className="harness-tool-groups" aria-label="本页工具映射汇总">
         {tools.groups.map(group => <div key={group.id}>
-          <strong><img src={`/harness/${harnesses[group.id].mark}.svg`} alt="" width={16} height={16} />
+          <strong>{harnesses[group.id].mark
+            ? <img src={`/harness/${harnesses[group.id].mark}.svg`} alt="" width={16} height={16} />
+            : <CircleHelp size={16} aria-hidden />}
             {harnesses[group.id].label} · {group.requests} 条</strong>
           <span>映射声明 {group.mapped} / {group.total}</span>
           <span>还原调用 {group.restored} 次</span>

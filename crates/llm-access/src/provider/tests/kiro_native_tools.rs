@@ -488,3 +488,137 @@ async fn kiro_native_tools_round_trip_in_both_protocols_without_changing_identit
         }
     }
 }
+
+#[tokio::test]
+async fn unknown_kiro_catalog_needs_no_minimum_score_and_round_trips_without_rewriting() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    for responses in [false, true] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _peer = peer(responses, captured.clone()).await;
+        for client in [false, true] {
+            for stream in [false, true] {
+                let item = tool("Write", &["file_path", "content"], client);
+                let system = "Preserve this project rule verbatim.";
+                let (path, body) = if client {
+                    (
+                        "/v1/responses",
+                        json!({"model":"claude-opus-5.5","instructions":system,"tools":[item],"input":"create a file","max_output_tokens":256,"stream":stream}),
+                    )
+                } else {
+                    (
+                        "/api/kiro-gateway/v1/messages",
+                        json!({"model":"claude-opus-5.5","system":system,"tools":[item],"messages":[{"role":"user","content":"create a file"}],"max_tokens":256,"stream":stream}),
+                    )
+                };
+                let (status, reply, diag) = send(path, body).await;
+                assert_eq!(status, StatusCode::OK, "{reply} {diag}");
+                let h = &diag["harness"];
+                assert_eq!(h["id"], "unknown", "{h}");
+                assert_eq!(h["unknown_policy"]["kiro_mapping"], "complete");
+                assert_eq!(h["unknown_policy"]["blocked"], false);
+                assert_eq!(h["kiro_tools"]["mapped"], 1);
+                assert_eq!(h["kiro_tools"]["restored"], 1);
+                assert!(h["rewrite"].is_null());
+                assert!(!h.to_string().contains(system));
+                let calls = std::mem::take(&mut *captured.lock().expect("calls"));
+                assert_eq!(calls.len(), 1);
+                assert!(calls[0].to_string().contains(system), "{calls:?}");
+                assert!(calls[0].to_string().contains("fs_write"));
+                assert!(!reply.contains("fs_write") && !reply.contains("mcp__responses__"));
+                for part in ["Write", "file_path", "toolu_1", "🚲"] {
+                    assert!(reply.contains(part), "{reply}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_dispatch() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let _peer = peer(false, calls.clone()).await;
+    let base = json!({"model":"claude-opus-5.5","max_tokens":256,"system":"private instruction",
+        "messages":[{"role":"user","content":"do work"}],"tools":[tool("Write",&["file_path","content"],false)]});
+    let mut partial = base.clone();
+    partial["tools"].as_array_mut().expect("fixture").push(tool(
+        "customPrivateFunction",
+        &["cmd"],
+        false,
+    ));
+    let mut pinned = base.clone();
+    pinned["tool_choice"] = json!({"type":"tool","name":"Write"});
+    let mut invalid = base.clone();
+    invalid["tools"][0]["input_schema"]["required"] = json!(["file_path"]);
+    let mut history = base;
+    history["messages"] = json!([{"role":"assistant","content":[{"type":"tool_use","name":"Write","id":"t","input":{"text":"unrelated"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"result"}]}]);
+    for (body, reason) in
+        [(partial, "no_equivalent"), (pinned, "pinned"), (invalid, "schema"), (history, "history")]
+    {
+        let (status, _, diag, event) = send_metered("/api/kiro-gateway/v1/messages", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{diag}");
+        assert!(!event.session_blocked);
+        assert_eq!(diag["harness"]["unknown_policy"]["blocked"], true);
+        assert_eq!(diag["harness"]["unknown_policy"]["kiro_mapping"], reason, "{diag}");
+        assert!(diag["harness"]["kiro_tools"].is_null());
+        assert!(!diag.to_string().contains("private instruction"));
+        assert!(!diag.to_string().contains("customPrivateFunction"));
+    }
+    assert!(calls.lock().expect("calls").is_empty());
+}
+
+#[tokio::test]
+async fn two_unidentified_functions_keep_the_paired_client_result_across_both_transports() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    for responses in [false, true] {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _peer = peer(responses, captured.clone()).await;
+        for client in [false, true] {
+            let tools = [
+                tool("Write", &["file_path", "content"], client),
+                tool("list_directory", &["path"], client),
+            ];
+            let prev = json!({"file_path":"previous","content":"prior content"});
+            let system = "Keep the caller's project constraints.";
+            let (path, body) = if client {
+                (
+                    "/v1/responses",
+                    json!({"model":"claude-opus-5.5","instructions":system,"tools":tools,
+                    "input":[{"role":"user","content":"use a tool"},
+                      {"type":"function_call","name":"Write","call_id":"call_old","arguments":prev.to_string()},
+                      {"type":"function_call_output","call_id":"call_old","output":"previously complete"}],
+                    "max_output_tokens":256}),
+                )
+            } else {
+                (
+                    "/api/kiro-gateway/v1/messages",
+                    json!({"model":"claude-opus-5.5","system":system,"tools":tools,
+                    "messages":[{"role":"user","content":"use a tool"},
+                      {"role":"assistant","content":[{"type":"tool_use","name":"Write","id":"call_old","input":prev}]},
+                      {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_old","content":"previously complete"}]}],
+                    "max_tokens":256}),
+                )
+            };
+            let (status, body, diag) = send(path, body).await;
+            let h = &diag["harness"];
+            assert_eq!(status, StatusCode::OK, "{body} {h}");
+            assert_eq!(h["id"], "unknown", "{h}");
+            assert_eq!(h["unknown_policy"]["kiro_mapping"], "complete");
+            assert_eq!(h["kiro_tools"]["mapped"], 2);
+            assert_eq!(h["kiro_tools"]["bindings"][0]["history"], 1, "{h}");
+            assert_eq!(h["kiro_tools"]["restored"], 1);
+            let calls = std::mem::take(&mut *captured.lock().expect("calls"));
+            assert_eq!(calls.len(), 1);
+            let wire = calls[0].to_string();
+            for k in
+                ["call_old", "fs_write", "prior content", "previously complete", "list_directory"]
+            {
+                assert!(wire.contains(k), "{wire}");
+            }
+            assert_eq!(wire.matches("previously complete").count(), 1);
+            assert!(
+                body.contains("Write") && !body.contains("fs_write") && !body.contains("call_old")
+            );
+        }
+    }
+}

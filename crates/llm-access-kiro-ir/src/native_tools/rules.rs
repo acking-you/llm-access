@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 type Fields = &'static [(&'static str, &'static str)];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Rule {
     pub source: &'static str,
     pub target: &'static str,
@@ -26,17 +26,7 @@ const URL: Fields = &[("url", "url")];
 /// A literal match is useful in Usage, but grants no capabilities and
 /// implies nothing about the semantics of a caller's own function.
 pub(super) fn same_name(name: &str) -> bool {
-    matches!(
-        name,
-        "read_file"
-            | "fs_write"
-            | "str_replace"
-            | "run_command"
-            | "file_search"
-            | "grep_search"
-            | "list_directory"
-            | "web_fetch"
-    )
+    identity(name).is_some()
 }
 
 pub(super) fn lookup(family: &str, name: &str, properties: &Map<String, Value>) -> Option<Rule> {
@@ -106,5 +96,29 @@ pub(super) fn lookup(family: &str, name: &str, properties: &Map<String, Value>) 
         // Web search, MCP, input continuations, patches, multi-edits and
         // delegation have different execution or authorization contracts.
         _ => return None,
+    })
+}
+
+/// Validate already-native client functions too. The name alone never
+/// identifies an operation or grants access to hosted tools.
+pub(super) fn identity(name: &str) -> Option<Rule> {
+    let (target, core): (_, Fields) = match name {
+        "read_file" => ("read_file", PATH),
+        "fs_write" => ("fs_write", &[("path", "path"), ("text", "text")]),
+        "str_replace" => {
+            ("str_replace", &[("path", "path"), ("oldStr", "oldStr"), ("newStr", "newStr")])
+        },
+        "run_command" => ("run_command", COMMAND),
+        "file_search" => ("file_search", &[("query", "query")]),
+        "grep_search" => ("grep_search", &[("query", "query")]),
+        "list_directory" => ("list_directory", PATH),
+        "web_fetch" => ("web_fetch", URL),
+        _ => return None,
+    };
+    Some(Rule {
+        source: target,
+        target,
+        core,
+        optional: &[],
     })
 }

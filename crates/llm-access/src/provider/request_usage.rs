@@ -18,7 +18,7 @@ use llm_access_core::{
 };
 use llm_access_kiro::{
     anthropic::{converter::CanonicalInput, types::MessagesRequest},
-    canonical::native_tools::ToolBridge,
+    canonical::native_tools::{ToolBridge, VerifiedCatalog},
 };
 use serde_json::{json, Value};
 
@@ -126,11 +126,31 @@ impl Receipts {
 pub(super) struct NativeTools {
     family: &'static str,
     functions: Option<std::collections::BTreeMap<String, String>>,
+    verified: Option<VerifiedCatalog>,
     latest: parking_lot::Mutex<ToolBridge>,
 }
 
 impl NativeTools {
-    pub(super) fn bind(&self, input: &mut CanonicalInput, payload: &MessagesRequest) {
+    pub(super) fn bind(
+        &self,
+        input: &mut CanonicalInput,
+        payload: &MessagesRequest,
+    ) -> Result<(), &'static str> {
+        if let Some(verified) = &self.verified {
+            let bridge = verified.bind(
+                Arc::make_mut(&mut input.canonical),
+                &input.tool_name_map,
+                input.structured_output_tool_name.as_deref(),
+            )?;
+            input.align_bound_tool_hints();
+            *self.latest.lock() = bridge;
+            return Ok(());
+        }
+        self.bind_known(input, payload);
+        Ok(())
+    }
+
+    fn bind_known(&self, input: &mut CanonicalInput, payload: &MessagesRequest) {
         let Some(tools) = payload.tools.as_ref().filter(|tools| !tools.is_empty()) else {
             return;
         };
@@ -277,15 +297,20 @@ impl RequestUsage {
     pub(super) fn enable_native_tools(
         &self,
         reply: Option<&llm_access_kiro_responses::Reply>,
+        verified: Option<VerifiedCatalog>,
     ) -> Option<Arc<NativeTools>> {
         let family = self.instruction_normalization.get()?.1.harness.id;
-        if !matches!(family, "claude-code" | "codex" | "opencode" | "pi" | "omp" | "dsh") {
+        if verified.is_none()
+            && !matches!(family, "claude-code" | "codex" | "opencode" | "pi" | "omp" | "dsh")
+        {
             return None;
         }
         Some(
             self.native_tools
                 .get_or_init(|| {
+                    let reply = reply.filter(|_| verified.is_none());
                     Arc::new(NativeTools {
+                        verified,
                         family,
                         functions: reply.map(|reply| {
                             reply

@@ -34,8 +34,13 @@ function request(id, index, group) {
     ], skipped:{no_equivalent:12},
   };
   if (id === "unknown") harness.unknown_policy = blocked
-    ? { source: "system", blocked: true }
-    : { source: "instructions", blocked: false, availability_probe: true };
+    ? { source: "system", blocked: true, kiro_mapping: "collision" }
+    : { source: "instructions", blocked: false, kiro_mapping: "complete" };
+  if (id === "unknown" && !blocked) Object.assign(harness, {
+    tool_count: 1, signature: "84e82dfcac108493298ffa17",
+    kiro_tools: {version: 1, declared: 1, mapped: 1, restored: 1, skipped: {},
+      bindings: [{source:"Write",target:"fs_write",arguments:[["file_path","path"],["content","text"]],history:1,restored:1}]},
+  });
   if (["no_tools", "internal", "unavailable"].includes(id)) Object.assign(harness, { tool_count: 0, signature: null });
   const endpoint = index % 2 ? "/v1/messages" : "/v1/responses";
   const status_code = blocked ? 403 : index === 4 ? 429 : id === "claude-code" ? 502 : 200;
@@ -171,10 +176,11 @@ try {
       assert.ok(layout.clientOffset <= 2 && layout.headerOffset <= 2, JSON.stringify(layout));
     }
     await shot("clients");
-    const toggle = bar.getByRole("button", { name: /本页工具映射 2 条/ });
+    const toggle = bar.getByRole("button", { name: /本页工具映射 3 条/ });
     await toggle.click();
     const grouped = bar.getByLabel("本页工具映射汇总");
     assert.match(await grouped.textContent(), /Claude Code.*映射声明 2 \/ 14.*还原异常 1 条.*Codex.*还原调用 2 次/);
+    assert.match(await grouped.textContent(), /未识别.*映射声明 1 \/ 1/);
     await shot("tool-overview");
     await grouped.getByRole("button", { name:"查看异常" }).click();
     await page.locator(".harness-tools-error").waitFor();
@@ -182,6 +188,13 @@ try {
     await shot("tool-error", page.locator(".harness-tools"));
     await page.getByRole("button", { name: "关闭详情" }).click();
     await toggle.click();
+    await table.locator('tr[data-harness="unknown"] .usage-harness-badge').last().click();
+    const allowed = page.locator(".usage-harness-detail");
+    await allowed.getByText("工具映射放行").waitFor();
+    assert.match(await allowed.textContent(), /未识别.*1 \/ 1 个工具.*常规审核.*已还原 1 次调用.*Write→fs_write/s);
+    assert.equal(await allowed.locator(".harness-compare").count(), 0);
+    await shot("tool-admission", allowed);
+    await page.getByRole("button", { name: "关闭详情" }).click();
     const badge = table.locator('tr[data-harness="codex"] .usage-harness-badge');
     await badge.click();
     const detail = page.locator(".usage-harness-detail");
@@ -212,7 +225,7 @@ try {
     assert.equal(await overview.locator("li").count(), 6);
     await overview.getByText("代表请求").first().click();
     await detail.getByText(/不套用客户端优化/).waitFor();
-    assert.match(await detail.textContent(), /未调用上游，未封禁会话/);
+    assert.match(await detail.textContent(), /名称冲突.*未调用上游，未封禁会话/);
     assert.equal(await detail.getByLabel("Kiro 工具映射").count(), 0);
     assert.doesNotMatch(await detail.locator("xpath=ancestor::aside").textContent(), /加载完整报文|Token usage 缺失|Credit 缺失/);
     assert.match(await detail.textContent(), new RegExp(sig));

@@ -6,8 +6,38 @@ use axum::{
 };
 use futures_util::StreamExt;
 use llm_access_core::client_instructions::{self, Normalization};
+use llm_access_kiro::canonical::native_tools::VerifiedCatalog;
 
 use super::kiro_protocol::normalized_kiro_messages_path;
+
+/// Only constructed at authenticated Kiro ingress. A caller cannot attach
+/// proof through a header, payload, or a managed-provider handoff.
+pub(super) struct ToolCheck<'a> {
+    pub names: Option<&'a std::collections::BTreeMap<String, String>>,
+    pub verified: Option<VerifiedCatalog>,
+}
+
+impl ToolCheck<'_> {
+    fn inspect(&mut self, value: &serde_json::Value, report: &mut Normalization) {
+        let h = &mut report.harness;
+        let Some(policy) = &mut h.unknown_policy else { return };
+        if h.id != "unknown" || policy.availability_probe || policy.source.is_none() {
+            return;
+        }
+        let result = if h.direct_functions && h.signature.is_some() {
+            VerifiedCatalog::verify(value, h.tool_count, self.names)
+        } else {
+            Err("declarations")
+        };
+        policy.kiro_mapping = Some(match result {
+            Ok(verified) => {
+                self.verified = Some(verified);
+                "complete"
+            },
+            Err(reason) => reason,
+        });
+    }
+}
 
 pub(super) fn supports(request: &Request<Body>) -> bool {
     request.method() == Method::POST
@@ -20,6 +50,7 @@ pub(super) async fn prepare(
     request: Request<Body>,
     limit: usize,
     image_pruning_limit: Option<usize>,
+    tools: Option<&mut ToolCheck<'_>>,
 ) -> (Request<Body>, Option<(Bytes, Normalization)>) {
     // Opt-in image pruning runs before the forwarding limit, but keeps a
     // bounded ingress read matching the producer admission reservation cap.
@@ -68,12 +99,15 @@ pub(super) async fn prepare(
     let mut value = serde_json::from_slice::<serde_json::Value>(&original).ok();
     let from_responses = parts.extensions.remove::<Normalization>();
     let already_normalized = from_responses.is_some();
-    let normalization = from_responses.unwrap_or_else(|| {
+    let mut normalization = from_responses.unwrap_or_else(|| {
         value
             .as_mut()
             .map(client_instructions::normalize)
             .unwrap_or_default()
     });
+    if let (Some(check), Some(value)) = (tools, value.as_ref()) {
+        check.inspect(value, &mut normalization);
+    }
     let instructions_changed = !already_normalized && normalization.changed();
     let pruning = image_pruning_limit.and_then(|budget| {
         let value = value.as_mut()?;
@@ -130,7 +164,7 @@ mod tests {
         use crate::provider::request_usage::{handoff_header, RequestUsage, CURRENT};
         let context = RequestUsage::new(Method::POST, "/v1/messages".parse().expect("fixture URL"));
         let (request, audit) = CURRENT
-            .scope(context.clone(), prepare(request, 8192, Some(8192)))
+            .scope(context.clone(), prepare(request, 8192, Some(8192), None))
             .await;
         let (raw, normalization) = audit.expect("audit");
         assert_eq!(raw, original);
@@ -182,6 +216,7 @@ mod tests {
                 Request::from_parts(parts.clone(), Body::from(body.clone())),
                 8192,
                 Some(8192),
+                None,
             )
             .await;
             assert_eq!(to_bytes(replay.into_body(), 8192).await.expect("body"), body);
@@ -203,7 +238,7 @@ mod tests {
                 .body(Body::from(raw.clone()))
                 .expect("valid ingress fixture");
             assert!(supports(&request), "{path}");
-            let (request, audit) = prepare(request, 8192, None).await;
+            let (request, audit) = prepare(request, 8192, None, None).await;
             let (audit, report) = audit.expect("valid ingress fixture");
             assert_eq!(audit, raw);
             assert_eq!(report.stripped_client_billing_metadata_lines, 1);
@@ -219,6 +254,7 @@ mod tests {
                 let (replay, audit) = prepare(
                     Request::from_parts(parts.clone(), Body::from(body.clone())),
                     8192,
+                    None,
                     None,
                 )
                 .await;
@@ -253,7 +289,7 @@ mod tests {
             .await
             .expect("Responses");
         assert_eq!(raw, audit);
-        let (request, report) = prepare(converted, 8192, None).await;
+        let (request, report) = prepare(converted, 8192, None, None).await;
         let (_, report) = report.expect("ingress");
         assert_eq!(report.harness.id, "codex");
         assert_eq!(report.harness.base_blocks, 1);
@@ -286,7 +322,7 @@ mod tests {
     #[tokio::test]
     async fn unchanged_invalid_and_non_inference_bodies_keep_existing_contracts() {
         for raw in ["{ broken", "{ \"messages\": [] }", "null"] {
-            let (request, audit) = prepare(Request::new(Body::from(raw)), 8192, None).await;
+            let (request, audit) = prepare(Request::new(Body::from(raw)), 8192, None, None).await;
             assert!(!audit.expect("valid ingress fixture").1.changed());
             assert_eq!(
                 to_bytes(request.into_body(), 8192)
@@ -304,7 +340,7 @@ mod tests {
                     .expect("valid ingress fixture")
             ));
         }
-        let (request, audit) = prepare(Request::new(Body::from("12345")), 4, None).await;
+        let (request, audit) = prepare(Request::new(Body::from("12345")), 4, None, None).await;
         assert!(audit.is_none());
         assert!(to_bytes(request.into_body(), 4).await.is_err());
         let unread = Body::from_stream(futures_util::stream::once(async {
@@ -316,13 +352,13 @@ mod tests {
             .header(header::CONTENT_LENGTH, "50")
             .body(unread)
             .expect("valid ingress fixture");
-        let (_, audit) = prepare(request, 4, None).await;
+        let (_, audit) = prepare(request, 4, None, None).await;
         assert!(audit.is_none());
         let body = Body::from_stream(futures_util::stream::iter([
             Ok(Bytes::from_static(b"prefix")),
             Err(std::io::Error::other("fixture reset")),
         ]));
-        let (request, audit) = prepare(Request::new(body), 1024, None).await;
+        let (request, audit) = prepare(Request::new(body), 1024, None, None).await;
         assert!(audit.is_none());
         assert!(to_bytes(request.into_body(), 1024).await.is_err());
     }
