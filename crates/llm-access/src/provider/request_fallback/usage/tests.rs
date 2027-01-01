@@ -453,6 +453,8 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
     let mut first = collector.base.clone();
     first.account_name = Some("a".into());
     first.status_code = 502;
+    first.credit_usage = None;
+    first.credit_usage_missing = true;
     first.input_uncached_tokens = 280_000;
     first.output_tokens = 10;
     first.billable_tokens = 280_010;
@@ -480,6 +482,8 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
         input_uncached_tokens: 100,
         output_tokens: 20,
         billable_tokens: 120,
+        credit_usage: Some("0.125".into()),
+        credit_usage_missing: false,
         routing_diagnostics_json: Some(json!({"request_chain":chain}).to_string()),
         ..first.clone()
     };
@@ -513,6 +517,8 @@ async fn late_provider_finalizer_is_included_once_with_separate_account_costs() 
     assert_eq!(event.event_id, context.id);
     assert_eq!(event.status_code, 200);
     assert_eq!(event.output_tokens, 30);
+    assert_eq!(event.credit_usage.as_deref(), Some("0.125"));
+    assert!(event.credit_usage_missing);
     assert!(event.error_message.is_none());
     let diag: Value = serde_json::from_str(
         event

@@ -974,10 +974,45 @@ async fn observed_models(
 
 /// Lists models visible to this key's routed accounts. Managed aliases retain
 /// their own names/prompts while capabilities come from the upstream target.
+impl super::ProviderState {
+    pub(crate) async fn console_catalog(
+        &self,
+        key: &llm_access_core::store::AuthenticatedKey,
+    ) -> anyhow::Result<Value> {
+        let (models, observed) = models_for_key(key, &self.dispatch_deps(), true).await?;
+        let items = models
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let id = entry.get("id")?.as_str()?;
+                Some(serde_json::json!({
+                    "id":id, "name":entry.get("display_name").and_then(Value::as_str).unwrap_or(id),
+                    "context_window":entry.get("context_window").and_then(Value::as_u64),
+                    "default":entry.get("is_default").and_then(Value::as_bool).unwrap_or(false),
+                    "multiplier":entry.get("rate_multiplier").and_then(Value::as_f64),
+                }))
+            })
+            .collect::<Vec<_>>();
+        Ok(serde_json::json!({"models":items, "observed":observed}))
+    }
+}
+
 pub(super) async fn public_models(
     key: &llm_access_core::store::AuthenticatedKey,
     deps: &super::ProviderDispatchDeps,
 ) -> anyhow::Result<Value> {
+    models_for_key(key, deps, false)
+        .await
+        .map(|(value, _)| value)
+}
+
+async fn models_for_key(
+    key: &llm_access_core::store::AuthenticatedKey,
+    deps: &super::ProviderDispatchDeps,
+    snapshot_only: bool,
+) -> anyhow::Result<(Value, bool)> {
     use futures_util::StreamExt;
     let mut routes = deps
         .route_store
@@ -985,14 +1020,14 @@ pub(super) async fn public_models(
         .await?
         .routes;
     if routes.is_empty() {
-        return Ok(serde_json::to_value(deps.kiro_model_registry.public_models_response())?);
+        return Ok((serde_json::to_value(deps.kiro_model_registry.public_models_response())?,false));
     }
     super::kiro_dispatch::normalize_kiro_limits(&mut routes);
     let mut seen = std::collections::HashSet::new();
     let routes = routes
         .into_iter()
         .filter(|route| seen.insert(route.routing_identity.clone())).collect::<Vec<_>>();
-    let nightly = claude_access::rotation::configured();
+    let nightly = snapshot_only || claude_access::rotation::configured();
     let recorded = if nightly {
         observed_models(&routes, deps.route_store.as_ref()).await?
     } else {
@@ -1043,7 +1078,7 @@ pub(super) async fn public_models(
         }
     }
     if isolated_runtime && models.is_empty() {
-        return Ok(serde_json::to_value(deps.kiro_model_registry.public_models_response())?);
+        return Ok((serde_json::to_value(deps.kiro_model_registry.public_models_response())?,false));
     }
     let mut data = std::collections::BTreeMap::new();
     for model in models.values() {
@@ -1080,9 +1115,10 @@ pub(super) async fn public_models(
             );
         }
     }
-    Ok(
+    Ok((
         serde_json::json!({"object": "list", "data": data.into_values().collect::<Vec<_>>(), "default_model_ids": defaults}),
-    )
+        true,
+    ))
 }
 
 impl AvailableModel {

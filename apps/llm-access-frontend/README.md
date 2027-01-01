@@ -5,6 +5,28 @@ Run `llm-access console` and open the printed address, normally
 The single Rust executable contains the HTML, scripts, styles, fonts and icons.
 It runs from any working directory without Node, pnpm, Vite or a web directory.
 
+## Credits and chat
+
+- Open `/console/kiro/credits` to compare the latest stored Kiro balances with
+  the selected Beijing day's [metered usage](../../docs/usage-request-records.md#kiro-credit-report).
+  Reading the page never calls a model or refreshes upstream credentials.
+  Reload the snapshot on demand. The day rolls over at midnight UTC+8.
+- Open `/console/kiro/chat` to use an enabled Kiro key, including a configured
+  reviewer. Review keys are flagged separately. The console sends only the
+  selected ID, model and alternating text messages. The server resolves the
+  secret and uses the regular Messages path with that key's admission, routing,
+  limits and logging. Model choices use cached catalogs or the gateway
+  registry. Sending a message uses real quota. An aborted or failed attempt can
+  still incur usage.
+- The page keeps up to 64 turns in memory. The serialized input limit is
+  512 KiB. Changing a key or model starts an empty conversation. Failed and
+  interrupted turns stay visible but are excluded from the next input.
+  Each response links to its Usage ID when available.
+- To check both pages against synthetic data, set `CONSOLE_ORIGIN` to a
+  loopback console, provide Playwright and run
+  `node tests/kiro-credits-chat.browser.mjs` from this directory. The fixture
+  intercepts all APIs. It never sends an inference to a live gateway.
+
 ## Build the portable gateway
 
 Run from the llm-access repository root with the pinned Rust toolchain, Node

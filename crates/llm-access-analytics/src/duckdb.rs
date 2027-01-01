@@ -30,6 +30,10 @@ mod catalog;
 #[cfg(feature = "duckdb-runtime")]
 mod connection;
 #[cfg(feature = "duckdb-runtime")]
+mod credits;
+#[cfg(feature = "duckdb-runtime")]
+pub use credits::KiroCreditDay;
+#[cfg(feature = "duckdb-runtime")]
 mod filter_options;
 #[cfg(feature = "duckdb-runtime")]
 mod metrics;

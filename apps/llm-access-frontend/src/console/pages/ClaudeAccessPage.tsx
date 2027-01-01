@@ -1,4 +1,4 @@
-import { ChevronRight, ListChecks, RefreshCw, Search, Square, X } from "lucide-react";
+import { Coins, ChevronRight, ListChecks, RefreshCw, Search, Square, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ErrorNotice, LoadingBlock, PageHeader, Pager, Panel } from "../components";
 import { formatTime } from "../model";
@@ -110,6 +110,7 @@ export default function ClaudeAccessPage() {
     <PageHeader eyebrow="KIRO · ACCOUNTS" title="账号看板"
       description="查看全量账号的 Claude 权限、登录方式和最近请求。"
       actions={<>
+        <a href="/console/kiro/credits" className="ghost" style={{display:"inline-flex",alignItems:"center",gap:6}}><Coins size={14}/>积分看板</a>
         <button disabled={!!busy} title="读取最新记录，不向上游发起核验" onClick={() => void read()}>
           <RefreshCw size={14} className={busy === "read" ? "spin" : ""} />读取最新记录</button>
         {checking ? <button onClick={stop}><Square size={14} />停止核验</button> :

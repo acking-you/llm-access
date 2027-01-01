@@ -178,6 +178,12 @@ async fn dispatch(console: &Console, request: Request) -> Result<Response, Statu
         }
     })?;
     let mut response = Response::builder().status(reply.status());
+    if path == "/admin/kiro-gateway/chat/turn" {
+        if let Some(id) = reply.headers().get("x-llm-usage-id") {
+            response = response.header("x-llm-usage-id", id);
+        }
+        response = response.header("x-accel-buffering", "no");
+    }
     for name in [header::CONTENT_TYPE, header::CONTENT_ENCODING, header::RETRY_AFTER] {
         if let Some(value) = reply.headers().get(&name) {
             response = response.header(name, value);

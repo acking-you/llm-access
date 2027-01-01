@@ -125,6 +125,15 @@ async fn peer(responses: bool, seen: Arc<Mutex<Vec<Value>>>) -> LocalPeer {
                     .expect("bytes"),
             )
             .expect("wire");
+            if responses && body.to_string().contains("console-chat-fixture") {
+                captured.lock().expect("capture").push(body);
+                let frames = [
+                    json!({"type":"response.output_text.delta","delta":"synthetic-answer"}),
+                    json!({"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":4,"kiro:credits":{"value":0.002}}}}),
+                ];
+                let data=frames.iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+                return ([(header::CONTENT_TYPE,"text/event-stream")],data).into_response();
+            }
             let invalid = body.to_string().contains("reject-test");
             let structured = body.to_string().contains("sf_emit_structured_output");
             let search = responses && body["tools"].as_array().is_some_and(|tools|
@@ -663,4 +672,71 @@ async fn two_unidentified_functions_keep_the_paired_client_result_across_both_tr
             );
         }
     }
+}
+
+#[tokio::test]
+async fn console_chat_binds_key_before_dispatch_and_meters_real_stream_once() {
+    let _guard = crate::KIRO_UPSTREAM_ENV_LOCK.lock().expect("env");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let _peer = peer(true, captured.clone()).await;
+    let store = Arc::new(RecordingControlStore::default());
+    let mut state = gateway::ProviderState::new(store.clone(), static_kiro_route_store());
+    state.set_kiro_model_registry(Arc::new(
+        crate::kiro_models::KiroModelRegistry::new(vec![], vec![
+            crate::kiro_models::KiroUpstreamModel {
+                model_id: "claude-opus-5.5".into(),
+                display_name: "example".into(),
+                created: 1_800_000_000,
+            },
+        ])
+        .expect("registry"),
+    ));
+    let key = state
+        .authenticate_bearer_secret("valid-secret")
+        .await
+        .expect("authenticate")
+        .expect("known key");
+    let choices = state.console_catalog(&key).await.expect("local models");
+    assert!(choices["models"]
+        .as_array()
+        .expect("model list")
+        .iter()
+        .any(|m| m["id"] == "claude-opus-5.5"));
+    let changed = crate::admin::chat::fixture_turn("wrong-key", "valid-secret");
+    let response = gateway::provider_entry(state.clone(), changed).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(captured.lock().expect("capture").is_empty());
+    for (i, (id, secret)) in [("key-kiro-usage", "valid-secret"), ("review-key", "review-secret")]
+        .into_iter()
+        .enumerate()
+    {
+        let response =
+            gateway::provider_entry(state.clone(), crate::admin::chat::fixture_turn(id, secret))
+                .await;
+        let status = response.status();
+        let usage = response.headers()["x-llm-usage-id"]
+            .to_str()
+            .expect("usage id")
+            .to_string();
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .expect("response bytes")
+                .to_vec(),
+        )
+        .expect("text");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("synthetic-answer") && body.contains("message_stop"), "{body}");
+        assert!(!body.contains(secret));
+        wait_for_usage_event_count(&store, i + 1).await;
+        let events = store.usage_events.lock().expect("events");
+        let event = events
+            .iter()
+            .find(|event| event.event_id == usage)
+            .expect("same usage receipt");
+        assert_eq!(event.key_id, id);
+        assert_eq!(event.status_code, 200);
+        assert_eq!(events.len(), i + 1);
+    }
+    assert_eq!(captured.lock().expect("capture").len(), 2);
 }

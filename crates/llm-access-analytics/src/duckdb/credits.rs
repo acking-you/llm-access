@@ -1,0 +1,305 @@
+//! Kiro credits from one Beijing day. Read only the fact columns and linked
+//! accounting receipts. Never unpack request chains or load detail objects.
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{ensure, Context};
+use duckdb::{params, Connection};
+use llm_access_core::{
+    provider::ProviderType,
+    store::{UsageEventQuery, UsageEventSource},
+};
+use serde::Serialize;
+
+use super::{
+    query::{archived_segments_for_query, decode_receipt},
+    sql::{duckdb_relation_exists, duckdb_table_columns, usage_event_filter_column_sql},
+    DuckDbUsageRepository, DuckDbUsageRepositoryInner,
+};
+
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+const OFFSET: i64 = 8 * HOUR;
+const MAX_EVENTS: usize = 250_000;
+const MAX_KEYS: usize = 10_000;
+
+/// Daily accounting, grouped by the key actually charged. Charges are never
+/// inferred from balances or multiplied again for nested retries.
+#[derive(Debug, Serialize)]
+pub struct KiroCreditDay {
+    as_of_ms: i64,
+    start_ms: i64,
+    end_ms: i64,
+    totals: Totals,
+    hourly: [Totals; 24],
+    keys: Vec<KeySpend>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct KeySpend {
+    key_id: String,
+    key_name: String,
+    last_at_ms: i64,
+    #[serde(flatten)]
+    totals: Totals,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Totals {
+    requests: usize,
+    reviews: usize,
+    missing: usize,
+    metered: usize,
+    metered_reviews: usize,
+    credits: f64,
+    review_credits: f64,
+}
+
+impl Totals {
+    fn add(&mut self, review: bool, credits: Option<f64>, missing: bool) {
+        let amount = credits.unwrap_or_default();
+        if review {
+            self.reviews += 1;
+            self.review_credits += amount;
+        } else {
+            self.requests += 1;
+        }
+        self.metered += usize::from(credits.is_some());
+        self.metered_reviews += usize::from(review && credits.is_some());
+        self.credits += amount;
+        // Missing and incomplete receipts are observed records, not proven
+        // charges.
+        self.missing += usize::from(missing || credits.is_none());
+    }
+}
+
+struct Accumulator {
+    day: KiroCreditDay,
+    by_key: HashMap<String, usize>,
+    seen: HashSet<String>,
+}
+
+struct Charge {
+    at: i64,
+    id: String,
+    key: String,
+    name: String,
+    endpoint: String,
+    amount: Option<String>,
+    missing: bool,
+}
+
+impl Accumulator {
+    fn new(now: i64, days_ago: u8) -> anyhow::Result<Self> {
+        ensure!(
+            days_ago <= 6 && (7 * DAY..i64::MAX - 2 * DAY).contains(&now),
+            "invalid credit window"
+        );
+        let start_ms = (now + OFFSET).div_euclid(DAY) * DAY - OFFSET - i64::from(days_ago) * DAY;
+        Ok(Self {
+            day: KiroCreditDay {
+                start_ms,
+                end_ms: start_ms + DAY,
+                as_of_ms: now,
+                totals: Totals::default(),
+                hourly: Default::default(),
+                keys: Vec::new(),
+            },
+            by_key: HashMap::new(),
+            seen: HashSet::new(),
+        })
+    }
+
+    fn add(&mut self, charge: Charge) -> anyhow::Result<()> {
+        let Charge {
+            at,
+            id,
+            key,
+            name,
+            endpoint,
+            amount,
+            missing,
+        } = charge;
+        ensure!((self.day.start_ms..self.day.end_ms).contains(&at), "invalid credit date");
+        ensure!(
+            !id.is_empty() && id.len() <= 256 && key.len() <= 256 && name.len() <= 1024,
+            "invalid credit dimensions"
+        );
+        if !self.seen.insert(id) {
+            return Ok(());
+        }
+        ensure!(self.seen.len() <= MAX_EVENTS, "credit event limit exceeded");
+        let review = endpoint == "/internal/kiro-review";
+        let value = amount
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.);
+        let index = *self.by_key.entry(key.clone()).or_insert_with(|| {
+            self.day.keys.push(KeySpend {
+                key_id: key,
+                ..KeySpend::default()
+            });
+            self.day.keys.len() - 1
+        });
+        ensure!(self.day.keys.len() <= MAX_KEYS, "credit key limit exceeded");
+        let row = &mut self.day.keys[index];
+        if at >= row.last_at_ms {
+            row.key_name = name;
+            row.last_at_ms = at;
+        }
+        row.totals.add(review, value, missing);
+        self.day.hourly[((at - self.day.start_ms) / HOUR) as usize].add(review, value, missing);
+        self.day.totals.add(review, value, missing);
+        ensure!(self.day.totals.credits.is_finite(), "non-finite credit total");
+        Ok(())
+    }
+
+    fn read(&mut self, conn: &Connection) -> anyhow::Result<()> {
+        let start = self.day.start_ms;
+        let end = self.day.end_ms.min(self.day.as_of_ms.saturating_add(1));
+        let columns = duckdb_table_columns(conn, "usage_events")?;
+        let field = |name, default| usage_event_filter_column_sql(&columns, "e", name, default);
+        // DuckDB materializes query results. Bound each page independently
+        // of the number of archived requests. No bodies or diagnostics.
+        const BATCH: usize = 4096;
+        let sql = format!(
+            "SELECT e.created_at_ms, e.event_id, e.key_id, e.key_name, COALESCE({}, ''), CAST({} \
+             AS VARCHAR), COALESCE({}, TRUE), e.rowid FROM usage_events e WHERE \
+             e.provider_type='kiro' AND e.created_at_ms>=?1 AND e.created_at_ms<?2 AND e.rowid>?3 \
+             ORDER BY e.rowid LIMIT {BATCH}",
+            field("endpoint", "NULL"),
+            field("credit_usage", "NULL"),
+            field("credit_usage_missing", "TRUE")
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut cursor = -1i64;
+        let mut scanned = 0;
+        loop {
+            let mut rows = stmt.query(params![start, end, cursor])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                count += 1;
+                scanned += 1;
+                ensure!(scanned <= MAX_EVENTS, "credit scan limit exceeded");
+                cursor = row.get(7)?;
+                self.add(Charge {
+                    at: row.get(0)?,
+                    id: row.get(1)?,
+                    key: row.get(2)?,
+                    name: row.get(3)?,
+                    endpoint: row.get(4)?,
+                    amount: row.get(5)?,
+                    missing: row.get(6)?,
+                })?;
+            }
+            if count < BATCH {
+                break;
+            }
+        }
+        if duckdb_relation_exists(conn, "usage_receipts") {
+            self.read_receipts(conn, start, end)?;
+        }
+        Ok(())
+    }
+
+    fn read_receipts(&mut self, conn: &Connection, start: i64, end: i64) -> anyhow::Result<()> {
+        // Receipts can be in a different segment or day from the parent. Read
+        // bounded batches, not a day of compressed blobs in one result set.
+        let mut stmt = conn.prepare(
+            "SELECT rowid, event_id, request_id, payload_gzip FROM usage_receipts WHERE \
+             created_at_ms>=?1 AND created_at_ms<?2 AND rowid>?3 ORDER BY rowid LIMIT 64",
+        )?;
+        let mut cursor = -1i64;
+        let mut scanned = 0;
+        loop {
+            let mut rows = stmt.query(params![start, end, cursor])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                cursor = row.get(0)?;
+                count += 1;
+                scanned += 1;
+                ensure!(scanned <= MAX_EVENTS, "credit receipt limit exceeded");
+                let id: String = row.get(1)?;
+                if self.seen.contains(&id) {
+                    continue;
+                }
+                let owner: String = row.get(2)?;
+                let payload: Vec<u8> = row.get(3)?;
+                let event = decode_receipt(&id, &owner, &payload)?;
+                if event.provider_type == ProviderType::Kiro {
+                    self.add(Charge {
+                        id,
+                        at: event.created_at_ms,
+                        key: event.key_id,
+                        name: event.key_name,
+                        endpoint: event.endpoint,
+                        amount: event.credit_usage,
+                        missing: event.credit_usage_missing,
+                    })?;
+                }
+            }
+            if count < 64 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DuckDbUsageRepository {
+    /// Blocking worker-only scan of metered Kiro costs for a single UTC+8 day.
+    pub fn kiro_credit_day(&self, now_ms: i64, days_ago: u8) -> anyhow::Result<KiroCreditDay> {
+        let mut acc = Accumulator::new(now_ms, days_ago)?;
+        match self.inner.as_ref() {
+            DuckDbUsageRepositoryInner::Single {
+                state, ..
+            } => {
+                let path = state
+                    .lock()
+                    .ok()
+                    .context("single usage store lock poisoned")?
+                    .path
+                    .clone();
+                acc.read(&Self::open_read_only_conn(&path)?)?;
+            },
+            DuckDbUsageRepositoryInner::Tiered {
+                state,
+                catalog_backend,
+                ..
+            } => {
+                let path = state
+                    .lock()
+                    .ok()
+                    .context("tiered usage store lock poisoned")?
+                    .active_path
+                    .clone();
+                acc.read(&Self::open_read_only_conn(&path)?)?;
+                // Do not filter the catalog by provider or key. A receipt-only
+                // segment has no matching top-level key or provider rollup.
+                let query = UsageEventQuery {
+                    harness: None,
+                    key_id: None,
+                    provider_type: None,
+                    model: None,
+                    account_name: None,
+                    endpoint: None,
+                    status_code: None,
+                    status_kind: None,
+                    source: UsageEventSource::Archive,
+                    start_ms: Some(acc.day.start_ms),
+                    end_ms: Some(acc.day.end_ms),
+                    limit: 1,
+                    offset: 0,
+                };
+                for segment in archived_segments_for_query(catalog_backend, &query)? {
+                    acc.read(&Self::open_read_only_conn(&segment.archive_path)?)?;
+                }
+            },
+        }
+        acc.day.keys.sort_by(|a, b| {
+            b.totals
+                .credits
+                .total_cmp(&a.totals.credits)
+                .then_with(|| a.key_id.cmp(&b.key_id))
+        });
+        Ok(acc.day)
+    }
+}

@@ -179,7 +179,7 @@ fn empty_key_patch_request() -> PatchLlmGatewayKeyRequest {
     }
 }
 
-fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey {
+pub(super) fn sample_kiro_key(policy_override_json: Option<String>) -> core_store::AdminKey {
     core_store::AdminKey {
         id: "kiro-key-test".to_string(),
         name: "Kiro test".to_string(),
@@ -1809,4 +1809,83 @@ fn kiro_low_load_create_defaults_on_and_patch_preserves_omission() {
     let patch: PatchLlmGatewayKeyRequest =
         serde_json::from_value(serde_json::json!({})).expect("valid key request");
     assert_eq!(patch.kiro_low_load_routing_enabled, None);
+}
+
+#[test]
+fn credit_overview_deduplicates_snapshots_separates_upstream_and_excludes_disabled() {
+    use core_store::{KiroCatalogObservation, KiroClaudeHistories, KiroClaudeHistory};
+
+    use crate::provider::claude_access::{credit_overview, identity_digest};
+    let now = 1_800_000_000_000;
+    let mut accounts = Vec::new();
+    let mut history = KiroClaudeHistories::new();
+    for (name, remaining) in [
+        ("funded", 9.),
+        ("older", 12.),
+        ("sol", 7.),
+        ("blank", 0.),
+        ("consent", 3.),
+        ("off", 50.),
+        ("stale", 4.),
+    ] {
+        let mut a = sample_kiro_account(name, remaining, 100.);
+        a.cache.status = "ready".into();
+        a.cache.last_success_at = Some(now - 1);
+        a.minimum_remaining_credits_before_block = 2.;
+        if name == "older" {
+            a.balance.as_mut().expect("fixture balance").user_id = Some("user-funded".into());
+            a.cache.last_success_at = Some(now - 1000);
+        }
+        if name == "sol" {
+            let balance = a.balance.as_mut().expect("fixture balance");
+            balance.upstream_usage_limit = Some(100.);
+            balance.upstream_current_usage = Some(83.);
+            balance.manual_usage_limit = Some(10.);
+            balance.local_credit_missing_events = Some(1);
+        }
+        if name == "blank" {
+            a.balance = None;
+        }
+        if name == "stale" {
+            a.cache.last_success_at = Some(now - 86_400_001);
+        }
+        a.disabled = name == "off";
+        let mut observation = KiroCatalogObservation {
+            model_count: 1,
+            at_ms: now - 1,
+            ..Default::default()
+        };
+        if matches!(name, "funded" | "consent") {
+            observation
+                .claude
+                .insert("claude-sample".into(), name == "funded");
+        }
+        if name == "stale" {
+            observation.scope_digest = Some("wrong-profile".into());
+        }
+        if name != "blank" {
+            let key = (name.to_owned(), identity_digest(&format!("user-{name}")));
+            history.insert(key, KiroClaudeHistory {
+                latest: Some(observation),
+                ..Default::default()
+            });
+        }
+        accounts.push(a);
+    }
+    let result = serde_json::to_value(credit_overview(&accounts, history, now)).expect("overview");
+    assert_eq!(result["enabled_rows"], 6);
+    assert_eq!(result["total"]["identities"], 5);
+    assert_eq!(result["total"]["remaining"], 23.);
+    assert_eq!(result["total"]["provider_remaining"], 33.);
+    assert_eq!(result["total"]["above_floor"], 15.);
+    assert_eq!(result["claude"]["remaining"], 9.);
+    assert_eq!(result["limited"]["remaining"], 3.);
+    assert_eq!(result["total"]["limited"], 1);
+    assert_eq!(result["absent"]["provider_remaining"], 17.);
+    assert_eq!(result["absent"]["incomplete"], 1);
+    assert_eq!(result["disabled"]["remaining"], 50.);
+    assert_eq!(result["unknown"]["identities"], 2);
+    assert_eq!(result["unknown"]["missing"], 1);
+    assert_eq!(result["unknown"]["stale"], 1);
+    assert!(!result.to_string().contains("user-"));
 }

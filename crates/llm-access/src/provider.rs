@@ -72,6 +72,10 @@ use client::{
     provider_client_pool_idle_timeout, provider_client_pool_max_idle_per_host,
 };
 pub use entry::{provider_entry, provider_entry_handler};
+
+/// In-process binding. Never accepted from a client header.
+#[derive(Clone)]
+pub(crate) struct ConsoleKey(pub(crate) String);
 pub(crate) use errors::retry_after_header_duration;
 use errors::{anthropic_json_error, summarize_error_bytes};
 #[cfg(test)]

@@ -400,7 +400,6 @@ fn get_usage_event_from_conn(
 }
 #[cfg(feature = "duckdb-runtime")]
 fn receipt_by_id(conn: &duckdb::Connection, event_id: &str) -> anyhow::Result<Option<UsageEvent>> {
-    use std::io::Read;
     if !duckdb_relation_exists(conn, "usage_receipts") {
         return Ok(None);
     }
@@ -412,19 +411,28 @@ fn receipt_by_id(conn: &duckdb::Connection, event_id: &str) -> anyhow::Result<Op
         )
         .optional()?;
     let Some((owner, payload)) = row else { return Ok(None) };
+    decode_receipt(event_id, &owner, &payload).map(Some)
+}
+
+pub(super) fn decode_receipt(
+    event_id: &str,
+    owner: &str,
+    payload: &[u8],
+) -> anyhow::Result<UsageEvent> {
+    use std::io::Read;
     const RECEIPT_BYTES: u64 = 16 * 1024 * 1024;
     let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(payload.as_slice())
+    flate2::read::GzDecoder::new(payload)
         .take(RECEIPT_BYTES + 1)
         .read_to_end(&mut decoded)?;
     anyhow::ensure!(decoded.len() as u64 <= RECEIPT_BYTES, "oversized receipt");
     let event: UsageEvent = serde_json::from_slice(&decoded)?;
     anyhow::ensure!(
         event.event_id == event_id
-            && llm_access_core::usage::record::receipt_owner(&event) == Some(owner.as_str()),
+            && llm_access_core::usage::record::receipt_owner(&event) == Some(owner),
         "invalid receipt linkage"
     );
-    Ok(Some(event))
+    Ok(event)
 }
 #[cfg(feature = "duckdb-runtime")]
 fn usage_event_detail_object_ref(

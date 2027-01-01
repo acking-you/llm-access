@@ -70,6 +70,8 @@ mod managed_accounts;
 pub(crate) use managed_accounts::{
     normalize_new_account as normalize_new_managed_account, CreateManagedAccountRequest,
 };
+pub(crate) mod chat;
+pub(crate) use chat::{chat_keys, chat_models, chat_turn};
 mod kiro;
 mod models;
 mod proxy;

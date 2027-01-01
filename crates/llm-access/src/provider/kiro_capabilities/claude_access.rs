@@ -2,13 +2,14 @@
 //! another account's permissions or an individual runtime denial cannot
 //! establish the absence of the Claude family.
 
+mod credits;
 pub(crate) mod rotation;
-
 use std::{
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
+pub(crate) use credits::credit_overview;
 use futures_util::{stream, StreamExt};
 use llm_access_core::{
     rpm_limiter::RpmLoadSnapshot,
@@ -280,6 +281,43 @@ pub(crate) struct Row {
     last_request: Option<upstream_protocol::Recent>,
 }
 
+fn evidence_for(
+    account: &AdminKiroAccount,
+    observations: &mut KiroClaudeHistories,
+) -> (llm_access_core::store::KiroClaudeHistory, Option<Catalog>) {
+    let mut evidence = observations
+        .remove(&(account.name.clone(), identity_digest(identity(account))))
+        .unwrap_or_default();
+    if evidence
+        .latest
+        .as_ref()
+        .and_then(|row| row.scope_digest.as_ref())
+        .is_some_and(|scope| *scope != identity_digest(&account_key(account)))
+    {
+        evidence.latest = None;
+    }
+    let live = account_catalog(account);
+    let catalog = match (live, evidence.latest.take()) {
+        (Some(live), _) if live.model_count > 0 => Some(live),
+        (_, Some(snapshot)) => Some(Catalog {
+            age_ms: crate::provider::util::now_millis()
+                .saturating_sub(snapshot.at_ms)
+                .max(0) as u64,
+            model_count: snapshot.model_count,
+            claude: snapshot
+                .claude
+                .into_iter()
+                .map(|(id, granted)| Model {
+                    id,
+                    condition: if granted { Condition::Available } else { Condition::Consent },
+                })
+                .collect(),
+        }),
+        (live, None) => live,
+    };
+    (evidence, catalog)
+}
+
 pub(crate) fn rows(
     provider: &ProviderState,
     accounts: Vec<AdminKiroAccount>,
@@ -321,23 +359,7 @@ pub(crate) fn rows(
                 "error" => "error",
                 _ => "unknown",
             };
-            let mut evidence = observations.remove(&(account.name.clone(), identity_digest(identity(&account)))).unwrap_or_default();
-            if evidence.latest.as_ref().and_then(|row| row.scope_digest.as_ref())
-                .is_some_and(|scope| *scope != identity_digest(&account_key(&account))) {
-                evidence.latest = None;
-            }
-            let live = account_catalog(&account);
-            let catalog = match (live,evidence.latest) {
-                (Some(live), _) if live.model_count > 0 => Some(live),
-                (_, Some(snapshot)) => Some(Catalog {
-                    age_ms: crate::provider::util::now_millis().saturating_sub(snapshot.at_ms).max(0) as u64,
-                    model_count: snapshot.model_count,
-                    claude: snapshot.claude.into_iter().map(|(id, granted)| Model {
-                        id, condition: if granted { Condition::Available } else { Condition::Consent },
-                    }).collect(),
-                }),
-                (live, None) => live,
-            };
+            let (evidence, catalog) = evidence_for(&account, &mut observations);
             Row {
                 sessions: scheduler.session_load(identity(&account)),
                 next_catalog_check_at_ms: rotation.estimate(&account.name),

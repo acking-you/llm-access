@@ -597,6 +597,11 @@ impl ChainStore {
             .pop()
             .unwrap_or(llm_access_core::store::KeyUsageRollupDelta::from_usage_event(&self.base)?);
         anyhow::ensure!(accounting.deltas.is_empty(), "request contains multiple source keys");
+        // A metered final attempt does not repair an earlier missing receipt.
+        // Keep the partial sum and the completeness bit on the same fact row.
+        if event.provider_type == ProviderType::Kiro && key.credit_missing_events > 0 {
+            event.credit_usage_missing = true;
+        }
         diagnostics["request_accounting"] = serde_json::to_value(RequestUsageAccounting {
             key,
             accounts: accounting.account_model_deltas,

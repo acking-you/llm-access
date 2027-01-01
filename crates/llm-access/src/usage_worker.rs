@@ -190,6 +190,44 @@ struct WorkerClusterStatusView {
     primary_worker_base_url: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditWindow {
+    #[serde(default)]
+    days_ago: u8,
+}
+
+async fn kiro_credit_day(
+    State(state): State<PrimaryWorkerHttpState>,
+    axum::extract::Query(window): axum::extract::Query<CreditWindow>,
+) -> axum::response::Response {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let retention = state
+        .query
+        .retention_days
+        .read()
+        .map(|d| *d)
+        .unwrap_or_default();
+    if window.days_ago > 6 || u64::from(window.days_ago) >= retention {
+        return (StatusCode::BAD_REQUEST, "Day outside usage retention").into_response();
+    }
+    let Ok(permit) = SLOT.try_acquire() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "Credit query already running").into_response();
+    };
+    let repo = state.duckdb_usage;
+    let now = now_ms();
+    match tokio::task::spawn_blocking(move || {
+        // Hold through cancellation, until the blocking scan has stopped.
+        let _permit = permit;
+        repo.kiro_credit_day(now, window.days_ago)
+    })
+    .await
+    {
+        Ok(Ok(day)) => ([(header::CACHE_CONTROL, "private, no-store")], Json(day)).into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "Credit report unavailable").into_response(),
+    }
+}
+
 fn primary_worker_router(worker: &UsageWorker) -> Router {
     let query_state = UsageQueryState {
         usage_analytics_store: worker.duckdb_usage.clone(),
@@ -203,6 +241,7 @@ fn primary_worker_router(worker: &UsageWorker) -> Router {
         .route("/admin/llm-access/usage/chart", get(usage_chart_points))
         .route("/admin/llm-gateway/usage/filter-options", get(usage_filter_options))
         .route("/admin/llm-gateway/usage/metrics", get(usage_metrics_snapshot))
+        .route("/admin/llm-gateway/usage/kiro-credits", get(kiro_credit_day))
         .route("/admin/llm-gateway/usage/proxy-traffic", get(proxy_traffic_snapshot))
         .route("/internal/kiro-gateway/latency-ranking", get(kiro_latency_ranking_snapshot))
         .route("/admin/llm-access/usage-worker/status", get(primary_worker_status))
@@ -225,6 +264,7 @@ fn edge_worker_router(worker: &EdgeUsageWorker) -> Router {
         .route("/admin/llm-access/usage/chart", get(edge_proxy_usage_query))
         .route("/admin/llm-gateway/usage/filter-options", get(edge_proxy_usage_query))
         .route("/admin/llm-gateway/usage/metrics", get(edge_proxy_usage_query))
+        .route("/admin/llm-gateway/usage/kiro-credits", get(edge_proxy_usage_query))
         .route("/admin/llm-gateway/usage/proxy-traffic", get(edge_proxy_usage_query))
         .route("/internal/kiro-gateway/latency-ranking", get(edge_proxy_usage_query))
         .route("/admin/llm-access/usage-worker/status", get(edge_worker_status))
@@ -1197,6 +1237,51 @@ mod tests {
             .expect("detail response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn worker_credit_path_uses_kiro_only_and_never_returns_event_payloads() {
+        let fixture = UsageWorkerFixture::new();
+        let mut event = test_usage_event("secret-event");
+        event.key_name = "Test chat".into();
+        event.created_at_ms = super::now_ms();
+        let app = super::primary_worker_router(&fixture.worker);
+        fixture
+            .duckdb
+            .append_usage_event(&event)
+            .await
+            .expect("meter");
+        for (query, status) in [
+            ("days_ago=0", StatusCode::OK),
+            ("days_ago=7", StatusCode::BAD_REQUEST),
+            ("key_id=other", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/admin/llm-gateway/usage/kiro-credits?{query}"))
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("report");
+            assert_eq!(response.status(), status);
+            if status == StatusCode::OK {
+                let bytes = to_bytes(response.into_body(), 65536).await.expect("body");
+                let data: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                if data["start_ms"].as_i64().expect("day") <= event.created_at_ms {
+                    assert_eq!(data["totals"]["credits"], 0.12);
+                    assert_eq!(data["keys"][0]["key_name"], "Test chat");
+                }
+                let raw = data.to_string();
+                for forbidden in
+                    ["acct-1", "secret-event", "client_ip", "routing_diagnostics", "request_url"]
+                {
+                    assert!(!raw.contains(forbidden));
+                }
+            }
+        }
     }
 
     #[tokio::test]

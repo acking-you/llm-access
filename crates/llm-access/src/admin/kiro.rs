@@ -264,6 +264,38 @@ pub(crate) async fn delete_admin_kiro_account_group(
 }
 
 
+/// Project balances and scoped permissions without polling any upstream.
+pub(crate) async fn kiro_credit_overview(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = ensure_admin_access(&headers) {
+        return response.into_response();
+    }
+    let Ok(accounts) = state
+        .admin_kiro_account_store
+        .list_admin_kiro_accounts()
+        .await
+    else {
+        return internal_error("Failed to read Kiro balances").into_response();
+    };
+    let names = accounts
+        .iter()
+        .filter(|a| !a.disabled)
+        .map(|a| a.name.clone())
+        .collect::<Vec<_>>();
+    let Ok(history) = state
+        .provider_state
+        .route_store()
+        .kiro_claude_history(&names)
+        .await
+    else {
+        return internal_error("Failed to read Kiro catalog history").into_response();
+    };
+    let view = provider::claude_access::credit_overview(&accounts, history, now_ms());
+    ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(view)).into_response()
+}
+
 /// Read all account states, independent of review keys and routing eligibility.
 /// Page projection never resolves credentials or makes an upstream request.
 pub(crate) async fn list_claude_access(

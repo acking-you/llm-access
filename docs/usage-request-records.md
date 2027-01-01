@@ -315,3 +315,39 @@ storage. Older immutable archives remain readable without a payload scan or
 a guessed identity. Unfiltered lists skip the group aggregation. Opening a
 representative request uses the existing authenticated inspector and its
 deferred body policy.
+
+## Kiro credit report
+The admin console reads two independent projections. Both require the
+normal admin boundary. Neither response includes prompt, account identity,
+session content or key material.
+
+`GET /admin/kiro-gateway/credit-overview` groups enabled accounts by
+upstream identity and chooses the most recent known balance. Equal dates
+prefer the smaller balance. An account without an upstream ID is counted
+under its own name. An identity with no enabled login appears only in the
+disabled group. Directory evidence uses the same scope checks as the account
+board. A confirmed available Claude model takes priority, followed by a
+restricted listing. All relevant catalogs must be complete to establish
+absence. Other identities are unconfirmed.
+
+Provider credit comes from the latest provider snapshot. Manual budgets
+change the gateway balance independently. The after-reserve figure includes
+only ready accounts above their floor. Model availability, key groups and
+runtime limits can further restrict actual dispatch. Snapshots over 24 hours
+old or without a successful sync time are counted as stale.
+
+`GET /admin/llm-gateway/usage/kiro-credits?days_ago=0` selects the current
+Beijing calendar day. Values 0 through 6 are valid within retention. The
+worker reads a half-open UTC+8 interval by event creation time from the
+active and archived DuckDB tiers. It counts each stable event ID once,
+including linked review receipts on their actual billing key. Only Kiro
+credit is included. The main request already sums the individual attempts.
+An independent review receipt can fall on another day than its parent.
+A missing or incomplete receipt marks the recorded total as a lower bound.
+The source can lag in-flight activity until the journal is consumed. Balance
+changes can also reflect resets and external use.
+
+The worker limits reporting to one scan at a time, reads facts and compressed
+receipts in batches, and never opens request detail objects. The scan fails
+explicitly above 250,000 unique records or 10,000 keys in one day. It makes
+no persistent changes to the analytics schema or the original receipts.

@@ -409,6 +409,12 @@ fn router_with_global_limiter(
             get(admin::list_admin_model_token_prices).post(admin::upsert_admin_model_token_price),
         )
         .route("/admin/kiro-gateway/claude-access", get(admin::list_claude_access))
+        .route("/admin/kiro-gateway/credit-overview", get(admin::kiro_credit_overview))
+        .route("/admin/kiro-gateway/chat/keys", get(admin::chat_keys))
+        .route("/admin/kiro-gateway/chat/models",
+            post(admin::chat_models).layer(axum::extract::DefaultBodyLimit::max(1024)))
+        .route("/admin/kiro-gateway/chat/turn",
+            post(admin::chat_turn).layer(axum::extract::DefaultBodyLimit::max(512 * 1024)))
         .route(
             "/admin/kiro-gateway/claude-access/refresh",
             post(admin::refresh_claude_access).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
@@ -455,6 +461,7 @@ fn router_with_global_limiter(
             get(admin::get_llm_gateway_usage_filter_options),
         )
         .route("/admin/llm-gateway/usage/metrics", get(admin::get_llm_gateway_usage_metrics))
+        .route("/admin/llm-gateway/usage/kiro-credits", get(admin::get_llm_gateway_usage_metrics))
         .route("/admin/llm-gateway/usage/proxy-traffic", get(admin::get_llm_gateway_proxy_traffic))
         .route("/admin/llm-gateway/usage/{event_id}", get(admin::get_llm_gateway_usage_event))
         .route("/admin/llm-access/usage-journal/status", get(admin::get_usage_journal_status))
@@ -1339,6 +1346,49 @@ mod tests {
         assert_eq!(cache_control.as_deref(), Some("public, max-age=10, stale-while-revalidate=30"));
     }
 
+
+    #[tokio::test]
+    async fn private_credit_and_chat_routes_require_admin_and_reject_unknown_keys() {
+        let app = test_router();
+        for (path, local) in [
+            ("/admin/kiro-gateway/credit-overview", StatusCode::OK),
+            ("/admin/kiro-gateway/chat/keys", StatusCode::OK),
+            ("/admin/kiro-gateway/chat/models", StatusCode::FORBIDDEN),
+            ("/admin/kiro-gateway/chat/turn", StatusCode::FORBIDDEN),
+            ("/admin/llm-gateway/usage/kiro-credits", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for host in ["localhost", "outside.invalid"] {
+                if host == "localhost" && path.contains("/llm-gateway/") {
+                    continue;
+                }
+                let post = path.ends_with("/models") || path.ends_with("/turn");
+                let body = if path.ends_with("/models") {
+                    r#"{"key_id":"absent"}"#
+                } else {
+                    r#"{"key_id":"absent","model":"claude","messages":[{"role":"user","content":"demo"}]}"#
+                };
+                let request = Request::builder()
+                    .uri(path)
+                    .method(if post { "POST" } else { "GET" })
+                    .header(header::HOST, host)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(if post { Body::from(body) } else { Body::empty() })
+                    .expect("fixture");
+                let reply = app.clone().oneshot(request).await.expect("route");
+                if host == "outside.invalid" {
+                    assert_eq!(reply.status(), StatusCode::FORBIDDEN, "{path}");
+                } else {
+                    assert_eq!(reply.status(), local, "{path}");
+                    if local == StatusCode::OK {
+                        assert!(reply.headers()["cache-control"]
+                            .to_str()
+                            .expect("policy")
+                            .contains("no-store"));
+                    }
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn claude_access_is_private_bounded_and_does_not_expose_unconfigured_accounts() {

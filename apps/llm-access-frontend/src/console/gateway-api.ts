@@ -4,6 +4,8 @@ import { fetchAndReadWithLifecycle, fetchWithLifecycle, PROXY_CHECK_TIMEOUT_MS }
 
 import type { PoolView, ReviewSample, SampleResponse, ReviewPoolPolicy } from "./review-pool";
 import type { AccessPage, CheckPage } from "./claude-access";
+import type { CreditDay, CreditOverview } from "./kiro-credits";
+import type { ChatInput, ChatKey, ChatModels, ChatUpdate } from "./chat-stream";
 
 export type Reviewer = {
   review_pool?: ReviewPoolPolicy;
@@ -114,6 +116,25 @@ export const gatewayApi = {
   },
   getAdminToken: () => adminToken(),
   health: () => request<JsonObject>("/healthz", undefined, { trackRoute: false }),
+  creditOverview: (signal: AbortSignal) => request<CreditOverview>(
+    "/admin/kiro-gateway/credit-overview", { signal }, { readBody: true }),
+  creditDay: (day: number, signal: AbortSignal) => request<CreditDay>(
+    "/admin/llm-gateway/usage/kiro-credits?days_ago=" + day, { signal }, { readBody: true, timeoutMs: 60_000 }),
+  chatKeys: (signal: AbortSignal) => request<ChatKey[]>(
+    "/admin/kiro-gateway/chat/keys", { signal }, { readBody: true }),
+  chatModels: (key_id: string, signal: AbortSignal) => request<ChatModels>(
+    "/admin/kiro-gateway/chat/models", { ...json("POST", { key_id }), signal }, { readBody: true }),
+  chatTurn: (turn: ChatInput, signal: AbortSignal, receive: (update: ChatUpdate) => void) => {
+    const token = adminToken();
+    return fetchAndReadWithLifecycle(requestUrl("/admin/kiro-gateway/chat/turn"), {
+      ...json("POST", turn), signal, credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { "content-type": "application/json", accept: "text/event-stream",
+        ...(token ? { "x-admin-token": token } : {}) },
+    }, { timeoutMs: 600_000 }, async response => {
+      const { readChat } = await import("./chat-stream");
+      await readChat(response, receive);
+    });
+  },
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
     "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
   checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(

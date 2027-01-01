@@ -1,5 +1,7 @@
 import {
   Activity,
+  Coins,
+  MessagesSquare,
   ArrowLeftRight,
   Cpu,
   Bot,
@@ -39,6 +41,8 @@ const InventoryPage = lazy(() => import("./pages/InventoryPage").then(module => 
 const JournalPage = lazy(() => import("./pages/JournalPage").then(module => ({ default: module.JournalPage })));
 const KiroRuntimePage = lazy(() => import("./pages/KiroRuntimePage").then(module => ({ default: module.KiroRuntimePage })));
 const ReviewPoolPage = lazy(() => import("./pages/ReviewPoolPage"));
+const CreditsPage = lazy(() => import("./pages/CreditsPage"));
+const ChatPage = lazy(() => import("./pages/ChatPage"));
 const ClaudeAccessPage = lazy(() => import("./pages/ClaudeAccessPage"));
 const ModerationPage = lazy(() => import("./pages/ModerationPage").then(module => ({ default: module.ModerationPage })));
 const MonitorPage = lazy(() => import("./pages/MonitorPage").then(module => ({ default: module.MonitorPage })));
@@ -77,6 +81,8 @@ type RouteId =
   | "kiro-runtime"
   | "kiro-accounts"
   | "claude-access"
+  | "kiro-credits"
+  | "kiro-chat"
   | "kiro-status"
   | "kiro-keys"
   | "kiro-groups"
@@ -108,6 +114,8 @@ const ROUTES: RouteDefinition[] = [
   { id: "journal", path: "/console/journal", label: "日志归档", description: "热日志、Worker 与文件预览", icon: Boxes, group: "可观测性" },
   { id: "requests", path: "/console/requests", label: "申请与赞助", description: "审核 Kiro 密钥申请与赞助记录", icon: ShieldCheck, group: "Kiro" },
   { id: "kiro-runtime", path: "/console/kiro/runtime", label: "运行与缓存", description: "Prefix Tree、anchors 与进程内存", icon: BrainCircuit, group: "Kiro" },
+  { id: "kiro-credits", path: "/console/kiro/credits", label: "积分看板", description: "账号余额、Claude 权限与每日 Key 消耗", icon: Coins, group: "Kiro" },
+  { id: "kiro-chat", path: "/console/kiro/chat", label: "模型对话", description: "选择 Kiro Key 和模型，发送对话", icon: MessagesSquare, group: "Kiro" },
   { id: "claude-access", path: "/console/kiro/claude-access", label: "账号看板", description: "Claude 权限、登录方式与最近请求", icon: Grid2X2, group: "Kiro" },
   { id: "kiro-accounts", path: "/console/kiro/accounts", label: "账号池", description: "学生额度、通道限制和代理", icon: Bot, group: "Kiro" },
   { id: "kiro-status", path: "/console/kiro/health", label: "账号健康", description: "面向故障定位的状态视图", icon: Activity, group: "Kiro" },
@@ -225,7 +233,7 @@ export function ConsoleApp() {
     };
   }, [sidebarOpen]);
 
-  const dailyDashboard = route === "claude-access";
+  const dailyDashboard = route === "claude-access" || route === "kiro-credits" || route === "kiro-chat";
   useEffect(() => {
     let cancelled = false;
     const check = () => gatewayApi.health().then(() => !cancelled && setHealthy(true)).catch(() => !cancelled && setHealthy(false));
@@ -495,6 +503,8 @@ function renderRoute(route: RouteId, navigate: (route: string) => void): ReactNo
     case "fallback": return <FallbackPage />;
     case "model-mappings": return <ModelMappingsPage />;
     case "review-pool": return <ReviewPoolPage />;
+    case "kiro-credits": return <CreditsPage />;
+    case "kiro-chat": return <ChatPage />;
     case "claude-access": return <ClaudeAccessPage />;
     case "moderation": return <ModerationPage />;
     case "ai-review": return <AiReviewConsole />;

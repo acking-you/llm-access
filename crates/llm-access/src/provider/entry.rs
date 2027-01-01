@@ -98,6 +98,13 @@ async fn provider_entry_inner(
         },
     };
     let key = authenticated.key;
+    if request
+        .extensions()
+        .get::<super::ConsoleKey>()
+        .is_some_and(|expected| expected.0 != key.key_id)
+    {
+        return (StatusCode::FORBIDDEN, "Chat key changed").into_response();
+    }
     drop(authenticated.secret);
     if request.method() == axum::http::Method::POST {
         if let Err(error) = context

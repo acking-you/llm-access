@@ -48,6 +48,12 @@ async fn receipts_can_precede_their_owner_without_becoming_requests() {
     repo.append_usage_event(&source).await.expect("parent");
     wait_for_archived_duckdb_file_count(&root.join("archive"), 2).await;
     wait_for_tiered_usage_event(&repo, "owner").await;
+    let credits = serde_json::to_value(
+        repo.kiro_credit_day(source.created_at_ms, 0)
+            .expect("archived credits"),
+    )
+    .expect("archived day");
+    assert_eq!(credits["totals"]["credits"], 1.0, "include the receipt-only segment once");
     drop(repo);
     let repo = super::DuckDbUsageRepository::open_tiered(config()).expect("reopen receipts");
     let page = repo
@@ -3991,4 +3997,79 @@ async fn duckdb_tiered_append_serializes_retention_via_write_gate() {
     assert!(unblocked.is_ok(), "retention must proceed once the append releases the gate");
 
     std::fs::remove_dir_all(&root).expect("cleanup tiered duckdb test directory");
+}
+
+#[tokio::test]
+async fn kiro_credit_day_observes_beijing_day_and_counts_each_receipt_once() {
+    let root = std::env::temp_dir().join(format!(
+        "kiro-credit-{}-{}",
+        std::process::id(),
+        super::util::now_ms()
+    ));
+    std::fs::create_dir_all(&root).expect("temp");
+    let repo = super::DuckDbUsageRepository::open_path(root.join("today.duckdb")).expect("db");
+    let start = 1_700_006_400_000_i64;
+    let start = (start + 28_800_000).div_euclid(86_400_000) * 86_400_000 - 28_800_000;
+    let midnight = start + 86_400_000;
+    let mut events = Vec::new();
+    for (id, at, amount) in [
+        ("previous", start - 1, Some("99")),
+        ("first", start, Some("0.175")),
+        ("last", midnight - 1, Some("1.25")),
+        ("tomorrow", midnight, Some("77")),
+        ("missing", start + 1, None),
+        ("bad", start + 1, Some("-2")),
+        ("foreign", start + 2, Some("70")),
+        ("partial", start + 3, Some("0.01")),
+        ("unmetered", start + 4, Some("0")),
+    ] {
+        let mut e = test_usage_event();
+        e.event_id = id.into();
+        e.created_at_ms = at;
+        e.credit_usage = amount.map(String::from);
+        e.credit_usage_missing = id == "partial";
+        if id == "foreign" {
+            e.provider_type = ProviderType::Cursor;
+        }
+        if id == "last" {
+            e.key_name = "renamed".into();
+        }
+        events.push(e);
+    }
+    for i in 0..70 {
+        let mut event = test_usage_event();
+        event.event_id = format!("child-{i}");
+        event.created_at_ms = start + 3_600_000;
+        event.endpoint = "/internal/kiro-review".into();
+        event.key_id = "dedicated".into();
+        event.key_name = "Audit key".into();
+        event.credit_usage = Some("0.001".into());
+        event.routing_diagnostics_json =
+            Some(r#"{"special_request_type":"content_review","request_owner_id":"first"}"#.into());
+        events.push(event);
+    }
+    repo.append_usage_events(&events).await.expect("write");
+    repo.append_usage_events(&events).await.expect("replay");
+    let day = serde_json::to_value(repo.kiro_credit_day(midnight, 1).expect("yesterday"))
+        .expect("serialized yesterday");
+    assert_eq!(day["start_ms"], start);
+    assert_eq!(day["end_ms"], midnight);
+    assert_eq!(day["totals"]["requests"], 6);
+    assert_eq!(day["totals"]["reviews"], 70);
+    assert_eq!(day["totals"]["missing"], 3);
+    assert_eq!(day["totals"]["metered"], 74, "include explicit zero and partial credits");
+    assert_eq!(day["totals"]["metered_reviews"], 70);
+    assert!((day["totals"]["credits"].as_f64().expect("credit number") - 1.505).abs() < 1e-8);
+    assert_eq!(day["keys"][0]["key_name"], "renamed");
+    assert_eq!(day["keys"][1]["key_id"], "dedicated");
+    assert_eq!(day["hourly"][23]["credits"], 1.25);
+    assert_eq!(day["hourly"][1]["reviews"], 70);
+    assert!(!day.to_string().contains("special_request_type"));
+    assert!(!day.to_string().contains("client_ip"));
+    assert!(repo.kiro_credit_day(midnight, 7).is_err());
+    let today = serde_json::to_value(repo.kiro_credit_day(midnight, 0).expect("today"))
+        .expect("serialized today");
+    assert_eq!(today["totals"]["credits"], 77.0);
+    drop(repo);
+    std::fs::remove_dir_all(root).expect("clean up");
 }
