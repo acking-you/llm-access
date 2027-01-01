@@ -115,3 +115,10 @@ test("fallback labels follow actual sends even when the owner is Kiro", () => {
     request_chain: { chain_id: "id", record_kind: "request", attempts: [{}, {}] },
   } }), "整条请求 · 2 层路由");
 });
+
+test("wire sizes are physical request bytes and absent observations never show zero", () => {
+  const calls = protocolTimeline({ protocol_attempts: [7453001, 0, null, -1, "3", 0.5].map(request_bytes => ({
+    protocol: "kiro_responses", request_bytes,
+  })) });
+  assert.deepEqual(calls.map(call => call.requestBytes), [7453001, 0, null, null, null, null]);
+});

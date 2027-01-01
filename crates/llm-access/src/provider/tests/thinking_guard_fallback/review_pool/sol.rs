@@ -801,3 +801,100 @@ async fn missing_public_version_stays_in_kiro_before_grok_or_sol_on_both_wires()
         }
     }
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock, reason = "serialize native fixture environment")]
+async fn sol_reduces_only_historical_images_once_after_exact_size_rejection() {
+    let _lock = crate::KIRO_UPSTREAM_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (verdict, enabled, history, stream, expected) in [
+        (Verdict::SizeOnce, true, true, true, 2),
+        (Verdict::SizeOnce, true, true, false, 2),
+        (Verdict::SizeAlways, true, true, false, 2),
+        (Verdict::SizeOnce, false, true, false, 1),
+        (Verdict::SizeOnce, true, false, true, 1),
+    ] {
+        let peers = Peers::start(true, false, verdict).await;
+        let setup = business(&peers, Entry::KiroOnly, false).await;
+        setup
+            .store
+            .kiro_context_compaction_enabled
+            .store(true, Ordering::SeqCst);
+        setup
+            .store
+            .kiro_image_pruning_enabled
+            .store(enabled, Ordering::SeqCst);
+        let old = distinct_sample_png_base64(14);
+        let current = distinct_sample_png_base64(41);
+        let media = |data: &str| json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}});
+        let mut first = vec![json!({"type":"text","text":"first card"})];
+        if history {
+            first.push(media(&old));
+        }
+        let mut request = kiro_source_request(stream);
+        *request.body_mut() = Body::from(json!({
+            "model":"claude-opus-5-6","max_tokens":128,"stream":stream,
+            "messages":[
+                {"role":"user","content":first},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_id","name":"get_number","input":{"card":"blue"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_id","content":[media(&current),{"type":"text","text":"last card"}]}]}
+            ],
+            "tools":[{"name":"get_number","description":"fixture","input_schema":{"type":"object","properties":{"card":{"type":"string"}}}}]
+        }).to_string());
+        let observed = || {
+            setup
+                .state
+                .rpm_limiter
+                .snapshot("kiro:kiro-a", 12, std::time::Instant::now())
+                .observed
+        };
+        let before = observed();
+        let (status, body) = execute_request(&setup, request).await;
+        let root = root_usage(&setup).await;
+        let attempts = request_attempts(&root);
+        let diag = &attempts.last().expect("sol")["routing_diagnostics_json"];
+        let sends = diag["protocol_attempts"].as_array().expect("sends");
+        let wire = peers.review_inputs.lock().expect("inputs");
+        assert_eq!(sends.len(), expected, "{status} {body} {diag}");
+        assert_eq!(wire.len(), expected);
+        assert_eq!(observed() - before, expected as u64);
+        assert_eq!(sends[0]["status_code"], 400);
+        for (i, request) in wire.iter().enumerate() {
+            assert_eq!(sends[i]["protocol"], "kiro_responses");
+            assert_eq!(sends[i]["account_name"], sends[0]["account_name"]);
+            assert_eq!(sends[i]["request_bytes"], request.len());
+            assert_eq!(request.contains(&old), i == 0 && history);
+            assert!(request.contains(&current));
+            assert!(request.contains("first card") && request.contains("last card"));
+            let data: Value = serde_json::from_str(request).expect("wire");
+            let items = data["input"].as_array().expect("items");
+            for kind in ["function_call", "function_call_output"] {
+                assert_eq!(
+                    items
+                        .iter()
+                        .filter(|v| v["type"] == kind && v["call_id"] == "call_id")
+                        .count(),
+                    1
+                );
+            }
+        }
+        let report = &diag["kiro_size_recovery"];
+        assert_eq!(report["before_bytes"], wire[0].len());
+        if expected == 2 {
+            assert!(wire[1].len() < wire[0].len());
+            assert_eq!(report["action"], "retry");
+            assert_eq!(report["removed_images"], 1);
+            assert_eq!(report["after_bytes"], wire[1].len());
+        } else {
+            assert_eq!(report["action"], if enabled { "no_history_images" } else { "disabled" });
+        }
+        if expected == 2 && matches!(verdict, Verdict::SizeOnce) {
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("Sol fixture answer"));
+        } else {
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            assert!(body.contains("Prompt is too long"));
+        }
+    }
+}

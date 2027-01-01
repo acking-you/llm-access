@@ -117,6 +117,8 @@ use crate::{
     },
 };
 
+mod oversize;
+
 /// A native level shares nine retry slots across same-account retries and
 /// account changes. Per-account allowances reset when another account is
 /// selected; stream recovery and metadata clones share the request ceiling.
@@ -2327,7 +2329,7 @@ async fn dispatch_kiro_inner(
             .flatten();
         let sol_guard = sol_context::applies(&execution.conversation.model);
         let mut sol_budget = None;
-        let request_input_tokens = if key.kiro_context_compaction_enabled || sol_guard {
+        let mut request_input_tokens = if key.kiro_context_compaction_enabled || sol_guard {
             let report = match compact_native_kiro_request(
                 &mut conversation_state,
                 &payload,
@@ -2444,7 +2446,7 @@ async fn dispatch_kiro_inner(
                 &message,
             ));
         }
-        let cache_ctx = match build_kiro_cache_context(
+        let mut cache_ctx = match build_kiro_cache_context(
             &route,
             &conversation_state,
             &kiro_cache_simulator,
@@ -2549,7 +2551,7 @@ async fn dispatch_kiro_inner(
             &execution,
             &mut usage_meta,
         );
-        let request_body = match execution.compile(route.profile_arn.as_deref()) {
+        let mut request_body = match execution.compile(route.profile_arn.as_deref()) {
             Ok(body) => body,
             Err(_) => {
                 record_kiro_pre_dispatch_failure_response(
@@ -2580,16 +2582,42 @@ async fn dispatch_kiro_inner(
             "{}/generateAssistantResponse",
             kiro_refresh::runtime_upstream_base_url(&route.api_region)
         );
-        let response = match call_kiro_generate_for_route_with_usage(
-            &route,
-            route_store.as_ref(),
-            rpm_limiter.as_ref(),
-            upstream_url.clone(),
-            &request_body,
-            &mut usage_meta,
-        )
-        .await
-        {
+        // Retry only a definitive pre-generation size rejection. Use the
+        // same admission, identity, deadline and RPM reservation path. Keep
+        // the smaller plan for stream recovery and cache projection as well.
+        let generation = loop {
+            let result = call_kiro_generate_for_route_with_usage(
+                &route,
+                route_store.as_ref(),
+                rpm_limiter.as_ref(),
+                upstream_url.clone(),
+                &request_body,
+                &mut usage_meta,
+            )
+            .await;
+            let Err(failure) = &result else { break result };
+            if !oversize::rejected(failure, &request_body) {
+                break result;
+            }
+            let Some(retry) = oversize::recover(
+                key.kiro_image_pruning_enabled,
+                &mut usage_meta,
+                &route,
+                &kiro_cache_simulator,
+                &request_body,
+                &cache_ctx,
+            ) else {
+                break result;
+            };
+            request_body = retry.body;
+            cache_ctx = retry.cache;
+            request_input_tokens = retry.tokens;
+            if route.zero_cache_debug_enabled || route.full_request_logging_enabled {
+                usage_meta.upstream_request_body_json = None;
+                capture_upstream_request_body_json(&mut usage_meta, &request_body);
+            }
+        };
+        let response = match generation {
             Ok(response) => {
                 usage_meta.mark_upstream_headers();
                 response
@@ -2650,17 +2678,27 @@ async fn dispatch_kiro_inner(
                     usage_meta.mark_failover();
                     continue;
                 }
-                let failure = if rejected {
+                let oversized = oversize::rejected(&failure, &request_body);
+                let failure = if rejected || oversized {
                     failure
                 } else {
                     prefer_saved_kiro_rate_limit(failure, &last_upstream_rate_limit)
                 };
-                let prompt_too_long_response = kiro_prompt_too_long_response_for_body(
-                    failure.status,
-                    &failure.body,
-                    &effective_model,
-                    request_input_tokens,
-                );
+                let prompt_too_long_response = if oversized {
+                    usage_meta.capture_error_class("kiro_inference_request_too_large");
+                    Some(kiro_json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "invalid_request_error",
+                        "Prompt is too long: the model rejected the request size. Reduce the input, attachments or conversation history.",
+                    ))
+                } else {
+                    kiro_prompt_too_long_response_for_body(
+                        failure.status,
+                        &failure.body,
+                        &effective_model,
+                        request_input_tokens,
+                    )
+                };
                 let status = if prompt_too_long_response.is_some() {
                     StatusCode::PAYLOAD_TOO_LARGE
                 } else {
@@ -2672,7 +2710,7 @@ async fn dispatch_kiro_inner(
                 usage_meta.mark_stream_finish();
                 let error_response =
                     prompt_too_long_response.unwrap_or_else(|| failure.into_response());
-                let usage = if rejected {
+                let usage = if rejected || oversized {
                     // Validation completed without generation. Preserve the
                     // estimate for debugging, never count it as observed usage.
                     super::kiro_usage::zero_kiro_usage_summary()

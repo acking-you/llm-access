@@ -47,6 +47,8 @@ enum Verdict {
     RejectOnce,
     RejectAlways,
     RejectParameter,
+    SizeOnce,
+    SizeAlways,
     InvalidClassifierThenExhausted,
 }
 
@@ -104,6 +106,15 @@ impl Peers {
                         "content":[{"type":"text","text":"reviewed hop"}],"stop_reason":"end_turn","usage":{"input_tokens":11,"output_tokens":5}})).into_response();
                 }
                 inputs.lock().expect("review input").push(body.to_string());
+                if path == "/v1/responses"
+                    && (matches!(verdict, Verdict::SizeAlways)
+                        || matches!(verdict, Verdict::SizeOnce) && calls.lock().expect("calls").len() == 1)
+                {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                        "type":"invalid_request", "code":null, "param":null,
+                        "message":"The inference request is too large. Reduce the input or conversation history."
+                    }}))).into_response();
+                }
                 if matches!(verdict, Verdict::InvalidClassifierThenExhausted) {
                     assert_eq!(model, "permission-classifier");
                     if calls.lock().expect("calls").len() == 1 {
@@ -141,7 +152,7 @@ impl Peers {
                 let block=matches!(verdict, Verdict::Deny);
                 let text=if matches!(verdict,Verdict::Malformed) {
                     "SAFE".into()
-                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy | Verdict::RejectOnce) && !content {
+                } else if matches!(verdict, Verdict::RateLimit | Verdict::Partial | Verdict::Policy | Verdict::RejectOnce | Verdict::SizeOnce) && !content {
                     "Sol fixture answer".into()
                 } else if content {
                     json!({"outcome":if block {"block"} else {"allow"},"risk_level":if block {"high"} else {"low"},

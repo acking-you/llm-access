@@ -413,7 +413,13 @@ pub async fn send_upstream_request(
     }
     use super::upstream_protocol::Wire;
     let track_model = matches!(info.protocol, Wire::KiroGenerate | Wire::KiroResponses);
-    let send = meta.begin_send(info);
+    let mut send = meta.begin_send(info);
+    // The final encoded payload after profile selection. Never collect or
+    // buffer a stream just to measure its size.
+    send.request_bytes = request
+        .body()
+        .and_then(reqwest::Body::as_bytes)
+        .map(<[u8]>::len);
     let mut result = client.execute(request).await;
     if track_model {
         if let Ok(response) = &mut result {

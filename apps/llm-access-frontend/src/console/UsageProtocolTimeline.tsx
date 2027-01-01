@@ -1,7 +1,23 @@
 import { Pill } from "./components";
-import { formatDuration, type JsonObject } from "./model";
+import { asObject, formatBytes, formatDuration, type JsonObject } from "./model";
 import { protocolName, protocolTimeline } from "./usage-protocol";
 import "./usage-protocol.css";
+
+function SizeRecovery({ value }: { value: unknown }) {
+  const detail = asObject(value);
+  if (detail.reason !== "inference_too_large") return null;
+  const reason = detail.action === "disabled" ? "本次未启用图片裁剪"
+    : detail.action === "limit" ? "重试额度已用完"
+    : detail.action === "no_history_images" ? "没有可移除的历史图片"
+    : "无法进一步缩减请求";
+  const count = detail.removed_images;
+  return <p className="console-muted" aria-label="上游请求体积">
+    上游拒绝了过大的请求。{detail.action === "retry" && typeof count === "number"
+      && typeof detail.before_bytes === "number" && typeof detail.after_bytes === "number"
+      ? <>移除 {count} 张历史图片，保留当前轮附件，准备在原账号重试。编译后 {formatBytes(detail.before_bytes)} → {formatBytes(detail.after_bytes)}。</>
+      : reason + "，未发起裁剪重试。"}
+  </p>;
+}
 
 export function UsageProtocolTimeline({ diagnostics, showMissing = false }: { diagnostics: JsonObject; showMissing?: boolean }) {
   const calls = protocolTimeline(diagnostics);
@@ -18,12 +34,14 @@ export function UsageProtocolTimeline({ diagnostics, showMissing = false }: { di
       <span>共 {calls.length} 次 · HTTP 状态与耗时截至响应头</span>
     </div>
     {typeof omitted === "number" && omitted > 0 && <p className="console-muted">另有 {omitted} 次较早的发送记录超出保留上限</p>}
+    <SizeRecovery value={diagnostics.kiro_size_recovery} />
     <ol aria-label="每次实际发送的协议">
       {calls.map((call, index) => <li key={index}>
         <span className="usage-protocol-number">#{call.number}</span>
         <div className="usage-protocol-target">
           <div><strong>{call.protocol}</strong>{call.managed && <span>托管转发</span>}</div>
           {call.endpoint && <code>{call.endpoint}</code>}
+          {call.requestBytes !== null && <span title={call.requestBytes.toLocaleString("zh-CN") + " B"}>请求体 {formatBytes(call.requestBytes)}</span>}
         </div>
         <div className="usage-protocol-target">
           {call.account && <span>{call.account}</span>}

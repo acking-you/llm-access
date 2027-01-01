@@ -132,6 +132,7 @@ export function protocolTimeline(detail: JsonObject) {
       receipt: modelReceipt(row),
       terminal: terminalReceipt(row),
       endpoint: /^\/[a-zA-Z0-9/_-]{1,80}$/.test(path) && !path.includes("//") ? path : "",
+      requestBytes: integer(row.request_bytes),
       elapsedMs: integer(row.elapsed_ms),
       managed: row.scope === "managed_hop" || row.scope === "managed_review",
       status: label(row),

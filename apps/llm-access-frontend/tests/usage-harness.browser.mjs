@@ -71,7 +71,12 @@ function request(id, index, group) {
     } : {}),
     routing_diagnostics_json: JSON.stringify(id === "legacy" ? {} : {
       harness,
-      ...(id === "codex" ? { protocol_attempts: [{
+      ...(id === "codex" ? { kiro_size_recovery: {
+        reason: "inference_too_large", action: "retry", removed_images: 4, before_bytes: 7300000, after_bytes: 4380000,
+      }, protocol_attempts: [{
+        protocol: "kiro_responses", account_name: "team-2", model: "claude-opus-5.6", status_code: 400, request_bytes: 7300000,
+      }, {
+        request_bytes: 4380000,
         protocol: "kiro_responses", account_name: "team-2", model: "claude-opus-5.6", status_code: 200,
         response_terminal: { event: "failed", status: "failed", error: "null", result: "upstream_error", calls: 1 },
       }, {
@@ -220,6 +225,8 @@ try {
     const sends = page.locator(".usage-protocol").filter({ has: receipt });
     assert.match(await sends.textContent(), /上游返回错误.*未放行 1 个工具调用.*response.failed.*HTTP 200.*工具参数通过协议校验.*2 个工具调用.*response.completed/s);
     assert.match(await sends.textContent(), /工具交接 \(requires_action\)/);
+    assert.match(await sends.getByLabel("上游请求体积").textContent(), /移除 4 张历史图片.*保留当前轮附件/);
+    assert.equal(await sends.getByText(/^请求体 /).count(), 2);
     await shot("model-receipt", page.locator(".usage-protocol").filter({ has: receipt }));
     assert.ok(await receipt.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
     await page.getByRole("button", { name: "关闭详情" }).click();

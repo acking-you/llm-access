@@ -113,6 +113,29 @@ an internal quota check. A recheck delay does not predict a quota reset.
 Historical records can lack this evidence. HTTP status alone never proves
 whether content was sent or which account was charged.
 
+### Wire sizes and Kiro image recovery
+
+The optional `protocol_attempts[].request_bytes` field measures the encoded
+HTTP request body after route and profile selection. Headers are excluded.
+Unavailable sizes stay blank. The gateway does not buffer streaming bodies
+to count them. The client request size and the post-pruning size can both
+differ from this value.
+
+When Kiro Responses returns an explicit pre-generation validation error for
+an oversized request, `kiro_size_recovery` records the decision. Only keys
+with image pruning enabled may retry. One additional pass removes the
+oldest images accounting for at least half the historical image bytes,
+including images inside completed tool results. This pass leaves the
+current user turn, result IDs, error flags, text and documents intact.
+It runs on the provider copy and regenerates the token estimate and cache
+projection. The same account, RPM, retry budget and deadline still apply.
+The recovery field describes the prepared plan. Check `protocol_attempts`
+to determine whether a second send actually occurred. If no smaller plan
+is allowed or the smaller plan gets the same rejection, the size failure
+is reported as HTTP 413. An ordinary 400, a named parameter error, a
+usage receipt or a failure inside an accepted stream cannot authorize this
+recovery.
+
 ## Client harnesses
 
 The console starts with the hot store. Select all sources to include the

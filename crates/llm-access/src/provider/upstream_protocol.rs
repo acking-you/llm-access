@@ -102,6 +102,8 @@ struct Attempt {
     model_receipt: Option<model::Receipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_terminal: Option<Box<llm_access_kiro::responses::TerminalReceipt>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_bytes: Option<usize>,
     started_at_ms: i64,
     elapsed_ms: Option<u64>,
     status_code: Option<u16>,
@@ -243,6 +245,7 @@ impl Trace {
             model_receipt: None,
             response_terminal: None,
             scope: info.scope,
+            request_bytes: None,
             started_at_ms: chrono::Utc::now().timestamp_millis(),
             elapsed_ms: None,
             status_code: None,
@@ -256,6 +259,7 @@ impl Trace {
             trace: self.clone(),
             attempt,
             started: Instant::now(),
+            request_bytes: None,
             outcome: "cancelled",
             status: None,
         }
@@ -263,6 +267,7 @@ impl Trace {
 }
 
 pub(super) struct InFlight {
+    pub(super) request_bytes: Option<usize>,
     trace: Trace,
     attempt: usize,
     started: Instant,
@@ -293,6 +298,7 @@ impl Drop for InFlight {
                 .rev()
                 .find(|entry| entry.attempt == self.attempt)
         }) {
+            send.request_bytes = self.request_bytes;
             send.status_code = self.status;
             send.elapsed_ms =
                 Some(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
