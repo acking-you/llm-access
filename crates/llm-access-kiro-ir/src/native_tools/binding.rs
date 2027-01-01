@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::atomic::AtomicUsize};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::rules::Rule;
+use super::rules::{self, Rule};
 
 #[derive(Serialize)]
 pub(super) struct Binding {
@@ -92,6 +92,20 @@ impl Binding {
         let props = schema["properties"].as_object().ok_or("schema")?;
         if props.len() > 64 || props.keys().any(|name| name.len() > 128) {
             return Err("budget");
+        }
+        if matches!(rule.source, "readFile" | "writeFile" | "write_file")
+            && props.contains_key("file_path")
+            && props.contains_key("filePath")
+        {
+            return Err("collision");
+        }
+        if rule.target == "read_file"
+            && rule.source != "read_file"
+            && props.contains_key("path")
+            && (props.contains_key("file_path") || props.contains_key("filePath"))
+            && rules::read_with_native_path(rule.source, schema) != Some(rule)
+        {
+            return Err("collision");
         }
         let mut arguments = Vec::new();
         let mut fields = BTreeMap::new();

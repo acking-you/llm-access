@@ -211,6 +211,8 @@ const blockerCategories = {
   read: "读取", write: "写入", edit: "编辑", shell: "命令执行", file_search: "文件检索",
   web_search: "网络搜索", web_fetch: "网页读取", agent: "代理任务", discovery: "工具发现",
   interaction: "交互确认", tasks: "任务管理", structured: "结构化输出", mcp: "MCP 扩展", other: "其他工具",
+  session: "会话管理", memory: "记忆管理", process: "进程控制", runtime: "代码执行",
+  computer: "界面操作", search: "搜索",
 };
 
 function unknownDecision(raw: JsonObject) {
@@ -243,14 +245,14 @@ function unknownDecision(raw: JsonObject) {
 // Receipts are aggregate metadata. Do not echo arbitrary names, arguments or
 // failure messages from the journal, including records from newer servers.
 const nativeTargets = new Map([
-  ["read_file", ["Read", "read"]],
-  ["fs_write", ["Write", "write"]],
-  ["str_replace", ["Edit", "edit"]],
-  ["run_command", ["Bash", "bash", "shell", "exec_command"]],
-  ["file_search", ["Glob", "glob"]],
-  ["grep_search", ["Grep", "grep"]],
-  ["list_directory", ["list", "ls"]],
-  ["web_fetch", ["WebFetch", "webfetch"]],
+  ["read_file", ["Read", "read", "readFile"]],
+  ["fs_write", ["Write", "write", "write_file", "writeFile", "fsWrite"]],
+  ["str_replace", ["Edit", "edit", "strReplace"]],
+  ["run_command", ["Bash", "bash", "shell", "exec_command", "runCommand", "shell_command"]],
+  ["file_search", ["Glob", "glob", "fileSearch"]],
+  ["grep_search", ["Grep", "grep", "grepSearch"]],
+  ["list_directory", ["list", "ls", "list_dir", "listDirectory"]],
+  ["web_fetch", ["WebFetch", "webfetch", "webFetch"]],
 ]);
 const parameterPairs = new Set([
   "file_path:path", "filePath:path", "content:text", "old_string:oldStr", "new_string:newStr",
@@ -266,6 +268,61 @@ const nativeSkips: Record<string, string> = {
 const mappingFailures = {
   ...nativeSkips, declarations: "缺少可核验的直接工具声明", ambiguous: "存在多种参数映射",
 };
+const issueReasons = {
+  ...mappingFailures, target_collision: "目标工具重名", parameter_collision: "参数映射冲突",
+};
+const shapes = {
+  multiple_paths: "多个路径字段", path: "路径", path_content: "路径与内容", url: "网址",
+  session: "会话标识", command: "命令", code: "代码", edit: "编辑内容", query: "检索条件",
+  tool: "工具选择", task: "任务", text: "文本输入", action: "操作类型", empty: "无参数",
+  other: "其他结构", unavailable: "未提供结构",
+};
+function natural(value: unknown, limit: number) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= limit;
+}
+function failedContract(value: unknown, multiple: boolean) {
+  const entry = record(value);
+  const signature = digest(entry.signature);
+  if (!signature || !natural(entry.fields, 64) || !natural(entry.required, count(entry.fields))) return;
+  const fields = count(entry.fields);
+  const required = count(entry.required);
+  if (multiple && (fields < 2 || !natural(entry.required_paths, Math.min(3, required)))) return;
+  if (!multiple && entry.required_paths !== undefined) return;
+  const paths = multiple ? count(entry.required_paths) : undefined;
+  return { signature, fields, required, paths };
+}
+
+function declarationChecks(raw: JsonObject) {
+  const gate = record(raw.unknown_policy);
+  if (raw.id !== "unknown" || gate.blocked !== true || !labelFor(mappingFailures, gate.kiro_mapping)) return;
+  const checks = record(gate.kiro_checks);
+  const total = count(raw.tool_count);
+  const checked = count(checks.checked);
+  if (!total || total > 1024 || !checked || checked > Math.min(32, total) ||
+    !natural(checks.compatible, checked - 1) || !Array.isArray(checks.issues)) return;
+  const compatible = count(checks.compatible);
+  const failed = checked - compatible;
+  if (checks.issues.length !== Math.min(6, failed)) return;
+  const issues = [];
+  let previous = 0;
+  for (const item of checks.issues) {
+    const x = record(item);
+    const position = count(x.position);
+    const reason = labelFor(issueReasons, x.reason);
+    const category = labelFor(blockerCategories, x.category);
+    const shape = labelFor(shapes, x.shape);
+    if (!reason || !category || !shape || position <= previous || position > checked) return;
+    if (!previous) {
+      const first = record(gate.kiro_blocker);
+      const reasonCode = x.reason === "target_collision" || x.reason === "parameter_collision" ? "collision" : x.reason;
+      if (first.position !== position || first.category !== x.category || gate.kiro_mapping !== reasonCode) return;
+    }
+    const contract = failedContract(x.contract, x.shape === "multiple_paths");
+    issues.push({ position, reason, category, shape, contract });
+    previous = position;
+  }
+  return { checked, total, compatible, failed, issues };
+}
 const nativeErrors: Record<string, string> = {
   argument_name: "参数名冲突", argument_json: "参数 JSON 不完整或有重复字段",
   argument_shape: "参数与客户端声明不符", invalid_sequence: "调用顺序或 ID 冲突",
@@ -329,6 +386,9 @@ export function readHarness(diagnostics: JsonObject) {
   return {
     id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
     decision: raw.id === "unknown" ? unknownDecision(raw) : undefined,
+    checks: declarationChecks(raw),
+    sessionSuite: raw.id === "unknown" && raw.catalog_hint === "openclaw_sessions" &&
+      count(raw.tool_count) >= 4 && !!digest(raw.signature),
     native, compatible,
     signature: digest(raw.signature),
     tools: count(raw.tool_count),
@@ -383,6 +443,14 @@ export function unknownSources(snapshot: JsonObject) {
     if (!requests || !lastSeen || lastSeen > 8.64e15 ||
         typeof example !== "string" || !/^[\w.:-]{1,160}$/.test(example) ||
         (group.signature != null && !signature)) return [];
-    return [{ signature, example, requests, lastSeen, tools: count(group.tool_count) }];
+    const blocked = count(group.blocked_count);
+    const missing = count(group.no_equivalent_count);
+    const collision = count(group.collision_count);
+    const schema = count(group.schema_count);
+    const other = blocked - missing - collision - schema;
+    const valid = blocked > 0 && blocked <= requests && other >= 0 &&
+      [group.no_equivalent_count, group.collision_count, group.schema_count].every(n => natural(n, blocked));
+    return [{ signature, example, requests, lastSeen, tools: count(group.tool_count),
+      ...(valid ? { denials: { blocked, missing, collision, schema, other } } : {}) }];
   });
 }

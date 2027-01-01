@@ -122,3 +122,84 @@ pub(super) fn identity(name: &str) -> Option<Rule> {
         optional: &[],
     })
 }
+
+/// Exact alternative spellings for direct client functions. This path does
+/// not identify a harness, infer an operation from fields, or strip prefixes.
+/// Bindings still have to validate the schema, history and entire catalog.
+pub(super) fn direct_alias(name: &str, props: &Map<String, Value>) -> Option<Rule> {
+    let path: Fields = if props.contains_key("filePath") {
+        &[("filePath", "path")]
+    } else if props.contains_key("file_path") {
+        FILE
+    } else {
+        PATH
+    };
+    let write: Fields = if props.contains_key("filePath") {
+        &[("filePath", "path"), ("content", "text")]
+    } else if props.contains_key("file_path") {
+        WRITE_FILE
+    } else {
+        WRITE
+    };
+    let native = |source, target| {
+        identity(target).map(|rule| Rule {
+            source,
+            ..rule
+        })
+    };
+    let (source, target, core) = match name {
+        "readFile" => ("readFile", "read_file", path),
+        "writeFile" => ("writeFile", "fs_write", write),
+        "write_file" => ("write_file", "fs_write", write),
+        "fsWrite" => return native("fsWrite", "fs_write"),
+        "strReplace" => return native("strReplace", "str_replace"),
+        "runCommand" => return native("runCommand", "run_command"),
+        "shell_command" => ("shell_command", "run_command", COMMAND),
+        "fileSearch" => return native("fileSearch", "file_search"),
+        "grepSearch" => return native("grepSearch", "grep_search"),
+        "listDirectory" => return native("listDirectory", "list_directory"),
+        "list_dir" => ("list_dir", "list_directory", PATH),
+        "webFetch" => return native("webFetch", "web_fetch"),
+        _ => return None,
+    };
+    Some(Rule {
+        source,
+        target,
+        core,
+        optional: &[],
+    })
+}
+
+/// Keep a required canonical path and one *optional* string alias as two
+/// distinct client fields. No value is merged, guessed or overwritten. A
+/// required noncanonical path cannot take this shortcut.
+pub(super) fn read_with_native_path(name: &str, schema: &Value) -> Option<Rule> {
+    let source = match name {
+        "read" => "read",
+        "Read" => "Read",
+        "readFile" => "readFile",
+        _ => return None,
+    };
+    let props = schema.get("properties")?.as_object()?;
+    if !props.contains_key("path") {
+        return None;
+    }
+    let field = match (props.get("filePath"), props.get("file_path")) {
+        (Some(field), None) | (None, Some(field)) => field,
+        _ => return None,
+    };
+    let required = schema.get("required")?.as_array()?;
+    if required.len() > 64
+        || field.get("type")?.as_str()? != "string"
+        || !required.iter().any(|k| k == "path")
+        || required.iter().any(|k| k == "filePath" || k == "file_path")
+    {
+        return None;
+    }
+    Some(Rule {
+        source,
+        target: "read_file",
+        core: PATH,
+        optional: &[],
+    })
+}

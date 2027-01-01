@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod declaration;
 mod detect;
 mod prompt;
 mod shape;
@@ -36,6 +37,10 @@ pub struct HarnessReport {
     /// Bounded, fixed-vocabulary diagnostics for incompatible tool schemas.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<Conflict>,
+    /// Diagnostic-only correspondence with a public tool suite. It is
+    /// neither a verified caller identity nor evidence of tool ownership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_hint: Option<&'static str>,
     /// Present only for an inspected, unknown catalog. A missing receipt on
     /// historical requests says nothing about the presence of a system prompt.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,6 +91,7 @@ impl Default for HarnessReport {
             reason: "not_inspected",
             shape: None,
             conflicts: Vec::new(),
+            catalog_hint: None,
             unknown_policy: None,
             client: None,
             rewrite: None,
@@ -120,6 +126,10 @@ pub struct UnknownPolicy {
     /// The first rejected declaration, with no user-defined fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kiro_blocker: Option<ToolBlocker>,
+    /// Bounded declaration diagnostics. None on legacy records, success or
+    /// request-level failures. A declaration match is not a tool execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kiro_checks: Option<Box<ToolChecks>>,
     /// Keep the original model for the terminal event without duplicating it
     /// in diagnostics or retaining the rejected body.
     #[serde(skip)]
@@ -135,13 +145,61 @@ pub struct ToolBlocker {
     pub category: &'static str,
 }
 
+/// Declaration checks performed before any upstream send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolChecks {
+    checked: usize,
+    compatible: usize,
+    issues: Vec<ToolIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ToolIssue {
+    position: usize,
+    category: &'static str,
+    reason: &'static str,
+    shape: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<declaration::Contract>,
+}
+
 impl UnknownPolicy {
-    /// Record a rejected Kiro declaration without retaining request text.
-    pub fn note_blocker(&mut self, position: usize, category: &'static str) {
-        self.kiro_blocker = Some(ToolBlocker {
-            position,
-            category,
-        });
+    /// Record only fixed vocabulary from the Kiro verifier. Keep the first
+    /// location separately for readers predating per-catalog checks.
+    pub fn note_checks<'a>(
+        &mut self,
+        checked: usize,
+        compatible: usize,
+        failures: impl Iterator<Item = (usize, &'static str, &'static str, &'static str)>,
+        declaration: impl Fn(usize) -> Option<(&'a str, &'a Value)>,
+    ) {
+        let issues: Vec<_> = failures
+            .take(6)
+            .map(|(position, category, reason, shape)| {
+                let contract = position
+                    .checked_sub(1)
+                    .and_then(&declaration)
+                    .and_then(|(name, schema)| declaration::inspect(name, schema));
+                ToolIssue {
+                    position,
+                    category,
+                    reason,
+                    shape,
+                    contract,
+                }
+            })
+            .collect();
+        if let Some(first) = issues.first() {
+            self.kiro_blocker = Some(ToolBlocker {
+                position: first.position,
+                category: first.category,
+            });
+            self.kiro_checks = Some(Box::new(ToolChecks {
+                checked,
+                compatible,
+                issues,
+            }));
+        }
     }
 }
 
@@ -160,6 +218,7 @@ impl HarnessReport {
                 availability_probe,
                 kiro_mapping: None,
                 kiro_blocker: None,
+                kiro_checks: None,
                 model: model.filter(|m| prompt::safe_model(m)).map(str::to_owned),
             });
         }
@@ -256,7 +315,12 @@ impl Analysis {
                 result.model = request.get("model").and_then(Value::as_str)
                     .filter(|m| prompt::safe_model(m)).map(str::to_owned);
             },
-            Err(reason) => result.report.reason = reason,
+            Err(reason) => {
+                result.report.reason = reason;
+                if result.report.direct_functions && declaration::session_suite(&catalog.specs) {
+                    result.report.catalog_hint=Some("openclaw_sessions");
+                }
+            },
         }
         result
     }

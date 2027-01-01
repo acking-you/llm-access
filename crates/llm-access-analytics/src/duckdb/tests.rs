@@ -131,7 +131,19 @@ async fn unknown_harness_groups_span_pages_active_and_archived_rows() {
     let first = "0123456789abcdef01234567";
     let other = "000000000000000000000001";
     let repo = super::DuckDbUsageRepository::open_tiered(config(1)).expect("archive");
-    let archived = make(1, "unknown", Some(first));
+    let denied = |number, reason: &str| {
+        let mut event = make(number, "unknown", Some(first));
+        event.status_code = 403;
+        event.error_class = Some("unknown_harness_with_system".into());
+        event.routing_diagnostics_json = Some(
+            json!({"harness":{"id":"unknown",
+            "signature":first,"tool_count":3,
+            "unknown_policy":{"blocked":true,"kiro_mapping":reason}}})
+            .to_string(),
+        );
+        event
+    };
+    let archived = denied(1, "no_equivalent");
     let known = make(2, "codex", None);
     repo.append_usage_events(&[archived, known])
         .await
@@ -148,10 +160,12 @@ async fn unknown_harness_groups_span_pages_active_and_archived_rows() {
         Some(json!({"special_request_type":"content_review"}).to_string());
     let mut another = make(4, "unknown", Some(other));
     another.model = Some("different".into());
+    another.status_code = 403;
+    another.error_class = Some("content_policy".into());
     repo.append_usage_events(&[
         make(3, "no_tools", None),
         another,
-        make(5, "unknown", Some(first)),
+        denied(5, "collision"),
         filtered_out,
         legacy,
         make(8, "internal", None),
@@ -186,6 +200,11 @@ async fn unknown_harness_groups_span_pages_active_and_archived_rows() {
     assert_eq!(group.signature.as_deref(), Some(first));
     assert_eq!(group.request_count, 2);
     assert_eq!(group.example_event_id, "surface-5");
+    assert_eq!(
+        (group.blocked_count, group.no_equivalent_count, group.collision_count, group.schema_count),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(page.unknown_harnesses[1].blocked_count, 0);
     assert_eq!(group.tool_count, 3);
     assert_eq!(group.last_seen_ms, test_usage_event().created_at_ms + 5000);
     query.harness =
@@ -3005,6 +3024,12 @@ async fn duckdb_tiered_repository_rollover_leaves_fresh_active_without_writer() 
         _ => panic!("expected tiered repository"),
     }
 
+    // Rollover detaches the archive writers. Ensure both publications have
+    // committed before removing their temporary directories.
+    wait_for_archived_duckdb_file_count(&root.join("archive"), 2).await;
+    wait_for_tiered_usage_event(&repo, &first.event_id).await;
+    wait_for_tiered_usage_event(&repo, &second.event_id).await;
+    drop(repo);
     std::fs::remove_dir_all(&root).expect("cleanup tiered rollover writer test directory");
 }
 

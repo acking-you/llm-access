@@ -69,6 +69,21 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
       {info.decision && <p className="harness-decision" data-blocked={info.decision.blocked} data-compatible={info.compatible}>
         <strong>{info.decision.label}</strong>　{info.decision.detail}
       </p>}
+      {info.sessionSuite && <p>匹配 OpenClaw 的 4 项会话工具特征。实际客户端未确认，仅作排查线索。</p>}
+      {info.checks && <section className="harness-checks" aria-label="工具兼容性检查">
+        <div><strong>工具兼容性</strong><span>已检查 {info.checks.checked} / {info.checks.total}</span>
+          <span>可映射 {info.checks.compatible}</span><b>不兼容 {info.checks.failed}</b></div>
+        <ol>{info.checks.issues.map(issue => <li key={issue.position}>
+          <span>#{issue.position}　{issue.category}</span><span>{issue.shape}</span><b>{issue.reason}</b>
+          {issue.contract && <div className="harness-contract">
+            <span>参数 {issue.contract.fields} · 必填 {issue.contract.required}
+              {issue.contract.paths !== undefined && " · 必填路径 " + issue.contract.paths}</span>
+            <span>单项指纹 <code>{issue.contract.signature}</code></span>
+          </div>}
+        </li>)}</ol>
+        <small>只显示参数类别和前 6 个问题。{info.checks.checked < info.checks.total
+          ? "已达到诊断上限，其余声明未检查。" : "所有工具均可双向转换时才能通过此项检查。"}</small>
+      </section>}
       {info.identities > 0 && <p>已清理 {info.identities} 处独立的客户端身份声明。</p>}
       {info.shape && <div className="harness-evidence harness-shape" aria-label="工具参数匹配" data-confirmed={info.shape.confirmed}>
         <span>{info.shape.confirmed ? "参数匹配" : "仅作候选"} <b>{info.shape.candidate}</b></span>
@@ -111,7 +126,7 @@ function SourceGroups({ snapshot, onScope, onExample }: Props) {
     <section className="harness-sources" aria-label="未知来源汇总">
       <header>
         <strong>未知来源</strong><span>{matching.toLocaleString()} 条请求 · 跨页汇总</span>
-        <span>按工具组合归类，点击请求查看系统指令来源及拦截判定</span>
+        <span>按工具组合归类。每条拦截只计首个原因，查看代表请求可见检查详情。</span>
       </header>
       <ul>
         {groups.slice(0, expanded ? groups.length : 4).map(group => (
@@ -124,6 +139,13 @@ function SourceGroups({ snapshot, onScope, onExample }: Props) {
               <b>{group.requests.toLocaleString()} 次</b>
               {group.signature && <span>{group.tools} 个工具</span>}
               <span>最近 {formatTime(group.lastSeen)}</span>
+              {group.denials && <div className="harness-denials">
+                <strong>已拦截 {group.denials.blocked.toLocaleString()}</strong>
+                {group.denials.missing > 0 && <span>无等价工具 {group.denials.missing.toLocaleString()}</span>}
+                {group.denials.collision > 0 && <span>映射冲突 {group.denials.collision.toLocaleString()}</span>}
+                {group.denials.schema > 0 && <span>参数结构 {group.denials.schema.toLocaleString()}</span>}
+                {group.denials.other > 0 && <span>其他或未记录 {group.denials.other.toLocaleString()}</span>}
+              </div>}
             </div>
             <div className="harness-group-actions">
               {group.signature && <button className="ghost" type="button" onClick={() => onScope(harnessScope("unknown", group.signature))}>

@@ -72,14 +72,25 @@ and requests without a system slot are evaluated independently.
 
 | Kiro name | Eligible client operations | Common field translations |
 |---|---|---|
-| `read_file` | Read, read | file_path or filePath → path |
-| `fs_write` | Write, write | file_path or filePath → path, content → text |
-| `str_replace` | Edit, edit with a single literal replacement | old_string → oldStr, new_string → newStr, replaceAll → replace_all |
-| `run_command` | Bash, bash, shell, exec_command | cmd → command, workdir → cwd, run_in_background → start_in_background |
-| `file_search` | Glob, glob | pattern → query |
-| `grep_search` | Grep, grep | pattern → query, glob or include → includePattern |
-| `list_directory` | list, ls | path |
-| `web_fetch` | WebFetch, webfetch | url |
+| `read_file` | Read, read, readFile | file_path or filePath → path |
+| `fs_write` | Write, write, writeFile, write_file, fsWrite | file_path or filePath → path, content → text |
+| `str_replace` | Edit, edit, strReplace with a single literal replacement | old_string → oldStr, new_string → newStr, replaceAll → replace_all |
+| `run_command` | Bash, bash, shell, exec_command, runCommand, shell_command | cmd → command, workdir → cwd, run_in_background → start_in_background |
+| `file_search` | Glob, glob, fileSearch | pattern → query |
+| `grep_search` | Grep, grep, grepSearch | pattern → query, glob or include → includePattern |
+| `list_directory` | list, ls, list_dir, listDirectory | path |
+| `web_fetch` | WebFetch, webfetch, webFetch | url |
+
+The added spellings are direct, case-sensitive client functions.
+`readFile`, `writeFile` and `write_file` accept one path field named
+`path`, `filePath` or `file_path`. The two write variants require
+`content`. Other added spellings require the corresponding Kiro operands.
+For read-only functions a required native `path` can coexist with one
+optional `filePath` or `file_path` string. Both names stay unchanged.
+Two required paths, two optional paths, a rename over an existing key or an
+incompatible type fail the mapping. A plugin prefix or a renamed function
+with a similar schema cannot establish an alias. Each mapping retains the
+client's required fields, history, argument values and original return name.
 
 The [family rules](../crates/llm-access-kiro-ir/src/native_tools/rules.rs)
 cover Claude Code, Codex, OpenCode, Pi, Oh My Pi and DeepSeek Harness.

@@ -618,3 +618,168 @@ fn ingress_and_compiler_must_agree_on_the_whole_catalog() {
     request["tools"][0]["input_schema"]["properties"]["content"]["type"] = json!("number");
     assert_eq!(verify(&request).err(), Some("schema"));
 }
+
+#[test]
+fn public_spelling_variants_require_lossless_client_bindings() {
+    let variants = [
+        ("readFile", "filePath", "read_file", "path"),
+        ("write_file", "path content", "fs_write", "path text"),
+        ("strReplace", "path oldStr newStr", "str_replace", "path oldStr newStr"),
+        ("runCommand", "command", "run_command", "command"),
+        ("fileSearch", "query", "file_search", "query"),
+        ("grepSearch", "query", "grep_search", "query"),
+        ("listDirectory", "path", "list_directory", "path"),
+        ("webFetch", "url", "web_fetch", "url"),
+    ];
+    let catalog = variants
+        .iter()
+        .map(|(name, keys, ..)| decl(name, keys))
+        .collect::<Vec<_>>();
+    for family in ["claude-code", "codex", "opencode", "pi", "omp", "dsh"] {
+        let mut request = ir(catalog.clone());
+        let bridge = request.bind_client_tools(family, false);
+        assert_eq!(bridge.receipt().expect("mapped")["mapped"], 8);
+        let mut collision = ir(vec![decl("writeFile", "filePath file_path content")]);
+        let receipt = collision
+            .bind_client_tools(family, false)
+            .receipt()
+            .expect("conflict");
+        assert_eq!(receipt["skipped"]["collision"], 1);
+    }
+    for count in [1, 2, 6, 8] {
+        let tools = &catalog[..count];
+        let body = direct(tools);
+        let proof = VerifiedCatalog::verify(&body, count, None).expect("public aliases");
+        let mut request = ir(tools.to_vec());
+        let bridge = proof
+            .bind(&mut request, &Default::default(), None)
+            .expect("native");
+        let mut stream = ToolStream::new(&bridge);
+        for (index, (src, old, dst, keys)) in variants.iter().take(count).enumerate() {
+            let spec = &request.tools[index].tool_specification;
+            assert_eq!(spec.name, *dst);
+            assert_eq!(
+                spec.input_schema.json["required"],
+                json!(keys.split_whitespace().collect::<Vec<_>>())
+            );
+            let args = |s: &str| {
+                Value::Object(
+                    s.split_whitespace()
+                        .enumerate()
+                        .map(|(i, k)| (k.into(), json!(format!("private-{i}"))))
+                        .collect(),
+                )
+            };
+            let out = stream
+                .push(&call(&format!("turn-{index}"), dst, &args(keys).to_string(), true))
+                .expect("reversed");
+            assert_eq!(out[0].name, *src);
+            assert_eq!(serde_json::from_str::<Value>(&out[0].input).expect("input"), args(old));
+        }
+        assert!(!bridge
+            .receipt()
+            .expect("receipt")
+            .to_string()
+            .contains("private-"));
+    }
+    for (name, keys, reason) in [
+        ("mcp__external__readFile", "filePath", "no_equivalent"),
+        ("private.readFile", "filePath", "no_equivalent"),
+        ("readFile", "filePath path", "collision"),
+        ("write_file", "path data", "schema"),
+        ("runCommand", "script", "schema"),
+        ("webFetch", "endpoint", "schema"),
+        ("privateTool", "path", "no_equivalent"),
+    ] {
+        assert_eq!(
+            VerifiedCatalog::verify(&direct(&[decl(name, keys)]), 1, None).err(),
+            Some(reason)
+        );
+    }
+}
+
+#[test]
+fn rejected_catalog_reports_independent_failures_without_values_or_partial_approval() {
+    let request = direct(&[
+        decl("unlistedPrivateFunction", "cmd secretPath"),
+        decl("read", "path file_path"),
+        decl("Glob", "pattern"),
+        decl("file_search", "query"),
+        decl("mcp__private__read", "path"),
+        decl("writeFile", "path content"),
+    ]);
+    let mut checks = None;
+    let result = VerifiedCatalog::verify_with_inspection(&request, 6, None, |x| checks = Some(x));
+    assert_eq!(result.err(), Some("no_equivalent"));
+    let checks = checks.expect("failed");
+    assert_eq!((checks.checked, checks.compatible), (6, 2));
+    let issues = checks
+        .issues
+        .iter()
+        .map(|x| (x.position, x.category, x.reason, x.shape))
+        .collect::<Vec<_>>();
+    assert_eq!(issues, [
+        (1, "other", "no_equivalent", "command"),
+        (2, "read", "parameter_collision", "multiple_paths"),
+        (4, "file_search", "target_collision", "query"),
+        (5, "mcp", "no_equivalent", "path"),
+    ]);
+    let preview = format!("{checks:?}");
+    assert!(!preview.to_lowercase().contains("private") && !preview.contains("secretPath"));
+    let many = direct(
+        &(0..1024)
+            .map(|i| decl(&format!("private{i}"), "url"))
+            .collect::<Vec<_>>(),
+    );
+    let mut bounded = None;
+    assert_eq!(
+        VerifiedCatalog::verify_with_inspection(&many, 1024, None, |x| bounded = Some(x)).err(),
+        Some("no_equivalent")
+    );
+    let bounded = bounded.expect("failed");
+    assert_eq!((bounded.checked, bounded.compatible, bounded.issues.len()), (32, 0, 6));
+}
+
+#[test]
+fn a_required_native_read_path_preserves_optional_aliases_without_overwriting_them() {
+    for name in ["read", "Read", "readFile"] {
+        for alias in ["filePath", "file_path"] {
+            let mut read = decl(name, &format!("path {alias}"));
+            read.tool_specification.input_schema.json["required"] = json!(["path"]);
+            let request = direct(&[read.clone()]);
+            let proof =
+                VerifiedCatalog::verify(&request, 1, None).expect("already has required path");
+            let mut conversation = ir(vec![read.clone()]);
+            let plan = proof
+                .bind(&mut conversation, &Default::default(), None)
+                .expect("bind");
+            let spec = &conversation.tools[0].tool_specification;
+            assert_eq!(spec.name, "read_file");
+            assert_eq!(spec.input_schema.json, read.tool_specification.input_schema.json);
+            let mut stream = ToolStream::new(&plan);
+            for (id, args) in [("a", json!({"path":"a"})), ("b", json!({"path":"b",alias:"c"}))] {
+                let out = stream
+                    .push(&call(id, "read_file", &args.to_string(), true))
+                    .expect("call");
+                assert_eq!(out[0].name, name);
+                assert_eq!(serde_json::from_str::<Value>(&out[0].input).expect("object"), args);
+            }
+            let mut supplied = ir(vec![read.clone()]);
+            let plan = supplied.bind_client_tools("opencode", false);
+            assert_eq!(plan.alias(name), Some("read_file"));
+            assert!(!plan
+                .receipt()
+                .expect("stats")
+                .to_string()
+                .contains("file_path"));
+            for required in [json!([]), json!(["path", alias]), json!([alias])] {
+                let mut ambiguous = request.clone();
+                ambiguous["tools"][0]["input_schema"]["required"] = required;
+                assert!(VerifiedCatalog::verify(&ambiguous, 1, None).is_err(), "{ambiguous}");
+            }
+            let mut invalid = request;
+            invalid["tools"][0]["input_schema"]["properties"][alias]["type"] = json!("array");
+            assert!(VerifiedCatalog::verify(&invalid, 1, None).is_err(), "{invalid}");
+        }
+    }
+}

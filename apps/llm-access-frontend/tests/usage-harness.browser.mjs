@@ -12,6 +12,7 @@ const time = Date.UTC(2026, 11, 20, 7, 33, 10);
 const sig = "c740bc8276a8fc920203e766";
 const groups = [54, 12, 7, 5, 3, 2].map((request_count, i) => ({
   signature: i ? "02c58a028" + i + "ad3f172ee386da" : sig,
+  ...(i ? {} : {blocked_count:50,no_equivalent_count:42,collision_count:5,schema_count:2}),
   request_count, last_seen_ms: time - (i + 1) * 163000,
   tool_count: 7 + 4 * i, example_event_id: "example-" + i,
 }));
@@ -34,7 +35,13 @@ function request(id, index, group) {
     ], skipped:{no_equivalent:12},
   };
   if (id === "unknown") harness.unknown_policy = blocked
-    ? { source: "system", blocked: true, kiro_mapping: "collision", kiro_blocker: {position:2, category:"shell"} }
+    ? { source: "system", blocked: true, kiro_mapping: "collision", kiro_blocker: {position:2, category:"shell"},
+        kiro_checks:{checked:7,compatible:4,issues:[
+          {position:2,category:"shell",reason:"target_collision",shape:"command"},
+          {position:3,category:"read",reason:"parameter_collision",shape:"multiple_paths",
+            contract:{signature:"6629b4ebfdd14cc826daa1bf",fields:4,required:1,required_paths:1}},
+          {position:6,category:"other",reason:"no_equivalent",shape:"query"},
+        ]} }
     : { source: "instructions", blocked: false, kiro_mapping: "complete" };
   if (id === "unknown" && !blocked) Object.assign(harness, {
     tool_count: 1, signature: "84e82dfcac108493298ffa17",
@@ -220,12 +227,19 @@ try {
     const overview = page.getByLabel("未知来源汇总");
     await overview.getByText(/83 条请求/).waitFor();
     assert.equal(params.at(-1).source, "all");
+    await overview.getByText("无等价工具 42").waitFor();
     await shot("unknown");
     await overview.getByText("查看全部 6 组").click();
     assert.equal(await overview.locator("li").count(), 6);
-    await overview.getByText("代表请求").first().click();
+    await overview.getByRole("button", { name: "代表请求" }).first().click();
     await detail.getByText(/不套用客户端优化/).waitFor();
     assert.match(await detail.textContent(), /第 2 个工具（命令执行）.*名称冲突.*未调用上游，未封禁会话/);
+    const checks = detail.getByLabel("工具兼容性检查");
+    await checks.getByText("已检查 7 / 7").waitFor();
+    assert.equal(await checks.locator("li").count(),3);
+    await checks.getByText("多个路径字段").waitFor();
+    await checks.getByText("参数 4 · 必填 1 · 必填路径 1").waitFor();
+    await checks.getByText("6629b4ebfdd14cc826daa1bf").waitFor();
     assert.equal(await detail.getByLabel("Kiro 工具映射").count(), 0);
     assert.doesNotMatch(await detail.locator("xpath=ancestor::aside").textContent(), /加载完整报文|Token usage 缺失|Credit 缺失/);
     assert.match(await detail.textContent(), new RegExp(sig));

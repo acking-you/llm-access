@@ -6,7 +6,7 @@
 
 mod binding;
 mod verified;
-pub use verified::VerifiedCatalog;
+pub use verified::{DeclarationIssue, Inspection, VerifiedCatalog};
 mod rules;
 mod stream;
 #[cfg(test)]
@@ -207,7 +207,10 @@ impl Conversation {
                     *plan.skipped.entry("schema").or_default() += 1;
                     continue;
                 };
-                let Some(rule) = rules::lookup(family, name, props) else {
+                let Some(rule) = rules::read_with_native_path(name, schema)
+                    .or_else(|| rules::lookup(family, name, props))
+                    .or_else(|| rules::direct_alias(name, props))
+                else {
                     let reason = if rules::same_name(name) { "same_name" } else { "no_equivalent" };
                     *plan.skipped.entry(reason).or_default() += 1;
                     continue;

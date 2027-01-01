@@ -714,6 +714,18 @@ pub struct UnknownHarnessGroup {
     pub tool_count: i64,
     /// Number of matching requests before pagination.
     pub request_count: usize,
+    /// Terminal local harness rejections, excluding other 403 responses.
+    #[serde(default)]
+    pub blocked_count: usize,
+    /// First rejection was a declaration without an equivalent operation.
+    #[serde(default)]
+    pub no_equivalent_count: usize,
+    /// Requests whose first rejection was a parameter or target collision.
+    #[serde(default)]
+    pub collision_count: usize,
+    /// Requests whose first rejection was an incompatible schema.
+    #[serde(default)]
+    pub schema_count: usize,
     /// Latest occurrence in Unix milliseconds.
     pub last_seen_ms: i64,
     /// Request ID for the latest occurrence under the same filters.

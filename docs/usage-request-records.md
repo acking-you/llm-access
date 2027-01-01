@@ -234,6 +234,30 @@ Checks on the entire request do not identify a particular tool. Admission
 does not count as a binding, an upstream send or a returned tool call.
 Managed ingress and other providers cannot claim this exception.
 
+When validation fails on a declaration, `kiro_checks` counts inspected and
+compatible declarations. The failure path stops after 32 declarations and
+reports at most six issues. Each has a one-based position, operation class,
+parameter category and reason. A parameter collision and a target name
+collision have different reasons. The limit applies only to diagnostics.
+Passing the gate always requires the entire catalog. Older rows with only
+a first blocker keep that evidence. A request-level failure such as pinned
+selection has no per-tool evidence.
+
+A bounded issue can include a `contract` containing counts of fields,
+required fields and, for multiple path spellings, required paths. Its
+24-character fingerprint groups the same function across different tool
+sets and positions. The digest covers the original function name and
+sorted top-level field names with basic type and requirement flags.
+It excludes descriptions, examples, defaults and argument values.
+Fingerprints can be correlated and belong on authenticated surfaces.
+They never decide identification, admission or routing.
+
+An unknown direct catalog with all four typed session operations from
+[OpenClaw's tools](https://github.com/openclaw/openclaw/tree/main/src/agents/tools)
+can report `catalog_hint=openclaw_sessions`. An intermediary may forward
+the same tools. This evidence leaves the caller unknown and cannot select
+a system template.
+
 The classifier inspects at most 1,024 tools, with a 2 MiB traversal
 budget for declarations and a 512 KiB budget for instruction processing.
 An opaque signature groups requests with the same tool names, custom-tool
@@ -271,7 +295,13 @@ contains no function arguments, raw error values or response identifiers.
 The authenticated Usage list and filter-options routes accept `harness`.
 Select `harness=unknown` to request `unknown_harnesses` across all matching
 pages and selected storage tiers. Each group gives its total count, most
-recent timestamp, tool count and representative request ID. Invalid catalogs
+recent timestamp, tool count and representative request ID. The group
+also counts local `unknown_harness_with_system` denials, with separate
+counts for missing equivalents, collisions and schema failures. The
+first reason alone counts for each request. Older or malformed inline
+receipts still count as denied when their status and error class agree.
+The breakdown only examines inline summaries up to 16 KiB for these
+denials. It never reads detail packs. Invalid catalogs
 without a usable signature share a separate group. The summary retains up to
 64 groups, visiting the active partition first and the newest observations
 in each partition first. Counts include older occurrences of every retained

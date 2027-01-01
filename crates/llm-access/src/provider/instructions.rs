@@ -25,8 +25,24 @@ impl ToolCheck<'_> {
             return;
         }
         let result = if h.direct_functions && h.signature.is_some() {
-            VerifiedCatalog::verify_with_blocker(value, h.tool_count, self.names, |position, category| {
-                policy.note_blocker(position, category);
+            VerifiedCatalog::verify_with_inspection(value, h.tool_count, self.names, |checks| {
+                policy.note_checks(
+                    checks.checked,
+                    checks.compatible,
+                    checks
+                        .issues
+                        .into_iter()
+                        .map(|issue| (issue.position, issue.category, issue.reason, issue.shape)),
+                    |index| {
+                        let tool = value.get("tools")?.get(index)?;
+                        let wire = tool.get("name")?.as_str()?;
+                        let name = match self.names {
+                            Some(names) => names.get(wire)?.as_str(),
+                            None => wire,
+                        };
+                        Some((name, tool.get("input_schema")?))
+                    },
+                );
             })
         } else {
             Err("declarations")

@@ -279,7 +279,7 @@ pub fn usage_event_totals_sql(
     let where_sql = usage_event_filter_where_sql(&columns, "e");
     // Reuse the totals scan. Old archives without these columns never
     // contribute to an unknown-client query. Do not read their payloads.
-    let (extra, group) = if breakdown {
+    let (extra, group, source) = if breakdown {
         let signature = usage_event_filter_column_sql(
             &columns,
             "e",
@@ -292,16 +292,37 @@ pub fn usage_event_totals_sql(
             "harness_tool_count",
             "CAST(NULL AS BIGINT)",
         );
+        // Only read the bounded inline summary for terminal local denials
+        // in this filtered view. Do not open detail packs or mistake a
+        // moderation 403 for a rejected catalog. Imported and older rows
+        // with missing or malformed summaries keep the denial count.
+        let error = usage_event_filter_column_sql(&columns, "e", "error_class", "NULL");
+        let summary =
+            usage_event_filter_column_sql(&columns, "e", "routing_diagnostics_json", "NULL");
+        let source = format!(
+            "(SELECT e.*, CASE WHEN e.status_code = 403 AND {error} = \
+             'unknown_harness_with_system'
+                THEN coalesce(CASE WHEN strlen({summary}) <= 16384
+                    THEN json_extract_string(try_cast({summary} AS JSON), \
+             '$.harness.unknown_policy.kiro_mapping')
+                    END, 'unrecorded') END AS harness_denial
+              FROM usage_events e {where_sql}) e"
+        );
         (
             format!(
                 ", {signature} AS surface, MAX(e.created_at_ms) AS last_seen,
             arg_max(e.event_id,(e.created_at_ms,e.event_id)),
-            coalesce(arg_max({count},(e.created_at_ms,e.event_id)),0)"
+            coalesce(arg_max({count},(e.created_at_ms,e.event_id)),0),
+            count(harness_denial),
+            count(*) FILTER (WHERE harness_denial = 'no_equivalent'),
+            count(*) FILTER (WHERE harness_denial = 'collision'),
+            count(*) FILTER (WHERE harness_denial = 'schema')"
             ),
             "GROUP BY surface ORDER BY last_seen DESC, surface",
+            source,
         )
     } else {
-        (String::new(), "")
+        (String::new(), "", format!("usage_events e {where_sql}"))
     };
     // Older segments predate the credit columns; count every row in them as
     // credit-missing instead of failing the query.
@@ -324,8 +345,7 @@ pub fn usage_event_totals_sql(
             COALESCE(sum(e.billable_tokens), 0) AS billable_tokens,
             {credit_total_expr} AS credit_total,
             {credit_missing_expr} AS credit_missing_events{extra}
-         FROM usage_events e
-         {where_sql} {group}"
+         FROM {source} {group}"
     ))
 }
 #[cfg(feature = "duckdb-runtime")]

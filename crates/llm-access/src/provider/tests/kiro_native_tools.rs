@@ -496,18 +496,29 @@ async fn unknown_kiro_catalog_needs_no_minimum_score_and_round_trips_without_rew
         let captured = Arc::new(Mutex::new(Vec::new()));
         let _peer = peer(responses, captured.clone()).await;
         for client in [false, true] {
-            for stream in [false, true] {
-                let item = tool("Write", &["file_path", "content"], client);
+            for (stream, six) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (source, field) =
+                    if six { ("writeFile", "filePath") } else { ("Write", "file_path") };
+                let mut tools = vec![tool(source, &[field, "content"], client)];
+                if six {
+                    tools.extend([
+                        tool("readFile", &["filePath"], client),
+                        tool("list_dir", &["path"], client),
+                        tool("shell_command", &["command"], client),
+                        tool("fileSearch", &["query"], client),
+                        tool("webFetch", &["url"], client),
+                    ]);
+                }
                 let system = "Preserve this project rule verbatim.";
                 let (path, body) = if client {
                     (
                         "/v1/responses",
-                        json!({"model":"claude-opus-5.5","instructions":system,"tools":[item],"input":"create a file","max_output_tokens":256,"stream":stream}),
+                        json!({"model":"claude-opus-5.5","instructions":system,"tools":tools,"input":"create a file","max_output_tokens":256,"stream":stream}),
                     )
                 } else {
                     (
                         "/api/kiro-gateway/v1/messages",
-                        json!({"model":"claude-opus-5.5","system":system,"tools":[item],"messages":[{"role":"user","content":"create a file"}],"max_tokens":256,"stream":stream}),
+                        json!({"model":"claude-opus-5.5","system":system,"tools":tools,"messages":[{"role":"user","content":"create a file"}],"max_tokens":256,"stream":stream}),
                     )
                 };
                 let (status, reply, diag) = send(path, body).await;
@@ -516,7 +527,8 @@ async fn unknown_kiro_catalog_needs_no_minimum_score_and_round_trips_without_rew
                 assert_eq!(h["id"], "unknown", "{h}");
                 assert_eq!(h["unknown_policy"]["kiro_mapping"], "complete");
                 assert_eq!(h["unknown_policy"]["blocked"], false);
-                assert_eq!(h["kiro_tools"]["mapped"], 1);
+                assert_eq!(h["kiro_tools"]["mapped"], tools.len());
+                assert!(h["unknown_policy"].get("kiro_checks").is_none());
                 assert_eq!(h["kiro_tools"]["restored"], 1);
                 assert!(h["rewrite"].is_null());
                 assert!(!h.to_string().contains(system));
@@ -525,7 +537,14 @@ async fn unknown_kiro_catalog_needs_no_minimum_score_and_round_trips_without_rew
                 assert!(calls[0].to_string().contains(system), "{calls:?}");
                 assert!(calls[0].to_string().contains("fs_write"));
                 assert!(!reply.contains("fs_write") && !reply.contains("mcp__responses__"));
-                for part in ["Write", "file_path", "toolu_1", "🚲"] {
+                if six {
+                    for native in
+                        ["read_file", "list_directory", "run_command", "file_search", "web_fetch"]
+                    {
+                        assert!(calls[0].to_string().contains(native), "{native}");
+                    }
+                }
+                for part in [source, field, "toolu_1", "🚲"] {
                     assert!(reply.contains(part), "{reply}");
                 }
             }
@@ -567,6 +586,22 @@ async fn partial_catalog_and_incompatible_history_still_stop_before_review_or_di
             _ => serde_json::Value::Null,
         };
         assert_eq!(gate["kiro_blocker"], blocker);
+        if reason == "no_equivalent" {
+            let contract = &gate["kiro_checks"]["issues"][0]["contract"];
+            let signature = contract["signature"].as_str().expect("fingerprint");
+            assert_eq!(signature.len(), 24);
+            assert!(signature.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert_eq!(
+                gate["kiro_checks"],
+                json!({
+                    "checked":2, "compatible":1,
+                    "issues":[{"position":2,"category":"other","reason":"no_equivalent","shape":"command",
+                        "contract":{"fields":1,"required":1,"signature":signature}}]
+                })
+            );
+        } else if matches!(reason, "history" | "pinned") {
+            assert!(gate.get("kiro_checks").is_none());
+        }
         assert!(diag["harness"]["kiro_tools"].is_null());
         assert!(!diag.to_string().contains("private instruction"));
         assert!(!diag.to_string().contains("customPrivateFunction"));

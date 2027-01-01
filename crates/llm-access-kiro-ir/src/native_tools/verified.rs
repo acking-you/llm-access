@@ -19,7 +19,10 @@ pub struct VerifiedCatalog(Arc<[Binding]>);
 /// identical declarations. Distinct successful rewrites are ambiguous.
 fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'static str> {
     let props = schema["properties"].as_object().ok_or("schema")?;
-    if let Some(rule) = rules::identity(name) {
+    if let Some(rule) = rules::read_with_native_path(name, schema)
+        .or_else(|| rules::identity(name))
+        .or_else(|| rules::direct_alias(name, props))
+    {
         return Binding::new(rule, schema, wire, wire);
     }
     let mut rules = Vec::new();
@@ -54,21 +57,108 @@ fn unique_rule(name: &str, wire: &str, schema: &Value) -> Result<Binding, &'stat
 // namespaces, descriptions and arguments must not enter a rejection receipt.
 fn operation(name: &str) -> &'static str {
     match name {
-        "Read" | "read" | "read_file" | "view_image" => "read",
-        "Write" | "write" | "fs_write" | "write_file" => "write",
-        "Edit" | "edit" | "str_replace" | "MultiEdit" | "apply_patch" | "NotebookEdit" => "edit",
-        "Bash" | "bash" | "run_command" | "exec_command" | "PowerShell" | "write_stdin" => "shell",
-        "Glob" | "glob" | "Grep" | "grep" | "grep_search" | "file_search" | "LS" | "ls"
-        | "list" | "list_directory" => "file_search",
+        "Read" | "read" | "readFile" | "read_file" | "view_image" => "read",
+        "Write" | "write" | "writeFile" | "fsWrite" | "fs_write" | "write_file" => "write",
+        "Edit" | "edit" | "strReplace" | "str_replace" | "MultiEdit" | "apply_patch" | "NotebookEdit" => "edit",
+        "Bash" | "bash" | "shell" | "shell_command" | "runCommand" | "run_command" | "exec_command" | "PowerShell" | "write_stdin" => "shell",
+        "Glob" | "glob" | "fileSearch" | "grepSearch" | "Grep" | "grep" | "grep_search" | "file_search" | "LS" | "ls"
+        | "list" | "listDirectory" | "list_dir" | "list_directory" => "file_search",
         "WebSearch" | "websearch" | "web_search" => "web_search",
-        "WebFetch" | "webfetch" | "web_fetch" => "web_fetch",
+        "WebFetch" | "webfetch" | "webFetch" | "web_fetch" => "web_fetch",
         "Agent" | "Task" | "SendMessage" | "TaskOutput" | "TaskStop" => "agent",
         "ToolSearch" | "Skill" | "ListMcpResourcesTool" | "ReadMcpResourceTool" => "discovery",
         "AskUserQuestion" | "EnterPlanMode" | "ExitPlanMode" => "interaction",
         "TodoWrite" | "TodoRead" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => "tasks",
         "StructuredOutput" | "structured_output" => "structured",
+        "sessions_spawn" | "sessions_send" | "sessions_list" | "sessions_history"
+        | "session_status" | "sessions_yield" => "session",
+        "memory_get" | "memory_search" | "memory_store" => "memory",
+        "process" | "job_kill" | "job_output" => "process",
+        "exec" | "run_code" | "eval" | "js_repl" | "execute" => "runtime",
+        "applyPatch" | "patch" | "replace_in_file" | "edit_file" => "edit",
+        "read_image" | "read_many_files" | "read_multiple_files" => "read",
+        "find" | "search_files" | "search_file_content" | "codebase_search" => "file_search",
+        "fetch" | "fetch_url" => "web_fetch",
+        "search" | "Search" | "search_web" => "search",
+        "list_tools" | "tool_search" | "tool_use" | "use_mcp_tool" => "discovery",
+        "update_plan" | "todo" | "todowrite" | "write_todos" => "tasks",
+        "subagent" | "subagents" | "spawn_agent" | "delegate_task" => "agent",
+        "request_user_input" | "ask_followup_question" | "question" => "interaction",
+        "browser" | "computer" | "screenshot" => "computer",
         _ if name.starts_with("mcp__") => "mcp",
         _ => "other",
+    }
+}
+
+/// Metadata for a rejected client catalog. This has no function name, field
+/// name, description or value supplied by the caller.
+#[derive(Debug)]
+pub struct DeclarationIssue {
+    /// One-based client declaration index.
+    pub position: usize,
+    /// Known operation group or the generic other category.
+    pub category: &'static str,
+    /// Declaration failure, distinguishing target and property collisions.
+    pub reason: &'static str,
+    /// Coarse parameter class, never used for admission.
+    pub shape: &'static str,
+}
+
+/// Bounded summary of a catalog that failed eligibility checks.
+#[derive(Debug, Default)]
+pub struct Inspection {
+    /// Size of the inspected prefix.
+    pub checked: usize,
+    /// Number of individually compatible declarations in that prefix.
+    pub compatible: usize,
+    /// The first six declaration failures at most.
+    pub issues: Vec<DeclarationIssue>,
+}
+
+// These coarse classes are for operator feedback only. Never use a property
+// name or a reported shape to infer permission to run a tool.
+fn parameter_shape(schema: &Value) -> &'static str {
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return "unavailable";
+    };
+    let has = |names: &[&str]| names.iter().any(|k| props.contains_key(*k));
+    if props.is_empty() {
+        "empty"
+    } else if ["path", "file_path", "filePath"]
+        .iter()
+        .filter(|k| props.contains_key(**k))
+        .count()
+        > 1
+    {
+        "multiple_paths"
+    } else if has(&["sessionKey", "session_id", "sessionId"]) {
+        "session"
+    } else if has(&["command", "cmd", "argv"]) {
+        "command"
+    } else if has(&["code", "script", "source_code"]) {
+        "code"
+    } else if has(&["url", "uri", "urls"]) {
+        "url"
+    } else if has(&["old_string", "oldString", "oldStr", "oldText", "newStr", "edits", "patch"]) {
+        "edit"
+    } else if has(&["pattern", "query", "regex", "search", "keywords"]) {
+        "query"
+    } else if has(&["path", "file_path", "filePath", "paths", "directory", "filename"]) {
+        if has(&["text", "content", "data"]) {
+            "path_content"
+        } else {
+            "path"
+        }
+    } else if has(&["tool", "tool_name", "toolName", "server_name", "function"]) {
+        "tool"
+    } else if has(&["task", "agent", "agentId", "subagent_type", "objective"]) {
+        "task"
+    } else if has(&["prompt", "input", "message", "text", "question", "questions"]) {
+        "text"
+    } else if has(&["action", "method", "operation", "op"]) {
+        "action"
+    } else {
+        "other"
     }
 }
 
@@ -92,6 +182,21 @@ impl VerifiedCatalog {
         names: Option<&BTreeMap<String, String>>,
         mut on_blocker: impl FnMut(usize, &'static str),
     ) -> Result<Self, &'static str> {
+        Self::verify_with_inspection(request, declared, names, |inspection| {
+            if let Some(first) = inspection.issues.first() {
+                on_blocker(first.position, first.category);
+            }
+        })
+    }
+
+    /// Reuse the validation pass and report a bounded preview on rejection.
+    /// Never validate history or return a proof after a declaration fails.
+    pub fn verify_with_inspection(
+        request: &Value,
+        declared: usize,
+        names: Option<&BTreeMap<String, String>>,
+        on_failure: impl FnOnce(Inspection),
+    ) -> Result<Self, &'static str> {
         let tools = request["tools"].as_array().ok_or("declarations")?;
         if declared == 0 || declared > 1024 || tools.len() != declared {
             return Err("declarations");
@@ -104,23 +209,56 @@ impl VerifiedCatalog {
             return Err("pinned");
         }
         let mut verified = Vec::<Binding>::new();
+        let mut inspection = Inspection::default();
+        let mut failure = None;
         for (index, tool) in tools.iter().enumerate() {
-            let wire = tool["name"].as_str().ok_or("declarations")?;
-            let name = match names {
-                Some(names) => names.get(wire).ok_or("declarations")?.as_str(),
-                None => wire,
-            };
-            let binding = unique_rule(name, wire, &tool["input_schema"])
-                .inspect_err(|_| on_blocker(index + 1, operation(name)))?;
-            if verified.iter().any(|other| {
-                other.target == binding.target
-                    || other.source.eq_ignore_ascii_case(binding.source)
-                    || other.wire.eq_ignore_ascii_case(&binding.wire)
-            }) {
-                on_blocker(index + 1, operation(name));
-                return Err("collision");
+            // The success path always checks all declarations. After rejection
+            // bound additional work without ever admitting a partial catalog.
+            if failure.is_some() && index >= 32 {
+                break;
             }
-            verified.push(binding);
+            let wire = tool["name"].as_str();
+            let name = wire.and_then(|wire| match names {
+                Some(names) => names.get(wire).map(String::as_str),
+                None => Some(wire),
+            });
+            inspection.checked += 1;
+            let schema = &tool["input_schema"];
+            let binding = match (name, wire) {
+                (Some(name), Some(wire)) => unique_rule(name, wire, schema),
+                _ => Err("declarations"),
+            };
+            let (reason, kind) = match binding {
+                Ok(binding)
+                    if verified.iter().any(|other| {
+                        other.target == binding.target
+                            || other.source.eq_ignore_ascii_case(binding.source)
+                            || other.wire.eq_ignore_ascii_case(&binding.wire)
+                    }) =>
+                {
+                    ("collision", "target_collision")
+                },
+                Ok(binding) => {
+                    verified.push(binding);
+                    continue;
+                },
+                Err("collision") => ("collision", "parameter_collision"),
+                Err(other) => (other, other),
+            };
+            failure.get_or_insert(reason);
+            if inspection.issues.len() < 6 {
+                inspection.issues.push(DeclarationIssue {
+                    position: index + 1,
+                    category: name.map_or("other", operation),
+                    reason: kind,
+                    shape: parameter_shape(schema),
+                });
+            }
+        }
+        if let Some(reason) = failure {
+            inspection.compatible = verified.len();
+            on_failure(inspection);
+            return Err(reason);
         }
         for m in request["messages"].as_array().ok_or("history")? {
             if m["role"] != "assistant" {

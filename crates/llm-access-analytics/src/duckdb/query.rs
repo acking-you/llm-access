@@ -91,6 +91,10 @@ impl UnknownGroups {
                 std::mem::swap(previous, &mut group);
             }
             previous.request_count = count;
+            previous.blocked_count = previous.blocked_count.saturating_add(group.blocked_count);
+            previous.no_equivalent_count = previous.no_equivalent_count.saturating_add(group.no_equivalent_count);
+            previous.collision_count = previous.collision_count.saturating_add(group.collision_count);
+            previous.schema_count = previous.schema_count.saturating_add(group.schema_count);
         } else if self.0.len() < 64 {
             self.0.insert(group.signature.clone(), group);
         }
@@ -144,6 +148,10 @@ fn fetch_usage_event_totals_from_conn(
                 example_event_id: row.get(9)?,
                 tool_count: row.get(10)?,
                 request_count: part.event_count,
+                blocked_count: i64_to_usize(row.get(11)?),
+                no_equivalent_count: i64_to_usize(row.get(12)?),
+                collision_count: i64_to_usize(row.get(13)?),
+                schema_count: i64_to_usize(row.get(14)?),
             });
         }
     }

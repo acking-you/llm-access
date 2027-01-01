@@ -197,3 +197,51 @@ test("full admission stays unknown and is distinct from a real binding receipt",
   assert.doesNotMatch(blocked("private-tool").detail,/private/);
   assert.equal(read({kiro_tools:{...plan,bindings:[{source:"private",target:"private",arguments:[]}]}}).native,undefined);
 });
+
+test("blocked catalogs report safe coverage and independent declaration issues", () => {
+  const checks = { checked:6, compatible:4, issues:[
+    {position:1,category:"other",reason:"no_equivalent",shape:"query"},
+    {position:5,category:"read",reason:"parameter_collision",shape:"multiple_paths"},
+  ]};
+  const read = (receipt, overrides = {}) => readHarness({harness:{
+    id:"unknown",signature,tool_count:6,unknown_policy:{blocked:true,source:"system",
+      kiro_mapping:"no_equivalent",kiro_blocker:{position:1,category:"other"},
+      kiro_checks:receipt,...overrides}
+  }}).checks;
+  const view=read(checks);
+  assert.deepEqual(view.issues[1],{position:5,category:"读取",shape:"多个路径字段",reason:"参数映射冲突",contract:undefined});
+  const contract={signature,fields:3,required:1,required_paths:0};
+  const viewWith=patch=>read({...checks,issues:[checks.issues[0],
+    {...checks.issues[1],contract:{...contract,...patch}}]}).issues[1].contract;
+  assert.deepEqual(viewWith({}),{signature,fields:3,required:1,paths:0});
+  for (const patch of [{signature:"private"},{fields:65},{required:4},{required_paths:2},{fields:1}]) {
+    assert.equal(viewWith(patch),undefined);
+  }
+  assert.equal(view.failed,2);
+  const clue=(patch={})=>readHarness({harness:{id:"unknown",tool_count:4,
+    signature,catalog_hint:"openclaw_sessions",...patch}});
+  assert.equal(clue().sessionSuite,true);
+  assert.equal(clue().id,"unknown");
+  for (const patch of [{tool_count:3},{id:"codex"},{signature:null},{catalog_hint:"private"}]) {
+    assert.equal(clue(patch).sessionSuite,false);
+  }
+  for(const patch of [{checked:7},{compatible:-1},{compatible:6},{issues:[]},{issues:[checks.issues[0],checks.issues[0]]},
+    ...["shape","category","reason","position"].map(k=>({issues:[checks.issues[0],{...checks.issues[1],[k]:"private"}]}))]) {
+    assert.equal(read({...checks,...patch}),undefined);
+  }
+  assert.equal(read(checks,{blocked:false}),undefined);
+  assert.equal(read(undefined),undefined);
+  const group = {signature, request_count:34, example_event_id:"usage:42", tool_count:6, last_seen_ms:1650000000000,
+    blocked_count:31, no_equivalent_count:25,collision_count:3,schema_count:1};
+  const count = (g) => unknownSources({unknown_harnesses:[g]})[0].denials;
+  assert.deepEqual(count(group),{blocked:31,missing:25,collision:3,schema:1,other:2});
+  for(const patch of [{blocked_count:36},{collision_count:20},{schema_count:-1}]) {
+    assert.equal(count({...group,...patch}),undefined);
+  }
+  const mapped=readHarness({harness:{id:"unknown",signature,tool_count:1,
+    unknown_policy:{blocked:false,source:"system",kiro_mapping:"complete"},
+    kiro_tools:{version:1,declared:1,mapped:1,restored:1,bindings:[
+      {source:"readFile",target:"read_file",arguments:[["filePath","path"]],history:0,restored:1}
+    ]}}});
+  assert.equal(mapped.native.bindings[0].source,"readFile");
+});

@@ -1654,7 +1654,7 @@ function UsageDetail(props: {
         {originalId && originalId !== detail.id ? <><span>原始 Usage</span><CopyValue value={originalId} label="原始 Usage ID" /><button type="button" className="ghost" onClick={() => props.onOpenEvent(originalId)}>查看原始 Usage</button></> : null}
       </div>
       {(!props.loading || diagnostics.harness != null) &&
-        <UsageHarnessDetail key={text(detail.id)} diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
+        <UsageHarnessDetail diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
       {!deniedHarness && props.detail.payload_deferred === true && (
         <div className="usage-payload-status">
           <span role="status">
@@ -1841,7 +1841,7 @@ function UsageDetail(props: {
         </div>}
       </DetailSection>}
 
-      <RawEventInspector key={text(detail.id)} detail={detail} />
+      <RawEventInspector detail={detail} />
     </div>
   );
 }
