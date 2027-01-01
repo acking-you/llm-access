@@ -76,6 +76,12 @@ additional raw downloads.
 
 ## Client harnesses
 
+The console starts with the hot store. Select all sources to include the
+archive in a time-window comparison. The list, details and filter options
+share a bounded query slot. The page uses its visible rows as initial
+suggestions. It fetches further options when a filter input gets focus,
+after loading the list and detail, with the same time range and source.
+
 The request owner writes `harness` once in `routing_diagnostics_json`.
 The gateway examines the original declared tools before translating a
 Responses request to Messages. A retry or fallback reuses that decision.

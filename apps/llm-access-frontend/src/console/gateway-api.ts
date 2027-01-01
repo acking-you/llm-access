@@ -198,10 +198,11 @@ export const gatewayApi = {
       { signal }, { readBody: true, timeoutMs: 240_000 }),
   moderationSessionsByReviewId: (reviewId: string) =>
     request<JsonObject>(`/admin/llm-gateway/moderation/banned-sessions${queryString({ q: reviewId, status: "all", limit: 5 })}`),
-  usageFilters: (query: Pick<UsageQuery, "provider" | "source" | "harness" | "harness_signature">, signal: AbortSignal) =>
+  usageFilters: (query: Pick<UsageQuery, "provider" | "source" | "harness" | "harness_signature" | "start_ms" | "end_ms">, signal: AbortSignal) =>
     request<JsonObject>(`/admin/llm-gateway/usage/filter-options${queryString({
       provider_type: query.provider, source: query.source,
       harness: query.harness, harness_signature: query.harness_signature,
+      start_ms: query.start_ms, end_ms: query.end_ms,
     })}`, { signal }),
   metrics: (providerType: string, source: string, window: string, signal?: AbortSignal) =>
     request<JsonObject>(

@@ -77,6 +77,7 @@ try {
     const context = await browser.newContext({ viewport: { width, height }, colorScheme, reducedMotion: "reduce" });
     const page = await context.newPage();
     const params = [];
+    const suggestions = [];
     const rows = new Map();
     page.setDefaultTimeout(9000);
     page.on("pageerror", e => errors.push(e.message));
@@ -104,7 +105,8 @@ try {
           totals: { event_count: total, input_uncached_tokens: 5015, input_cached_tokens: 87331, output_tokens: 4853, billable_tokens: 97199, credit_total: 31.84 },
           unknown_harnesses: unknown && !group ? groups : [] };
       } else if (path.endsWith("/usage/filter-options")) {
-        json = { models: [], accounts: [], endpoints: [] };
+        suggestions.push(Object.fromEntries(url.searchParams));
+        json = { models: ["fixture-model"], accounts: ["fixture-account"], endpoints: [] };
       } else if (path.includes("/usage/")) {
         const id = path.split("/").at(-1);
         const group = groups.find(g => g.example_event_id === id);
@@ -237,6 +239,29 @@ try {
     await page.getByRole("button", { name: "重置", exact: true }).click();
     await table.locator('tr[data-harness="codex"]').waitFor();
     assert.equal(params.at(-1).harness, undefined);
+    assert.equal(suggestions.length, 0, "browsing logs must not start an archive autocomplete scan");
+    const windowQuery = new URLSearchParams({
+      source: "all", harness: "unknown", harness_signature: sig,
+      start: "2026-10-20T00:00:00", end: "2026-10-21T00:00:00",
+    });
+    await page.goto(base.origin + "/console/usage?" + windowQuery);
+    await table.locator('tr[data-harness="unknown"]').first().waitFor();
+    assert.equal(suggestions.length, 0);
+    const scope = params.at(-1);
+    assert.ok(Number(scope.start_ms) < Number(scope.end_ms));
+    const model = page.locator("input[list=usage-models]");
+    await model.focus();
+    await page.locator('#usage-models option[value="fixture-model"]').waitFor({ state: "attached" });
+    assert.equal(suggestions.length, 1);
+    for (const key of ["start_ms", "end_ms", "source", "harness", "harness_signature"]) {
+      assert.equal(suggestions[0][key], scope[key]);
+    }
+    await page.locator("input[list=usage-accounts]").focus();
+    await page.locator('#usage-accounts option[value="fixture-account"]').waitFor({ state: "attached" });
+    await bar.getByLabel("取消指纹筛选").click();
+    await overview.waitFor();
+    assert.equal(await page.locator('#usage-accounts option[value="fixture-account"]').count(), 0);
+    assert.equal(suggestions.length, 1);
     console.log("ok", width, colorScheme, "list, summary, example, inspector, signature deep link, pagination, reset");
     await context.close();
   }

@@ -1841,6 +1841,36 @@ function optionValues(value: unknown): string[] {
   return asArray(value).map((entry) => isObject(entry) ? text(entry.name ?? entry.value ?? entry.id, "") : text(entry, "")).filter(Boolean);
 }
 
+// Lists, details and autocomplete share one server-side query permit. Never
+// start an archive scan for an input the operator has not interacted with.
+function useUsageSuggestions(draft: UsageFilters, busy: boolean) {
+  const scope = useMemo(() => ({
+    provider: draft.provider, source: draft.source,
+    harness: draft.harness, harness_signature: draft.signature,
+    start_ms: timestamp(draft.start), end_ms: timestamp(draft.end),
+  }), [draft.provider, draft.source, draft.harness, draft.signature, draft.start, draft.end]);
+  const [focused, setFocused] = useState(false);
+  const [cache, setCache] = useState<{ scope: typeof scope; options: JsonObject }>();
+  const options = cache?.scope === scope ? cache.options : undefined;
+  useEffect(() => {
+    if (!focused || busy || options) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void gatewayApi.usageFilters(scope, controller.signal).then((values) => {
+        if (!controller.signal.aborted) setCache({ scope, options: values });
+      }, () => { /* The current page remains usable if suggestions are unavailable. */ });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [focused, busy, scope, options]);
+  return {
+    filterOptions: options,
+    suggestionProps: { onFocus: () => setFocused(true), onBlur: () => setFocused(false) },
+  };
+}
+
 function initialUsageFilters(): UsageFilters {
   const params = new URLSearchParams(window.location.search);
   const provider = params.get("provider") ?? window.location.pathname.split("/")[3];
@@ -1862,7 +1892,6 @@ function initialUsageFilters(): UsageFilters {
 
 export function UsagePage() {
   const [snapshot, setSnapshot] = useState<JsonObject>({});
-  const [filterOptions, setFilterOptions] = useState<JsonObject>({});
   const [keys, setKeys] = useState<JsonObject[]>([]);
   const [draft, setDraft] = useState<UsageFilters>(initialUsageFilters);
   const [applied, setApplied] = useState<UsageFilters>(initialUsageFilters);
@@ -1898,6 +1927,7 @@ export function UsagePage() {
     end_ms: timestamp(applied.end),
   }, signal), [applied, offset]);
   const { load, loading, error, setError } = useConsoleLoad(fetchUsage, setSnapshot);
+  const { filterOptions, suggestionProps } = useUsageSuggestions(draft, loading || detailLoading);
 
   useEffect(() => {
     const params = new URLSearchParams();
@@ -1931,19 +1961,6 @@ export function UsagePage() {
   useEffect(() => {
     if (draft.provider) void loadKeys([draft.provider]);
   }, [draft.provider, loadKeys]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    setFilterOptions({});
-    gatewayApi.usageFilters({
-      provider: draft.provider, source: draft.source,
-      harness: draft.harness, harness_signature: draft.signature,
-    }, controller.signal).then(
-      (options) => { if (!controller.signal.aborted) setFilterOptions(options); },
-      () => { if (!controller.signal.aborted) setFilterOptions({}); },
-    );
-    return () => controller.abort();
-  }, [draft.provider, draft.source, draft.harness, draft.signature]);
 
   const openDetail = useCallback(async (row: JsonObject, related = false) => {
     setUsageId(text(row.id, ""));
@@ -1979,7 +1996,7 @@ export function UsagePage() {
 
   useEffect(() => {
     const id = initialUsageId.current;
-    if (!id) return;
+    if (!id || loading) return;
     // Only the mounted effect consumes the deep link, including StrictMode's
     // setup/cleanup check. An aborted first mount must not lose the lookup.
     let active = true;
@@ -1989,7 +2006,7 @@ export function UsagePage() {
       void openDetail({ id }, true);
     });
     return () => { active = false; };
-  }, [openDetail]);
+  }, [openDetail, loading]);
 
   useEffect(() => {
     if (detail?.id && !detailLoading) detailPanel.current?.scrollIntoView({ block: "start" });
@@ -2016,9 +2033,13 @@ export function UsagePage() {
   const cacheTraceMaxUs = Math.max(0, ...cacheTraces.map((trace) => trace.totalUs));
   const kiroRetries = kiroRetrySummary(events);
   const total = numberValue(snapshot.total);
-  const modelOptions = optionValues(filterOptions.models);
-  const accountOptions = optionValues(filterOptions.accounts);
-  const endpointOptions = optionValues(filterOptions.endpoints);
+  const pageOptions = (field: string) => !loading && draft.provider === applied.provider
+    && draft.source === applied.source && draft.harness === applied.harness
+    && draft.signature === applied.signature && draft.start === applied.start && draft.end === applied.end
+    ? [...new Set(events.map(row => text(row[field], "")).filter(Boolean))] : [];
+  const modelOptions = filterOptions ? optionValues(filterOptions.models) : pageOptions("model");
+  const accountOptions = filterOptions ? optionValues(filterOptions.accounts) : pageOptions("account_name");
+  const endpointOptions = filterOptions ? optionValues(filterOptions.endpoints) : pageOptions("endpoint");
   if (!draft.provider || draft.provider === "kiro") {
     for (const path of ["/v1/responses", "/v1/messages"]) {
       if (!endpointOptions.includes(path)) endpointOptions.push(path);
@@ -2144,8 +2165,8 @@ export function UsagePage() {
             <DateTimeRangeFilter start={draft.start} end={draft.end} onChange={(range) => updateDraft(range)} />
             <div className="console-usage-compact-field"><select aria-label="Provider" value={draft.provider} onChange={(event) => updateDraft({ provider: event.target.value as UsageFilters["provider"], keyId: "", model: "", account: "", endpoint: "" })}><option value="">全部 Provider</option><option value="kiro">Kiro</option><option value="cursor">Cursor / Grok Build</option><option value="opencode">OpenCode</option></select></div>
             <div className="console-usage-compact-field"><select aria-label="Key" value={draft.keyId} onFocus={() => { if (!draft.provider) void loadKeys(inventoryProviders); }} onChange={(event) => updateDraft({ keyId: event.target.value })}><option value="">全部 Key</option>{keys.filter((key) => !draft.provider || key.provider_type === draft.provider).map((key) => <option key={text(key.id)} value={text(key.id)}>{text(key.name)} · {text(key.id)}</option>)}</select></div>
-            <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
-            <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
+            <div className="console-usage-compact-field"><input aria-label="账号" list="usage-accounts" {...suggestionProps} value={draft.account} onChange={(event) => updateDraft({ account: event.target.value })} placeholder="全部账号" /></div>
+            <div className="console-usage-compact-field"><input aria-label="模型" list="usage-models" {...suggestionProps} value={draft.model} onChange={(event) => updateDraft({ model: event.target.value })} placeholder="全部模型" /></div>
             <button type="button" className={`console-usage-filter-expand ${advancedFiltersOpen ? "open" : ""}`} aria-expanded={advancedFiltersOpen} onClick={() => setAdvancedFiltersOpen((current) => !current)}>
               更多筛选
               {advancedDraftCount > 0 ? <span>{advancedDraftCount}</span> : null}
@@ -2154,7 +2175,7 @@ export function UsagePage() {
           </div>
           {advancedFiltersOpen ? (
             <div className="console-usage-filter-advanced">
-              <div className="console-usage-compact-field"><input aria-label="Endpoint" list="usage-endpoints" value={draft.endpoint} onChange={(event) => updateDraft({ endpoint: event.target.value })} placeholder="全部 Endpoint" /></div>
+              <div className="console-usage-compact-field"><input aria-label="Endpoint" list="usage-endpoints" {...suggestionProps} value={draft.endpoint} onChange={(event) => updateDraft({ endpoint: event.target.value })} placeholder="全部 Endpoint" /></div>
               <div className="console-usage-compact-field"><select aria-label="状态类型" value={draft.statusKind} onChange={(event) => updateDraft({ statusKind: event.target.value })}><option value="">全部状态</option><option value="ok">正常 2xx</option><option value="non_ok">异常 / 非 2xx</option></select></div>
               <div className="console-usage-compact-field"><input aria-label="HTTP 状态码" type="number" min="100" max="599" value={draft.statusCode} onChange={(event) => updateDraft({ statusCode: event.target.value })} placeholder="HTTP 状态码，如 429" /></div>
               <div className="console-usage-compact-field"><select aria-label="数据来源" value={draft.source} onChange={(event) => updateDraft({ source: event.target.value })}><option value="hot">在线数据</option><option value="archive">历史归档</option><option value="all">在线 + 归档</option></select></div>
