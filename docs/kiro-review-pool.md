@@ -36,6 +36,14 @@ Valkey and then from the latest PostgreSQL observations. One cold load
 serves simultaneous requests, the Sol fallback and the review dashboard.
 The primary also warms eligible identities on startup without loading
 credentials or contacting Kiro. Valkey retains entries for 36 hours.
+A background restore has six seconds overall and up to 750 ms per Valkey
+read or backfill. On-demand restores retain a one-second deadline including
+lock contention and 120 ms per cache operation. If a read times out the
+gateway uses PostgreSQL directly without waiting for a write to the same
+unavailable cache. A page of up to 200 ordinary entries takes one pipeline.
+The read budget covers 64 maximum-size rows plus their truncation markers.
+Only larger values need a second whole-row read.
+
 Database fills and live updates compare versions before replacing an entry.
 A cold batch checks current versions in one PostgreSQL query. Only missing
 and changed entries transfer catalog payloads. This repairs a missed Valkey

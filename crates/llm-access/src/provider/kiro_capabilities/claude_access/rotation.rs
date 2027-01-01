@@ -107,7 +107,7 @@ async fn inventory(
     store: &dyn AdminKiroAccountStore,
     provider: &ProviderState,
 ) -> anyhow::Result<Vec<String>> {
-    use super::super::pool_catalog::{restore_missing, Lookup};
+    use super::super::pool_catalog::{warm_inventory, Lookup};
     let started = Instant::now();
     let accounts = store.list_admin_kiro_accounts().await?;
     anyhow::ensure!(accounts.len() <= MAX_ACCOUNTS, "catalog rotation inventory exceeds limit");
@@ -129,7 +129,7 @@ async fn inventory(
         .iter()
         .map(|lookup| lookup.name.to_owned())
         .collect();
-    let restored = restore_missing(lookups, provider.route_store().as_ref()).await;
+    let restored = warm_inventory(lookups, provider.route_store().as_ref()).await;
     tracing::info!(
         restored,
         eligible = names.len(),

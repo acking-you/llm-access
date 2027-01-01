@@ -7,7 +7,11 @@ use sha2::{Digest, Sha256};
 use super::RequestCache;
 
 const MAX_BYTES: usize = 64 * 1024;
-const CHUNK: usize = 64;
+// Fit a normal inventory page into one round trip, while retaining the
+// previous upper bound of 64 full GETRANGE replies per pipeline.
+const PAGE: usize = 200;
+const FULL_ROWS: usize = 64;
+const PIPE_BYTES: usize = FULL_ROWS * (MAX_BYTES + 1);
 // This TTL limits cache residency only. A miss reads the durable row.
 const RETENTION: u64 = 36 * 3600;
 const WRITE_IF_NEWER: &str = r#"
@@ -17,6 +21,29 @@ if t and t > tonumber(ARGV[1]) then return 0 end
 redis.call('SET',KEYS[1],ARGV[1] .. ':' .. ARGV[2],'EX',ARGV[3])
 return 1
 "#;
+
+// Redis GETRANGE uses an inclusive end. Always fetch a sentinel byte so a
+// valid JSON prefix cannot be mistaken for a complete observation.
+fn range_end(count: usize) -> usize {
+    (PIPE_BYTES / count.max(1)).saturating_sub(1).min(MAX_BYTES)
+}
+
+async fn read_ranges<'a>(
+    conn: &mut redis::aio::ConnectionManager,
+    keys: impl Iterator<Item = &'a String>,
+    end: usize,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut pipe = redis::pipe();
+    for key in keys {
+        pipe.cmd("GETRANGE").arg(key).arg(0).arg(end);
+    }
+    let blobs: Vec<Vec<u8>> = pipe
+        .query_async(conn)
+        .await
+        .context("read Kiro catalog batch")?;
+    ensure!(blobs.len() == pipe.len(), "invalid catalog response count");
+    Ok(blobs)
+}
 
 impl RequestCache {
     /// Do not put account names, endpoints, auth fields or profiles in the key.
@@ -39,17 +66,26 @@ impl RequestCache {
         }
         let mut conn = self.connection().await?;
         let mut rows = Vec::with_capacity(keys.len());
-        for batch in keys.chunks(CHUNK) {
-            let mut pipe = redis::pipe();
-            for key in batch {
-                pipe.cmd("GETRANGE").arg(key).arg(0).arg(MAX_BYTES);
+        for batch in keys.chunks(PAGE) {
+            let end = range_end(batch.len());
+            let blobs = read_ranges(&mut conn, batch.iter(), end).await?;
+            let mut large = Vec::new();
+            for (key, raw) in batch.iter().zip(blobs) {
+                if end < MAX_BYTES && raw.len() > end {
+                    large.push((rows.len(), key));
+                    rows.push(None);
+                } else {
+                    rows.push(decode(&raw));
+                }
             }
-            let blobs: Vec<Vec<u8>> = pipe
-                .query_async(&mut conn)
-                .await
-                .context("read Kiro catalog batch")?;
-            ensure!(blobs.len() == batch.len(), "invalid catalog response count");
-            rows.extend(blobs.iter().map(|raw| decode(raw)));
+            // Fetch whole large values, never splice versions across reads.
+            for group in large.chunks(FULL_ROWS) {
+                let blobs =
+                    read_ranges(&mut conn, group.iter().map(|(_, key)| *key), MAX_BYTES).await?;
+                for ((index, _), raw) in group.iter().zip(blobs) {
+                    *rows.get_mut(*index).context("invalid catalog position")? = decode(&raw);
+                }
+            }
         }
         Ok(rows)
     }
@@ -63,11 +99,21 @@ impl RequestCache {
             return Ok(());
         }
         let mut conn = self.connection().await?;
-        for batch in entries.chunks(CHUNK) {
+        for batch in entries.chunks(PAGE) {
+            let mut bytes = 0;
             let mut pipe = redis::pipe();
             for (key, time, row) in batch {
                 let data = serde_json::to_vec(row)?;
                 ensure!(*time > 0 && data.len() + 24 <= MAX_BYTES, "invalid catalog size or time");
+                // Include a conservative allowance for RESP, time and expiry.
+                let size = data.len() + key.len() + WRITE_IF_NEWER.len() + 256;
+                ensure!(size <= PIPE_BYTES, "catalog key too large");
+                if bytes + size > PIPE_BYTES {
+                    pipe.exec_async(&mut conn).await.context("publish Kiro catalog batch")?;
+                    pipe = redis::pipe();
+                    bytes = 0;
+                }
+                bytes += size;
                 pipe.cmd("EVAL")
                     .arg(WRITE_IF_NEWER)
                     .arg(1)
@@ -107,6 +153,16 @@ mod tests {
         assert_eq!(decode::<u64>(b"7:99"), Some((7, 99)));
     }
 
+    #[test]
+    fn every_page_has_room_for_a_truncation_sentinel() {
+        for count in 1..=PAGE {
+            let end = range_end(count);
+            assert!(end <= MAX_BYTES);
+            assert!((end + 1) * count <= PIPE_BYTES);
+            assert_eq!(end == MAX_BYTES, count <= FULL_ROWS);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated LLM_ACCESS_TEST_VALKEY_URL"]
     async fn catalog_batch_survives_restart_and_ignores_late_backfill() {
@@ -134,8 +190,49 @@ mod tests {
             .expect("reload");
         assert_eq!(batch, [None, Some((20, "new".to_owned()))]);
         let mut conn = next.connection().await.expect("cache");
+        // A wide first page, more than one overflow batch, a missing
+        // neighbor and a short final page must all keep their positions.
+        let rows = (0..PAGE + 2)
+            .map(|i| {
+                let k = cache.kiro_catalog_key("batch", &i.to_string());
+                let payload = match i {
+                    0 => "y".repeat(range_end(PAGE) - 5),
+                    1..=70 => "x".repeat(61 * 1024),
+                    _ => format!("model-{i}"),
+                };
+                (k, 20, payload)
+            })
+            .collect::<Vec<_>>();
+        cache.put_kiro_catalogs(&rows).await.expect("wide write");
+        let mut keys = rows
+            .iter()
+            .map(|(key, _, _)| key.clone())
+            .collect::<Vec<_>>();
+        // A syntactically valid prefix padded past the hard cap is a miss.
+        let corrupt = cache.kiro_catalog_key("corrupt", "account");
+        redis::cmd("SET")
+            .arg(&corrupt)
+            .arg(format!("20:\"ok\"{}", " ".repeat(MAX_BYTES)))
+            .arg("EX")
+            .arg(60)
+            .query_async::<()>(&mut conn)
+            .await
+            .expect("oversized");
+        keys.insert(7, corrupt);
+        keys.insert(PAGE - 1, cache.kiro_catalog_key("absent", "identity"));
+        let mut read = next
+            .kiro_catalogs::<String>(&keys)
+            .await
+            .expect("wide read");
+        assert_eq!(read.len(), keys.len());
+        assert_eq!(read.remove(PAGE - 1), None);
+        assert_eq!(read.remove(7), None);
+        for (actual, (_, t, text)) in read.into_iter().zip(rows) {
+            assert_eq!(actual, Some((t, text)));
+        }
         redis::cmd("DEL")
             .arg(key)
+            .arg(keys)
             .query_async::<()>(&mut conn)
             .await
             .expect("cleanup");

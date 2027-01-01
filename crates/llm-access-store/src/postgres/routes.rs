@@ -178,6 +178,13 @@ impl ProviderRouteStore for PostgresControlRepository {
         self.load_pool_catalogs(lookups).await
     }
 
+    async fn warm_kiro_pool_catalogs(
+        &self,
+        lookups: &[core_store::KiroCatalogLookup],
+    ) -> anyhow::Result<core_store::KiroPoolCatalogs> {
+        self.warm_pool_catalogs(lookups).await
+    }
+
     async fn resolve_cursor_route_candidates(
         &self,
         key: &AuthenticatedKey,

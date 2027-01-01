@@ -12,6 +12,10 @@ use sqlx_core::{query::query, row::Row};
 use super::PostgresControlRepository;
 
 const CACHE_BUDGET: Duration = Duration::from_millis(120);
+// Bulk replies can span several WAN windows. No foreground request or
+// single-observation write inherits the background inventory deadline.
+const WARM_CACHE_BUDGET: Duration = Duration::from_millis(750);
+
 
 impl PostgresControlRepository {
     pub(super) async fn update_claude_history(
@@ -140,7 +144,7 @@ impl PostgresControlRepository {
     ) -> anyhow::Result<()> {
         if let Some(cache) = &self.request_cache {
             let saved: KiroCatalogObservation = serde_json::from_value(row)?;
-            self.publish_catalogs(&[(
+            self.publish_catalogs(CACHE_BUDGET, &[(
                 cache.kiro_catalog_key(name, digest),
                 saved.revision(),
                 &saved,
@@ -150,13 +154,20 @@ impl PostgresControlRepository {
         Ok(())
     }
 
-    async fn publish_catalogs(&self, entries: &[(String, i64, &KiroCatalogObservation)]) {
+    async fn publish_catalogs(
+        &self,
+        budget: Duration,
+        entries: &[(String, i64, &KiroCatalogObservation)],
+    ) {
         let Some(cache) = &self.request_cache else { return };
         if !matches!(
-            tokio::time::timeout(CACHE_BUDGET, cache.put_kiro_catalogs(entries)).await,
+            tokio::time::timeout(budget, cache.put_kiro_catalogs(entries)).await,
             Ok(Ok(()))
         ) {
-            tracing::warn!("Kiro directory cache write unavailable; durable observation retained");
+            tracing::warn!(
+                entries = entries.len(),
+                "Kiro directory cache write unavailable; durable observation retained"
+            );
         }
     }
 
@@ -164,18 +175,35 @@ impl PostgresControlRepository {
         &self,
         lookups: &[KiroCatalogLookup],
     ) -> anyhow::Result<KiroPoolCatalogs> {
+        self.read_pool_catalogs(lookups, CACHE_BUDGET).await
+    }
+
+    pub(super) async fn warm_pool_catalogs(
+        &self,
+        lookups: &[KiroCatalogLookup],
+    ) -> anyhow::Result<KiroPoolCatalogs> {
+        self.read_pool_catalogs(lookups, WARM_CACHE_BUDGET).await
+    }
+
+    async fn read_pool_catalogs(
+        &self,
+        lookups: &[KiroCatalogLookup],
+        cache_budget: Duration,
+    ) -> anyhow::Result<KiroPoolCatalogs> {
         ensure!(lookups.len() <= 200, "Kiro directory batch too large");
         let mut result = KiroPoolCatalogs::new();
         if lookups.is_empty() {
             return Ok(result);
         }
+        let mut backfill = None;
         if let Some(cache) = &self.request_cache {
             let keys = lookups
                 .iter()
                 .map(|q| cache.kiro_catalog_key(&q.name, &q.identity_digest))
                 .collect::<Vec<_>>();
             let read = cache.kiro_catalogs::<KiroCatalogObservation>(&keys);
-            if let Ok(Ok(rows)) = tokio::time::timeout(CACHE_BUDGET, read).await {
+            if let Ok(Ok(rows)) = tokio::time::timeout(cache_budget, read).await {
+                backfill = Some(cache);
                 for (q, row) in lookups.iter().zip(rows) {
                     if let Some((_, obs)) =
                         row.filter(|(time, obs)| *time == obs.revision() && q.accepts(obs))
@@ -186,6 +214,9 @@ impl PostgresControlRepository {
                         );
                     }
                 }
+            } else {
+                // A second cache wait would delay the durable fallback.
+                tracing::warn!(entries = lookups.len(), "Kiro directory cache read unavailable");
             }
         }
         // A process can die between COMMIT and publishing to Valkey. Check
@@ -250,7 +281,7 @@ impl PostgresControlRepository {
                 verified.insert(key, cached);
             }
         }
-        if let Some(cache) = &self.request_cache {
+        if let Some(cache) = backfill {
             let entries = verified
                 .iter()
                 .filter(|(_, (_, source))| *source == KiroCatalogSource::Postgres)
@@ -258,7 +289,9 @@ impl PostgresControlRepository {
                     (cache.kiro_catalog_key(name, digest), obs.revision(), obs)
                 })
                 .collect::<Vec<_>>();
-            self.publish_catalogs(&entries).await;
+            if !entries.is_empty() {
+                self.publish_catalogs(cache_budget, &entries).await;
+            }
         }
         Ok(verified)
     }

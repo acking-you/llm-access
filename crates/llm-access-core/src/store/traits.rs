@@ -263,6 +263,15 @@ pub trait ProviderRouteStore: Send + Sync {
         }
     }
 
+    /// Background inventory loads may use a larger cache I/O budget.
+    /// Alternate stores keep the same validation as on-demand admission.
+    fn warm_kiro_pool_catalogs(
+        &self,
+        lookups: &[super::KiroCatalogLookup],
+    ) -> impl std::future::Future<Output = anyhow::Result<super::KiroPoolCatalogs>> + Send {
+        self.kiro_pool_catalogs(lookups)
+    }
+
     /// Resolve Cursor account candidates allowed by an authenticated key.
     fn resolve_cursor_route_candidates(
         &self,

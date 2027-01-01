@@ -297,14 +297,28 @@ pub(in crate::provider) async fn restore(
             })
         })
         .collect::<Vec<_>>();
-    restore_missing(missing, store).await;
+    restore_missing(missing, store, RestorePass::Demand).await;
+}
+
+#[derive(Clone, Copy)]
+enum RestorePass {
+    Demand,
+    Warmup,
+}
+
+pub(super) async fn warm_inventory(
+    lookups: Vec<Lookup<'_>>,
+    store: &dyn ProviderRouteStore,
+) -> usize {
+    restore_missing(lookups, store, RestorePass::Warmup).await
 }
 
 // Only read eligible route names, never credentials. Coalesce concurrent cold
 // starts; a slow database must not delay an already usable inventory.
-pub(super) async fn restore_missing(
+async fn restore_missing(
     mut lookups: Vec<Lookup<'_>>,
     store: &dyn ProviderRouteStore,
+    pass: RestorePass,
 ) -> usize {
     static RESTORING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if lookups.is_empty() {
@@ -323,7 +337,10 @@ pub(super) async fn restore_missing(
                     scope_digest: identity_digest(&r.key),
                 })
                 .collect::<Vec<_>>();
-            let mut history = store.kiro_pool_catalogs(&queries).await?;
+            let mut history = match pass {
+                RestorePass::Demand => store.kiro_pool_catalogs(&queries).await?,
+                RestorePass::Warmup => store.warm_kiro_pool_catalogs(&queries).await?,
+            };
             // Decoding entire inventories never occupies the async executor
             // or a catalog lock. No mutation occurs in a cancelled task.
             let prepared = tokio::task::spawn_blocking(move || {
@@ -358,7 +375,13 @@ pub(super) async fn restore_missing(
         }
         Ok::<_, anyhow::Error>(())
     };
-    if !matches!(tokio::time::timeout(Duration::from_secs(1), lookup).await, Ok(Ok(()))) {
+    // The budget also covers lock contention. A request must never queue
+    // behind the entire startup or nightly inventory.
+    let budget = match pass {
+        RestorePass::Demand => Duration::from_secs(1),
+        RestorePass::Warmup => Duration::from_secs(6),
+    };
+    if !matches!(tokio::time::timeout(budget, lookup).await, Ok(Ok(()))) {
         tracing::warn!("Kiro pool inventory restore incomplete");
     }
     restored

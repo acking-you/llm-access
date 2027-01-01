@@ -3284,14 +3284,14 @@ model:"cursor-test".into(),
         assert_eq!(cold.load_pool_catalogs(lookup).await?[&key].1, KiroCatalogSource::Postgres);
         let hot =
             super::PostgresControlRepository::connect(&database_url, Some(cache_config)).await?;
-        let read = hot.load_pool_catalogs(lookup).await?;
+        let read = hot.warm_pool_catalogs(lookup).await?;
         assert_eq!(read[&key].1, KiroCatalogSource::Valkey);
         assert_eq!(read[&key].0.listed, ["a"]);
         // A writer lost Valkey after committing. A syntactically valid
         // shared snapshot must not hide the replacement after restart.
         pg.update_claude_history(name, &digest, row(2, "newer"))
             .await?;
-        let repaired = cold.load_pool_catalogs(lookup).await?;
+        let repaired = cold.warm_pool_catalogs(lookup).await?;
         assert_eq!(repaired[&key].1, KiroCatalogSource::Postgres);
         assert_eq!(repaired[&key].0.listed, ["newer"]);
         assert_eq!(hot.load_pool_catalogs(lookup).await?[&key].1, KiroCatalogSource::Valkey);
