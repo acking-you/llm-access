@@ -194,7 +194,7 @@ impl Turn {
             Arc::new(Self {
                 history,
                 key_name: key.key_name.clone(),
-                usage_id: request_usage::current_id(),
+                usage_id: request_usage::Receipts::capture().map(|r| r.owner),
                 current,
                 results,
                 errors,
@@ -339,7 +339,7 @@ pub(in crate::provider) async fn observe(
         key_name: turn.map(|t| t.key_name.clone()),
         usage_id: turn
             .and_then(|t| t.usage_id.clone())
-            .or_else(request_usage::current_id),
+            .or_else(|| request_usage::Receipts::capture().map(|r| r.owner)),
         observed_at_ms: now,
         until_ms: now + WINDOW_MS,
         scope: if meta.kiro_classifier_request { "decision" } else { "inference" }.into(),

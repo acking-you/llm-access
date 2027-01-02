@@ -1686,7 +1686,13 @@ function UsageDetail(props: {
       <ReviewRouteDetail event={detail} diagnostics={diagnostics} />
       {(!props.loading || diagnostics.harness != null) &&
         <UsageHarnessDetail diagnostics={diagnostics} detail={detail} onScope={props.onHarness} />}
-      {!deniedHarness && props.detail.payload_deferred === true && (
+      {detail.recent_refusal_snapshot === true && (
+        <div className="usage-payload-status">
+          <span role="status">已完成 · 日志同步中<small>当前显示拒答与最终路由快照。入库后可按权限读取完整详情。</small></span>
+          <button type="button" className="ghost" disabled={props.loading} onClick={() => props.onOpenEvent(text(detail.id))}>刷新详情</button>
+        </div>
+      )}
+      {!deniedHarness && detail.recent_refusal_snapshot !== true && props.detail.payload_deferred === true && (
         <div className="usage-payload-status">
           <span role="status">
             {payload.failed ? "原文读取失败，仍可查看请求链" : payload.busy ? "正在读取原文…" :
@@ -1849,15 +1855,15 @@ function UsageDetail(props: {
       </DetailSection>
 
       <div ref={payloadSection} />
-      <DetailSection title={detail.payload_deferred ? "请求头" : "消息与 Headers"}>
+      {detail.recent_refusal_snapshot !== true && <DetailSection title={detail.payload_deferred ? "请求头" : "消息与 Headers"}>
         <div className="console-payload-grid">
           {!detail.payload_deferred && <CopyBlock title="Last message" value={detail.last_message_content} />}
           <CopyBlock title="Request headers" value={detail.request_headers_json} />
           <CopyBlock title="Upstream headers / request metadata" value={detail.upstream_request} />
         </div>
-      </DetailSection>
+      </DetailSection>}
 
-      {!deniedHarness && <DetailSection title="完整请求与响应">
+      {!deniedHarness && detail.recent_refusal_snapshot !== true && <DetailSection title="完整请求与响应">
         {detail.payload_deferred ? <div className="usage-payload-status">
           <span>{payload.busy ? "正在读取原文…" : payload.failed ? "读取失败" : "消息、请求体和响应体尚未加载"}</span>
           <button type="button" className="ghost" onClick={payload.busy ? payload.release : payload.load}>

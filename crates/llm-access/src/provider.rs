@@ -241,6 +241,7 @@ impl StructuredReviewKind {
 /// Shared provider request state.
 #[derive(Clone)]
 pub struct ProviderState {
+    pub(crate) recent_refusals: Arc<crate::usage_query::recent::RecentRefusals>,
     block_unknown_with_system: bool,
     kiro_native_tools: bool,
     control_store: Arc<dyn ControlStore>,

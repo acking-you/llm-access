@@ -187,6 +187,8 @@ impl NativeTools {
 }
 
 pub(super) struct RequestUsage {
+    pub(super) recent_refusals:
+        std::sync::OnceLock<Arc<crate::usage_query::recent::RecentRefusals>>,
     native_tools: std::sync::OnceLock<Arc<NativeTools>>,
     receipts: Receipts,
     pub id: String,
@@ -246,7 +248,8 @@ impl RequestUsage {
         let id = format!("llm-usage-{}", uuid::Uuid::new_v4());
         Arc::new(Self {
             native_tools: std::sync::OnceLock::new(),
-            receipts:Receipts::new(id.clone()),
+            recent_refusals: Default::default(),
+            receipts: Receipts::new(id.clone()),
             id,
             recorded: AtomicBool::new(false),
             client,
@@ -637,9 +640,16 @@ impl llm_access_core::store::native::ControlStore for RequestUsageStore {
             self.context.annotate_instructions(&mut event);
             self.context.receipts.annotate(&mut event);
         }
+        let snapshot = (event.event_id == self.context.id)
+            .then(|| crate::usage_query::recent::RecentRefusals::prepare(&event))
+            .flatten();
         self.inner
             .apply_usage_rollup_reserved(event, self.context.reservation.get().cloned().flatten())
-            .await
+            .await?;
+        if let (Some(book), Some(snapshot)) = (self.context.recent_refusals.get(), snapshot) {
+            book.publish(snapshot);
+        }
+        Ok(())
     }
     async fn record_anthropic_upstream_channel_usage(
         &self,

@@ -23,6 +23,8 @@ use llm_access_core::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod recent;
+
 const DEFAULT_ADMIN_USAGE_LIMIT: usize = 20;
 const MAX_ADMIN_USAGE_LIMIT: usize = 200;
 const DEFAULT_USAGE_CHART_BUCKET_MS: i64 = 60 * 60 * 1000;
