@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type AccountView, type Check, type Inventory, applyChecks, loadInventory, nextDashboardRead } from "./claude-access";
+import { type AccountView, type Check, type Inventory, applyChecks, loadAccountEmails, loadInventory, nextDashboardRead } from "./claude-access";
 import { gatewayApi } from "./gateway-api";
 
 export type Progress = { total: number; done: number; stopped: boolean; outcomes: Map<string, Check["outcome"]> };
@@ -104,4 +104,19 @@ export function useClaudeAccess() {
     view, snapshot, busy, progress, error, now, read, check,
     stop: () => active.current?.abort(), dismiss: () => setProgress(null),
   };
+}
+
+export function useAccountEmails(snapshot: number, rows: Inventory["rows"] | undefined, needed: boolean) {
+  const [result, setResult] = useState<{ snapshot: number; emails?: Map<string, string | null> }>();
+  const current = result?.snapshot === snapshot ? result : undefined;
+  useEffect(() => {
+    if (!needed || !rows || current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    void loadAccountEmails(gatewayApi.kiroAccountEmails, new Set(rows.map(row => row.name)), signal)
+      .then(emails => { if (!signal.aborted) setResult({ snapshot, emails }); })
+      .catch(() => { if (!signal.aborted) setResult({ snapshot }); });
+    return () => controller.abort();
+  }, [snapshot, rows, needed, current]);
+  return { emails: current?.emails, loading: needed && !current, failed: needed && !!current && !current.emails };
 }

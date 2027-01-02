@@ -86,6 +86,16 @@ export function boardFixture() {
 }
 
 export async function verifyBoard(page, address, fixture, shot) {
+  const pool = Array.from({ length: 450 }, (_, i) => ({
+    name: account(i).name, email: i === 449 ? "Alias+Test@example.org" : null,
+  }));
+  const offsets = [];
+  const routePattern = "**/admin/kiro-gateway/accounts?*";
+  await page.route(routePattern, route => {
+    const offset = Number(new URL(route.request().url()).searchParams.get("offset"));
+    offsets.push(offset);
+    return route.fulfill({ json: accessPage(pool, offset) });
+  });
   await page.goto(address + "/kiro/claude-access");
   const grid = page.locator(".ka-matrix button");
   const table = page.locator(".ka-table");
@@ -103,6 +113,17 @@ export async function verifyBoard(page, address, fixture, shot) {
   await page.waitForFunction(() => !document.querySelector(".ka-page .spin"));
   assert.deepEqual(fixture.reads, [0, 200, 400, 0, 200, 400]);
   assert.equal(fixture.checks.length, 0);
+  assert.deepEqual(offsets, []);
+  const search = page.getByLabel("搜索账号", { exact: true });
+  await search.fill("  ALIAS+test@EXAMPLE.org ");
+  await table.getByText("Alias+Test@example.org").waitFor();
+  assert.equal(await table.locator("tbody tr").count(), 1);
+  await table.getByText("sample-449").click();
+  await page.getByRole("dialog").getByText("Alias+Test@example.org", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await search.fill("@example.org");
+  assert.deepEqual(offsets, [0, 200, 400]);
+  await search.clear();
   await grid.first().focus();
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("Enter");
@@ -143,6 +164,7 @@ export async function verifyBoard(page, address, fixture, shot) {
   await page.getByText("核验结束 109 / 109").waitFor();
   assert.equal(new Set(fixture.checks).size, 109);
   assert.equal(fixture.checks.length, 119);
+  await page.unroute(routePattern);
 }
 
 export async function verifyNarrowBoard(page, address, shot) {

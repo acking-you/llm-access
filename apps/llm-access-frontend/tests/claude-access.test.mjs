@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { account, accessPage, now } from "./claude-access.fixture.mjs";
 import {
-  allAccounts, applyChecks, compareAccounts, counts, describeAccount, failedRequest, loadInventory,
+  allAccounts, applyChecks, compareAccounts, counts, describeAccount, failedRequest, loadAccountEmails, loadInventory,
   absenceTime, dayMs, loginLabel, matchesAccount, nextDashboardRead,
 } from "../src/console/claude-access.ts";
 import { accountSends } from "../src/console/usage-chain.ts";
@@ -41,12 +41,25 @@ test("daily evidence, historic absence and recovery stay independent of the mode
 
 test("reads all pages and refuses partial, duplicate or changing inventories", async () => {
   const pages = [];
+  const inventory = rows.map((row, index) => index === 449
+    ? { ...row, email: "Alias+Test@Example.org" }
+    : { ...row, email: null });
   const view = await loadInventory(async offset => {
     pages.push(offset);
     return accessPage(rows, offset);
   }, new AbortController().signal);
   assert.deepEqual(pages, [0, 200, 400]);
-  const list = view.rows.map(row => describeAccount(row, now, "day"));
+  const names = new Set(view.rows.map(row => row.name));
+  const signal = new AbortController().signal;
+  const emails = await loadAccountEmails(async offset => accessPage(inventory, offset), names, signal);
+  await assert.rejects(loadAccountEmails(async () => accessPage(inventory, 0), names, signal));
+  await assert.rejects(loadAccountEmails(async () => accessPage([account(1), account(1)], 0),
+    new Set([account(1).name, account(2).name]), signal));
+  const list = view.rows.map(row => ({ ...describeAccount(row, now, "day"), email: emails.get(row.name) }));
+  for (const search of ["  ALIAS+test@example.org ", "alias+", "@EXAMPLE.org"]) {
+    assert.deepEqual(list.filter(row => matchesAccount(row, { ...allAccounts, search })), [list[449]]);
+    assert.ok(!matchesAccount(list[449], { ...allAccounts, search, status: "enabled" }));
+  }
   assert.deepEqual(counts(list), { available: 12, limited: 3, absent: 105, skipped: 289, unknown: 41 });
   assert.equal(list.filter(row => row.canCheck).length, 109);
   assert.equal(list.filter(row => matchesAccount(row, { ...allAccounts, status: "enabled" })).length, 251);
