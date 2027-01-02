@@ -14,6 +14,12 @@ for a distribution without Node or DuckDB at runtime.
 
 ## Production-first releases
 
+Prefer the local machine, including cross-compilation for Linux when its
+toolchain and native dependencies are available. If space is tight, clear
+obsolete build outputs and recheck the free-space budget first. Preserve
+live binaries, rollback copies, shared caches and user data. Use an
+authorized hosted build when the local target still cannot fit or link.
+
 For an authorized change, build the affected binary, check its revision and
 integrity, keep a rollback copy and switch the live service directly. Verify
 health and inspect real Usage records for the affected routes, tool calls,

@@ -42,6 +42,14 @@ Read [the Rust standard](docs/RUST.md) before touching Rust and follow
 
 ## Build discipline
 
+- Prefer a local build. For Linux on a Mac, first check the pinned Rust
+  target, linker, native dependencies, disk budget and active compilers.
+  Reclaim obsolete, regenerable artifacts first when space is tight. Keep
+  the latest rollback, active builds, shared caches, worktrees, personal
+  files and service data intact. Recheck free space after cleanup. If the
+  target still cannot be built safely locally, use the authorized hosted
+  build for that target. Do not delay a ready release by starting over.
+
 - Run from this repository root. Check processes and free space before every
   build. On the shared Mac use [huacnlee/cargo](https://github.com/huacnlee/cargo)
   on PATH with the pinned rustc. Leave Cargo target paths unset, keep at least
