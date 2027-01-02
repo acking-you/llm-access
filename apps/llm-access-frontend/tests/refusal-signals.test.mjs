@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import {receiptWindow, refusalDuration} from "../src/console/refusal-time.ts";
 import {refusalSignals} from "../src/console/refusal-signals.ts";
 
 test("only independently observed catalog events count as changes", () => {
@@ -20,4 +21,15 @@ test("only independently observed catalog events count as changes", () => {
   assert.deepEqual(tools,[{tag:sample.tool_signature,accounts:2}]);
   assert.deepEqual(restrictions,["a"]);
   assert.deepEqual(refusalSignals([{...sample,reason:"excessive_refusals"}],[],at).changes,[]);
+});
+
+test("refusal windows show the actual receipt even across policy upgrades", () => {
+  const t = 1_800_000_000_000;
+  assert.equal(refusalDuration(receiptWindow(t + 86_400_000,t,3_600_000)), "24 小时");
+  assert.equal(refusalDuration(receiptWindow(t + 3_600_000,t,86_400_000)), "60 分钟");
+  assert.equal(refusalDuration(receiptWindow(t,null,86_400_000)), "24 小时");
+  assert.equal(refusalDuration(3_600_001), "1 小时 1 分钟");
+  assert.equal(refusalDuration(1), "1 分钟");
+  assert.equal(refusalDuration(0), "已结束");
+  assert.equal(receiptWindow(t,undefined,undefined), undefined);
 });

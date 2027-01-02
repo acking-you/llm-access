@@ -1,6 +1,8 @@
 import { Coins, ChevronRight, ListChecks, RefreshCw, Search, Square, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ErrorNotice, LoadingBlock, PageHeader, Pager, Panel } from "../components";
+import { labelFor } from "../kiro-refusals";
+import { refusalDuration } from "../refusal-time";
 import { formatTime } from "../model";
 import {
   type Access, type AccountView, type Activity, type Check, type Evidence, type Filters, type Order,
@@ -33,7 +35,7 @@ function ScanResult({ progress, running, dismiss }: { progress: Progress; runnin
 
 function Recent({ row, now }: { row: AccountView; now: number }) {
   const hold = row.refusal_hold;
-  if (hold && hold.until_ms > now) return <><span className="ka-failed">拒答冷却 · 还剩 {Math.ceil((hold.until_ms - now) / 60000)} 分钟</span>
+  if (hold && hold.until_ms > now) return <><span className="ka-failed">{labelFor(hold.reason)} · 还剩 {refusalDuration(hold.until_ms - now)}</span>
     <small>{formatTime(hold.until_ms)} 到期</small></>;
   const req = row.last_request;
   if (!req) return row.last_metered ? <>

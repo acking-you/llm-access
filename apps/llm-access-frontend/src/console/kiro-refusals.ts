@@ -11,13 +11,14 @@ export type RefusalSample = RefusalHold & {
 export type RefusalPage = {
   enabled: boolean; active_accounts: number; active_histories: number; total: number;
   samples: RefusalSample[]; window_ms: number; as_of_ms: number; storage_degraded: boolean;
+  excessive_refusals_window_ms?: number; active_excessive_accounts?: number;
 };
 export const refusalNames: Record<string,string> = {
   conversation: "当前对话无法继续", excessive_refusals: "拒答过多，临时受限",
   model_restricted: "模型访问受限", content_filter: "其他内容拒答",
 };
 export const inputs: Record<string,string> = {
-  mixed: "工具回传与文字", text: "文字", tool_result: "工具回传", other: "其他输入", internal: "内部判定",
+  mixed: "工具回传与文字", text: "文字", tool_result: "工具回传", other: "其他输入", internal: "内部判定", historical: "旧 Usage 补算",
 };
 export function stamp(ms: number) {
   return new Date(ms).toLocaleString("zh-CN", {timeZone:"Asia/Shanghai", hour12:false,month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit"});

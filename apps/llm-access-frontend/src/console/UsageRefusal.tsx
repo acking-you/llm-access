@@ -1,5 +1,6 @@
 import { asArray, asObject, text, type JsonObject } from "./model";
 import { inputs, labelFor, refusalLink, stamp } from "./kiro-refusals";
+import { receiptWindow, refusalDuration } from "./refusal-time";
 import { Pill } from "./components";
 
 export function UsageRefusal({diagnostics}: { diagnostics: JsonObject }) {
@@ -13,10 +14,13 @@ export function UsageRefusal({diagnostics}: { diagnostics: JsonObject }) {
   if (!guard.action && !events.length) return null;
   const skipped = guard.action === "history_skip";
   const until = skipped ? prior.until_ms : sample.until_ms;
+  const span = !skipped && typeof until === "number" ? receiptWindow(until, sample.observed_at_ms, guard.window_ms) : undefined;
+  const historical = sample.reason === "excessive_refusals" && span != null && span < 86_400_000;
   return <section className="usage-liftgate-review" aria-label="Kiro 上游拒答">
     <strong>{skipped ? "已拒历史 · 本层未发起推理" : "Kiro 上游拒答"}</strong>
     {typeof until === "number" && <p><Pill tone="warning">{labelFor(skipped ? prior.reason : sample.reason)}</Pill>{" "}
-      {skipped ? "沿用原保护窗口，不重复计次" : "整号冷却 60 分钟"} · 至 {stamp(until)} 北京时间</p>}
+      {skipped ? "沿用原保护窗口，不重复计次" : (historical ? "当时记录的整号冷却" : "整号冷却") + (span ? " " + refusalDuration(span) : "")} · 至 {stamp(until)} 北京时间</p>}
+    {historical && <p>这条回执早于 24 小时规则。补算后的期限请看拒答与冷却页。</p>}
     {skipped && proof && typeof match.matched_messages === "number" && typeof match.messages === "number" &&
       <p>{proof} · 匹配前 {match.matched_messages} / {match.messages} 条消息 · 未换号重试</p>}
     {skipped && typeof prior.usage_id === "string" && <a href={refusalLink(prior.usage_id)}>查看首次拒答 Usage ↗</a>}

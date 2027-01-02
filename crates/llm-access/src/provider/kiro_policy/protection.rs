@@ -15,7 +15,7 @@ use llm_access_kiro::{
         converter::{current_user_message_range, ResolvedConversationId, SessionIdSource},
         types::{Message, MessagesRequest},
     },
-    scheduler::refusals::{Book, History, Hold, Reason, Sample, WINDOW_MS},
+    scheduler::refusals::{Book, History, Hold, Reason, Sample},
     wire::MetadataEvent,
 };
 use serde_json::{json, Value};
@@ -303,25 +303,35 @@ impl Turn {
 
 fn classify(metadata: &MetadataEvent) -> Option<Reason> {
     let refusal = metadata.refusal()?;
-    let explanation = metadata
+    let responses = metadata
         .stop_details
         .as_ref()
         .and_then(|d| d.responses_refusal.as_ref())
-        .and_then(|r| r.text.as_deref())
-        .or(refusal.explanation.as_deref())
-        .unwrap_or_default();
-    let message = explanation[..explanation.floor_char_boundary(1024)]
-        .trim()
-        .to_ascii_lowercase();
-    Some(if message.contains("temporarily restricted due to excessive content refusals") {
-        Reason::ExcessiveRefusals
-    } else if message.contains("access to this model is restricted") {
-        Reason::ModelRestricted
-    } else if message.contains("selected model cannot continue this conversation") {
-        Reason::Conversation
-    } else {
-        Reason::ContentFilter
-    })
+        .and_then(|r| r.text.as_deref());
+    // Both protocols can supply details for one refusal. An empty or generic
+    // detail must not shadow a more specific upstream restriction.
+    let mut reason = Reason::ContentFilter;
+    for explanation in [responses, refusal.explanation.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let message = explanation[..explanation.floor_char_boundary(1024)]
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if message.contains("temporarily restricted due to excessive content refusals") {
+            return Some(Reason::ExcessiveRefusals);
+        }
+        if message.contains("access to this model is restricted") {
+            reason = Reason::ModelRestricted;
+        } else if reason == Reason::ContentFilter
+            && message.contains("selected model cannot continue this conversation")
+        {
+            reason = Reason::Conversation;
+        }
+    }
+    Some(reason)
 }
 
 /// Keep just a short private sample of user prose, never system messages,
@@ -432,7 +442,7 @@ pub(in crate::provider) async fn observe(
             .and_then(|t| t.usage_id.clone())
             .or_else(|| request_usage::Receipts::capture().map(|r| r.owner)),
         observed_at_ms: now,
-        until_ms: now + WINDOW_MS,
+        until_ms: now.saturating_add(reason.window_ms()),
         scope: if meta.kiro_classifier_request { "decision" } else { "inference" }.into(),
         messages: turn.map_or(0, |t| t.history.length),
         input_kind: turn.map_or("internal", |t| t.current).into(),
@@ -457,7 +467,7 @@ pub(in crate::provider) async fn observe(
     merge_routing_diagnostics_json(
         meta,
         &json!({"kiro_refusal_guard":{
-            "sample":sample,"saved":saved,"user_excerpt":excerpt,"window_ms":WINDOW_MS,
+            "sample":sample,"saved":saved,"user_excerpt":excerpt,"window_ms":reason.window_ms(),
             "action":"account_cooldown"
         }})
         .to_string(),
@@ -480,7 +490,7 @@ mod tests {
             key_name: None,
             usage_id: Some("test-usage".into()),
             observed_at_ms: t,
-            until_ms: t + WINDOW_MS,
+            until_ms: t + Reason::Conversation.window_ms(),
             scope: "inference".into(),
             messages: h.length,
             input_kind: "text".into(),
@@ -496,6 +506,153 @@ mod tests {
         };
         assert!(book.record("account", Some(h), sample).await);
     }
+    fn refusal(explanation: &str) -> MetadataEvent {
+        serde_json::from_value(json!({
+            "stopReason":"REFUSAL",
+            "stopDetails":{"refusal":{"category":"content_filter","explanation":explanation}}
+        }))
+        .expect("structured refusal")
+    }
+
+    #[tokio::test]
+    async fn excessive_refusal_protects_all_routes_for_a_day_and_reports_the_deadline() {
+        let root = tempfile::tempdir().expect("isolated refusal book");
+        let path = root.path().canonicalize().expect("private directory");
+        let scheduler = KiroRequestScheduler::new();
+        scheduler.refusals.open(path.clone()).await.expect("book");
+        let route = crate::provider::tests::static_kiro_route();
+        let id = &route.routing_identity;
+        let mut meta = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        let text = "Your access to this model has been temporarily restricted due to excessive \
+                    content refusals.";
+        observe(&scheduler.refusals, &mut meta, &route, "test", &refusal(text), false, None).await;
+        let diagnostics: Value =
+            serde_json::from_str(meta.routing_diagnostics_json.as_deref().expect("guard"))
+                .expect("diagnostics");
+        let guard = &diagnostics["kiro_refusal_guard"];
+        assert_eq!(guard["window_ms"], 86_400_000);
+        assert_eq!(guard["sample"]["reason"], "excessive_refusals");
+        let before = scheduler.refusals.account(id).expect("hold");
+        assert_eq!(guard["sample"]["until_ms"], before.until_ms);
+        // A later generic refusal on another in-flight request cannot shorten
+        // it.
+        let mut other = ProviderUsageMetadata::synthetic_request("POST", "/test");
+        observe(
+            &scheduler.refusals,
+            &mut other,
+            &route,
+            "other",
+            &refusal("content filtered"),
+            true,
+            None,
+        )
+        .await;
+        let restored = KiroRequestScheduler::new();
+        restored.refusals.open(path).await.expect("reopen");
+        for s in [scheduler, restored] {
+            let h = s.refusals.account(id).expect("active");
+            assert_eq!(h.until_ms, before.until_ms);
+            assert!(h.remaining().as_secs() > 23 * 3600);
+            assert!(s
+                .try_acquire_for_session(id, 5, 0, std::time::Instant::now(), None)
+                .is_err());
+            assert!(s
+                .try_acquire_for_session(id, 5, 0, std::time::Instant::now(), Some("another"))
+                .is_err());
+            assert!(s
+                .try_acquire_for_session("independent", 5, 0, std::time::Instant::now(), None)
+                .is_ok());
+            let page = s.refusals.page().await.expect("snapshot");
+            assert_eq!(
+                (page.active_accounts, page.active_excessive_accounts, page.total),
+                (1, 1, 2)
+            );
+            assert_eq!(page.excessive_refusals_window_ms, 86_400_000);
+            for sample in page.samples {
+                assert_eq!(sample.until_ms - sample.observed_at_ms, sample.reason.window_ms());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn excessive_refusal_migrates_only_the_remaining_day_once() {
+        let root = tempfile::tempdir().expect("isolated refusal book");
+        let path = root.path().canonicalize().expect("private directory");
+        let book = KiroRequestScheduler::new().refusals.clone();
+        book.open(path.clone()).await.expect("open");
+        let now = now_millis();
+        let hour = Reason::Conversation.window_ms();
+        let key = History {
+            owner: "principal".into(),
+            length: 3,
+            digest: "history".into(),
+        };
+        // Seed the previous wire format, including an already expired one-hour
+        // hold.
+        for (id, age, reason) in [
+            ("recent", 2, Reason::ExcessiveRefusals),
+            ("old", 25, Reason::ExcessiveRefusals),
+            ("generic", 2, Reason::ModelRestricted),
+        ] {
+            let seen = now - age * hour;
+            let sample: Sample = serde_json::from_value(json!({
+                "reason":reason, "account_name":id, "model":"test", "observed_at_ms":seen,
+                "until_ms":seen + hour, "scope":"inference","messages":3,"input_kind":"text",
+                "tool_results":0,"tool_errors":0,"downstream_started":false,"fallback_eligible":true
+            }))
+            .expect("legacy sample");
+            assert!(
+                book.record(id, (id == "recent").then(|| key.clone()), sample)
+                    .await
+            );
+        }
+        drop(book);
+        for _ in 0..2 {
+            let restored = KiroRequestScheduler::new().refusals.clone();
+            restored.open(path.clone()).await.expect("restore");
+            let hold = restored.account("recent").expect("migrated cooldown");
+            assert_eq!(hold.until_ms, now + 22 * hour);
+            assert!(hold.remaining().as_secs() > 21 * 3600);
+            assert_eq!(restored.history(&key).expect("history").until_ms, hold.until_ms);
+            assert!(restored.account("old").is_none());
+            assert!(restored.account("generic").is_none());
+            let page = restored.page().await.expect("snapshot");
+            assert_eq!((page.total, page.active_accounts, page.active_histories), (3, 1, 1));
+            let row = page
+                .samples
+                .iter()
+                .find(|s| s.account_name == "recent")
+                .expect("sample");
+            assert_eq!(row.until_ms, hold.until_ms);
+        }
+    }
+
+    #[test]
+    fn excessive_refusal_requires_an_explicit_upstream_signal() {
+        for explanation in [
+            "content filtered",
+            "access to this model is restricted",
+            "The selected model cannot continue this conversation",
+        ] {
+            assert_eq!(classify(&refusal(explanation)).map(Reason::window_ms), Some(3_600_000));
+        }
+        let x = "Temporarily restricted due to excessive  content refusals.";
+        for (generate, responses) in [("refused", x), (x, "access to this model is restricted")] {
+            let metadata: MetadataEvent = serde_json::from_value(json!({"stopDetails":{
+                "refusal":{"explanation":generate},
+                "responsesRefusal":{"terminalEvent":"response.incomplete","text":responses}
+            }}))
+            .expect("response metadata");
+            assert_eq!(classify(&metadata), Some(Reason::ExcessiveRefusals));
+        }
+        let unverified: MetadataEvent =
+            serde_json::from_value(json!({"stopReason":"end_turn","stopDetails":{
+                "responsesRefusal":{"terminalEvent":"response.completed","text":x}
+            }}))
+            .expect("not a refusal");
+        assert_eq!(classify(&unverified), None);
+    }
+
     fn match_turn(
         book: &Book,
         v: &Value,

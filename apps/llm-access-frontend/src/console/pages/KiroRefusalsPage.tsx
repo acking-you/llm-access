@@ -3,6 +3,7 @@ import { ArrowUpRight, RefreshCw } from "lucide-react";
 import { PageHeader, Pill } from "../components";
 import { gatewayApi } from "../gateway-api";
 import { inputs, labelFor, refusalLink, refusalNames, stamp, type RefusalPage } from "../kiro-refusals";
+import { refusalDuration } from "../refusal-time";
 import { KiroRefusalSignals } from "./KiroRefusalSignals";
 import "./kiro-refusals.css";
 
@@ -56,7 +57,7 @@ export default function KiroRefusalsPage() {
       {data.storage_degraded && <p role="alert">本次运行期间出现过索引写入异常，请结合 Usage 核实。</p>}
       {!data.enabled && <p role="alert">当前实例已停用拒答保护，下方为历史快照。</p>}
       <div className="kr-stats">
-        <div><span>整号冷却</span><b>{data.active_accounts}</b><small>快照时去重账号</small></div>
+        <div><span>整号冷却</span><b>{data.active_accounts}</b><small>{data.active_excessive_accounts == null ? "快照时去重账号" : "其中拒答过多 " + data.active_excessive_accounts + " 个"}</small></div>
         <div><span>受保护历史</span><b>{data.active_histories}</b><small>相同历史不再换号重试</small></div>
         <div><span>拒答样本</span><b>{data.total}</b><small>近 7 天已保留的索引</small></div>
         <div><span>含工具回传</span><b>{rows.filter(s=>s.tool_results>0).length}</b><small>当前加载的 {rows.length} 条中</small></div>
@@ -69,7 +70,9 @@ export default function KiroRefusalsPage() {
             <span>{label}</span><b>{count}</b><i><em style={{width:(100*count/max)+"%"}}/></i>
           </button>;
         })}</div>
-        <p>首次明确拒答后整号暂停 {Math.round(data.window_ms/60000)} 分钟。命中已拒历史时不新增样本，也不延长冷却。后续节点按 Key 策略执行。</p>
+        <p>{data.excessive_refusals_window_ms
+          ? <>上游明确提示拒答过多，整号暂停 <strong>{refusalDuration(data.excessive_refusals_window_ms)}</strong>，其他拒答暂停 {refusalDuration(data.window_ms)}。</>
+          : <>首次明确拒答后整号暂停 {refusalDuration(data.window_ms)}。</>}命中已拒历史时不新增样本，也不延长冷却。后续节点按 Key 策略执行。</p>
       </section>
       <KiroRefusalSignals data={data} filter={inspect}/>
       <section className="kr-panel" id="refusal-browser">
@@ -84,14 +87,17 @@ export default function KiroRefusalsPage() {
         </div>
         {list.length===0 && <div className="kr-empty">{rows.length?"筛选范围内没有样本":"还没有记录到上游拒答。索引从此版本启用时开始累计。"}</div>}
         {list.slice(cursor*LIMIT,(cursor+1)*LIMIT).map((s,i)=><article key={String(s.usage_id)+i}>
-          <div><b>{s.account_name}</b><small>{s.key_name||"内部判定"} · {s.model}</small><small>{stamp(s.observed_at_ms)}</small></div>
-          <div><span>{labelFor(s.reason)}</span><small>{inputs[s.input_kind]} · {s.messages} 条消息 · {s.tool_results} 回传 · {s.tool_errors} 错误</small>
+          <div><b>{s.account_name}</b><small>{s.key_name || (s.input_kind === "historical" ? "历史请求" : "内部判定")} · {s.model}</small><small>{stamp(s.observed_at_ms)}</small></div>
+          <div><span>{labelFor(s.reason)}</span>{s.input_kind === "historical"
+              ? <small>旧 Usage 补算 · 仅恢复账号冷却</small>
+              : <small>{inputs[s.input_kind]} · {s.messages} 条消息 · {s.tool_results} 回传 · {s.tool_errors} 错误</small>}
             {s.tool_count != null && <small>工具声明 {s.tool_count} 个{s.input_images != null && " · 原图 " + s.input_images + " 张"}</small>}
             {s.session_tag && <button className="kr-match" onClick={()=>inspect(s.session_tag!)}>会话 {s.session_tag.slice(0,10)}</button>}
             {s.tool_signature && <button className="kr-match" onClick={()=>inspect(s.tool_signature!)}>目录 {s.tool_signature.slice(0,10)}</button>}
             {s.history_tag && <button type="button" className="kr-match" title="筛选同一段历史" onClick={()=>inspect(s.history_tag!)}>历史 {s.history_tag}</button>}</div>
-          <div>{data.enabled && now<s.until_ms ? <Pill tone="warning">还剩 {Math.ceil((s.until_ms-now)/60000)} 分钟</Pill>:<Pill>窗口已结束</Pill>}
-            <small>{stamp(s.until_ms)} 到期</small><small>{s.downstream_started?"已输出 · 不重试":s.fallback_eligible?"可转交后续节点":"无安全转交路径"}</small></div>
+          <div>{data.enabled && now<s.until_ms ? <Pill tone="warning">还剩 {refusalDuration(s.until_ms-now)}</Pill>:<Pill>窗口已结束</Pill>}
+            <small>{stamp(s.until_ms)} 到期 · {refusalDuration(s.until_ms-s.observed_at_ms)}</small>
+            {s.input_kind !== "historical" && <small>{s.downstream_started?"已输出 · 不重试":s.fallback_eligible?"可转交后续节点":"无安全转交路径"}</small>}</div>
           {s.usage_id?<a href={refusalLink(s.usage_id)}>样本与链路 <ArrowUpRight size={14}/></a>:<small>未关联 Usage</small>}
         </article>)}
         <div className="kr-line"><small>第 {cursor+1} / {pages} 页 · 原始回执和最终结果见 Usage</small>

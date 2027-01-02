@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const WINDOW_MS: i64 = 3_600_000;
-const KEEP_MS: i64 = 7 * 24 * WINDOW_MS;
+const DAY_MS: i64 = 86_400_000;
+const KEEP_MS: i64 = 7 * DAY_MS;
 const MAX_ROWS: i64 = 8192;
 const MAX_PAGE: i64 = 1000;
 
@@ -26,6 +27,16 @@ pub enum Reason {
     ExcessiveRefusals,
     ModelRestricted,
     ContentFilter,
+}
+
+impl Reason {
+    /// Only a provider-confirmed excessive-refusals restriction warrants a day.
+    pub const fn window_ms(self) -> i64 {
+        match self {
+            Self::ExcessiveRefusals => DAY_MS,
+            Self::Conversation | Self::ModelRestricted | Self::ContentFilter => WINDOW_MS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,7 +111,10 @@ fn now_ms() -> i64 {
 
 impl Active {
     fn insert(&mut self, identity: [u8; 32], history: Option<History>, sample: &Sample, now: i64) {
-        let remaining = sample.until_ms.saturating_sub(now).clamp(0, WINDOW_MS);
+        let remaining = sample
+            .until_ms
+            .saturating_sub(now)
+            .clamp(0, sample.reason.window_ms());
         if remaining == 0 {
             return;
         }
@@ -139,6 +153,10 @@ pub struct Page {
     pub total: i64,
     pub samples: Vec<Sample>,
     pub window_ms: i64,
+    /// Duration for an explicit excessive-refusals restriction.
+    pub excessive_refusals_window_ms: i64,
+    /// Unique identities whose effective hold is for excessive refusals.
+    pub active_excessive_accounts: usize,
     pub as_of_ms: i64,
     pub storage_degraded: bool,
 }
@@ -247,6 +265,19 @@ impl Book {
             )?;
             let now = now_ms();
             db.execute("DELETE FROM refusal_v1 WHERE observed < ?1", [now - KEEP_MS])?;
+            // Older versions gave every reason one hour. Rebase only verified
+            // excessive-refusal holds on their original observation, including
+            // expired one-hour rows, before selecting the live set. Keep newer
+            // deadlines, identity and historical links intact on every restart.
+            db.execute(
+                "UPDATE refusal_v1
+                 SET until_ms=observed+?1, sample=json_set(sample,'$.until_ms',observed+?1)
+                 WHERE observed>?2 AND observed<=?3 AND until_ms<observed+?1
+                 AND json_valid(sample) AND json_extract(sample,'$.reason')='excessive_refusals'
+                 AND json_extract(sample,'$.observed_at_ms')=observed
+                 AND json_extract(sample,'$.until_ms')=until_ms",
+                params![DAY_MS, now - DAY_MS, now],
+            )?;
             let mut active = Active::default();
             {
                 let mut stmt = db.prepare(
@@ -328,16 +359,23 @@ impl Book {
             total: 0,
             samples: vec![],
             window_ms: WINDOW_MS,
+            excessive_refusals_window_ms: DAY_MS,
+            active_excessive_accounts: 0,
             as_of_ms: now,
             storage_degraded: self.degraded.load(std::sync::atomic::Ordering::Relaxed),
         };
         if self.enabled {
             let active = self.active.lock();
-            page.active_accounts = active
+            for hold in active
                 .accounts
                 .values()
                 .filter(|h| !h.remaining().is_zero())
-                .count();
+            {
+                page.active_accounts += 1;
+                if hold.reason == Reason::ExcessiveRefusals {
+                    page.active_excessive_accounts += 1;
+                }
+            }
             page.active_histories = active
                 .histories
                 .values()
