@@ -33,7 +33,7 @@ use llm_access_core::{
 };
 use llm_access_responses::usage::{extract_usage_from_bytes, UsageBreakdown};
 use llm_access_support::sse::SseDecoder;
-pub(super) use protected::is_grok;
+pub(super) use protected::{is_grok, PublicOutput};
 use serde_json::{json, Value};
 
 use super::{

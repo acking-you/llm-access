@@ -116,6 +116,18 @@ test("separate session matches, visible summaries and relay timing from signed o
   assert.equal(r.method, "从原生检查点恢复");
   assert.equal(r.publicSummary, "未收到公开摘要");
   assert.equal(r.textTime, "网关收到 · 397 ms");
+  const timing = recoveryInfo({ ...input, status: "waiting", stream_finished: true, transfer: {
+    ...input.transfer, relay_summary_ms: 0, relay_summary_chars: 16, relay_tool_ms: 1400,
+    sse_summary_ms: 3, sse_summary_chars: 16, sse_tool_ms: 1402,
+  } });
+  assert.deepEqual(timing.delivery.events.map(e => e.kind), ["公开摘要", "正文", "工具调用"]);
+  assert.equal(timing.delivery.events[0].received, "0 ms");
+  assert.equal(timing.delivery.events[0].sent, "3 ms");
+  assert.equal(timing.delivery.mismatch, false);
+  assert.equal(timing.toolTime, "网关收到 · 1,400 ms");
+  const missing = recoveryInfo({ ...input, transfer: { ...input.transfer, relay_summary_chars: 16, sse_summary_chars: 0 } });
+  assert.equal(missing.delivery.mismatch, true);
+  assert.equal(recoveryInfo({ ...input, receipt_verified: false }).delivery, null);
   const live = recoveryInfo({ ...input, session_ref: "bad/value", transfer: { ...input.transfer,
     first_summary_ms: 0, summary_source: "transcript", first_text_ms: 386, text_source: "display" } });
   assert.equal(live.publicSummary, "公开摘要 · 0 ms");

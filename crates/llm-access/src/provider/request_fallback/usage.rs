@@ -5,6 +5,7 @@ use llm_access_core::{
 };
 
 use super::*;
+use crate::provider::moderation_fallback;
 
 mod handoff;
 
@@ -14,6 +15,7 @@ pub(super) struct Outcome {
     streaming: bool,
     finished_at: Option<Instant>,
     first_output_ms: Option<i64>,
+    forwarded: moderation_fallback::PublicOutput,
     bytes_streamed: i64,
     compaction_failure: Option<CompactionFailure>,
     compatibility_failure: Option<(String, Option<String>)>,
@@ -66,6 +68,7 @@ impl Default for Outcome {
             streaming: false,
             finished_at: None,
             first_output_ms: None,
+            forwarded: Default::default(),
             bytes_streamed: 0,
             compaction_failure: None,
             compatibility_failure: None,
@@ -173,7 +176,14 @@ impl Completion {
     }
 
     fn count_bytes(&self, bytes: &[u8]) {
+        self.count_output(bytes, None);
+    }
+
+    fn count_output(&self, bytes: &[u8], forwarded: Option<moderation_fallback::PublicOutput>) {
         let mut outcome = self.store.outcome.lock();
+        if let Some(output) = forwarded {
+            outcome.forwarded = output;
+        }
         outcome.bytes_streamed = outcome
             .bytes_streamed
             .saturating_add(i64::try_from(bytes.len()).unwrap_or(i64::MAX));
@@ -226,6 +236,7 @@ impl Completion {
             let mut kiro_refusal = false;
             let mut failure = None;
             let mut output_observed = false;
+            let mut forwarded = moderation_fallback::PublicOutput::default();
             // Once native context overflow is known, buffer complete prelude
             // events so a split error cannot leak half its original frame.
             let mut normalize_prelude = false;
@@ -243,6 +254,7 @@ impl Completion {
                                 use llm_access_managed_protocol::server::{classify_sse_attempt, SsePreludeDecision};
                                 let value = serde_json::from_str::<Value>(&event.data).unwrap_or_default();
                                 self.observe_output(&value);
+                                forwarded.observe(event.event.as_deref(), &value);
                                 match classify_sse_attempt(&event, Default::default(), false) {
                                     SsePreludeDecision::Failure(status, message) => {
                                         // The Kiro relay embeds a terminal HTTP failure's
@@ -313,7 +325,7 @@ impl Completion {
                             self.finish(http_status, None);
                         }
                         if !outgoing.is_empty() {
-                            self.count_bytes(&outgoing);
+                            self.count_output(&outgoing, Some(forwarded));
                             yield Ok::<Bytes, axum::Error>(outgoing);
                         }
                     },
@@ -665,6 +677,21 @@ impl ChainStore {
             .find_map(|attempt| attempt["upstream_protocol"].as_str())
         {
             diagnostics["upstream_protocol"] = json!(last);
+        }
+        // Correlate only with the last, selected attempt. Never attribute
+        // the next provider's output to an abandoned Liftgate request.
+        if let Some(visit) = attempt_details
+            .last_mut()
+            .filter(|_| outcome.streaming)
+            .and_then(|last| last["routing_diagnostics_json"].get_mut("liftgate_recovery"))
+            .filter(|visit| {
+                visit["receipt_verified"] == true
+                    && visit["usage_id"] == self.root.request_usage_event_id
+                    && visit["stream_finished"] == true
+            })
+        {
+            outcome.forwarded.stamp(visit, true);
+            diagnostics["liftgate_recovery"] = visit.clone();
         }
         diagnostics["request_chain"] = json!({
             "chain_id": self.root.chain_id,

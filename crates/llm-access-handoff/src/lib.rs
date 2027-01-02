@@ -164,7 +164,10 @@ impl Link {
     pub fn receive(&self, bytes: &[u8], model: &str, protocol: &str) -> Option<Value> {
         let mut receipt =
             detail(bytes, self.data["id"].as_str()?, self.data["usage_id"].as_str()?)?;
-        if receipt["model"] != model
+        // Liftgate may run a Claude Code away recap on Haiku. An
+        // ordinary model mismatch must still invalidate the receipt.
+        let wire_model = receipt.get("recap_for_model").unwrap_or(&receipt["model"]);
+        if wire_model != model
             || receipt["protocol"] != protocol
             || ["source", "source_model", "source_usage_id", "requested_model"]
                 .iter()
@@ -248,6 +251,17 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
         return None;
     }
     let mut out = json!({"receipt_verified":true});
+    if let Some(value) = v.get("recap_for_model").filter(|value| !value.is_null()) {
+        let from = value.as_str()?;
+        if !safe_name(from)
+            || !from.starts_with("claude-")
+            || v["model"] != "claude-haiku-5-5"
+            || v["model"] == from
+        {
+            return None;
+        }
+        out["recap_for_model"] = value.clone();
+    }
     if let Some(reference) = v.get("session_ref").filter(|s| !s.is_null()) {
         let value = reference.as_str()?;
         if value.len() != 24
@@ -378,6 +392,7 @@ pub fn detail(bytes: &[u8], id: &str, usage: &str) -> Option<Value> {
             "reader_calls",
             "first_summary_ms",
             "first_text_ms",
+            "first_tool_ms",
             "reader_bytes",
             "reader_parts",
             "confirmed_parts",

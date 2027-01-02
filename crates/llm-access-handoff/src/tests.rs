@@ -291,6 +291,7 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
         ("reader_calls", json!(5)),
         ("first_summary_ms", json!(122)),
         ("first_text_ms", json!(810)),
+        ("first_tool_ms", json!(1200)),
         ("text_source", json!("display")),
         ("summary_source", json!("transcript")),
     ] {
@@ -309,6 +310,16 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
         assert_eq!(verified["sent_to_liftgate"], true);
         assert!(verified["transfer"]["submitted_ms"].is_null());
     }
+    let mut recap = v.clone();
+    recap["model"] = json!("claude-haiku-5-5");
+    assert!(parse(&recap).is_none());
+    recap["recap_for_model"] = json!(MODEL);
+    assert_eq!(parse(&recap).expect("bound recap")["model"], "claude-haiku-5-5");
+    recap["recap_for_model"] = json!("claude-sonnet-5-6");
+    assert!(parse(&recap).is_none());
+    recap["recap_for_model"] = json!(MODEL);
+    recap["model"] = json!("claude-sonnet-5-6");
+    assert!(parse(&recap).is_none());
     let mut late = v.clone();
     late["transfer"]["reuse"] = json!("expired_tool_results");
     assert_eq!(parse(&late).expect("late batch")["transfer"]["reuse"], "expired_tool_results");
@@ -353,6 +364,7 @@ async fn receipts_are_bounded_correlated_and_project_only_typed_metadata() {
         "reader_calls",
         "first_summary_ms",
         "first_text_ms",
+        "first_tool_ms",
         "text_source",
         "summary_source",
     ] {

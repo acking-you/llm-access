@@ -108,6 +108,34 @@ const peerMismatches = {
   ambiguous_turn: "多个等待中的会话同时匹配",
 };
 
+const measured = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const measure = (v: number) => v.toLocaleString("en-US") + " ms";
+
+function publicDelivery(t: JsonObject) {
+  // Only compare clocks with the same Liftgate attempt as their origin.
+  const parts = [
+    ["公开摘要", t.relay_summary_ms, t.sse_summary_ms],
+    ["正文", t.relay_text_ms, t.sse_text_ms],
+    ["工具调用", t.relay_tool_ms, t.sse_tool_ms],
+  ] as const;
+  const events = parts.flatMap(([kind, received, sent]) => {
+    if (!measured(received) && !measured(sent)) return [];
+    return [{
+      kind, at: measured(received) ? received : Number(sent),
+      received: measured(received) ? measure(received) : "",
+      sent: measured(sent) ? measure(sent) : "",
+    }];
+  }).sort((a, b) => a.at - b.at);
+  const received = t.relay_summary_chars;
+  const sent = t.sse_summary_chars;
+  const mismatch = measured(received) && measured(sent) && received !== sent;
+  const summary = mismatch ? '摘要长度不同，网关收到 ' + received.toLocaleString("en-US") + ' 字符，SSE 发出 ' + sent.toLocaleString("en-US") + ' 字符'
+    : measured(sent) && sent > 0 ? 'SSE 已发出公开摘要 ' + sent.toLocaleString("en-US") + ' 字符'
+    : measured(received) && received > 0 ? '网关已收到公开摘要 ' + received.toLocaleString("en-US") + ' 字符'
+    : received === 0 && events.length ? "本轮未收到公开摘要" : "";
+  return { events, summary, mismatch };
+}
+
 export function recoveryInfo(value: unknown) {
   const row = object(value);
   if (row.instance !== "claude-code" || typeof row.id !== "string" || !/^[a-f0-9]{32}$/.test(row.id)) return null;
@@ -138,7 +166,11 @@ export function recoveryInfo(value: unknown) {
   };
   const summaryTime = latency("公开摘要", transfer.first_summary_ms, transfer.relay_summary_ms);
   const textTime = latency(bodySource, transfer.first_text_ms, transfer.relay_text_ms);
-  const publicSummary = summaryTime || (method && row.status === "completed" ? "未收到公开摘要" : "—");
+  const toolTime = latency("工具调用", transfer.first_tool_ms, transfer.relay_tool_ms);
+  const delivery = verified ? publicDelivery(transfer) : null;
+  const publicSummary = summaryTime || (verified && method && (row.status === "completed" || transfer.relay_summary_chars === 0)
+    ? "未收到公开摘要" : row.stream_finished && verified ? "本轮未记录摘要时间" : "—");
+  const recapFrom = verified && row.model === "claude-haiku-5-5" ? label(row.recap_for_model) : "";
   const mismatch = !failed ? "" : verified && row.failure === "invalid_batch"
     ? named(peerMismatches, transfer.tool_match_failure, "")
     : !sent ? named(gatewayMismatches, row.tool_match_failure, "") : "";
@@ -162,7 +194,7 @@ export function recoveryInfo(value: unknown) {
   const count = row.restored_directory_echoes;
   const directoryEchoes = typeof count === "number" && Number.isInteger(count) && count > 0 && count <= 512 ? count : 0;
   return { id: row.id, usage, sourceId, detailPath, stage, via, failed, status, trigger, failure, mismatch, tone, source, target, trimCause, directoryEchoes,
-    beforePreparation, method, reuse, session, publicSummary, textTime, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
+    beforePreparation, method, reuse, session, publicSummary, textTime, toolTime, delivery, recapFrom, terminal, issue, sent, submitted, verified, confirmed, reading, imported, loading, fileState, cli, row, transfer };
 }
 
 // Attach a late sample only to its original verified pair. Do not mutate the

@@ -37,7 +37,8 @@ function SessionFacts({ data }: { data: Recovery }) {
       <Metric name="裁剪前历史一致">沿用原会话，少传 {amount(t.pruned_prefix_images)} 张旧图</Metric>}
     <Metric name="历史图片 / Reader 调用">{amount(t.archived_images)} / {amount(t.reader_calls)}</Metric>
     <Metric name="首段摘要">{data.publicSummary}</Metric>
-    <Metric name="首段正文">{data.textTime || "—"}</Metric>
+    <Metric name="首段正文">{data.textTime || (data.toolTime && data.row.stream_finished ? "本轮无正文" : "—")}</Metric>
+    {data.toolTime && <Metric name="首个工具调用">{data.toolTime}</Metric>}
   </>;
 }
 
@@ -144,6 +145,19 @@ function Panel({ snapshot, onOpenEvent }: { snapshot: Recovery; onOpenEvent: Ope
       {snapshot.imported && <span>{snapshot.loading}</span>}
     </div>
     <div className="lg-rc-hop"><span>{snapshot.source}</span><ArrowRight size={14} aria-hidden="true" /><span>{snapshot.target}</span></div>
+    {snapshot.recapFrom && <div className="lg-rc-context">会话回顾 · {snapshot.recapFrom} → {String(row.model)}</div>}
+    {snapshot.delivery && snapshot.delivery.events.length > 0 && <div className="lg-rc-delivery">
+      {snapshot.delivery.summary && <strong className={snapshot.delivery.mismatch ? "lg-rc-problem" : undefined}>
+        {snapshot.delivery.summary}
+      </strong>}
+      <div className="lg-rc-timing" aria-label="首段输出时间">
+        <span>首段输出</span><span>网关收到</span><span>SSE 发出</span>
+        {snapshot.delivery.events.map(part => <div key={part.kind}>
+          <strong>{part.kind}</strong><span>{part.received || "—"}</span><span>{part.sent || "—"}</span>
+        </div>)}
+      </div>
+      <span className="lg-rc-note">从 Liftgate 接收请求开始计时。SSE 发出表示交给响应流，客户端显示时间未知。横线表示缺少记录。</span>
+    </div>}
     {snapshot.directoryEchoes > 0 && <div className="lg-rc-context">已核对 {snapshot.directoryEchoes} 条 Bash 调用的原目录和完整参数，仅还原历史，未重新执行。</div>}
     {snapshot.trigger && <div className="lg-rc-context">{snapshot.trigger}
       {Number(transfer.input_limit) > 0 && <> · {size(transfer.normalized_bytes)} / {size(transfer.input_limit)}</>}

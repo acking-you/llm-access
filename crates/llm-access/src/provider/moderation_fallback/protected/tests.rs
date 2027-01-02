@@ -678,6 +678,14 @@ async fn liftgate_stream_times_record_visible_events_without_extra_requests() {
         output.observe(Some("response.reasoning_summary_text.delta"),&json!({"delta":"public"}));
         output.observe(Some("response.output_text.delta"),&json!({"delta":"body"}));
         assert!(output.summary.is_some() && output.text.is_some());
+        output.observe(None, &json!({"type":"content_block_start","content_block":{"type":"tool_use","input":{"secret":1}}}));
+        let mut sample = json!({"created_ms": now_millis()-1000, "receipt_verified": true, "transfer": {}});
+        output.stamp(&mut sample, false);
+        output.stamp(&mut sample, true);
+        assert!(sample["transfer"]["relay_tool_ms"].is_number());
+        assert_eq!(sample["transfer"]["relay_tool_ms"], sample["transfer"]["sse_tool_ms"]);
+        assert_eq!(sample["transfer"]["sse_summary_chars"], 7);
+        assert!(!sample.to_string().contains("secret"));
     }).await;
 }
 

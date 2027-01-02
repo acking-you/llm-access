@@ -13,31 +13,88 @@ pub(super) struct NoRetry;
 /// Streaming receipts precede the model output. Observe the first public
 /// deltas at this relay without storing text or issuing a second LG request.
 #[derive(Default, Clone, Copy)]
-pub(super) struct PublicOutput {
+pub(in crate::provider) struct PublicOutput {
     summary: Option<i64>,
     text: Option<i64>,
+    tool: Option<i64>,
+    summary_chars: u64,
 }
 
 impl PublicOutput {
-    pub(super) fn observe(&mut self, event: Option<&str>, data: &Value) {
-        if self.summary.is_some() && self.text.is_some() {
-            return;
-        }
+    pub(in crate::provider) fn observe(&mut self, event: Option<&str>, data: &Value) {
+        let kind = data.get("type").and_then(Value::as_str).or(event);
         let delta = &data["delta"];
-        let (slot, content) = match event {
-            Some("response.reasoning_summary_text.delta") => (&mut self.summary, delta),
-            Some("response.output_text.delta") => (&mut self.text, delta),
+        match kind {
+            Some("response.reasoning_summary_text.delta") => self.observe_summary(delta),
+            Some("response.output_text.delta") => self.observe_text(delta),
             Some("content_block_delta") if delta["type"] == "thinking_delta" => {
-                (&mut self.summary, &delta["thinking"])
+                self.observe_summary(&delta["thinking"])
             },
             Some("content_block_delta") if delta["type"] == "text_delta" => {
-                (&mut self.text, &delta["text"])
+                self.observe_text(&delta["text"])
             },
-            _ => return,
-        };
-        if slot.is_none() && content.as_str().is_some_and(|s| !s.trim().is_empty()) {
-            *slot = Some(now_millis());
+            Some("content_block_start") => {
+                let block = &data["content_block"];
+                match block["type"].as_str() {
+                    Some("tool_use") => {
+                        self.tool.get_or_insert_with(now_millis);
+                    },
+                    Some("thinking") => self.observe_summary(&block["thinking"]),
+                    Some("text") => self.observe_text(&block["text"]),
+                    _ => {},
+                }
+            },
+            Some("response.output_item.added")
+                if matches!(
+                    data["item"]["type"].as_str(),
+                    Some("function_call" | "custom_tool_call")
+                ) =>
+            {
+                self.tool.get_or_insert_with(now_millis);
+            },
+            _ => {},
         }
+    }
+
+    fn observe_summary(&mut self, value: &Value) {
+        if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+            if self.summary.is_none() && !text.trim().is_empty() {
+                self.summary = Some(now_millis());
+            }
+            self.summary_chars = self
+                .summary_chars
+                .saturating_add(text.chars().count() as u64);
+        }
+    }
+
+    fn observe_text(&mut self, value: &Value) {
+        if self.text.is_none() && value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+            self.text = Some(now_millis());
+        }
+    }
+
+    // Both observers use the same clock origin. A local SSE hand-off does
+    // not assert that a remote app rendered the event.
+    pub(in crate::provider) fn stamp(self, row: &mut Value, downstream: bool) {
+        if row["receipt_verified"] != true {
+            return;
+        }
+        let Some(started) = row["created_ms"].as_i64().filter(|ms| *ms > 0) else { return };
+        let Some(transfer) = row.get_mut("transfer").filter(|v| v.is_object()) else { return };
+        let [summary, text, tool, chars] = if downstream {
+            ["sse_summary_ms", "sse_text_ms", "sse_tool_ms", "sse_summary_chars"]
+        } else {
+            ["relay_summary_ms", "relay_text_ms", "relay_tool_ms", "relay_summary_chars"]
+        };
+        for (field, at) in [(summary, self.summary), (text, self.text), (tool, self.tool)] {
+            if let Some(ms) = at
+                .and_then(|v| v.checked_sub(started))
+                .filter(|ms| (0..=86_400_000).contains(ms))
+            {
+                transfer[field] = json!(ms);
+            }
+        }
+        transfer[chars] = json!(if self.summary.is_some() { self.summary_chars } else { 0 });
     }
 
     pub(super) fn save(self, meta: &mut ProviderUsageMetadata) {
@@ -48,22 +105,8 @@ impl PublicOutput {
         else {
             return;
         };
-        let Some(row) = root
-            .get_mut("liftgate_recovery")
-            .filter(|row| row["receipt_verified"] == true)
-        else {
-            return;
-        };
-        let Some(started) = row["created_ms"].as_i64().filter(|ms| *ms > 0) else { return };
-        let Some(transfer) = row.get_mut("transfer").filter(|v| v.is_object()) else { return };
-        for (field, at) in [("relay_summary_ms", self.summary), ("relay_text_ms", self.text)] {
-            if let Some(ms) = at
-                .and_then(|v| v.checked_sub(started))
-                .filter(|ms| (0..=86_400_000).contains(ms))
-            {
-                transfer[field] = json!(ms);
-            }
-        }
+        let Some(row) = root.get_mut("liftgate_recovery") else { return };
+        self.stamp(row, false);
         meta.routing_diagnostics_json = Some(root.to_string());
     }
 }
