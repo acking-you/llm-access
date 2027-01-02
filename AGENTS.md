@@ -22,14 +22,25 @@ Read [the Rust standard](docs/RUST.md) before touching Rust and follow
 - Put new subsystems in focused crates. Keep external input bounded, async
   operations cancellation-safe and fallible paths free of unchecked access.
 
-## Core tests
+## Production-first verification
 
-Extend representative tests for request translation, routing before the first
-byte, provider errors, moderation, secret handling, migrations, durable usage
-and console writes. Use fake peers. Preserve the Postgres integration suite.
-Use only an isolated `TEST_POSTGRES_URL`. Report any skipped database checks.
+- For authorized changes, make the fix in source, build the affected
+  artifacts and switch the live service directly. Prioritize loss containment.
+  Use real production traffic, the active revision, health endpoints and
+  live Usage records as the acceptance criteria.
+- Check the target and artifact integrity and keep a rollback copy. Roll back
+  the affected component promptly on regressions or failed account safeguards.
+- Do not wait for a simulator, staging or full CI to deliver a live fix.
+  Report the observation window, sample size and uncovered cases. A build or
+  simulated response alone cannot verify production behavior.
+- Never replay customer payloads or send paid probes without permission.
+  Keep destructive tests and fixtures off production. Use an isolated
+  TEST_POSTGRES_URL for database tests.
+- Maintain regression coverage for tool round trips, routing before the first
+  byte, provider failures, moderation, secrets, durable Usage and console
+  writes. Report deferred checks.
 
-## Verification
+## Build discipline
 
 - Run from this repository root. Check processes and free space before every
   build. On the shared Mac use [huacnlee/cargo](https://github.com/huacnlee/cargo)
@@ -39,14 +50,14 @@ Use only an isolated `TEST_POSTGRES_URL`. Report any skipped database checks.
   before invoking the fork directly.
 - List edited Rust files. Run the pinned nightly rustfmt only on those files,
   with child traversal disabled. Never use `cargo fmt` or a broad formatter.
-- Test affected crates and callers. Run locked first-party Clippy with
+- For development checks, run locked first-party Clippy with
   `--all-targets --no-deps -- -D warnings`. Shared contracts or build inputs
-  require the full workspace. Run the [console checks](docs/development.md#console)
-  for UI changes.
+  warrant full workspace coverage. Inspect the deployed UI on desktop and
+  narrow screens. See [console checks](docs/development.md#console).
 
 ## Integration and release
 
-- Run local checks before publishing. Review the exact diff for
+- Review the exact diff for
   correctness, security, provider and HTTP compatibility, failure behavior
   and coverage. Resolve findings before publication.
 - Fetch `origin/main` and check for divergence. Push only with authorization.

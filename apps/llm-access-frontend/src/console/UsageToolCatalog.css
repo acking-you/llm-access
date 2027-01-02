@@ -1,0 +1,35 @@
+.usage-original-tools {
+  --tool-line: 1px solid var(--border);
+  min-width: 0;
+  border: var(--tool-line);
+  border-radius: var(--r-field);
+  background: var(--card);
+  font-size: 12px;
+  color: var(--muted-foreground);
+  container-type: inline-size;
+}
+.usage-original-tools summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--foreground); padding: 10px 12px; }
+.usage-original-tools summary span, .usage-original-tools summary strong { display: inline-block; margin-left: 12px; font-weight: 500; }
+.usage-original-tools summary b, .usage-original-tools summary span { color: var(--primary); }
+.usage-original-tools > p { padding: 0 12px 9px; }
+.usage-tools-select { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; padding: 2px 10px 10px; }
+.usage-tools-select :is(button, input) {
+  border: var(--tool-line); border-radius: var(--r-field); background: transparent;
+  padding: 4px 8px; min-height: 29px; color: var(--foreground); font: inherit;
+}
+.usage-tools-select button { cursor: pointer; }
+.usage-tools-select button[aria-pressed="true"] { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); border-color: var(--primary); }
+.usage-tools-select input { margin-inline-start: auto; min-width: 0; flex: 1 1 130px; max-width: 220px; }
+.usage-original-tools ol { list-style: none; margin: 0; padding: 0; max-height: 360px; overflow: auto; overscroll-behavior: contain; }
+.usage-original-tools li {
+  display: grid; grid-template-columns: 3ch minmax(0,1fr) 116px minmax(0,1fr); align-items: baseline;
+  padding: 8px 11px; gap: 3px 10px; border-top: var(--tool-line); font-variant-numeric: tabular-nums;
+}
+.usage-original-tools li code { color: var(--foreground); padding: 0; font-size: 12px; background: transparent; white-space: normal; overflow-wrap: anywhere; }
+.usage-original-tools li[data-action="mcp"] span:nth-child(3) { color: var(--primary); }
+.usage-original-tools summary strong, .usage-original-tools li[data-action="invalid"] :is(span,code):nth-child(n+3) { color: var(--destructive); }
+@container (max-width: 490px) {
+  .usage-original-tools li { grid-template-columns: 3ch minmax(0,1fr) auto; }
+  .usage-original-tools li code:last-child:not(:empty) { grid-column: 2 / -1; color: var(--muted-foreground); }
+  .usage-tools-select input { max-width: 100%; }
+}

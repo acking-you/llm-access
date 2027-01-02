@@ -310,19 +310,58 @@ export function catalogDiscovery(diagnostics: JsonObject) {
   }));
 }
 
+/** A copied decision must never hide a physical send or the final outcome. */
+function noKiroSend(diagnostics: JsonObject): boolean {
+  const attempts = diagnostics.protocol_attempts;
+  return object(diagnostics.request_chain).record_kind !== "request"
+    && !diagnostics.upstream_protocol && !diagnostics.protocol_attempts_omitted
+    && (attempts == null || (Array.isArray(attempts) && !attempts.length))
+    && !(Array.isArray(diagnostics.kiro_refusals) && diagnostics.kiro_refusals.some(row => object(row).upstream_refused === true));
+}
+
+export function kiroHistorySkip(diagnostics: JsonObject): boolean {
+  const guard = object(diagnostics.kiro_refusal_guard);
+  return guard.action === "history_skip" && guard.sent === false && noKiroSend(diagnostics);
+}
+
+const toolPolicyReasons = new Map([
+  ["reserved", "工具名保留或不符合声明规范"], ["declarations", "无法确认全部工具的声明或来源"],
+  ["pinned", "无法保留客户端指定的工具"], ["schema", "无法保持原参数约束"],
+  ["collision", "存在工具名或参数名冲突"], ["history", "历史调用与本轮工具声明不一致"],
+  ["budget", "工具目录超过安全处理上限"], ["ambiguous", "存在多种不同的映射方式"],
+]);
+
+export function kiroToolPolicy(diagnostics: JsonObject) {
+  const rule = object(diagnostics.kiro_tool_policy);
+  if (rule.version !== 1 || object(diagnostics.request_chain).record_kind === "request") return;
+  if (rule.action === "skip" && rule.sent === false && noKiroSend(diagnostics)) {
+    const reason = typeof rule.reason === "string" ? toolPolicyReasons.get(rule.reason) : "";
+    return { skipped: true as const, reason: reason || "无法完整转换工具目录" };
+  }
+  if (rule.action !== "compiled") return;
+  const { declared, builtin, mcp, excluded, hosted, history_only } = rule;
+  const valid = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1024;
+  if (valid(declared) && valid(builtin) && valid(mcp) && valid(excluded) && valid(hosted) && hosted <= 1 &&
+    valid(history_only) && declared === builtin + mcp + excluded + hosted && declared + history_only <= 1024) {
+    return { skipped: false as const, declared, builtin, mcp, excluded, hosted, history: history_only };
+  }
+}
+
 /** A catalog choice precedes scheduling. Only protocol_attempts proves a send. */
 export function nativeCatalogDecision(diagnostics: JsonObject) {
   const raw = object(diagnostics.kiro_catalog_discovery);
   const size = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : 0;
   const candidates = size(raw.candidates);
   if (!candidates || typeof raw.model !== "string") return null;
+  const listed = typeof raw.listed === "number" && Number.isSafeInteger(raw.listed)
+    && raw.listed >= 0 && raw.listed <= candidates ? raw.listed : null;
   const missing = size(raw.not_listed);
   const secondary = object(raw.substitute);
   const pending = size(raw.unconfirmed) + size(raw.busy);
   const cause = pending ? "已核实的目录中未找到原型号" : "原型号未列出";
   const target = secondary.reason === (pending ? "no_verified_match" : "not_listed")
     && typeof secondary.model === "string" && !raw.native_model
-    && !size(raw.listed) && !size(raw.restricted) && !size(raw.cooldown)
+    && listed === 0 && !size(raw.restricted) && !size(raw.cooldown)
     && missing > 0 && missing + size(raw.no_credit) + pending === candidates
     && size(secondary.accounts) > 0 && size(secondary.accounts) <= missing ? secondary.model : "";
   const selected = target || (typeof raw.native_model === "string" ? raw.native_model : "");
@@ -332,7 +371,9 @@ export function nativeCatalogDecision(diagnostics: JsonObject) {
   ].filter(([, v]) => v !== 0).map(([name, count]) => `${name} ${count}`);
   const requested = typeof diagnostics.requested_model === "string" ? diagnostics.requested_model : raw.model;
   return {
-    candidates, requested, selected, cause, substitute: Boolean(target), accounts: size(secondary.accounts),
-    listed: size(raw.listed), reasons: messages.join(" · "), missing,
+    candidates, requested, checked: raw.model, selected, cause, substitute: Boolean(target),
+    accounts: target ? size(secondary.accounts) : 0,
+    listed,
+    reasons: messages.join(" · "), missing,
   };
 }

@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { formatBytes, formatTime, type JsonObject } from "./model";
 import { harnesses, harnessIds, harnessScope, pageToolMappings, readHarness, unknownSources, type HarnessInfo, type HarnessScope } from "./usage-harness";
 import { UsageRewrite } from "./UsageRewrite";
+import { UsageToolCatalog } from "./UsageToolCatalog";
 import "./UsageHarness.css";
 
 function HarnessMark({ info }: { info: HarnessInfo }) {
@@ -28,8 +29,14 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
   return (
     <section className="harness-tools" aria-label="Kiro 工具映射">
       <div className="harness-tools-title">
-        <strong>Kiro 工具映射</strong>
-        <span>已映射 <b>{plan.mapped} / {plan.total}</b></span>
+        <strong>{plan.claude ? "Claude 主池工具映射" : "Kiro 工具映射"}</strong>
+        {plan.claude ? <>
+          <span>声明 <b>{plan.total}</b></span>
+          <span>内置 <b>{plan.mapped}</b></span>
+          <span>客户端 MCP <b>{plan.claude.mcp}</b></span>
+          {plan.claude.hosted > 0 && <span>托管搜索 <b>{plan.claude.hosted}</b></span>}
+          {plan.claude.excluded > 0 && <span>移除 <b>{plan.claude.excluded}</b></span>}
+        </> : <span>已映射 <b>{plan.mapped} / {plan.total}</b></span>}
         {plan.custom && <span>自定义 <b>{plan.custom}</b> 个</span>}
         <span>已还原 <b>{plan.restored}</b> 次调用</span>
       </div>
@@ -51,7 +58,13 @@ function ToolBindings({ info }: { info: HarnessInfo }) {
         自定义调用已校验 {plan.customRestored} 次，执行交由客户端确认。
         {plan.clientSearch && <span>客户端 web_search 使用独立别名，返回时还原名称。</span>}
       </div>}
-      {!plan.custom && plan.total > plan.mapped && <div className="harness-tools-retained">
+      {plan.claude && <div className="harness-tools-retained">
+        {plan.claude.mcp > 0 && <span>MCP 已还原 {plan.claude.mcpRestored} 次调用，交由客户端授权执行。</span>}
+        {plan.claude.panel > 0 && <span>已移除 {plan.claude.panel} 个界面开关。</span>}
+        {plan.claude.duplicate > 0 && <span>已移除 {plan.claude.duplicate} 个重复的工具发现入口。</span>}
+        {plan.claude.historyOnly > 0 && <span>另有 {plan.claude.historyOnly} 个工具仅供历史引用，不能再次调用。</span>}
+      </div>}
+      {!plan.claude && !plan.custom && plan.total > plan.mapped && <div className="harness-tools-retained">
         保留原样 {plan.total - plan.mapped} 个{plan.skipped.length > 0 && " · " + plan.skipped.join(" · ")}
       </div>}
       {plan.mapped > 0 && <div>左侧为客户端声明，右侧为 Kiro 请求名。回包反向还原，执行仍需客户端授权。</div>}
@@ -107,6 +120,7 @@ export function UsageHarnessDetail({ diagnostics, detail, onScope }: {
           <ListFilter size={14} aria-hidden />筛选同类请求
         </button>}
       </div>}
+      <UsageToolCatalog diagnostics={diagnostics} detail={detail} count={info.tools} key={String(detail.id ?? "")} />
       <ToolBindings info={info} />
       <UsageRewrite info={info} detail={detail} />
     </section>
@@ -215,7 +229,11 @@ export function UsageHarnessBar(props: Props) {
             ? <img src={`/harness/${harnesses[group.id].mark}.svg`} alt="" width={16} height={16} />
             : <CircleHelp size={16} aria-hidden />}
             {harnesses[group.id].label} · {group.requests} 条</strong>
-          <span>映射声明 {group.mapped} / {group.total}{group.custom && ` · 自定义 ${group.custom}`}</span>
+          <span>声明 {group.total} · 内置 {group.mapped}
+            {group.mcp != null && ` · MCP ${group.mcp}`}
+            {!!group.hosted && ` · 托管 ${group.hosted}`}
+            {!!group.excluded && ` · 移除 ${group.excluded}`}
+            {!!group.custom && ` · 旧版自定义 ${group.custom}`}</span>
           <span>还原调用 {group.restored} 次</span>
           {group.failures > 0 && <b>还原异常 {group.failures} 条</b>}
           {group.example && <button type="button" className="ghost" onClick={() => props.onExample(group.example)}>

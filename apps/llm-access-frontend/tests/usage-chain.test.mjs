@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { catalogSources, catalogDiscovery, kiroSwitchPlan, nativeCatalogDecision } from "../src/console/usage-chain.ts";
+import { catalogSources, catalogDiscovery, kiroHistorySkip, kiroSwitchPlan, kiroToolPolicy, nativeCatalogDecision } from "../src/console/usage-chain.ts";
+
+test("主池工具跳过只作用于本层，不能掩盖后续真实推理或暴露错误文本", () => {
+  const skip = { version: 1, action: "skip", reason: "history", sent: false, declared: 3 };
+  const row = {kiro_tool_policy:skip,protocol_attempts:[]};
+  assert.deepEqual(kiroToolPolicy(row), { skipped:true,reason:"历史调用与本轮工具声明不一致" });
+  assert.equal(kiroHistorySkip(row), false);
+  assert.equal(kiroToolPolicy({...row, protocol_attempts:[{status_code:200}]}), undefined);
+  assert.equal(kiroToolPolicy({...row, request_chain:{record_kind:"request"}}), undefined);
+  assert.equal(kiroToolPolicy({...row,kiro_tool_policy:{...skip,sent:true}}), undefined);
+  assert.doesNotMatch(kiroToolPolicy({kiro_tool_policy:{...skip,reason:"private-text"}}).reason,/private-text/);
+  const plan={version:1,action:"compiled",declared:6,builtin:2,mcp:2,hosted:1,excluded:1,history_only:2};
+  assert.deepEqual(kiroToolPolicy({kiro_tool_policy:plan}), {skipped:false,declared:6,builtin:2,mcp:2,hosted:1,excluded:1,history:2});
+  for(const edit of [{mcp:3},{hosted:-1},{history_only:1024},{excluded:null}]) {
+    assert.equal(kiroToolPolicy({kiro_tool_policy:{...plan,...edit}}), undefined);
+  }
+});
 
 test("目录来源只汇总同一轮的候选，不推算历史空值，不混淆目录命中与推理可用", () => {
   const row = {candidates: 250, live: 9, from_valkey: 125, from_postgres: 114, unknown: 1, runtime_ready: 240, refresh_due: 2};
@@ -192,6 +208,32 @@ test("Grok 402 的本地跳过、内部检查和真实上游请求分别标明",
   assert.doesNotMatch(label({ managed_service_contacted: true, retry_after_seconds: -1 }), /秒/);
   assert.doesNotMatch(label({ retry_after_seconds: 60 }), /内部服务|网关直接|复查/);
   assert.match(label({ state: "exhausted", sent_to_upstream: true }), /上游返回 HTTP 402/);
+});
+
+test("a history skip can coexist with model matches, without proving a new refusal or a send", () => {
+  const guard = { action: "history_skip", sent: false };
+  const catalog = { model: "claude-opus-5.6", candidates: 200, listed: 0, not_listed: 199, busy: 1,
+    substitute: { model: "claude-opus-5.5", reason: "no_verified_match", accounts: 84 } };
+  const layer = { kiro_refusal_guard: guard, kiro_catalog_discovery: catalog, protocol_attempts: [] };
+  const choice = nativeCatalogDecision(layer);
+  assert.equal(kiroHistorySkip(layer), true);
+  assert.equal(choice.accounts, 84);
+  assert.equal(choice.listed, 0);
+  assert.equal(choice.checked, catalog.model);
+  assert.equal(kiroHistorySkip({ kiro_refusal_guard: guard }), true);
+  for (const fields of [
+    { kiro_refusal_guard: { ...guard, sent: true } }, { kiro_refusal_guard: { action: "history_skip" } },
+    { kiro_refusal_guard: { ...guard, action: "account_cooldown" } },
+    { request_chain: { record_kind: "request", attempts: [layer] } },
+    { upstream_protocol: "kiro_responses" }, { protocol_attempts_omitted: 1 },
+    { protocol_attempts: [{ scope: "inference" }] }, { kiro_refusals: [{ upstream_refused: true }] },
+  ]) assert.equal(kiroHistorySkip({ ...layer, ...fields }), false);
+  for (const listed of [undefined, null, "0", -1, 201]) {
+    const legacy = nativeCatalogDecision({ kiro_catalog_discovery: { ...catalog, listed } });
+    assert.equal(legacy.listed, null);
+    assert.equal(legacy.substitute, false);
+    assert.equal(legacy.accounts, 0);
+  }
 });
 
 test("pool substitution distinguishes missing, unverified, restricted and cooldown; legacy misses stay uncertain", () => {

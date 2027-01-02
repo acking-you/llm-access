@@ -5,6 +5,28 @@ import { harnessIds, harnessScope, originalSlot, pageToolMappings, readHarness, 
 
 const signature = "0123456789abcdef01234567";
 
+test("Claude 主池分别展示内置映射、客户端 MCP 和移除项，保持未知身份和旧版含义", () => {
+  const gate = {source:"system",blocked:false,kiro_mapping:"custom",kiro_custom:19};
+  const plan = {version:2,policy:"claude_builtin_mcp",declared:20,mapped:1,restored:2,hosted:0,
+    mcp:18,mcp_restored:4,excluded:1,history_only:1,excluded_reasons:{panel:1},
+    bindings:[{source:"Read",target:"read_file",arguments:[["file_path","path"]]}], secret:"private-data"};
+  const get = (edit = {}) => readHarness({harness:{id:"unknown",signature,tool_count:20,
+    unknown_policy:gate,kiro_tools:{...plan,...edit}}});
+  const info=get();
+  assert.equal(info.id,"unknown");
+  assert.equal(info.compatible,true);
+  assert.equal(info.decision.label,"工具目录已校验");
+  assert.equal(info.native.restored,6);
+  assert.equal(info.native.custom,undefined);
+  assert.deepEqual(info.native.claude,{mcp:18,mcpRestored:4,hosted:0,excluded:1,historyOnly:1,panel:1,duplicate:0});
+  const group=pageToolMappings([{info,eventId:"first"},{info,eventId:"second"}]).groups[0];
+  assert.equal(group.mcp,36);
+  assert.equal(group.excluded,2);
+  assert.doesNotMatch(JSON.stringify(info),/private-data/);
+  for(const edit of [{mcp:0},{excluded:0},{policy:"unknown"},{mcp_restored:-1},{custom:19},{history_only:1024},
+    {excluded_reasons:{unknown:1}},{hosted:1,mcp:17}]) assert.equal(get(edit).native,undefined);
+});
+
 test("tool receipts render reviewed aliases and counts only, without guessing old records", () => {
   const plan = {version: 1, declared: 5, mapped: 1, restored: 2,
     bindings: [{source:"Write",target:"fs_write",arguments:[["file_path","path"],["content","text"]],history:4,restored:2}],

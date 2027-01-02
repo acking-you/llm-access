@@ -1,5 +1,5 @@
 import { asArray, asObject, text, type JsonObject } from "./model";
-import { requestChainAttempts, usageDiagnostics } from "./usage-chain";
+import { kiroHistorySkip, requestChainAttempts, usageDiagnostics } from "./usage-chain";
 
 export type RefusalHold = { reason: string; until_ms: number; usage_id?: string | null };
 export type RefusalSample = RefusalHold & {
@@ -35,7 +35,7 @@ export function refusalBadge(row: JsonObject) {
   for (const part of requestChainAttempts(row) ?? [row]) {
     const di = usageDiagnostics(part);
     const guard = asObject(di.kiro_refusal_guard);
-    if (guard.action === "history_skip") return "已拒历史 · 跳过 Kiro";
+    if (kiroHistorySkip(di)) return "历史保护 · 跳过 Kiro";
     if (guard.action === "account_cooldown") return labelFor(asObject(guard.sample).reason) + " · 整号冷却";
     if (asArray(di.kiro_refusals).some(r => asObject(r).upstream_refused === true)) return "Kiro 上游拒答";
   }

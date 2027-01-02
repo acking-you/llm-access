@@ -34,17 +34,23 @@ export function AccountTimeline({ diagnostics }: { diagnostics: JsonObject }) {
   if (!choice && !rows.length && !checks.length && !skipped.length && !selection.candidates) return diagnostics.chain_synthetic
     ? <p className="console-muted">补录记录没有保留候选账号和能力检查结果。</p> : null;
   return <>
-    {choice && <section className="usage-catalog" aria-label="Kiro 型号选择">
+    {choice && <section className="usage-catalog usage-model-coverage" aria-label="Kiro 型号选择">
       <header>
-        <strong>{choice.substitute ? "Kiro 池内换型号" : choice.selected ? "原型号优先" : "未找到可用原型号"}</strong>
-        <span>原型号可选 <b>{choice.listed} / {choice.candidates}</b></span>
+        <strong>型号预查 · {choice.candidates} 个候选账号</strong>
+        <a href="/console/kiro/claude-access">查看当前 Claude 权限 ↗</a>
       </header>
-      <div className="usage-catalog-labels">
-        <b className="mono">{choice.requested}</b>
-        {choice.substitute && <b className="mono">→ {choice.selected}</b>}
+      {choice.substitute && <div className="usage-model-option is-alternative">
+        <span>备选型号</span>
+        <b className="mono">{choice.selected}</b>
+        <strong>{choice.accounts} 个账号支持</strong>
+      </div>}
+      <div className="usage-model-option">
+        <span>请求型号</span>
+        <b className="mono" title={choice.checked === choice.requested ? undefined : "目录型号 " + choice.checked}>{choice.requested}</b>
+        <strong>{choice.listed === null ? "未记录匹配数" : choice.listed ? choice.listed + " 个账号匹配" : "预查未匹配"}</strong>
+        {choice.reasons && <span className="usage-model-breakdown">{choice.reasons}</span>}
       </div>
-      {choice.reasons && <div>{choice.reasons}</div>}
-      {choice.substitute && <small>{choice.cause}。{choice.accounts} 个候选账号支持所选 Opus，调度时再检查限额。原型号恢复后优先使用。</small>}
+      <small>仅统计本次请求预查到的型号支持情况。实际调用还需通过调度和限额检查。</small>
     </section>}
     <UsageCatalog value={selection} title="本次选路目录" />
     {skipped.length > 0 && <details>

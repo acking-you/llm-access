@@ -357,6 +357,16 @@ can report `catalog_hint=openclaw_sessions`. An intermediary may forward
 the same tools. This evidence leaves the caller unknown and cannot select
 a system template.
 
+The separate private field kiro_tool_catalog records client names and
+actual mapping decisions once per eligible Kiro request. Each row stores
+the client name, action and target name or a static failure code. The index
+caps each name at 512 bytes, each name column at 24 KiB and the catalog at
+1,024 entries. Invalid and credential-like names may be hidden. Partial lists
+retain the total. The index excludes schemas, descriptions, argument values,
+results and prompts. A per-declaration failure includes a one-based position.
+An uncompiled row has no confirmed mapping. On older records the console can
+read names from an already loaded client body without inferring a mapping.
+
 The classifier inspects at most 1,024 tools, with a 2 MiB traversal
 budget for declarations and a 512 KiB budget for instruction processing.
 An opaque signature groups requests with the same tool names, custom-tool

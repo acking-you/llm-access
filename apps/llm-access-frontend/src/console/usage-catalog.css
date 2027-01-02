@@ -29,3 +29,30 @@
 .usage-catalog [data-tier=unknown] { background: var(--warning); }
 .usage-catalog [data-tier=skip] { background: var(--muted-foreground); }
 .usage-catalog small { font-size: 11px; line-height: 1.5; }
+.usage-model-coverage { gap: 0; padding-block: 10px; }
+.usage-model-coverage > header { flex-wrap: wrap; padding-bottom: 8px; }
+.usage-model-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  align-items: baseline;
+  padding-block: 9px;
+  border-top: 1px solid var(--border);
+}
+.usage-model-option .mono { overflow-wrap: anywhere; }
+.usage-model-option.is-alternative strong { color: var(--primary); font-size: 14px; }
+.usage-model-breakdown { grid-column: 2 / -1; }
+.usage-history-skip {
+  display: grid;
+  gap: 5px;
+  margin-block: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.usage-history-links { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; }
+@media (max-width: 600px) {
+  .usage-model-option { grid-template-columns: minmax(0, 1fr) auto; }
+  .usage-model-option .mono { grid-row: 2; grid-column: 1 / -1; }
+  .usage-model-breakdown { grid-column: 1 / -1; }
+}

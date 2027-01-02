@@ -34,7 +34,7 @@ import { gatewayApi, inventoryProviders, isInventoryProvider, type ArchiveScan, 
 import { moderationFallback } from "../usage-fallback";
 import { cursorUsageTokens } from "../usage-tokens";
 import { isKiroStallWarning, kiroRetrySummary } from "../usage-retry";
-import { kiroSwitchPlan, nativeCatalogDecision, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
+import { kiroHistorySkip, kiroSwitchPlan, kiroToolPolicy, nativeCatalogDecision, originalUsageId, requestChainRole, usagePermalink, usageRequestedModel } from "../usage-chain";
 import { UsageAccountAttempts } from "../UsageAccountAttempts";
 import { refusalBadge } from "../kiro-refusals";
 import { UsageModelDecision, UsageRequestChainDetail } from "../UsageRequestChainDetail";
@@ -993,8 +993,8 @@ function diagnosticBadges(row: JsonObject): UsageBadge[] {
 
   const catalog = nativeCatalogDecision(diagnostics);
   if (catalog?.substitute) badges.push({
-    label: "Kiro 池内换型号", tone: "info",
-    title: `${catalog.requested} → ${catalog.selected} · ${catalog.cause} · ${catalog.accounts} 个账号支持替代型号`,
+    label: "Kiro 备选型号", tone: "info",
+    title: `${catalog.accounts} 个账号支持 ${catalog.selected} · ${catalog.requested} 预查未匹配`,
   });
   const refusal = refusalBadge(row);
   if (refusal) badges.push({label: refusal, tone: "warning", title: "Kiro 回执和后续调度见请求详情"});
@@ -1646,7 +1646,9 @@ function UsageDetail(props: {
     );
   }
   const deniedHarness = detail.error_class === "unknown_harness_with_system";
-  const errorSummary = deniedHarness ? "" : bedrockErrorText(
+  const diagnostics = withNativeUsage(parseJsonObject(detail.routing_diagnostics_json), detail.liftgate_usage);
+  const localSkip = kiroHistorySkip(diagnostics) || kiroToolPolicy(diagnostics)?.skipped;
+  const errorSummary = deniedHarness ? "" : kiroHistorySkip(diagnostics) ? "网关命中拒答历史保护，已跳过 Kiro 推理。" : localSkip ? "工具无法安全转换，已跳过 Kiro 主池。" : bedrockErrorText(
     detail.error_message,
     text(detail.error_class, bedrockErrorText(detail.error_body)),
   );
@@ -1654,7 +1656,6 @@ function UsageDetail(props: {
     ? numberValue(detail.output_tokens) / (numberValue(detail.latency_ms) / 1_000)
     : 0;
   const stream = streamPresentation(detail);
-  const diagnostics = withNativeUsage(parseJsonObject(detail.routing_diagnostics_json), detail.liftgate_usage);
   const probe = asObject(diagnostics.local_ping);
   const localPing = probe.synthetic_response === true && probe.upstream_called === false;
   const inputTokens = numberValue(detail.input_uncached_tokens) + numberValue(detail.input_cached_tokens);
@@ -1763,7 +1764,7 @@ function UsageDetail(props: {
       {diagnostics.request_chain ? <UsageRequestChainDetail chain={asObject(diagnostics.request_chain)} event={detail} onOpenEvent={props.onOpenEvent} /> : fallback ? <UsageFallbackDetail fallback={fallback} eventId={text(detail.id, "")} onOpenEvent={props.onOpenEvent} /> : null}
       {errorSummary ? <div className="console-usage-error"><strong>{diagnostics.request_chain ? asObject(diagnostics.request_chain).record_kind === "request" ? "最终结果 · " : "当前尝试 · " : ""}{status ? `HTTP ${status}` : "请求异常"}</strong><span>{errorSummary}</span></div> : null}
 
-      {!localPing && !diagnostics.request_chain && (diagnostics.protocol_attempts || diagnostics.upstream_protocol || (diagnostics.client_protocol && detail.provider_type === "kiro" && !reviewAttempts.length && !safeguards.synthetic_response)) ?
+      {!localPing && !localSkip && !diagnostics.request_chain && (diagnostics.protocol_attempts || diagnostics.upstream_protocol || (diagnostics.client_protocol && detail.provider_type === "kiro" && !reviewAttempts.length && !safeguards.synthetic_response)) ?
         <DetailSection title="实际协议">
           {diagnostics.client_protocol ? <p className="console-muted">客户端入口 · {protocolName(diagnostics.client_protocol)}</p> : null}
           <UsageProtocolTimeline diagnostics={diagnostics} showMissing />
@@ -1777,7 +1778,7 @@ function UsageDetail(props: {
           { label: "Event ID", value: text(detail.id) },
           { label: "时间", value: formatTime(detail.created_at) },
           { label: "Key", value: `${text(detail.key_name)} · ${text(detail.key_id)}` },
-          { label: "账号", value: localPing ? "本地应答" : text(detail.account_name) },
+          { label: "账号", value: localPing ? "本地应答" : localSkip ? "跳过 Kiro 推理" : text(detail.account_name) },
           { label: "请求模型", value: model.requested || "—" },
           { label: "映射模型", value: localPing ? "未调用模型" : model.effective || model.requested || "—" },
           { label: "模型配置", value: model.profile || "—" },
@@ -1860,7 +1861,7 @@ function UsageDetail(props: {
         <span>请求在网关停止，没有模型调用或积分消耗。未保存请求正文。</span>
       </DetailSection> : <DetailSection title="Token、Credit 与特殊状态">
         <div className="console-token-grid">
-          {continuation ? <>
+          {localSkip ? <div><span>Kiro 推理</span><strong>未调用</strong></div> : continuation ? <>
             <div><span>计数来源</span><strong>{continuation.label}</strong></div>
             {continuation.kind !== "unknown" && <>
               <div><span>回复普通输入</span><strong>{compactNumber(continuation.input)}</strong></div>
@@ -2372,12 +2373,13 @@ export function UsagePage() {
                   const originalId = originalUsageId(row);
                   const selectedRow = text(selected?.id, "") === text(row.id, "");
                   const deniedHarness = row.error_class === "unknown_harness_with_system";
-                  const errorSummary = deniedHarness ? "" : bedrockErrorText(row.error_message, text(row.error_class, ""));
+                  const { info, diagnostics } = attribution[index];
+                  const localSkip = kiroHistorySkip(diagnostics) || kiroToolPolicy(diagnostics)?.skipped;
+                  const errorSummary = deniedHarness || localSkip ? "" : bedrockErrorText(row.error_message, text(row.error_class, ""));
                   const tps = numberValue(row.latency_ms) > 0 && numberValue(row.output_tokens) > 0 ? numberValue(row.output_tokens) / (numberValue(row.latency_ms) / 1_000) : 0;
                   const stream = streamPresentation(row);
                   const cacheTrace = dispatchTrace(row);
                   const cursorTokens = cursorUsageTokens(row);
-                  const { info, diagnostics } = attribution[index];
                   const continuation = !cursorTokens && continuationUsage(row, diagnostics);
                   return (
                     <tr key={text(row.id, String(index))} data-harness={info.id} data-live={text(row.live_state, "")} className={`clickable ${selectedRow ? "selected" : ""}`} tabIndex={0} onClick={() => void openDetail(row)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void openDetail(row); } }}>
@@ -2394,7 +2396,7 @@ export function UsagePage() {
                       <td data-label="Dispatch 缓存">{running ? <span>—</span> : cacheTrace ? <div className="usage-cache-path"><Pill tone={cacheTrace.tone}>{cacheTrace.terminalLabel}</Pill><strong title={cacheTrace.path}>{cacheTrace.path}</strong><span>{formatMicroseconds(cacheTrace.totalUs)}</span></div> : <span>无链路记录</span>}</td>
                       <td data-label="请求形态 / 结束"><div className="usage-stream-state"><Pill tone={stream.shapeTone}>{stream.shape}</Pill><Pill tone={stream.outcomeTone}>{stream.outcome}</Pill></div><span title={stream.evidence}>{stream.evidence}</span></td>
                       <td data-label="延迟" className="num">{running ? <span>等待结束</span> : <><div className="usage-latencies"><LatencyValue value={row.latency_ms} kind="total" label="整体" /><LatencyValue value={row.first_sse_write_ms} kind="first" label="出站首段 SSE" /><LatencyValue value={row.stream_finish_ms} kind="total" label="完成" /></div>{tps > 0 ? <span>{tps.toFixed(1)} t/s</span> : null}</>}</td>
-                      <td data-label="输入/缓存/输出" className="num">{running ? <span>等待回执</span> : deniedHarness ? <span>未调用模型</span> : continuation ? <>
+                      <td data-label="输入/缓存/输出" className="num">{running ? <span>等待回执</span> : deniedHarness ? <span>未调用模型</span> : localSkip ? <span>未调用 Kiro</span> : continuation ? <>
                         {continuation.kind !== "unknown" && <div className="usage-token-triplet">
                           <span title="回复普通输入"><i>I</i>{compactNumber(continuation.input)}</span>
                           <span title="回复缓存读取"><i>R</i>{compactNumber(continuation.read)}</span>
@@ -2403,7 +2405,7 @@ export function UsagePage() {
                         </div>}
                         <span>{continuation.label}</span>
                       </> : cursorTokens ? <><div className="usage-token-triplet"><span title="未缓存输入"><i>I</i>{cursorTokens.uncached === null ? "—" : compactNumber(cursorTokens.uncached)}</span><span title="缓存读取；— 表示未报告"><i>R</i>{cursorTokens.read === null ? "—" : compactNumber(cursorTokens.read)}</span><span title="缓存写入；— 表示未报告"><i>W</i>{cursorTokens.write === null ? "—" : compactNumber(cursorTokens.write)}</span><span title="输出"><i>O</i>{cursorTokens.output === null ? "—" : compactNumber(cursorTokens.output)}</span></div><span>{cursorTokens.source}</span></> : <div className="usage-token-triplet"><span><i>I</i>{compactNumber(row.input_uncached_tokens)}</span><span><i>C</i>{compactNumber(row.input_cached_tokens)}</span><span><i>O</i>{compactNumber(row.output_tokens)}</span></div>}</td>
-                      <td data-label="计费 / 积分" className="num">{running ? <span>—</span> : deniedHarness ? <span>未计费</span> : <>
+                      <td data-label="计费 / 积分" className="num">{running ? <span>—</span> : deniedHarness ? <span>未计费</span> : localSkip ? <span>无推理用量</span> : <>
                         <strong className="tabular">{continuation ? continuation.kind === "shared" ? "已合并计量" : "—" : cursorTokens && !cursorTokens.complete ? "计数不完整" : `${compactNumber(row.billable_tokens)} billable`}</strong>
                         <span className={boolValue(row.credit_usage_missing) ? "usage-missing" : undefined}>{typeof row.credit_usage === "number" ? `${row.credit_usage.toFixed(4)} credits` : "credit —"}{boolValue(row.credit_usage_missing) ? " · missing" : ""}</span>
                       </>}</td>

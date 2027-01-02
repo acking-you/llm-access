@@ -7,6 +7,8 @@ const ping = "llm-usage-c489400a-a6ce-4b45-8cc7-8b79143517ef";
 const exact = "llm-usage-32c156d2-59f1-4b1f-aba4-8b79143517ef";
 const usage = "llm-usage-8b002a00-4748-409b-86b9-be7741e3fa21";
 const local = "llm-usage-319ab4d7-febe-4648-a142-a40aca773333";
+const protectedHistory = "llm-usage-12b207a5-30ec-40ef-bd35-25509b9dd352";
+const toolSkipped = "llm-usage-12b207a5-30ec-40ef-bd35-25509b9dd353";
 const sol = "llm-usage-974cb308-0569-4b51-af9d-2daef8c229fd";
 const source = "llm-usage-f55457bf-d5a7-4856-a035-15f96f15d41d";
 
@@ -51,6 +53,7 @@ export function recoveryFixture() {
         const actual = "claude-opus-5.5";
         const decision = {
           requested_model: original, effective_model: actual,
+          kiro_tool_policy:{version:1,action:"compiled",declared:20,builtin:2,mcp:17,hosted:0,excluded:1,history_only:2},
           kiro_catalog_discovery: { model: "claude-fable-5.1", native_model: null, candidates: 250, listed: 0, not_listed: 250,
             checks: [], substitute: { model: actual, accounts: 121, reason: "not_listed" } },
           kiro_cache_routing: {
@@ -64,11 +67,50 @@ export function recoveryFixture() {
         };
         return { id: local, provider_type: "kiro", key_name: "研发环境", status_code: 200, model: original, mapped_model: actual,
           request_method: "POST", request_url: "/v1/messages", account_name: "claude-demo", input_tokens: 2167, output_tokens: 35,
-          routing_diagnostics_json: JSON.stringify({ ...decision, client_protocol: "anthropic_messages", request_chain: {
+          routing_diagnostics_json: JSON.stringify({ ...decision, client_protocol: "anthropic_messages",
+            harness: { id:"claude-code",tool_count:20,kiro_tools:{version:2,policy:"claude_builtin_mcp",declared:20,mapped:2,mcp:17,
+              excluded:1,history_only:2,hosted:0,restored:1,mcp_restored:3,excluded_reasons:{panel:1},
+              bindings:[{source:"Read",target:"read_file",arguments:[["file_path","path"]],restored:1},
+                {source:"Write",target:"fs_write",arguments:[["file_path","path"],["content","text"]]}]}},
+            request_chain: {
             chain_id: "local", request_usage_event_id: local, record_kind: "request", complete: true, attempts: [
               { id: local, provider_type: "kiro", model: actual, account_name: "claude-demo", mapped_model: actual, status_code: 200,
                 routing_diagnostics_json: decision, input_tokens: 2167, output_tokens: 35 },
             ] } }) };
+      }
+      if (url.pathname.endsWith("/usage/" + toolSkipped)) {
+        return { id:toolSkipped,provider_type:"kiro",model:"claude-opus-5.5",status_code:200,
+          routing_diagnostics_json: JSON.stringify({client_protocol:"anthropic_messages",request_chain:{
+            chain_id:"skip-tools",request_usage_event_id:toolSkipped,record_kind:"request",complete:true,attempts:[
+              {id:toolSkipped,provider_type:"kiro",model:"claude-opus-5.5",status_code:503,input_uncached_tokens:0,output_tokens:0,
+                error_message:"private fixture message",routing_diagnostics_json:{protocol_attempts:[],
+                  kiro_tool_policy:{version:1,action:"skip",reason:"collision",sent:false,declared:12}}},
+              {id:toolSkipped+"-1",provider_type:"cursor",model:"grok-4.7",status_code:200,input_uncached_tokens:24,output_tokens:7,
+                routing_diagnostics_json:{protocol_attempts:[{attempt:1,model:"grok-4.7",protocol:"anthropic_messages",status_code:200}]}}
+            ]}}) };
+      }
+      if (url.pathname.endsWith("/usage/" + protectedHistory)) {
+        const original = "claude-opus-5.6", alternative = "claude-opus-5.5";
+        const decision = {
+          requested_model: original, effective_model: alternative, protocol_attempts: [],
+          kiro_catalog_discovery: { model: original, candidates: 200, listed: 0, not_listed: 199, busy: 1,
+            substitute: { model: alternative, accounts: 84, reason: "no_verified_match" } },
+          kiro_refusal_guard: { action: "history_skip", sent: false, fallback_eligible: true,
+            prior: { reason: "conversation", usage_id: source, until_ms: Date.UTC(2026, 4, 14, 10, 28) },
+            history_match: { source: "normalized", matched_messages: 3, messages: 11 } },
+        };
+        return { id: protectedHistory, provider_type: "kiro", model: original, status_code: 200,
+          routing_diagnostics_json: JSON.stringify({ client_protocol: "anthropic_messages", request_chain: {
+            chain_id: "protected", request_usage_event_id: protectedHistory, record_kind: "request", complete: true,
+            attempts: [
+              { id: protectedHistory, provider_type: "kiro", model: alternative, status_code: 403,
+                error_class: "kiro_upstream_refusal", error_message: "previous refusal (gateway)",
+                input_uncached_tokens: 0, output_tokens: 0, routing_diagnostics_json: decision },
+              { id: protectedHistory + "-1", provider_type: "kiro", model: "grok-4.7", status_code: 200,
+                account_name: "demo", output_tokens: 23, routing_diagnostics_json: {
+                  moderation_fallback: { target_provider: "grok" } } },
+            ],
+          } }) };
       }
       if (url.pathname.endsWith("/usage/" + exhausted)) {
         const model = "grok-4.7";
@@ -202,15 +244,40 @@ export async function verifyRecovery(page, address, fixture, shot, mobile = fals
   const before = fixture.count;
   await page.goto(address + "/usage?usage_id=" + local);
   const choice = page.getByLabel("Kiro 型号选择", { exact: true });
-  await choice.getByText("Kiro 池内换型号", { exact: true }).waitFor();
+  await choice.getByText("型号预查 · 250 个候选账号", { exact: true }).waitFor();
   await choice.getByText("claude-fable-5-1", { exact: true }).waitFor();
-  await choice.getByText("→ claude-opus-5.5", { exact: true }).waitFor();
-  await choice.getByText("0 / 250", { exact: true }).waitFor();
-  await choice.getByText(/121 个候选账号支持所选 Opus/).waitFor();
+  await choice.getByText("claude-opus-5.5", { exact: true }).waitFor();
+  await choice.getByText("121 个账号支持", { exact: true }).waitFor();
+  await choice.getByText("预查未匹配", { exact: true }).waitFor();
   assert.equal(await choice.count(), 1);
   await choice.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
   assert.equal(await choice.evaluate(el => [el, ...el.querySelectorAll("b, span, small")].every(item => item.scrollWidth <= item.clientWidth + 2)), true);
   await shot(mobile ? "mobile-native-opus" : "native-opus");
+  const mcp = page.getByLabel("Kiro 工具映射", { exact: true });
+  await mcp.getByText(/MCP 已还原 3 次/).waitFor();
+  await mcp.evaluate(el => el.scrollIntoView({block:"center",behavior:"instant"}));
+  assert.equal(await mcp.evaluate(el => el.scrollWidth <= el.clientWidth + 2), true);
+  await shot(mobile ? "mobile-mcp" : "mcp");
+  await page.goto(address + "/usage?usage_id=" + toolSkipped);
+  const toolSkip = page.getByLabel("Kiro 主池工具策略", { exact:true });
+  await toolSkip.getByText(/存在工具名或参数名冲突/).waitFor();
+  await page.getByText("网关跳过 · HTTP 503", {exact:true}).waitFor();
+  const skippedNode = toolSkip.locator("xpath=ancestor::li[1]");
+  assert.doesNotMatch(await skippedNode.innerText(), /输入：0|private fixture message|本次 HTTP 503/);
+  await page.getByText("本次 HTTP 200", {exact:true}).first().waitFor();
+  await toolSkip.evaluate(el => el.scrollIntoView({block:"center",behavior:"instant"}));
+  await shot(mobile ? "mobile-skip-tools" : "skip-tools");
+  await page.goto(address + "/usage?usage_id=" + protectedHistory);
+  const history = page.getByLabel("Kiro 拒答历史保护", { exact: true });
+  await history.getByText(/11 条消息中的前 3 条/).waitFor();
+  await choice.getByText("84 个账号支持", { exact: true }).waitFor();
+  await page.getByText("网关跳过 · HTTP 403", { exact: true }).waitFor();
+  await page.getByText("本次 HTTP 200", { exact: true }).first().waitFor();
+  assert.equal(await choice.getByRole("link").getAttribute("href"), "/console/kiro/claude-access");
+  const skippedStep = history.locator("xpath=ancestor::li[1]");
+  assert.doesNotMatch(await skippedStep.innerText(), /0 \/ 200|输入：0|previous refusal|本次 HTTP 403/);
+  await history.evaluate(el => el.scrollIntoView({ block: "center", behavior: "instant" }));
+  await shot(mobile ? "mobile-protected-history" : "protected-history");
   await page.goto(address + "/usage?usage_id=" + exhausted);
   const skipped = page.getByLabel("Liftgate 内容审核", { exact: true });
   await skipped.getByText(/5 小时额度.*未向该节点发送请求.*预计恢复/).waitFor();

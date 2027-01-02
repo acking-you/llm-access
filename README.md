@@ -12,6 +12,19 @@ Run `llm-access console` to serve the embedded Kiro operator UI on loopback.
 See [single-binary builds](apps/llm-access-frontend/README.md#build-the-portable-gateway)
 for a distribution without Node or DuckDB at runtime.
 
+## Production-first releases
+
+For an authorized change, build the affected binary, check its revision and
+integrity, keep a rollback copy and switch the live service directly. Verify
+health and inspect real Usage records for the affected routes, tool calls,
+error rates and account protection. Report the time range, sample size and
+unseen cases. Roll back promptly on regressions. Full CI and simulated traffic
+stay outside the critical path for urgent fixes.
+
+Keep private logs and credentials on the host. Never replay customer requests
+or send paid probes without permission. Use an isolated database for fixtures.
+See [release rules](AGENTS.md#production-first-verification).
+
 ## Start here
 
 Work from this repository root, including when checked out at

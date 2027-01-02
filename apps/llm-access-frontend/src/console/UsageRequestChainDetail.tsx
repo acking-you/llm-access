@@ -14,7 +14,7 @@ import { AccountTimeline, KiroSessionUsage } from "./KiroSessionUsage";
 import { UsageCatalog } from "./UsageCatalog";
 import { asArray, asObject, formatDuration, text, type JsonObject } from "./model";
 import { continuationUsage, withNativeUsage } from "./usage-recovery";
-import { grokBalance, kiroSwitchPlan, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
+import { grokBalance, kiroHistorySkip, kiroSwitchPlan, kiroToolPolicy, loadRequestChain, requestChainAttempts, requestChainIds, requestChainOutcome, requestChainRole, usageDiagnostics, usageRequestedModel } from "./usage-chain";
 
 function compactLabel(diagnostics: JsonObject) {
   const value = asObject(diagnostics.kiro_context_compaction);
@@ -110,8 +110,20 @@ export function UsageModelDecision({ diagnostics, row, onOpenEvent }: {
   const balance = grokBalance(diagnostics, row.status_code);
   const graph = asObject(diagnostics.fallback_graph);
   const mapping = handoff?.mapping;
+  const tools = kiroToolPolicy(diagnostics);
   return <>
     <UsageRefusal diagnostics={diagnostics} />
+    {tools && <section className="usage-catalog" aria-label="Kiro 主池工具策略">
+      {tools.skipped ? <>
+        <strong>工具不兼容 · 已跳过 Kiro 主池</strong>
+        <p>{tools.reason}。本层未发起推理，未对账号记错。后续节点仍使用客户端的工具目录。</p>
+      </> : <>
+        <strong>Claude 主池 · 工具预处理</strong>
+        <p>{[`声明 ${tools.declared} 个`, `内置 ${tools.builtin}`, `客户端 MCP ${tools.mcp}`,
+          tools.hosted > 0 && `托管搜索 ${tools.hosted}`, tools.excluded > 0 && `移除辅助项 ${tools.excluded}`,
+          tools.history > 0 && `仅供历史引用 ${tools.history}`].filter(Boolean).join(" · ")}</p>
+      </>}
+    </section>}
     <ModelSwitches diagnostics={diagnostics} />
     {balance && <section className="usage-liftgate-review lg-rc" aria-label="Grok 账号余额">
       <div className="lg-rc-head"><Pill tone="warning">{balance.label}</Pill><span>{balance.detail}</span></div>
@@ -201,6 +213,8 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const diagnostics = withNativeUsage(usageDiagnostics(row), event.liftgate_usage);
         const handoff = liftgateDecision(diagnostics, row.error_message);
         const balance = grokBalance(diagnostics, row.status_code);
+        const localSkip = kiroHistorySkip(diagnostics) || kiroToolPolicy(diagnostics)?.skipped;
+        const skipped = localSkip || balance?.skipped;
         const fallback = asObject(diagnostics.moderation_fallback);
         const trace = asObject(fallback.trace);
         const target = text(fallback.target_provider, "");
@@ -213,19 +227,21 @@ export function UsageRequestChainDetail({ chain, event, onOpenEvent }: {
         const input = reportedInput.length ? reportedInput.reduce((sum, n) => sum + n, 0) : "—";
         const providerId = text(trace.cursor_usage_event_id, text(fallback.cursor_usage_event_id, ""));
         const code = Number(row.status_code ?? 0);
-        const stepClass = balance?.skipped && !row.downstream_disconnect ? "skipped" : code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
+        const stepClass = skipped && !row.downstream_disconnect ? "skipped" : code >= 200 && code < 300 && !row.error_message && row.stream_completed_cleanly !== false && !row.downstream_disconnect ? "success" : row.downstream_disconnect ? "disconnect" : code >= 400 || row.error_message ? "failure" : "";
         return <li key={text(row.id)} className={`console-fallback-route-step ${stepClass}`}>
           <div className="console-fallback-route-marker">{index + 1}</div>
           <div className="console-fallback-route-body">
             <header>
-              <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")} · <span className="mono">{text(row.mapped_model, text(row.model))}</span></strong>
-              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{balance?.skipped ? "已跳过 · HTTP " : handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
+              <strong>{role || (asObject(diagnostics.fallback_graph).node_name ? text(asObject(diagnostics.fallback_graph).node_name) : asObject(diagnostics.kiro_key_route).mode === "model_chain" ? "模型链尝试" : row.provider_type === "kiro" || diagnostics.kiro_key_route ? "Kiro 账号池" : "账号池")}{!localSkip && <> · <span className="mono">{text(row.mapped_model, text(row.model))}</span></>}</strong>
+              <Pill tone={stepClass === "success" ? "success" : stepClass === "disconnect" ? "danger" : stepClass === "failure" ? "warning" : "neutral"}>{localSkip ? "网关跳过 · HTTP " : balance?.skipped ? "已跳过 · HTTP " : handoff?.limited ? "未发送 · " : "本次 HTTP "}{text(row.status_code)}</Pill>
             </header>
             <UsageModelDecision diagnostics={diagnostics} row={row} onOpenEvent={onOpenEvent} />
             <AccountTimeline diagnostics={diagnostics} />
-            {!balance?.skipped && !handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
-            {!balance && row.error_message ? <p>{text(row.error_message, "")}</p> : null}
-            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{input} · 输出：{text(row.output_tokens)}</>}</span>}
+            {!skipped && !handoff?.limited && !asObject(diagnostics.sol_pool_fallback).skipped && <UsageProtocolTimeline diagnostics={diagnostics} showMissing />}
+            {localSkip && row.error_message ? <details>
+              <summary>网关错误记录</summary><p>{text(row.error_message, "")}</p>
+            </details> : !balance && row.error_message ? <p>{text(row.error_message, "")}</p> : null}
+            {!complete ? <><CopyValue value={row.id} label="Usage ID" /><button type="button" className="ghost" onClick={() => onOpenEvent(text(row.id))}>查看此次 Usage</button></> : localSkip ? null : <span className="console-muted mono">账号：{text(row.account_name)} · {counts ? counts.label : <>输入：{input} · 输出：{text(row.output_tokens)}</>}</span>}
             {providerId && providerId !== eventId ? <button type="button" className="ghost" onClick={() => onOpenEvent(providerId)}>{balance?.skipped ? "查看账号跳过记录" : "查看实际 Provider 调用"}</button> : null}
             {asObject(diagnostics.kiro_context_compaction).sol_short_context ? <details>
               <summary>Sol 输入预算 · {compactLabel(diagnostics)}</summary>

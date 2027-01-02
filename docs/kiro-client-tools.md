@@ -84,6 +84,23 @@ any declaration. A changed contract stops the run. No new execution
 permission, tool or fallback route is added. As before, availability probes
 and requests without a system slot are evaluated independently.
 
+## Claude business pool
+
+With native tools enabled the gateway compiles every declaration for the
+Kiro Claude business request. It uses checked built-in contracts first.
+Under automatic selection it can remove an unused, closed, zero-argument
+tool panel toggle or a redundant tool_search entry with the same schema and
+nonempty description as ToolSearch. Forced and historical calls remain.
+
+Other eligible functions use a client-owned MCP bridge. The gateway uses
+mcp_server_operation names, with the client namespace for regular client
+functions. It validates arguments and restores client names and call IDs.
+Execution stays with the client. History placeholders cannot be called.
+
+A contract conflict stops this leg before inference. Existing fallback nodes
+receive their original tools. The local failure incurs no account penalty.
+Sol, internal review, admission and rate controls keep their existing rules.
+
 ## Supported vocabulary
 
 | Kiro name | Eligible client operations | Common field translations |
@@ -119,7 +136,7 @@ several side effects.
 
 DeepSeek Harness can use the same glob and grep aliases, with optional
 paths and include filters. Its PowerShell function keeps its own name
-and interpreter contract. For an identified client, a name already in the Kiro vocabulary, such as
+and interpreter contract. Outside the strict Claude pool, a name already in the Kiro vocabulary, such as
 `web_fetch`, stays untouched. Usage counts these literal matches under
 `skipped.same_name` without claiming any translation or execution.
 
@@ -143,4 +160,4 @@ Use [request receipts](usage-request-records.md#client-harnesses) to
 compare declaration coverage, historical conversions, returned calls and
 errors. Inspect actual sends separately from conversions. If problems
 appear, disable the switch, drain the API and retain the original guards.
-Add an isolated round-trip regression case before extending the table.
+Verify the actual route and tool result on the authorized live rollout.

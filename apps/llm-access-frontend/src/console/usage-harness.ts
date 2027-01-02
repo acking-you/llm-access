@@ -339,12 +339,27 @@ function nativeReceipt(value: unknown, expectedCustom: number) {
   const raw = record(value);
   const total = count(raw.declared);
   const mapped = count(raw.mapped);
+  const strict = raw.version === 2 && raw.policy === "claude_builtin_mcp";
+  const mcp = count(raw.mcp);
+  const mcpRestored = count(raw.mcp_restored);
+  const excluded = count(raw.excluded);
+  const hosted = count(raw.hosted);
+  const historyOnly = count(raw.history_only);
+  const reasons = record(raw.excluded_reasons);
+  const panel = count(reasons.panel);
+  const duplicate = count(reasons.duplicate_search);
   const custom = count(raw.custom);
   const customRestored = count(raw.custom_restored);
-  if (custom !== expectedCustom || (raw.custom != null && raw.custom !== custom) ||
+  if (strict) {
+    if (!natural(raw.declared, 1024) || !natural(raw.mcp, total) || !natural(raw.excluded, total) ||
+      !natural(raw.hosted, 1) || !natural(raw.history_only, 1024 - total) || !natural(raw.mcp_restored, 1_000_000) ||
+      !natural(raw.restored, 1_000_000) || raw.custom != null || raw.custom_restored != null ||
+      total !== mapped + mcp + excluded + hosted || excluded !== panel + duplicate ||
+      (!mcp && mcpRestored) || (!total && !historyOnly)) return;
+  } else if (raw.version !== 1 || !total || custom !== expectedCustom || (raw.custom != null && raw.custom !== custom) ||
       (raw.custom_restored != null && raw.custom_restored !== customRestored) ||
       (custom ? custom + mapped !== total : customRestored > 0)) return;
-  if (raw.version !== 1 || !total || !natural(raw.mapped, nativeTargets.size) || mapped > total ||
+  if (!natural(raw.mapped, nativeTargets.size) || mapped > total ||
       !Array.isArray(raw.bindings) || raw.bindings.length !== mapped) return;
   const seen = new Set<string>();
   const bindings = [];
@@ -363,13 +378,14 @@ function nativeReceipt(value: unknown, expectedCustom: number) {
     seen.add(target);
     bindings.push({ source, target, fields, history: count(history), restored: count(restored) });
   }
-  const reasons = record(raw.skipped);
+  const skippedCounts = record(raw.skipped);
   const skipped = Object.entries(nativeSkips).flatMap(([key, title]) => {
-    const amount = count(reasons[key]);
+    const amount = count(skippedCounts[key]);
     return amount ? [title + " × " + amount] : [];
   });
   const failure = raw.failure == null ? "" : labelFor(nativeErrors, raw.failure) || "返回格式异常";
-  return { total, mapped, bindings, skipped, restored: count(raw.restored) + customRestored, failure,
+  return { total, mapped, bindings, skipped, restored: count(raw.restored) + customRestored + (strict ? mcpRestored : 0), failure,
+    ...(strict ? { claude: { mcp, mcpRestored, hosted, excluded, historyOnly, panel, duplicate } } : {}),
     ...(custom ? { custom, customRestored, clientSearch: raw.client_web_search === true } : {}) };
 }
 
@@ -395,12 +411,18 @@ export function readHarness(diagnostics: JsonObject) {
   const rewrite = template && changed && raw.base_blocks === 1 ? receipt(raw.rewrite) : undefined;
   const client = id === "internal" || id === "legacy" ? undefined : readClient(raw.client);
   const retained = template && !rewrite ? labelFor(keepReasons, raw.retained) : "";
-  const receiptPlan = mark || compatible ? nativeReceipt(raw.kiro_tools, custom) : undefined;
-  const native = compatible && (receiptPlan?.mapped !== count(raw.tool_count) - custom || receiptPlan?.total !== raw.tool_count)
+  const policy = record(raw.unknown_policy);
+  const verifiedPolicy = record(raw.kiro_tools).version === 2 && (id === "no_tools" ||
+    (id === "unknown" && policy.blocked !== true && !policy.source));
+  const receiptPlan = mark || compatible || verifiedPolicy ? nativeReceipt(raw.kiro_tools, custom) : undefined;
+  const native = compatible && (receiptPlan?.mapped !== count(raw.tool_count) - custom || receiptPlan?.total !== raw.tool_count
+    || (receiptPlan?.claude && receiptPlan.claude.mcp + receiptPlan.claude.excluded !== custom))
     ? undefined : receiptPlan;
   return {
     id, label, mark, reason, before, after, saved, changed, client, rewrite, retained, shape, identities,
-    decision: raw.id === "unknown" ? unknownDecision(raw) : undefined,
+    decision: compatible && native?.claude
+      ? { blocked: false, label: "工具目录已校验", detail: "客户端身份仍未识别。Claude 主池逐项转换工具，保留客户端的执行授权。" }
+      : raw.id === "unknown" ? unknownDecision(raw) : undefined,
     checks: declarationChecks(raw),
     sessionSuite: raw.id === "unknown" && raw.catalog_hint === "openclaw_sessions" &&
       count(raw.tool_count) >= 4 && !!digest(raw.signature),
@@ -419,7 +441,7 @@ export type HarnessInfo = ReturnType<typeof readHarness>;
 export function pageToolMappings(rows: ReadonlyArray<{ info: HarnessInfo; eventId: string }>) {
   const groups = new Map<HarnessId, {
     id: HarnessId; requests: number; mapped: number; total: number; restored: number;
-    failures: number; example: string; custom?: number;
+    failures: number; example: string; custom?: number; mcp?: number; excluded?: number; hosted?: number;
   }>();
   let requests = 0;
   let restored = 0;
@@ -431,6 +453,11 @@ export function pageToolMappings(rows: ReadonlyArray<{ info: HarnessInfo; eventI
     group.requests++;
     group.mapped += native.mapped;
     if (native.custom) group.custom = (group.custom ?? 0) + native.custom;
+    if (native.claude) {
+      group.mcp = (group.mcp ?? 0) + native.claude.mcp;
+      group.excluded = (group.excluded ?? 0) + native.claude.excluded;
+      group.hosted = (group.hosted ?? 0) + native.claude.hosted;
+    }
     group.total += native.total;
     restored += native.restored;
     group.restored += native.restored;
