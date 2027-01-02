@@ -132,6 +132,8 @@ pub(crate) struct AdminUsageTotalsView {
 /// Paginated usage response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AdminUsageEventsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) archive_gap: Option<llm_access_core::store::UsageArchiveGap>,
     pub(crate) total: usize,
     pub(crate) offset: usize,
     pub(crate) limit: usize,
@@ -583,6 +585,7 @@ async fn get_usage_event(
 
 fn response_from_page(page: UsageEventPage, retention_days: u64) -> AdminUsageEventsResponse {
     AdminUsageEventsResponse {
+        archive_gap: page.archive_gap,
         unknown_harnesses: page.unknown_harnesses,
         review_routes: page.review_routes,
         total: page.total,
@@ -1349,6 +1352,12 @@ mod tests {
     fn usage_events_response_declares_retention_days() {
         let response = response_from_page(
             UsageEventPage {
+                archive_gap: Some(llm_access_core::store::UsageArchiveGap {
+                    segments: 1,
+                    catalog_rows: 101,
+                    start_ms: Some(1),
+                    end_ms: Some(2),
+                }),
                 review_routes: None,
                 unknown_harnesses: Vec::new(),
                 total: 0,
@@ -1362,6 +1371,9 @@ mod tests {
         );
 
         assert_eq!(response.retention_days, 7);
+        let wire = serde_json::to_value(response).expect("response");
+        assert_eq!(wire["archive_gap"]["catalog_rows"], 101);
+        assert_eq!(wire["total"], 0);
     }
 
     #[test]

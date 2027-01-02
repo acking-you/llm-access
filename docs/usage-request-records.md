@@ -198,6 +198,14 @@ between files on a time budget and stops after disconnects. The shared
 cache holds at most 2,048 aggregates and 8,192 unknown-source summaries.
 It retains no events, raw diagnostics, prompts or filter text.
 
+A completed read may include `archive_gap`. The worker confirms absent
+files before planning pages and excludes them from event counts, metrics
+and pagination, even on cached reads. The notice reports the number of
+absent segments, their inclusive time bounds and the number of unfiltered
+rows recorded in the catalog. Matching rows in those files are unknown.
+Exact totals-only operations served entirely by catalog rollups need no
+files. Other storage errors remain explicit. No read repairs the catalog.
+
 ## Client harnesses
 
 The console starts with the hot store. Select all sources to include the

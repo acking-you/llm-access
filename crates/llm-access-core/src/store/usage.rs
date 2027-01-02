@@ -807,11 +807,25 @@ pub struct UsageReviewRoutes {
     pub unverified: usize,
 }
 
+/// Bounds of missing archives in a completed read. Catalog row counts
+/// refer to the whole files, never an estimate for the user's filters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageArchiveGap {
+    /// Number of absent files excluded from both the page and totals.
+    pub segments: usize,
+    /// Number of rows in those complete files according to the catalog.
+    pub catalog_rows: usize,
+    /// Oldest timestamp, if known for all affected files.
+    pub start_ms: Option<i64>,
+    /// Newest timestamp, if known for all affected files.
+    pub end_ms: Option<i64>,
+}
+
 /// An interactive scan only publishes a page after all partitions agree.
 /// Pending counts refer to immutable partitions, never to usage events.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UsageEventScan {
-    /// Full totals, including current hot rows, and the requested page.
+    /// Totals for readable partitions, their coverage and the requested page.
     Ready(Box<UsageEventPage>),
     /// Repeat the same read to continue warming immutable aggregates.
     Pending {
@@ -825,6 +839,8 @@ pub enum UsageEventScan {
 /// Usage-event page returned by the analytics store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageEventPage {
+    /// Present only if the request excluded unreadable, missing archives.
+    pub archive_gap: Option<UsageArchiveGap>,
     /// Filter-wide disposition counts, only on an explicit review query.
     pub review_routes: Option<UsageReviewRoutes>,
     /// Bounded cross-page breakdown, only for the unknown harness overview.

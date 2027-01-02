@@ -212,6 +212,15 @@ function usageFilterCount(filters: UsageFilters): number {
   ].filter(Boolean).length;
 }
 
+function ArchiveGapNotice({ gap }: { gap: unknown }) {
+  if (!isObject(gap) || numberValue(gap.segments) <= 0) return null;
+  const time = (ms: unknown) => typeof ms === "number" && Number.isFinite(new Date(ms).getTime()) ? formatTime(ms) : "—";
+  return <section className="usage-archive-gap" role="status" aria-label="归档缺失">
+    <strong>缺少 {numberValue(gap.segments)} 个归档分片，列表与统计仅包含可读取的数据。</strong>
+    <span>涉及时段 {time(gap.start_ms)} 至 {time(gap.end_ms)} · 缺失分片共登记 {numberValue(gap.catalog_rows).toLocaleString("zh-CN")} 条原始记录，符合当前筛选的数量未知。</span>
+  </section>;
+}
+
 function reviewDay(filters: UsageFilters): boolean {
   return filters.reviewRoutes && filters.source !== "hot" && !filters.start && !filters.end && !filters.reviewHistory;
 }
@@ -2177,6 +2186,7 @@ export function UsagePage() {
         <button type="button" aria-pressed={reviewDay(applied)} onClick={() => selectScope({ start: "", end: "", reviewHistory: false })}>近 24 小时</button>
         <button type="button" aria-pressed={!applied.start && !applied.end && applied.reviewHistory} onClick={() => selectScope({ start: "", end: "", reviewHistory: true })}>全部保留期</button>
       </div>}
+      {!loading && !error && <ArchiveGapNotice gap={snapshot.archive_gap} />}
       {loading && scan ? <div className="usage-archive-scan" role="status">
         <span>正在汇总归档 · 已读取 {scan.completed} / {scan.segments} 个分片</span>
         <progress aria-label="归档读取进度" value={scan.completed} max={scan.segments} />

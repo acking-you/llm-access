@@ -436,10 +436,12 @@ impl DuckDbUsageRepository {
             DuckDbUsageRepositoryInner::Tiered {
                 state,
                 catalog_backend,
+                config,
                 ..
             } => list_usage_events_from_tiered(
                 state,
                 catalog_backend.as_ref(),
+                &config.archive_dir,
                 &query,
                 budget,
                 &cancel,

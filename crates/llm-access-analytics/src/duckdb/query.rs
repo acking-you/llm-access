@@ -49,8 +49,9 @@ fn list_usage_events_from_conn(
     let safe_offset = query.offset;
     if safe_limit == 0 || safe_offset >= total {
         return Ok(UsageEventPage {
+            archive_gap: None,
             review_routes: query.review_routes.then_some(groups.reviews),
-        unknown_harnesses: groups.finish(),
+            unknown_harnesses: groups.finish(),
             total,
             offset: safe_offset,
             limit: safe_limit,
@@ -65,6 +66,7 @@ fn list_usage_events_from_conn(
         fetch_usage_event_summaries_from_conn(conn, query, fetch_count, reverse_offset)?;
     events.reverse();
     Ok(UsageEventPage {
+        archive_gap: None,
         review_routes: query.review_routes.then_some(groups.reviews),
         unknown_harnesses: groups.finish(),
         total,
@@ -240,6 +242,7 @@ fn fetch_usage_event_summaries_from_conn(
 pub(super) fn list_usage_events_from_tiered(
     state: &Mutex<TieredDuckDbUsageState>,
     catalog_backend: &TieredUsageCatalogBackend,
+    archive_dir: &Path,
     query: &UsageEventQuery,
     budget: Option<Duration>,
     cancel: &tokio::sync::oneshot::Sender<()>,
@@ -249,6 +252,7 @@ pub(super) fn list_usage_events_from_tiered(
     let safe_offset = query.offset;
     let mut total = 0usize;
     let mut totals = UsageEventTotals::default();
+    let mut archive_gap = None;
     let mut partitions = Vec::new();
     let mut groups = UsageGroups::default();
     let mut events = Vec::new();
@@ -279,7 +283,8 @@ pub(super) fn list_usage_events_from_tiered(
             .map_err(|_| anyhow!("tiered duckdb state lock poisoned"))?
             .archive_totals
             .clone();
-        let segments = archived_segment_matches_for_query(catalog_backend, query)?;
+        let mut segments = archived_segment_matches_for_query(catalog_backend, query)?;
+        archive_gap = archive::exclude_missing(archive_dir, &mut segments, query, cancel)?;
         let count = segments.len();
         let mut scan = archive::Scan::new(&cache, query, budget, started);
         for (index, part) in segments.into_iter().enumerate() {
@@ -323,6 +328,7 @@ pub(super) fn list_usage_events_from_tiered(
     }
 
     Ok(UsageEventScan::Ready(Box::new(UsageEventPage {
+        archive_gap,
         review_routes: query.review_routes.then_some(groups.reviews),
         unknown_harnesses: groups.finish(),
         total,

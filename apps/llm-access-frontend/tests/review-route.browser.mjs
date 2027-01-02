@@ -67,6 +67,9 @@ try {
         }
         json = { events: Array.from({ length: Math.min(total - offset, Number(q.limit)) }, (_, i) => example(offset + i)),
           total, offset, has_more: offset + Number(q.limit) < total, retention_days: 7, current_rpm: 3,
+          ...(drill && q.source === "all" && !q.start_ms ? { archive_gap: {
+            segments: 1, catalog_rows: 5000, start_ms: Date.UTC(2026, 11, 25), end_ms: Date.UTC(2026, 11, 25, 12),
+          }} : {}),
           totals: { event_count: total }, ...(drill ? { review_routes: { dispatched: 12, succeeded: 6, reused: 18,
             stopped: 12, unverified: 6, limited: 6, grok_build: 12 } } : {}) };
       } else if (path.includes("/usage/fixture-review-")) {
@@ -103,6 +106,8 @@ try {
     assert.equal(reads.at(-1).source, "all");
     assert.equal(reads.at(-1).progressive, "true");
     assert.ok(Math.abs(Date.now() - Number(reads.at(-1).start_ms) - 86_400_000) < 60_000);
+    const gap = page.getByRole("status", { name: "归档缺失" });
+    assert.equal(await gap.count(), 0);
     await page.getByRole("button", {name:"全部保留期"}).click();
     await page.waitForURL(url => url.searchParams.get("review_window") === "all");
     const progress = page.locator(".usage-archive-scan");
@@ -111,6 +116,10 @@ try {
     resume();
     await progress.waitFor({state:"detached"});
     await summary.waitFor();
+    await check(gap, "gap");
+    assert.match(await gap.innerText(), /5,000 条原始记录/);
+    assert.match(await gap.innerText(), /符合当前筛选的数量未知/);
+    assert.match(await summary.innerText(), /30 条/);
     assert.equal(scans, 2);
     assert.deepEqual(reads.at(-1), reads.at(-2));
     assert.equal(reads.at(-1).start_ms, undefined);
@@ -134,6 +143,7 @@ try {
     await toggle.click();
     await summary.waitFor({ state: "detached" });
     await page.waitForURL(url => !url.searchParams.has("review_routes") && !url.searchParams.has("offset"));
+    await gap.waitFor({ state: "detached" });
     await toggle.click();
     await summary.waitFor();
     assert.equal(reads.at(-1).offset, "0");

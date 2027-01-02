@@ -361,6 +361,39 @@ async fn interactive_archive_aggregates_resume_without_caching_hot_rows() -> any
         .find(|file| file.extension().is_some_and(|ext| ext == "duckdb"))
         .expect("archived segment");
     std::fs::rename(&path, root.join("saved"))?;
+    // A hole must be removed from page planning as well as cached reviews.
+    // The catalog's unfiltered row count cannot stand in for audit evidence.
+    let mut visible = q.clone();
+    visible.limit = 10;
+    visible.source = UsageEventSource::All;
+    let UsageEventScan::Ready(page) = repo.scan_usage_events(visible.clone()).await? else {
+        panic!("known archives should remain warm")
+    };
+    let gap = page.archive_gap.expect("missing archive");
+    assert_eq!((gap.segments, gap.catalog_rows), (1, 2));
+    assert!(gap.start_ms.is_some() && gap.end_ms.is_some());
+    assert_eq!((page.events.len(), page.total), (6, 6));
+    assert_eq!(page.totals.event_count, 6);
+    assert_eq!(page.review_routes.expect("routes").stopped, 6);
+    assert_eq!(page.unknown_harnesses[0].request_count, 6);
+    visible.review_routes = false;
+    visible.harness = None;
+    visible.offset = 3;
+    let plain = repo.list_usage_events(visible.clone()).await?;
+    assert_eq!(plain.archive_gap, Some(gap));
+    assert_eq!((plain.total, plain.events.len()), (6, 3));
+    assert!(!plain.has_more);
+    assert_eq!(plain.events[0].event_id, page.events[3].event_id);
+    visible.source = UsageEventSource::Hot;
+    let hot = repo.list_usage_events(visible).await?;
+    assert_eq!(hot.total, 2);
+    assert!(hot.archive_gap.is_none());
+
+    // Only a confirmed absence is a gap. An existing corrupt file must
+    // surface its error. Repairing the path must immediately clear the gap.
+    std::fs::write(&path, b"invalid duckdb file")?;
+    assert!(repo.list_usage_events(q.clone()).await.is_err());
+    std::fs::remove_file(&path)?;
     {
         let conn = duckdb::Connection::open(&path)?;
         crate::initialize_duckdb_target(&conn)?;
@@ -368,6 +401,7 @@ async fn interactive_archive_aggregates_resume_without_caching_hot_rows() -> any
         writer.insert_usage_events(&[super::UsageEventRow::from_usage_event(&event(0))])?;
     }
     let replaced = repo.list_usage_events(q).await?;
+    assert!(replaced.archive_gap.is_none());
     assert_eq!(replaced.total, 5);
     assert_eq!(replaced.review_routes.expect("routes").stopped, 5);
     assert_eq!(replaced.unknown_harnesses[0].request_count, 5);

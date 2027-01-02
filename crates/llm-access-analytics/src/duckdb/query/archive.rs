@@ -3,14 +3,15 @@
 //! A browser may yield between files. No background job survives the read.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context};
 use llm_access_core::store::{
-    UnknownHarnessGroup, UsageEventQuery, UsageEventTotals, UsageReviewRoutes,
+    UnknownHarnessGroup, UsageArchiveGap, UsageEventQuery, UsageEventTotals, UsageReviewRoutes,
 };
 use sha2::{Digest, Sha256};
 
@@ -19,6 +20,87 @@ use super::{
     UsageCatalogSegmentMatch, UsageGroups,
 };
 use crate::duckdb::credits::archive_generation;
+
+/// Check availability before accumulating totals or planning offsets, even
+/// on a cache hit. A directory listing costs one remote read per day. Keep
+/// only catalog names in memory and confirm each miss individually. Treat
+/// errors, an inaccessible archive root or a damaged database as failures.
+pub(super) fn exclude_missing(
+    root: &Path,
+    parts: &mut Vec<UsageCatalogSegmentMatch>,
+    query: &UsageEventQuery,
+    cancel: &tokio::sync::oneshot::Sender<()>,
+) -> anyhow::Result<Option<UsageArchiveGap>> {
+    let mut days = HashMap::<&Path, HashMap<&std::ffi::OsStr, usize>>::new();
+    for (index, part) in parts.iter().enumerate() {
+        if query.limit == 0
+            && !query.review_routes
+            && query.harness.is_none()
+            && part.matching_totals.is_some()
+            && segment_fully_inside(&part.segment.clone().into(), query)
+        {
+            // Exact, catalog-only reports require no event file.
+            continue;
+        }
+        let path = &part.segment.archive_path;
+        let parent = path.parent().context("archive without parent")?;
+        let name = path.file_name().context("archive without name")?;
+        let previous = days.entry(parent).or_default().insert(name, index);
+        anyhow::ensure!(previous.is_none(), "duplicate usage archive path");
+    }
+    let mut absent = HashSet::new();
+    for (dir, mut wanted) in days {
+        anyhow::ensure!(!cancel.is_closed(), "usage read cancelled");
+        if wanted.len() > 1 {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        wanted.remove(entry?.file_name().as_os_str());
+                        if wanted.is_empty() {
+                            break;
+                        }
+                    }
+                },
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+                Err(err) => return Err(err.into()),
+            }
+        }
+        for index in wanted.into_values() {
+            anyhow::ensure!(!cancel.is_closed(), "usage read cancelled");
+            if !parts[index].segment.archive_path.try_exists()? {
+                absent.insert(index);
+            }
+        }
+    }
+    if absent.is_empty() {
+        return Ok(None);
+    }
+    anyhow::ensure!(root.metadata()?.is_dir(), "usage archive root unavailable");
+    let mut gap: Option<UsageArchiveGap> = None;
+    for &index in &absent {
+        let part = &parts[index].segment;
+        if let Some(gap) = &mut gap {
+            gap.segments += 1;
+            gap.catalog_rows = gap.catalog_rows.saturating_add(part.row_count);
+            gap.start_ms = gap.start_ms.zip(part.start_ms).map(|(a, b)| a.min(b));
+            gap.end_ms = gap.end_ms.zip(part.end_ms).map(|(a, b)| a.max(b));
+        } else {
+            gap = Some(UsageArchiveGap {
+                segments: 1,
+                catalog_rows: part.row_count,
+                start_ms: part.start_ms,
+                end_ms: part.end_ms,
+            });
+        }
+    }
+    let mut index = 0;
+    parts.retain(|_| {
+        let keep = !absent.contains(&index);
+        index += 1;
+        keep
+    });
+    Ok(gap)
+}
 
 type DigestKey = [u8; 32];
 const MAX_ENTRIES: usize = 2048;
