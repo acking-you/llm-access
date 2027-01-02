@@ -115,7 +115,11 @@ export function AccountDetail({ row, now, close, check, busy, history }: {
     <div className="ka-detail">
       <div className="ka-detail-title">
         <LoginIcon login={row.login} />
-        <div><CopyValue value={row.name} label="账号名" /><small>{row.login} · {row.auth_method} · {row.enabled ? "Active · 已启用" : "Disabled · 已禁用"}</small></div>
+        <div>
+          <CopyValue value={row.name} label="账号名" />
+          {row.email && <div><CopyValue value={row.email} label="邮箱" /></div>}
+          <small>{row.login} · {row.auth_method} · {row.enabled ? "Active · 已启用" : "Disabled · 已禁用"}</small>
+        </div>
       </div>
       <section>
         <h3>Claude 权限 <span className={"ka-tag ka-" + row.access}>{accessLabels[row.access]}</span></h3>

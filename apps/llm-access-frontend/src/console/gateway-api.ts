@@ -185,6 +185,8 @@ export const gatewayApi = {
     "/admin/kiro-gateway/refusals", { signal }),
   kiroSecurityBrief: (query: SecurityQuery, signal: AbortSignal, limit = 12) => request<SecurityBrief>(
     "/admin/kiro-gateway/security-brief" + queryString({ ...query, limit }), { signal }),
+  kiroAccountEmails: (offset: number, signal: AbortSignal) => request<import("./claude-access").EmailPage>(
+    "/admin/kiro-gateway/accounts?limit=200&offset=" + offset, { signal }, { readBody: true }),
   claudeAccess: (offset: number, signal: AbortSignal) => request<AccessPage>(
     "/admin/kiro-gateway/claude-access?limit=200&offset=" + offset, { signal }),
   checkClaudeAccess: (accounts: string[], signal: AbortSignal) => request<CheckPage>(

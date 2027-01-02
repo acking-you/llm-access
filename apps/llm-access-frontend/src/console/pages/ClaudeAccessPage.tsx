@@ -8,7 +8,7 @@ import {
   type Access, type AccountView, type Activity, type Check, type Evidence, type Filters, type Order,
   absenceTime, accessLabels, allAccounts, checkLabels, compareAccounts, describeAccount, failedRequest, matchesAccount, orders, stateLabels,
 } from "../claude-access";
-import { type Progress, useClaudeAccess } from "../use-claude-access";
+import { type Progress, useAccountEmails, useClaudeAccess } from "../use-claude-access";
 import { AccountDetail, ago, balance, LoginIcon, requestLabel, statusLabel } from "./ClaudeAccountDetail";
 import { Distribution, groupLogins, Logins, Totals } from "./ClaudeDistribution";
 import { KiroSecurityBrief } from "./KiroSecurityBrief";
@@ -66,15 +66,19 @@ function AccessCell({ row, now, outcome }: { row: AccountView; now: number; outc
   </>;
 }
 
-function AccountsTable({ rows, now, select, progress }: {
-  rows: AccountView[]; now: number; select: (name: string) => void; progress: Progress | null;
+function AccountsTable({ rows, query, now, select, progress }: {
+  rows: AccountView[]; query: string; now: number; select: (name: string) => void; progress: Progress | null;
 }) {
   return <table className="ka-table" aria-label="账号明细">
     <thead><tr><th>账号名 / 登录方式</th><th>Claude 权限</th><th>账号状态</th><th>最近请求</th><th>剩余积分</th><th>并发 · RPM<br />会话位</th><th aria-label="详情" /></tr></thead>
     <tbody>{rows.map(row => <tr key={row.name} onClick={() => select(row.name)}>
       <td><button className="ka-account" title={row.name} onClick={event => { event.stopPropagation(); select(row.name); }}>
         <LoginIcon login={row.login} />
-        <span><strong>{row.name}</strong><small>{row.login} · {row.auth_method}</small></span>
+        <span>
+          <strong>{row.name}</strong>
+          {query && row.email?.toLowerCase().includes(query) && <small title={row.email}>{row.email}</small>}
+          <small>{row.login} · {row.auth_method}</small>
+        </span>
       </button></td>
       <td><AccessCell row={row} now={now} outcome={progress?.outcomes.get(row.name)} /></td>
       <td><span className="ka-state" data-state={row.state}>{statusLabel(row)}</span><small>{row.enabled ? "Active" : "Disabled"}</small></td>
@@ -99,8 +103,12 @@ export default function ClaudeAccessPage() {
   const [order, setOrder] = useState<Order>("access");
   const [offset, setOffset] = useState(0);
   const [selected, select] = useState<string | null>(null);
-  const rows = useMemo(() => view?.rows.map(row => describeAccount(row, now, evidence))
-    .sort(compareAccounts("access")) ?? [], [view, now, evidence]);
+  const query = filters.search.trim().toLowerCase();
+  const { emails, loading, failed } = useAccountEmails(snapshot, view?.rows, !!query || !!selected);
+  const rows = useMemo(() => view?.rows.map(row => ({
+    ...describeAccount(row, now, evidence), email: emails?.get(row.name),
+  }))
+    .sort(compareAccounts("access")) ?? [], [view, now, evidence, emails]);
   const groups = useMemo(() => groupLogins(rows), [rows]);
   const filtered = useMemo(() => rows.filter(row => matchesAccount(row, filters)).sort(compareAccounts(order)), [rows, filters, order]);
   const matching = useMemo(() => new Set(filtered.map(row => row.name)), [filtered]);
@@ -121,7 +129,7 @@ export default function ClaudeAccessPage() {
         <button disabled={!!busy} title="读取最新记录，不向上游发起核验" onClick={() => void read()}>
           <RefreshCw size={14} className={busy === "read" ? "spin" : ""} />读取最新记录</button>
         {checking ? <button onClick={stop}><Square size={14} />停止核验</button> :
-          <button className="primary" disabled={!!busy || !pending} onClick={() => void check(filtered)}
+          <button className="primary" disabled={!!busy || !pending || (!!query && !emails)} onClick={() => void check(filtered)}
             title="立即核验筛选内可查询的账号，沿用各账号代理、冷却和请求限额，不调用付费模型。">
             <ListChecks size={16} />强制刷新{view && " (" + pending + ")"}</button>}
       </>} />
@@ -155,7 +163,7 @@ export default function ClaudeAccessPage() {
         actions={<span className="ka-timestamp">{formatTime(view.serverTime)} 更新</span>}>
         <div className="ka-filters">
           <label><Search size={15} /><input aria-label="搜索账号" type="search" value={filters.search}
-            placeholder="账号名、登录方式或模型" onChange={event => change({ search: event.target.value })} /></label>
+            placeholder="账号名、邮箱、登录方式或模型" onChange={event => change({ search: event.target.value })} /></label>
           <select aria-label="登录方式" value={filters.login} onChange={event => change({ login: event.target.value })}>
             <option value="">全部登录方式</option>{groups.map(g => <option value={g.login} key={g.login}>{g.login} ({g.total})</option>)}
           </select>
@@ -170,13 +178,15 @@ export default function ClaudeAccessPage() {
           </select>
           <button className="ghost" onClick={() => { change(allAccounts); setOrder("access"); }}>重置</button>
         </div>
+        {loading && <div role="status" className="ka-empty">正在读取账号邮箱…</div>}
+        {failed && <ErrorNotice error="邮箱读取失败，搜索仅包含原有字段。请重新读取最新记录。" onRetry={() => void read()} />}
         {filtered.length ? <>
-          <AccountsTable rows={filtered.slice(start, start + pageSize)} now={now} progress={progress} select={select} />
+          <AccountsTable query={query} rows={filtered.slice(start, start + pageSize)} now={now} progress={progress} select={select} />
           <Pager offset={start} limit={pageSize} total={filtered.length} onChange={next => {
             setOffset(next);
             document.querySelector(".ka-accounts")?.scrollIntoView({ block: "start" });
           }} />
-        </> : <div className="ka-empty">{rows.length ? "没有匹配的账号，请调整筛选条件。" : "账号池中暂无 Kiro 账号。"}</div>}
+        </> : loading || failed ? null : <div className="ka-empty">{rows.length ? "没有匹配的账号，请调整筛选条件。" : "账号池中暂无 Kiro 账号。"}</div>}
       </Panel>
       <div className="ka-notes">
         <p>24h 活跃按最近实际发送或历史计量统计。Active 表示账号已启用，会话位按快照显示，满位后新会话会换号。点击账号可查看最近请求和 Usage。</p>

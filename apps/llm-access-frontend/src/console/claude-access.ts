@@ -130,6 +130,7 @@ export function absenceTime(first: Absence, short = false) {
   return from + "–" + end.slice(start.slice(0, 10) === end.slice(0, 10) ? 11 : 0, 16);
 }
 export type AccountView = Account & {
+  email?: string | null;
   login: string;
   state: State;
   access: Access;
@@ -247,7 +248,7 @@ export function matchesAccount(row: AccountView, filters: Filters) {
   if (filters.login && filters.login !== row.login) return false;
   if (filters.access !== "all" && row.access !== filters.access) return false;
   const query = filters.search.trim().toLowerCase();
-  if (query && ![row.name, row.login, row.provider, row.auth_method, row.last_request?.model,
+  if (query && ![row.name, row.email, row.login, row.provider, row.auth_method, row.last_request?.model,
     row.last_metered?.model, ...row.catalog?.claude.map(m => m.id) ?? []].some(s => s?.toLowerCase().includes(query))) return false;
   switch (filters.status) {
     case "all": return true;
@@ -292,4 +293,31 @@ export function counts(rows: AccountView[]) {
   const result: Record<Access, number> = { available: 0, limited: 0, absent: 0, unknown: 0, skipped: 0 };
   for (const row of rows) result[row.access]++;
   return result;
+}
+
+export type EmailPage = {
+  offset: number; total: number; has_more: boolean;
+  accounts: { name: string; email?: string | null }[];
+};
+
+// Keep only the two lookup fields from the private account pool, never the full records.
+export async function loadAccountEmails(
+  fetchPage: (offset: number, signal: AbortSignal) => Promise<EmailPage>,
+  expected: Set<string>, signal: AbortSignal,
+) {
+  const emails = new Map<string, string | null>();
+  const mismatch = new Error("账号池已变化，请重新读取账号。");
+  while (emails.size < expected.size) {
+    signal.throwIfAborted();
+    const page = await fetchPage(emails.size, signal);
+    signal.throwIfAborted();
+    if (page.offset !== emails.size || page.total !== expected.size || !page.accounts.length ||
+        page.accounts.length > 200) throw mismatch;
+    for (const { name, email } of page.accounts) {
+      if (!expected.has(name) || emails.has(name)) throw mismatch;
+      emails.set(name, email?.trim() || null);
+    }
+    if (page.has_more !== (emails.size < expected.size)) throw mismatch;
+  }
+  return emails;
 }
